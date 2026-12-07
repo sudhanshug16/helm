@@ -41,7 +41,10 @@ function downgradeToV1(path: string): void {
     ALTER TABLE decisions DROP COLUMN project_id;
     ALTER TABLE memory_facts DROP COLUMN scope_project_id;
     ALTER TABLE memory_episodes DROP COLUMN project_id;
-    DROP TABLE projects;
+    ALTER TABLE task_messages DROP COLUMN tool_calls_json;
+    DROP TABLE IF EXISTS projects;
+    DROP TABLE IF EXISTS allowance_uses;
+    DROP TABLE IF EXISTS local_connector_status;
   `);
   db.exec(MIGRATIONS[0]!.sql); // recreates the v1 views (everything else is IF NOT EXISTS)
   db.exec("PRAGMA user_version = 1");
@@ -75,7 +78,7 @@ describe("migration v1 → v2", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(2);
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
     expect(migrated.podId).toBe(podId);
     expect(migrated.oplog.count()).toBe(opsBefore);
     expect(migrated.oplog.verifyChain().ok).toBe(true);
