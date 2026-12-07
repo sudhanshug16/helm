@@ -256,9 +256,13 @@ export class ThreadRepository {
     return this.insertThread(input);
   }
 
+  /** Valid AgentId sentinel for task threads created on a pod that has no agents yet. */
+  private static readonly UNASSIGNED_TASK_ROLE_ID = "agt_00000000000000000000000000" as AgentId;
+
   private insertThread(input: CreateThreadInput): Thread {
-    const role = this.roles.require(input.roleId);
     const kind = input.kind ?? "side_chat";
+    const allowUnassigned = kind === "task_thread" && input.roleId === ThreadRepository.UNASSIGNED_TASK_ROLE_ID;
+    const role = allowUnassigned ? undefined : this.roles.require(input.roleId);
     if (input.branchFromMessageId && !input.parentThreadId) throw badRequest("branchFromMessageId requires parentThreadId");
     if (input.taskId && !this.ctx.db.get("SELECT 1 FROM tasks WHERE id = ?", input.taskId)) {
       throw notFound("task", input.taskId);
@@ -268,10 +272,10 @@ export class ThreadRepository {
       const id = newId("thread");
       const now = nowOf(this.ctx);
       const autoArchive =
-        input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && role.autoArchiveSideChats);
+        input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && Boolean(role?.autoArchiveSideChats));
       this.ctx.oplog.commit("threads", id, "upsert", {
         id,
-        role_id: role.id,
+        role_id: role?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
         task_id: input.taskId ?? null,
         title: input.title ?? "",
         kind,
@@ -424,10 +428,9 @@ export class ThreadRepository {
       (task.assigned_role_id ? this.roles.get(task.assigned_role_id) : undefined) ??
       this.roles.getBySlug("orchestrator") ??
       this.roles.list()[0];
-    if (!role) throw badRequest("no agent role available to own the task thread");
     return this.ctx.db.tx(() => {
       const thread = this.insertThread({
-        roleId: role.id,
+        roleId: role?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
         kind: "task_thread",
         taskId,
         title: `T-${task.key_num}: ${task.title}`,

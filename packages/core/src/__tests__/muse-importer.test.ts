@@ -141,7 +141,7 @@ describe("markdown parsing", () => {
 
 describe("Muse bundle import", () => {
   test("imports tasks, breadcrumbs, core docs, skills and memory notes into all tiers — idempotently", () => {
-    const core = makeCore();
+    const core = makeCore({ seedDefaults: true });
     const root = exportDir();
     const first = importMuseBundleFromDir(core, root);
 
@@ -228,7 +228,7 @@ describe("Muse bundle import", () => {
   });
 
   test("structured JSON bundle with a .sqlite board; imported work replicates to a new pod", () => {
-    const core = makeCore();
+    const core = makeCore({ seedDefaults: true });
     const root = mkdtempSync(join(tmpdir(), "muse-sqlite-"));
     dirs.push(root);
     const db = new Database(join(root, "board.sqlite"));
