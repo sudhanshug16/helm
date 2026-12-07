@@ -33,17 +33,7 @@ const system = <I extends z.ZodType, O extends z.ZodType>(
  * command queue, mesh and cron control. Same envelope as protocol methods.
  */
 export const DaemonMethods = {
-  "run.dispatch": m(
-    z.object({
-      agent: z.string().optional(),
-      threadId: z.string().optional(),
-      taskId: z.string().optional(),
-      content: z.string().optional(),
-      title: z.string().optional(),
-    }),
-    "Start an agent run: post `content` to a thread (or the agent's main chat / a new task side chat) and wake it.",
-    (p, d) => d.runtime.dispatch(p),
-  ),
+  "run.dispatch": system(DaemonSystemMethods["run.dispatch"], (p, d) => d.runtime.dispatch(p)),
   "runs.get": m(z.object({ runId: z.string() }), "Fetch one run.", (p, d) => {
     const run = d.core.runs.get(p.runId);
     if (!run) throw new HelmError("not_found", `run not found: ${p.runId}`);
@@ -103,18 +93,18 @@ export const DaemonMethods = {
     d.extHub.revoke(p.tabId, p.reason);
     return { ok: true };
   }),
-  "browser.stop_all": m(z.object({ reason: z.string().optional() }).default({}), "Emergency stop: revoke all delegations.", (p, d) => {
+  "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], (p, d) => {
     d.extHub.stopAll(p.reason);
-    return { ok: true };
+    return { ok: true as const };
   }),
-  "browser.pairing": m(Empty, "Chrome companion pairing token and endpoint (owner only).", (_p, d) => ({
+  "browser.pairing": system(DaemonSystemMethods["browser.pairing"], (_p, d) => ({
     token: d.config.chromeToken,
     endpoint: `${d.url.replace(/^http/, "ws")}/ws/chrome-ext`,
   })),
 
   "mcp.servers.list": system(DaemonSystemMethods["mcp.servers.list"], (_p, d) => ({ servers: d.mcpClients.list() })),
   "mcp.servers.register": system(DaemonSystemMethods["mcp.servers.register"], (p, d) => ({ server: d.mcpClients.register(p) })),
-  "mcp.servers.remove": m(z.object({ id: z.string() }), "Remove an MCP server.", (p, d) => ({ ok: d.mcpClients.remove(p.id) })),
+  "mcp.servers.remove": system(DaemonSystemMethods["mcp.servers.remove"], (p, d) => ({ ok: d.mcpClients.remove(p.id) })),
   "mcp.tools.list": m(z.object({ server: z.string(), refresh: z.boolean().default(false) }), "Discover an MCP server's tools.", async (p, d) => ({
     tools: await d.mcpClients.discoverTools(p.server, { refresh: p.refresh }),
   })),
@@ -181,11 +171,16 @@ export const DaemonMethods = {
     fired: await d.cron.tick(p.at ? new Date(p.at) : undefined),
   })),
 
-  "secrets.set": m(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), "Store a local secret (referenced as secret:<name>).", (p, d) => {
+  "secrets.set": system(DaemonSystemMethods["secrets.set"], (p, d) => {
     d.secrets.set(p.name, p.value);
     return { ref: `secret:${p.name}` };
   }),
-  "secrets.list": m(Empty, "Names of local secrets (never values).", (_p, d) => ({ names: d.secrets.names() })),
+  "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names() })),
+  "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {
+    const existed = d.secrets.names().includes(p.name);
+    if (existed) d.secrets.delete(p.name);
+    return { deleted: existed };
+  }),
 } satisfies Record<string, DaemonMethod<any>>;
 
 export type DaemonMethodName = keyof typeof DaemonMethods;

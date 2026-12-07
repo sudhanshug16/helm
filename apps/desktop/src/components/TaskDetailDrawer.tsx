@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitCommitHorizontal, GitPullRequest,
+  Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest,
   MessageSquare, Pencil, Plus, Rocket, ShieldCheck, X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import {
   canTransitionTask, isPRReadyToShip, TaskDomain, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput,
 } from "@helm/protocol";
-import { dateTime, shortTime, taskStatuses, textLabel } from "../lib/presentation";
+import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
+import { ActiveRunBar } from "./ActiveRunBar";
 import { DecisionCard } from "./DecisionCard";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
-import { ThreadMessages, useThreadRead } from "./ThreadMessages";
+import { selectStreamSignal, ThreadMessages, useThreadRead } from "./ThreadMessages";
 import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, RoleAvatar, Segmented, Spinner, useAction, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
@@ -31,27 +33,68 @@ function Gate({ icon: Icon, label, tone, value }: { icon: typeof Circle; label: 
   </div>;
 }
 
+/** ISO timestamp → `<input type="datetime-local">` value in local time. */
+export function toLocalInput(iso?: string) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Editable label chips: × removes, Enter in the field adds. */
+function LabelEditor({ labels, disabled, onChange }: { labels: string[]; disabled: boolean; onChange: (labels: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const add = () => {
+    const label = draft.trim();
+    if (label && !labels.includes(label)) onChange([...labels, label]);
+    setDraft("");
+  };
+  return <span className="flex flex-wrap items-center gap-1 py-1">
+    {labels.map((label) => <span key={label} className="pill gap-0.5 pr-0.5">{label}
+      <button type="button" className="grid size-4 place-items-center rounded hover:bg-hover hover:text-fg" aria-label={`Remove label ${label}`} disabled={disabled}
+        onClick={() => onChange(labels.filter((item) => item !== label))}><X size={10} /></button></span>)}
+    <input className="h-5 min-w-[64px] flex-1 bg-transparent px-0.5 text-xs text-fg outline-none placeholder:text-fg-3" value={draft} disabled={disabled}
+      aria-label="Add label" placeholder={labels.length ? "+ label" : "Add label"} maxLength={40}
+      onChange={(e) => setDraft(e.target.value)} onBlur={() => { if (draft.trim()) add(); }}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); add(); } else if (e.key === "Escape" && draft) { e.stopPropagation(); setDraft(""); } }} />
+  </span>;
+}
+
 export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, canNext }: {
   id: Task["id"]; initial?: Task; onClose: () => void; onNavigate: (direction: number) => void; canPrev: boolean; canNext: boolean;
 }) {
-  const state = useHelmStore();
-  const { call, roles, loadTask, sendTaskMessage } = state;
-  const current = state.tasks.find((item) => item.id === id) ?? state.history.shipped?.find((item) => item.id === id)
-    ?? state.history.archived?.find((item) => item.id === id);
+  const { call, roles, loadTask, sendTaskMessage, getCounts, openThread, current, thread, storedCrumbs } = useHelmStore(useShallow((state) => ({
+    call: state.call, roles: state.roles, loadTask: state.loadTask, sendTaskMessage: state.sendTaskMessage, getCounts: state.getCounts, openThread: state.openThread,
+    current: state.tasks.find((item) => item.id === id) ?? state.history.shipped?.find((item) => item.id === id) ?? state.history.archived?.find((item) => item.id === id),
+    thread: state.threads.find((item) => item.taskId === id && item.kind === "task_thread"),
+    storedCrumbs: state.breadcrumbs[id],
+  })));
+  const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
+  // Pending decisions render inline above the composer (ActiveRunBar); this section keeps the resolved history.
+  const resolvedDecisions = useHelmStore(useShallow((state) => state.decisions.filter((item) => item.taskId === id && item.status !== "pending")));
   const [detail, setDetail] = useState<Task | undefined>(initial);
   const task = current ?? detail;
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<"title" | "description">();
   const [draft, setDraft] = useState("");
   const [pane, setPane] = useState<"thread" | "activity">("thread");
+  const scroller = useRef<HTMLDivElement>(null);
+  /** Follow new replies to the bottom (set when the owner sends, cleared when they scroll away). */
+  const follow = useRef(false);
   const action = useAction();
   const actions = useRef({ onNavigate, canPrev, canNext });
   actions.current = { onNavigate, canPrev, canNext };
   const dialog = useRef<HTMLDialogElement>(null);
   const focus = useRef<HTMLElement | null>(null);
-  const thread = state.threads.find((item) => item.taskId === id && item.kind === "task_thread");
   const threadId = task?.threadId ?? thread?.id;
   useThreadRead(threadId);
+  const messageCount = useHelmStore((state) => threadId ? state.messages[threadId]?.length ?? 0 : 0);
+  const streamed = useHelmStore(selectStreamSignal(threadId));
+  useEffect(() => {
+    const node = scroller.current;
+    if (pane === "thread" && follow.current && node) node.scrollTop = node.scrollHeight;
+  }, [pane, messageCount, streamed]);
 
   useEffect(() => {
     focus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -94,7 +137,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       };
     });
     void loadTask(id).catch(() => {});
-    if (patch.status) void state.getCounts().catch(() => {});
+    if (patch.status) void getCounts().catch(() => {});
   };
   const startEdit = (field: "title" | "description") => { if (task) { setDraft(field === "title" ? task.title : task.description); setEditing(field); } };
   const saveEdit = () => void action.run(async () => {
@@ -106,10 +149,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   });
 
   const owner = roles.find((role) => role.id === task?.ownerRoleId);
-  const crumbs = [...(state.breadcrumbs[id] ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-  const decisions = state.decisions.filter((item) => item.taskId === id)
-    .sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending") || b.createdAt.localeCompare(a.createdAt));
-  const messageCount = threadId ? state.messages[threadId]?.length ?? 0 : 0;
+  const crumbs = [...(storedCrumbs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  const decisions = [...resolvedDecisions].sort((a, b) => (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt));
   const pr = task?.pr;
 
   return <dialog ref={dialog} aria-label={task?.title ?? "Task detail"}
@@ -130,7 +171,10 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     {!task ? <div className="grid flex-1 place-items-center">{error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}</div>
       : <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onScroll={(event) => {
+            const node = event.currentTarget;
+            follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 120;
+          }}>
             <div className="mx-auto flex max-w-[720px] flex-col gap-7 px-8 pt-7 pb-8">
               <div>
                 {editing === "title"
@@ -147,7 +191,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                   <textarea autoFocus className="field min-h-[160px] font-mono text-sm" value={draft} onChange={(e) => setDraft(e.target.value)}
                     aria-label="Markdown description" placeholder="Add context in Markdown…"
                     onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit(); }} />
-                  <div className="flex items-center gap-2"><span className="text-2xs text-fg-3"><Kbd>⌘↵</Kbd> save · <Kbd>Esc</Kbd> cancel</span>
+                  <div className="flex items-center gap-2"><span className="text-2xs text-fg-3"><Kbd>{modKey}↵</Kbd> save · <Kbd>Esc</Kbd> cancel</span>
                     <button className="btn btn-ghost ml-auto" onClick={() => setEditing(undefined)}>Cancel</button>
                     <button className="btn btn-primary" disabled={action.busy} onClick={saveEdit}>Save</button></div>
                 </div> : task.description
@@ -157,7 +201,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
               </section>
 
               {decisions.length > 0 && <section className="flex flex-col gap-3">
-                <h2 className="section-title">Decisions</h2>
+                <h2 className="section-title">Resolved decisions</h2>
                 {decisions.map((item) => <DecisionCard decision={item} key={item.id} compact />)}
               </section>}
 
@@ -187,8 +231,14 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
           </div>
           <div className="shrink-0 px-8 pb-5">
             <div className="mx-auto max-w-[720px]">
+              <ActiveRunBar threadId={threadId} taskId={id} />
               <Composer placeholder={thread?.status === "archived" ? "Thread archived" : `Reply to ${owner?.name ?? "the agent"} — Enter wakes it…`}
-                disabled={thread?.status === "archived"} send={(text) => sendTaskMessage(task, text)} />
+                disabled={thread?.status === "archived"} send={async (text) => {
+                  // Replies land in the thread: show it and follow the streaming answer.
+                  setPane("thread");
+                  follow.current = true;
+                  await sendTaskMessage(task, text);
+                }} />
             </div>
           </div>
         </div>
@@ -213,11 +263,38 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
               onChange={(e) => void action.run(() => update({ domain: TaskDomain.parse(e.target.value) }))}>
               {TaskDomain.options.map((domain) => <option key={domain} value={domain}>{textLabel(domain)}</option>)}
             </select></PropRow>
-            <PropRow label="Role"><span className="flex items-center gap-2 px-0.5">{owner ? <><RoleAvatar slug={owner.slug} size="sm" />{owner.name}</> : <span className="text-fg-3">Unassigned</span>}</span></PropRow>
-            {task.dueAt && <PropRow label="SLA"><span className="px-0.5 tnum">{dateTime(task.dueAt)}</span></PropRow>}
+            <PropRow label="Owner"><div className="relative flex items-center">
+              {owner && <span className="pointer-events-none absolute left-1.5"><RoleAvatar slug={owner.slug} size="sm" /></span>}
+              <select className={cx("field h-7 text-sm", owner && "pl-7")} aria-label="Owner role" value={task.ownerRoleId ?? ""} disabled={action.busy}
+                onChange={(e) => void action.run(() => update({ ownerRoleId: (e.target.value || null) as TaskUpdateInput["ownerRoleId"] }))}>
+                <option value="">Unassigned</option>
+                {roles.map((role) => <option key={role.id} value={role.id}>{role.name}</option>)}
+              </select></div></PropRow>
+            <PropRow label="Due"><div className="flex items-center gap-1">
+              <input key={task.dueAt ?? "none"} type="datetime-local" className="field h-7 min-w-0 flex-1 text-xs tnum" aria-label="Due date" defaultValue={toLocalInput(task.dueAt)}
+                disabled={action.busy} onBlur={(e) => {
+                  const value = e.currentTarget.value;
+                  const next = value ? new Date(value).toISOString() : null;
+                  if (next !== (task.dueAt ?? null) && (!value || !Number.isNaN(new Date(value).getTime()))) void action.run(() => update({ dueAt: next }));
+                }} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />
+              {task.dueAt && <button type="button" className="icon-btn size-6" aria-label="Clear due date" title="Clear due date" disabled={action.busy}
+                onClick={() => void action.run(() => update({ dueAt: null }))}><X size={12} /></button>}
+            </div></PropRow>
+            <PropRow label="Labels"><LabelEditor labels={task.labels} disabled={action.busy} onChange={(labels) => void action.run(() => update({ labels }))} /></PropRow>
             <PropRow label="Updated"><span className="px-0.5 text-fg-2 tnum">{dateTime(task.updatedAt)}</span></PropRow>
-            {task.labels.length > 0 && <PropRow label="Labels"><span className="flex flex-wrap gap-1 py-1">{task.labels.map((label) => <Pill key={label}>{label}</Pill>)}</span></PropRow>}
           </section>
+
+          {sideChats.length > 0 && <section className="flex flex-col">
+            <h2 className="section-title mb-2">Side chats</h2>
+            {[...sideChats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((chat) => <button key={chat.id} type="button" onClick={() => openThread(chat.id)}
+              className="group flex items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover">
+              {chat.parentThreadId ? <GitBranch size={13} className="shrink-0 text-fg-3" /> : <MessageSquare size={13} className="shrink-0 text-fg-3" />}
+              <span className="min-w-0 flex-1"><span className="block truncate text-sm text-fg">{chat.title || "Untitled side chat"}</span>
+                <span className="block text-2xs text-fg-3 tnum">{roles.find((role) => role.id === chat.roleId)?.name ?? "Agent"} · {age(chat.updatedAt)}{chat.status === "archived" ? " · archived" : ""}</span></span>
+              {chat.unreadCount > 0 && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread" />}
+              <ArrowUpRight size={12} className="shrink-0 text-fg-3 opacity-0 group-hover:opacity-100" />
+            </button>)}
+          </section>}
 
           <section className="flex flex-col">
             <h2 className="section-title mb-2">Pull request & gates</h2>

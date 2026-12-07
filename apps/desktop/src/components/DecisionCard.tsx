@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowUpRight, Check, ChevronDown, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, Check, ChevronDown, MessageSquare, ShieldCheck, StickyNote, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import type { DecisionRequest, DecisionResolution, RiskClass } from "@helm/protocol";
 import { dateTime, isEditing, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
@@ -19,20 +20,26 @@ export function RiskPill({ risk }: { risk: RiskClass }) {
  * shortcuts; inside the task inspector it renders compact without shortcuts.
  */
 export function DecisionCard({ decision, compact = false, shortcuts = false }: { decision: DecisionRequest; compact?: boolean; shortcuts?: boolean }) {
-  const { call, roles, tasks, openTask } = useHelmStore();
-  const role = roles.find((item) => item.id === decision.roleId);
-  const task = tasks.find((item) => item.id === decision.taskId);
+  const { call, role, task, openTask, openThread } = useHelmStore(useShallow((state) => ({
+    call: state.call, openTask: state.openTask, openThread: state.openThread,
+    role: state.roles.find((item) => item.id === decision.roleId),
+    task: decision.taskId ? state.tasks.find((item) => item.id === decision.taskId) : undefined,
+  })));
   const [allowance, setAllowance] = useState(false);
+  const [note, setNote] = useState("");
+  const [noting, setNoting] = useState(!compact);
   const [preview, setPreview] = useState(!compact);
   const action = useAction();
   const pending = decision.status === "pending";
   const resolve = (resolution: DecisionResolution) => void action.run(async () => {
-    const result = await call("decisions.resolve", { id: decision.id, resolution });
+    const trimmed = note.trim();
+    const result = await call("decisions.resolve", { id: decision.id, resolution: trimmed ? { ...resolution, note: trimmed } : resolution });
     useHelmStore.setState((state) => ({
       decisions: upsert(state.decisions, result.decision),
       allowances: result.allowance ? upsert(state.allowances, result.allowance) : state.allowances,
     }));
     setAllowance(false);
+    setNote("");
     useHelmStore.getState().notify(`Decision ${textLabel(result.decision.status).toLowerCase()}`);
   });
   useEffect(() => {
@@ -66,6 +73,8 @@ export function DecisionCard({ decision, compact = false, shortcuts = false }: {
           <span className="text-fg-3"> · {textLabel(decision.requesterType)}{role ? ` · ${role.name}` : ""}</span></div>
         {!compact && decision.taskId && <button className="btn btn-ghost h-6 px-2 font-mono text-xs" onClick={() => openTask(decision.taskId)}>
           {task?.key ?? "Open task"} <ArrowUpRight size={12} /></button>}
+        {!compact && decision.threadId && <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => openThread(decision.threadId!)}>
+          <MessageSquare size={12} /> Open thread</button>}
       </div>
 
       <dl className="overflow-hidden rounded-lg border border-line bg-canvas font-mono text-xs">
@@ -81,6 +90,9 @@ export function DecisionCard({ decision, compact = false, shortcuts = false }: {
       </div>}
 
       {pending && <div className="flex flex-col gap-3">
+        {noting && <label className="label">Note <span className="font-normal text-fg-3">(optional, shared with the agent)</span>
+          <input className="field text-sm" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500}
+            placeholder={compact ? "Why, or what to do instead" : "Add context for the agent — e.g. why, or what to do instead"} /></label>}
         <div className="flex flex-wrap items-center gap-2">
           <button className={cx("btn btn-primary", !compact && "btn-lg")} disabled={action.busy} onClick={() => resolve({ kind: "approve_once" })}>
             <Check size={14} strokeWidth={2.2} /> Approve once {shortcuts && <Kbd>A</Kbd>}</button>
@@ -88,6 +100,7 @@ export function DecisionCard({ decision, compact = false, shortcuts = false }: {
             Create allowance {shortcuts && <Kbd>L</Kbd>}<ChevronDown size={13} className={cx("transition-transform", allowance && "rotate-180")} /></button>
           <button className={cx("btn btn-danger", !compact && "btn-lg")} disabled={action.busy} onClick={() => resolve({ kind: "deny" })}>
             <X size={14} /> Deny {shortcuts && <Kbd>D</Kbd>}</button>
+          {!noting && <button type="button" className="btn btn-ghost h-7 px-2 text-xs text-fg-3" onClick={() => setNoting(true)}><StickyNote size={12} /> Note</button>}
         </div>
         {allowance && <form className="flex flex-col gap-3 rounded-xl border border-line-2 bg-raised p-4 shadow-pop animate-pop-in" onSubmit={(event) => {
           event.preventDefault();

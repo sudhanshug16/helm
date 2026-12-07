@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Cpu, KeyRound, RefreshCw, Terminal } from "lucide-react";
+import { Check, Cpu, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, X } from "lucide-react";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
-  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, ReasoningEffort, TaskDomain,
-  type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig,
+  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, ReasoningEffort, RiskClass, TaskDomain,
+  type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig, type PolicyVerdict,
 } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
 import { cx, Modal, Segmented, Spinner, useAction, type Tone } from "./ui";
 import { textLabel } from "../lib/presentation";
+import { joinArgs, splitArgs } from "../lib/shell-args";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 export const providerLabels: Record<ModelProvider, string> = {
@@ -33,9 +35,73 @@ export function harnessStatus(agent?: AcpAgentInfo): { tone: Tone; text: string 
   return { tone: "quiet", text: "Not installed" };
 }
 
+/** Tools a blank agent starts with: the Helm work graph and memory, nothing outward-facing. */
+export const BLANK_AGENT_TOOLS = ["helm.*", "memory.*"] as const;
+/** One-click tool families offered in the agent form. */
+export const TOOL_PRESETS = ["helm.*", "memory.*", "browser.*", "shell.*", "github.*", "slack.*"] as const;
+
+type Verdicts = Record<RiskClass, PolicyVerdict>;
+export const POLICY_PRESETS = {
+  standard: { label: "Standard", defaults: { ...DEFAULT_RISK_VERDICTS } as Verdicts },
+  strict: { label: "Strict", defaults: {
+    read: "allow", low_write: "needs_approval", external_comms: "needs_approval", code_merge: "needs_approval",
+    ux_change: "needs_approval", payments_auth_secrets: "deny", device_private: "needs_approval",
+  } as Verdicts },
+  autonomous: { label: "Autonomous", defaults: {
+    read: "allow", low_write: "allow", external_comms: "allow", code_merge: "needs_approval",
+    ux_change: "allow", payments_auth_secrets: "deny", device_private: "needs_approval",
+  } as Verdicts },
+} as const;
+export type PolicyPreset = keyof typeof POLICY_PRESETS;
+
+/** Which preset a profile's risk defaults match, or `custom`. */
+export function policyPresetOf(defaults: Partial<Verdicts>): PolicyPreset | "custom" {
+  return (Object.keys(POLICY_PRESETS) as PolicyPreset[])
+    .find((key) => RiskClass.options.every((risk) => POLICY_PRESETS[key].defaults[risk] === defaults[risk])) ?? "custom";
+}
+
+/** "Asks: external comms, code merge · Denies: payments auth secrets". */
+export function policySummary(defaults: Partial<Verdicts>) {
+  const of = (verdict: PolicyVerdict) => RiskClass.options.filter((risk) => defaults[risk] === verdict).map((risk) => textLabel(risk).toLowerCase());
+  const asks = of("needs_approval");
+  const denies = of("deny");
+  return [asks.length ? `Asks: ${asks.join(", ")}` : "Never asks", denies.length ? `Denies: ${denies.join(", ")}` : undefined].filter(Boolean).join(" · ");
+}
+
+/** Allowed-tools chips: preset families plus custom glob patterns. */
+function ToolPatterns({ value, onChange }: { value: string[]; onChange: (value: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const custom = value.filter((item) => !(TOOL_PRESETS as readonly string[]).includes(item));
+  const add = () => {
+    const pattern = draft.trim();
+    if (!pattern || /\s/.test(pattern)) return;
+    if (!value.includes(pattern)) onChange([...value, pattern]);
+    setDraft("");
+  };
+  return <div className="flex flex-col gap-2">
+    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Allowed tool families">
+      {TOOL_PRESETS.map((pattern) => {
+        const on = value.includes(pattern);
+        return <button key={pattern} type="button" aria-pressed={on} onClick={() => onChange(on ? value.filter((item) => item !== pattern) : [...value, pattern])}
+          className={cx("btn h-6 gap-1 rounded-full px-2.5 font-mono text-xs", on ? "border-line-2 bg-active text-fg" : "text-fg-3")}>
+          {on && <Check size={10} />}{pattern}</button>;
+      })}
+      {custom.map((pattern) => <span key={pattern} className="pill h-6 gap-1 rounded-full pr-1 font-mono">{pattern}
+        <button type="button" className="grid size-4 place-items-center rounded-full hover:bg-hover" aria-label={`Remove ${pattern}`}
+          onClick={() => onChange(value.filter((item) => item !== pattern))}><X size={10} /></button></span>)}
+    </div>
+    <div className="flex gap-2">
+      <input className="field h-7 flex-1 font-mono text-xs" value={draft} aria-label="Custom tool pattern" placeholder="Custom pattern, e.g. linear.* or mcp.notion.search"
+        onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} />
+      <button type="button" className="btn h-7 px-2 text-xs" disabled={!draft.trim() || /\s/.test(draft.trim())} onClick={add}><Plus size={11} /> Add</button>
+    </div>
+    {!value.length && <p className="text-2xs text-warn">No tools — this agent can only reply in chat.</p>}
+  </div>;
+}
+
 /** Harnesses detected on the connected pod (`acp.discover`). */
 export function useAcpHarnesses() {
-  const { mode, callSystem } = useHelmStore();
+  const { mode, callSystem } = useHelmStore(useShallow((state) => ({ mode: state.mode, callSystem: state.callSystem })));
   const [agents, setAgents] = useState<AcpAgentInfo[]>();
   const [error, setError] = useState<string>();
   const load = useCallback(async (refresh = false, signal?: AbortSignal) => {
@@ -77,6 +143,17 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
   const rescan = useAction();
   const action = useAction();
   const call = useHelmStore((state) => state.call);
+  const mcpServers = useHelmStore((state) => state.mcpServers);
+  const [tools, setTools] = useState<string[]>(() => role ? role.allowedTools : [...BLANK_AGENT_TOOLS]);
+  const [mcp, setMcp] = useState<string[]>(() => role?.allowedMcpServers ?? []);
+  const [policy, setPolicy] = useState<PolicyPreset | "custom">(() => policyPresetOf(role?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS));
+  useEffect(() => { void useHelmStore.getState().loadMcpServers().catch(() => {}); }, []);
+  const choosePack = (item?: AgentRoleTemplate) => {
+    setPack(item);
+    setTools(item ? item.allowedTools : [...BLANK_AGENT_TOOLS]);
+    setMcp(item?.allowedMcpServers ?? []);
+    setPolicy(policyPresetOf(item?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS));
+  };
   const starter = role ?? pack;
   const current = starter?.modelConfig;
   const installed = agents?.find((item) => item.installed);
@@ -90,7 +167,8 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
   const spec = preset === "custom" ? undefined : ACP_PRESETS[preset];
   const detected = agents?.find((item) => item.preset === preset);
 
-  const apiConfig = current?.provider !== "acp" && (!pack || current?.provider === provider) ? current : undefined;
+  // Only prefill API fields for the provider they were saved under; switching provider starts clean.
+  const apiConfig = current && current.provider !== "acp" && current.provider === provider ? current : undefined;
   const starterKey = pack?.slug ?? "blank";
   const setPreset = (value: AcpPreset) => {
     setPresetChoice(value);
@@ -107,21 +185,23 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
       const modelConfig: ModelConfig = acp
         ? {
           provider: "acp", model: get("model") || ACP_DEFAULT_MODEL, effort, acpPreset: preset,
-          acpCommand: get("acpCommand") || undefined, acpArgs: args ? args.split(/\s+/) : undefined, acpCwd: get("acpCwd") || undefined,
+          acpCommand: get("acpCommand") || undefined, acpArgs: args ? splitArgs(args) : undefined, acpCwd: get("acpCwd") || undefined,
         }
         : {
           provider, model: get("model"), baseUrl: get("baseUrl") || undefined, effort, apiKeyEnvOrRef: get("credential") || undefined,
           temperature: apiConfig?.temperature, maxTokens: apiConfig?.maxTokens,
         };
-      const base: Pick<AgentRoleTemplate, "allowedTools" | "policyProfile"> = starter
-        ? { allowedTools: starter.allowedTools, policyProfile: starter.policyProfile }
-        : { allowedTools: [], policyProfile: { name: get("slug"), defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] } };
+      const defaults = policy === "custom" ? { ...(starter?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS) } : { ...POLICY_PRESETS[policy].defaults };
+      const base: Pick<AgentRoleTemplate, "allowedTools" | "policyProfile"> = {
+        allowedTools: tools,
+        policyProfile: { name: starter?.policyProfile.name ?? get("slug"), defaults, rules: starter?.policyProfile.rules ?? [] },
+      };
       const template: AgentRoleTemplate = {
         name: get("name"), slug: get("slug"), description: get("description"),
         kind: AgentKind.parse(get("kind")), defaultDomain: TaskDomain.parse(get("domain")), systemInstructions: get("instructions"),
         modelConfig,
         ...(acp ? withAcpDefaults(base) : base),
-        allowedMcpServers: starter?.allowedMcpServers ?? [], autoArchiveSideChats: starter?.autoArchiveSideChats ?? true, isDefaultPack: starter?.isDefaultPack ?? false,
+        allowedMcpServers: mcp, autoArchiveSideChats: starter?.autoArchiveSideChats ?? true, isDefaultPack: starter?.isDefaultPack ?? false,
       };
       void action.run(async () => {
         const result = await call("agents.upsert", { id: role?.id, role: template });
@@ -139,7 +219,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         <p className="section-title">Role Pack templates</p>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Role Pack templates">
           {[undefined, ...DEFAULT_ROLE_PACKS].map((item) => <button key={item?.slug ?? "blank"} type="button"
-            aria-pressed={pack === item} onClick={() => setPack(item)}
+            aria-pressed={pack === item} onClick={() => choosePack(item)}
             className={cx("btn h-7 rounded-full px-3 text-xs", pack === item ? "border-line-2 bg-active text-fg" : "text-fg-2")}>
             {item?.name ?? "Blank"}
           </button>)}
@@ -192,19 +272,49 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
             <label className="label">Command<input className="field font-mono text-sm" key={`cmd-${preset}`} name="acpCommand" required={preset === "custom"}
               defaultValue={current?.acpPreset === preset ? current?.acpCommand : undefined} placeholder={detected?.path ?? spec?.command ?? "/path/to/acp-agent"} /></label>
             <label className="label">Arguments<input className="field font-mono text-sm" key={`args-${preset}`} name="acpArgs"
-              defaultValue={current?.acpPreset === preset ? current?.acpArgs?.join(" ") : undefined} placeholder={spec?.args.join(" ") || "none"} /></label>
+              defaultValue={current?.acpPreset === preset && current?.acpArgs ? joinArgs(current.acpArgs) : undefined} placeholder={spec?.args.length ? joinArgs(spec.args) : "none"}
+              title={'Quote arguments with spaces, e.g. --cwd "/Users/me/My Project"'} /></label>
             <label className="label">Working directory<input className="field font-mono text-sm" name="acpCwd" defaultValue={current?.acpCwd} placeholder="Daemon working directory" /></label>
             <label className="label">Model override<input className="field" name="model" defaultValue={current?.provider === "acp" && current.model !== ACP_DEFAULT_MODEL ? current.model : undefined} placeholder="Harness default" /></label>
           </div>
         </> : <div className="grid grid-cols-2 gap-3" onChange={() => setRuntime("api")}>
           <label className="label">Provider<select className="field" value={provider} onChange={(e) => setProvider(ModelProvider.parse(e.target.value))}>
             {apiProviders.map((item) => <option key={item} value={item}>{providerLabels[item]}</option>)}</select></label>
-          <label className="label">Model<input key={pack && provider} className="field font-mono text-sm" name="model" required defaultValue={apiConfig?.model} placeholder="model-id" /></label>
-          <label className="label">Base URL<input key={pack && provider} className="field font-mono text-sm" name="baseUrl" type="url" defaultValue={apiConfig?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
-          <label className="label">Credential reference<input key={pack && provider} className="field font-mono text-sm" name="credential" defaultValue={apiConfig?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
+          <label className="label">Model<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="model" required defaultValue={apiConfig?.model} placeholder="model-id" /></label>
+          <label className="label">Base URL<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="baseUrl" type="url" defaultValue={apiConfig?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
+          <label className="label">Credential reference<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="credential" defaultValue={apiConfig?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
         </div>}
         <label className="label w-1/2 pr-1.5">Reasoning effort<select className="field" name="effort" defaultValue={current?.effort ?? ""}><option value="">Default</option>
           {ReasoningEffort.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
+      </section>
+
+      <section className="flex flex-col gap-4 rounded-xl border border-line bg-field p-4">
+        <div className="flex flex-col gap-2">
+          <p className="text-sm font-medium">Allowed tools</p>
+          <ToolPatterns value={tools} onChange={setTools} />
+        </div>
+        <div className="flex flex-col gap-2">
+          <p className="text-sm font-medium">MCP servers</p>
+          {mcpServers.length ? <div className="flex flex-wrap gap-x-4 gap-y-1.5" role="group" aria-label="Allowed MCP servers">
+            {mcpServers.map((server) => <label key={server.id} className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="size-3.5 accent-[var(--c-fg-2)]" checked={mcp.includes(server.id)}
+                onChange={(e) => setMcp(e.target.checked ? [...mcp, server.id] : mcp.filter((id) => id !== server.id))} />
+              <span>{server.name || server.id}</span>{!server.enabled && <span className="text-2xs text-fg-3">disabled</span>}
+            </label>)}
+            {mcp.filter((id) => !mcpServers.some((server) => server.id === id)).map((id) => <label key={id} className="flex items-center gap-2 text-sm text-fg-3">
+              <input type="checkbox" className="size-3.5" checked onChange={() => setMcp(mcp.filter((item) => item !== id))} /><span className="font-mono">{id}</span> (not registered)
+            </label>)}
+          </div> : <p className="text-xs text-fg-3">No MCP servers registered on this pod. Register one in System → MCP servers.</p>}
+        </div>
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-3"><p className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck size={13} className="text-fg-3" /> Policy profile</p>
+            <Segmented label="Policy profile" size="sm" value={policy} onChange={setPolicy} options={[
+              ...(Object.keys(POLICY_PRESETS) as PolicyPreset[]).map((key) => ({ value: key as PolicyPreset | "custom", label: POLICY_PRESETS[key].label })),
+              ...(policy === "custom" ? [{ value: "custom" as const, label: "Custom" }] : []),
+            ]} /></div>
+          <p className="text-xs text-fg-3">{policySummary(policy === "custom" ? starter?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS : POLICY_PRESETS[policy].defaults)}
+            {(starter?.policyProfile.rules.length ?? 0) > 0 && ` · ${starter!.policyProfile.rules.length} rules kept`}</p>
+        </div>
       </section>
 
       <label key={`description-${starterKey}`} className="label">Description<input className="field" name="description" defaultValue={starter?.description} placeholder="What this agent owns" /></label>

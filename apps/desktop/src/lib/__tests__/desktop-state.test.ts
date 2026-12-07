@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
-  DaemonSystemMethods, type AgentId, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage,
+  DaemonSystemMethods, type AgentId, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage,
 } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
@@ -80,6 +80,9 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       return { message };
     },
   };
+  const systemHandlers: Partial<Record<DaemonSystemMethod, (params: never) => unknown>> = {
+    "mcp.servers.list": () => ({ servers: [] }),
+  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -92,12 +95,20 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
         if (srv.upgrade(request)) return;
         return new Response("Expected WebSocket upgrade", { status: 426 });
       }
-      const body = (await request.json()) as { id: string; method: string };
+      const body = (await request.json()) as { id: string; method: string; params?: unknown };
       if (body.method === "mesh.sync_status") {
         calls.push(body.method);
         return Response.json(syncStatus
           ? { id: body.id, ok: true, result: DaemonSystemMethods["mesh.sync_status"].output.parse(syncStatus) }
           : { id: body.id, ok: false, error: { code: "not_found", message: "unknown method mesh.sync_status" } });
+      }
+      if (Object.hasOwn(DaemonSystemMethods, body.method)) {
+        calls.push(body.method);
+        const method = body.method as DaemonSystemMethod;
+        const handler = systemHandlers[method];
+        if (!handler) return Response.json({ id: body.id, ok: false, error: { code: "not_found", message: `unknown method ${method}` } });
+        const result = handler(DaemonSystemMethods[method].input.parse(body.params ?? {}) as never);
+        return Response.json({ id: body.id, ok: true, result: DaemonSystemMethods[method].output.parse(result) });
       }
       const { id, method, params } = RpcRequest.parse(body);
       calls.push(method);
@@ -116,7 +127,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     },
   });
   return {
-    origin: server.url.origin, roles, tasks, threads, messages, calls,
+    origin: server.url.origin, roles, tasks, threads, messages, calls, handlers, systemHandlers,
     setOnline(value: boolean) { online = value; },
     setSyncStatus(value: DaemonSystemOutput<"mesh.sync_status">) { syncStatus = value; },
     emit(event: HelmStreamEvent) {

@@ -1,7 +1,7 @@
 import {
   nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
+  type McpServerConfig, type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -32,21 +32,28 @@ interface Snapshot {
   quiet: QuietTimeConfig;
   /** Live op-log sync progress per peer URL (`mesh.sync_status` + `mesh.sync.progress`). */
   syncProgress: Record<string, PeerSyncProgress>;
+  /** MCP servers registered on the pod (`mcp.servers.list`). */
+  mcpServers: McpServerConfig[];
 }
 
 const emptySnapshot = (): Snapshot => ({
   tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
-  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {},
+  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {}, mcpServers: [],
 });
 
 const clearedView = () => ({
   taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
-  history: { shipped: undefined, archived: undefined }, counts: {},
+  messageCursors: {}, history: { shipped: undefined, archived: undefined }, counts: {},
 });
+
+/** Page size for `threads.messages` (newest first). */
+export const MESSAGE_PAGE = 100;
 
 export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
   return items.some(({ id }) => id === item.id) ? items.map((old) => old.id === item.id ? item : old) : [item, ...items];
 }
+
+export type HelmState = HelmStore;
 
 interface HelmStore extends Snapshot {
   origin: string;
@@ -70,6 +77,11 @@ interface HelmStore extends Snapshot {
   notices: string[];
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
+  /**
+   * `nextCursor` for each thread's next older page. A key that is present with
+   * `undefined` means the full history is loaded; a missing key means not loaded yet.
+   */
+  messageCursors: Record<string, string | undefined>;
   streaming: Record<string, { threadId: ThreadId; runId: AgentRun["id"]; text: string }>;
   history: Record<HistoryStatus, Task[] | undefined>;
   counts: Partial<Record<HistoryStatus, number>>;
@@ -92,9 +104,15 @@ interface HelmStore extends Snapshot {
   dismissNotice(): void;
   loadTask(id: TaskId): Promise<void>;
   loadMessages(id: ThreadId): Promise<void>;
+  /** Fetch the next older page of a thread's history (no-op once everything is loaded). */
+  loadOlderMessages(id: ThreadId): Promise<void>;
+  /** Wake a thread's agent again without re-posting a message (e.g. after a failed run). */
+  retryThread(id: ThreadId): Promise<void>;
+  loadMcpServers(): Promise<void>;
   loadHistory(status: HistoryStatus): Promise<void>;
   getCounts(): Promise<void>;
-  quickAdd(title: string): Promise<Task>;
+  /** Create a task; `dispatch: false` files it in Backlog without waking an agent. */
+  quickAdd(title: string, options?: { dispatch?: boolean }): Promise<Task>;
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
 }
 
@@ -135,9 +153,10 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
       allPages((cursor) => call("memory.proposals.list", { cursor, limit: 500 })),
       call("events.list", { limit: 50 }),
       rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem ? rpc.callSystem("mcp.servers.list", {}, signal) : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync] = extras[0];
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, mcp] = extras[0];
   return {
     tasks, roles,
     ...(threads.status === "fulfilled" && { threads: threads.value }),
@@ -152,6 +171,7 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
     ...(proposals.status === "fulfilled" && { proposals: proposals.value }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
     ...(sync.status === "fulfilled" && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
+    ...(mcp.status === "fulfilled" && { mcpServers: mcp.value.servers }),
   };
 }
 
@@ -204,9 +224,16 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "run.started":
     case "run.updated":
       return { runs: upsert(state.runs, event.run) };
-    case "run.finished":
-      return { runs: upsert(state.runs, event.run),
-        streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== event.run.id)) };
+    case "run.finished": {
+      const { run } = event;
+      // Toast once per failure (a replayed frame for an already-failed run stays quiet).
+      const failed = run.status === "failed" && state.runs.find((item) => item.id === run.id)?.status !== "failed";
+      return {
+        runs: upsert(state.runs, run),
+        streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)),
+        ...(failed && { notices: [...state.notices.slice(-2), failedRunNotice(run)] }),
+      };
+    }
     case "decision.requested":
     case "decision.resolved":
       return { decisions: upsert(state.decisions, event.decision) };
@@ -254,6 +281,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }
   };
   let countsGeneration = 0;
+  const loadingOlder = new Set<string>();
   let refreshLive: (() => Promise<void>) | undefined;
   const withLiveClient = async <T>(request: (source: HelmClient) => Promise<T>): Promise<T> => {
     const source = client;
@@ -266,7 +294,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   return {
     ...emptySnapshot(),
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", domain: "hybrid",
-    breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0,
+    breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0,
     navigate: (section) => set({ section, taskId: undefined }),
     setDomain: (domain) => set({ domain }),
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
@@ -392,8 +420,48 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return;
     },
     loadMessages: async (threadId) => {
-      const { items } = await get().call("threads.messages", { threadId, limit: 100 });
-      set((state) => ({ messages: { ...state.messages, [threadId]: (state.messages[threadId] ?? []).reduce(upsert, items) } }));
+      const session = get().session;
+      const { items, nextCursor } = await get().call("threads.messages", { threadId, limit: MESSAGE_PAGE });
+      if (session !== get().session) return;
+      set((state) => ({
+        messages: { ...state.messages, [threadId]: (state.messages[threadId] ?? []).reduce(upsert, items) },
+        // Only the first load sets the cursor: a refresh of the newest page must not rewind paging already done.
+        ...(!Object.hasOwn(state.messageCursors, threadId) && { messageCursors: { ...state.messageCursors, [threadId]: nextCursor } }),
+      }));
+    },
+    loadOlderMessages: async (threadId) => {
+      const { session, messageCursors } = get();
+      const cursor = messageCursors[threadId];
+      if (!cursor || loadingOlder.has(threadId)) return;
+      loadingOlder.add(threadId);
+      try {
+        const { items, nextCursor } = await get().call("threads.messages", { threadId, cursor, limit: MESSAGE_PAGE });
+        if (session !== get().session) return;
+        set((state) => {
+          const known = state.messages[threadId] ?? [];
+          const seen = new Set(known.map((item) => item.id));
+          const older = items.filter((item) => !seen.has(item.id));
+          return {
+            messages: { ...state.messages, [threadId]: [...known, ...older] },
+            messageCursors: { ...state.messageCursors, [threadId]: nextCursor && nextCursor !== cursor ? nextCursor : undefined },
+          };
+        });
+      } finally {
+        loadingOlder.delete(threadId);
+      }
+    },
+    retryThread: async (threadId) => {
+      const { runId } = await get().callSystem("run.dispatch", { threadId });
+      get().notify("Retrying the agent run…");
+      void get().call("runs.list", { threadId, limit: 5 }).then(({ items }) => {
+        const run = items.find((item) => item.id === runId);
+        if (run) set((state) => ({ runs: upsert(state.runs, run) }));
+      }).catch(() => {});
+    },
+    loadMcpServers: async () => {
+      const session = get().session;
+      const { servers } = await get().callSystem("mcp.servers.list", {});
+      if (session === get().session) set({ mcpServers: servers });
     },
     loadHistory: async (status) => {
       const session = get().session;
@@ -419,12 +487,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const [shipped, archived] = await Promise.all([count("shipped"), count("archived")]);
       if (generation === countsGeneration && session === get().session) set({ counts: { shipped, archived } });
     },
-    quickAdd: async (title) => {
+    quickAdd: async (title, { dispatch = true } = {}) => {
       const state = get();
       const defaultSlug = { hybrid: "orchestrator", engineering: "builder", ops: "bizops" }[state.domain];
       const role = state.roles.find((item) => item.slug === defaultSlug) ?? state.roles.find((item) => item.kind === "permanent") ?? state.roles[0];
-      const { task } = await state.call("tasks.create", { title, domain: state.domain, ownerRoleId: role?.id, status: "working" });
+      const { task } = await state.call("tasks.create", { title, domain: state.domain, ownerRoleId: role?.id, status: dispatch ? "working" : "backlog" });
       accept({ type: "task.created", task });
+      if (!dispatch) {
+        get().notify(`${task.key} added to Backlog`);
+        return task;
+      }
       try {
         await get().sendTaskMessage(task, task.title);
         get().notify(`${task.key} created and dispatched`);
@@ -449,6 +521,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
   };
 });
+
+export function failedRunNotice(run: Pick<AgentRun, "error">) {
+  const detail = run.error?.trim();
+  return `Agent run failed: ${detail ? (detail.length > 200 ? `${detail.slice(0, 200)}…` : detail) : "unknown error"}`;
+}
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);

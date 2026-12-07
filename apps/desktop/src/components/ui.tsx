@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, Code2, Headphones, Layers3, LoaderCircle, Orbit, TrendingUp, X, type LucideIcon } from "lucide-react";
-import ReactMarkdown from "react-markdown";
+import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowUp, Code2, Headphones, ImageIcon, Layers3, LoaderCircle, Orbit, TrendingUp, X, type LucideIcon } from "lucide-react";
+import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { roleIcons } from "../lib/presentation";
@@ -119,20 +120,57 @@ export function Modal({ title, description, children, onClose, width = 520, bare
   </dialog>;
 }
 
-export function Markdown({ content, className }: { content: string; className?: string }) {
-  return <div className={cx("markdown", className)}><ReactMarkdown skipHtml components={{
-    a: ({ href, children }) => {
-      const url = href && validWebUrl(href);
-      return url ? <a href={url} target="_blank" rel="noreferrer" onClick={(e) => {
-        if (isTauri()) {
-          e.preventDefault();
-          void openExternal(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
-        }
-      }}>{children}</a> : <span>{children}</span>;
-    },
-    img: ({ alt }) => <span>{alt}</span>,
-  }}>{content}</ReactMarkdown></div>;
+function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
+  return <a href={url} target="_blank" rel="noreferrer" className={className} title={title} onClick={(e) => {
+    if (isTauri()) {
+      e.preventDefault();
+      void openExternal(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
+    }
+  }}>{children}</a>;
 }
+
+/** Inline `data:image/*` URIs render as previews; anything else stays a link (the app CSP never loads remote images). */
+export function safeImageSource(src: unknown): { kind: "inline"; src: string } | { kind: "link"; url: string } | undefined {
+  if (typeof src !== "string") return undefined;
+  if (/^data:image\/(png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(src)) return { kind: "inline", src };
+  const url = validWebUrl(src);
+  return url ? { kind: "link", url } : undefined;
+}
+
+const markdownComponents: Components = {
+  a: ({ href, children }) => {
+    const url = href && validWebUrl(href);
+    return url ? <ExternalLink url={url}>{children}</ExternalLink> : <span>{children}</span>;
+  },
+  img: ({ src, alt }) => {
+    const source = safeImageSource(src);
+    const label = alt?.trim() || "Image";
+    if (source?.kind === "inline") return <img src={source.src} alt={label} loading="lazy" className="markdown-image" />;
+    if (source?.kind === "link") {
+      let host = source.url;
+      try { host = new URL(source.url).host; } catch { /* validWebUrl already parsed it */ }
+      return <ExternalLink url={source.url} className="markdown-image-link" title={source.url}>
+        <ImageIcon size={12} aria-hidden /><span className="truncate">{label}</span><span className="text-fg-3">{host}</span>
+      </ExternalLink>;
+    }
+    return <span>{label}</span>;
+  },
+  input: ({ type, checked }) => type === "checkbox"
+    ? <input type="checkbox" checked={!!checked} readOnly disabled aria-label={checked ? "Done" : "Not done"} className="markdown-check" />
+    : null,
+  table: ({ children }) => <div className="markdown-table"><table>{children}</table></div>,
+};
+const remarkPlugins = [remarkGfm];
+/** Default sanitizing, except an `<img src>` may be an inline raster `data:image/*` (the CSP allows `data:` images). */
+const urlTransform: UrlTransform = (url, key, node) =>
+  key === "src" && node.tagName === "img" && safeImageSource(url)?.kind === "inline" ? url : defaultUrlTransform(url);
+
+/** GitHub-flavored Markdown (tables, task lists, strikethrough, autolinks); raw HTML is never rendered. */
+export const Markdown = memo(function Markdown({ content, className }: { content: string; className?: string }) {
+  return <div className={cx("markdown", className)}>
+    <ReactMarkdown skipHtml remarkPlugins={remarkPlugins} components={markdownComponents} urlTransform={urlTransform}>{content}</ReactMarkdown>
+  </div>;
+});
 
 export function validWebUrl(value: string) {
   try {

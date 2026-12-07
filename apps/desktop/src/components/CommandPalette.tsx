@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Boxes, Brain, CornerDownLeft, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2, SplitSquareHorizontal } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
-import { domains, taskSearch } from "../lib/presentation";
+import { useShallow } from "zustand/react/shallow";
+import { domains, modKey, taskSearch } from "../lib/presentation";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { StatusIcon } from "./TaskGlyphs";
 import { cx, Kbd, Spinner, useAction } from "./ui";
@@ -15,7 +16,10 @@ const sectionItems: { id: Section; label: string; icon: typeof Inbox }[] = [
 ];
 
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
-  const { call, tasks, threads, history, facts, quiet, domain, setDomain, openTask, openThread, openFact, navigate } = useHelmStore();
+  const { call, tasks, threads, history, facts, quiet, domain, setDomain, openTask, openThread, openFact, navigate } = useHelmStore(useShallow((state) => ({
+    call: state.call, tasks: state.tasks, threads: state.threads, history: state.history, facts: state.facts, quiet: state.quiet, domain: state.domain,
+    setDomain: state.setDomain, openTask: state.openTask, openThread: state.openThread, openFact: state.openFact, navigate: state.navigate,
+  })));
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const [remoteTasks, setRemoteTasks] = useState<Task[]>([]);
@@ -55,7 +59,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         run: () => { setDomain(value); navigate("board"); },
       })),
       ...sectionItems.map(({ id, label, icon: Icon }, index) => ({
-        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: `⌘${index + 1}`, icon: <Icon size={15} />, run: () => navigate(id),
+        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: `${modKey}${index + 1}`, icon: <Icon size={15} />, run: () => navigate(id),
       })),
     ].filter(({ title }) => !term || title.toLowerCase().includes(term));
     if (!term) {
@@ -126,7 +130,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
     <footer className="flex h-10 items-center gap-4 border-t border-line px-4 text-2xs text-fg-3">
       <span className="flex items-center gap-1.5"><Kbd>↑</Kbd><Kbd>↓</Kbd> navigate</span>
       <span className="flex items-center gap-1.5"><Kbd>↵</Kbd> open</span>
-      <span className="ml-auto flex items-center gap-1.5">Helm<Kbd>⌘K</Kbd></span>
+      <span className="ml-auto flex items-center gap-1.5">Helm<Kbd>{modKey}</Kbd><Kbd>K</Kbd></span>
     </footer>
   </dialog>, document.body);
 }
