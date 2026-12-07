@@ -89,6 +89,25 @@
         "zod": "^4.6.7",
       },
     },
+    "packages/daemon": {
+      "name": "@helm/daemon",
+      "version": "0.1.0",
+      "bin": {
+        "helmd": "./src/cli.ts",
+      },
+      "dependencies": {
+        "@helm/core": "workspace:*",
+        "@helm/protocol": "workspace:*",
+        "hono": "^4.10.4",
+        "zod": "^4.6.7",
+      },
+      "peerDependencies": {
+        "playwright": ">=1.45",
+      },
+      "optionalPeers": [
+        "playwright",
+      ],
+    },
     "packages/protocol": {
       "name": "@helm/protocol",
       "version": "0.1.0",
@@ -395,6 +414,8 @@
     "@helm/chrome-extension": ["@helm/chrome-extension@workspace:apps/chrome-extension"],
 
     "@helm/core": ["@helm/core@workspace:packages/core"],
+
+    "@helm/daemon": ["@helm/daemon@workspace:packages/daemon"],
 
     "@helm/desktop": ["@helm/desktop@workspace:apps/desktop"],
 
@@ -1001,6 +1022,8 @@
     "hermes-estree": ["hermes-estree@0.29.1", "", {}, "sha512-jl+x31n4/w+wEqm0I2r4CMimukLbLQEYpisys5oCre611CI5fc9TxhqkBBCJ1edDG4Kza0f7CgNz8xVMLZQOmQ=="],
 
     "hermes-parser": ["hermes-parser@0.29.1", "", { "dependencies": { "hermes-estree": "0.29.1" } }, "sha512-xBHWmUtRC5e/UL0tI7Ivt2riA/YBq9+SiYFU7C1oBa/j2jYGlIF9043oak1F47ihuDIxQ5nbsKueYJDRY02UgA=="],
+
+    "hono": ["hono@4.13.23", "", {}, "sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg=="],
 
     "hosted-git-info": ["hosted-git-info@7.0.2", "", { "dependencies": { "lru-cache": "^10.0.1" } }, "sha512-puUZAUKT5m8Zzvs72XWy3HtvVbTWljRE66cP60bxJzAqf2DgICo7lYTY2IHUmLnNpjYvw5bvmoHvPc0QO2a62w=="],
 
