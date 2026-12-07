@@ -14,6 +14,7 @@ import { Markdown, safeImageSource } from "../components/ui";
 import { selectStreamSignal, selectThreadView, toolArgsPreview } from "../components/ThreadMessages";
 import { selectLiveRun, selectPendingDecisions } from "../components/ActiveRunBar";
 import { BLANK_AGENT_TOOLS, POLICY_PRESETS, policyPresetOf, policySummary } from "../components/AgentForm";
+import { buildConnectorConfig, sanitizeSecretSlug } from "../components/ConnectorForm";
 import { defaultThreadFor } from "../views/AgentsView";
 import { toLocalInput } from "../components/TaskDetailDrawer";
 
@@ -291,7 +292,7 @@ describe("selector stability (useShallow regressions)", () => {
   test("high-traffic views never subscribe to the whole store", () => {
     const files = [
       "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/DecisionCard.tsx", "components/ActiveRunBar.tsx",
-      "views/AgentsView.tsx", "views/InboxView.tsx", "views/SystemView.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
+      "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SystemView.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
     ];
     for (const file of files) {
       const source = readFileSync(join(import.meta.dir, "..", file), "utf8");
@@ -330,5 +331,34 @@ describe("agent form and agents view", () => {
     expect(toolArgsPreview("ls -la")).toBe("ls -la");
     expect(toolArgsPreview(undefined)).toBe("");
     expect(toolArgsPreview({ text: "x".repeat(100) }, 20)).toHaveLength(20);
+  });
+});
+
+describe("guided connector forms", () => {
+  test("buildConnectorConfig maps Slack/GitHub fields cleanly and preserves custom keys", () => {
+    const slack = buildConnectorConfig({
+      kind: "slack",
+      base: { customKey: 42, appToken: "env:OLD" },
+      slack: { socketMode: true, appToken: "secret:slack_app_token", botToken: "secret:slack_bot_token", signingSecret: "", ownerUserId: "U123", botUserId: "" },
+      github: { webhookSecret: "", reviewerLogin: "" },
+      webhook: { secret: "" },
+    });
+    expect(slack).toEqual({
+      customKey: 42,
+      socketMode: true,
+      appToken: "secret:slack_app_token",
+      botToken: "secret:slack_bot_token",
+      ownerUserId: "U123",
+    });
+
+    const github = buildConnectorConfig({
+      kind: "github",
+      base: {},
+      slack: { socketMode: true, appToken: "", botToken: "", signingSecret: "", ownerUserId: "", botUserId: "" },
+      github: { webhookSecret: "secret:github_webhook_secret", reviewerLogin: "codex[bot]" },
+      webhook: { secret: "" },
+    });
+    expect(github).toEqual({ webhookSecret: "secret:github_webhook_secret", reviewerLogin: "codex[bot]" });
+    expect(sanitizeSecretSlug("Team Slack!")).toBe("team_slack");
   });
 });

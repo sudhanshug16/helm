@@ -5,10 +5,11 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ConnectorKind, EventSource, McpServerConfig, RoutingAction,
-  type ConnectorConfig, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule,
+  EventSource, McpServerConfig, RoutingAction,
+  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule,
 } from "@helm/protocol";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
+import { ConnectorEditor } from "../components/ConnectorForm";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { shortTime, textLabel } from "../lib/presentation";
 import { splitArgs } from "../lib/shell-args";
@@ -297,38 +298,6 @@ function RoutingEditor({ rule, close }: { rule?: EventRoutingRule; close: () => 
       <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
       <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy || !roles.length}>Save rule</button></div>
-    </form>
-  </Modal>;
-}
-
-function ConnectorEditor({ connector, close }: { connector?: ConnectorConfig; close: () => void }) {
-  const call = useHelmStore((state) => state.call);
-  const [enabled, setEnabled] = useState(connector?.enabled ?? true);
-  const action = useAction();
-  return <Modal title={connector ? `Edit ${connector.name}` : "Add connector"} description="Connectors turn Slack, GitHub, webhooks, and Android into routable events." onClose={close}>
-    <form className="flex flex-col gap-4" onSubmit={(event) => {
-      event.preventDefault();
-      const data = new FormData(event.currentTarget);
-      void action.run(async () => {
-        const config: unknown = JSON.parse(String(data.get("config") || "{}"));
-        if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Connector settings must be a JSON object.");
-        const result = await call("connectors.upsert", { connector: {
-          id: connector?.id, kind: ConnectorKind.parse(data.get("kind")), name: String(data.get("name")).trim(),
-          enabled, config: config as ConnectorConfig["config"],
-        } });
-        useHelmStore.setState((state) => ({ connectors: upsert(state.connectors, result.connector) }));
-        close();
-      });
-    }}>
-      <div className="grid grid-cols-2 gap-3">
-        <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={connector?.name} placeholder="Team Slack" /></label>
-        <label className="label">Kind<select className="field" name="kind" defaultValue={connector?.kind}>{ConnectorKind.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-      </div>
-      <label className="label">Settings (JSON)<textarea className="field font-mono text-sm" name="config" rows={6} defaultValue={JSON.stringify(connector?.config ?? {}, null, 2)} /></label>
-      <p className="-mt-2 text-xs text-fg-3">Reference credentials with <span className="font-mono">env:</span> or <span className="font-mono">secret:</span>.</p>
-      <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
-      <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy}>Save connector</button></div>
     </form>
   </Modal>;
 }
