@@ -1,0 +1,250 @@
+import type { HelmCore } from "@helm/core";
+import { canTransitionTask, TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo } from "@helm/protocol";
+import { hmacSha256Hex, safeEqual } from "../../util/crypto";
+import type { Logger } from "../../util/log";
+import type { BusIngestResult, EventBus } from "../bus";
+
+type Raw = Record<string, unknown>;
+
+export interface GithubWebhookResult {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export interface CodexReviewState {
+  headSha: string;
+  clean: boolean;
+}
+
+/**
+ * Parse an automated-review state marker from a PR comment / review body:
+ * `<!-- codex-review-state:v1 {"head_sha":"abc1234","clean":true} -->` or
+ * `codex-review-state:v1 head=abc1234 status=clean|blocking`.
+ */
+export function parseCodexReviewState(body: string): CodexReviewState | undefined {
+  const idx = body.indexOf("codex-review-state:v1");
+  if (idx < 0) return undefined;
+  const rest = body.slice(idx + "codex-review-state:v1".length);
+  const json = /^\s*(\{[^}]*\})/.exec(rest);
+  if (json) {
+    try {
+      const o = JSON.parse(json[1] as string) as Raw;
+      const head = String(o.head_sha ?? o.headSha ?? o.head ?? o.sha ?? "");
+      if (!/^[0-9a-f]{7,40}$/i.test(head)) return undefined;
+      const clean =
+        typeof o.clean === "boolean"
+          ? o.clean
+          : typeof o.blocking === "number"
+            ? o.blocking === 0
+            : String(o.status ?? o.state ?? "").toLowerCase() === "clean";
+      return { headSha: head, clean };
+    } catch {
+      return undefined;
+    }
+  }
+  const head = /(?:head(?:_sha)?|sha)\s*[=:]\s*([0-9a-f]{7,40})/i.exec(rest)?.[1];
+  if (!head) return undefined;
+  const status = /(?:status|state)\s*[=:]\s*([a-z_]+)/i.exec(rest)?.[1]?.toLowerCase();
+  const cleanFlag = /clean\s*[=:]\s*(true|false)/i.exec(rest)?.[1];
+  const clean = cleanFlag ? cleanFlag.toLowerCase() === "true" : status === "clean" || status === "pass" || status === "passed";
+  return { headSha: head, clean };
+}
+
+const CI_FROM_CONCLUSION = (status: string | undefined, conclusion: string | undefined): CiStatus => {
+  if (status && status !== "completed") return status === "queued" || status === "pending" || status === "requested" || status === "waiting" ? "pending" : "running";
+  switch (conclusion) {
+    case "success":
+    case "neutral":
+    case "skipped":
+      return "passed";
+    case "cancelled":
+      return "cancelled";
+    case "failure":
+    case "timed_out":
+    case "action_required":
+    case "startup_failure":
+    case "stale":
+      return "failed";
+    default:
+      return "pending";
+  }
+};
+
+/**
+ * GitHub webhook connector: `X-Hub-Signature-256` HMAC verification,
+ * `X-GitHub-Delivery` dedupe, and zero-LLM task maintenance — linking PRs to
+ * tasks by `T-N` key, tracking head SHA / CI status / automated review
+ * cleanliness on `task.pr`, and shipping the task when its PR merges. The
+ * normalized event then flows through the bus for any routing rules.
+ */
+export class GithubConnector {
+  readonly connector: ConnectorConfig;
+
+  constructor(
+    private readonly opts: { core: HelmCore; bus: EventBus; logger: Logger; webhookSecret?: string },
+  ) {
+    this.connector = opts.bus.ensureConnector("github", "GitHub", { webhookSecret: "env:GITHUB_WEBHOOK_SECRET" });
+  }
+
+  verify(rawBody: string, signature: string | null): boolean {
+    if (!this.opts.webhookSecret || !signature) return false;
+    return safeEqual(`sha256=${hmacSha256Hex(this.opts.webhookSecret, rawBody)}`, signature);
+  }
+
+  handle(rawBody: string, headers: Headers): GithubWebhookResult {
+    if (!this.opts.webhookSecret) return { status: 503, body: { error: "github webhook secret not configured" } };
+    if (!this.verify(rawBody, headers.get("x-hub-signature-256"))) return { status: 401, body: { error: "invalid signature" } };
+    const kind = headers.get("x-github-event") ?? "unknown";
+    const delivery = headers.get("x-github-delivery") ?? "";
+    if (!delivery) return { status: 400, body: { error: "missing X-GitHub-Delivery" } };
+    let payload: Raw;
+    try {
+      payload = JSON.parse(rawBody) as Raw;
+    } catch {
+      return { status: 400, body: { error: "invalid json" } };
+    }
+    if (kind === "ping") return { status: 200, body: { ok: true, pong: true } };
+
+    const repo = String(((payload.repository ?? {}) as Raw).full_name ?? "");
+    const sender = (payload.sender ?? {}) as Raw;
+    const summary = this.summarize(kind, payload);
+    const result: BusIngestResult = this.opts.bus.ingest({
+      source: "github",
+      connectorId: this.connector.id,
+      dedupeKey: delivery,
+      actorId: String(sender.login ?? ""),
+      actorName: String(sender.login ?? ""),
+      isOwner: false,
+      channelOrRepo: repo,
+      summary,
+      payload: { event: kind, action: payload.action, delivery, number: (payload.pull_request as Raw | undefined)?.number ?? (payload.issue as Raw | undefined)?.number },
+    });
+    if (result.duplicate) return { status: 200, body: { ok: true, duplicate: true, eventId: result.event.id } };
+    const updatedTasks = this.applyToTasks(kind, payload, repo);
+    return {
+      status: 200,
+      body: { ok: true, duplicate: false, eventId: result.event.id, routed: result.event.status, runId: result.runId, updatedTasks },
+    };
+  }
+
+  private summarize(kind: string, p: Raw): string {
+    const pr = (p.pull_request ?? {}) as Raw;
+    const issue = (p.issue ?? {}) as Raw;
+    const action = p.action ? ` ${String(p.action)}` : "";
+    switch (kind) {
+      case "pull_request":
+        return `PR #${String(pr.number)}${action}: ${String(pr.title ?? "")}`;
+      case "pull_request_review":
+        return `PR #${String(pr.number)} review ${String(((p.review ?? {}) as Raw).state ?? "")}`;
+      case "pull_request_review_comment":
+      case "issue_comment":
+        return `#${String(pr.number ?? issue.number)} comment by ${String(((p.comment ?? {}) as Raw).user ? (((p.comment as Raw).user as Raw).login ?? "") : "")}: ${String(((p.comment ?? {}) as Raw).body ?? "").slice(0, 200)}`;
+      case "check_suite":
+      case "check_run":
+      case "workflow_run": {
+        const run = (p[kind] ?? {}) as Raw;
+        return `${kind}${action} ${String(run.name ?? "")} ${String(run.conclusion ?? run.status ?? "")} @ ${String(run.head_sha ?? "").slice(0, 7)}`.trim();
+      }
+      case "issues":
+        return `Issue #${String(issue.number)}${action}: ${String(issue.title ?? "")}`;
+      case "push":
+        return `push to ${String(p.ref ?? "")} (${((p.commits as unknown[]) ?? []).length} commits)`;
+      default:
+        return `${kind}${action}`;
+    }
+  }
+
+  private tasksForPr(repo: string, number: number): Task[] {
+    const all = this.opts.core.listTasks({
+      status: ["backlog", "working", "needs_decision", "parked", "ready", "shipped"],
+      limit: 500,
+    }).items;
+    return all.filter((t) => t.pr?.repo === repo && t.pr.number === number);
+  }
+
+  private tasksForSha(repo: string, sha: string): Task[] {
+    const all = this.opts.core.listTasks({ status: ["backlog", "working", "needs_decision", "parked", "ready"], limit: 500 }).items;
+    return all.filter((t) => t.pr?.repo === repo && t.pr.headSha === sha);
+  }
+
+  private patchPr(task: Task, patch: Partial<TaskPRInfo>, crumb?: { kind: "pr_updated" | "ci_status_changed" | "review_completed" | "pr_opened"; label: string }): void {
+    if (!task.pr) return;
+    const next = { ...task.pr, ...patch };
+    if (JSON.stringify(next) === JSON.stringify(task.pr)) return;
+    this.opts.core.updateTask(task.id, { pr: next }, "github");
+    if (crumb) this.opts.core.addBreadcrumb({ taskId: task.id, kind: crumb.kind, label: crumb.label, actorId: "github" });
+  }
+
+  private applyToTasks(kind: string, p: Raw, repo: string): string[] {
+    const touched = new Set<string>();
+    const core = this.opts.core;
+    try {
+      if (kind === "pull_request") {
+        const pr = (p.pull_request ?? {}) as Raw;
+        const number = Number(pr.number);
+        const headSha = String(((pr.head ?? {}) as Raw).sha ?? "");
+        let tasks = this.tasksForPr(repo, number);
+        if (!tasks.length && (p.action === "opened" || p.action === "reopened" || p.action === "edited" || p.action === "ready_for_review")) {
+          // Link by task key mentioned in title / body / branch.
+          const text = `${String(pr.title ?? "")} ${String(pr.body ?? "")} ${String(((pr.head ?? {}) as Raw).ref ?? "")}`;
+          for (const key of new Set((text.match(/\bT-[1-9]\d*\b/g) ?? []).filter((k) => TASK_KEY_REGEX.test(k)))) {
+            try {
+              const { task } = core.getTask({ key: key as `T-${string}` });
+              if (task.pr || !headSha || headSha.length < 7) continue;
+              core.updateTask(task.id, { pr: { repo, number, url: String(pr.html_url ?? `https://github.com/${repo}/pull/${number}`), headSha, ciStatus: "pending", codexClean: false, hasUxChanges: false, screenshotsAttached: false, deployStatus: "none" } }, "github");
+              core.addBreadcrumb({ taskId: task.id, kind: "pr_opened", label: `PR #${number} linked (${repo})`, actorId: "github" });
+              touched.add(task.id);
+            } catch {
+              // unknown key
+            }
+          }
+          tasks = this.tasksForPr(repo, number);
+        }
+        for (const task of tasks) {
+          if (headSha && task.pr && task.pr.headSha !== headSha) {
+            this.patchPr(task, { headSha, ciStatus: "pending", codexClean: false }, { kind: "pr_updated", label: `PR #${number} head → ${headSha.slice(0, 7)}` });
+            touched.add(task.id);
+          }
+          if (p.action === "closed" && pr.merged === true) {
+            const fresh = core.getTask(task.id).task;
+            if (fresh.status !== "shipped" && canTransitionTask(fresh.status, "shipped")) {
+              core.moveTaskStatus(task.id, "shipped", "github", `PR #${number} merged`);
+            } else if (fresh.status === "working" && canTransitionTask("ready", "shipped")) {
+              core.moveTaskStatus(task.id, "ready", "github", `PR #${number} merged`);
+              core.moveTaskStatus(task.id, "shipped", "github", `PR #${number} merged`);
+            }
+            touched.add(task.id);
+          }
+        }
+      } else if (kind === "check_suite" || kind === "workflow_run" || kind === "check_run") {
+        const run = (p[kind] ?? {}) as Raw;
+        const sha = String(run.head_sha ?? "");
+        const ci = CI_FROM_CONCLUSION(run.status as string | undefined, run.conclusion as string | undefined);
+        const prs = ((run.pull_requests as Raw[]) ?? []).map((x) => Number(x.number));
+        const tasks = [...this.tasksForSha(repo, sha), ...prs.flatMap((n) => this.tasksForPr(repo, n).filter((t) => t.pr?.headSha === sha))];
+        for (const task of new Map(tasks.map((t) => [t.id, t])).values()) {
+          this.patchPr(task, { ciStatus: ci }, { kind: "ci_status_changed", label: `CI ${ci} @ ${sha.slice(0, 7)}` });
+          touched.add(task.id);
+        }
+      } else if (kind === "issue_comment" || kind === "pull_request_review" || kind === "pull_request_review_comment") {
+        const body = String(((p.comment ?? p.review ?? {}) as Raw).body ?? "");
+        const state = parseCodexReviewState(body);
+        const number = Number(((p.pull_request ?? p.issue ?? {}) as Raw).number);
+        if (state && number) {
+          for (const task of this.tasksForPr(repo, number)) {
+            const onHead = task.pr?.headSha.startsWith(state.headSha) || state.headSha.startsWith(task.pr?.headSha ?? "~");
+            this.patchPr(
+              task,
+              { codexReviewSha: onHead ? task.pr!.headSha : state.headSha, codexClean: state.clean },
+              { kind: "review_completed", label: `Automated review ${state.clean ? "clean" : "has blocking findings"} @ ${state.headSha.slice(0, 7)}${onHead ? "" : " (stale head)"}` },
+            );
+            touched.add(task.id);
+          }
+        }
+      }
+    } catch (e) {
+      this.opts.logger.warn("github task update failed", { error: (e as Error).message });
+    }
+    return [...touched];
+  }
+}

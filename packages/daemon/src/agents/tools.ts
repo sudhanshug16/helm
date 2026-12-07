@@ -1,0 +1,709 @@
+import type { HelmCore } from "@helm/core";
+import {
+  AgentId,
+  AgentKind,
+  BrowserAction,
+  DecisionResolution,
+  globMatch,
+  MemoryFactType,
+  MemoryScope,
+  MessageId,
+  TaskDomain,
+  TaskPriority,
+  TaskStatus,
+  ThreadId,
+  ThreadStatus,
+  type AgentRole,
+  type AgentRoleTemplate,
+  type Task,
+} from "@helm/protocol";
+import { z } from "zod";
+import type { AndroidCommandQueue } from "../android/command-queue";
+import type { ExtensionHub } from "../browser/extension-hub";
+import { BrowserMode, type BrowserRouter } from "../browser/router";
+import type { SlackConnector } from "../events/connectors/slack";
+import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
+import type { McpClientManager } from "../tools/mcp-client";
+import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
+
+export interface ToolServices {
+  core: HelmCore;
+  browser: BrowserRouter;
+  extHub: ExtensionHub;
+  mcp: McpClientManager;
+  cli: CliRunner;
+  android: AndroidCommandQueue;
+  slack: () => SlackConnector | undefined;
+}
+
+const TaskRef = z.string().min(1).describe("Task id (task_...) or key (T-12)");
+const RoleRef = z.string().min(1).describe("Agent role id (agt_...) or slug (builder)");
+
+function roleOf(core: HelmCore, ref: string): AgentRole {
+  const role = core.getRole(ref.replace(/^@/, ""));
+  if (!role) throw new Error(`unknown agent ${ref}`);
+  return role;
+}
+
+const authorOf = (core: HelmCore, ctx: ToolContext) => {
+  if (!ctx.roleId) return { authorType: "owner" as const, authorId: "owner", authorName: "Owner" };
+  const role = core.getRole(ctx.roleId);
+  return { authorType: "agent" as const, authorId: ctx.roleId as string, authorName: role?.name ?? "Agent", ...(ctx.runId ? { runId: ctx.runId } : {}) };
+};
+
+const actorOf = (ctx: ToolContext): string => (ctx.roleId as string | undefined) ?? "owner";
+
+const compactTask = (t: Task) => ({
+  id: t.id,
+  key: t.key,
+  title: t.title,
+  status: t.status,
+  priority: t.priority,
+  domain: t.domain,
+  ownerRoleId: t.ownerRoleId,
+  labels: t.labels,
+  pr: t.pr ? { repo: t.pr.repo, number: t.pr.number, ciStatus: t.pr.ciStatus, codexClean: t.pr.codexClean, headSha: t.pr.headSha } : undefined,
+  updatedAt: t.updatedAt,
+});
+
+/** Register Helm's canonical tool surface (tasks, threads, agents, memory, decisions, browser, MCP, CLIs, Slack, Android). */
+export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
+  const { core } = s;
+  const t = <I>(tool: HelmTool<I>) => reg.register(tool);
+
+  /* ------------------------------ tasks ---------------------------------- */
+
+  t({
+    name: "helm_task_list",
+    title: "List tasks",
+    description: "List tasks on the Task Board. Defaults to active statuses (not shipped/archived).",
+    input: z.object({
+      status: z.array(TaskStatus).optional(),
+      query: z.string().optional().describe("Full-text filter"),
+      roleId: AgentId.optional(),
+      limit: z.number().int().min(1).max(200).default(50),
+    }),
+    policyName: "helm.task.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => {
+      const r = core.listTasks({ status: i.status, query: i.query, roleId: i.roleId, limit: i.limit });
+      return { tasks: r.items.map(compactTask), counts: r.counts };
+    },
+  });
+
+  t({
+    name: "helm_task_get",
+    title: "Get task",
+    description: "Fetch a task with its breadcrumb timeline and conversation.",
+    input: z.object({ task: TaskRef }),
+    policyName: "helm.task.get",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => {
+      const { task, breadcrumbs } = core.getTask(i.task);
+      return { task, breadcrumbs: breadcrumbs.slice(-50), messages: core.listTaskMessages(task.id).slice(-50) };
+    },
+  });
+
+  t({
+    name: "helm_task_create",
+    title: "Create task",
+    description: "Create a task on the Task Board.",
+    input: z.object({
+      title: z.string().min(1).max(300),
+      description: z.string().optional(),
+      domain: TaskDomain.optional(),
+      priority: TaskPriority.optional(),
+      status: z.enum(["backlog", "working"]).optional(),
+      ownerRoleId: AgentId.optional(),
+      labels: z.array(z.string()).optional(),
+      parentTaskId: z.string().optional(),
+    }),
+    policyName: "helm.task.create",
+    riskClass: "low_write",
+    target: (i) => i.title,
+    run: async (i, ctx) => ({ task: compactTask(core.createTask(i as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) })) }),
+  });
+
+  t({
+    name: "helm_task_update",
+    title: "Update task",
+    description: "Patch task fields (title, description, priority, labels, owner, domain).",
+    input: z.object({
+      task: TaskRef,
+      patch: z.object({
+        title: z.string().min(1).max(300).optional(),
+        description: z.string().optional(),
+        priority: TaskPriority.optional(),
+        domain: TaskDomain.optional(),
+        labels: z.array(z.string()).optional(),
+        ownerRoleId: AgentId.nullable().optional(),
+      }),
+    }),
+    policyName: "helm.task.update",
+    riskClass: "low_write",
+    target: (i) => i.task,
+    run: async (i, ctx) => ({ task: compactTask(core.updateTask(i.task, i.patch, actorOf(ctx))) }),
+  });
+
+  t({
+    name: "helm_task_move",
+    title: "Move task status",
+    description:
+      "Move a task to a new status (validated transitions). Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to the task board.",
+    input: z.object({ task: TaskRef, status: TaskStatus, note: z.string().optional(), result: z.string().optional() }),
+    policyName: "helm.task.move",
+    riskClass: "low_write",
+    target: (i) => `${i.task}:${i.status}`,
+    run: async (i, ctx) => {
+      const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note);
+      if (i.result) {
+        const a = authorOf(core, ctx);
+        core.postTaskResult(r.task.id, { ...a, content: i.result });
+      }
+      return { task: compactTask(r.task), archivedThreadIds: r.archivedThreadIds };
+    },
+  });
+
+  t({
+    name: "helm_task_comment",
+    title: "Comment on task",
+    description: "Append a comment breadcrumb to a task's timeline.",
+    input: z.object({ task: TaskRef, text: z.string().min(1) }),
+    policyName: "helm.task.comment",
+    riskClass: "low_write",
+    target: (i) => i.task,
+    run: async (i, ctx) => core.commentOnTask(i.task, i.text, actorOf(ctx)),
+  });
+
+  t({
+    name: "helm_task_post_result",
+    title: "Post task result",
+    description: "Post a result to the task's conversation (flags the task for the owner's attention).",
+    input: z.object({ task: TaskRef, content: z.string().min(1) }),
+    policyName: "helm.task.post_result",
+    riskClass: "low_write",
+    target: (i) => i.task,
+    run: async (i, ctx) => ({ message: core.postTaskResult(i.task, { ...authorOf(core, ctx), content: i.content }) }),
+  });
+
+  /* ------------------------------ threads -------------------------------- */
+
+  t({
+    name: "helm_thread_list",
+    title: "List threads",
+    description: "List threads (role main chats, side chats, task threads).",
+    input: z.object({ roleId: AgentId.optional(), taskId: z.string().optional(), status: ThreadStatus.optional(), limit: z.number().int().min(1).max(200).default(50) }),
+    policyName: "helm.thread.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => core.listThreads(i as Parameters<HelmCore["listThreads"]>[0]),
+  });
+
+  t({
+    name: "helm_thread_read",
+    title: "Read thread",
+    description: "Read another thread's recent messages (oldest first).",
+    input: z.object({ threadId: ThreadId, limit: z.number().int().min(1).max(200).default(40) }),
+    policyName: "helm.thread.read",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => {
+      const thread = core.getThread(i.threadId);
+      if (!thread) throw new Error(`unknown thread ${i.threadId}`);
+      const items = core.listThreadMessages(i.threadId, { limit: i.limit }).items.reverse();
+      return { thread, messages: items.map((m) => ({ id: m.id, author: `${m.authorName || m.authorId} (${m.authorType})`, content: m.content, createdAt: m.createdAt })) };
+    },
+  });
+
+  t({
+    name: "helm_thread_create",
+    title: "Create side chat",
+    description: "Open a side chat with an agent, optionally linked to a task (auto-archives when the task lands).",
+    input: z.object({
+      roleId: RoleRef,
+      title: z.string().default(""),
+      taskId: z.string().optional(),
+      autoArchiveOnTaskLand: z.boolean().optional(),
+    }),
+    policyName: "helm.thread.create",
+    riskClass: "low_write",
+    run: async (i) => {
+      const role = roleOf(core, i.roleId);
+      const taskId = i.taskId ? core.getTask(i.taskId).task.id : undefined;
+      return {
+        thread: core.createThread({ roleId: role.id, title: i.title, kind: "side_chat", taskId, autoArchiveOnTaskLand: i.autoArchiveOnTaskLand }),
+      };
+    },
+  });
+
+  t({
+    name: "helm_thread_reply",
+    title: "Reply in thread",
+    description: "Post a message to a thread without waking its agent.",
+    input: z.object({ threadId: ThreadId, content: z.string().min(1) }),
+    policyName: "helm.thread.reply",
+    riskClass: "low_write",
+    target: (i) => i.threadId,
+    run: async (i, ctx) => ({ message: core.replyToThread(i.threadId, { ...authorOf(core, ctx), content: i.content }) }),
+  });
+
+  t({
+    name: "helm_thread_send",
+    title: "Message thread agent",
+    description: "Post to a thread and wake its agent (message another agent).",
+    input: z.object({ threadId: ThreadId, content: z.string().min(1), wake: z.boolean().default(true) }),
+    policyName: "helm.thread.send",
+    riskClass: "low_write",
+    target: (i) => i.threadId,
+    run: async (i, ctx) => core.sendToThread(i.threadId, { ...authorOf(core, ctx), content: i.content, wake: i.wake }),
+  });
+
+  t({
+    name: "helm_thread_branch",
+    title: "Branch thread",
+    description: "Fork a thread at a message into a new side chat carrying history up to that point.",
+    input: z.object({ threadId: ThreadId, messageId: MessageId, title: z.string().optional(), roleId: RoleRef.optional() }),
+    policyName: "helm.thread.branch",
+    riskClass: "low_write",
+    run: async (i) => ({
+      thread: core.branchThread(i.threadId, i.messageId, { title: i.title, roleId: i.roleId ? roleOf(core, i.roleId).id : undefined }),
+    }),
+  });
+
+  t({
+    name: "helm_thread_archive",
+    title: "Archive thread",
+    description: "Archive a thread.",
+    input: z.object({ threadId: ThreadId }),
+    policyName: "helm.thread.archive",
+    riskClass: "low_write",
+    target: (i) => i.threadId,
+    run: async (i) => ({ thread: core.archiveThread(i.threadId) }),
+  });
+
+  /* ------------------------------- agents -------------------------------- */
+
+  t({
+    name: "helm_agent_list",
+    title: "List agents",
+    description: "List agent roles (permanent and ephemeral).",
+    input: z.object({}),
+    policyName: "helm.agent.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async () => ({
+      agents: core.listRoles().map((r) => ({ id: r.id, slug: r.slug, name: r.name, kind: r.kind, description: r.description, defaultDomain: r.defaultDomain })),
+    }),
+  });
+
+  t({
+    name: "helm_agent_message",
+    title: "Message agent",
+    description: "Send a message to another agent's main chat and wake it.",
+    input: z.object({ agent: RoleRef, content: z.string().min(1) }),
+    policyName: "helm.agent.message",
+    riskClass: "low_write",
+    target: (i) => i.agent,
+    run: async (i, ctx) => {
+      const role = roleOf(core, i.agent);
+      const thread = core.ensureRoleMainThread(role.id);
+      return { threadId: thread.id, ...core.sendToThread(thread.id, { ...authorOf(core, ctx), content: i.content, wake: true }) };
+    },
+  });
+
+  t({
+    name: "helm_agent_create",
+    title: "Create agent",
+    description:
+      "Create a permanent or ephemeral agent cloned from a base role (model, policy). Agents can only grant tools they hold themselves. With `brief`, opens a side chat (auto-archived when the linked task lands) and starts it.",
+    input: z.object({
+      slug: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/),
+      name: z.string().min(1),
+      description: z.string().default(""),
+      systemInstructions: z.string().min(1),
+      kind: AgentKind.default("ephemeral"),
+      baseRole: RoleRef.optional().describe("Role to clone model + policy from (default: the caller, else orchestrator)"),
+      allowedTools: z.array(z.string()).optional(),
+      taskId: z.string().optional(),
+      brief: z.string().optional().describe("First message; starts the new agent immediately"),
+    }),
+    policyName: "helm.agent.create",
+    riskClass: "low_write",
+    target: (i) => i.slug,
+    run: async (i, ctx) => {
+      const base = i.baseRole ? roleOf(core, i.baseRole) : ctx.roleId ? roleOf(core, ctx.roleId) : roleOf(core, "orchestrator");
+      const caller = ctx.roleId ? roleOf(core, ctx.roleId) : undefined;
+      const requested = i.allowedTools ?? base.allowedTools;
+      const allowedTools = caller ? requested.filter((p) => caller.allowedTools.some((c) => c === p || globMatch(c, p))) : requested;
+      const template: AgentRoleTemplate = {
+        slug: i.slug,
+        name: i.name,
+        description: i.description,
+        kind: i.kind,
+        defaultDomain: base.defaultDomain,
+        systemInstructions: i.systemInstructions,
+        modelConfig: base.modelConfig,
+        allowedTools,
+        allowedMcpServers: caller ? base.allowedMcpServers.filter((m) => caller.allowedMcpServers.includes(m)) : base.allowedMcpServers,
+        policyProfile: base.policyProfile,
+        autoArchiveSideChats: true,
+        isDefaultPack: false,
+      };
+      const { role } = core.upsertRole({ role: template });
+      if (!i.brief) return { agent: { id: role.id, slug: role.slug, kind: role.kind } };
+      const taskId = i.taskId ? core.getTask(i.taskId).task.id : ctx.taskId;
+      const thread = core.createThread({
+        roleId: role.id,
+        title: i.name,
+        kind: "side_chat",
+        taskId,
+        autoArchiveOnTaskLand: true,
+        ...(ctx.threadId ? { parentThreadId: ctx.threadId } : {}),
+      });
+      const sent = core.sendToThread(thread.id, { ...authorOf(core, ctx), content: i.brief, wake: true });
+      return { agent: { id: role.id, slug: role.slug, kind: role.kind }, threadId: thread.id, runId: sent.runId };
+    },
+  });
+
+  /* ------------------------------- memory -------------------------------- */
+
+  t({
+    name: "helm_memory_search",
+    title: "Search memory",
+    description: "Hybrid (full-text + vector + graph) search over current memory facts.",
+    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10), scopeRoleId: AgentId.optional() }),
+    policyName: "memory.search",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i, ctx) => core.memory.searchMemory({ query: i.query, limit: i.limit, scopeRoleId: i.scopeRoleId ?? ctx.roleId }),
+  });
+
+  t({
+    name: "helm_memory_episodes",
+    title: "Search episodes",
+    description: "Search raw episodic memory (messages, events) by text.",
+    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10) }),
+    policyName: "memory.search_episodes",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => ({ hits: await core.memory.searchEpisodes(i.query, { limit: i.limit }) }),
+  });
+
+  t({
+    name: "helm_memory_fact_history",
+    title: "Fact history",
+    description: "Full bi-temporal history of facts about an entity.",
+    input: z.object({ entity: z.string().min(1), predicate: z.string().optional() }),
+    policyName: "memory.fact_history",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => core.memory.getFactHistory(i),
+  });
+
+  t({
+    name: "helm_memory_fact_upsert",
+    title: "Record fact",
+    description: "Record a durable fact (entity, predicate, object) with provenance message ids. Supersedes the previous value.",
+    input: z.object({
+      entity: z.string().min(1),
+      predicate: z.string().min(1),
+      object: z.string(),
+      factType: MemoryFactType.optional(),
+      provenanceMessageIds: z.array(MessageId).default([]),
+      roleScoped: z.boolean().default(false).describe("Only visible to this agent role"),
+    }),
+    policyName: "memory.upsert_fact",
+    riskClass: "low_write",
+    target: (i) => `${i.entity}.${i.predicate}`,
+    run: async (i, ctx) =>
+      core.memory.upsertFact({
+        entity: i.entity,
+        predicate: i.predicate,
+        object: i.object,
+        factType: i.factType,
+        provenanceMessageIds: i.provenanceMessageIds,
+        ...(i.roleScoped && ctx.roleId ? { scopeRoleId: ctx.roleId } : {}),
+      }),
+  });
+
+  t({
+    name: "helm_memory_blocks",
+    title: "List working memory",
+    description: "List working-memory blocks (global, role, task).",
+    input: z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional() }),
+    policyName: "memory.blocks.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => core.memory.listWorkingBlocks(i),
+  });
+
+  t({
+    name: "helm_memory_block_write",
+    title: "Write working memory",
+    description:
+      "Create or update a working-memory block by (scope, scopeId, label). Optimistic concurrency: pass the version you read (omit to create).",
+    input: z.object({
+      scope: MemoryScope,
+      scopeId: z.string().default("global"),
+      label: z.string().min(1),
+      content: z.string(),
+      expectedVersion: z.number().int().nonnegative().optional(),
+    }),
+    policyName: "memory.blocks.write",
+    riskClass: "low_write",
+    target: (i) => `${i.scope}:${i.scopeId}:${i.label}`,
+    run: async (i, ctx) => {
+      const block = core.memory.ensureWorkingBlock({ scope: i.scope, scopeId: i.scopeId, label: i.label, updatedBy: actorOf(ctx) });
+      return core.memory.updateWorkingBlock({
+        id: block.id,
+        content: i.content,
+        expectedVersion: i.expectedVersion ?? block.version,
+        updatedBy: actorOf(ctx),
+      });
+    },
+  });
+
+  t({
+    name: "helm_memory_propose_boundary",
+    title: "Propose boundary",
+    description: "Propose a rule/boundary learned from interactions. Never binds until the owner approves.",
+    input: z.object({
+      title: z.string().min(1),
+      rationale: z.string().default(""),
+      proposedRule: z.string().min(1),
+      evidenceMessageIds: z.array(MessageId).default([]),
+    }),
+    policyName: "memory.propose_boundary",
+    riskClass: "low_write",
+    run: async (i, ctx) => ({ proposal: core.memory.createBoundaryProposal({ ...i, proposedBy: actorOf(ctx) }) }),
+  });
+
+  /* ------------------------------ decisions ------------------------------ */
+
+  t({
+    name: "helm_decision_list",
+    title: "List decisions",
+    description: "List decision requests in the owner's approval inbox.",
+    input: z.object({ status: z.array(z.enum(["pending", "approved_once", "approved_allowance", "denied", "expired"])).optional(), limit: z.number().int().min(1).max(200).default(50) }),
+    policyName: "helm.decision.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => core.listDecisions(i),
+  });
+
+  t({
+    name: "helm_decision_request",
+    title: "Request decision",
+    description: "Ask the owner for an explicit decision (one-line summary, exact target, preview).",
+    input: z.object({
+      summary: z.string().min(1).max(300),
+      action: z.string().min(1).describe("Policy tool name the decision is about, e.g. github.merge_pr"),
+      target: z.string().default(""),
+      preview: z.record(z.string(), z.unknown()).default({}),
+      urgent: z.boolean().default(false),
+    }),
+    policyName: "helm.decision.request",
+    riskClass: "low_write",
+    run: async (i, ctx) => {
+      if (!ctx.roleId) throw new Error("decisions are requested by agents");
+      return core.requestDecision({
+        roleId: ctx.roleId,
+        requesterType: ctx.requester.type,
+        requesterName: ctx.requester.name || ctx.requester.id,
+        actionTool: i.action,
+        actionTarget: i.target,
+        summary: i.summary,
+        previewPayload: i.preview,
+        urgentBypass: i.urgent,
+        ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+        ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+        ...(ctx.runId ? { runId: ctx.runId } : {}),
+      });
+    },
+  });
+
+  t({
+    name: "helm_decision_resolve",
+    title: "Resolve decision",
+    description: "Owner only: approve once, approve with a standing allowance, or deny.",
+    input: z.object({ id: z.string().min(1), resolution: DecisionResolution }),
+    policyName: "helm.decision.resolve",
+    ownerOnly: true,
+    run: async (i) => core.resolveDecision(i.id, i.resolution, "owner"),
+  });
+
+  /* ------------------------------- browser ------------------------------- */
+
+  t({
+    name: "helm_browser_status",
+    title: "Browser status",
+    description: "Browser capabilities across the mesh: delegated Chrome tabs and managed browsers.",
+    input: z.object({}),
+    policyName: "browser.status",
+    riskClass: "read",
+    readOnly: true,
+    run: async () => ({ local: s.browser.localCapabilities(), chrome: s.extHub.status(), tabs: s.extHub.tabs() }),
+  });
+
+  t({
+    name: "helm_browser_action",
+    title: "Browser action",
+    description:
+      "Act in a browser: snapshot_aria (returns [ref=...] handles), click/type by ref, navigate, screenshot. mode: user-chrome (owner's delegated tabs), managed-pod (isolated Chromium), auto. Fails over to peer pods.",
+    input: z.object({
+      mode: BrowserMode.default("auto"),
+      affinityPodId: z.string().optional(),
+      tabId: z.number().int().optional(),
+      action: BrowserAction,
+      timeoutMs: z.number().int().positive().max(120_000).default(15_000),
+    }),
+    policyName: (i) => `browser.${i.action.kind}`,
+    policyProbe: "browser.navigate",
+    riskClass: (i) => (i.action.kind === "snapshot_aria" || i.action.kind === "screenshot" ? "read" : "low_write"),
+    target: (i) => (i.action.kind === "navigate" ? i.action.url : i.tabId !== undefined ? `tab:${i.tabId}` : i.mode),
+    run: async (i, ctx) => s.browser.route({ ...i, ...(ctx.runId ? { runId: ctx.runId } : {}) }),
+  });
+
+  t({
+    name: "helm_browser_takeover",
+    title: "Request human takeover",
+    description: "Ask the human to take over a delegated Chrome tab (captcha, login). Automation pauses until they resume.",
+    input: z.object({ tabId: z.number().int(), reason: z.string().min(1) }),
+    policyName: "browser.takeover",
+    riskClass: "low_write",
+    target: (i) => `tab:${i.tabId}`,
+    run: async (i) => {
+      s.extHub.requestTakeover(i.tabId, i.reason);
+      return { ok: true, paused: true };
+    },
+  });
+
+  /* ------------------------------ MCP & CLIs ----------------------------- */
+
+  t({
+    name: "mcp_list_tools",
+    title: "List MCP tools",
+    description: "List registered MCP servers and the tools they expose.",
+    input: z.object({ server: z.string().optional() }),
+    policyName: "mcp.list",
+    riskClass: "read",
+    readOnly: true,
+    visibleTo: (role) => role.allowedMcpServers.length > 0 || role.allowedTools.some((p) => globMatch(p, "mcp.x.y")),
+    run: async (i, ctx) => {
+      const role = ctx.roleId ? core.getRole(ctx.roleId) : undefined;
+      const servers = s.mcp.list().filter((m) => m.enabled && (!i.server || m.id === i.server) && (!role || role.allowedMcpServers.some((p) => globMatch(p, m.id))));
+      const out: Record<string, unknown> = {};
+      for (const m of servers) {
+        try {
+          out[m.id] = (await s.mcp.discoverTools(m.id)).map((x) => ({ name: x.name, description: x.description, inputSchema: x.inputSchema }));
+        } catch (e) {
+          out[m.id] = { error: (e as Error).message };
+        }
+      }
+      return { servers: out };
+    },
+  });
+
+  t({
+    name: "mcp_call",
+    title: "Call MCP tool",
+    description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>).",
+    input: z.object({ server: z.string().min(1), tool: z.string().min(1), arguments: z.record(z.string(), z.unknown()).default({}) }),
+    policyName: (i) => `mcp.${i.server}.${i.tool}`,
+    policyProbe: "mcp.x.y",
+    visibleTo: (role) => role.allowedMcpServers.length > 0 && role.allowedTools.some((p) => globMatch(p, "mcp.x.y")),
+    target: (i) => i.server,
+    run: async (i, ctx) => {
+      if (ctx.roleId) {
+        const role = core.getRole(ctx.roleId);
+        if (!role?.allowedMcpServers.some((p) => globMatch(p, i.server))) throw new Error(`MCP server ${i.server} is not in this agent's allowedMcpServers`);
+      }
+      return s.mcp.callTool(i.server, i.tool, i.arguments);
+    },
+  });
+
+  t({
+    name: "cli_list",
+    title: "List CLIs",
+    description: "List CLIs discovered on this pod's PATH plus user-registered CLIs.",
+    input: z.object({}),
+    policyName: "shell.list",
+    riskClass: "read",
+    readOnly: true,
+    visibleTo: (role) => role.allowedTools.some((p) => globMatch(p, "shell.x.y")),
+    run: async () => ({ clis: s.cli.discover().map((c) => ({ name: c.name, description: c.description, custom: c.custom })) }),
+  });
+
+  t({
+    name: "cli_run",
+    title: "Run CLI",
+    description:
+      "Run a discovered CLI with an argv array (no shell). Policy-gated as shell.<cli>.<subcommand>.<verb>, e.g. `gh pr view 12` → shell.gh.pr.view.",
+    input: z.object({
+      cli: z.string().min(1),
+      args: z.array(z.string()).default([]),
+      cwd: z.string().optional(),
+      stdin: z.string().optional(),
+      timeoutMs: z.number().int().positive().max(600_000).default(60_000),
+    }),
+    policyName: (i) => cliPolicyName(i.cli, i.args),
+    policyProbe: "shell.x.y",
+    target: (i) => [i.cli, ...i.args].join(" ").slice(0, 500),
+    run: async (i) => s.cli.run(i),
+  });
+
+  /* ------------------------------- Slack --------------------------------- */
+
+  t({
+    name: "slack_post_message",
+    title: "Post to Slack",
+    description: "Post a message to a Slack channel or thread (external comms: usually needs approval or an allowance).",
+    input: z.object({ channel: z.string().min(1), text: z.string().min(1), threadTs: z.string().optional() }),
+    policyName: "slack.post_message",
+    riskClass: "external_comms",
+    target: (i) => i.channel,
+    run: async (i) => {
+      const slack = s.slack();
+      if (!slack) throw new Error("Slack connector is not configured");
+      return slack.postMessage(i);
+    },
+  });
+
+  /* ------------------------------ Android -------------------------------- */
+
+  t({
+    name: "android_command",
+    title: "Android command",
+    description:
+      "Queue a command for the owner's Android phone (inline_reply, sms_send, launch_intent, accessibility_snapshot, accessibility_tap). The device also confirms with the owner before executing.",
+    input: z.object({
+      command: z.discriminatedUnion("type", [
+        z.object({ type: z.literal("inline_reply"), notificationKey: z.string(), text: z.string().min(1) }),
+        z.object({ type: z.literal("sms_send"), to: z.string().min(3), body: z.string().min(1) }),
+        z.object({
+          type: z.literal("launch_intent"),
+          action: z.string(),
+          packageName: z.string().optional(),
+          data: z.string().optional(),
+          extras: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+        }),
+        z.object({ type: z.literal("accessibility_snapshot"), packageName: z.string().optional() }),
+        z.object({ type: z.literal("accessibility_tap"), target: z.union([z.object({ ref: z.string().min(1) }), z.object({ x: z.number(), y: z.number() })]) }),
+      ]),
+      waitMs: z.number().int().min(0).max(120_000).default(0),
+    }),
+    policyName: (i) => `android.${i.command.type}`,
+    policyProbe: "android.sms_send",
+    riskClass: "device_private",
+    target: (i) => ("to" in i.command ? i.command.to : "packageName" in i.command ? (i.command.packageName ?? "") : ""),
+    run: async (i, ctx) => {
+      const rec = s.android.enqueue(i.command as Parameters<AndroidCommandQueue["enqueue"]>[0], actorOf(ctx));
+      if (!i.waitMs) return { commandId: rec.command.commandId, status: rec.status };
+      const done = await s.android.waitFor(rec.command.commandId, i.waitMs);
+      return { commandId: rec.command.commandId, status: done?.status, error: done?.error, snapshot: done?.snapshot };
+    },
+  });
+}
+

@@ -1,0 +1,145 @@
+import type { HelmCore } from "@helm/core";
+import { toolJsonSchema, type ToolContext, type ToolRegistry } from "../agents/tool-registry";
+import { HELMD_VERSION } from "../config";
+
+const SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const LATEST = "2025-06-18";
+
+type JsonRpcId = string | number | null;
+interface JsonRpcMessage {
+  jsonrpc?: string;
+  id?: JsonRpcId;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) => ({
+  jsonrpc: "2.0" as const,
+  id,
+  error: { code, message, ...(data !== undefined ? { data } : {}) },
+});
+
+/**
+ * Helm's native MCP server (Streamable HTTP, JSON responses). External
+ * agents — T3 Code, Claude Code, Codex — get the exact tool surface Helm's own
+ * agents use. Calls run as the owner, or policy-gated as a Helm role when the
+ * client sends `X-Helm-Role: <slug|id>`; gated calls needing approval return a
+ * tool error carrying the decision id.
+ */
+export class McpServer {
+  private readonly sessions = new Map<string, { createdAt: number; protocolVersion: string; client?: unknown }>();
+
+  constructor(
+    private readonly core: HelmCore,
+    private readonly tools: ToolRegistry,
+  ) {}
+
+  async handle(req: Request): Promise<Response> {
+    if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
+    if (req.method === "DELETE") {
+      const sid = req.headers.get("mcp-session-id");
+      if (sid) this.sessions.delete(sid);
+      return new Response(null, { status: 204 });
+    }
+    if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
+    }
+    const roleRef = req.headers.get("x-helm-role") ?? undefined;
+    const batch = Array.isArray(body);
+    const messages = (batch ? body : [body]) as JsonRpcMessage[];
+    const headers = new Headers({ "content-type": "application/json" });
+    const responses: unknown[] = [];
+    for (const msg of messages) {
+      const out = await this.dispatch(msg, roleRef, headers, req.headers.get("mcp-session-id"));
+      if (out !== undefined) responses.push(out);
+    }
+    if (!responses.length) return new Response(null, { status: 202, headers });
+    return new Response(JSON.stringify(batch ? responses : responses[0]), { status: 200, headers });
+  }
+
+  private async dispatch(msg: JsonRpcMessage, roleRef: string | undefined, headers: Headers, sessionId: string | null): Promise<unknown> {
+    if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
+      return msg && "id" in msg ? rpcError(msg.id ?? null, -32600, "Invalid request") : undefined;
+    }
+    const isNotification = msg.id === undefined;
+    const id = msg.id ?? null;
+    try {
+      switch (msg.method) {
+        case "initialize": {
+          const requested = String(msg.params?.protocolVersion ?? LATEST);
+          const protocolVersion = SUPPORTED_VERSIONS.includes(requested) ? requested : LATEST;
+          const sid = crypto.randomUUID();
+          this.sessions.set(sid, { createdAt: Date.now(), protocolVersion, client: msg.params?.clientInfo });
+          headers.set("mcp-session-id", sid);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              protocolVersion,
+              capabilities: { tools: { listChanged: false } },
+              serverInfo: { name: "helmd", title: "Helm", version: HELMD_VERSION },
+              instructions:
+                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*), agents (helm_agent_*), memory (helm_memory_*), decisions (helm_decision_*), browser (helm_browser_*), MCP servers, CLIs. Send X-Helm-Role to act under an agent role's policy.",
+            },
+          };
+        }
+        case "ping":
+          return isNotification ? undefined : { jsonrpc: "2.0", id, result: {} };
+        case "tools/list": {
+          const role = roleRef ? this.core.getRole(roleRef) : undefined;
+          const list = role ? this.tools.forRole(role) : this.tools.list();
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              tools: list.map((t) => ({
+                name: t.name,
+                title: t.title,
+                description: t.description,
+                inputSchema: toolJsonSchema(t),
+                annotations: { readOnlyHint: !!t.readOnly, destructiveHint: false, openWorldHint: /^(slack|cli|mcp|helm_browser|android)/.test(t.name) },
+              })),
+            },
+          };
+        }
+        case "tools/call": {
+          const name = String(msg.params?.name ?? "");
+          const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+          const tool = this.tools.get(name);
+          if (!tool) return rpcError(id, -32602, `Unknown tool: ${name}`);
+          let ctx: ToolContext = { requester: { type: "owner", id: "owner", name: "Owner" } };
+          if (roleRef) {
+            const role = this.core.getRole(roleRef);
+            if (!role) return rpcError(id, -32602, `Unknown Helm role: ${roleRef}`);
+            ctx = { roleId: role.id, requester: { type: "owner", id: "owner", name: "Owner" } };
+          }
+          const inv = await this.tools.invoke(name, args, ctx);
+          const result =
+            inv.status === "ok"
+              ? { content: [{ type: "text", text: typeof inv.output === "string" ? inv.output : JSON.stringify(inv.output) }], structuredContent: wrap(inv.output), isError: false }
+              : inv.status === "needs_approval"
+                ? {
+                    content: [{ type: "text", text: `Needs owner approval: decision ${inv.decision.id} (${inv.decision.summary}). Retry after it is approved.` }],
+                    structuredContent: { needsApproval: true, decisionId: inv.decision.id },
+                    isError: true,
+                  }
+                : { content: [{ type: "text", text: inv.status === "denied" ? `Denied by policy: ${inv.reason}` : inv.error }], isError: true };
+          return { jsonrpc: "2.0", id, result };
+        }
+        default:
+          if (msg.method.startsWith("notifications/")) return undefined;
+          if (sessionId && !this.sessions.has(sessionId)) return rpcError(id, -32001, "Unknown session");
+          return isNotification ? undefined : rpcError(id, -32601, `Method not found: ${msg.method}`);
+      }
+    } catch (e) {
+      return isNotification ? undefined : rpcError(id, -32603, (e as Error).message);
+    }
+  }
+}
+
+const wrap = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : { result: v });

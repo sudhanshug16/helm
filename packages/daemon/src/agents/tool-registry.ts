@@ -1,0 +1,176 @@
+import type { HelmCore } from "@helm/core";
+import {
+  globMatch,
+  type AgentId,
+  type AgentRole,
+  type DecisionRequest,
+  type RequesterType,
+  type RiskClass,
+  type RunId,
+  type TaskId,
+  type ThreadId,
+} from "@helm/protocol";
+import { z } from "zod";
+
+/** Who is invoking a tool. Agents are always policy-gated; the owner (UI / MCP without a role) is not. */
+export interface ToolContext {
+  /** Agent role acting (gated). Undefined = owner acting directly. */
+  roleId?: AgentId;
+  runId?: RunId;
+  threadId?: ThreadId;
+  taskId?: TaskId;
+  /** The human on whose behalf the action happens (drives allowance requester matching). */
+  requester: { type: RequesterType; id: string; name: string };
+  signal?: AbortSignal;
+}
+
+export interface HelmTool<I = Record<string, unknown>> {
+  /** Wire name (MCP + LLM tool name): `helm_task_create`. */
+  name: string;
+  title: string;
+  description: string;
+  input: z.ZodType<I>;
+  /** Policy tool name (role `allowedTools` / rules glob over it): `helm.task.create`, or derived from input. */
+  policyName: string | ((input: I) => string);
+  /** Representative policy name for visibility checks when `policyName` is dynamic. */
+  policyProbe?: string;
+  target?: (input: I, ctx: ToolContext) => string;
+  riskClass?: RiskClass | ((input: I) => RiskClass | undefined);
+  readOnly?: boolean;
+  /** Never callable by agents (e.g. resolving decisions). */
+  ownerOnly?: boolean;
+  /** Custom visibility for a role (defaults to allowedTools glob over policyProbe/policyName). */
+  visibleTo?: (role: AgentRole) => boolean;
+  run(input: I, ctx: ToolContext): Promise<unknown>;
+}
+
+export type ToolInvocation =
+  | { status: "ok"; output: unknown; policy?: { verdict: string; reason: string; allowanceId?: string; decisionId?: string } }
+  | { status: "error"; error: string }
+  | { status: "denied"; reason: string; deferred?: boolean }
+  | { status: "needs_approval"; decision: DecisionRequest; reason: string };
+
+export class ToolInputError extends Error {}
+
+const stripSchema = (s: Record<string, unknown>): Record<string, unknown> => {
+  const { $schema, ...rest } = s;
+  void $schema;
+  return rest;
+};
+
+/** JSON Schema for a tool's input (what MCP `tools/list` and LLM tool definitions carry). */
+export function toolJsonSchema(tool: HelmTool<any>): Record<string, unknown> {
+  try {
+    return stripSchema(z.toJSONSchema(tool.input, { io: "input", unrepresentable: "any" }) as Record<string, unknown>);
+  } catch {
+    return { type: "object", additionalProperties: true };
+  }
+}
+
+const preview = (v: unknown, max = 4000): Record<string, unknown> => {
+  const text = JSON.stringify(v ?? {});
+  if (text.length <= max) return (v && typeof v === "object" ? v : { value: v }) as Record<string, unknown>;
+  return { truncated: text.slice(0, max) };
+};
+
+/**
+ * One tool surface for "UI = Agent": the same definitions back the agent
+ * loop, the `/mcp` server, and daemon RPC. Every agent invocation passes the
+ * code-enforced policy gate (`core.evaluateToolCall`) before execution;
+ * `needs_approval` opens a typed decision in the Decision Inbox.
+ */
+export class ToolRegistry {
+  private readonly tools = new Map<string, HelmTool<any>>();
+
+  constructor(private readonly core: HelmCore) {}
+
+  register<I>(tool: HelmTool<I>): void {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(tool.name)) throw new Error(`invalid tool name ${tool.name}`);
+    this.tools.set(tool.name, tool as HelmTool<any>);
+  }
+
+  get(name: string): HelmTool<any> | undefined {
+    return this.tools.get(name);
+  }
+
+  list(): HelmTool<any>[] {
+    return [...this.tools.values()];
+  }
+
+  policyNameOf(tool: HelmTool<any>, input: unknown): string {
+    return typeof tool.policyName === "function" ? tool.policyName(input) : tool.policyName;
+  }
+
+  /** Tools a role may see (its `allowedTools` globs over the tool's policy name). */
+  forRole(role: AgentRole): HelmTool<any>[] {
+    return this.list().filter((t) => {
+      if (t.ownerOnly) return false;
+      if (t.visibleTo) return t.visibleTo(role);
+      const probe = t.policyProbe ?? (typeof t.policyName === "string" ? t.policyName : undefined);
+      return !!probe && role.allowedTools.some((p) => globMatch(p, probe));
+    });
+  }
+
+  /** Validate, gate (for agents), and run a tool. Never throws for tool-level failures. */
+  async invoke(name: string, rawInput: unknown, ctx: ToolContext): Promise<ToolInvocation> {
+    const tool = this.tools.get(name);
+    if (!tool) return { status: "error", error: `unknown tool ${name}` };
+    const parsed = tool.input.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      return { status: "error", error: `invalid input for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"} ${i.message}`).join("; ")}` };
+    }
+    const input = parsed.data;
+    let policy: Extract<ToolInvocation, { status: "ok" }>["policy"];
+
+    if (ctx.roleId) {
+      if (tool.ownerOnly) return { status: "denied", reason: `${name} is owner-only` };
+      const policyName = this.policyNameOf(tool, input);
+      const target = tool.target?.(input, ctx) ?? "";
+      const riskClass = typeof tool.riskClass === "function" ? tool.riskClass(input) : tool.riskClass;
+      const args = (input && typeof input === "object" ? input : { value: input }) as Record<string, unknown>;
+      const evaluation = this.core.evaluateToolCall({
+        roleId: ctx.roleId,
+        requesterType: ctx.requester.type,
+        requesterId: ctx.requester.id,
+        tool: policyName,
+        target,
+        args,
+        ...(riskClass ? { riskClass } : {}),
+      });
+      if (evaluation.verdict === "deny") {
+        return { status: "denied", reason: evaluation.reason, ...(evaluation.deferred ? { deferred: true } : {}) };
+      }
+      if (evaluation.verdict === "needs_approval") {
+        const role = this.core.getRole(ctx.roleId);
+        const { decision } = this.core.requestDecision({
+          roleId: ctx.roleId,
+          requesterType: ctx.requester.type,
+          requesterName: ctx.requester.name || ctx.requester.id,
+          actionTool: policyName,
+          actionTarget: target,
+          args,
+          riskClass: evaluation.riskClass,
+          summary: `${role?.name ?? "Agent"} wants to run ${policyName}${target ? ` on ${target}` : ""} for ${ctx.requester.name || ctx.requester.id}`.slice(0, 300),
+          previewPayload: { tool: name, input: preview(input), reason: evaluation.reason },
+          ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+          ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+          ...(ctx.runId ? { runId: ctx.runId } : {}),
+        });
+        return { status: "needs_approval", decision, reason: evaluation.reason };
+      }
+      policy = {
+        verdict: evaluation.verdict,
+        reason: evaluation.reason,
+        ...(evaluation.allowanceId ? { allowanceId: evaluation.allowanceId } : {}),
+        ...(evaluation.decisionId ? { decisionId: evaluation.decisionId } : {}),
+      };
+    }
+
+    try {
+      const output = await tool.run(input, ctx);
+      return { status: "ok", output, ...(policy ? { policy } : {}) };
+    } catch (e) {
+      return { status: "error", error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+}
