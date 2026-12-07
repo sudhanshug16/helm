@@ -11,7 +11,25 @@ declare const __HELM_VERSION__: string | undefined;
 export const HELMD_VERSION: string = typeof __HELM_VERSION__ === "string" ? __HELM_VERSION__ : pkg.version;
 export const DEFAULT_PORT = 4242;
 
+/**
+ * Default `host`: always listen on `127.0.0.1`, and also on this machine's
+ * Tailscale IPv4 when Tailscale is up. Never binds LAN / public interfaces.
+ */
+export const AUTO_HOST = "auto";
+
+/** `auto` (or its spelled-out alias `loopback+tailscale`): loopback plus the Tailscale IP. */
+export const isAutoHost = (host: string): boolean => host === AUTO_HOST || host === "loopback+tailscale";
+
+/** Host a client on this machine dials to reach a daemon configured with `host`. */
+export function localConnectHost(host: string): string {
+  return isAutoHost(host) || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+}
+
+/** `http://host:port`, bracketing IPv6 literals. */
+export const httpUrl = (host: string, port: number): string => `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+
 export interface DaemonConfig {
+  /** `auto` (default: loopback + Tailscale IPv4), or one explicit address to bind verbatim (`HELM_HOST`). */
   host: string;
   port: number;
   /** Directory for the database, credentials, secrets, MCP registry and browser profiles. */
@@ -134,7 +152,7 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
   const meshToken = input.meshToken || env.HELM_MESH_TOKEN || undefined;
   const stored = ownerToken && chromeToken && meshToken ? { ownerToken, chromeToken, meshToken } : loadOrCreateCredentials(dataDir);
   return {
-    host: input.host ?? env.HELM_HOST ?? "127.0.0.1",
+    host: input.host || env.HELM_HOST?.trim() || AUTO_HOST,
     port: input.port ?? (env.HELM_PORT ? Number(env.HELM_PORT) : DEFAULT_PORT),
     dataDir,
     dbPath: input.dbPath ?? env.HELM_DB_PATH ?? join(dataDir, "helm.db"),

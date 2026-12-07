@@ -7,6 +7,19 @@ bun run --filter @helm/daemon dev      # or: bun packages/daemon/src/cli.ts
 helmd --print-token                     # owner + Chrome pairing tokens
 ```
 
+## Listening: loopback + Tailscale, no flags
+
+Plain `helmd` listens on `127.0.0.1:4242`, and, when Tailscale is up, also on this machine's Tailscale IPv4 (`100.64.0.0/10`) on the same port:
+
+```
+helmd 0.1.3 listening on http://127.0.0.1:4242 and http://100.75.158.99:4242 (tailnet)
+```
+
+- Other pods, your phone, and remote desktops on your tailnet reach the pod with no `HELM_HOST`, and its join code advertises `http://<tailscale-ip>:4242` (`mesh.join_info` reports `reachable: true`).
+- It never binds LAN or public interfaces, so port 4242 stays closed on coffee-shop Wi-Fi. Requests over the tailnet always need the owner token. Tokenless access is only for loopback.
+- The Tailscale address comes from the network interfaces (`tailscale0` on Linux, `utun*` on macOS, `Tailscale` on Windows), falling back to `tailscale ip -4`. Without Tailscale, helmd serves `127.0.0.1` only. If the Tailscale address can't be bound, helmd logs a warning and keeps serving loopback.
+- `HELM_TAILSCALE=0` turns this off. Setting `HELM_HOST` (or `--host`) binds exactly that one address instead: `127.0.0.1` for loopback-only, `0.0.0.0` for every interface (pair with `HELM_ADVERTISE_URL` if peers need a specific URL).
+
 ## ACP-first quickstart (no API keys)
 
 Helm drives local coding agents over the [Agent Client Protocol](https://agentclientprotocol.com): they bring their own login (subscription or CLI auth), Helm brings the task graph, memory, policy engine and Decision Inbox. Install any harness, then point a role at it:
@@ -40,10 +53,10 @@ How an ACP run works (`src/acp`):
 
 | Env | Default |
 |---|---|
-| `HELM_PORT` / `HELM_HOST` | `4242` / `127.0.0.1` |
+| `HELM_PORT` / `HELM_HOST` | `4242` / `auto`: `127.0.0.1` plus the Tailscale IPv4 when Tailscale is up. Any other value binds only that address. |
 | `HELM_DATA_DIR` / `HELM_DB_PATH` | `~/.helm` / `<data>/helm.db` |
 | `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens generated and stored in `<data>/credentials.json` (mode 0600). Pods share a mesh token; pairing (below) adopts it live, so you rarely set `HELM_MESH_TOKEN` by hand. |
-| `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no explicit peers. Tailscale discovery considers peers tagged `tag:helm` when the CLI exists. |
+| `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no explicit peers. `HELM_TAILSCALE=1` listens and advertises on the Tailscale address, and discovery considers peers tagged `tag:helm` when the CLI exists. |
 | `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
 | `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
 | `GITHUB_WEBHOOK_SECRET`, `HELM_GITHUB_REVIEWER_LOGIN` | GitHub off. Set the reviewer's GitHub login to let its authenticated comments update the automated review gate. |
@@ -96,7 +109,7 @@ Daemon RPC methods:
 - **Mesh** (`src/mesh`). In standalone mode a pod needs nothing else. In mesh mode, pods heartbeat each other, pull and push HLC op-logs, and elect the lowest online pod id as anchor. That pod holds a fenced lease, and when it goes offline the next pod takes over.
   - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. Desktop: System → Pods → Copy join code / Add pod. CLI: `helmd join <helm-mesh:...|url> [--token T]` (uses the running local helmd, else writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
-  - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod listening beyond loopback (`--host 0.0.0.0`) advertises `http://<tailscale ip -4>:<port>` when Tailscale is up. A loopback-only pod still pairs outward, but its join code is flagged unreachable.
+  - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.
 - **Browser** (`src/browser`) supports three modes: `user-chrome` uses the extension hub, `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over.
 
 ## Client contract notes

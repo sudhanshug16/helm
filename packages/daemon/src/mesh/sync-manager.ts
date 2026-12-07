@@ -58,24 +58,7 @@ export const isLoopbackUrl = (url: string): boolean => {
   }
 };
 
-/** First IPv4 from `tailscale ip -4`, or undefined when Tailscale is absent / stopped. */
-export async function detectTailscaleIpv4(timeoutMs = 3000): Promise<string | undefined> {
-  const bin = Bun.which("tailscale");
-  if (!bin) return undefined;
-  try {
-    const proc = Bun.spawn([bin, "ip", "-4"], { stdout: "pipe", stderr: "ignore" });
-    const timer = setTimeout(() => proc.kill(), timeoutMs);
-    const text = await new Response(proc.stdout as ReadableStream).text();
-    clearTimeout(timer);
-    if ((await proc.exited) !== 0) return undefined;
-    return text
-      .split(/\s+/)
-      .map((l) => l.trim())
-      .find((l) => /^\d{1,3}(\.\d{1,3}){3}$/.test(l));
-  } catch {
-    return undefined;
-  }
-}
+export { detectTailscaleIpv4 } from "./tailscale";
 
 export interface SyncStats {
   pulled: number;
@@ -306,7 +289,7 @@ export class SyncManager implements BrowserPeerDirectory {
           : /ENOTFOUND|getaddrinfo|resolve|DNS/i.test(msg)
             ? "host not found"
             : msg;
-      throw new MeshPeerError(`Can't reach a Helm pod at ${peer.baseUrl} (${why}). Check the address, that helmd listens on a reachable interface (e.g. --host 0.0.0.0), and Tailscale.`, "unreachable");
+      throw new MeshPeerError(`Can't reach a Helm pod at ${peer.baseUrl} (${why}). Check the address, that Tailscale is up on both machines (helmd listens on its Tailscale IP by default), or that helmd listens on a reachable interface.`, "unreachable");
     }
     const hbText = await hb.text();
     if (hb.status === 401) throw new MeshPeerError(`${peer.baseUrl} rejected this pod's mesh token. Use a join code copied from that pod (or its mesh token).`, "unauthorized");

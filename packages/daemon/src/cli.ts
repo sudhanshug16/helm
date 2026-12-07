@@ -9,7 +9,8 @@ Usage: helmd [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL
        helmd join <helm-mesh:...|http://host:4242> [--token MESH_TOKEN]   pair with another pod's mesh
 
 Environment:
-  HELM_PORT (4242)  HELM_HOST (127.0.0.1)  HELM_DATA_DIR (~/.helm)  HELM_DB_PATH (<data>/helm.db)
+  HELM_PORT (4242)  HELM_DATA_DIR (~/.helm)  HELM_DB_PATH (<data>/helm.db)
+  HELM_HOST (auto: 127.0.0.1 plus the Tailscale IPv4 when Tailscale is up; any other value binds only that address)
   HELM_TOKEN / HELM_CHROME_TOKEN / HELM_MESH_TOKEN (auto-generated, stored in <data>/credentials.json)
   HELM_PEERS (comma-separated peer URLs)  HELM_TAILSCALE (1)  HELM_ADVERTISE_URL  HELM_POD_NAME
   SLACK_SIGNING_SECRET SLACK_BOT_TOKEN SLACK_APP_TOKEN HELM_SLACK_OWNER_ID  GITHUB_WEBHOOK_SECRET
@@ -73,7 +74,7 @@ if (args.includes("--print-token")) {
 }
 
 const daemon = await createHelmDaemon({ config: overrides });
-console.log(`helmd ${HELMD_VERSION} on ${daemon.url} (pod ${daemon.core.podId}); pairing tokens in ${daemon.config.dataDir}/credentials.json`);
+console.log(`helmd ${HELMD_VERSION} listening on ${daemon.listenSummary} (pod ${daemon.core.podId}); pairing tokens in ${daemon.config.dataDir}/credentials.json`);
 
 let stopping = false;
 const shutdown = async (signal: string) => {

@@ -46,8 +46,16 @@ mise install          # installs the pinned Bun (see mise.toml)
 bun install
 bun test              # run all tests
 bun run typecheck     # strict TS across every workspace
-bun run dev:daemon    # start helmd on http://127.0.0.1:4242
+bun run dev:daemon    # start helmd on http://127.0.0.1:4242 (+ your Tailscale IP)
 ```
+
+### More machines: just run `helmd`
+
+With Tailscale up, plain `helmd` listens on `127.0.0.1:4242` and on the machine's Tailscale
+IPv4 (`100.x.y.z:4242`), so other pods and your phone reach it across your tailnet with no
+`HELM_HOST`. It never binds LAN or public interfaces. Copy a join code from **System → Pods**
+in the desktop app (or `mesh.join_info`) and run `helmd join <code>` on the other machine.
+Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to skip Tailscale.
 
 ### ACP first: zero API keys
 

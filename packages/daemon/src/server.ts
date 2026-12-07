@@ -26,7 +26,7 @@ import { authenticateMesh, authenticateOwner, isAllowedOrigin } from "./auth";
 import { ExtensionHub, type HubSocket } from "./browser/extension-hub";
 import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
-import { HELMD_VERSION, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
+import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { EventBus } from "./events/bus";
 import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
@@ -61,6 +61,17 @@ export interface HelmDaemonOptions {
   logger?: Logger;
   /** Start background loops (mesh sync, cron, Slack socket mode). Default true. */
   background?: boolean;
+  /** This machine's Tailscale IPv4 (default: network interfaces, then `tailscale ip -4`). Injected by tests. */
+  detectTailscaleIp?: () => Promise<string | undefined>;
+}
+
+/** One bound `Bun.serve` listener. */
+export interface DaemonListener {
+  /** Address passed to `Bun.serve` (`127.0.0.1`, the Tailscale IP, or an explicit `HELM_HOST`). */
+  host: string;
+  port: number;
+  url: string;
+  kind: "loopback" | "tailnet" | "explicit";
 }
 
 type WsData =
@@ -101,7 +112,12 @@ export class HelmDaemon {
   readonly mcpServer: McpServer;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
   readonly app: Hono<Env>;
+  /** Primary listener (loopback in `auto` mode, else the explicit `HELM_HOST`). */
   private server?: Server<WsData>;
+  /** Every bound listener, primary first (`auto` mode adds the Tailscale one). */
+  private servers: { server: Server<WsData>; host: string; kind: DaemonListener["kind"] }[] = [];
+  /** Why the Tailscale listener could not bind, if it failed. */
+  private tailnetBindError?: string;
   private readonly ownsCore: boolean;
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -248,13 +264,27 @@ export class HelmDaemon {
   /** Base URL this pod is reachable at (advertised to peers). */
   get url(): string {
     if (this.config.advertiseUrl) return this.config.advertiseUrl.replace(/\/$/, "");
-    const port = this.server?.port ?? this.config.port;
-    const host = this.config.host === "0.0.0.0" || this.config.host === "::" ? "127.0.0.1" : this.config.host;
-    return `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+    return httpUrl(localConnectHost(this.config.host), this.port);
   }
 
   get port(): number {
     return this.server?.port ?? this.config.port;
+  }
+
+  /** Every address helmd is listening on right now. */
+  get listeners(): DaemonListener[] {
+    return this.servers.map(({ server, host, kind }) => {
+      const port = server.port ?? this.port;
+      return { host, port, url: httpUrl(host, port), kind };
+    });
+  }
+
+  /** e.g. `http://127.0.0.1:4242 and http://100.75.158.99:4242 (tailnet)`. */
+  get listenSummary(): string {
+    const parts = this.listeners.map((l) =>
+      l.kind === "tailnet" ? `${l.url} (tailnet)` : l.host === "0.0.0.0" || l.host === "::" ? `${l.url} (all interfaces)` : l.url,
+    );
+    return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : (parts[0] ?? "(not listening)");
   }
 
   /** URL other pods should use for this pod: explicit advertise URL, else detected Tailscale URL, else the local URL. */
@@ -262,30 +292,61 @@ export class HelmDaemon {
     return this.config.advertiseUrl?.replace(/\/$/, "") ?? this.detectedAdvertiseUrl ?? this.url;
   }
 
-  /** Detect the Tailscale IPv4 so join codes carry a reachable URL (only when listening beyond loopback). */
-  private async detectAdvertiseUrl(): Promise<void> {
-    if (this.config.advertiseUrl || !this.config.tailscale) return;
-    const ip = await detectTailscaleIpv4();
+  /**
+   * Detect this machine's Tailscale IPv4. In `auto` mode, also listen on it
+   * (same port, same handlers) so tailnet pods and phones reach this pod
+   * without exposing it on LAN / public Wi-Fi. With an explicit `HELM_HOST`,
+   * only advertise it when that host already covers the Tailscale interface.
+   */
+  private async setupTailscale(): Promise<void> {
+    if (!this.config.tailscale) return;
+    const auto = isAutoHost(this.config.host);
+    if (!auto && this.config.advertiseUrl) return;
+    let ip: string | undefined;
+    try {
+      ip = await (this.opts.detectTailscaleIp ?? detectTailscaleIpv4)();
+    } catch (e) {
+      this.logger.warn("Tailscale detection failed", { error: errorMessage(e) });
+    }
     if (!ip) return;
     this.tailscaleIp = ip;
-    const host = this.config.host;
-    if (host === "0.0.0.0" || host === "::" || host === ip) {
-      this.detectedAdvertiseUrl = `http://${ip}:${this.port}`;
-      this.logger.info("advertising Tailscale URL", { url: this.detectedAdvertiseUrl });
+    const tailnetUrl = httpUrl(ip, this.port);
+    if (auto) {
+      try {
+        this.servers.push({ server: this.listen(ip, this.port), host: ip, kind: "tailnet" });
+      } catch (e) {
+        this.tailnetBindError = errorMessage(e);
+        this.logger.warn("could not listen on the Tailscale address; serving loopback only", { url: tailnetUrl, error: this.tailnetBindError });
+        return;
+      }
+    } else {
+      const host = this.config.host;
+      if (host !== "0.0.0.0" && host !== "::" && host !== ip) return;
     }
+    if (this.config.advertiseUrl) return;
+    this.detectedAdvertiseUrl = tailnetUrl;
+    this.logger.info("advertising Tailscale URL", { url: tailnetUrl });
   }
 
   /* ================================ mesh pairing ============================ */
+
+  private unreachableHint(advertiseUrl: string, auto: boolean): string {
+    const ts = this.tailscaleIp;
+    if (auto && ts && this.tailnetBindError) {
+      return `helmd could not listen on its Tailscale address http://${ts}:${this.port} (${this.tailnetBindError}), so it serves 127.0.0.1 only. Restart helmd once Tailscale is up.`;
+    }
+    if (auto && !this.config.tailscale) return `HELM_TAILSCALE=0, so helmd listens on 127.0.0.1 only. Unset it (with Tailscale running) or set HELM_HOST and HELM_ADVERTISE_URL so other pods can reach this one.`;
+    if (auto) return `No Tailscale address found, so helmd listens on 127.0.0.1 only. Start Tailscale and restart helmd so other pods can reach it.`;
+    if (ts) return `HELM_HOST=${this.config.host} keeps helmd on that address only. Unset HELM_HOST so it also listens on Tailscale (http://${ts}:${this.port}).`;
+    return `This pod advertises ${advertiseUrl}, which other machines cannot reach. Unset HELM_HOST and run Tailscale, or set HELM_ADVERTISE_URL to an address peers can reach.`;
+  }
 
   /** `mesh.join_info`: everything another pod needs to join this pod's mesh. */
   meshJoinInfo() {
     const advertiseUrl = this.advertisedUrl;
     const reachable = !isLoopbackUrl(advertiseUrl);
-    const warning = reachable
-      ? undefined
-      : this.tailscaleIp
-        ? `helmd listens on ${this.config.host} only. Restart it with --host 0.0.0.0 (or HELM_HOST=${this.tailscaleIp}) so other pods can reach http://${this.tailscaleIp}:${this.port}.`
-        : `This pod advertises ${advertiseUrl}, which other machines cannot reach. Start helmd with --host 0.0.0.0 and set HELM_ADVERTISE_URL (or run Tailscale).`;
+    const auto = isAutoHost(this.config.host);
+    const warning = reachable ? undefined : this.unreachableHint(advertiseUrl, auto);
     return {
       podId: this.core.podId,
       podName: this.config.podName,
@@ -399,11 +460,12 @@ export class HelmDaemon {
 
   /* ================================ lifecycle ============================== */
 
-  async start(): Promise<this> {
+  /** Bind one `Bun.serve` listener with the shared fetch + WebSocket handlers. Throws if the address can't be bound. */
+  private listen(hostname: string, port: number): Server<WsData> {
     const daemon = this;
-    this.server = Bun.serve<WsData>({
-      hostname: this.config.host,
-      port: this.config.port,
+    return Bun.serve<WsData>({
+      hostname,
+      port,
       idleTimeout: 120,
       fetch(req, server) {
         return daemon.fetch(req, server);
@@ -422,8 +484,15 @@ export class HelmDaemon {
         },
       },
     });
+  }
+
+  async start(): Promise<this> {
+    const auto = isAutoHost(this.config.host);
+    const host = auto ? "127.0.0.1" : this.config.host;
+    this.server = this.listen(host, this.config.port);
+    this.servers = [{ server: this.server, host, kind: auto ? "loopback" : "explicit" }];
     this.runtime.start();
-    await Promise.all([this.playwright.detect(), this.detectAdvertiseUrl()]);
+    await Promise.all([this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
     if (this.opts.background !== false) {
@@ -432,7 +501,7 @@ export class HelmDaemon {
       if (this.slack.configured.socketMode) void this.slack.startSocketMode();
     }
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
-    this.logger.info("helmd listening", { url: this.url, advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode });
+    this.logger.info("helmd listening", { urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode });
     return this;
   }
 
@@ -447,7 +516,7 @@ export class HelmDaemon {
     this.extHub.shutdown();
     this.mcpClients.close();
     await this.playwright.close();
-    this.server?.stop(true);
+    for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
     if (this.ownsCore) this.core.close();
   }
@@ -587,6 +656,7 @@ export class HelmDaemon {
         ...base,
         name: cfg.podName,
         url: this.url,
+        listen: this.listeners.map((l) => l.url),
         advertiseUrl: this.advertisedUrl,
         mode: this.mesh.mode,
         anchorPodId: this.mesh.anchorPodId(),

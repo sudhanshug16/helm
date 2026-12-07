@@ -1,5 +1,5 @@
 import { normalizePodUrl, parseMeshJoinCode } from "@helm/protocol";
-import { resolveConfig, storeMeshToken, type DaemonConfigInput } from "../config";
+import { httpUrl, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfigInput } from "../config";
 import { MeshPeerStore } from "./peer-store";
 
 export const JOIN_USAGE = `Usage: helmd join <helm-mesh:...|http://host:4242> [--token <meshToken>] [--data-dir DIR] [--port N]
@@ -30,8 +30,7 @@ export async function runJoin(
   const meshToken = opts.token ?? join?.meshToken;
   const cfg = resolveConfig(opts.config, opts.env ?? process.env);
   const doFetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
-  const host = cfg.host === "0.0.0.0" || cfg.host === "::" ? "127.0.0.1" : cfg.host;
-  const local = `http://${host.includes(":") ? `[${host}]` : host}:${cfg.port}`;
+  const local = httpUrl(localConnectHost(cfg.host), cfg.port);
 
   let response: Response | undefined;
   try {
