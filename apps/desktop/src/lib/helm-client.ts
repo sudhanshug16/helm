@@ -1,0 +1,181 @@
+import {
+  HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
+} from "@helm/protocol";
+
+export const DEFAULT_DAEMON = "http://127.0.0.1:4242";
+const DAEMON_KEY = "helm.daemon";
+
+export function normalizeDaemonUrl(value: string): string {
+  const entered = value.trim();
+  const hasScheme = entered.includes("://");
+  const bareIpv6 = !hasScheme && /^[a-f0-9:]+$/i.test(entered) && entered.indexOf(":") !== entered.lastIndexOf(":");
+  const address = bareIpv6 ? `[${entered}]` : entered;
+  const authority = address.replace(/\/$/, "");
+  const hasPort = authority.startsWith("[") ? authority.includes("]:") : authority.includes(":");
+  const url = new URL(hasScheme ? address : `http://${address}`);
+  if (!hasScheme && !hasPort) url.port = "4242";
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Use a daemon origin such as http://127.0.0.1:4242.");
+  }
+  return url.origin;
+}
+
+export function readDaemonUrl(): string {
+  try {
+    return normalizeDaemonUrl(localStorage.getItem(DAEMON_KEY) ?? DEFAULT_DAEMON);
+  } catch {
+    return DEFAULT_DAEMON;
+  }
+}
+
+export class HelmRpcError extends Error {
+  constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
+    super(message);
+    this.name = "HelmRpcError";
+  }
+}
+
+export interface HelmTransport {
+  call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>>;
+}
+
+type FetchRequest = (url: string, init: RequestInit) => Promise<Response>;
+
+interface StreamCallbacks {
+  event(event: HelmStreamEvent): void;
+  online(): void;
+  offline(): void;
+  reconnect(): void;
+}
+
+export class HelmClient implements HelmTransport {
+  private socket?: WebSocket;
+  private timer?: ReturnType<typeof setTimeout>;
+  private stopHeartbeat?: () => void;
+  private sequence?: number;
+  private retries = 0;
+  private connectedOnce = false;
+  private callbacks?: StreamCallbacks;
+
+  constructor(readonly origin: string, private readonly request: FetchRequest = globalThis.fetch.bind(globalThis)) {}
+
+  async call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>> {
+    const id = newId("command");
+    const payload = { id, method, params: parseRpcParams(method, params) };
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => controller.abort(new Error("Daemon request timed out.")), 6500);
+    let response: Response;
+    let raw: unknown;
+    try {
+      response = await this.request(`${this.origin}/api/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      raw = await response.json();
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+    const envelope = RpcResponse.safeParse(raw);
+    if (!envelope.success || envelope.data.id !== id) {
+      throw new Error(`Invalid daemon response (HTTP ${response.status}).`);
+    }
+    if (!envelope.data.ok) {
+      const { code, message, data } = envelope.data.error;
+      throw new HelmRpcError(code, message, data);
+    }
+    return RpcMethods[method].output.parse(envelope.data.result) as RpcOutput<M>;
+  }
+
+  async health(signal?: AbortSignal) {
+    const health = await this.call("system.health", {}, signal);
+    if (!health.ok || health.protocolVersion !== PROTOCOL_VERSION) {
+      throw new Error(`Daemon is unavailable or uses protocol ${health.protocolVersion} (expected ${PROTOCOL_VERSION}).`);
+    }
+    return health;
+  }
+
+  connect(callbacks: StreamCallbacks) {
+    this.close();
+    this.callbacks = callbacks;
+    this.openStream();
+  }
+
+  close() {
+    this.callbacks = undefined;
+    clearTimeout(this.timer);
+    this.stopHeartbeat?.();
+    this.socket?.close();
+    this.socket = undefined;
+    this.sequence = undefined;
+    this.retries = 0;
+    this.connectedOnce = false;
+  }
+
+  private openStream() {
+    const callbacks = this.callbacks;
+    if (!callbacks) return;
+    const url = new URL("/ws/events", this.origin);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+
+    const retry = () => {
+      callbacks.offline();
+      const delay = Math.min(30_000, 750 * 2 ** this.retries++);
+      this.timer = setTimeout(() => this.openStream(), delay);
+    };
+
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+    } catch {
+      retry();
+      return;
+    }
+    this.socket = socket;
+    let ready = false;
+    let watchdog = setTimeout(() => socket.close(), 6500);
+    this.stopHeartbeat = () => clearTimeout(watchdog);
+
+    socket.onmessage = ({ data }) => {
+      if (this.socket !== socket || typeof data !== "string") return;
+      let frame: HelmServerFrame;
+      try {
+        frame = HelmServerFrame.parse(JSON.parse(data));
+      } catch {
+        return;
+      }
+      if (frame.kind === "hello" && frame.protocolVersion !== PROTOCOL_VERSION) {
+        socket.close();
+        return;
+      }
+      if (frame.kind === "hello") {
+        if (ready) return;
+        ready = true;
+        this.retries = 0;
+        socket.send(JSON.stringify({ kind: "subscribe", topics: [], sinceSeq: this.sequence }));
+        callbacks.online();
+        if (this.connectedOnce) callbacks.reconnect();
+        this.connectedOnce = true;
+      }
+      if (!ready) return;
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => socket.close(), 120_000);
+      if (frame.kind === "event" && (this.sequence === undefined || frame.seq > this.sequence)) {
+        this.sequence = frame.seq;
+        callbacks.event(frame.event);
+      }
+    };
+    socket.onerror = () => socket.close();
+    socket.onclose = () => {
+      clearTimeout(watchdog);
+      if (this.socket === socket && this.callbacks === callbacks) retry();
+    };
+  }
+}

@@ -1,0 +1,403 @@
+import {
+  nowIso, QuietTimeConfig, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
+  type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
+  type MemoryFact, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
+  type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
+} from "@helm/protocol";
+import { create } from "zustand";
+import { DemoTransport } from "../lib/demo-transport";
+import { HelmClient, normalizeDaemonUrl, readDaemonUrl, type HelmTransport } from "../lib/helm-client";
+
+export const activeStatuses = ["backlog", "working", "needs_decision", "parked", "ready"] as const satisfies readonly TaskStatus[];
+export type HistoryStatus = "shipped" | "archived";
+export type Section = "board" | "inbox" | "agents" | "memory" | "system";
+
+interface Snapshot {
+  tasks: Task[];
+  threads: Thread[];
+  roles: AgentRole[];
+  runs: AgentRun[];
+  decisions: DecisionRequest[];
+  allowances: Allowance[];
+  proposals: BoundaryProposal[];
+  blocks: WorkingMemoryBlock[];
+  facts: MemoryFact[];
+  pods: PodNode[];
+  connectors: ConnectorConfig[];
+  rules: EventRoutingRule[];
+  events: InboundEvent[];
+  quiet: QuietTimeConfig;
+}
+
+const emptySnapshot = (): Snapshot => ({
+  tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
+  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
+});
+
+export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
+  return items.some(({ id }) => id === item.id) ? items.map((old) => old.id === item.id ? item : old) : [item, ...items];
+}
+
+interface HelmStore extends Snapshot {
+  origin: string;
+  mode: "connecting" | "demo" | "live";
+  streamOnline: boolean;
+  session: number;
+  issue?: string;
+  section: Section;
+  domain: TaskDomain;
+  taskId?: TaskId;
+  threadId?: ThreadId;
+  messageId?: ThreadMessage["id"];
+  memoryEntity?: string;
+  notices: string[];
+  breadcrumbs: Record<string, Breadcrumb[]>;
+  messages: Record<string, ThreadMessage[]>;
+  streaming: Record<string, { threadId: ThreadId; runId: AgentRun["id"]; text: string }>;
+  history: Record<HistoryStatus, Task[] | undefined>;
+  counts: Partial<Record<HistoryStatus, number>>;
+  call: HelmTransport["call"];
+  connect(url: string): void;
+  stop(): void;
+  navigate(section: Section): void;
+  setDomain(domain: TaskDomain): void;
+  openTask(id?: TaskId): void;
+  openThread(id: ThreadId, messageId?: ThreadMessage["id"]): void;
+  openFact(entity: string): void;
+  notify(text: string): void;
+  dismissNotice(): void;
+  loadTask(id: TaskId): Promise<void>;
+  loadMessages(id: ThreadId): Promise<void>;
+  loadHistory(status: HistoryStatus): Promise<void>;
+  getCounts(): Promise<void>;
+  quickAdd(title: string): Promise<Task>;
+  sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
+}
+
+let transport: HelmTransport | undefined;
+let client: HelmClient | undefined;
+let demo: DemoTransport | undefined;
+let probeTimer: ReturnType<typeof setTimeout> | undefined;
+let connection: AbortController | undefined;
+let epoch = 0;
+let retryDemo: (() => void) | undefined;
+
+async function allPages<T>(
+  request: (cursor?: string) => Promise<{ items: T[]; nextCursor?: string }>,
+): Promise<T[]> {
+  const items: T[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const response = await request(cursor);
+    items.push(...response.items);
+    cursor = response.nextCursor;
+    if (cursor && cursors.has(cursor)) throw new Error("Daemon returned a repeated page cursor.");
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return items;
+}
+
+async function snapshot(rpc: HelmTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles">> {
+  const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
+  const [tasks, { roles }, ...extras] = await Promise.all([
+    allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
+    call("agents.list", {}),
+    Promise.allSettled([
+      allPages((cursor) => call("threads.list", { cursor, limit: 500 })),
+      allPages((cursor) => call("decisions.list", { cursor, limit: 500 })),
+      allPages((cursor) => call("runs.list", { cursor, limit: 500 })),
+      call("mesh.pods.list", {}), call("quietTime.get", {}),
+      call("memory.blocks.list", {}), call("routing.rules.list", {}), call("connectors.list", {}),
+      allPages((cursor) => call("allowances.list", { cursor, limit: 500 })),
+      allPages((cursor) => call("memory.proposals.list", { cursor, limit: 500 })),
+      call("events.list", { limit: 50 }),
+    ] as const),
+  ] as const);
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events] = extras[0];
+  return {
+    tasks, roles,
+    ...(threads.status === "fulfilled" && { threads: threads.value }),
+    ...(decisions.status === "fulfilled" && { decisions: decisions.value }),
+    ...(runs.status === "fulfilled" && { runs: runs.value }),
+    ...(pods.status === "fulfilled" && { pods: pods.value.pods }),
+    ...(quiet.status === "fulfilled" && { quiet: quiet.value.config }),
+    ...(blocks.status === "fulfilled" && { blocks: blocks.value.blocks }),
+    ...(rules.status === "fulfilled" && { rules: rules.value.rules }),
+    ...(connectors.status === "fulfilled" && { connectors: connectors.value.connectors }),
+    ...(allowances.status === "fulfilled" && { allowances: allowances.value }),
+    ...(proposals.status === "fulfilled" && { proposals: proposals.value }),
+    ...(events.status === "fulfilled" && { events: events.value.items }),
+  };
+}
+
+export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
+  switch (event.type) {
+    case "task.created":
+    case "task.updated": {
+      const task = event.task;
+      const inStatus = (status: HistoryStatus) => {
+        const cached = state.history[status];
+        return cached && (task.status === status ? upsert(cached, task) : cached.filter((item) => item.id !== task.id));
+      };
+      const tasks = task.status === "shipped" || task.status === "archived"
+        ? state.tasks.filter((item) => item.id !== task.id) : upsert(state.tasks, task);
+      return { tasks, history: { shipped: inStatus("shipped"), archived: inStatus("archived") } };
+    }
+    case "breadcrumb.added": {
+      const { taskId } = event.breadcrumb;
+      return { breadcrumbs: { ...state.breadcrumbs, [taskId]: upsert(state.breadcrumbs[taskId] ?? [], event.breadcrumb) } };
+    }
+    case "thread.created":
+    case "thread.updated":
+      return { threads: upsert(state.threads, event.thread) };
+    case "message.created": {
+      const { id, threadId } = event.message;
+      const streaming = { ...state.streaming };
+      delete streaming[id];
+      return { streaming, messages: { ...state.messages, [threadId]: upsert(state.messages[threadId] ?? [], event.message) } };
+    }
+    case "message.delta": {
+      if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
+      const text = state.streaming[event.messageId]?.text ?? "";
+      return { streaming: { ...state.streaming, [event.messageId]: { threadId: event.threadId, runId: event.runId, text: text + event.delta } } };
+    }
+    case "run.started":
+    case "run.updated":
+      return { runs: upsert(state.runs, event.run) };
+    case "run.finished":
+      return { runs: upsert(state.runs, event.run),
+        streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== event.run.id)) };
+    case "decision.requested":
+    case "decision.resolved":
+      return { decisions: upsert(state.decisions, event.decision) };
+    case "allowance.changed":
+      return { allowances: upsert(state.allowances, event.allowance) };
+    case "memory.fact.added":
+      return { facts: upsert(state.facts, event.fact) };
+    case "memory.block.updated":
+      return { blocks: upsert(state.blocks, event.block) };
+    case "memory.proposal.created":
+      return { proposals: upsert(state.proposals, event.proposal) };
+    case "event.received":
+      return { events: upsert(state.events, event.event).slice(0, 100) };
+    case "connector.status":
+      return { connectors: state.connectors.map((item) => item.id === event.connectorId ? { ...item, status: event.status } : item) };
+    case "pod.status":
+      return { pods: state.pods.map((item) => item.id === event.podId ? { ...item, status: event.status } : item) };
+    case "quiet_time.changed":
+      return { quiet: event.config };
+    case "heartbeat":
+      return {};
+  }
+}
+
+export const useHelmStore = create<HelmStore>()((set, get) => {
+  const accept = (event: HelmStreamEvent) => {
+    set((state) => applyEvent(state, event));
+    if (event.type === "task.updated" && event.changed.includes("status") && get().counts.shipped !== undefined) {
+      void get().getCounts().catch(() => {});
+    }
+  };
+  let countsGeneration = 0;
+
+  return {
+    ...emptySnapshot(),
+    origin: readDaemonUrl(), mode: "connecting", session: 0, streamOnline: false, section: "board", domain: "hybrid",
+    breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [],
+    navigate: (section) => set({ section, taskId: undefined }),
+    setDomain: (domain) => set({ domain }),
+    openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
+    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
+    openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
+    notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
+    dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
+    stop: () => {
+      epoch++;
+      clearTimeout(probeTimer);
+      connection?.abort();
+      client?.close();
+      demo?.dispose();
+      transport = client = demo = undefined;
+      retryDemo = undefined;
+    },
+    connect: (url) => {
+      const origin = normalizeDaemonUrl(url);
+      if (get().mode === "demo" && get().origin === origin && retryDemo) {
+        retryDemo();
+        return;
+      }
+      try { localStorage.setItem("helm.daemon", origin); } catch { /* storage may be disabled */ }
+      get().stop();
+      const current = epoch;
+      const controller = new AbortController();
+      const { signal } = controller;
+      connection = controller;
+      const live = new HelmClient(origin);
+      client = live;
+      let pendingEvents: HelmStreamEvent[] | undefined;
+      set({ ...emptySnapshot(), origin, mode: "connecting", streamOnline: false, issue: undefined, session: get().session + 1,
+        taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
+        history: { shipped: undefined, archived: undefined }, counts: {} });
+      const refresh = async () => {
+        pendingEvents = [];
+        try {
+          const data = await snapshot(live, signal);
+          if (epoch !== current) return;
+          set(data);
+          const { taskId, threadId, history } = get();
+          if (taskId) void get().loadTask(taskId).catch(() => {});
+          if (threadId) void get().loadMessages(threadId).catch(() => {});
+          for (const status of ["shipped", "archived"] as const) {
+            if (history[status]) void get().loadHistory(status).catch(() => {});
+          }
+          void get().getCounts().catch(() => {});
+        } catch (error) {
+          if (epoch === current) set({ issue: errorText(error) });
+        } finally {
+          const events = pendingEvents ?? [];
+          pendingEvents = undefined;
+          if (epoch === current) events.forEach(accept);
+        }
+      };
+
+      let attempts = 0;
+      let probing = false;
+      const probe = async () => {
+        if (probing || epoch !== current) return;
+        probing = true;
+        try {
+          await live.health(signal);
+          if (epoch !== current) return;
+          pendingEvents = [];
+          live.connect({
+            event: (event) => pendingEvents ? pendingEvents.push(event) : accept(event),
+            online: () => set({ streamOnline: true }),
+            offline: () => set({ streamOnline: false }),
+            reconnect: () => { if (get().mode === "live" && !pendingEvents) void refresh(); },
+          });
+          const data = await snapshot(live, signal);
+          if (epoch !== current) return;
+          demo?.dispose();
+          demo = undefined;
+          transport = live;
+          set({ ...emptySnapshot(), ...data, mode: "live", issue: undefined, session: get().session + 1,
+            taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
+            history: { shipped: undefined, archived: undefined }, counts: {} });
+          retryDemo = undefined;
+          const events = pendingEvents;
+          pendingEvents = undefined;
+          events.forEach(accept);
+        } catch (error) {
+          if (epoch !== current) return;
+          live.close();
+          pendingEvents = undefined;
+          if (!demo) {
+            demo = new DemoTransport(accept);
+            const data = await snapshot(demo, signal);
+            if (epoch !== current) return;
+            transport = demo;
+            set({ ...data, mode: "demo", session: get().session + 1 });
+          }
+          set({ issue: errorText(error) });
+          probeTimer = setTimeout(() => { void probe(); }, Math.min(30_000, 2000 * 2 ** attempts++));
+        } finally {
+          probing = false;
+        }
+      };
+      retryDemo = () => {
+        clearTimeout(probeTimer);
+        void probe().catch((error) => {
+          if (epoch === current) set({ issue: errorText(error) });
+        });
+      };
+      retryDemo();
+    },
+    call: async (method, params, signal) => {
+      const source = transport;
+      if (!source) throw new Error("Connecting to the workspace. Try again in a moment.");
+      const result = await source.call(method, params, signal);
+      if (source !== transport) throw new Error("The workspace changed while this request was running. Check its current state.");
+      return result;
+    },
+    loadTask: async (id) => {
+      const { task, breadcrumbs } = await get().call("tasks.get", { id });
+      set((state) => ({
+        tasks: task.status === "shipped" || task.status === "archived" ? state.tasks : upsert(state.tasks, task),
+        breadcrumbs: { ...state.breadcrumbs, [id]: (state.breadcrumbs[id] ?? []).reduce(upsert, breadcrumbs) },
+      }));
+      return;
+    },
+    loadMessages: async (threadId) => {
+      const { items } = await get().call("threads.messages", { threadId, limit: 100 });
+      set((state) => ({ messages: { ...state.messages, [threadId]: (state.messages[threadId] ?? []).reduce(upsert, items) } }));
+    },
+    loadHistory: async (status) => {
+      const session = get().session;
+      const items = await allPages((cursor) => get().call("tasks.list", { status: [status], limit: 500, cursor }));
+      if (session === get().session) set((state) => ({ history: { ...state.history, [status]: items }, counts: { ...state.counts, [status]: items.length } }));
+    },
+    getCounts: async () => {
+      const generation = ++countsGeneration;
+      const session = get().session;
+      const count = async (status: HistoryStatus) => {
+        let cursor: string | undefined;
+        let total = 0;
+        const seen = new Set<string>();
+        do {
+          const page = await get().call("tasks.list", { status: [status], limit: 500, cursor });
+          total += page.items.length;
+          cursor = page.nextCursor;
+          if (cursor && seen.has(cursor)) throw new Error("Daemon returned a repeated page cursor.");
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+        return total;
+      };
+      const [shipped, archived] = await Promise.all([count("shipped"), count("archived")]);
+      if (generation === countsGeneration && session === get().session) set({ counts: { shipped, archived } });
+    },
+    quickAdd: async (title) => {
+      const state = get();
+      const defaultSlug = { hybrid: "orchestrator", engineering: "builder", ops: "bizops" }[state.domain];
+      const role = state.roles.find((item) => item.slug === defaultSlug) ?? state.roles.find((item) => item.kind === "permanent") ?? state.roles[0];
+      const { task } = await state.call("tasks.create", { title, domain: state.domain, ownerRoleId: role?.id, status: "working" });
+      accept({ type: "task.created", task });
+      try {
+        await get().sendTaskMessage(task, task.title);
+        get().notify(`${task.key} created and dispatched`);
+      } catch (error) {
+        get().notify(`${task.key} created. Dispatch failed: ${errorText(error)}`);
+      }
+      return task;
+    },
+    sendTaskMessage: async (task, content) => {
+      const state = get();
+      let threadId = task.threadId ?? state.threads.find((item) => item.taskId === task.id && item.kind === "task_thread" && item.status === "active")?.id;
+      if (!threadId) {
+        const roleId = task.ownerRoleId ?? state.roles.find((item) => item.slug === "orchestrator")?.id ?? state.roles[0]?.id;
+        if (!roleId) throw new Error("Assign an agent role to dispatch this task.");
+        const { thread } = await state.call("threads.create", { taskId: task.id, kind: "task_thread", title: task.title, roleId });
+        threadId = thread.id;
+        accept({ type: "thread.created", thread });
+      }
+      const { message } = await state.call("threads.send", { threadId, content, wake: true });
+      accept({ type: "message.created", message });
+      return message;
+    },
+  };
+});
+
+export function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function markThreadRead(threadId: ThreadId) {
+  const state = useHelmStore.getState();
+  const thread = state.threads.find((item) => item.id === threadId);
+  if (!thread?.unreadCount) return;
+  await state.call("threads.markRead", { threadId });
+  useHelmStore.setState((current) => {
+    const latest = current.threads.find((item) => item.id === threadId);
+    return latest === thread ? { threads: upsert(current.threads, { ...thread, unreadCount: 0, lastReadAt: nowIso() }) } : {};
+  });
+}
