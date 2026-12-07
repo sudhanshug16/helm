@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.3"
+  EXPO_NO_TELEMETRY: "1"
+
+jobs:
+  verify:
+    name: Typecheck, test, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun run test
+
+      - name: Build
+        run: bun run build
+
+      - name: Upload Chrome extension build
+        uses: actions/upload-artifact@v4
+        with:
+          name: chrome-extension-dist
+          path: apps/chrome-extension/dist
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload daemon build
+        uses: actions/upload-artifact@v4
+        with:
+          name: daemon-dist
+          path: packages/daemon/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  tauri-check:
+    name: Desktop (Tauri) cargo check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # tauri::generate_context! embeds `frontendDist` (../dist), so build it before checking.
+      - name: Build desktop frontend
+        run: bun run --cwd apps/desktop build
+
+      - name: Cargo check
+        run: cargo check --locked --all-targets --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  android-check:
+    name: Android flavors (play, sideload)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Evaluates app.config.ts + the @helm/android-control config plugin for both flavors and
+      # asserts the generated AndroidManifest / gradle.properties (no native directory is written).
+      - name: Check Expo Android config per flavor
+        run: bun run --cwd apps/mobile check:android
+
+      - name: Prebuild Android project (sideload)
+        working-directory: apps/mobile
+        env:
+          CI: "1"
+          HELM_BUILD_FLAVOR: sideload
+        run: |
+          bunx expo prebuild --platform android --no-install --clean
+          grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
+
+      # Compiles the native module's Kotlin sources (incl. sideload-only resources) against the
+      # generated app, without packaging an APK.
+      - name: Compile android-control Kotlin (sideload)
+        working-directory: apps/mobile/android
+        run: ./gradlew :helm-android-control:compileReleaseKotlin -PreactNativeArchitectures=arm64-v8a --console=plain

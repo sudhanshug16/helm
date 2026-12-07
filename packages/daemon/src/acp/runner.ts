@@ -13,9 +13,8 @@ import {
   type ToolCall,
   type ToolCallStatus,
 } from "@helm/protocol";
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ToolContext } from "../agents/tool-registry";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
@@ -36,6 +35,7 @@ import {
   type AcpToolCallFields,
 } from "./client";
 import { resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
+import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
   core: HelmCore;
@@ -426,7 +426,7 @@ export class AcpRunner {
     ];
     if (conn.init.agentCapabilities?.mcpCapabilities?.http) return [{ type: "http", name: "helm", url, headers }];
     // stdio is mandatory for ACP agents; bridge it to helmd's HTTP endpoint.
-    const proxy = proxyScriptPath();
+    const proxy = mcpStdioProxyLaunch();
     if (!proxy) {
       this.opts.logger.warn("acp agent lacks HTTP MCP support and the stdio bridge is missing; Helm tools unavailable", { command: conn.launch.command });
       return [];
@@ -434,8 +434,8 @@ export class AcpRunner {
     return [
       {
         name: "helm",
-        command: process.execPath,
-        args: [proxy],
+        command: proxy.command,
+        args: proxy.args,
         env: [
           { name: "HELM_MCP_URL", value: url },
           { name: "HELM_MCP_HEADERS", value: JSON.stringify(Object.fromEntries(headers.map((h) => [h.name, h.value]))) },
@@ -814,14 +814,3 @@ export function riskFor(kind: string, target: string, rawInput: unknown): RiskCl
   return READ_KINDS.has(kind) ? "read" : "low_write";
 }
 
-function proxyScriptPath(): string | undefined {
-  for (const name of ["./mcp-stdio-proxy.ts", "./mcp-stdio-proxy.js", "./acp/mcp-stdio-proxy.js"]) {
-    try {
-      const p = fileURLToPath(new URL(name, import.meta.url));
-      if (existsSync(p)) return p;
-    } catch {
-      // not a file URL (bundled)
-    }
-  }
-  return undefined;
-}

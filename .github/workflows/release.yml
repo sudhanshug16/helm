@@ -1,0 +1,402 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. 0.2.0 or v0.2.0-beta.1"
+        required: true
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release (tag v<version> on the selected ref)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.3"
+  EXPO_NO_TELEMETRY: "1"
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      numeric: ${{ steps.meta.outputs.numeric }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            raw="$REF_NAME"; publish=true
+          else
+            raw="$INPUT_VERSION"; publish="${INPUT_PUBLISH:-false}"
+          fi
+          version="${raw#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::'$raw' is not a valid release version (expected X.Y.Z or X.Y.Z-prerelease, optional leading v)"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "version=$version"
+            echo "numeric=${version%%-*}"
+            echo "tag=v$version"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $version (tag v$version, prerelease=$prerelease, publish=$publish)" >> "$GITHUB_STEP_SUMMARY"
+
+  release-daemon:
+    name: helmd (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            bun-target: bun-linux-x64
+            exe: helmd
+          - platform: darwin-arm64
+            os: macos-latest
+            bun-target: bun-darwin-arm64
+            exe: helmd
+          - platform: windows-x64
+            os: windows-latest
+            bun-target: bun-windows-x64
+            exe: helmd.exe
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Compile standalone binary
+        run: bun run --cwd packages/daemon build:binary --target=${{ matrix.bun-target }}
+
+      - name: Smoke test binary
+        run: |
+          bin="packages/daemon/dist/bin/${{ matrix.exe }}"
+          "$bin" --version
+          # The embedded stdio MCP bridge must be reachable and fail fast without HELM_MCP_URL.
+          set +e
+          "$bin" mcp-stdio-proxy < /dev/null
+          code=$?
+          set -e
+          if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
+
+      - name: Package
+        run: |
+          mkdir -p release-assets
+          out="$PWD/release-assets"
+          name="helmd-$VERSION-${{ matrix.platform }}"
+          cd packages/daemon/dist/bin
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "$out/$name.zip" "${{ matrix.exe }}" > /dev/null
+          else
+            tar -czf "$out/$name.tar.gz" "${{ matrix.exe }}"
+          fi
+
+      - name: Checksums
+        working-directory: release-assets
+        run: |
+          for f in *; do
+            case "$f" in *.sha256) continue ;; esac
+            if command -v sha256sum > /dev/null; then hash=$(sha256sum "$f" | cut -d' ' -f1); else hash=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+            echo "$hash  $f" > "$f.sha256"
+            cat "$f.sha256"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-daemon-${{ matrix.platform }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release-chrome-extension:
+    name: Chrome extension
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run --cwd apps/chrome-extension build
+
+      # Chrome requires a purely numeric `version`; the full semver goes in `version_name`.
+      - name: Stamp manifest version
+        working-directory: apps/chrome-extension/dist
+        run: |
+          bun -e '
+            const path = "manifest.json";
+            const manifest = await Bun.file(path).json();
+            manifest.version = process.env.NUMERIC_VERSION;
+            manifest.version_name = process.env.VERSION;
+            await Bun.write(path, JSON.stringify(manifest, null, 2) + "\n");
+          '
+          cat manifest.json
+
+      - name: Package
+        run: |
+          mkdir -p release-assets
+          zip_path="$PWD/release-assets/helm-chrome-extension-$VERSION.zip"
+          (cd apps/chrome-extension/dist && zip -r -X "$zip_path" .)
+          unzip -l "$zip_path"
+          (cd release-assets && sha256sum "helm-chrome-extension-$VERSION.zip" > "helm-chrome-extension-$VERSION.zip.sha256" && cat ./*.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-chrome-extension
+          path: release-assets/*
+          if-no-files-found: error
+
+  release-desktop:
+    name: Desktop (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf pkg-config xdg-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # MSI needs a numeric version; other bundles use the full release version. Bundlers download
+      # helper tools (AppRun, linuxdeploy, WiX, NSIS), so retry transient failures; the Rust
+      # build is incremental, so a retry only redoes bundling.
+      - name: Build installers
+        working-directory: apps/desktop
+        run: |
+          config="{\"version\":\"$VERSION\",\"bundle\":{\"windows\":{\"wix\":{\"version\":\"$NUMERIC_VERSION\"}}}}"
+          for attempt in 1 2 3; do
+            if bun x tauri build --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --config "$config"; then
+              exit 0
+            fi
+            echo "::warning::tauri build attempt $attempt failed"
+            sleep 20
+          done
+          exit 1
+
+      - name: Collect installers
+        run: |
+          mkdir -p release-assets
+          bundle="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          case "${{ runner.os }}" in
+            macOS)   cp "$bundle"/dmg/*.dmg release-assets/ ;;
+            Linux)   cp "$bundle"/appimage/*.AppImage "$bundle"/deb/*.deb release-assets/ ;;
+            Windows) cp "$bundle"/msi/*.msi "$bundle"/nsis/*.exe release-assets/ ;;
+          esac
+          ls -la release-assets
+
+      - name: Checksums
+        working-directory: release-assets
+        run: |
+          for f in *; do
+            case "$f" in *.sha256) continue ;; esac
+            if command -v sha256sum > /dev/null; then hash=$(sha256sum "$f" | cut -d' ' -f1); else hash=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+            echo "$hash  $f" > "$f.sha256"
+            cat "$f.sha256"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release-android:
+    name: Android sideload APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      HELM_BUILD_FLAVOR: sideload
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check Expo Android config per flavor
+        run: bun run --cwd apps/mobile check:android
+
+      - name: Prebuild Android project
+        working-directory: apps/mobile
+        env:
+          CI: "1"
+        run: |
+          bunx expo prebuild --platform android --no-install --clean
+          grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+
+      # With all signing secrets set the APK is release-signed; otherwise it keeps the Expo
+      # template's debug signature, which still installs as a sideload build.
+      - name: Assemble release APK
+        working-directory: apps/mobile/android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          args=(assembleRelease "-PreactNativeArchitectures=arm64-v8a,x86_64" --console=plain)
+          suffix="-debug-signed"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            keystore="$RUNNER_TEMP/helm-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            args+=(
+              "-Pandroid.injected.signing.store.file=$keystore"
+              "-Pandroid.injected.signing.store.password=$ANDROID_KEYSTORE_PASSWORD"
+              "-Pandroid.injected.signing.key.alias=$ANDROID_KEY_ALIAS"
+              "-Pandroid.injected.signing.key.password=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            )
+            suffix=""
+          else
+            echo "::warning::Android signing secrets are not configured; the APK is signed with the debug key."
+          fi
+          ./gradlew "${args[@]}"
+          echo "APK_SUFFIX=$suffix" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: |
+          mkdir -p release-assets
+          apk="helm-android-$VERSION-sideload$APK_SUFFIX.apk"
+          cp apps/mobile/android/app/build/outputs/apk/release/app-release.apk "release-assets/$apk"
+          apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "release-assets/$apk" > "$RUNNER_TEMP/apk-certs.txt"
+          head -3 "$RUNNER_TEMP/apk-certs.txt"
+          (cd release-assets && sha256sum "$apk" > "$apk.sha256" && cat "$apk.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-android]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Aggregate checksums
+        working-directory: release-assets
+        run: |
+          cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -la
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Helm ${{ needs.prepare.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*

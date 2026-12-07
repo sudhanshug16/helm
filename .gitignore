@@ -30,6 +30,9 @@ logs/
 .expo-shared/
 ios/Pods/
 android/.gradle/
+# Expo CNG output (`expo prebuild`), regenerated per HELM_BUILD_FLAVOR
+apps/mobile/android/
+apps/mobile/ios/
 *.apk
 *.aab
 

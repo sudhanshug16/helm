@@ -1,0 +1,75 @@
+/**
+ * Verifies the Android config generated for each HELM_BUILD_FLAVOR without writing `android/`:
+ * evaluates the Expo config (including the @helm/android-control plugin) in introspection mode and
+ * asserts the resulting AndroidManifest and gradle.properties.
+ *
+ *   bun scripts/check-android-flavors.ts
+ */
+import { join } from "node:path";
+
+type Named = { $: Record<string, string> };
+type Introspected = {
+  extra?: { helmBuildFlavor?: string };
+  android?: { package?: string };
+  _internal: {
+    modResults: {
+      android: {
+        manifest: { manifest: { "uses-permission"?: Named[]; application?: (Named & { service?: Named[]; receiver?: Named[] })[] } };
+        gradleProperties: { type: string; key?: string; value?: string }[];
+      };
+    };
+  };
+};
+
+const root = join(import.meta.dir, "..");
+const expoCli = Bun.resolveSync("expo/bin/cli", root);
+const sms = ["android.permission.READ_SMS", "android.permission.RECEIVE_SMS", "android.permission.SEND_SMS"];
+const accessibility = "dev.helm.androidcontrol.HelmAccessibilityService";
+const smsReceiver = "dev.helm.androidcontrol.HelmSmsReceiver";
+
+function introspect(flavor: string): { code: number; stdout: string; stderr: string } {
+  const result = Bun.spawnSync([process.execPath, expoCli, "config", "--type", "introspect", "--json"], {
+    cwd: root,
+    env: { ...process.env, CI: "1", EXPO_NO_TELEMETRY: "1", HELM_BUILD_FLAVOR: flavor },
+  });
+  return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+}
+
+const failures: string[] = [];
+const check = (ok: boolean, message: string) => {
+  if (!ok) failures.push(message);
+};
+
+for (const flavor of ["play", "sideload"] as const) {
+  const run = introspect(flavor);
+  if (run.code !== 0) throw new Error(`expo config failed for ${flavor} (exit ${run.code}):\n${run.stderr}`);
+  const config = JSON.parse(run.stdout) as Introspected;
+  const android = config._internal.modResults.android;
+  const manifest = android.manifest.manifest;
+  const app = manifest.application?.[0];
+  const names = (entries: Named[] | undefined) => (entries ?? []).map((entry) => entry.$["android:name"]);
+  const permissions = names(manifest["uses-permission"]);
+  const services = names(app?.service);
+  const receivers = names(app?.receiver);
+  const gradleFlavor = android.gradleProperties.filter((entry) => entry.type === "property" && entry.key === "helm.buildFlavor");
+  const sideload = flavor === "sideload";
+
+  check(config.android?.package === "dev.helm.mobile", `${flavor}: android.package is ${config.android?.package}`);
+  check(config.extra?.helmBuildFlavor === flavor, `${flavor}: extra.helmBuildFlavor is ${config.extra?.helmBuildFlavor}`);
+  check(app?.$["android:usesCleartextTraffic"] === "true", `${flavor}: usesCleartextTraffic is not enabled`);
+  check(gradleFlavor.length === 1 && gradleFlavor[0]?.value === flavor, `${flavor}: gradle.properties helm.buildFlavor is ${JSON.stringify(gradleFlavor)}`);
+  for (const permission of sms) check(permissions.includes(permission) === sideload, `${flavor}: ${permission} ${sideload ? "missing" : "must not be declared"}`);
+  check(new Set(permissions).size === permissions.length, `${flavor}: duplicate uses-permission entries`);
+  check(services.includes(accessibility) === sideload, `${flavor}: ${accessibility} ${sideload ? "missing" : "must not be declared"}`);
+  check(receivers.includes(smsReceiver) === sideload, `${flavor}: ${smsReceiver} ${sideload ? "missing" : "must not be declared"}`);
+  console.log(`${flavor}: ${permissions.length} permissions, services=[${services.join(", ")}], receivers=[${receivers.join(", ")}]`);
+}
+
+// app.config.ts throws on unknown flavors; the Expo CLI exits non-zero (it does not echo the message).
+check(introspect("bogus").code !== 0, "an invalid HELM_BUILD_FLAVOR must be rejected");
+
+if (failures.length) {
+  console.error(`Android flavor check failed:\n- ${failures.join("\n- ")}`);
+  process.exit(1);
+}
+console.log("Android flavor config OK (play, sideload, invalid flavor rejected)");

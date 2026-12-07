@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { AcpProcess, acp } from "../acp/client";
 import { discoverAcpAgents } from "../acp/discover";
 import { resolveAcpLaunch } from "../acp/presets";
+import { MCP_STDIO_PROXY_COMMAND, isCompiledBinary, mcpStdioProxyLaunch } from "../acp/proxy-launch";
 import { riskFor, targetOf } from "../acp/runner";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -379,5 +380,17 @@ describe("ACP agent runs inside Helm", () => {
     const runId = await send(th.id, "hello api");
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
     expect(lastAgentMessage(th.id)?.content).toBe("ok");
+  });
+});
+
+describe("stdio MCP bridge launch", () => {
+  test("uses the sibling script from source and the embedded subcommand in a compiled binary", () => {
+    const source = mcpStdioProxyLaunch(new URL("../acp/proxy-launch.ts", import.meta.url).href, "/usr/bin/bun");
+    expect(source?.command).toBe("/usr/bin/bun");
+    expect(source?.args[0]).toMatch(/mcp-stdio-proxy\.ts$/);
+    expect(mcpStdioProxyLaunch("file:///$bunfs/root/helmd", "/opt/helm/helmd")).toEqual({ command: "/opt/helm/helmd", args: [MCP_STDIO_PROXY_COMMAND] });
+    expect(isCompiledBinary("file:///B:/~BUN/root/helmd.exe")).toBe(true);
+    expect(isCompiledBinary(import.meta.url)).toBe(false);
+    expect(mcpStdioProxyLaunch(new URL("file:///nonexistent/helm/src/acp/runner.ts").href)).toBeUndefined();
   });
 });
