@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Allow WKWebView to reach Tailscale (100.64.0.0/10, WireGuard-encrypted)
+       and LAN pods over http:// and ws://. URL validation in Helm Desktop
+       still rejects insecure public HTTP hosts. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Helm connects to Helm pods running on this machine, your local network, and your Tailscale tailnet.</string>
+</dict>
+</plist>

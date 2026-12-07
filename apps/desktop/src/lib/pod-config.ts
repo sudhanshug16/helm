@@ -178,7 +178,7 @@ export interface PodProbe {
 type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 /** `GET /health` (public, no token): RTT, podId and version. */
-export async function probePod(baseUrl: string, request: FetchLike = globalThis.fetch.bind(globalThis), timeoutMs = 2500): Promise<PodProbe> {
+export async function probePod(baseUrl: string, request: FetchLike = globalThis.fetch.bind(globalThis), timeoutMs = 4000): Promise<PodProbe> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const started = performance.now();
