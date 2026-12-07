@@ -8,6 +8,8 @@ import {
   MemoryFactType,
   MemoryScope,
   MessageId,
+  PROJECT_COLORS,
+  ProjectColor,
   TaskDomain,
   TaskPriority,
   TaskStatus,
@@ -38,6 +40,22 @@ export interface ToolServices {
 
 const TaskRef = z.string().min(1).describe("Task id (task_...) or key (T-12)");
 const RoleRef = z.string().min(1).describe("Agent role id (agt_...) or slug (builder)");
+const ProjectRef = z.string().min(1).describe("Project id (prj_...) or slug (core)");
+const ProjectScopeInput = {
+  project: ProjectRef.optional().describe("Scope to this project + Global. Omit to search across ALL projects + Global."),
+  includeGlobal: z.boolean().default(true).describe("With `project`: also include Global memory (default true)"),
+  includeAllProjects: z.boolean().default(false).describe("Ignore `project` and read across every project"),
+};
+
+function projectOf(core: HelmCore, ref: string) {
+  const project = core.getProject(ref);
+  if (!project) throw new Error(`unknown project ${ref}`);
+  return project;
+}
+
+/** `null` → Global, a ref → its project id, `undefined` → unchanged. */
+const projectIdOf = (core: HelmCore, ref: string | null | undefined) =>
+  ref === undefined ? undefined : ref === null || ref === "" || ref.toLowerCase() === "global" ? null : projectOf(core, ref).id;
 
 function roleOf(core: HelmCore, ref: string): AgentRole {
   const role = core.getRole(ref.replace(/^@/, ""));
@@ -60,6 +78,7 @@ const compactTask = (t: Task) => ({
   status: t.status,
   priority: t.priority,
   domain: t.domain,
+  projectId: t.projectId,
   ownerRoleId: t.ownerRoleId,
   labels: t.labels,
   pr: t.pr ? { repo: t.pr.repo, number: t.pr.number, ciStatus: t.pr.ciStatus, codexClean: t.pr.codexClean, headSha: t.pr.headSha } : undefined,
@@ -71,23 +90,77 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   const { core } = s;
   const t = <I>(tool: HelmTool<I>) => reg.register(tool);
 
+  /* ----------------------------- projects -------------------------------- */
+
+  t({
+    name: "helm_project_list",
+    title: "List projects",
+    description: "List projects (e.g. Core, Support, a client). Work and memory are Global unless they belong to one.",
+    input: z.object({ includeArchived: z.boolean().default(false) }),
+    policyName: "helm.project.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => ({ projects: core.listProjects(i) }),
+  });
+
+  t({
+    name: "helm_project_create",
+    title: "Create project",
+    description: "Create a project. Slug is generated from the name when omitted.",
+    input: z.object({
+      name: z.string().min(1).max(80),
+      description: z.string().optional(),
+      color: ProjectColor.optional().describe(`Accent #rrggbb, e.g. ${PROJECT_COLORS.slice(0, 3).join(", ")}`),
+      slug: z.string().optional(),
+    }),
+    policyName: "helm.project.create",
+    riskClass: "low_write",
+    target: (i) => i.name,
+    run: async (i) => ({ project: core.createProject(i) }),
+  });
+
+  t({
+    name: "helm_project_update",
+    title: "Update project",
+    description: "Rename, recolor, re-describe, archive or restore a project.",
+    input: z.object({
+      project: ProjectRef,
+      name: z.string().min(1).max(80).optional(),
+      description: z.string().optional(),
+      color: ProjectColor.optional(),
+      archived: z.boolean().optional(),
+    }),
+    policyName: "helm.project.update",
+    riskClass: "low_write",
+    target: (i) => i.project,
+    run: async (i) => {
+      const id = projectOf(core, i.project).id;
+      let project = i.name !== undefined || i.description !== undefined || i.color !== undefined
+        ? core.updateProject({ id, name: i.name, description: i.description, color: i.color })
+        : projectOf(core, id);
+      if (i.archived !== undefined) project = core.archiveProject(id, i.archived);
+      return { project };
+    },
+  });
+
   /* ------------------------------ tasks ---------------------------------- */
 
   t({
     name: "helm_task_list",
     title: "List tasks",
-    description: "List tasks on the Task Board. Defaults to active statuses (not shipped/archived).",
+    description: "List tasks on the Task Board. Defaults to active statuses (not shipped/archived) across every project.",
     input: z.object({
       status: z.array(TaskStatus).optional(),
       query: z.string().optional().describe("Full-text filter"),
       roleId: AgentId.optional(),
+      project: z.string().optional().describe('Project id/slug, or "global" for tasks in no project. Omit for all.'),
       limit: z.number().int().min(1).max(200).default(50),
     }),
     policyName: "helm.task.list",
     riskClass: "read",
     readOnly: true,
     run: async (i) => {
-      const r = core.listTasks({ status: i.status, query: i.query, roleId: i.roleId, limit: i.limit });
+      const r = core.listTasks({ status: i.status, query: i.query, roleId: i.roleId, limit: i.limit, projectId: projectIdOf(core, i.project) });
       return { tasks: r.items.map(compactTask), counts: r.counts };
     },
   });
@@ -109,10 +182,11 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_task_create",
     title: "Create task",
-    description: "Create a task on the Task Board.",
+    description: "Create a task on the Task Board. Global unless `project` is given.",
     input: z.object({
       title: z.string().min(1).max(300),
       description: z.string().optional(),
+      project: ProjectRef.optional(),
       domain: TaskDomain.optional(),
       priority: TaskPriority.optional(),
       status: z.enum(["backlog", "working"]).optional(),
@@ -123,13 +197,17 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     policyName: "helm.task.create",
     riskClass: "low_write",
     target: (i) => i.title,
-    run: async (i, ctx) => ({ task: compactTask(core.createTask(i as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) })) }),
+    run: async (i, ctx) => {
+      const { project, ...rest } = i;
+      const projectId = projectIdOf(core, project) ?? undefined;
+      return { task: compactTask(core.createTask({ ...rest, projectId } as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) })) };
+    },
   });
 
   t({
     name: "helm_task_update",
     title: "Update task",
-    description: "Patch task fields (title, description, priority, labels, owner, domain).",
+    description: 'Patch task fields (title, description, priority, labels, owner, domain, project — "global" or null moves it out of any project).',
     input: z.object({
       task: TaskRef,
       patch: z.object({
@@ -139,12 +217,17 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         domain: TaskDomain.optional(),
         labels: z.array(z.string()).optional(),
         ownerRoleId: AgentId.nullable().optional(),
+        project: z.string().nullable().optional().describe('Project id/slug; null or "global" for Global'),
       }),
     }),
     policyName: "helm.task.update",
     riskClass: "low_write",
     target: (i) => i.task,
-    run: async (i, ctx) => ({ task: compactTask(core.updateTask(i.task, i.patch, actorOf(ctx))) }),
+    run: async (i, ctx) => {
+      const { project, ...patch } = i.patch;
+      const projectId = projectIdOf(core, project);
+      return { task: compactTask(core.updateTask(i.task, { ...patch, ...(projectId !== undefined ? { projectId } : {}) }, actorOf(ctx))) };
+    },
   });
 
   t({
@@ -372,23 +455,39 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_memory_search",
     title: "Search memory",
-    description: "Hybrid (full-text + vector + graph) search over current memory facts.",
-    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10), scopeRoleId: AgentId.optional() }),
+    description:
+      "Hybrid (full-text + vector + graph) search over current memory facts. Searches every project + Global by default; pass `project` to focus on one project (+ Global).",
+    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10), scopeRoleId: AgentId.optional(), ...ProjectScopeInput }),
     policyName: "memory.search",
     riskClass: "read",
     readOnly: true,
-    run: async (i, ctx) => core.memory.searchMemory({ query: i.query, limit: i.limit, scopeRoleId: i.scopeRoleId ?? ctx.roleId }),
+    run: async (i, ctx) =>
+      core.memory.searchMemory({
+        query: i.query,
+        limit: i.limit,
+        scopeRoleId: i.scopeRoleId ?? ctx.roleId,
+        projectId: i.project ? projectOf(core, i.project).id : undefined,
+        includeGlobal: i.includeGlobal,
+        includeAllProjects: i.includeAllProjects,
+      }),
   });
 
   t({
     name: "helm_memory_episodes",
     title: "Search episodes",
-    description: "Search raw episodic memory (messages, events) by text.",
-    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10) }),
+    description: "Search raw episodic memory (messages, events) by text, across all projects unless `project` is given.",
+    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10), ...ProjectScopeInput }),
     policyName: "memory.search_episodes",
     riskClass: "read",
     readOnly: true,
-    run: async (i) => ({ hits: await core.memory.searchEpisodes(i.query, { limit: i.limit }) }),
+    run: async (i) => ({
+      hits: await core.memory.searchEpisodes(i.query, {
+        limit: i.limit,
+        projectId: i.project ? projectOf(core, i.project).id : undefined,
+        includeGlobal: i.includeGlobal,
+        includeAllProjects: i.includeAllProjects,
+      }),
+    }),
   });
 
   t({
@@ -413,6 +512,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       factType: MemoryFactType.optional(),
       provenanceMessageIds: z.array(MessageId).default([]),
       roleScoped: z.boolean().default(false).describe("Only visible to this agent role"),
+      project: ProjectRef.optional().describe("Record as knowledge of this project (default Global)"),
     }),
     policyName: "memory.upsert_fact",
     riskClass: "low_write",
@@ -425,25 +525,33 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         factType: i.factType,
         provenanceMessageIds: i.provenanceMessageIds,
         ...(i.roleScoped && ctx.roleId ? { scopeRoleId: ctx.roleId } : {}),
+        ...(i.project ? { scopeProjectId: projectOf(core, i.project).id } : {}),
       }),
   });
 
   t({
     name: "helm_memory_blocks",
     title: "List working memory",
-    description: "List working-memory blocks (global, role, task).",
-    input: z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional() }),
+    description: "List working-memory blocks (global, project, role, task). All blocks unless `project` narrows to that project + non-project blocks.",
+    input: z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional(), ...ProjectScopeInput }),
     policyName: "memory.blocks.list",
     riskClass: "read",
     readOnly: true,
-    run: async (i) => core.memory.listWorkingBlocks(i),
+    run: async (i) =>
+      core.memory.listWorkingBlocks({
+        scope: i.scope,
+        scopeId: i.scopeId,
+        projectId: i.project ? projectOf(core, i.project).id : undefined,
+        includeGlobal: i.includeGlobal,
+        includeAllProjects: i.includeAllProjects,
+      }),
   });
 
   t({
     name: "helm_memory_block_write",
     title: "Write working memory",
     description:
-      "Create or update a working-memory block by (scope, scopeId, label). Optimistic concurrency: pass the version you read (omit to create).",
+      'Create or update a working-memory block by (scope, scopeId, label). Use scope "project" with the project id/slug as scopeId for project briefs. Optimistic concurrency: pass the version you read (omit to create).',
     input: z.object({
       scope: MemoryScope,
       scopeId: z.string().default("global"),
@@ -455,7 +563,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     riskClass: "low_write",
     target: (i) => `${i.scope}:${i.scopeId}:${i.label}`,
     run: async (i, ctx) => {
-      const block = core.memory.ensureWorkingBlock({ scope: i.scope, scopeId: i.scopeId, label: i.label, updatedBy: actorOf(ctx) });
+      const scopeId = i.scope === "project" ? projectOf(core, i.scopeId).id : i.scopeId;
+      const block = core.memory.ensureWorkingBlock({ scope: i.scope, scopeId, label: i.label, updatedBy: actorOf(ctx) });
       return core.memory.updateWorkingBlock({
         id: block.id,
         content: i.content,
@@ -486,11 +595,15 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_decision_list",
     title: "List decisions",
     description: "List decision requests in the owner's approval inbox.",
-    input: z.object({ status: z.array(z.enum(["pending", "approved_once", "approved_allowance", "denied", "expired"])).optional(), limit: z.number().int().min(1).max(200).default(50) }),
+    input: z.object({
+      status: z.array(z.enum(["pending", "approved_once", "approved_allowance", "denied", "expired"])).optional(),
+      project: z.string().optional().describe('Project id/slug, or "global". Omit for all.'),
+      limit: z.number().int().min(1).max(200).default(50),
+    }),
     policyName: "helm.decision.list",
     riskClass: "read",
     readOnly: true,
-    run: async (i) => core.listDecisions(i),
+    run: async (i) => core.listDecisions({ status: i.status, limit: i.limit, projectId: projectIdOf(core, i.project) }),
   });
 
   t({
@@ -503,6 +616,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       target: z.string().default(""),
       preview: z.record(z.string(), z.unknown()).default({}),
       urgent: z.boolean().default(false),
+      project: ProjectRef.optional().describe("Defaults to the current task's project (else Global)"),
     }),
     policyName: "helm.decision.request",
     riskClass: "low_write",
@@ -518,6 +632,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         previewPayload: i.preview,
         urgentBypass: i.urgent,
         ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+        ...(i.project ? { projectId: projectOf(core, i.project).id } : {}),
         ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
         ...(ctx.runId ? { runId: ctx.runId } : {}),
       });

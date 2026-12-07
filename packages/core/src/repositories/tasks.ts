@@ -10,6 +10,7 @@ import {
   TaskUpdateInput,
   type AgentId,
   type Breadcrumb,
+  type ProjectId,
   type BreadcrumbId,
   type BreadcrumbKind,
   type TaskDomain,
@@ -35,6 +36,7 @@ export interface TaskRow {
   status: string;
   domain: string;
   priority: string;
+  project_id: string | null;
   source: string;
   source_ref: string | null;
   reporter: string;
@@ -78,6 +80,7 @@ export const taskFromRow = (r: TaskRow): Task =>
     status: r.status as TaskStatus,
     domain: r.domain as TaskDomain,
     priority: r.priority as TaskPriority,
+    projectId: opt(r.project_id) as ProjectId | undefined,
     ownerRoleId: opt(r.assigned_role_id) as AgentId | undefined,
     assigneeRoleIds: parseJson<AgentId[]>(r.assignee_role_ids_json, []),
     threadId: opt(r.thread_id) as ThreadId | undefined,
@@ -115,6 +118,8 @@ export interface TaskListQuery {
   /** Defaults to the active statuses (everything except shipped / archived). */
   status?: TaskStatus[];
   domain?: TaskDomain;
+  /** A project id; `null` = only Global tasks; omit for every task. */
+  projectId?: string | null;
   roleId?: string;
   query?: string;
   needsAttention?: boolean;
@@ -144,6 +149,7 @@ export interface InsertTaskRaw {
   status: TaskStatus;
   domain: TaskDomain;
   priority: TaskPriority;
+  projectId?: string;
   ownerRoleId?: string;
   labels?: string[];
   pr?: TaskPRInfo;
@@ -254,6 +260,8 @@ export class TaskRepository {
     const where = [`status IN (${placeholders(statuses.length)})`];
     const params: SqlParam[] = [...statuses];
     if (q.domain) (where.push("domain = ?"), params.push(q.domain));
+    if (q.projectId === null) where.push("project_id IS NULL");
+    else if (q.projectId) (where.push("project_id = ?"), params.push(q.projectId));
     if (q.roleId) {
       where.push("(assigned_role_id = ? OR EXISTS (SELECT 1 FROM json_each(assignee_role_ids_json) WHERE value = ?))");
       params.push(q.roleId, q.roleId);
@@ -334,6 +342,7 @@ export class TaskRepository {
     const p = TaskCreateInput.parse(input);
     const actor = opts.actor ?? "owner";
     return this.ctx.db.tx(() => {
+      if (p.projectId) this.requireProject(p.projectId);
       const now = nowOf(this.ctx);
       const task = this.insertRaw({
         title: p.title,
@@ -341,6 +350,7 @@ export class TaskRepository {
         status: p.status,
         domain: p.domain,
         priority: p.priority,
+        projectId: p.projectId,
         ownerRoleId: p.ownerRoleId,
         labels: p.labels,
         createdBy: actor,
@@ -380,6 +390,7 @@ export class TaskRepository {
         status: raw.status,
         domain: raw.domain,
         priority: raw.priority,
+        project_id: raw.projectId ?? null,
         source: raw.source ?? "helm",
         source_ref: raw.sourceRef ?? null,
         reporter: raw.reporter ?? "",
@@ -407,6 +418,7 @@ export class TaskRepository {
     const p = TaskUpdateInput.parse(patch);
     return this.ctx.db.tx(() => {
       const before = this.require(id);
+      if (p.projectId) this.requireProject(p.projectId);
       if (p.status && p.status !== before.status) this.moveStatus(before.id, p.status, actor);
       const now = nowOf(this.ctx);
       const fields = compact({
@@ -414,6 +426,7 @@ export class TaskRepository {
         description: p.description,
         domain: p.domain,
         priority: p.priority,
+        project_id: p.projectId === undefined ? undefined : p.projectId,
         assigned_role_id: p.ownerRoleId === undefined ? undefined : p.ownerRoleId,
         assignee_role_ids_json: p.assigneeRoleIds ? toJson(p.assigneeRoleIds) : undefined,
         labels_json: p.labels ? toJson(p.labels) : undefined,
@@ -432,6 +445,17 @@ export class TaskRepository {
           payload: { from: before.priority, to: p.priority },
         });
       }
+      if (p.projectId !== undefined && p.projectId !== (before.projectId ?? null)) {
+        const name = (id: string | null | undefined) =>
+          id ? (this.ctx.db.get<{ name: string }>("SELECT name FROM projects WHERE id = ?", id)?.name ?? id) : "Global";
+        this.addBreadcrumb({
+          taskId: before.id,
+          kind: "note",
+          label: `Project ${name(before.projectId)} → ${name(p.projectId)}`,
+          actorId: actor,
+          payload: { from: before.projectId ?? null, to: p.projectId },
+        });
+      }
       if (p.ownerRoleId !== undefined && p.ownerRoleId !== (before.ownerRoleId ?? null)) {
         this.addBreadcrumb({
           taskId: before.id,
@@ -444,6 +468,10 @@ export class TaskRepository {
       if (p.pr) this.prBreadcrumbs(before, p.pr, actor);
       return this.get(before.id) as Task;
     });
+  }
+
+  private requireProject(id: string): void {
+    if (!this.ctx.db.get("SELECT 1 FROM projects WHERE id = ? AND deleted_at IS NULL", id)) throw notFound("project", id);
   }
 
   private prBreadcrumbs(before: Task, pr: TaskPRInfo, actor: string): void {

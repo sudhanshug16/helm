@@ -14,6 +14,7 @@ export * from "./policy/policy-engine";
 export * from "./repositories/context";
 export * from "./repositories/settings";
 export * from "./repositories/roles";
+export * from "./repositories/projects";
 export * from "./repositories/threads";
 export * from "./repositories/tasks";
 export * from "./repositories/runs";

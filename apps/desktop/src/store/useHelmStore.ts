@@ -1,7 +1,8 @@
 import {
   isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type MemoryEntityCount, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
+  type MemoryEntityCount, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
+  type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -21,6 +22,8 @@ export type Section = "board" | "inbox" | "agents" | "memory" | "system";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 
 interface Snapshot {
+  /** Every project, archived included (badges still resolve); pickers show only active ones. */
+  projects: Project[];
   tasks: Task[];
   threads: Thread[];
   roles: AgentRole[];
@@ -48,7 +51,7 @@ interface Snapshot {
 }
 
 const emptySnapshot = (): Snapshot => ({
-  tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
+  projects: [], tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
   episodes: [], episodeTotal: 0, memoryEntities: [], factTotal: 0, pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {}, updateStatus: null,
 });
 
@@ -56,6 +59,29 @@ const clearedView = () => ({
   taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
   history: { shipped: undefined, archived: undefined }, counts: {},
 });
+
+const PROJECT_KEY = "helm.projectId";
+
+/** The persisted project filter (`null` = All projects / Global). */
+export function readActiveProject(): ProjectId | null {
+  try {
+    const value = localStorage.getItem(PROJECT_KEY);
+    return value && value.startsWith("prj_") ? value as ProjectId : null;
+  } catch { return null; }
+}
+
+function saveActiveProject(id: ProjectId | null) {
+  try {
+    if (id) localStorage.setItem(PROJECT_KEY, id); else localStorage.removeItem(PROJECT_KEY);
+  } catch { /* storage may be disabled */ }
+}
+
+/** Keep the filter only while it names a live (non-archived) project. */
+export function validActiveProject(projects: Project[], id: ProjectId | null): ProjectId | null {
+  return id && projects.some((project) => project.id === id && !project.archivedAt) ? id : null;
+}
+
+export type ProjectModalState = { mode: "create" } | { mode: "edit"; id: ProjectId };
 
 export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
   return items.some(({ id }) => id === item.id) ? items.map((old) => old.id === item.id ? item : old) : [item, ...items];
@@ -85,7 +111,10 @@ interface HelmStore extends Snapshot {
   session: number;
   issue?: string;
   section: Section;
-  domain: TaskDomain;
+  /** Board / Inbox / Memory project filter. `null` = All projects (Global + every project). */
+  activeProjectId: ProjectId | null;
+  /** Create / edit project modal (rendered by the shell so any view or the palette can open it). */
+  projectModal?: ProjectModalState;
   taskId?: TaskId;
   threadId?: ThreadId;
   messageId?: ThreadMessage["id"];
@@ -124,7 +153,11 @@ interface HelmStore extends Snapshot {
   disconnect(): void;
   stop(): void;
   navigate(section: Section): void;
-  setDomain(domain: TaskDomain): void;
+  setActiveProject(id: ProjectId | null): void;
+  openProjectModal(state?: ProjectModalState): void;
+  createProject(input: ProjectCreateInput): Promise<Project>;
+  updateProject(input: ProjectUpdateInput): Promise<Project>;
+  archiveProject(id: ProjectId, archived?: boolean): Promise<Project>;
   openTask(id?: TaskId): void;
   openThread(id: ThreadId, messageId?: ThreadMessage["id"]): void;
   openFact(entity: string): void;
@@ -137,7 +170,8 @@ interface HelmStore extends Snapshot {
   loadMessages(id: ThreadId): Promise<void>;
   loadHistory(status: HistoryStatus): Promise<void>;
   getCounts(): Promise<void>;
-  quickAdd(title: string): Promise<Task>;
+  /** Create + dispatch. `projectId` defaults to the active project; pass `null` for Global. */
+  quickAdd(title: string, opts?: { projectId?: ProjectId | null }): Promise<Task>;
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
 }
 
@@ -165,9 +199,10 @@ async function allPages<T>(
 
 async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
-  const [tasks, { roles }, ...extras] = await Promise.all([
+  const [tasks, { roles }, projectsResult, ...extras] = await Promise.all([
     allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
     call("agents.list", {}),
+    call("projects.list", { includeArchived: true }).then(({ projects }) => projects, () => undefined),
     Promise.allSettled([
       allPages((cursor) => call("threads.list", { cursor, limit: 500 })),
       allPages((cursor) => call("decisions.list", { cursor, limit: 500 })),
@@ -186,6 +221,7 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
   const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, episodes, facts] = extras[0];
   return {
     tasks, roles,
+    ...(projectsResult && { projects: projectsResult }),
     ...(threads.status === "fulfilled" && { threads: threads.value }),
     ...(decisions.status === "fulfilled" && { decisions: decisions.value }),
     ...(runs.status === "fulfilled" && { runs: runs.value }),
@@ -249,6 +285,14 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
       const text = state.streaming[event.messageId]?.text ?? "";
       return { streaming: { ...state.streaming, [event.messageId]: { threadId: event.threadId, runId: event.runId, text: text + event.delta } } };
+    }
+    case "project.created":
+    case "project.updated":
+    case "project.archived": {
+      const projects = upsert(state.projects, event.project);
+      const archived = !!event.project.archivedAt && state.activeProjectId === event.project.id;
+      if (archived) saveActiveProject(null);
+      return { projects, ...(archived && { activeProjectId: null }) };
     }
     case "agent.deleted": {
       const selected = state.threads.find((thread) => thread.id === state.threadId);
@@ -372,10 +416,29 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   return {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
-    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", domain: "hybrid",
+    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0, updatesFocus: 0,
     navigate: (section) => set({ section, taskId: undefined }),
-    setDomain: (domain) => set({ domain }),
+    setActiveProject: (activeProjectId) => {
+      saveActiveProject(activeProjectId);
+      set({ activeProjectId });
+    },
+    openProjectModal: (projectModal) => set({ projectModal }),
+    createProject: async (input) => {
+      const { project } = await get().call("projects.create", input);
+      accept({ type: "project.created", project });
+      return project;
+    },
+    updateProject: async (input) => {
+      const { project } = await get().call("projects.update", input);
+      accept({ type: "project.updated", project });
+      return project;
+    },
+    archiveProject: async (id, archived = true) => {
+      const { project } = await get().call("projects.archive", { id, archived });
+      accept({ type: archived ? "project.archived" : "project.updated", project });
+      return project;
+    },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
     openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
@@ -527,7 +590,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         try {
           const data = await snapshot(live, signal);
           if (epoch !== current) return;
-          set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }) }));
+          set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
+            ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
           const { taskId, threadId, history } = get();
           if (taskId) void get().loadTask(taskId).catch(() => {});
           if (threadId) void get().loadMessages(threadId).catch(() => {});
@@ -582,7 +646,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             if (epoch === current) await refreshOnce();
           };
           set({ ...emptySnapshot(), ...data, mode: "live", probing: false, issue: undefined, issueCode: undefined,
-            session: get().session + 1, ...clearedView() });
+            session: get().session + 1, ...clearedView(),
+            ...(data.projects && { activeProjectId: validActiveProject(data.projects, get().activeProjectId) }) });
           retryProbe = undefined;
           rememberPods(health.podId, data.pods);
           if (opts.notice) get().notify(opts.notice);
@@ -655,11 +720,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const [shipped, archived] = await Promise.all([count("shipped"), count("archived")]);
       if (generation === countsGeneration && session === get().session) set({ counts: { shipped, archived } });
     },
-    quickAdd: async (title) => {
+    quickAdd: async (title, opts = {}) => {
       const state = get();
-      const defaultSlug = { hybrid: "orchestrator", engineering: "builder", ops: "bizops" }[state.domain];
-      const role = state.roles.find((item) => item.slug === defaultSlug) ?? state.roles.find((item) => item.kind === "permanent") ?? state.roles[0];
-      const { task } = await state.call("tasks.create", { title, domain: state.domain, ownerRoleId: role?.id, status: "working" });
+      const role = state.roles.find((item) => item.slug === "orchestrator") ?? state.roles.find((item) => item.kind === "permanent") ?? state.roles[0];
+      const projectId = opts.projectId === undefined ? state.activeProjectId : opts.projectId;
+      const { task } = await state.call("tasks.create", {
+        title, domain: "hybrid", ownerRoleId: role?.id, status: "working", ...(projectId && { projectId }),
+      });
       accept({ type: "task.created", task });
       try {
         await get().sendTaskMessage(task, task.title);

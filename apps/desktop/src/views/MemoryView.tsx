@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, BookOpen, Brain, FileText, History, Network, Search, ShieldCheck } from "lucide-react";
-import { isFactCurrent, type MemoryEpisode, type MemoryFact, type MemorySearchHit, type WorkingMemoryBlock } from "@helm/protocol";
+import { ArrowRight, BookOpen, Brain, FileText, History, Network, Plus, Search, ShieldCheck } from "lucide-react";
+import { isFactCurrent, type MemoryEpisode, type MemoryFact, type MemorySearchHit, type ProjectId, type WorkingMemoryBlock } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { EvidenceLink } from "./InboxView";
+import { ProjectBadge, ProjectDot, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
 import { cx, EmptyState, Markdown, Modal, Pill, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
-import { dateLabel, dateTime, episodeKind, episodeKindLabel, episodePreview, episodeTitle, shortTime, sizeLabel, textLabel } from "../lib/presentation";
+import {
+  dateLabel, dateTime, episodeKind, episodeKindLabel, episodePreview, episodeTitle, matchesBlockProject, matchesFactProject, projectById,
+  shortTime, sizeLabel, textLabel,
+} from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 type Tab = "episodic" | "graph" | "working";
@@ -13,8 +17,54 @@ function FactTypePill({ fact }: { fact: MemoryFact }) {
   return fact.factType === "source_of_record" ? <Pill tone="info"><ShieldCheck size={10} />Source of record</Pill> : <Pill>{textLabel(fact.factType)}</Pill>;
 }
 
+/** "Global", the project's name, or the role / task scope. */
+function useBlockScope(block: WorkingMemoryBlock) {
+  const project = useHelmStore((state) => block.scope === "project" ? projectById(state.projects, block.scopeId) : undefined);
+  return { project, label: project?.name ?? (block.scope === "project" ? "Project" : textLabel(block.scope)) };
+}
+
+function NewBlockModal({ close, onCreated }: { close: () => void; onCreated: (block: WorkingMemoryBlock) => void }) {
+  const { call, activeProjectId, notify } = useHelmStore();
+  const [label, setLabel] = useState("");
+  const [projectId, setProjectId] = useState<ProjectId | null>(activeProjectId);
+  const action = useAction();
+  return <Modal title="New working block" width={440} onClose={close}
+    description="A short Markdown brief agents carry into every run. Project blocks only ride along on that project's work.">
+    <form className="flex flex-col gap-4" onSubmit={(event) => {
+      event.preventDefault();
+      const name = label.trim();
+      if (!name) return;
+      void action.run(async () => {
+        const { block, created } = await call("memory.blocks.create", { label: name, ...(projectId && { projectId }) });
+        useHelmStore.setState((state) => ({ blocks: upsert(state.blocks, block) }));
+        notify(created ? `${block.label} created` : `${block.label} already exists — opened it`);
+        onCreated(block);
+        close();
+      });
+    }}>
+      <label className="label">Label<input className="field" autoFocus required maxLength={120} placeholder="Conventions, Current priorities, Client brief…"
+        value={label} onChange={(event) => setLabel(event.target.value)} /></label>
+      <label className="label">Scope<ProjectSelect className="h-9" label="Block scope" value={projectId} onChange={setProjectId} /></label>
+      <div className="flex justify-end gap-2 border-t border-line pt-4">
+        <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
+        <button className="btn btn-primary" disabled={action.busy || !label.trim()}>Create block</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function BlockListItem({ block, active, onSelect }: { block: WorkingMemoryBlock; active: boolean; onSelect: () => void }) {
+  const scope = useBlockScope(block);
+  return <button type="button" onClick={onSelect} data-block={block.id}
+    className={cx("flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
+    <BookOpen size={13} className="shrink-0 text-fg-3" /><span className="min-w-0 flex-1 truncate">{block.label}</span>
+    <span className="flex max-w-[80px] items-center gap-1 text-2xs text-fg-3">{scope.project && <ProjectDot color={scope.project.color} size={6} />}
+      <span className="truncate">{scope.label}</span></span></button>;
+}
+
 function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
   const { call, notify } = useHelmStore();
+  const scope = useBlockScope(block);
   const [value, setValue] = useState(block.content);
   const [version, setVersion] = useState(block.version);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
@@ -32,7 +82,7 @@ function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
   }}>
     <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-5">
       <div className="min-w-0 flex-1"><h2 className="truncate text-sm font-semibold">{block.label}</h2>
-        <p className="text-2xs text-fg-3 tnum">{textLabel(block.scope)} · v{block.version} · {dateTime(block.updatedAt)}</p></div>
+        <p className="text-2xs text-fg-3 tnum">{scope.label} · v{block.version} · {dateTime(block.updatedAt)}</p></div>
       <Segmented label="Editor mode" size="sm" value={mode} onChange={setMode} options={[{ value: "edit", label: "Edit" }, { value: "preview", label: "Preview" }]} />
       <button className="btn btn-primary" disabled={action.busy || outOfDate || !dirty}>Save</button>
     </header>
@@ -47,26 +97,33 @@ function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
 }
 
 function WorkingMemory() {
-  const { blocks, allowances, roles, call } = useHelmStore();
+  const { blocks: allBlocks, allowances, roles, call, activeProjectId } = useHelmStore();
   const [selected, setSelected] = useState<WorkingMemoryBlock["id"]>();
+  const [creating, setCreating] = useState(false);
   const action = useAction();
+  // Project selected: its blocks first, then Global / role / task blocks. All projects: everything.
+  const blocks = allBlocks.filter((item) => matchesBlockProject(item, activeProjectId))
+    .sort((a, b) => Number(b.scope === "project") - Number(a.scope === "project") || Number(b.scope === "global") - Number(a.scope === "global") || a.label.localeCompare(b.label));
   const block = blocks.find((item) => item.id === selected) ?? blocks[0];
   const active = allowances.filter((item) => !item.revokedAt && (!item.expiresAt || Date.parse(item.expiresAt) > Date.now()));
   return <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-5">
     <section className="card flex h-[440px] shrink-0 overflow-hidden">
       <aside className="flex w-[220px] shrink-0 flex-col border-r border-line bg-rail">
-        <p className="section-title flex h-12 items-center border-b border-line px-4">Working blocks</p>
+        <div className="flex h-12 items-center border-b border-line pr-2 pl-4">
+          <p className="section-title flex-1">Working blocks</p>
+          <button type="button" className="icon-btn size-6" title="New working block" aria-label="New working block" onClick={() => setCreating(true)}><Plus size={13} /></button>
+        </div>
         <div className="flex flex-col gap-0.5 overflow-y-auto p-2">
-          {blocks.map((item) => <button type="button" key={item.id} onClick={() => setSelected(item.id)}
-            className={cx("flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]", block?.id === item.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
-            <BookOpen size={13} className="shrink-0 text-fg-3" /><span className="min-w-0 flex-1 truncate">{item.label}</span>
-            <span className="text-2xs text-fg-3">{textLabel(item.scope)}</span></button>)}
+          {blocks.map((item) => <BlockListItem key={item.id} block={item} active={block?.id === item.id} onSelect={() => setSelected(item.id)} />)}
           {!blocks.length && <p className="px-2 py-3 text-xs text-fg-3">No blocks yet.</p>}
         </div>
       </aside>
       {block ? <MemoryBlockEditor key={block.id} block={block} />
-        : <div className="grid flex-1 place-items-center"><EmptyState icon={BookOpen} title="No working memory">Blocks are short Markdown briefs agents carry into every run — preferences, current priorities, conventions.</EmptyState></div>}
+        : <div className="grid flex-1 place-items-center"><EmptyState icon={BookOpen} title="No working memory"
+          action={<button className="btn" onClick={() => setCreating(true)}><Plus size={13} /> New block</button>}>
+          Blocks are short Markdown briefs agents carry into every run — preferences, current priorities, conventions.</EmptyState></div>}
     </section>
+    {creating && <NewBlockModal close={() => setCreating(false)} onCreated={(created) => setSelected(created.id)} />}
     <section className="card overflow-hidden">
       <header className="flex h-11 items-center gap-2 border-b border-line px-4">
         <ShieldCheck size={14} className="text-fg-3" /><h2 className="text-sm font-semibold">Allowances</h2><span className="text-xs text-fg-3 tnum">{active.length}</span>
@@ -104,7 +161,7 @@ function FactTimeline({ facts, filter }: { facts: MemoryFact[]; filter: "current
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-sm font-semibold text-fg">{fact.entity}</span>
             <span className="font-mono text-xs text-fg-3">{fact.predicate}</span>
-            <span className="ml-auto flex items-center gap-1.5"><FactTypePill fact={fact} />
+            <span className="ml-auto flex items-center gap-1.5"><ProjectBadge projectId={fact.scopeProjectId} /><FactTypePill fact={fact} />
               {current ? <Pill tone="ok">Active</Pill> : <Pill>{fact.supersededBy ? "Superseded" : "Expired"}</Pill>}</span>
           </div>
           <p className={cx("text-[14px] text-fg", !current && "line-through decoration-fg-3")}>{fact.object}</p>
@@ -138,6 +195,7 @@ function EpisodeReader({ episode, close }: { episode: MemoryEpisode; close: () =
   const visible = content.slice(0, shown);
   const path = typeof episode.metadata.path === "string" ? episode.metadata.path : undefined;
   return <Modal title={episodeTitle(episode)} width={860} onClose={close} description={<span className="flex flex-wrap items-center gap-1.5 tnum">
+    <ProjectBadge projectId={episode.projectId} />
     <Pill>{episodeKindLabel(episode)}</Pill>
     {path && <span className="font-mono text-2xs">{path}</span>}
     <span className="text-2xs">· {dateTime(episode.occurredAt)} · {sizeLabel(full?.content.length ?? episode.contentLength ?? content.length)}</span>
@@ -167,6 +225,7 @@ function EpisodeCard({ episode, open }: { episode: MemoryEpisode; open: (episode
     <span className="flex min-w-0 items-center gap-2">
       <FileText size={13} className="shrink-0 text-fg-3" />
       <span className="min-w-0 flex-1 truncate text-sm font-semibold text-fg">{title}</span>
+      <ProjectBadge projectId={episode.projectId} />
       <Pill>{episodeKindLabel(episode)}</Pill>
     </span>
     <span className="line-clamp-2 text-[13px] text-fg-2">{episode.snippet ? episodePreview(episode.snippet, 260) : episodePreview(episode.content)}</span>
@@ -183,7 +242,7 @@ function FactCard({ fact, matchedBy, trace }: { fact: MemoryFact; matchedBy?: st
   return <article className="card group flex flex-col gap-1.5 p-4 transition-colors hover:border-line-2">
     <div className="flex items-center gap-2"><span className="text-sm font-semibold">{fact.entity}</span>
       <span className="font-mono text-xs text-fg-3">{fact.predicate}</span>
-      <span className="ml-auto flex items-center gap-1.5"><FactTypePill fact={fact} />{matchedBy && <Pill>{textLabel(matchedBy)}</Pill>}</span></div>
+      <span className="ml-auto flex items-center gap-1.5"><ProjectBadge projectId={fact.scopeProjectId} /><FactTypePill fact={fact} />{matchedBy && <Pill>{textLabel(matchedBy)}</Pill>}</span></div>
     <p className="text-[14px] text-fg">{fact.object}</p>
     <div className="flex items-center gap-2 text-2xs text-fg-3 tnum"><span>{shortTime(fact.ingestedAt)}</span>
       {!isFactCurrent(fact) && <Pill className="h-4">Superseded</Pill>}
@@ -192,7 +251,16 @@ function FactCard({ fact, matchedBy, trace }: { fact: MemoryFact; matchedBy?: st
 }
 
 function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
-  const { episodes, episodeTotal, call } = useHelmStore(useShallow((state) => ({ episodes: state.episodes, episodeTotal: state.episodeTotal, call: state.call })));
+  const { episodes: allEpisodes, episodeTotal, call, activeProjectId, projects } = useHelmStore(useShallow((state) => ({
+    episodes: state.episodes, episodeTotal: state.episodeTotal, call: state.call, activeProjectId: state.activeProjectId, projects: state.projects,
+  })));
+  const activeProject = projectById(projects, activeProjectId ?? undefined);
+  // With a project selected, search covers that project + Global by default; one click widens to every project.
+  const [reach, setReach] = useState<"project" | "all">("project");
+  const episodes = useMemo(() => {
+    if (!activeProjectId || reach === "all") return allEpisodes;
+    return allEpisodes.filter((episode) => !episode.projectId || episode.projectId === activeProjectId);
+  }, [allEpisodes, activeProjectId, reach]);
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
   const [results, setResults] = useState<{ hits: MemorySearchHit[]; episodes: MemoryEpisode[] }>();
@@ -206,9 +274,11 @@ function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
     const controller = new AbortController();
     setSearching(true);
     const timer = setTimeout(() => {
-      call("memory.search", { query: term, limit: 40 }, controller.signal).then((result) => {
+      const scope = activeProjectId ? { projectId: activeProjectId, includeGlobal: true, includeAllProjects: reach === "all" } : {};
+      call("memory.search", { query: term, limit: 40, ...scope }, controller.signal).then((result) => {
         if (controller.signal.aborted) return;
-        setResults({ hits: result.hits, episodes: result.episodes ?? [] });
+        const foundEpisodes = (result.episodes ?? []).filter((episode) => !activeProjectId || reach === "all" || !episode.projectId || episode.projectId === activeProjectId);
+        setResults({ hits: result.hits, episodes: foundEpisodes });
         useHelmStore.setState((state) => ({ facts: result.hits.map((hit) => hit.fact).reduce(upsert, state.facts) }));
       }).catch((error: Error) => {
         if (!controller.signal.aborted) useHelmStore.getState().notify(error.message);
@@ -217,7 +287,7 @@ function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
       });
     }, 200);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [query, call]);
+  }, [query, call, activeProjectId, reach]);
 
   const kinds = useMemo(() => {
     const counts = new Map<string, { label: string; count: number }>();
@@ -237,6 +307,13 @@ function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
           placeholder="Search what Helm remembers — guides, decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
         {searching && <Spinner size={14} />}
       </label>
+      {activeProject && <div className="-mt-2 flex items-center gap-2 text-xs text-fg-3">
+        <Segmented label="Search reach" size="sm" value={reach} onChange={setReach} options={[
+          { value: "project", label: <><ProjectDot color={activeProject.color} size={6} /> Global + {activeProject.name}</> },
+          { value: "all", label: "Include all projects" },
+        ]} />
+        <span>{reach === "all" ? "Searching every project and Global." : `Searching ${activeProject.name} and Global memory.`}</span>
+      </div>}
       {results ? results.hits.length || results.episodes.length ? <>
         {results.episodes.length > 0 && <section className="flex flex-col gap-2" aria-label="Matching episodes">
           <p className="section-title tnum">Episodes · {results.episodes.length}</p>
@@ -270,7 +347,10 @@ function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
 function KnowledgeGraph({ entity, setEntity, history, tracing, trace, clear }: {
   entity: string; setEntity: (value: string) => void; history?: MemoryFact[]; tracing: boolean; trace: (entity: string) => void; clear: () => void;
 }) {
-  const { facts, memoryEntities, factTotal } = useHelmStore(useShallow((state) => ({ facts: state.facts, memoryEntities: state.memoryEntities, factTotal: state.factTotal })));
+  const { facts: allFacts, memoryEntities, factTotal, activeProjectId } = useHelmStore(useShallow((state) => ({
+    facts: state.facts, memoryEntities: state.memoryEntities, factTotal: state.factTotal, activeProjectId: state.activeProjectId,
+  })));
+  const facts = useMemo(() => allFacts.filter((fact) => matchesFactProject(fact, activeProjectId, false)), [allFacts, activeProjectId]);
   const [filter, setFilter] = useState<"current" | "superseded" | "all">("current");
   const [find, setFind] = useState("");
   // Entities from the pod, plus any seen only in loaded facts (older pods without memory.facts.list).
@@ -359,6 +439,7 @@ export function MemoryView() {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Memory" icon={Brain}>
+      <ProjectPicker />
       <Segmented label="Memory" value={tab} onChange={setTab} options={[
         { value: "episodic", label: <><History size={12} /> Episodic</>, count: episodeTotal },
         { value: "graph", label: <><Network size={12} /> Knowledge graph</>, count: factTotal },

@@ -480,6 +480,64 @@ CREATE VIEW IF NOT EXISTS v_decisions AS
   FROM decisions;
 `;
 
-export const MIGRATIONS: readonly Migration[] = [{ version: 1, name: "core", sql: M001_CORE }];
+/**
+ * v2 — first-class projects. Purely additive so live v1 databases (with
+ * imported tasks / memory) migrate in place: every existing row stays Global
+ * (`project_id` / `scope_project_id` NULL). Views are recreated to expose the
+ * new columns to agent SQL.
+ */
+const M002_PROJECTS = /* sql */ `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,                         -- unique among live projects, enforced in code
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  color TEXT NOT NULL DEFAULT '#95a2b3',
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug);
+CREATE INDEX IF NOT EXISTS idx_projects_active ON projects(archived_at, name);
+
+ALTER TABLE tasks ADD COLUMN project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, status, updated_at);
+
+ALTER TABLE decisions ADD COLUMN project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_id, status);
+
+ALTER TABLE memory_facts ADD COLUMN scope_project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_memory_facts_project ON memory_facts(scope_project_id) WHERE superseded_by IS NULL;
+
+ALTER TABLE memory_episodes ADD COLUMN project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_memory_episodes_project ON memory_episodes(project_id, occurred_at);
+
+DROP VIEW IF EXISTS v_tasks;
+CREATE VIEW v_tasks AS
+  SELECT id, 'T-' || key_num AS key, title, description, status, domain, priority, project_id, source, reporter,
+         assigned_role_id AS owner_role_id, labels_json, unread_count, needs_attention,
+         created_at, updated_at, shipped_at, archived_at
+  FROM tasks;
+DROP VIEW IF EXISTS v_current_facts;
+CREATE VIEW v_current_facts AS
+  SELECT id, entity, predicate, object, fact_type, scope_role_id, scope_project_id, confidence, valid_from, valid_until, ingested_at
+  FROM memory_facts WHERE superseded_by IS NULL;
+DROP VIEW IF EXISTS v_episodes;
+CREATE VIEW v_episodes AS
+  SELECT id, kind, role_id, task_id, thread_id, project_id, actor, content, occurred_at FROM memory_episodes;
+DROP VIEW IF EXISTS v_decisions;
+CREATE VIEW v_decisions AS
+  SELECT id, task_id, project_id, role_id, requester_type, action_tool, action_target, risk_class, summary, status,
+         urgent_bypass, created_at, resolved_at
+  FROM decisions;
+CREATE VIEW IF NOT EXISTS v_projects AS
+  SELECT id, slug, name, description, color, archived_at, created_at, updated_at FROM projects WHERE deleted_at IS NULL;
+`;
+
+export const MIGRATIONS: readonly Migration[] = [
+  { version: 1, name: "core", sql: M001_CORE },
+  { version: 2, name: "projects", sql: M002_PROJECTS },
+];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

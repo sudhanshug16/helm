@@ -1,12 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
-  DaemonSystemMethods, type AgentId, type ClientUpdateRegistration, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage, type MeshUpdateStatus, type UpdateClientCommand,
+  DaemonSystemMethods, slugifyProjectName, type AgentId, type ClientUpdateRegistration, type DaemonSystemOutput, type HelmStreamEvent,
+  type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand,
 } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
-import { applyEvent, useHelmStore } from "../../store/useHelmStore";
+import { applyEvent, readActiveProject, useHelmStore, validActiveProject } from "../../store/useHelmStore";
 import { emptyPodConfig } from "../pod-config";
-import { activeSyncs, matchesDomain, syncedText, syncPillText, syncStatsText, taskSearch } from "../presentation";
+import {
+  activeProjects, activeSyncs, decisionProjectId, matchesBlockProject, matchesDecisionProject, matchesDomain, matchesFactProject, matchesProject,
+  syncedText, syncPillText, syncStatsText, taskSearch,
+} from "../presentation";
 
 const memory = new Map<string, string>();
 if (!globalThis.localStorage) {
@@ -29,6 +33,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   const podId = newId("pod");
   const roles = seedDefaults ? instantiateDefaultRolePacks() : [];
   const tasks: Task[] = [];
+  const projects: Project[] = [];
   const threads: Thread[] = [];
   const messages: ThreadMessage[] = [];
   const calls: string[] = [];
@@ -44,6 +49,19 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
     "tasks.list": ({ status }: { status?: Task["status"][] }) => page(tasks.filter((task) => !status || status.includes(task.status))),
     "agents.list": () => ({ roles }),
+    "projects.list": ({ includeArchived }: { includeArchived: boolean }) => ({ projects: projects.filter((p) => includeArchived || !p.archivedAt) }),
+    "projects.create": (input: { name: string; color?: string }) => {
+      const now = nowIso();
+      const project: Project = { id: newId("project"), slug: slugifyProjectName(input.name), name: input.name, description: "",
+        color: input.color ?? "#7c8cff", createdAt: now, updatedAt: now };
+      projects.push(project);
+      return { project };
+    },
+    "projects.archive": ({ id, archived }: { id: ProjectId; archived: boolean }) => {
+      const project = projects.find((p) => p.id === id)!;
+      if (archived) project.archivedAt = nowIso(); else delete project.archivedAt;
+      return { project };
+    },
     "agents.delete": ({ id }: { id: AgentId }) => {
       const index = roles.findIndex((role) => role.id === id);
       if (index === -1) return { deleted: false };
@@ -61,10 +79,11 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     "allowances.list": () => page([]),
     "memory.proposals.list": () => page([]),
     "events.list": () => page([]),
-    "tasks.create": (input: { title: string; domain: Task["domain"]; status: Task["status"]; ownerRoleId?: Task["ownerRoleId"] }) => {
+    "tasks.create": (input: { title: string; domain: Task["domain"]; status: Task["status"]; ownerRoleId?: Task["ownerRoleId"]; projectId?: ProjectId }) => {
       const now = nowIso();
       const task: Task = {
         id: newId("task"), key: `T-${tasks.length + 1}`, title: input.title, description: "", status: input.status, domain: input.domain,
+        ...(input.projectId && { projectId: input.projectId }),
         priority: "normal", ownerRoleId: input.ownerRoleId, assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: now, updatedAt: now,
       };
       tasks.push(task);
@@ -127,7 +146,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     },
   });
   return {
-    origin: server.url.origin, roles, tasks, threads, messages, calls,
+    origin: server.url.origin, roles, tasks, projects, threads, messages, calls,
     setOnline(value: boolean) { online = value; },
     get registration() { return registration; },
     setUpdateStatus(value: MeshUpdateStatus) { updateStatus = value; },
@@ -449,6 +468,128 @@ test("Desktop ignores commands for other clients and deduplicates command IDs ac
     await waitFor(() => installs.length >= 2, "a new command after restart");
     expect(installs).toEqual(["update-one", "update-two"]);
   } finally {
+    pod.stop();
+  }
+});
+
+/* ------------------------------- projects ------------------------------- */
+
+const at = "2026-12-08T10:00:00.000Z";
+const projectOf = (name: string, extra: Partial<Project> = {}): Project => ({
+  id: newId("project"), slug: slugifyProjectName(name), name, description: "", color: "#7c8cff", createdAt: at, updatedAt: at, ...extra,
+});
+const taskOf = (title: string, projectId?: ProjectId): Task => ({
+  id: newId("task"), key: "T-1", title, description: "", status: "working", domain: "engineering", priority: "normal",
+  assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: at, updatedAt: at, ...(projectId && { projectId }),
+});
+
+test("project filters: All shows everything, a project shows its items (decisions via their task too)", () => {
+  const core = projectOf("Core");
+  const support = projectOf("Support");
+  const inCore = taskOf("core work", core.id);
+  const global = taskOf("global work");
+  expect([inCore, global].filter((task) => matchesProject(task.projectId, null))).toHaveLength(2);
+  expect([inCore, global].filter((task) => matchesProject(task.projectId, core.id))).toEqual([inCore]);
+
+  const decision = (extra: Partial<import("@helm/protocol").DecisionRequest>) => ({
+    id: newId("decision"), roleId: newId("agent"), requesterType: "agent" as const, requesterName: "b", actionTool: "x", actionTarget: "",
+    actionDigest: "abcdef0123", riskClass: "read" as const, summary: "s", previewPayload: {}, urgentBypass: false, status: "pending" as const,
+    createdAt: at, ...extra,
+  });
+  const viaTask = decision({ taskId: inCore.id });
+  const explicit = decision({ projectId: support.id });
+  const standalone = decision({});
+  const tasks = [inCore, global];
+  expect([viaTask, explicit, standalone].filter((d) => matchesDecisionProject(d, tasks, core.id))).toEqual([viaTask]);
+  expect([viaTask, explicit, standalone].filter((d) => matchesDecisionProject(d, tasks, support.id))).toEqual([explicit]);
+  expect([viaTask, explicit, standalone].filter((d) => matchesDecisionProject(d, tasks, null))).toHaveLength(3);
+  expect(decisionProjectId(viaTask, tasks)).toBe(core.id);
+  expect(decisionProjectId(standalone, tasks)).toBeUndefined();
+
+  const block = (scope: "global" | "project" | "role", scopeId: string) => ({
+    id: newId("block"), scope, scopeId, label: scope, content: "", version: 0, updatedBy: "owner", updatedAt: at,
+  });
+  const blocks = [block("global", "global"), block("project", core.id), block("project", support.id), block("role", newId("agent"))];
+  expect(blocks.filter((b) => matchesBlockProject(b, core.id)).map((b) => b.scopeId)).toEqual([blocks[0]!.scopeId, core.id, blocks[3]!.scopeId]);
+  expect(blocks.filter((b) => matchesBlockProject(b, null))).toHaveLength(4);
+
+  const fact = (scopeProjectId?: ProjectId) => ({
+    id: newId("memory"), entity: "e", predicate: "p", object: "o", factType: "entity" as const, confidence: 1, provenanceMessageIds: [],
+    validFrom: at, ingestedAt: at, ...(scopeProjectId && { scopeProjectId }),
+  });
+  const facts = [fact(), fact(core.id), fact(support.id)];
+  expect(facts.filter((f) => matchesFactProject(f, core.id))).toHaveLength(2);
+  expect(facts.filter((f) => matchesFactProject(f, core.id, true))).toHaveLength(3);
+  expect(activeProjects([support, projectOf("Archived", { archivedAt: at }), core]).map((p) => p.name)).toEqual(["Core", "Support"]);
+});
+
+test("project stream events upsert projects and archiving the active project falls back to All", () => {
+  const core = projectOf("Core");
+  const state = { ...useHelmStore.getState(), projects: [], activeProjectId: core.id };
+  const created = applyEvent(state, { type: "project.created", project: core });
+  expect(created.projects).toEqual([core]);
+  expect(created.activeProjectId).toBeUndefined();
+  const renamed = applyEvent({ ...state, projects: [core] }, { type: "project.updated", project: { ...core, name: "Core Platform" } });
+  expect(renamed.projects?.[0]?.name).toBe("Core Platform");
+  const archived = applyEvent({ ...state, projects: [core] }, { type: "project.archived", project: { ...core, archivedAt: at } });
+  expect(archived.activeProjectId).toBeNull();
+  expect(validActiveProject([core], core.id)).toBe(core.id);
+  expect(validActiveProject([{ ...core, archivedAt: at }], core.id)).toBeNull();
+  expect(validActiveProject([], core.id)).toBeNull();
+});
+
+test("projects hydrate on connect; creating, switching (persisted) and Quick Add pre-fill the active project", async () => {
+  const pod = mockPod({ seedDefaults: true });
+  const growth = projectOf("Growth");
+  pod.projects.push(growth, projectOf("Old", { archivedAt: at }));
+  try {
+    localStorage.removeItem("helm.projectId");
+    useHelmStore.setState({ activeProjectId: null });
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.projects.map((p) => p.name).sort()).toEqual(["Growth", "Old"]);
+    expect(live.activeProjectId).toBeNull();
+
+    // Global by default.
+    const global = await live.quickAdd("Global task");
+    expect(global.projectId).toBeUndefined();
+
+    const core = await useHelmStore.getState().createProject({ name: "Core" });
+    expect(useHelmStore.getState().projects.some((p) => p.id === core.id)).toBe(true);
+    useHelmStore.getState().setActiveProject(core.id);
+    expect(useHelmStore.getState().activeProjectId).toBe(core.id);
+    expect(readActiveProject()).toBe(core.id);
+
+    const scoped = await useHelmStore.getState().quickAdd("Core task");
+    expect(scoped.projectId).toBe(core.id);
+    const retargeted = await useHelmStore.getState().quickAdd("Growth task", { projectId: growth.id });
+    expect(retargeted.projectId).toBe(growth.id);
+    const forcedGlobal = await useHelmStore.getState().quickAdd("Back to global", { projectId: null });
+    expect(forcedGlobal.projectId).toBeUndefined();
+    const visible = useHelmStore.getState().tasks.filter((task) => matchesProject(task.projectId, useHelmStore.getState().activeProjectId));
+    expect(visible.map((task) => task.title)).toEqual(["Core task"]);
+
+    // Archiving the active project returns every view to All projects.
+    await useHelmStore.getState().archiveProject(core.id);
+    expect(useHelmStore.getState().activeProjectId).toBeNull();
+    expect(readActiveProject()).toBeNull();
+    useHelmStore.getState().setActiveProject(null);
+  } finally {
+    pod.stop();
+  }
+});
+
+test("a persisted project that the pod does not know resets to All projects on hydrate", async () => {
+  const pod = mockPod();
+  try {
+    const ghost = newId("project");
+    useHelmStore.getState().setActiveProject(ghost);
+    expect(readActiveProject()).toBe(ghost);
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.activeProjectId).toBeNull();
+  } finally {
+    useHelmStore.getState().setActiveProject(null);
     pod.stop();
   }
 });

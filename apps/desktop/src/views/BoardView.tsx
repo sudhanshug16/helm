@@ -1,18 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowRight, Columns3, CornerDownLeft, LayoutGrid, Plus, Rows3, Search, Timer, X } from "lucide-react";
-import { type Task } from "@helm/protocol";
+import { type ProjectId, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
+import { ProjectBadge, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
-import { age, domains, isEditing, matchesDomain, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
+import { age, isEditing, matchesProject, projectById, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
 import { activeStatuses, useHelmStore, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
 
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => ({
-    domain: state.domain,
+    allProjects: state.activeProjectId === null,
     role: state.roles.find((item) => item.id === task.ownerRoleId),
     running: state.runs.some((run) => run.taskId === task.id && (run.status === "running" || run.status === "queued")),
     unread: state.threads.some((thread) => thread.taskId === task.id && thread.unreadCount > 0),
@@ -22,13 +23,13 @@ function useTaskMeta(task: Task) {
 }
 
 function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
-  const { domain, decision } = useTaskMeta(task);
-  const pr = domain !== "ops" ? task.pr : undefined;
-  const ops = domain !== "engineering" && task.domain !== "engineering";
+  const { allProjects, decision } = useTaskMeta(task);
+  const pr = task.pr;
   const chips = [
+    allProjects && task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
     pr && <PRPills key="pr" pr={pr} compact={compact} />,
-    ops && decision?.status === "pending" && <Pill key="decision" tone="warn">Approval pending</Pill>,
-    ops && task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
+    decision?.status === "pending" && <Pill key="decision" tone="warn">Approval pending</Pill>,
+    task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
     ...(!pr ? task.labels.slice(0, compact ? 1 : 2).map((label) => <Pill key={label}>{label}</Pill>) : []),
   ].filter(Boolean);
   return chips.length ? <>{chips}</> : null;
@@ -72,16 +73,20 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
 
 export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
-    domain: store.domain, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
+    activeProjectId: store.activeProjectId, projects: store.projects, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
     counts: store.counts, history: store.history, loadHistory: store.loadHistory, getCounts: store.getCounts,
-    session: store.session, quickAdd: store.quickAdd, setDomain: store.setDomain,
+    session: store.session, quickAdd: store.quickAdd,
   })));
-  const { domain, tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session } = state;
+  const { activeProjectId, projects, tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session } = state;
   const [view, setView] = useState<"board" | "list">(() => {
     try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
   });
   const [collection, setCollection] = useState<Collection>("active");
   const [title, setTitle] = useState("");
+  // Quick Add files into the active project by default; the dropdown can retarget it (Global or another project).
+  const [quickProject, setQuickProject] = useState<ProjectId | null>(activeProjectId);
+  useEffect(() => { setQuickProject(activeProjectId); }, [activeProjectId]);
+  const activeProject = projectById(projects, activeProjectId ?? undefined);
   const [filter, setFilter] = useState("");
   const [historyError, setHistoryError] = useState("");
   const quick = useRef<HTMLInputElement>(null);
@@ -121,15 +126,15 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     const visible = collection === "active" ? tasks : history[collection] ?? [];
     return statuses.map((status) => ({
       status,
-      tasks: visible.filter((task) => task.status === status && matchesDomain(task, domain) && (!filter.trim() || taskSearch(task, filter))).sort(sortTasks),
+      tasks: visible.filter((task) => task.status === status && matchesProject(task.projectId, activeProjectId) && (!filter.trim() || taskSearch(task, filter))).sort(sortTasks),
     }));
-  }, [collection, domain, history, tasks, filter]);
+  }, [collection, activeProjectId, history, tasks, filter]);
   const ordered = groups.flatMap((group) => group.tasks);
-  const lensTotal = tasks.filter((task) => matchesDomain(task, domain)).length;
+  const lensTotal = tasks.filter((task) => matchesProject(task.projectId, activeProjectId)).length;
   const attention = threads.filter((item) => item.kind === "task_thread" && item.taskId && item.unreadCount > 0)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).flatMap((thread) => {
       const task = tasks.find((item) => item.id === thread.taskId);
-      return task && matchesDomain(task, domain) ? [{ task, thread }] : [];
+      return task && matchesProject(task.projectId, activeProjectId) ? [{ task, thread }] : [];
     });
   const open = (id: Task["id"]) => { remember(); openTask(id); };
   const navigateDetail = (direction: number) => {
@@ -149,8 +154,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
         {filter ? <button type="button" aria-label="Clear filter" onClick={() => setFilter("")} className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>
           : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
       </label>
-      <Segmented label="Lens" value={domain} onChange={state.setDomain}
-        options={(["hybrid", "engineering", "ops"] as const).map((value) => ({ value, label: domains[value] }))} />
+      <ProjectPicker />
       <Segmented label="Layout" value={view} onChange={(next) => { remember(); setView(next); }} options={[
         { value: "board", label: <Columns3 size={13} />, title: "Board" },
         { value: "list", label: <Rows3 size={13} />, title: "List" },
@@ -164,7 +168,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
-            if (value) void action.run(async () => { await state.quickAdd(value); setTitle(""); switchCollection("active"); });
+            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject }); setTitle(""); switchCollection("active"); });
           }}>
           {action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}
           <input ref={quick} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} aria-label="New task"
@@ -174,6 +178,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           <span className={cx("flex items-center gap-1.5 text-2xs text-fg-3 transition-opacity", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
             <Kbd><CornerDownLeft size={10} /></Kbd> create & dispatch{!roles.length && " (no agents yet)"}
           </span>
+          {projects.length > 0 && <ProjectSelect label="New task project" value={quickProject} onChange={setQuickProject} disabled={action.busy}
+            className="h-6 max-w-[150px] border-transparent bg-transparent text-xs text-fg-3 hover:border-line hover:text-fg-2" />}
         </form>
         <Segmented label="Collection" value={collection} onChange={switchCollection} options={[
           { value: "active", label: "Active", count: lensTotal },
@@ -206,7 +212,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
         ? <EmptyState icon={Archive} title={`Couldn’t load ${taskStatuses[collection].toLowerCase()} tasks`}>{historyError}</EmptyState>
         : <div className="grid h-40 place-items-center"><Spinner /></div>
         : collection === "active" && lensTotal === 0 && !filter
-          ? <EmptyState icon={LayoutGrid} title={domain === "hybrid" ? "No tasks yet" : `No ${domains[domain].toLowerCase()} tasks yet`}
+          ? <EmptyState icon={LayoutGrid} title={activeProject ? `No tasks in ${activeProject.name} yet` : "No tasks yet"}
             action={<button className="btn btn-primary" onClick={() => quick.current?.focus()}><Plus size={13} /> Create a task</button>}>
             Describe a bug, feature, or ops issue above. Helm files it and dispatches it to the right agent right away.
           </EmptyState>
