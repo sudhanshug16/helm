@@ -62,6 +62,12 @@ export const AgentRole = z.object({
   defaultDomain: TaskDomain.default("hybrid"),
   systemInstructions: z.string().min(1),
   modelConfig: ModelConfig,
+  preferredPodId: PodId.optional(),
+  podOverrides: z.record(z.string(), z.object({
+    acpCwd: z.string().optional(),
+    acpCommand: z.string().optional(),
+    acpArgs: z.array(z.string()).optional(),
+  })).optional(),
   /** Glob patterns over tool names. Empty = no tools. */
   allowedTools: z.array(z.string()).default([]),
   allowedMcpServers: z.array(z.string()).default([]),
@@ -77,6 +83,9 @@ export type AgentRole = z.infer<typeof AgentRole>;
 /** Role definition without identity/timestamps — what role packs ship and what `agents.upsert` accepts. */
 export const AgentRoleTemplate = AgentRole.omit({ id: true, createdAt: true, updatedAt: true });
 export type AgentRoleTemplate = z.infer<typeof AgentRoleTemplate>;
+
+export const AgentRoleUpsertInput = z.object({ id: AgentId.optional(), role: AgentRoleTemplate });
+export type AgentRoleUpsertInput = z.infer<typeof AgentRoleUpsertInput>;
 
 export const ThreadKind = z.enum(["role_main", "side_chat", "task_thread"]);
 export type ThreadKind = z.infer<typeof ThreadKind>;

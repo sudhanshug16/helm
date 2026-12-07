@@ -1,13 +1,20 @@
-import type { ConnectorConfig } from "@helm/protocol";
+import type { HelmCore } from "@helm/core";
+import type { ConnectorConfig, ConnectorStatus } from "@helm/protocol";
+import type { SecretStore } from "../../secrets";
 import { hmacSha256Hex, safeEqual } from "../../util/crypto";
 import { errorMessage, type Logger } from "../../util/log";
 import type { BusIngestResult, EventBus } from "../bus";
+import { configString, connectorSecret, publishConnectorStatus } from "./config";
 
 export interface SlackConnectorOptions {
+  core: HelmCore;
+  secrets: SecretStore;
+  isAnchor: () => boolean;
+  socketMode?: boolean;
   bus: EventBus;
   logger: Logger;
   fetch?: typeof fetch;
-  /** Resolved secrets (never persisted by the daemon). */
+  /** Local credential fallbacks. */
   signingSecret?: string;
   botToken?: string;
   appToken?: string;
@@ -25,6 +32,10 @@ export interface SlackHttpResult {
 }
 
 type Raw = Record<string, unknown>;
+interface SocketConfig {
+  connector: ConnectorConfig;
+  appToken: string;
+}
 
 const IGNORED_SUBTYPES = new Set([
   "bot_message",
@@ -46,27 +57,46 @@ const IGNORED_SUBTYPES = new Set([
  * dedupe, and self-bot suppression.
  */
 export class SlackConnector {
-  readonly connector: ConnectorConfig;
   private readonly fetchImpl: typeof fetch;
   private socket?: WebSocket;
-  private stopped = false;
+  private socketConfig?: SocketConfig;
+  private httpConfig?: { id: string; secret?: string };
+  private socketModeStarted = false;
   private retries = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
-  private botUserId?: string;
-  private status: "connected" | "connecting" | "disconnected" | "error" = "disconnected";
+  private status: ConnectorStatus = "disconnected";
 
   constructor(private readonly opts: SlackConnectorOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
-    this.botUserId = opts.botUserId;
-    this.connector = opts.bus.ensureConnector("slack", "Slack", {
-      signingSecret: "env:SLACK_SIGNING_SECRET",
-      botToken: "env:SLACK_BOT_TOKEN",
-      appToken: "env:SLACK_APP_TOKEN",
-    });
+    if (!opts.core.events.hasConnectorKind("slack")) {
+      opts.bus.ensureConnector("slack", "Slack", {
+        signingSecret: "env:SLACK_SIGNING_SECRET",
+        botToken: "env:SLACK_BOT_TOKEN",
+        appToken: "env:SLACK_APP_TOKEN",
+      });
+    }
+  }
+
+  get connector(): ConnectorConfig | undefined {
+    return this.opts.core.events.getConnectorByKind("slack", "Slack");
+  }
+
+  private secret(connector: ConnectorConfig | undefined, key: "signingSecret" | "appToken" | "botToken"): string | undefined {
+    if (connector?.enabled) return connectorSecret(connector, key, this.opts.secrets, this.opts[key]);
+  }
+
+  private socketToken(connector: ConnectorConfig | undefined): string | undefined {
+    const enabled = connector?.config.socketMode ?? this.opts.socketMode;
+    return enabled === false ? undefined : this.secret(connector, "appToken");
   }
 
   get configured(): { events: boolean; socketMode: boolean; canPost: boolean } {
-    return { events: !!this.opts.signingSecret, socketMode: !!this.opts.appToken, canPost: !!this.opts.botToken };
+    const connector = this.connector;
+    return {
+      events: !!this.secret(connector, "signingSecret"),
+      socketMode: !!this.socketToken(connector),
+      canPost: !!this.secret(connector, "botToken"),
+    };
   }
 
   get connectionStatus(): string {
@@ -75,8 +105,7 @@ export class SlackConnector {
 
   /* ---------------------------- Events API -------------------------------- */
 
-  verifySignature(rawBody: string, headers: Headers): boolean {
-    const secret = this.opts.signingSecret;
+  verifySignature(rawBody: string, headers: Headers, secret = this.secret(this.connector, "signingSecret")): boolean {
     if (!secret) return false;
     const ts = headers.get("x-slack-request-timestamp");
     const sig = headers.get("x-slack-signature");
@@ -87,14 +116,18 @@ export class SlackConnector {
   }
 
   handleHttp(rawBody: string, headers: Headers): SlackHttpResult {
-    if (!this.opts.signingSecret) return { status: 503, body: { error: "slack signing secret not configured" } };
-    if (!this.verifySignature(rawBody, headers)) return { status: 401, body: { error: "invalid slack signature" } };
+    const connector = this.connector;
+    const secret = this.secret(connector, "signingSecret");
+    if (!connector || !secret) return { status: 503, body: { error: "slack events are disabled or missing a signing secret" } };
+    if (!this.verifySignature(rawBody, headers, secret)) return { status: 401, body: { error: "invalid slack signature" } };
     let payload: Raw;
     try {
       payload = JSON.parse(rawBody) as Raw;
     } catch {
+      if (!this.socketConfig) this.setStatus(connector, "error", "Invalid Slack webhook JSON");
       return { status: 400, body: { error: "invalid json" } };
     }
+    if (!this.socketConfig) this.setStatus(connector, "connected");
     if (payload.type === "url_verification") return { status: 200, body: { challenge: payload.challenge } };
     const result = this.handleEnvelope(payload);
     return { status: 200, body: { ok: true, ...(result ? { eventId: result.event.id, duplicate: result.duplicate, runId: result.runId } : { ignored: true }) } };
@@ -102,10 +135,12 @@ export class SlackConnector {
 
   /** Normalize one `event_callback` payload into the bus. Returns undefined when suppressed. */
   handleEnvelope(payload: Raw): BusIngestResult | undefined {
-    if (payload.type !== "event_callback") return undefined;
+    const connector = this.connector;
+    if (!connector?.enabled || payload.type !== "event_callback") return undefined;
     const event = (payload.event ?? {}) as Raw;
     const auths = (payload.authorizations as Raw[] | undefined) ?? [];
-    const botUser = this.botUserId ?? (auths.find((a) => a.is_bot)?.user_id as string | undefined);
+    const botUser = configString(connector, "botUserId") ?? this.opts.botUserId ??
+      (auths.find((a) => a.is_bot)?.user_id as string | undefined);
     if (event.bot_id || (botUser && event.user === botUser)) return undefined;
     if (typeof event.subtype === "string" && IGNORED_SUBTYPES.has(event.subtype)) return undefined;
     if (event.type !== "message" && event.type !== "app_mention") return undefined;
@@ -115,12 +150,13 @@ export class SlackConnector {
     const channel = String(event.channel ?? "");
     // message + app_mention fire for the same post: dedupe on channel:ts, not event_id.
     const dedupeKey = event.ts ? `${channel}:${String(event.ts)}` : String(payload.event_id ?? crypto.randomUUID());
-    const isOwner = !!this.opts.ownerUserId && user === this.opts.ownerUserId;
+    const owner = configString(connector, "ownerUserId") ?? this.opts.ownerUserId;
+    const isOwner = !!owner && user === owner;
     const clean = botUser ? text.replaceAll(`<@${botUser}>`, "@helm").trim() : text.trim();
     return this.opts.bus.ingest(
       {
         source: "slack",
-        connectorId: this.connector.id,
+        connectorId: connector.id,
         dedupeKey,
         actorId: user,
         actorName: String((event.user_profile as Raw | undefined)?.display_name ?? (event.user_profile as Raw | undefined)?.real_name ?? user),
@@ -145,47 +181,83 @@ export class SlackConnector {
   /* ---------------------------- Socket Mode -------------------------------- */
 
   async startSocketMode(): Promise<void> {
-    if (!this.opts.appToken) return;
-    this.stopped = false;
-    await this.openSocket();
+    this.socketModeStarted = true;
+    await this.reload();
   }
 
-  private async openSocket(): Promise<void> {
-    if (this.stopped) return;
-    this.status = "connecting";
+  async reload(): Promise<void> {
+    const connector = this.connector;
+    const appToken = this.socketToken(connector);
+    const signingSecret = this.secret(connector, "signingSecret");
+    const httpChanged = this.httpConfig?.id !== connector?.id || this.httpConfig?.secret !== signingSecret;
+    this.httpConfig = connector ? { id: connector.id, secret: signingSecret } : undefined;
+    const next = this.socketModeStarted && connector && appToken && this.opts.isAnchor()
+      ? { connector, appToken } : undefined;
+    const current = this.socketConfig;
+    if (next && current?.connector.id === next.connector.id && current.appToken === next.appToken) return;
+    if (!next && !current) {
+      if (connector && (httpChanged || !connector.enabled || !signingSecret)) {
+        this.setStatus(connector, connector.enabled ? "disconnected" : "disabled");
+      } else if (!connector) this.status = "disconnected";
+      return;
+    }
+    this.closeSocket();
+    if (current) this.setStatus(current.connector, connector?.id === current.connector.id && !connector.enabled ? "disabled" : "disconnected");
+    if (next) {
+      this.socketConfig = next;
+      await this.openSocket(next);
+    }
+  }
+
+  private setStatus(connector: ConnectorConfig, status: ConnectorStatus, message?: string): void {
+    this.status = status;
+    publishConnectorStatus(this.opts.core, connector, status, message);
+  }
+
+  private async openSocket(config: SocketConfig): Promise<void> {
+    if (this.socketConfig !== config || !this.opts.isAnchor()) return;
+    this.setStatus(config.connector, "connecting");
     try {
       const res = await this.fetchImpl(`${this.apiBase}/apps.connections.open`, {
         method: "POST",
-        headers: { authorization: `Bearer ${this.opts.appToken}`, "content-type": "application/x-www-form-urlencoded" },
+        headers: { authorization: `Bearer ${config.appToken}`, "content-type": "application/x-www-form-urlencoded" },
       });
       const body = (await res.json()) as { ok: boolean; url?: string; error?: string };
+      if (this.socketConfig !== config || !this.opts.isAnchor()) return;
       if (!body.ok || !body.url) throw new Error(body.error ?? "apps.connections.open failed");
       const WS = this.opts.WebSocketImpl ?? WebSocket;
       const ws = new WS(body.url);
       this.socket = ws;
-      ws.onmessage = (ev) => this.onSocketMessage(ws, typeof ev.data === "string" ? ev.data : String(ev.data));
-      ws.onclose = () => {
-        if (this.socket === ws) {
-          this.socket = undefined;
-          this.status = "disconnected";
-          this.scheduleReconnect();
+      ws.onmessage = (ev) => {
+        if (this.socket === ws && this.opts.isAnchor()) {
+          this.onSocketMessage(ws, config, typeof ev.data === "string" ? ev.data : String(ev.data));
         }
       };
-      ws.onerror = () => ws.close();
+      ws.onclose = () => {
+        if (this.socket !== ws) return;
+        this.socket = undefined;
+        if (this.status !== "error") this.setStatus(config.connector, "disconnected");
+        this.scheduleReconnect(config);
+      };
+      ws.onerror = () => {
+        if (this.socket !== ws) return;
+        this.setStatus(config.connector, "error", "Slack socket connection failed");
+        ws.close();
+      };
     } catch (e) {
-      this.status = "error";
+      if (this.socketConfig !== config) return;
+      this.setStatus(config.connector, "error", "Could not open Slack Socket Mode");
       this.opts.logger.warn("slack socket mode connect failed", { error: errorMessage(e) });
-      this.scheduleReconnect();
+      this.scheduleReconnect(config);
     }
   }
 
-  private scheduleReconnect(): void {
-    if (this.stopped) return;
+  private scheduleReconnect(config: SocketConfig): void {
     const delay = Math.min(60_000, 1000 * 2 ** Math.min(this.retries++, 6));
-    this.reconnectTimer = setTimeout(() => void this.openSocket(), delay);
+    this.reconnectTimer = setTimeout(() => void this.openSocket(config), delay);
   }
 
-  private onSocketMessage(ws: WebSocket, data: string): void {
+  private onSocketMessage(ws: WebSocket, config: SocketConfig, data: string): void {
     let msg: Raw;
     try {
       msg = JSON.parse(data) as Raw;
@@ -194,7 +266,7 @@ export class SlackConnector {
     }
     if (msg.envelope_id) ws.send(JSON.stringify({ envelope_id: msg.envelope_id }));
     if (msg.type === "hello") {
-      this.status = "connected";
+      this.setStatus(config.connector, "connected");
       this.retries = 0;
       return;
     }
@@ -212,10 +284,20 @@ export class SlackConnector {
   }
 
   stop(): void {
-    this.stopped = true;
+    this.socketModeStarted = false;
+    this.httpConfig = undefined;
+    const connector = this.connector;
+    this.closeSocket();
+    if (connector?.enabled) this.setStatus(connector, "disconnected");
+  }
+
+  private closeSocket(): void {
+    this.socketConfig = undefined;
     clearTimeout(this.reconnectTimer);
-    this.socket?.close();
+    this.retries = 0;
+    const socket = this.socket;
     this.socket = undefined;
+    socket?.close();
     this.status = "disconnected";
   }
 
@@ -226,10 +308,11 @@ export class SlackConnector {
   }
 
   async postMessage(input: { channel: string; text: string; threadTs?: string }): Promise<{ ok: boolean; ts?: string; channel?: string; error?: string }> {
-    if (!this.opts.botToken) throw new Error("Slack bot token is not configured (SLACK_BOT_TOKEN)");
+    const token = this.secret(this.connector, "botToken");
+    if (!token) throw new Error("Slack posting is disabled or missing a bot token");
     const res = await this.fetchImpl(`${this.apiBase}/chat.postMessage`, {
       method: "POST",
-      headers: { authorization: `Bearer ${this.opts.botToken}`, "content-type": "application/json; charset=utf-8" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({ channel: input.channel, text: input.text, ...(input.threadTs ? { thread_ts: input.threadTs } : {}) }),
     });
     const body = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as { ok: boolean; ts?: string; channel?: string; error?: string };

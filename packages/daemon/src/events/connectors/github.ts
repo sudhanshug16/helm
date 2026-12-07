@@ -1,8 +1,10 @@
 import type { HelmCore } from "@helm/core";
 import { canTransitionTask, TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo } from "@helm/protocol";
 import { hmacSha256Hex, safeEqual } from "../../util/crypto";
+import type { SecretStore } from "../../secrets";
 import type { Logger } from "../../util/log";
 import type { BusIngestResult, EventBus } from "../bus";
+import { configString, connectorSecret, publishConnectorStatus } from "./config";
 
 type Raw = Record<string, unknown>;
 
@@ -78,22 +80,55 @@ const CI_FROM_CONCLUSION = (status: string | undefined, conclusion: string | und
  * normalized event then flows through the bus for any routing rules.
  */
 export class GithubConnector {
-  readonly connector: ConnectorConfig;
+  private current?: { id: string; secret?: string };
 
   constructor(
-    private readonly opts: { core: HelmCore; bus: EventBus; logger: Logger; webhookSecret?: string; reviewerLogin?: string },
+    private readonly opts: { core: HelmCore; bus: EventBus; logger: Logger; secrets: SecretStore; webhookSecret?: string; reviewerLogin?: string },
   ) {
-    this.connector = opts.bus.ensureConnector("github", "GitHub", { webhookSecret: "env:GITHUB_WEBHOOK_SECRET" });
+    if (!opts.core.events.hasConnectorKind("github")) {
+      opts.bus.ensureConnector("github", "GitHub", { webhookSecret: "env:GITHUB_WEBHOOK_SECRET" });
+    }
   }
 
-  verify(rawBody: string, signature: string | null): boolean {
-    if (!this.opts.webhookSecret || !signature) return false;
-    return safeEqual(`sha256=${hmacSha256Hex(this.opts.webhookSecret, rawBody)}`, signature);
+  get connector(): ConnectorConfig | undefined {
+    return this.opts.core.events.getConnectorByKind("github", "GitHub");
+  }
+
+  private secret(connector: ConnectorConfig | undefined): string | undefined {
+    if (connector?.enabled) {
+      return connectorSecret(connector, "webhookSecret", this.opts.secrets, this.opts.webhookSecret);
+    }
+  }
+
+  get configured(): boolean {
+    return !!this.secret(this.connector);
+  }
+
+  reload(): void {
+    const connector = this.connector;
+    const secret = this.secret(connector);
+    if (connector && (this.current?.id !== connector.id || this.current.secret !== secret)) {
+      publishConnectorStatus(this.opts.core, connector, connector.enabled ? "disconnected" : "disabled");
+    }
+    this.current = connector ? { id: connector.id, secret } : undefined;
+  }
+
+  stop(): void {
+    const connector = this.connector;
+    if (connector?.enabled) publishConnectorStatus(this.opts.core, connector, "disconnected");
+    this.current = undefined;
+  }
+
+  verify(rawBody: string, signature: string | null, secret = this.secret(this.connector)): boolean {
+    if (!secret || !signature) return false;
+    return safeEqual(`sha256=${hmacSha256Hex(secret, rawBody)}`, signature);
   }
 
   handle(rawBody: string, headers: Headers): GithubWebhookResult {
-    if (!this.opts.webhookSecret) return { status: 503, body: { error: "github webhook secret not configured" } };
-    if (!this.verify(rawBody, headers.get("x-hub-signature-256"))) return { status: 401, body: { error: "invalid signature" } };
+    const connector = this.connector;
+    const secret = this.secret(connector);
+    if (!connector || !secret) return { status: 503, body: { error: "github webhook is disabled or missing a secret" } };
+    if (!this.verify(rawBody, headers.get("x-hub-signature-256"), secret)) return { status: 401, body: { error: "invalid signature" } };
     const kind = headers.get("x-github-event") ?? "unknown";
     const delivery = headers.get("x-github-delivery") ?? "";
     if (!delivery) return { status: 400, body: { error: "missing X-GitHub-Delivery" } };
@@ -101,8 +136,10 @@ export class GithubConnector {
     try {
       payload = JSON.parse(rawBody) as Raw;
     } catch {
+      publishConnectorStatus(this.opts.core, connector, "error", "Invalid GitHub webhook JSON");
       return { status: 400, body: { error: "invalid json" } };
     }
+    publishConnectorStatus(this.opts.core, connector, "connected");
     if (kind === "ping") return { status: 200, body: { ok: true, pong: true } };
 
     const repo = String(((payload.repository ?? {}) as Raw).full_name ?? "");
@@ -110,7 +147,7 @@ export class GithubConnector {
     const summary = this.summarize(kind, payload);
     const result: BusIngestResult = this.opts.bus.ingest({
       source: "github",
-      connectorId: this.connector.id,
+      connectorId: connector.id,
       dedupeKey: delivery,
       actorId: String(sender.login ?? ""),
       actorName: String(sender.login ?? ""),
@@ -120,7 +157,8 @@ export class GithubConnector {
       payload: { event: kind, action: payload.action, delivery, number: (payload.pull_request as Raw | undefined)?.number ?? (payload.issue as Raw | undefined)?.number },
     });
     if (result.duplicate) return { status: 200, body: { ok: true, duplicate: true, eventId: result.event.id } };
-    const updatedTasks = this.applyToTasks(kind, payload, repo);
+    const reviewer = (configString(connector, "reviewerLogin") ?? this.opts.reviewerLogin)?.trim().toLowerCase();
+    const updatedTasks = this.applyToTasks(kind, payload, repo, reviewer);
     return {
       status: 200,
       body: { ok: true, duplicate: false, eventId: result.event.id, routed: result.event.status, runId: result.runId, updatedTasks },
@@ -175,7 +213,7 @@ export class GithubConnector {
     if (crumb) this.opts.core.addBreadcrumb({ taskId: task.id, kind: crumb.kind, label: crumb.label, actorId: "github" });
   }
 
-  private applyToTasks(kind: string, p: Raw, repo: string): string[] {
+  private applyToTasks(kind: string, p: Raw, repo: string, reviewer?: string): string[] {
     const touched = new Set<string>();
     const core = this.opts.core;
     try {
@@ -231,7 +269,6 @@ export class GithubConnector {
         const review = (p.review ?? p.comment ?? {}) as Raw;
         const author = ((review.user ?? {}) as Raw).login;
         const sender = ((p.sender ?? {}) as Raw).login;
-        const reviewer = this.opts.reviewerLogin;
         if (!reviewer || String(author ?? "").toLowerCase() !== reviewer || String(sender ?? "").toLowerCase() !== reviewer ||
             (kind === "issue_comment" && !subject.pull_request) ||
             !["created", "submitted", "edited"].includes(String(p.action))) return [...touched];

@@ -231,12 +231,19 @@ describe("boundary proposals", () => {
     expect(p.status).toBe("pending");
     expect(core.memory.listBoundaryProposals({ status: "pending" }).items).toHaveLength(1);
 
+    const emitted: unknown[] = [];
+    core.subscribe((event) => {
+      if (event.type === "allowance.changed") {
+        emitted.push({ allowance: event.allowance, proposalStatus: core.memory.getBoundaryProposal(p.id)?.status });
+      }
+    });
     const resolved = core.memory.resolveBoundaryProposal({ id: p.id, approve: true });
     expect(resolved.proposal.status).toBe("approved");
     expect(resolved.materialized?.kind).toBe("allowance");
     const allowance = core.policy.getAllowance(resolved.materialized?.entityId as string);
     expect(allowance?.toolPattern).toBe("slack.post_message");
     expect(allowance?.maxUsesPerDay).toBe(20);
+    expect(emitted).toEqual([{ allowance, proposalStatus: "approved" }]);
     expect(() => core.memory.resolveBoundaryProposal({ id: p.id, approve: false })).toThrow();
 
     const plain = core.memory.createBoundaryProposal({ title: "no_friday_deploys", proposedRule: "Never deploy on Fridays" });

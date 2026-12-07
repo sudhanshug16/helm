@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { Attachment, AuthorType, JsonObject, Timestamp } from "./common";
+import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
 import { AgentId, BreadcrumbId, MessageId, TaskId, TaskKey, ThreadId } from "./ids";
 
 export const TaskStatus = z.enum(["backlog", "working", "needs_decision", "parked", "ready", "shipped", "archived"]);
@@ -130,6 +130,7 @@ export const TaskThreadMessage = z.object({
   authorName: z.string(),
   content: z.string(),
   attachments: z.array(Attachment).default([]),
+  toolCalls: z.array(ToolCall).default([]),
   createdAt: Timestamp,
 });
 export type TaskThreadMessage = z.infer<typeof TaskThreadMessage>;

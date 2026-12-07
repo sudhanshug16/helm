@@ -233,21 +233,33 @@ describe("evaluateToolCall", () => {
     core.close();
   });
 
-  test("a replicated capped allowance can be spent only on its issuing pod", () => {
-    const issuer = new HelmCore({ seedDefaults: true });
-    const replica = new HelmCore({ seedDefaults: false });
+  test("a capped allowance can be spent on another pod and concurrent spends converge", () => {
+    const clock = testClock();
+    const issuer = new HelmCore({ seedDefaults: true, clock: clock.clock });
+    const replica = new HelmCore({ clock: clock.clock });
     try {
       const support = role(issuer, "support");
       const action = {
         roleId: support.id, requesterType: "owner" as const, requesterId: "owner",
         tool: "slack.post_message", target: "#support",
       };
-      const grant = issuer.createAllowance({ roleId: support.id, grantedBy: "owner", toolPattern: action.tool, maxUsesPerDay: 1 });
-      replica.applyRemoteOps(issuer.exportOpsSince());
+      const grant = issuer.createAllowance({ roleId: support.id, grantedBy: "owner", toolPattern: action.tool, maxUsesPerDay: 2 });
+      expect(replica.pullFrom(issuer).rejected).toEqual([]);
+      expect(replica.evaluateToolCall({ ...action, consume: false }).allowanceId).toBe(grant.id);
       expect(replica.policy.getAllowance(grant.id)?.usesToday).toBe(0);
-      expect(replica.evaluateToolCall(action).verdict).toBe("needs_approval");
+      expect(replica.evaluateToolCall(action)).toMatchObject({ verdict: "allow", allowanceId: grant.id });
       expect(issuer.evaluateToolCall(action)).toMatchObject({ verdict: "allow", allowanceId: grant.id });
-      expect(issuer.evaluateToolCall(action).verdict).toBe("needs_approval");
+      expect(replica.pullFrom(issuer).rejected).toEqual([]);
+      expect(issuer.pullFrom(replica).rejected).toEqual([]);
+      for (const pod of [replica, issuer]) {
+        expect(pod.policy.getAllowance(grant.id)?.usesToday).toBe(2);
+        expect(pod.evaluateToolCall(action).verdict).toBe("needs_approval");
+      }
+      expect(replica.applyRemoteOps(issuer.exportOpsSince()).applied).toBe(0);
+      expect(replica.policy.getAllowance(grant.id)?.usesToday).toBe(2);
+      clock.advance(24 * 60 * 60 * 1000);
+      expect(replica.evaluateToolCall(action)).toMatchObject({ verdict: "allow", allowanceId: grant.id });
+      expect(replica.policy.getAllowance(grant.id)?.usesToday).toBe(1);
     } finally {
       replica.close();
       issuer.close();
