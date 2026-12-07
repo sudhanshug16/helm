@@ -77,7 +77,19 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "quietTime.get": async () => ({ config: core.getQuietTime() }),
     "quietTime.set": async (p) => ({ config: core.setQuietTime(p.config) }),
 
-    "memory.search": async (p) => core.memory.searchMemory(p),
+    "memory.search": async (p) => {
+      const { hits } = await core.memory.searchMemory(p);
+      // Episodes are FTS matches with short previews; facts keep their hybrid ranking in `hits`.
+      const { episodes } = core.memory.listEpisodes({ query: p.query, limit: Math.min(p.limit, 20), maxContentChars: 600 });
+      return { hits, episodes };
+    },
+    "memory.episodes.list": async (p) => core.memory.listEpisodes(p),
+    "memory.episodes.get": async (p) => {
+      const episode = core.memory.getEpisode(p.id);
+      if (!episode) throw new HelmError("not_found", `episode not found: ${p.id}`);
+      return { episode: { ...episode, contentLength: episode.content.length, truncated: false } };
+    },
+    "memory.facts.list": async (p) => core.memory.listFacts(p),
     "memory.facts.history": async (p) => core.memory.getFactHistory(p),
     "memory.blocks.list": async (p) => core.memory.listWorkingBlocks(p),
     "memory.blocks.update": async (p, ctx) => core.memory.updateWorkingBlock({ ...p, updatedBy: actor(ctx) }),

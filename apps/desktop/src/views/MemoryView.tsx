@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
-import { ArrowRight, BookOpen, Brain, History, Network, Search, ShieldCheck } from "lucide-react";
-import { isFactCurrent, type MemoryFact, type MemorySearchHit, type WorkingMemoryBlock } from "@helm/protocol";
+import { useEffect, useMemo, useState } from "react";
+import { ArrowRight, BookOpen, Brain, FileText, History, Network, Search, ShieldCheck } from "lucide-react";
+import { isFactCurrent, type MemoryEpisode, type MemoryFact, type MemorySearchHit, type WorkingMemoryBlock } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
 import { EvidenceLink } from "./InboxView";
-import { cx, EmptyState, Markdown, Pill, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
-import { dateLabel, dateTime, shortTime, textLabel } from "../lib/presentation";
+import { cx, EmptyState, Markdown, Modal, Pill, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
+import { dateLabel, dateTime, episodeKind, episodeKindLabel, episodePreview, episodeTitle, shortTime, sizeLabel, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 type Tab = "episodic" | "graph" | "working";
@@ -119,15 +120,226 @@ function FactTimeline({ facts, filter }: { facts: MemoryFact[]; filter: "current
   </ol>;
 }
 
-export function MemoryView() {
-  const { facts, memoryEntity, call } = useHelmStore();
-  const [tab, setTab] = useState<Tab>(memoryEntity ? "graph" : "episodic");
+/** Characters rendered per step in the reader, so 800 KB guides open instantly. */
+const READER_STEP = 60_000;
+
+function EpisodeReader({ episode, close }: { episode: MemoryEpisode; close: () => void }) {
+  const { call } = useHelmStore();
+  const [full, setFull] = useState<MemoryEpisode | undefined>(episode.truncated ? undefined : episode);
+  const [shown, setShown] = useState(READER_STEP);
+  const [raw, setRaw] = useState(false);
+  const load = useAction();
+  useEffect(() => {
+    if (!episode.truncated) return;
+    void load.run(async () => setFull((await call("memory.episodes.get", { id: episode.id })).episode));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [episode.id]);
+  const content = full?.content ?? episode.content;
+  const visible = content.slice(0, shown);
+  const path = typeof episode.metadata.path === "string" ? episode.metadata.path : undefined;
+  return <Modal title={episodeTitle(episode)} width={860} onClose={close} description={<span className="flex flex-wrap items-center gap-1.5 tnum">
+    <Pill>{episodeKindLabel(episode)}</Pill>
+    {path && <span className="font-mono text-2xs">{path}</span>}
+    <span className="text-2xs">· {dateTime(episode.occurredAt)} · {sizeLabel(full?.content.length ?? episode.contentLength ?? content.length)}</span>
+  </span>}>
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-2">
+        <Segmented label="Reader mode" size="sm" value={raw ? "raw" : "rendered"} onChange={(value) => setRaw(value === "raw")}
+          options={[{ value: "rendered", label: "Rendered" }, { value: "raw", label: "Raw" }]} />
+        {load.busy && <span className="flex items-center gap-1.5 text-xs text-fg-3"><Spinner size={12} /> Loading full text…</span>}
+      </div>
+      {raw ? <pre className="selectable overflow-x-auto rounded-lg border border-line bg-field p-4 font-mono text-xs leading-5 whitespace-pre-wrap text-fg-2">{visible}</pre>
+        : <Markdown content={visible} />}
+      {content.length > shown && <div className="flex items-center justify-center gap-3 border-t border-line pt-3 text-xs text-fg-3 tnum">
+        Showing {sizeLabel(shown)} of {sizeLabel(content.length)}
+        <button type="button" className="btn h-7 text-xs" onClick={() => setShown((value) => value + READER_STEP)}>Show more</button>
+        <button type="button" className="btn btn-ghost h-7 text-xs" onClick={() => setShown(content.length)}>Show all</button>
+      </div>}
+    </div>
+  </Modal>;
+}
+
+function EpisodeCard({ episode, open }: { episode: MemoryEpisode; open: (episode: MemoryEpisode) => void }) {
+  const path = typeof episode.metadata.path === "string" ? episode.metadata.path : undefined;
+  const title = episodeTitle(episode);
+  return <button type="button" onClick={() => open(episode)} aria-label={`Open ${title}`}
+    className="card group flex w-full flex-col gap-1.5 p-4 text-left transition-colors hover:border-line-2 hover:bg-hover">
+    <span className="flex min-w-0 items-center gap-2">
+      <FileText size={13} className="shrink-0 text-fg-3" />
+      <span className="min-w-0 flex-1 truncate text-sm font-semibold text-fg">{title}</span>
+      <Pill>{episodeKindLabel(episode)}</Pill>
+    </span>
+    <span className="line-clamp-2 text-[13px] text-fg-2">{episode.snippet ? episodePreview(episode.snippet, 260) : episodePreview(episode.content)}</span>
+    <span className="flex min-w-0 items-center gap-2 text-2xs text-fg-3 tnum">
+      {path && path !== title && <span className="min-w-0 truncate font-mono">{path}</span>}
+      {episode.actor && <span className="shrink-0">{path && path !== title ? "· " : ""}{episode.actor}</span>}
+      <span className="ml-auto shrink-0">{sizeLabel(episode.contentLength)}{episode.contentLength !== undefined && " · "}{shortTime(episode.occurredAt)}</span>
+      <span className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"><ArrowRight size={11} /></span>
+    </span>
+  </button>;
+}
+
+function FactCard({ fact, matchedBy, trace }: { fact: MemoryFact; matchedBy?: string; trace: (entity: string) => void }) {
+  return <article className="card group flex flex-col gap-1.5 p-4 transition-colors hover:border-line-2">
+    <div className="flex items-center gap-2"><span className="text-sm font-semibold">{fact.entity}</span>
+      <span className="font-mono text-xs text-fg-3">{fact.predicate}</span>
+      <span className="ml-auto flex items-center gap-1.5"><FactTypePill fact={fact} />{matchedBy && <Pill>{textLabel(matchedBy)}</Pill>}</span></div>
+    <p className="text-[14px] text-fg">{fact.object}</p>
+    <div className="flex items-center gap-2 text-2xs text-fg-3 tnum"><span>{shortTime(fact.ingestedAt)}</span>
+      {!isFactCurrent(fact) && <Pill className="h-4">Superseded</Pill>}
+      <button className="btn btn-ghost ml-auto h-6 px-1.5 text-xs opacity-0 group-hover:opacity-100" onClick={() => trace(fact.entity)}>Trace history <ArrowRight size={11} /></button></div>
+  </article>;
+}
+
+function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
+  const { episodes, episodeTotal, call } = useHelmStore(useShallow((state) => ({ episodes: state.episodes, episodeTotal: state.episodeTotal, call: state.call })));
   const [query, setQuery] = useState("");
+  const [kind, setKind] = useState("all");
+  const [results, setResults] = useState<{ hits: MemorySearchHit[]; episodes: MemoryEpisode[] }>();
+  const [searching, setSearching] = useState(false);
+  const [reading, setReading] = useState<MemoryEpisode>();
+  const more = useAction();
+  // Live search as you type over facts and episodes; a newer query aborts the older one.
+  useEffect(() => {
+    const term = query.trim();
+    if (!term) { setResults(undefined); setSearching(false); return; }
+    const controller = new AbortController();
+    setSearching(true);
+    const timer = setTimeout(() => {
+      call("memory.search", { query: term, limit: 40 }, controller.signal).then((result) => {
+        if (controller.signal.aborted) return;
+        setResults({ hits: result.hits, episodes: result.episodes ?? [] });
+        useHelmStore.setState((state) => ({ facts: result.hits.map((hit) => hit.fact).reduce(upsert, state.facts) }));
+      }).catch((error: Error) => {
+        if (!controller.signal.aborted) useHelmStore.getState().notify(error.message);
+      }).finally(() => {
+        if (!controller.signal.aborted) setSearching(false);
+      });
+    }, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query, call]);
+
+  const kinds = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const episode of episodes) {
+      const key = episodeKind(episode);
+      counts.set(key, { label: episodeKindLabel(episode), count: (counts.get(key)?.count ?? 0) + 1 });
+    }
+    return [...counts.entries()].sort((a, b) => b[1].count - a[1].count);
+  }, [episodes]);
+  const listed = kind === "all" ? episodes : episodes.filter((episode) => episodeKind(episode) === kind);
+
+  return <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-6 py-8">
+      <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card transition-shadow focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]">
+        <Search size={16} className="text-fg-3" />
+        <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)}
+          placeholder="Search what Helm remembers — guides, decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
+        {searching && <Spinner size={14} />}
+      </label>
+      {results ? results.hits.length || results.episodes.length ? <>
+        {results.episodes.length > 0 && <section className="flex flex-col gap-2" aria-label="Matching episodes">
+          <p className="section-title tnum">Episodes · {results.episodes.length}</p>
+          {results.episodes.map((episode) => <EpisodeCard key={episode.id} episode={episode} open={setReading} />)}
+        </section>}
+        {results.hits.length > 0 && <section className="flex flex-col gap-2" aria-label="Matching facts">
+          <p className="section-title tnum">Facts · {results.hits.length}</p>
+          {results.hits.slice().sort((a, b) => b.score - a.score).map(({ fact, matchedBy }) => <FactCard key={fact.id} fact={fact} matchedBy={matchedBy} trace={trace} />)}
+        </section>}
+      </> : <EmptyState compact icon={Search} title="Nothing remembered for that">Try a person, a repo, a guide name, or a phrase from a past decision.</EmptyState>
+        : episodes.length ? <section className="flex flex-col gap-2" aria-label="Episodic memories">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="section-title flex-1 tnum">{episodeTotal} episodic {episodeTotal === 1 ? "memory" : "memories"}</p>
+            {kinds.length > 1 && <Segmented label="Episode kind" size="sm" value={kind} onChange={setKind} options={[
+              { value: "all", label: "All", count: episodes.length },
+              ...kinds.slice(0, 5).map(([value, item]) => ({ value, label: item.label, count: item.count })),
+            ]} />}
+          </div>
+          {listed.map((episode) => <EpisodeCard key={episode.id} episode={episode} open={setReading} />)}
+          {episodes.length < episodeTotal && <button type="button" className="btn self-center" disabled={more.busy} onClick={() => void more.run(async () => {
+            const result = await call("memory.episodes.list", { limit: 200 });
+            useHelmStore.setState({ episodes: result.episodes, episodeTotal: result.total });
+          })}>{more.busy && <Spinner size={12} />}Show {Math.min(200, episodeTotal) - episodes.length} more</button>}
+        </section>
+          : <EmptyState icon={History} title="No episodic memories yet">Helm records threads, runs and imported guides here as agents work. Search also covers distilled facts.</EmptyState>}
+    </div>
+    {reading && <EpisodeReader episode={reading} close={() => setReading(undefined)} />}
+  </div>;
+}
+
+function KnowledgeGraph({ entity, setEntity, history, tracing, trace, clear }: {
+  entity: string; setEntity: (value: string) => void; history?: MemoryFact[]; tracing: boolean; trace: (entity: string) => void; clear: () => void;
+}) {
+  const { facts, memoryEntities, factTotal } = useHelmStore(useShallow((state) => ({ facts: state.facts, memoryEntities: state.memoryEntities, factTotal: state.factTotal })));
+  const [filter, setFilter] = useState<"current" | "superseded" | "all">("current");
+  const [find, setFind] = useState("");
+  // Entities from the pod, plus any seen only in loaded facts (older pods without memory.facts.list).
+  const entities = useMemo(() => {
+    const known = new Map(memoryEntities.map((item) => [item.entity, item.count]));
+    for (const fact of facts) if (!known.has(fact.entity) && isFactCurrent(fact)) known.set(fact.entity, 0);
+    return [...known.entries()].map(([name, count]) => ({ name, count }));
+  }, [memoryEntities, facts]);
+  const term = find.trim().toLowerCase();
+  const shownEntities = term ? entities.filter((item) => item.name.toLowerCase().includes(term)) : entities;
+  const recent = facts.filter((fact) => isFactCurrent(fact)).sort((a, b) => b.ingestedAt.localeCompare(a.ingestedAt)).slice(0, 40);
+
+  return <div className="grid min-h-0 flex-1 grid-cols-[250px_minmax(0,1fr)]">
+    <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
+      <div className="flex flex-col gap-2 border-b border-line p-3">
+        <p className="section-title tnum">Entities · {entities.length}</p>
+        <input aria-label="Filter entities" value={find} onChange={(event) => setFind(event.target.value)} placeholder="Filter…"
+          className="field h-8 text-sm" />
+      </div>
+      <div role="list" aria-label="Entities" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-2">
+        {shownEntities.map((item) => <button type="button" role="listitem" key={item.name} onClick={() => trace(item.name)}
+          className={cx("flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]", history && entity === item.name ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
+          <span className="min-w-0 flex-1 truncate">{item.name}</span>
+          {item.count > 0 && <span className="text-2xs text-fg-3 tnum">{item.count}</span>}
+        </button>)}
+        {!shownEntities.length && <p className="px-2 py-3 text-xs text-fg-3">{entities.length ? "No entity matches." : "No entities yet."}</p>}
+      </div>
+    </aside>
+    <div className="min-h-0 overflow-y-auto">
+      <div className="mx-auto flex max-w-[820px] flex-col gap-5 px-6 py-6">
+        <div className="flex items-center gap-2">
+          <form className="flex h-9 flex-1 items-center gap-2 rounded-lg border border-line bg-surface px-3 shadow-card focus-within:border-line-2" onSubmit={(event) => {
+            event.preventDefault();
+            if (entity.trim()) trace(entity.trim()); else clear();
+          }}>
+            <Network size={14} className="text-fg-3" />
+            <input aria-label="Entity" list="memory-entities" placeholder="Trace an entity — a person, repo, customer…" value={entity}
+              onChange={(event) => setEntity(event.target.value)} className="min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-fg-3" />
+            <datalist id="memory-entities">{entities.map((item) => <option key={item.name} value={item.name} />)}</datalist>
+            {tracing && <Spinner size={13} />}
+          </form>
+          {history && <Segmented label="Validity" value={filter} onChange={setFilter} options={[
+            { value: "current", label: "Active" }, { value: "superseded", label: "Superseded" }, { value: "all", label: "All" },
+          ]} />}
+        </div>
+        {history ? <>
+          <div className="flex items-center gap-2">
+            <p className="section-title flex-1">{entity} · bi-temporal timeline</p>
+            <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={clear}>Recent facts</button>
+          </div>
+          <FactTimeline facts={history} filter={filter} />
+        </> : recent.length ? <section className="flex flex-col gap-2" aria-label="Recent facts">
+          <p className="section-title tnum">Recent active facts · {recent.length}{factTotal > recent.length ? ` of ${factTotal}` : ""}</p>
+          {recent.map((fact) => <FactCard key={fact.id} fact={fact} trace={trace} />)}
+        </section>
+          : <EmptyState icon={Network} title="Bi-temporal knowledge graph">Facts carry when they were true and when Helm learned them. Trace an entity to see how its story changed.</EmptyState>}
+      </div>
+    </div>
+  </div>;
+}
+
+export function MemoryView() {
+  const { memoryEntity, call, loadMemory, episodeTotal, factTotal, blockCount } = useHelmStore(useShallow((state) => ({
+    memoryEntity: state.memoryEntity, call: state.call, loadMemory: state.loadMemory,
+    episodeTotal: state.episodeTotal, factTotal: state.factTotal, blockCount: state.blocks.length,
+  })));
+  const [tab, setTab] = useState<Tab>(memoryEntity ? "graph" : "episodic");
   const [entity, setEntity] = useState(memoryEntity ?? "");
   const [entityHistory, setEntityHistory] = useState<MemoryFact[]>();
-  const [hits, setHits] = useState<MemorySearchHit[]>();
-  const [filter, setFilter] = useState<"current" | "superseded" | "all">("current");
-  const [searching, setSearching] = useState(false);
   const trace = useAction();
 
   const traceEntity = (name: string) => {
@@ -138,83 +350,24 @@ export function MemoryView() {
       setEntityHistory(result.facts);
     });
   };
+  // Opening Memory refreshes all three tiers from the pod.
+  useEffect(() => { void loadMemory().catch(() => {}); }, [loadMemory]);
   useEffect(() => {
     if (memoryEntity) traceEntity(memoryEntity);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memoryEntity]);
-  // Live search as you type; a newer query aborts the older one.
-  useEffect(() => {
-    const term = query.trim();
-    if (!term) { setHits(undefined); setSearching(false); return; }
-    const controller = new AbortController();
-    setSearching(true);
-    const timer = setTimeout(() => {
-      call("memory.search", { query: term, limit: 40 }, controller.signal).then((result) => {
-        if (controller.signal.aborted) return;
-        setHits(result.hits);
-        useHelmStore.setState((state) => ({ facts: result.hits.map((hit) => hit.fact).reduce(upsert, state.facts) }));
-      }).catch((error: Error) => {
-        if (!controller.signal.aborted) useHelmStore.getState().notify(error.message);
-      }).finally(() => {
-        if (!controller.signal.aborted) setSearching(false);
-      });
-    }, 200);
-    return () => { clearTimeout(timer); controller.abort(); };
-  }, [query, call]);
-  const entities = [...new Set(facts.map((fact) => fact.entity))].sort();
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Memory" icon={Brain}>
       <Segmented label="Memory" value={tab} onChange={setTab} options={[
-        { value: "episodic", label: <><History size={12} /> Episodic</> },
-        { value: "graph", label: <><Network size={12} /> Knowledge graph</> },
-        { value: "working", label: <><BookOpen size={12} /> Working & allowances</> },
+        { value: "episodic", label: <><History size={12} /> Episodic</>, count: episodeTotal },
+        { value: "graph", label: <><Network size={12} /> Knowledge graph</>, count: factTotal },
+        { value: "working", label: <><BookOpen size={12} /> Working & allowances</>, count: blockCount },
       ]} />
     </ViewHeader>
-    {tab === "working" ? <WorkingMemory /> : tab === "graph" ? <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-[820px] flex-col gap-5 px-6 py-6">
-        <div className="flex items-center gap-2">
-          <form className="flex h-9 flex-1 items-center gap-2 rounded-lg border border-line bg-surface px-3 shadow-card focus-within:border-line-2" onSubmit={(event) => {
-            event.preventDefault();
-            if (entity.trim()) traceEntity(entity.trim()); else setEntityHistory(undefined);
-          }}>
-            <Network size={14} className="text-fg-3" />
-            <input aria-label="Entity" list="memory-entities" placeholder="Trace an entity — a person, repo, customer…" value={entity}
-              onChange={(event) => setEntity(event.target.value)} className="min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-fg-3" />
-            <datalist id="memory-entities">{entities.map((item) => <option key={item} value={item} />)}</datalist>
-            {trace.busy && <Spinner size={13} />}
-          </form>
-          <Segmented label="Validity" value={filter} onChange={setFilter} options={[
-            { value: "current", label: "Active" }, { value: "superseded", label: "Superseded" }, { value: "all", label: "All" },
-          ]} />
-        </div>
-        {entityHistory ? <FactTimeline facts={entityHistory} filter={filter} />
-          : entities.length ? <div className="flex flex-col gap-2"><p className="section-title">Known entities</p>
-            <div className="flex flex-wrap gap-1.5">{entities.slice(0, 40).map((item) => <button key={item} className="btn h-7" onClick={() => traceEntity(item)}>{item}</button>)}</div></div>
-            : <EmptyState icon={Network} title="Bi-temporal knowledge graph">Facts carry when they were true and when Helm learned them. Trace an entity to see how its story changed.</EmptyState>}
-      </div>
-    </div> : <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-[760px] flex-col gap-5 px-6 py-8">
-        <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card transition-shadow focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]">
-          <Search size={16} className="text-fg-3" />
-          <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search what Helm remembers — decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
-          {searching && <Spinner size={14} />}
-        </label>
-        {hits ? hits.length ? <div className="flex flex-col gap-2">
-          <p className="section-title tnum">{hits.length} {hits.length === 1 ? "result" : "results"}</p>
-          {hits.slice().sort((a, b) => b.score - a.score).map(({ fact, matchedBy }) => <article key={fact.id} className="card group flex flex-col gap-1.5 p-4 transition-colors hover:border-line-2">
-            <div className="flex items-center gap-2"><span className="text-sm font-semibold">{fact.entity}</span>
-              <span className="font-mono text-xs text-fg-3">{fact.predicate}</span>
-              <span className="ml-auto flex items-center gap-1.5"><FactTypePill fact={fact} /><Pill>{textLabel(matchedBy)}</Pill></span></div>
-            <p className="text-[14px] text-fg">{fact.object}</p>
-            <div className="flex items-center gap-2 text-2xs text-fg-3 tnum"><span>{shortTime(fact.ingestedAt)}</span>
-              {!isFactCurrent(fact) && <Pill className="h-4">Superseded</Pill>}
-              <button className="btn btn-ghost ml-auto h-6 px-1.5 text-xs opacity-0 group-hover:opacity-100" onClick={() => traceEntity(fact.entity)}>Trace history <ArrowRight size={11} /></button></div>
-          </article>)}
-        </div> : <EmptyState compact icon={Search} title="Nothing remembered for that">Try a person, a repo, or a phrase from a past decision.</EmptyState>
-          : <EmptyState icon={History} title="Search episodic memory">Helm distills facts from threads and decisions as agents work. Results update as you type.</EmptyState>}
-      </div>
-    </div>}
+    {tab === "working" ? <WorkingMemory />
+      : tab === "graph" ? <KnowledgeGraph entity={entity} setEntity={setEntity} history={entityHistory} tracing={trace.busy} trace={traceEntity}
+        clear={() => { setEntityHistory(undefined); setEntity(""); }} />
+        : <EpisodicMemory trace={traceEntity} />}
   </div>;
 }

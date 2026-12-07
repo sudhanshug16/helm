@@ -29,6 +29,8 @@ import { AcpAgentInfo } from "./acp";
 import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent } from "./events";
 import {
   BoundaryProposal,
+  MemoryEntityCount,
+  MemoryEpisode,
   MemoryFact,
   MemoryScope,
   MemorySearchHit,
@@ -368,8 +370,45 @@ export const RpcMethods = {
       asOf: Timestamp.optional(),
       limit: z.number().int().min(1).max(100).default(20),
     }),
-    z.object({ hits: z.array(MemorySearchHit) }),
-    "Hybrid (FTS + vector + graph) search over current facts.",
+    z.object({
+      hits: z.array(MemorySearchHit),
+      /** Episodic memories matching the query (FTS5 over content, plus title / path metadata); previews only. */
+      episodes: z.array(MemoryEpisode).optional(),
+    }),
+    "Hybrid (FTS + vector + graph) search over current facts, plus full-text matches among episodic memories.",
+  ),
+  "memory.episodes.list": method(
+    z.object({
+      limit: z.number().int().min(1).max(200).default(50),
+      /** Exact episode kind (`note`, `message`, `run`, ...). */
+      kind: z.string().trim().min(1).optional(),
+      /** Full-text filter (FTS5 over content, LIKE over metadata); results then rank by relevance. */
+      query: z.string().trim().min(1).optional(),
+      /** Content preview size per episode (full text via `memory.episodes.get`). */
+      maxContentChars: z.number().int().min(0).max(1_000_000).default(4000),
+    }).default({ limit: 50, maxContentChars: 4000 }),
+    z.object({ episodes: z.array(MemoryEpisode), total: z.number().int().nonnegative() }),
+    "Browse episodic memories (newest first) with optional kind / full-text filters.",
+  ),
+  "memory.episodes.get": method(
+    z.object({ id: z.string().min(1) }),
+    z.object({ episode: MemoryEpisode }),
+    "Fetch one episodic memory with its full content.",
+  ),
+  "memory.facts.list": method(
+    z.object({
+      entity: z.string().trim().min(1).optional(),
+      /** Only facts true now (not superseded / expired). */
+      onlyCurrent: z.boolean().default(true),
+      limit: z.number().int().min(1).max(500).default(100),
+    }).default({ onlyCurrent: true, limit: 100 }),
+    z.object({
+      facts: z.array(MemoryFact),
+      /** Distinct entities with fact counts (most facts first, top 200). */
+      entities: z.array(MemoryEntityCount),
+      total: z.number().int().nonnegative(),
+    }),
+    "Browse knowledge-graph facts (most recently learned first) and the known entities.",
   ),
   "memory.facts.history": method(
     z.object({ entity: z.string().min(1), predicate: z.string().optional() }),

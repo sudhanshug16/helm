@@ -5,6 +5,7 @@ import {
 } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
+import { emptyPodConfig } from "../pod-config";
 import { activeSyncs, matchesDomain, syncedText, syncPillText, syncStatsText, taskSearch } from "../presentation";
 
 const memory = new Map<string, string>();
@@ -153,7 +154,8 @@ async function waitFor<T>(read: () => T | undefined | false, label: string, time
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-afterEach(() => { useHelmStore.getState().stop(); });
+// Connections remember pods in the shared config; start each test without paired pods (no auto failover targets).
+afterEach(() => { useHelmStore.getState().stop(); useHelmStore.setState({ podConfig: emptyPodConfig(), podMode: "auto" }); });
 
 test("presentation helpers search keys, titles and PR numbers and respect the domain lens", () => {
   const now = nowIso();

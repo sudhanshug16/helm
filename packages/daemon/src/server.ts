@@ -40,6 +40,7 @@ import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
 import { MeshPeerStore } from "./mesh/peer-store";
+import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
   detectTailscaleIpv4,
   HeartbeatBody,
@@ -128,6 +129,8 @@ export class HelmDaemon {
   readonly mesh: SyncManager;
   readonly updates: UpdateManager;
   readonly meshPeers: MeshPeerStore;
+  /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
+  readonly sharedPods: SharedPodConfigStore;
   readonly extHub: ExtensionHub;
   readonly playwright: PlaywrightPod;
   readonly browser: BrowserRouter;
@@ -195,6 +198,7 @@ export class HelmDaemon {
       logger: this.logger,
     });
     this.meshPeers = MeshPeerStore.forDataDir(this.config.dataDir);
+    this.sharedPods = SharedPodConfigStore.forDataDir(this.config.dataDir);
     this.mesh = new SyncManager({
       core: this.core,
       selfUrl: () => this.advertisedUrl,
@@ -211,6 +215,7 @@ export class HelmDaemon {
         } catch (e) {
           this.logger.warn("could not persist learned mesh peer", { peer: peer.url, error: errorMessage(e) });
         }
+        this.syncSharedPods();
       },
       isForgotten: (url, podId) => this.meshPeers.isForgotten(url, podId),
       tailscale: this.config.tailscale,
@@ -388,6 +393,39 @@ export class HelmDaemon {
 
   /* ================================ mesh pairing ============================ */
 
+  /**
+   * Refresh `<dataDir>/pods.json` with this pod (loopback + advertised URL),
+   * every peer and known mesh pod, and the current mesh token, so Desktop on
+   * this machine can reach the mesh even while this helmd is stopped.
+   */
+  syncSharedPods(remove?: { url?: string; podId?: string }[]): void {
+    try {
+      const loopback = httpUrl(localConnectHost(this.config.host), this.port);
+      const advertised = this.advertisedUrl;
+      const pods = new Map<string, { podId?: string; name?: string; baseUrl: string; lastSeenAt?: string }>();
+      for (const p of this.core.listPods().pods) {
+        if (p.id !== this.core.podId) pods.set(p.baseUrl.replace(/\/$/, ""), { podId: p.id, name: p.name, baseUrl: p.baseUrl, lastSeenAt: p.lastHeartbeatAt });
+      }
+      for (const p of this.mesh.peerStates()) {
+        const known = pods.get(p.baseUrl);
+        pods.set(p.baseUrl, {
+          baseUrl: p.baseUrl,
+          podId: p.podId ?? known?.podId,
+          name: p.podName ?? known?.name,
+          lastSeenAt: p.lastOkAt ?? known?.lastSeenAt,
+        });
+      }
+      this.sharedPods.update({
+        local: { podId: this.core.podId, name: this.config.podName, urls: advertised === loopback ? [loopback] : [loopback, advertised] },
+        pods: [...pods.values()],
+        remove,
+        meshToken: this.config.meshToken,
+      });
+    } catch (e) {
+      this.logger.warn("could not update the shared pod config", { file: this.sharedPods.file, error: errorMessage(e) });
+    }
+  }
+
   private unreachableHint(advertiseUrl: string, auto: boolean): string {
     const ts = this.tailscaleIp;
     if (auto && ts && this.tailnetBindError) {
@@ -499,6 +537,7 @@ export class HelmDaemon {
       this.logger.info("adopted mesh token from joined pod", { peer: peerUrl });
     }
     this.meshPeers.upsert({ url: peerUrl, source: "manual", podId: stats.podId, podName: stats.podName });
+    this.syncSharedPods();
     this.logger.info("mesh peer added", { peer: peerUrl, podId: stats.podId, pulled: stats.pulled, pushed: stats.pushed, syncing: !finished });
     return {
       ok: true as const,
@@ -532,6 +571,7 @@ export class HelmDaemon {
     }
     if (!removed.size) throw new MeshPeerError(`No peer matches ${url ?? podId}.`, "protocol");
     this.mesh.electAnchor();
+    this.syncSharedPods([...[...removed].map((u) => ({ url: u })), ...(podId ? [{ podId }] : [])]);
     return { ok: true as const, removed: [...removed], peers: this.mesh.peerStates(), pods: this.core.listPods().pods };
   }
 
@@ -584,6 +624,7 @@ export class HelmDaemon {
     await Promise.all([this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
+    this.syncSharedPods();
     if (this.opts.background !== false) {
       this.mesh.start();
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
