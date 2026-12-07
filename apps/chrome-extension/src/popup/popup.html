@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Helm Companion</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">H</span><h1>Helm</h1></div>
+      <span id="status" class="status" data-state="unpaired" role="status">Unpaired</span>
+    </header>
+    <main>
+      <section class="card" aria-labelledby="current-heading">
+        <h2 id="current-heading">Current tab</h2>
+        <p id="tab-title">Getting tab details…</p>
+        <div class="row">
+          <button id="delegate" class="primary" type="button" disabled>Delegate to Helm</button>
+          <button id="managed" type="button" title="Open a new tab in the Helm group">New Helm tab</button>
+        </div>
+      </section>
+      <section aria-labelledby="delegated-heading">
+        <h2 id="delegated-heading">Delegated tabs</h2>
+        <ul id="delegated"></ul>
+      </section>
+      <form id="pair">
+        <h2>Pod connection</h2>
+        <label for="endpoint">Pod URL</label>
+        <input id="endpoint" type="url" required spellcheck="false" placeholder="ws://127.0.0.1:4242/ws/chrome-ext">
+        <label for="token">Pairing token</label>
+        <input id="token" type="password" required spellcheck="false" autocomplete="off" placeholder="Token from Helm">
+        <div class="row">
+          <button id="connect" type="submit">Pair pod</button>
+          <button id="unpair" type="button" hidden>Unpair</button>
+        </div>
+      </form>
+      <p id="notice" role="status" aria-live="polite" hidden></p>
+      <button id="stop" class="danger" type="button">Stop All</button>
+    </main>
+  </body>
+</html>

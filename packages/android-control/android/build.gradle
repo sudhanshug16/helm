@@ -1,0 +1,29 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'dev.helm.androidcontrol'
+version = '0.1.0'
+
+def helmFlavor = providers.gradleProperty('helm.buildFlavor').orElse(providers.environmentVariable('HELM_BUILD_FLAVOR')).getOrElse('play')
+if (!(helmFlavor in ['play', 'sideload'])) {
+  throw new GradleException("HELM_BUILD_FLAVOR must be play or sideload")
+}
+
+android {
+  namespace 'dev.helm.androidcontrol'
+  defaultConfig {
+    versionCode 1
+    versionName '0.1.0'
+    buildConfigField 'boolean', 'SIDELOAD', (helmFlavor == 'sideload').toString()
+  }
+  buildFeatures {
+    buildConfig true
+  }
+  sourceSets {
+    if (helmFlavor == 'sideload') {
+      main.res.srcDir 'src/sideload/res'
+    }
+  }
+}

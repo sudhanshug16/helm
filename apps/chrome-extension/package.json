@@ -1,0 +1,17 @@
+{
+  "name": "@helm/chrome-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@helm/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.2.0"
+  }
+}

@@ -1,0 +1,3 @@
+<resources>
+  <string name="helm_accessibility_description">Lets you share and act on the current app’s visible controls with Helm while the accessibility bridge is enabled.</string>
+</resources>
