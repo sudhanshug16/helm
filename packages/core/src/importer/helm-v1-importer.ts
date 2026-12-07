@@ -23,7 +23,7 @@ export interface HelmV1TaskRow {
   channel?: string | null;
   slack_ts?: string | null;
   slack_url?: string | null;
-  posted_at?: string | null;
+  posted_at?: string | number | null;
   status?: string | null;
   detail?: string | null;
   pr_number?: number | null;
@@ -33,13 +33,13 @@ export interface HelmV1TaskRow {
   codex_state?: string | null;
   awaiting_owner?: number | boolean | null;
   has_unread_reply?: number | boolean | null;
-  last_read_at?: string | null;
+  last_read_at?: string | number | null;
   assignee_user_id?: number | null;
-  claimed_at?: string | null;
+  claimed_at?: string | number | null;
   /** Some exports carry labels/tags (JSON array text, an array, or comma-separated). */
   labels?: string | string[] | null;
-  created_at?: string | null;
-  updated_at?: string | null;
+  created_at?: string | number | null;
+  updated_at?: string | number | null;
 }
 
 export interface HelmV1MessageRow {
@@ -50,7 +50,7 @@ export interface HelmV1MessageRow {
   attachments?: string | unknown[] | null;
   author_user_id?: number | null;
   author_label?: string | null;
-  created_at?: string | null;
+  created_at?: string | number | null;
 }
 
 export interface HelmV1EventRow {
@@ -58,8 +58,9 @@ export interface HelmV1EventRow {
   task_id: number;
   kind: string;
   label?: string | null;
+  detail?: string | null;
   actor_user_id?: number | null;
-  created_at?: string | null;
+  created_at?: string | number | null;
 }
 
 export interface HelmV1UserRow {
@@ -133,10 +134,22 @@ function rowsOf<T>(v: unknown): T[] {
   return [];
 }
 
-function isoOr(value: string | null | undefined, fallback: string): string {
-  if (!value) return fallback;
+function isoOr(value: string | number | null | undefined, fallback: string): string {
+  if (value === null || value === undefined || value === "") return fallback;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return fallback;
+    const ms = value > 1e11 ? value : value * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? fallback : d.toISOString();
+  }
+  const trimmed = value.trim();
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const num = Number(trimmed);
+    const d = new Date(num > 1e11 ? num : num * 1000);
+    return Number.isNaN(d.getTime()) ? fallback : d.toISOString();
+  }
   // D1 `datetime('now')` style "YYYY-MM-DD HH:MM:SS" is UTC.
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(value) ? `${value.replace(" ", "T")}Z` : value;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(trimmed) ? `${trimmed.replace(" ", "T")}Z` : trimmed;
   const t = Date.parse(normalized);
   return Number.isNaN(t) ? fallback : new Date(t).toISOString();
 }
@@ -339,7 +352,8 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
       const kind = breadcrumbKindOf(e.kind);
       const user = e.actor_user_id != null ? users.get(e.actor_user_id) : undefined;
       const payload: Record<string, unknown> = { v1Kind: e.kind };
-      const transition = /^(\w+)\s*->\s*(\w+)$/.exec(e.label ?? "");
+      const labelText = (e.label || e.detail || "").trim();
+      const transition = /^(\w+)\s*->\s*(\w+)$/.exec(labelText);
       if (kind === "status_changed" && transition) {
         payload.from = HELM_V1_STATUS_MAP[transition[1] as string] ?? transition[1];
         payload.to = HELM_V1_STATUS_MAP[transition[2] as string] ?? transition[2];
@@ -347,7 +361,7 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
       core.tasks.addBreadcrumb({
         taskId,
         kind,
-        label: e.label || e.kind,
+        label: labelText || e.kind,
         actorId: user?.email ?? "helm_v1",
         payload,
         createdAt: isoOr(e.created_at, fallbackNow),
@@ -380,10 +394,12 @@ export function importHelmV1FromSqlite(core: HelmCore, path: string): HelmV1Impo
     if (!tables.has("tasks")) throw new Error(`${path} has no tasks table — not a Helm v1 database`);
     return importHelmV1FromJson(core, {
       tasks: read<HelmV1TaskRow>("tasks"),
-      messages: read<HelmV1MessageRow>("messages"),
-      events: read<HelmV1EventRow>("events"),
+      messages: tables.has("messages") ? read<HelmV1MessageRow>("messages") : read<HelmV1MessageRow>("task_messages"),
+      events: tables.has("events") ? read<HelmV1EventRow>("events") : read<HelmV1EventRow>("task_events"),
       users: read<HelmV1UserRow>("users"),
-      preferences: read<{ key: string; value: string | null }>("preferences", "key"),
+      preferences: tables.has("preferences")
+        ? read<{ key: string; value: string | null }>("preferences", "key")
+        : read<{ key: string; value: string | null }>("board_preferences", "key"),
     });
   } finally {
     src.close();

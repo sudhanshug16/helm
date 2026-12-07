@@ -145,7 +145,7 @@ function cleanInline(text: string): string {
 const slug = (text: string) =>
   text
     .toLowerCase()
-    .replace(/[`*_~]/g, "")
+    .replace(/[`*~]/g, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48) || "general";
@@ -399,7 +399,7 @@ function planDocument(core: HelmCore, path: string, content: string): DocPlan | 
 
   const coreDoc = CORE_DOCS[name.toLowerCase()];
   if (coreDoc) {
-    const nested = dir ? `:${dir}` : "";
+    const nested = dir && dir.toLowerCase() !== "guides" ? `:${dir}` : "";
     return {
       path,
       content,
