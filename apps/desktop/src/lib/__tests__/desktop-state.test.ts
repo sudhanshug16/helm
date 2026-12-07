@@ -7,14 +7,20 @@ import { applyEvent, useHelmStore } from "../../store/useHelmStore";
 import { matchesDomain, taskSearch } from "../presentation";
 
 const memory = new Map<string, string>();
-globalThis.localStorage ??= {
-  getItem: (key: string) => memory.get(key) ?? null,
-  setItem: (key: string, value: string) => void memory.set(key, value),
-  removeItem: (key: string) => void memory.delete(key),
-  clear: () => memory.clear(),
-  key: () => null,
-  get length() { return memory.size; },
-} as Storage;
+if (!globalThis.localStorage) {
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => void memory.set(key, value),
+      removeItem: (key: string) => void memory.delete(key),
+      clear: () => memory.clear(),
+      key: () => null,
+      get length() { return memory.size; },
+    } as Storage,
+  });
+}
 
 /** A minimal in-memory Helm pod speaking the real RPC + WebSocket protocol. */
 function mockPod({ token }: { token?: string } = {}) {

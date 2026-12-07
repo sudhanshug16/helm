@@ -172,9 +172,10 @@ describe("mesh pairing RPC", () => {
 describe("pod bookmarks", () => {
   test("keep the local pod first, dedupe, and never drop it", () => {
     const store = new Map<string, string>();
-    const original = globalThis.localStorage;
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
       configurable: true,
+      writable: true,
       value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) },
     });
     try {
@@ -187,7 +188,8 @@ describe("pod bookmarks", () => {
       store.set("helm.daemon.bookmarks", "{corrupt");
       expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
     } finally {
-      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: original });
+      if (originalDescriptor) Object.defineProperty(globalThis, "localStorage", originalDescriptor);
+      else Reflect.deleteProperty(globalThis, "localStorage");
     }
   });
 });
