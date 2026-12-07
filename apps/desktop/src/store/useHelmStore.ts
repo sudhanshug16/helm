@@ -5,12 +5,12 @@ import {
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
-import { DemoTransport } from "../lib/demo-transport";
-import { HelmClient, normalizeDaemonUrl, readDaemonUrl, type HelmTransport } from "../lib/helm-client";
+import { HelmClient, HelmRpcError, normalizeDaemonUrl, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
 export type Section = "board" | "inbox" | "agents" | "memory" | "system";
+export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 
 interface Snapshot {
   tasks: Task[];
@@ -34,13 +34,23 @@ const emptySnapshot = (): Snapshot => ({
   pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
 });
 
+const clearedView = () => ({
+  taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
+  history: { shipped: undefined, archived: undefined }, counts: {},
+});
+
 export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
   return items.some(({ id }) => id === item.id) ? items.map((old) => old.id === item.id ? item : old) : [item, ...items];
 }
 
 interface HelmStore extends Snapshot {
   origin: string;
-  mode: "connecting" | "demo" | "live";
+  /** idle: never tried / disconnected · connecting: first attempt · offline: retrying in the background · live: connected. */
+  mode: ConnectionMode;
+  probing: boolean;
+  nextRetryAt?: number;
+  issueCode?: string;
+  hasToken: boolean;
   streamOnline: boolean;
   session: number;
   issue?: string;
@@ -60,6 +70,8 @@ interface HelmStore extends Snapshot {
   callSystem: HelmClient["callSystem"];
   refreshLive(): Promise<void>;
   connect(url: string, token?: string): void;
+  retryNow(): void;
+  disconnect(): void;
   stop(): void;
   navigate(section: Section): void;
   setDomain(domain: TaskDomain): void;
@@ -76,13 +88,11 @@ interface HelmStore extends Snapshot {
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
 }
 
-let transport: HelmTransport | undefined;
 let client: HelmClient | undefined;
-let demo: DemoTransport | undefined;
 let probeTimer: ReturnType<typeof setTimeout> | undefined;
 let connection: AbortController | undefined;
 let epoch = 0;
-let retryDemo: (() => void) | undefined;
+let retryProbe: (() => void) | undefined;
 
 async function allPages<T>(
   request: (cursor?: string) => Promise<{ items: T[]; nextCursor?: string }>,
@@ -203,11 +213,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
   let countsGeneration = 0;
   let refreshLive: (() => Promise<void>) | undefined;
-  let connectionToken: string | undefined;
 
   return {
     ...emptySnapshot(),
-    origin: readDaemonUrl(), mode: "connecting", session: 0, streamOnline: false, section: "board", domain: "hybrid",
+    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", domain: "hybrid",
     breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [],
     navigate: (section) => set({ section, taskId: undefined }),
     setDomain: (domain) => set({ domain }),
@@ -221,31 +230,29 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       clearTimeout(probeTimer);
       connection?.abort();
       client?.close();
-      demo?.dispose();
-      transport = client = demo = undefined;
-      retryDemo = undefined;
+      client = undefined;
+      retryProbe = undefined;
       refreshLive = undefined;
-      connectionToken = undefined;
     },
+    disconnect: () => {
+      get().stop();
+      set({ ...emptySnapshot(), mode: "idle", probing: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
+        issueCode: undefined, hasToken: false, session: get().session + 1, ...clearedView() });
+    },
+    retryNow: () => { retryProbe?.(); },
     connect: (url, token) => {
       const origin = normalizeDaemonUrl(url);
-      if (get().mode === "demo" && get().origin === origin && connectionToken === token && retryDemo) {
-        retryDemo();
-        return;
-      }
-      try { localStorage.setItem("helm.daemon", origin); } catch { /* storage may be disabled */ }
+      saveDaemonUrl(origin);
       get().stop();
       const current = epoch;
       const controller = new AbortController();
       const { signal } = controller;
       connection = controller;
-      connectionToken = token;
       const live = new HelmClient(origin, undefined, token);
       client = live;
       let pendingEvents: HelmStreamEvent[] | undefined;
-      set({ ...emptySnapshot(), origin, mode: "connecting", streamOnline: false, issue: undefined, session: get().session + 1,
-        taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
-        history: { shipped: undefined, archived: undefined }, counts: {} });
+      set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,
+        issue: undefined, issueCode: undefined, hasToken: !!token, session: get().session + 1, ...clearedView() });
       const refresh = async () => {
         pendingEvents = [];
         try {
@@ -275,6 +282,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const probe = async () => {
         if (probing || epoch !== current) return;
         probing = true;
+        set({ probing: true, nextRetryAt: undefined });
         try {
           await live.health(signal);
           if (epoch !== current) return;
@@ -287,17 +295,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           });
           const data = await snapshot(live, signal);
           if (epoch !== current) return;
-          demo?.dispose();
-          demo = undefined;
-          transport = live;
           refreshLive = async () => {
             await refreshing;
             if (epoch === current) await refreshOnce();
           };
-          set({ ...emptySnapshot(), ...data, mode: "live", issue: undefined, session: get().session + 1,
-            taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
-            history: { shipped: undefined, archived: undefined }, counts: {} });
-          retryDemo = undefined;
+          set({ ...emptySnapshot(), ...data, mode: "live", probing: false, issue: undefined, issueCode: undefined,
+            session: get().session + 1, ...clearedView() });
+          retryProbe = undefined;
           const events = pendingEvents;
           pendingEvents = undefined;
           events.forEach(accept);
@@ -305,39 +309,34 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           if (epoch !== current) return;
           live.close();
           pendingEvents = undefined;
-          if (!demo) {
-            demo = new DemoTransport(accept);
-            const data = await snapshot(demo, signal);
-            if (epoch !== current) return;
-            transport = demo;
-            set({ ...data, mode: "demo", session: get().session + 1 });
-          }
-          set({ issue: errorText(error) });
-          probeTimer = setTimeout(() => { void probe(); }, Math.min(30_000, 2000 * 2 ** attempts++));
+          const code = error instanceof HelmRpcError ? error.code : undefined;
+          // A rejected token will not fix itself; wait for the owner instead of hammering the pod.
+          const delay = code === "unauthorized" || code === "forbidden" ? undefined : Math.min(30_000, 2000 * 2 ** attempts++);
+          set({ mode: "offline", probing: false, issue: errorText(error), issueCode: code,
+            nextRetryAt: delay === undefined ? undefined : Date.now() + delay });
+          if (delay !== undefined) probeTimer = setTimeout(() => { void probe(); }, delay);
         } finally {
           probing = false;
         }
       };
-      retryDemo = () => {
+      retryProbe = () => {
         clearTimeout(probeTimer);
-        void probe().catch((error) => {
-          if (epoch === current) set({ issue: errorText(error) });
-        });
+        void probe();
       };
-      retryDemo();
+      retryProbe();
     },
     call: async (method, params, signal) => {
-      const source = transport;
-      if (!source) throw new Error("Connecting to the workspace. Try again in a moment.");
+      const source = client;
+      if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
       const result = await source.call(method, params, signal);
-      if (source !== transport) throw new Error("The workspace changed while this request was running. Check its current state.");
+      if (source !== client) throw new Error("The pod connection changed while this request was running. Check its current state.");
       return result;
     },
     callSystem: async (method, params, signal) => {
       const source = client;
-      if (!source || transport !== source) throw new Error("Connect to a live daemon to use this operation.");
+      if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
       const result = await source.callSystem(method, params, signal);
-      if (source !== transport) throw new Error("The workspace changed while this request was running. Check its current state.");
+      if (source !== client) throw new Error("The pod connection changed while this request was running. Check its current state.");
       return result;
     },
     refreshLive: async () => { await refreshLive?.(); },

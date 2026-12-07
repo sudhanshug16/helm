@@ -2,45 +2,113 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ChevronRight, Command, Database, ExternalLink, Inbox, LayoutGrid, Minus, Moon, Orbit, Search, Settings2,
-  Square, Sun, X,
+  Boxes, Brain, Inbox, LayoutGrid, Minus, Monitor, Moon, MoonStar, Search, Settings2, Square, Sun, X, type LucideIcon,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isQuietTime } from "@helm/protocol";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
-
 import { CommandPalette } from "./CommandPalette";
-import { useAction } from "./ui";
-import mark from "../../src-tauri/icons/128x128.png";
+import { ConnectPodScreen } from "./ConnectPodScreen";
+import { cx, Dot, Kbd, Modal, Segmented, Spinner, useAction } from "./ui";
+import logo from "../../src-tauri/icons/128x128.png";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
 const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));
 const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SystemView = lazy(() => import("../views/SystemView").then((module) => ({ default: module.SystemView })));
-const ConnectionDialog = lazy(() => import("../views/SystemView").then((module) => ({ default: module.ConnectionDialog })));
 
 const sections = [
   { id: "board", label: "Board", icon: LayoutGrid },
   { id: "inbox", label: "Inbox", icon: Inbox },
-  { id: "agents", label: "Agents", icon: Orbit },
-  { id: "memory", label: "Memory", icon: Database },
+  { id: "agents", label: "Agents", icon: Boxes },
+  { id: "memory", label: "Memory", icon: Brain },
   { id: "system", label: "System", icon: Settings2 },
-] as const satisfies readonly { id: Section; label: string; icon: typeof Orbit }[];
+] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
-function savedTheme() {
-  try { return localStorage.getItem("helm.theme") === "light" ? "light" : "dark"; } catch { return "dark"; }
+type ThemePref = "dark" | "light" | "system";
+const platform = isTauri() ? (/Mac/.test(navigator.userAgent) ? "mac" : "desktop") : "web";
+const isMac = /Mac/.test(navigator.userAgent);
+const mod = isMac ? "⌘" : "Ctrl";
+
+function savedTheme(): ThemePref {
+  try {
+    const value = localStorage.getItem("helm.theme");
+    return value === "light" || value === "system" ? value : "dark";
+  } catch { return "dark"; }
+}
+
+function resolveTheme(pref: ThemePref): "dark" | "light" {
+  if (pref !== "system") return pref;
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
 function WindowControls() {
   const action = useAction();
-  if (!isTauri()) return null;
-  return <div className="window-controls">
-    <button className="icon-btn" title="Minimize" aria-label="Minimize window" onClick={() => void action.run(() => getCurrentWindow().minimize())}><Minus size={15} /></button>
-    <button className="icon-btn" title="Maximize or restore" aria-label="Maximize or restore window" onClick={() => void action.run(() => getCurrentWindow().toggleMaximize())}><Square size={13} /></button>
-    <button className="icon-btn window-close" title="Close window" aria-label="Close window" onClick={() => void action.run(() => getCurrentWindow().close())}><X size={16} /></button>
+  if (platform !== "desktop") return null;
+  const win = () => getCurrentWindow();
+  return <div className="fixed top-0 right-0 z-40 flex h-[52px] items-center gap-0.5 pr-2">
+    <button className="icon-btn" title="Minimize" aria-label="Minimize window" onClick={() => void action.run(() => win().minimize())}><Minus size={14} /></button>
+    <button className="icon-btn" title="Maximize" aria-label="Maximize or restore window" onClick={() => void action.run(() => win().toggleMaximize())}><Square size={11} /></button>
+    <button className="icon-btn hover:bg-bad-soft hover:text-bad" title="Close" aria-label="Close window" onClick={() => void action.run(() => win().close())}><X size={15} /></button>
   </div>;
+}
+
+function NavItem({ icon: Icon, label, active, count, shortcut, onClick }: {
+  icon: LucideIcon; label: string; active: boolean; count?: number; shortcut?: string; onClick: () => void;
+}) {
+  return <button type="button" onClick={onClick} aria-current={active ? "page" : undefined} title={shortcut ? `${label}  ${shortcut}` : label}
+    className={cx("group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors duration-100",
+      active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+    <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
+    <span className="flex-1 text-left">{label}</span>
+    {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
+  </button>;
+}
+
+function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: ThemePref; setTheme: (value: ThemePref) => void }) {
+  const { origin, connect, disconnect, streamOnline, pods, hasToken } = useHelmStore(useShallow((state) => ({
+    origin: state.origin, connect: state.connect, disconnect: state.disconnect, streamOnline: state.streamOnline, pods: state.pods, hasToken: state.hasToken,
+  })));
+  const pod = pods.find((item) => item.baseUrl === origin) ?? pods.find((item) => item.isAnchor);
+  const [url, setUrl] = useState(origin);
+  const [token, setToken] = useState("");
+  const [error, setError] = useState("");
+  return <Modal title="Settings" description="Pod connection and appearance." onClose={close} width={480}>
+    <div className="flex flex-col gap-5">
+      <section className="flex flex-col gap-3">
+        <p className="section-title">Pod</p>
+        <div className="flex items-center gap-3 rounded-lg border border-line bg-field px-3 py-2.5">
+          <Dot tone={streamOnline ? "ok" : "warn"} pulse={streamOnline} />
+          <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{pod?.name ?? "helmd"}</p>
+            <p className="truncate font-mono text-2xs text-fg-3">{origin}{hasToken ? " · token" : ""}</p></div>
+          <span className="text-xs text-fg-3">{streamOnline ? "Live" : "Reconnecting"}</span>
+        </div>
+        <form className="flex flex-col gap-2.5" onSubmit={(event) => {
+          event.preventDefault();
+          try { connect(url, token.trim() || undefined); close(); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+        }}>
+          <label className="label">Pod address<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} /></label>
+          <label className="label">Pairing token<input className="field font-mono text-sm" type="password" value={token} autoComplete="off"
+            onChange={(e) => setToken(e.target.value)} placeholder="Only for remote pods" /></label>
+          {error && <p role="alert" className="text-xs text-bad">{error}</p>}
+          <div className="flex items-center gap-2 pt-1">
+            <button type="button" className="btn btn-ghost text-fg-3" onClick={() => { disconnect(); close(); }}>Disconnect</button>
+            <button className="btn btn-primary ml-auto">Switch pod</button>
+          </div>
+        </form>
+      </section>
+      <section className="flex flex-col gap-3 border-t border-line pt-4">
+        <p className="section-title">Appearance</p>
+        <Segmented label="Theme" value={theme} onChange={setTheme} options={[
+          { value: "dark", label: <><Moon size={12} /> Dark</> },
+          { value: "light", label: <><Sun size={12} /> Light</> },
+          { value: "system", label: <><Monitor size={12} /> System</> },
+        ]} />
+      </section>
+    </div>
+  </Modal>;
 }
 
 export function AppShell() {
@@ -51,21 +119,29 @@ export function AppShell() {
     count: state.decisions.filter((decision) => decision.status === "pending").length,
   })));
   const { section, navigate, quiet, mode, streamOnline, origin, connect, stop, session, notices, dismissNotice, pods, count } = shell;
-  const [theme, setTheme] = useState<"light" | "dark">(savedTheme);
+  const [theme, setTheme] = useState<ThemePref>(savedTheme);
   const [palette, setPalette] = useState(false);
-  const [connection, setConnection] = useState(false);
+  const [settings, setSettings] = useState(false);
   const [focus, setFocus] = useState(0);
   const [quietFocus, setQuietFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
-  const local = pods.find((pod) => pod.baseUrl === origin) ?? pods.find((pod) => pod.isAnchor);
+  const pod = pods.find((item) => item.baseUrl === origin) ?? pods.find((item) => item.isAnchor);
   let quietActive = false;
-  try { quietActive = isQuietTime(quiet, clock); } catch { /* The settings panel can correct an invalid timezone. */ }
+  try { quietActive = isQuietTime(quiet, clock); } catch { /* The Quiet Time settings can correct an invalid timezone. */ }
 
   useEffect(() => { connect(useHelmStore.getState().origin); return stop; }, [connect, stop]);
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "dark" ? "#14151a" : "#f7f7fa");
+    const apply = () => {
+      const resolved = resolveTheme(theme);
+      document.documentElement.dataset.theme = resolved;
+      document.querySelector('meta[name="theme-color"]')?.setAttribute("content", resolved === "dark" ? "#090a0d" : "#fafafb");
+    };
+    apply();
     try { localStorage.setItem("helm.theme", theme); } catch { /* storage may be disabled */ }
+    if (theme !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
   }, [theme]);
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 30_000);
@@ -73,9 +149,18 @@ export function AppShell() {
   }, []);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
-      event.preventDefault();
-      setPalette((value) => !value);
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        event.preventDefault();
+        if (useHelmStore.getState().mode === "live") setPalette((value) => !value);
+        return;
+      }
+      const index = Number(key) - 1;
+      if (index >= 0 && index < sections.length && !document.querySelector("dialog[open]")) {
+        event.preventDefault();
+        useHelmStore.getState().navigate(sections[index]!.id);
+      }
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
@@ -87,50 +172,68 @@ export function AppShell() {
   }, [notices, dismissNotice]);
   const newTask = useCallback(() => { navigate("board"); setFocus((value) => value + 1); }, [navigate]);
 
-  return <div className="app-shell">
-    <aside className="sidebar">
-      <div className="brand" data-tauri-drag-region><img src={mark} alt="" /><strong data-tauri-drag-region>Helm</strong></div>
-      <div className="side-main">
-        <button className="search-trigger" onClick={() => setPalette(true)}><Search size={15} /><span>Search</span><kbd><Command size={11} /> K</kbd></button>
-        <nav aria-label="Workspace">
-          {sections.map(({ id, label, icon: Icon }) => <button key={id} type="button" data-active={section === id} aria-current={section === id ? "page" : undefined}
-            title={label} aria-label={label} onClick={() => { setQuietFocus(0); navigate(id); }}><Icon size={17} strokeWidth={1.7} /> <span>{label}</span>{id === "inbox" && count > 0 && <span className="nav-count">{count}</span>}</button>)}
-        </nav>
-      </div>
-      <div className="side-bottom">
-        <button className="side-setting" onClick={() => {
-          navigate("inbox");
-          setQuietFocus((value) => value + 1);
-        }}><Moon size={16} /><span>Quiet Time</span><i className={quietActive ? "connection-dot violet" : "connection-dot"} title={quietActive ? "Active" : quiet.enabled ? "Scheduled" : "Off"} /></button>
-        <button className="side-setting" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
-          {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />} <span>{theme === "dark" ? "Light theme" : "Dark theme"}</span></button>
-        <button className="pod-badge" data-mode={mode} onClick={() => setConnection(true)}>
-          <i className={`connection-dot ${mode === "demo" ? "amber" : streamOnline ? "green" : ""}`} />
-          <span><strong>{mode === "demo" ? "Demo" : mode === "connecting" ? "Connecting" : local?.name ?? "helmd"}</strong>
-            <small>{mode === "demo" ? "Reconnect to helmd" : mode === "connecting" ? "Checking daemon" : streamOnline ? "Pod connected" : "Stream reconnecting"}</small></span>
-          <ExternalLink size={13} />
+  const toast = notices.length > 0 && createPortal(
+    <div role="status" className="fixed bottom-5 left-1/2 z-[100] flex max-w-[min(520px,calc(100vw-32px))] -translate-x-1/2 items-center gap-3 rounded-lg border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-sm text-fg shadow-pop animate-pop-in">
+      <span className="min-w-0 flex-1">{notices[0]}</span>
+      <button className="icon-btn size-6" aria-label="Dismiss notification" onClick={dismissNotice}><X size={13} /></button>
+    </div>,
+    [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body,
+  );
+
+  if (mode !== "live") return <>
+    <ConnectPodScreen />
+    <WindowControls />
+    {toast}
+  </>;
+
+  return <div className="grid h-full grid-cols-[228px_minmax(0,1fr)] bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
+    <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
+      <div data-tauri-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[84px]" : "pl-4")}>
+        <img src={logo} alt="" draggable={false} className="size-[22px] rounded-[6px] shadow-[0_0_0_1px_rgb(255_255_255/0.08)]" />
+        <span data-tauri-drag-region className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Helm</span>
+        <button type="button" onClick={() => setSettings(true)} title={streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}
+          className="ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
+          <Dot tone={streamOnline ? "ok" : "warn"} pulse={streamOnline} />{streamOnline ? "Live" : "Syncing"}
         </button>
       </div>
-    </aside>
-    <div className="app-main">
-      <header className="titlebar" data-tauri-drag-region>
-        <div className="titlebar-crumb" data-tauri-drag-region><span data-tauri-drag-region>Workspace</span><ChevronRight size={14} />
-          <strong data-tauri-drag-region>{sections.find((item) => item.id === section)?.label}</strong></div>
-        <div className="titlebar-end"><span className="titlebar-indicator"><i className={`connection-dot ${mode === "demo" ? "amber" : streamOnline ? "green" : ""}`} />
-          {mode === "demo" ? "Demo workspace" : mode === "connecting" ? "Connecting" : streamOnline ? "Live workspace" : "Reconnecting stream"}</span><WindowControls /></div>
-      </header>
-      <div className="view" key={session}>
-        <Suspense fallback={<div className="pad muted">Loading workspace…</div>}>
-          {section === "board" ? <BoardView addFocus={focus} /> : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
-            : section === "memory" ? <MemoryView /> : <SystemView openConnection={() => setConnection(true)} />}
-        </Suspense>
+      <div className="px-2.5 pt-1 pb-3">
+        <button type="button" onClick={() => setPalette(true)}
+          className="flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-field px-2.5 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
+          <Search size={14} /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>K</Kbd>
+        </button>
       </div>
-    </div>
+      <nav aria-label="Workspace" className="flex flex-col gap-px px-2.5">
+        {sections.map(({ id, label, icon }, index) => <NavItem key={id} icon={icon} label={label} active={section === id}
+          count={id === "inbox" ? count : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
+      </nav>
+      <div className="mt-auto flex flex-col gap-1 border-t border-line p-2.5">
+        <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}
+          className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover hover:text-fg">
+          <MoonStar size={15} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1 text-left">Quiet Time</span>
+          <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
+        </button>
+        <div className="flex items-center gap-1">
+          <button type="button" onClick={() => setSettings(true)} title="Pod & appearance settings" aria-label="Pod and appearance settings"
+            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-hover">
+            <span className="grid size-[26px] shrink-0 place-items-center rounded-md border border-line bg-surface"><Settings2 size={13} className="text-fg-2" /></span>
+            <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium text-fg">{pod?.name ?? "helmd"}</span>
+              <span className="block truncate font-mono text-2xs text-fg-3">{origin.replace(/^https?:\/\//, "")}</span></span>
+          </button>
+          <button type="button" aria-label="Toggle theme" title="Toggle theme"
+            onClick={() => setTheme(resolveTheme(theme) === "dark" ? "light" : "dark")}
+            className="icon-btn">{resolveTheme(theme) === "dark" ? <Sun size={14} /> : <Moon size={14} />}</button>
+        </div>
+      </div>
+    </aside>
+    <main className="relative flex min-h-0 min-w-0 flex-col" key={session}>
+      <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
+        {section === "board" ? <BoardView addFocus={focus} /> : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
+          : section === "memory" ? <MemoryView /> : <SystemView openSettings={() => setSettings(true)} />}
+      </Suspense>
+    </main>
+    <WindowControls />
     {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} />}
-    {connection && <Suspense fallback={null}><ConnectionDialog close={() => setConnection(false)} /></Suspense>}
-    {notices.length > 0 && createPortal(
-      <div className="toast" role="status"><span>{notices[0]}</span><button className="icon-btn" aria-label="Dismiss notification" onClick={dismissNotice}><X size={16} /></button></div>,
-      [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body,
-    )}
+    {settings && <SettingsDialog close={() => setSettings(false)} theme={theme} setTheme={setTheme} />}
+    {toast}
   </div>;
 }

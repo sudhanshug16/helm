@@ -1,15 +1,15 @@
-import { useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, Check, Clock, ExternalLink, Inbox, Moon, Shield, Sparkles, X } from "lucide-react";
-import { QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId } from "@helm/protocol";
-import { DecisionCard } from "../components/DecisionCard";
-import { Badge, Empty, PageHeading, Segment, useAction } from "../components/ui";
-import { dateTime, isEditing, textLabel } from "../lib/presentation";
+import { useEffect, useMemo, useState } from "react";
+import { Check, CheckCheck, Inbox, Link2, MoonStar, Sparkles, X } from "lucide-react";
+import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId } from "@helm/protocol";
+import { DecisionCard, RiskPill } from "../components/DecisionCard";
+import { cx, EmptyState, Kbd, Pill, Segmented, Toggle, useAction, ViewHeader } from "../components/ui";
+import { dateTime, isEditing, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 export function EvidenceLink({ id }: { id: MessageId }) {
   const { messages, openThread, notify, call, threads } = useHelmStore();
   const action = useAction();
-  return <button className="evidence-link" disabled={action.busy} title={id} onClick={() => void action.run(async () => {
+  return <button className="pill font-mono hover:border-line-2 hover:text-fg" disabled={action.busy} title={`Open source message ${id}`} onClick={() => void action.run(async () => {
     const known = Object.values(messages).flat().find((message) => message.id === id);
     if (known) { openThread(known.threadId, id); return; }
     for (const thread of threads) {
@@ -27,28 +27,68 @@ export function EvidenceLink({ id }: { id: MessageId }) {
         if (cursor) seen.add(cursor);
       } while (cursor);
     }
-    notify("The source message is unavailable in this workspace.");
-  })}><ExternalLink size={12} /> {id.slice(0, 8)}…{id.slice(-5)}</button>;
+    notify("The source message is unavailable on this pod.");
+  })}><Link2 size={10} />{id.slice(-6)}</button>;
+}
+
+function hourLabel(hour: number) {
+  return `${String(hour).padStart(2, "0")}:00`;
+}
+
+/** 24h strip with the quiet window shaded and a "now" marker in the configured timezone. */
+export function QuietBar({ config }: { config: QuietTimeConfig }) {
+  const now = useMemo(() => {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", { timeZone: config.timezone, hour: "numeric", minute: "numeric", hourCycle: "h23" }).formatToParts(new Date());
+      const hour = Number(parts.find((part) => part.type === "hour")?.value ?? 0);
+      const minute = Number(parts.find((part) => part.type === "minute")?.value ?? 0);
+      return hour + minute / 60;
+    } catch { return undefined; }
+  }, [config.timezone]);
+  const { startHour: start, endHour: end, enabled } = config;
+  const spans = start < end ? [[start, end]] : [[start, 24], [0, end]];
+  return <div className="flex flex-col gap-1.5">
+    <div className="relative h-2 overflow-hidden rounded-full bg-field ring-1 ring-line ring-inset">
+      {enabled && spans.map(([from, to]) => <span key={from} className="absolute inset-y-0 bg-info/45"
+        style={{ left: `${(from! / 24) * 100}%`, width: `${((to! - from!) / 24) * 100}%` }} />)}
+      {now !== undefined && <span className="absolute -top-0.5 -bottom-0.5 w-0.5 rounded-full bg-fg" style={{ left: `calc(${(now / 24) * 100}% - 1px)` }} />}
+    </div>
+    <div className="flex justify-between font-mono text-2xs text-fg-3 tnum">{[0, 6, 12, 18, 24].map((hour) => <span key={hour}>{String(hour).padStart(2, "0")}</span>)}</div>
+  </div>;
 }
 
 function BoundaryCard({ proposal }: { proposal: BoundaryProposal }) {
   const action = useAction();
-  const { call } = useHelmStore();
+  const { call, messages } = useHelmStore();
+  const known = Object.values(messages).flat();
   const resolve = (approve: boolean) => void action.run(async () => {
     const result = await call("memory.proposals.resolve", { id: proposal.id, approve });
     useHelmStore.setState((state) => ({ proposals: upsert(state.proposals, result.proposal) }));
   });
-  return <article className="surface boundary-card">
-    <div className="boundary-title"><span className="quick-icon"><Sparkles size={17} /></span>
-      <div><h2>{proposal.title}</h2><small>{dateTime(proposal.createdAt)}</small></div>
-      <Badge tone={proposal.status === "pending" ? "amber" : proposal.status === "approved" ? "green" : "quiet"}>{textLabel(proposal.status)}</Badge>
-    </div>
-    <p className="muted">{proposal.rationale}</p>
-    <div className="boundary-rule">{proposal.proposedRule}</div>
-    {proposal.evidenceMessageIds.length > 0 && <div className="evidence-row"><span>Evidence</span>{proposal.evidenceMessageIds.map((id) => <EvidenceLink key={id} id={id} />)}</div>}
-    {proposal.status === "pending" && <div className="inline-gap">
-      <button className="btn primary" onClick={() => resolve(true)} disabled={action.busy}><Check size={15} /> Approve</button>
-      <button className="btn" onClick={() => resolve(false)} disabled={action.busy}><X size={15} /> Reject</button>
+  return <article className="card flex flex-col gap-4 p-5">
+    <header className="flex items-start gap-3">
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2"><Sparkles size={14} /></span>
+      <div className="min-w-0 flex-1"><h2 className="text-[14px] font-semibold text-fg">{proposal.title}</h2>
+        <p className="text-xs text-fg-3 tnum">Proposed {dateTime(proposal.createdAt)}</p></div>
+      <Pill tone={proposal.status === "pending" ? "warn" : proposal.status === "approved" ? "ok" : "quiet"}>{textLabel(proposal.status)}</Pill>
+    </header>
+    {proposal.rationale && <p className="text-sm leading-relaxed text-fg-2">{proposal.rationale}</p>}
+    <pre className="rounded-lg border border-line bg-canvas px-3 py-2.5 font-mono text-xs leading-5 whitespace-pre-wrap text-fg">{proposal.proposedRule}</pre>
+    {proposal.evidenceMessageIds.length > 0 && <div className="flex flex-col gap-2">
+      <p className="section-title">Evidence</p>
+      {proposal.evidenceMessageIds.map((id) => {
+        const message = known.find((item) => item.id === id);
+        return <div key={id} className="flex items-start gap-2">
+          {message ? <blockquote className="min-w-0 flex-1 border-l-2 border-line-2 pl-3 text-sm text-fg-2 italic">
+            “{message.content.length > 220 ? `${message.content.slice(0, 220)}…` : message.content}”
+            <span className="ml-1 text-xs text-fg-3 not-italic">— {message.authorName}</span></blockquote> : <span className="flex-1 text-sm text-fg-3">Source message</span>}
+          <EvidenceLink id={id} />
+        </div>;
+      })}
+    </div>}
+    {proposal.status === "pending" && <div className="flex gap-2 border-t border-line pt-4">
+      <button className="btn btn-primary" onClick={() => resolve(true)} disabled={action.busy}><Check size={13} /> Approve rule</button>
+      <button className="btn btn-ghost" onClick={() => resolve(false)} disabled={action.busy}><X size={13} /> Reject</button>
     </div>}
   </article>;
 }
@@ -59,7 +99,8 @@ export function QuietTimeSettings() {
   const [mutedKinds, setMutedKinds] = useState(quiet.mutedEventKinds.join(", "));
   const action = useAction();
   useEffect(() => { setDraft(quiet); setMutedKinds(quiet.mutedEventKinds.join(", ")); }, [quiet]);
-  return <form className="surface settings-form" onSubmit={(event) => {
+  const hours = Array.from({ length: 24 }, (_, hour) => hour);
+  return <form className="card flex flex-col gap-5 p-6" onSubmit={(event) => {
     event.preventDefault();
     void action.run(async () => {
       new Intl.DateTimeFormat("en", { timeZone: draft.timezone });
@@ -68,60 +109,104 @@ export function QuietTimeSettings() {
       notify("Quiet Time schedule saved");
     });
   }}>
-    <header><span className="quick-icon"><Moon size={18} /></span><div><h2>Quiet Time schedule</h2><p>Control when Helm can interrupt you.</p></div></header>
-    <label className="check-field"><input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /> Enable Quiet Time</label>
-    <div className="form-grid">
-      <label>Start hour<input type="number" min={0} max={23} required value={draft.startHour} onChange={(e) => setDraft({ ...draft, startHour: Number(e.target.value) })} /></label>
-      <label>End hour<input type="number" min={0} max={23} required value={draft.endHour} onChange={(e) => setDraft({ ...draft, endHour: Number(e.target.value) })} /></label>
-      <label>Timezone<input required value={draft.timezone} onChange={(e) => setDraft({ ...draft, timezone: e.target.value })} placeholder="Asia/Kolkata" /></label>
-      <label>Muted event kinds<input value={mutedKinds} onChange={(e) => setMutedKinds(e.target.value)} placeholder="breadcrumb.added, heartbeat" /></label>
+    <header className="flex items-start gap-3">
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2"><MoonStar size={14} /></span>
+      <div><h2 className="text-[14px] font-semibold">Quiet Time</h2><p className="text-sm text-fg-3">Hold non-urgent interruptions during these hours. Agents keep working.</p></div>
+    </header>
+    <Toggle checked={draft.enabled} onChange={(enabled) => setDraft({ ...draft, enabled })} label="Enable Quiet Time" />
+    <QuietBar config={draft} />
+    <div className="grid grid-cols-3 gap-3">
+      <label className="label">From<select className="field tnum" value={draft.startHour} onChange={(e) => setDraft({ ...draft, startHour: Number(e.target.value) })}>
+        {hours.map((hour) => <option key={hour} value={hour}>{hourLabel(hour)}</option>)}</select></label>
+      <label className="label">Until<select className="field tnum" value={draft.endHour} onChange={(e) => setDraft({ ...draft, endHour: Number(e.target.value) })}>
+        {hours.map((hour) => <option key={hour} value={hour}>{hourLabel(hour)}</option>)}</select></label>
+      <label className="label">Timezone<input className="field" required value={draft.timezone} onChange={(e) => setDraft({ ...draft, timezone: e.target.value })} placeholder="Asia/Kolkata" /></label>
     </div>
-    <label className="check-field"><input type="checkbox" checked={draft.allowUrgentBypass} onChange={(e) => setDraft({ ...draft, allowUrgentBypass: e.target.checked })} /> Allow urgent requests to bypass Quiet Time</label>
-    <button className="btn primary" disabled={action.busy}>Save schedule</button>
+    <label className="label">Always muted<input className="field font-mono text-sm" value={mutedKinds} onChange={(e) => setMutedKinds(e.target.value)} placeholder="breadcrumb.added, heartbeat" /></label>
+    <Toggle checked={draft.allowUrgentBypass} onChange={(allowUrgentBypass) => setDraft({ ...draft, allowUrgentBypass })}
+      label="Let urgent decisions break through" description="Requests flagged urgent still reach you during Quiet Time." />
+    <div className="flex justify-end border-t border-line pt-4"><button className="btn btn-primary" disabled={action.busy}>Save schedule</button></div>
   </form>;
 }
 
+function QueueItem({ decision, active, onSelect }: { decision: DecisionRequest; active: boolean; onSelect: () => void }) {
+  const role = useHelmStore((state) => state.roles.find((item) => item.id === decision.roleId));
+  return <button onClick={onSelect} data-active={active}
+    className={cx("relative flex w-full flex-col gap-1.5 border-b border-line px-4 py-3 text-left transition-colors",
+      active ? "bg-active" : "hover:bg-hover")}>
+    {active && <span className="absolute inset-y-2 left-0 w-0.5 rounded-r bg-fg" />}
+    <span className="flex items-center gap-2">
+      <span className={cx("size-1.5 shrink-0 rounded-full", decision.status !== "pending" ? "bg-fg-3" : decision.urgentBypass ? "bg-bad" : "bg-info")} />
+      <span className="min-w-0 flex-1 truncate text-xs text-fg-3">{decision.requesterName || role?.name || "Agent"}{role ? ` · ${role.name}` : ""}</span>
+      <time className="shrink-0 text-2xs text-fg-3 tnum">{shortTime(decision.createdAt)}</time>
+    </span>
+    <span className={cx("line-clamp-2 text-[13px] leading-[18px]", decision.status === "pending" ? "font-medium text-fg" : "text-fg-2")}>{decision.summary}</span>
+    <span className="flex items-center gap-1.5"><RiskPill risk={decision.riskClass} /><span className="truncate font-mono text-2xs text-fg-3">{decision.actionTool}</span></span>
+  </button>;
+}
+
 export function InboxView({ quietFocus }: { quietFocus: number }) {
-  const { decisions, proposals } = useHelmStore();
+  const { decisions, proposals, quiet } = useHelmStore();
   const [tab, setTab] = useState<"decisions" | "boundaries" | "quiet">("decisions");
+  const [filter, setFilter] = useState<"pending" | "resolved">("pending");
   const [selected, setSelected] = useState<DecisionRequest["id"]>();
   useEffect(() => { if (quietFocus) setTab("quiet"); }, [quietFocus]);
-  const queue = decisions.filter((item) => item.status === "pending")
+  const pending = decisions.filter((item) => item.status === "pending")
     .sort((a, b) => Number(b.urgentBypass) - Number(a.urgentBypass) || a.createdAt.localeCompare(b.createdAt));
+  const resolved = decisions.filter((item) => item.status !== "pending").sort((a, b) => (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt));
+  const queue = filter === "pending" ? pending : resolved;
   const current = queue.find((item) => item.id === selected) ?? queue[0];
   const index = queue.findIndex((item) => item.id === current?.id);
+  const openProposals = proposals.filter((item) => item.status === "pending").length;
+  let quietNow = false;
+  try { quietNow = isQuietTime(quiet); } catch { /* invalid timezone is surfaced in the settings form */ }
   useEffect(() => {
     const keydown = (e: KeyboardEvent) => {
-      if (tab !== "decisions" || isEditing(e.target) || e.metaKey || e.ctrlKey || (e.key !== "j" && e.key !== "k")) return;
-      const item = queue[index + (e.key === "j" ? 1 : -1)];
-      if (item) { e.preventDefault(); setSelected(item.id); }
+      if (tab !== "decisions" || isEditing(e.target) || e.metaKey || e.ctrlKey || (e.key !== "j" && e.key !== "k" && e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+      const item = queue[index + (e.key === "j" || e.key === "ArrowDown" ? 1 : -1)];
+      if (item) { e.preventDefault(); setSelected(item.id); document.querySelector(`[data-decision="${item.id}"]`)?.scrollIntoView({ block: "nearest" }); }
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
   }, [index, queue, tab]);
-  return <main className="view-scroll">
-    <PageHeading title="Decision Inbox" subtitle="Review requests that need your approval." actions={<Badge tone={queue.length ? "amber" : "green"}><Inbox size={14} /> {queue.length} pending</Badge>} />
-    <div className="view-tabs"><Segment label="Inbox tabs" value={tab} onChange={setTab} options={[
-      { value: "decisions", label: <><Inbox size={15} /> Decisions</> },
-      { value: "boundaries", label: <><Shield size={15} /> Boundary proposals</> },
-      { value: "quiet", label: <><Moon size={15} /> Quiet Time</> },
-    ]} /></div>
-    {tab === "quiet" ? <QuietTimeSettings /> : tab === "boundaries" ?
-      <div className="stack medium-width">{[...proposals].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((proposal) => <BoundaryCard key={proposal.id} proposal={proposal} />)}
-        {!proposals.length && <Empty>No boundary proposals.</Empty>}</div>
-      : <div className="inbox-layout">
-        <div>{current ? <DecisionCard key={current.id} decision={current} /> : <Empty>You’re all caught up.</Empty>}</div>
-        <aside className="surface owner-queue"><header><div><Inbox size={16} /><h2>Owner queue</h2></div>
-          <div className="inline-gap">
-            <button className="icon-btn" disabled={index < 1} title="Previous (k)" aria-label="Previous decision" onClick={() => setSelected(queue[index - 1]?.id)}><ArrowUp size={15} /></button>
-            <button className="icon-btn" disabled={index >= queue.length - 1} title="Next (j)" aria-label="Next decision" onClick={() => setSelected(queue[index + 1]?.id)}><ArrowDown size={15} /></button>
-          </div>
-        </header>
-          {queue.map((decision) => <button className="queue-item" key={decision.id} data-active={current?.id === decision.id} onClick={() => setSelected(decision.id)}>
-            <span className={`queue-dot ${decision.urgentBypass ? "tone-danger" : "tone-accent"}`} /><span><strong>{decision.summary}</strong><small>{decision.requesterName}</small></span>
-          </button>)}
-          {!queue.length && <p className="muted pad"><Clock size={14} /> No pending decisions</p>}
-        </aside>
-      </div>}
-  </main>;
+
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <ViewHeader title="Inbox" icon={Inbox}>
+      <button type="button" onClick={() => setTab("quiet")}
+        className={cx("hidden h-7 items-center gap-2 rounded-md px-2 text-xs md:flex", quietNow ? "bg-info-soft text-info" : "text-fg-3 hover:bg-hover hover:text-fg-2")}>
+        <MoonStar size={12} />{quiet.enabled ? <>Quiet <span className="font-mono tnum">{hourLabel(quiet.startHour)}–{hourLabel(quiet.endHour)}</span>{quietNow && " · now"}</> : "Quiet Time off"}
+      </button>
+      <Segmented label="Inbox" value={tab} onChange={setTab} options={[
+        { value: "decisions", label: "Decisions", count: pending.length },
+        { value: "boundaries", label: "Boundary proposals", count: openProposals },
+        { value: "quiet", label: "Quiet Time" },
+      ]} />
+    </ViewHeader>
+    {tab === "quiet" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto max-w-[640px] px-6 py-8"><QuietTimeSettings /></div></div>
+      : tab === "boundaries" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-6 py-8">
+        <p className="text-sm text-fg-3">The Boundary Learner reads how you resolve decisions and proposes durable rules. Nothing changes until you approve.</p>
+        {[...proposals].sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending") || b.createdAt.localeCompare(a.createdAt))
+          .map((proposal) => <BoundaryCard key={proposal.id} proposal={proposal} />)}
+        {!proposals.length && <EmptyState icon={Sparkles} title="No proposals yet">After a few decisions, run the learner from System to suggest rules that save you approvals.</EmptyState>}
+      </div></div>
+        : <div className="flex min-h-0 flex-1">
+          <aside className="flex w-[340px] shrink-0 flex-col border-r border-line bg-rail">
+            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
+              <Segmented label="Queue filter" size="sm" value={filter} onChange={(value) => { setFilter(value); setSelected(undefined); }} options={[
+                { value: "pending", label: "Pending", count: pending.length }, { value: "resolved", label: "Resolved", count: resolved.length },
+              ]} />
+              <span className="ml-auto flex items-center gap-1 text-2xs text-fg-3"><Kbd>J</Kbd><Kbd>K</Kbd></span>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {queue.map((decision) => <div key={decision.id} data-decision={decision.id}>
+                <QueueItem decision={decision} active={current?.id === decision.id} onSelect={() => setSelected(decision.id)} /></div>)}
+              {!queue.length && <EmptyState compact icon={CheckCheck} title={filter === "pending" ? "Nothing waiting on you" : "No resolved decisions yet"} />}
+            </div>
+          </aside>
+          <section className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+            {current ? <div className="mx-auto max-w-[720px] px-8 py-8"><DecisionCard key={current.id} decision={current} shortcuts={current.status === "pending"} /></div>
+              : <EmptyState icon={CheckCheck} title="Inbox zero">When an agent needs approval for something risky (a merge, an external message, a payment), it lands here. Agents keep working on everything else.</EmptyState>}
+          </section>
+        </div>}
+  </div>;
 }

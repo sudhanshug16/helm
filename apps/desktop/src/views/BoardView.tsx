@@ -1,169 +1,249 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  Archive, ArrowRight, Bell, Check, Circle, CircleCheck, CircleDot, CircleHelp, Columns3, CornerDownLeft, GitPullRequest,
-  LayoutList, LoaderCircle, PauseCircle, Plus, Timer, Workflow,
-} from "lucide-react";
-import { isPRReadyToShip, type Task } from "@helm/protocol";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Archive, ArrowRight, Columns3, CornerDownLeft, LayoutGrid, Plus, Rows3, Search, Timer, X } from "lucide-react";
+import { type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { Badge, Empty, PageHeading, RoleAvatar, Segment, useAction } from "../components/ui";
+import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
-import { age, domains, isEditing, matchesDomain, priorityTone, sortTasks, taskStatuses, textLabel } from "../lib/presentation";
+import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
+import { age, domains, isEditing, matchesDomain, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
 import { activeStatuses, useHelmStore, type HistoryStatus } from "../store/useHelmStore";
 
-const statusIcons = { backlog: Circle, working: CircleDot, needs_decision: CircleHelp, parked: PauseCircle, ready: CircleCheck, shipped: Check, archived: Archive };
+type Collection = "active" | HistoryStatus;
 
-export function TaskStatusIcon({ status, size = 16 }: { status: Task["status"]; size?: number }) {
-  const Icon = statusIcons[status];
-  return <Icon size={size} className={`status-icon status-${status}`} strokeWidth={1.8} />;
-}
-
-function TaskCard({ task, list }: { task: Task; list: boolean }) {
-  const { openTask, domain, role, unread, decision } = useHelmStore(useShallow((state) => ({
-    openTask: state.openTask, domain: state.domain,
+function useTaskMeta(task: Task) {
+  return useHelmStore(useShallow((state) => ({
+    domain: state.domain,
     role: state.roles.find((item) => item.id === task.ownerRoleId),
+    running: state.runs.some((run) => run.taskId === task.id && (run.status === "running" || run.status === "queued")),
     unread: state.threads.some((thread) => thread.taskId === task.id && thread.unreadCount > 0),
     decision: state.decisions.filter((item) => item.taskId === task.id)
       .sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending") || b.createdAt.localeCompare(a.createdAt))[0],
   })));
+}
+
+function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
+  const { domain, decision } = useTaskMeta(task);
   const pr = domain !== "ops" ? task.pr : undefined;
   const ops = domain !== "engineering" && task.domain !== "engineering";
-  const labels = task.labels.slice(0, list ? 1 : 2);
-  return <button type="button" className={`task-card ${list ? "task-row" : ""}`} onClick={() => openTask(task.id)}>
-    <span className="card-meta"><span className="mono">{task.key}</span>{unread && <i className="unread-dot" aria-label="Unread" />}
-      <span className={`priority tone-${priorityTone[task.priority]}`}>{task.priority === "urgent" ? <span>! Urgent</span> : task.priority === "high" ? <span>↑ High</span> : textLabel(task.priority)}</span>
+  const chips = [
+    pr && <PRPills key="pr" pr={pr} compact={compact} />,
+    ops && decision?.status === "pending" && <Pill key="decision" tone="warn">Approval pending</Pill>,
+    ops && task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
+    ...(!pr ? task.labels.slice(0, compact ? 1 : 2).map((label) => <Pill key={label}>{label}</Pill>) : []),
+  ].filter(Boolean);
+  return chips.length ? <>{chips}</> : null;
+}
+
+function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
+  const { role, unread, running } = useTaskMeta(task);
+  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id}
+    className="group flex w-full flex-col gap-2 rounded-lg border border-line bg-surface p-3 text-left shadow-card transition-[border-color,background,transform] duration-100 hover:border-line-2 hover:bg-raised active:scale-[0.995]">
+    <span className="flex items-center gap-2">
+      <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
+      {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
+      <span className="ml-auto flex items-center gap-1.5">
+        {running && <span className="flex items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Running</span>}
+        <PriorityIcon priority={task.priority} size={13} />
+      </span>
     </span>
-    <span className="card-title">{task.title}</span>
-    <span className="card-badges">
-      {pr ? <>
-        <Badge><GitPullRequest size={12} /> #{pr.number}</Badge>
-        <Badge tone={pr.ciStatus === "passed" ? "green" : pr.ciStatus === "failed" ? "danger" : "blue"}>CI {pr.ciStatus}</Badge>
-        <Badge tone={pr.codexReviewSha === pr.headSha && pr.codexClean ? "green" : "amber"}>
-          Codex {pr.codexReviewSha ? <span className="mono">{pr.codexReviewSha.slice(0, 7)}</span> : "pending"}
-        </Badge>
-        {pr.hasUxChanges && <Badge tone={pr.screenshotsAttached ? "green" : "amber"}>UX {pr.screenshotsAttached ? "✓" : "pending"}</Badge>}
-      </> : labels.map((label) => <Badge key={label}>{label}</Badge>)}
-      {ops && !task.labels.some((label) => label.startsWith("Reporter:")) && <Badge>Reporter: {task.createdBy}</Badge>}
-      {ops && decision && <Badge tone={decision.status === "pending" ? "amber" : decision.status.startsWith("approved") ? "green" : "quiet"}>
-        {decision.status === "pending" ? "Approval pending" : textLabel(decision.status)}
-      </Badge>}
-      {ops && task.dueAt && <Badge tone="amber"><Timer size={12} /> SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Badge>}
+    <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
+    <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} compact /></span>
+    <span className="flex items-center gap-1.5 text-2xs text-fg-3">
+      {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">{role.name}</span></> : <span className="truncate">Unassigned</span>}
+      <span className="ml-auto shrink-0 tnum">{age(task.updatedAt)}</span>
     </span>
-    <span className="card-footer">{role ? <span className="card-assignee"><RoleAvatar slug={role.slug} size={11} />{role.name}</span>
-      : <span>{task.createdBy}</span>}
-      <span>{pr && isPRReadyToShip(pr) ? <Check size={12} className="tone-green" /> : age(task.updatedAt)}</span>
-    </span>
+  </button>;
+}
+
+function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
+  const { role, unread } = useTaskMeta(task);
+  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id}
+    className="group flex h-10 w-full items-center gap-3 border-b border-line px-5 text-left transition-colors hover:bg-hover">
+    <PriorityIcon priority={task.priority} size={13} />
+    <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
+    <StatusIcon status={task.status} size={13} />
+    <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
+    {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
+    <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} compact /></span>
+    {role && <span title={role.name}><RoleAvatar slug={role.slug} size="sm" /></span>}
+    <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{age(task.updatedAt)}</span>
   </button>;
 }
 
 export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
-    domain: store.domain, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads,
+    domain: store.domain, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
     counts: store.counts, history: store.history, loadHistory: store.loadHistory, getCounts: store.getCounts,
-    mode: store.mode, session: store.session, quickAdd: store.quickAdd, setDomain: store.setDomain,
+    session: store.session, quickAdd: store.quickAdd, setDomain: store.setDomain,
   })));
-  const { domain, tasks, taskId, openTask, threads, counts, history, loadHistory, getCounts, mode, session } = state;
-  const [view, setView] = useState<"board" | "list">("board");
-  const [collection, setCollection] = useState<"active" | HistoryStatus>("active");
+  const { domain, tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session } = state;
+  const [view, setView] = useState<"board" | "list">(() => {
+    try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
+  });
+  const [collection, setCollection] = useState<Collection>("active");
   const [title, setTitle] = useState("");
+  const [filter, setFilter] = useState("");
   const [historyError, setHistoryError] = useState("");
   const quick = useRef<HTMLInputElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
-  const position = useRef({ x: 0, y: 0 });
+  const positions = useRef<Partial<Record<string, { x: number; y: number }>>>({});
   const action = useAction();
+  const scrollKey = `${collection}:${view}`;
 
+  useEffect(() => { try { localStorage.setItem("helm.board.view", view); } catch { /* storage may be disabled */ } }, [view]);
   useEffect(() => { if (addFocus) quick.current?.focus(); }, [addFocus]);
+  useEffect(() => { void getCounts().catch(() => {}); }, [session, getCounts]);
   useEffect(() => {
-    if (mode !== "connecting") void getCounts().catch(() => {});
-  }, [mode, session, getCounts]);
-  useEffect(() => {
-    if (mode === "connecting" || collection === "active" || history[collection]) return;
+    if (collection === "active" || history[collection]) return;
     let cancelled = false;
     setHistoryError("");
     void loadHistory(collection).catch((error: Error) => { if (!cancelled) setHistoryError(error.message); });
     return () => { cancelled = true; };
-  }, [collection, history, session, mode, loadHistory]);
+  }, [collection, history, session, loadHistory]);
+  useLayoutEffect(() => {
+    const saved = positions.current[scrollKey];
+    scroll.current?.scrollTo(saved?.x ?? 0, saved?.y ?? 0);
+  }, [scrollKey, history]);
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (isEditing(event.target) || event.metaKey || event.ctrlKey || event.altKey || useHelmStore.getState().taskId) return;
+      if (event.key === "c") { event.preventDefault(); quick.current?.focus(); }
+      if (event.key === "/") { event.preventDefault(); document.getElementById("board-filter")?.focus(); }
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, []);
 
+  const remember = () => { if (scroll.current) positions.current[scrollKey] = { x: scroll.current.scrollLeft, y: scroll.current.scrollTop }; };
+  const switchCollection = (next: Collection) => { remember(); setCollection(next); };
   const groups = useMemo(() => {
     const statuses = collection === "active" ? activeStatuses : [collection];
     const visible = collection === "active" ? tasks : history[collection] ?? [];
-    return statuses.map((status) => ({ status, tasks: visible.filter((task) => task.status === status && matchesDomain(task, domain)).sort(sortTasks) }));
-  }, [collection, domain, history, tasks]);
+    return statuses.map((status) => ({
+      status,
+      tasks: visible.filter((task) => task.status === status && matchesDomain(task, domain) && (!filter.trim() || taskSearch(task, filter))).sort(sortTasks),
+    }));
+  }, [collection, domain, history, tasks, filter]);
   const ordered = groups.flatMap((group) => group.tasks);
+  const lensTotal = tasks.filter((task) => matchesDomain(task, domain)).length;
   const attention = threads.filter((item) => item.kind === "task_thread" && item.taskId && item.unreadCount > 0)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).flatMap((thread) => {
       const task = tasks.find((item) => item.id === thread.taskId);
       return task && matchesDomain(task, domain) ? [{ task, thread }] : [];
     });
+  const open = (id: Task["id"]) => { remember(); openTask(id); };
   const navigateDetail = (direction: number) => {
     const current = ordered.findIndex((task) => task.id === taskId);
     const other = ordered[current + direction];
     if (current >= 0 && other) openTask(other.id);
   };
-  const reveal = (id: Task["id"]) => {
-    if (scroll.current) position.current = { x: scroll.current.scrollLeft, y: scroll.current.scrollTop };
-    openTask(id);
-  };
+  const list = view === "list" || collection !== "active";
+  const loadingHistory = collection !== "active" && !history[collection];
 
-  return <main className="board-page">
-    <div className="board-top">
-      <PageHeading title="Task Board" subtitle="Track work across engineering and operations." actions={
-        <button className="btn primary" onClick={() => quick.current?.focus()}><Plus size={16} /> New task</button>
-      } />
-      <form className="quick-add" onSubmit={(event) => {
-        event.preventDefault();
-        const value = title.trim();
-        if (value) void action.run(async () => { await state.quickAdd(value); setTitle(""); setCollection("active"); });
-      }}>
-        <span className="quick-icon"><Plus size={17} /></span>
-        <input ref={quick} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} aria-label="New task"
-          placeholder="New task — bug, feature, ops issue…" disabled={mode === "connecting" || action.busy} />
-        <button type="submit" className="key-btn" aria-label="Create and dispatch task" title="Create and dispatch" disabled={!title.trim() || action.busy}>
-          {action.busy ? <LoaderCircle className="spinner" size={15} /> : <CornerDownLeft size={15} />}
-        </button>
-      </form>
-      {attention.length > 0 && <section className="attention" aria-labelledby="attention-heading">
-        <div className="attention-heading"><Bell size={15} /><h2 id="attention-heading">Needs your attention</h2><span>{attention.length}</span></div>
-        <div className="attention-track">{attention.map(({ task, thread }) => <button className="attention-item" key={thread.id} onClick={() => reveal(task.id)}>
-          <TaskStatusIcon status={task.status} /><span className="attention-copy"><small className="mono">{task.key} <span>·</span> {thread.unreadCount} unread</small><strong>{task.title}</strong></span><ArrowRight size={14} className="attention-arrow" />
-        </button>)}</div>
-      </section>}
-      <div className="board-toolbar">
-        <div className="board-collection" role="group" aria-label="Task collection">
-          <button data-active={collection === "active"} aria-pressed={collection === "active"} onClick={() => setCollection("active")}>
-            <Workflow size={15} /> Active <span>{tasks.length}</span></button>
-          {(["shipped", "archived"] as const).map((status) => <button key={status} data-active={collection === status}
-            aria-pressed={collection === status} onClick={() => setCollection(collection === status ? "active" : status)}>
-            <TaskStatusIcon status={status} size={14} /> {taskStatuses[status]} <span>{counts[status] ?? "…"}</span></button>)}
-        </div>
-        <div className="board-switches">
-          <Segment label="Task domain" value={domain} onChange={state.setDomain}
-            options={Object.entries(domains).map(([value, label]) => ({ value: value as typeof domain, label }))} />
-          <Segment label="Board layout" value={view} onChange={setView} options={[
-            { value: "board", label: <Columns3 size={15} />, title: "Kanban" },
-            { value: "list", label: <LayoutList size={15} />, title: "Grouped list" },
-          ]} />
-        </div>
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <ViewHeader title="Board" icon={LayoutGrid}>
+      <label className="relative hidden md:block">
+        <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
+        <input id="board-filter" className="field h-7 w-52 pr-7 pl-7 text-sm" placeholder="Filter tasks" value={filter}
+          onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { setFilter(""); event.currentTarget.blur(); } }} />
+        {filter ? <button type="button" aria-label="Clear filter" onClick={() => setFilter("")} className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>
+          : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
+      </label>
+      <Segmented label="Lens" value={domain} onChange={state.setDomain}
+        options={(["hybrid", "engineering", "ops"] as const).map((value) => ({ value, label: domains[value] }))} />
+      <Segmented label="Layout" value={view} onChange={(next) => { remember(); setView(next); }} options={[
+        { value: "board", label: <Columns3 size={13} />, title: "Board" },
+        { value: "list", label: <Rows3 size={13} />, title: "List" },
+      ]} />
+      <button className="btn btn-primary" onClick={() => quick.current?.focus()} title="New task (C)"><Plus size={13} strokeWidth={2.2} /> New task <span className="ml-0.5 rounded-[3px] bg-primary-ink/10 px-1 text-2xs opacity-70">C</span></button>
+    </ViewHeader>
+
+    <div className="flex shrink-0 flex-col gap-3 px-5 pt-4 pb-3">
+      <div className="flex items-center gap-3">
+        <form className="group flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg border border-line bg-surface px-3 shadow-card transition-[border-color,box-shadow] focus-within:border-line-2 focus-within:shadow-[0_0_0_3px_var(--c-line)]"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const value = title.trim();
+            if (value) void action.run(async () => { await state.quickAdd(value); setTitle(""); switchCollection("active"); });
+          }}>
+          {action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}
+          <input ref={quick} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} aria-label="New task"
+            onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }}
+            placeholder="New task — bug, feature, ops issue…" disabled={action.busy}
+            className="min-w-0 flex-1 bg-transparent text-base text-fg outline-none placeholder:text-fg-3" />
+          <span className={cx("flex items-center gap-1.5 text-2xs text-fg-3 transition-opacity", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
+            <Kbd><CornerDownLeft size={10} /></Kbd> create & dispatch{!roles.length && " (no agents yet)"}
+          </span>
+        </form>
+        <Segmented label="Collection" value={collection} onChange={switchCollection} options={[
+          { value: "active", label: "Active", count: lensTotal },
+          { value: "shipped", label: "Shipped", count: counts.shipped },
+          { value: "archived", label: "Archived", count: counts.archived },
+        ]} />
       </div>
+
+      {attention.length > 0 && collection === "active" && <section aria-labelledby="attention-heading" className="flex flex-col gap-2">
+        <h2 id="attention-heading" className="flex items-center gap-2 section-title">
+          <span className="size-1.5 rounded-full bg-info" />Needs your attention<span className="tnum text-fg-3">{attention.length}</span>
+        </h2>
+        <div className="-mx-5 flex gap-2 overflow-x-auto px-5 pb-1">
+          {attention.map(({ task, thread }) => <button key={thread.id} onClick={() => open(task.id)}
+            className="group flex w-[280px] shrink-0 items-start gap-2.5 rounded-lg border border-line bg-surface px-3 py-2.5 text-left shadow-card transition-colors hover:border-line-2 hover:bg-raised">
+            <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" />
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-2"><span className="shrink-0 font-mono text-2xs whitespace-nowrap text-fg-3">{task.key}</span>
+                <span className="truncate text-[13px] font-medium text-fg">{task.title}</span></span>
+              <span className="mt-0.5 block truncate text-xs text-fg-3 tnum">{thread.unreadCount} new {thread.unreadCount === 1 ? "reply" : "replies"} · {taskStatuses[task.status]} · {age(thread.updatedAt)}</span>
+            </span>
+            <ArrowRight size={13} className="mt-1 shrink-0 text-fg-3 opacity-0 transition-opacity group-hover:opacity-100" />
+          </button>)}
+        </div>
+      </section>}
     </div>
-    <div ref={scroll} className="board-scroll" onClickCapture={() => {
-      if (scroll.current) position.current = { x: scroll.current.scrollLeft, y: scroll.current.scrollTop };
-    }}>
-      {mode === "connecting" ? <Empty><LoaderCircle size={18} className="spinner" /> Connecting to helmd…</Empty>
-        : collection !== "active" && !history[collection] ? <Empty>{historyError || `Loading ${taskStatuses[collection].toLowerCase()} tasks…`}</Empty>
-          : <div className={view === "board" && collection === "active" ? "kanban" : "grouped-list"}>
-            {groups.map(({ status, tasks: visible }) => <section className="task-group" key={status} aria-label={taskStatuses[status]}>
-              <header><TaskStatusIcon status={status} /><h2>{taskStatuses[status]}</h2><span>{visible.length}</span></header>
-              <div className="task-group-items">{visible.map((task) => <TaskCard key={task.id} task={task} list={view === "list" || collection !== "active"} />)}
-                {!visible.length && <p className="empty-column">No tasks</p>}
-              </div>
-            </section>)}
-          </div>}
+
+    <div ref={scroll} className={cx("min-h-0 flex-1", list ? "overflow-y-auto" : "overflow-auto")}>
+      {loadingHistory ? historyError
+        ? <EmptyState icon={Archive} title={`Couldn’t load ${taskStatuses[collection].toLowerCase()} tasks`}>{historyError}</EmptyState>
+        : <div className="grid h-40 place-items-center"><Spinner /></div>
+        : collection === "active" && lensTotal === 0 && !filter
+          ? <EmptyState icon={LayoutGrid} title={domain === "hybrid" ? "No tasks yet" : `No ${domains[domain].toLowerCase()} tasks yet`}
+            action={<button className="btn btn-primary" onClick={() => quick.current?.focus()}><Plus size={13} /> Create a task</button>}>
+            Describe a bug, feature, or ops issue above. Helm files it and dispatches it to the right agent right away.
+          </EmptyState>
+          : list
+            ? <div className="pb-10">{groups.map(({ status, tasks: visible }) => (collection !== "active" || visible.length > 0 || !filter) && <section key={status} aria-label={taskStatuses[status]}>
+              <header className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-y border-line bg-rail/95 px-5 backdrop-blur">
+                <StatusIcon status={status} size={13} /><h2 className="text-sm font-medium text-fg">{taskStatuses[status]}</h2>
+                <span className="text-xs text-fg-3 tnum">{visible.length}</span>
+              </header>
+              {visible.map((task) => <TaskRow key={task.id} task={task} onOpen={open} />)}
+              {!visible.length && <p className="px-5 py-3 text-sm text-fg-3">{filter ? "No matches" : collection === "active" ? "Nothing here" : `No ${taskStatuses[status].toLowerCase()} tasks`}</p>}
+            </section>)}</div>
+            : <div className="flex h-full min-w-max gap-3 px-5 pb-5">
+              {groups.map(({ status, tasks: visible }) => <section key={status} aria-label={taskStatuses[status]}
+                className="flex h-full w-[288px] shrink-0 flex-col rounded-xl border border-line bg-[color-mix(in_srgb,var(--c-rail)_70%,transparent)]">
+                <header className="flex h-10 shrink-0 items-center gap-2 px-3">
+                  <StatusIcon status={status} /><h2 className="text-[13px] font-medium text-fg">{taskStatuses[status]}</h2>
+                  <span className="text-xs text-fg-3 tnum">{visible.length}</span>
+                  {status === "backlog" && <button className="icon-btn ml-auto size-6" title="New task (C)" aria-label="Add a task" onClick={() => quick.current?.focus()}><Plus size={13} /></button>}
+                </header>
+                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
+                  {visible.map((task) => <TaskCard key={task.id} task={task} onOpen={open} />)}
+                  {!visible.length && <div className="grid h-20 place-items-center rounded-lg border border-dashed border-line text-xs text-fg-3">{filter ? "No matches" : "No tasks"}</div>}
+                </div>
+              </section>)}
+            </div>}
     </div>
+
     {taskId && <TaskDetailDrawer key={taskId} id={taskId} initial={ordered.find((task) => task.id === taskId) ?? tasks.find((task) => task.id === taskId)}
       onClose={() => {
         openTask();
-        requestAnimationFrame(() => scroll.current?.scrollTo(position.current.x, position.current.y));
+        requestAnimationFrame(() => {
+          const saved = positions.current[scrollKey];
+          if (saved) scroll.current?.scrollTo(saved.x, saved.y);
+        });
       }} onNavigate={navigateDetail} canPrev={ordered.findIndex((task) => task.id === taskId) > 0}
-      canNext={ordered.some((task, index) => task.id === taskId && index < ordered.length - 1)} keyAllowed={isEditing} />}
-  </main>;
+      canNext={ordered.some((task, index) => task.id === taskId && index < ordered.length - 1)} />}
+  </div>;
 }
+

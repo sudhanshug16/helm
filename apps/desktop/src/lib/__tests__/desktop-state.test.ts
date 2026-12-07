@@ -1,57 +1,127 @@
-import { expect, test } from "bun:test";
-import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, RpcRequest, type HelmStreamEvent, type ThreadMessage } from "@helm/protocol";
+import { afterEach, expect, test } from "bun:test";
+import {
+  instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
+  type HelmStreamEvent, type RpcMethod, type Task, type Thread, type ThreadMessage,
+} from "@helm/protocol";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
-import { DemoTransport } from "../demo-transport";
 import { matchesDomain, taskSearch } from "../presentation";
 
-test("demo data supports task lookup, PR search, and exact transition rules", async () => {
-  const demo = new DemoTransport(() => {});
-  try {
-    const { task } = await demo.call("tasks.get", { key: "T-138" });
-    expect(taskSearch(task, "PR #482")).toBe(true);
-    expect(taskSearch(task, "reconnect")).toBe(true);
-    expect(taskSearch(task, "PR #481")).toBe(false);
-    expect(matchesDomain(task, "hybrid")).toBe(true);
-    expect(matchesDomain(task, "ops")).toBe(false);
-    await expect(demo.call("tasks.update", { id: task.id, patch: { status: "shipped" } })).rejects.toThrow("status transition");
+const memory = new Map<string, string>();
+globalThis.localStorage ??= {
+  getItem: (key: string) => memory.get(key) ?? null,
+  setItem: (key: string, value: string) => void memory.set(key, value),
+  removeItem: (key: string) => void memory.delete(key),
+  clear: () => memory.clear(),
+  key: () => null,
+  get length() { return memory.size; },
+} as Storage;
 
-    const { task: ready } = await demo.call("tasks.update", { id: task.id, patch: { status: "ready" } });
-    expect(ready.status).toBe("ready");
-    await demo.call("tasks.update", { id: task.id, patch: { status: "shipped" } });
-    expect((await demo.call("threads.list", { taskId: task.id, status: "archived" })).items.some((item) => item.kind === "side_chat")).toBe(true);
+/** A minimal in-memory Helm pod speaking the real RPC + WebSocket protocol. */
+function mockPod({ token }: { token?: string } = {}) {
+  const podId = newId("pod");
+  const roles = instantiateDefaultRolePacks();
+  const tasks: Task[] = [];
+  const threads: Thread[] = [];
+  const messages: ThreadMessage[] = [];
+  const calls: string[] = [];
+  let online = true;
+  let sequence = 0;
+  const page = <T,>(items: T[]) => ({ items });
+  const handlers: Partial<Record<RpcMethod, (params: never) => unknown>> = {
+    "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
+    "tasks.list": ({ status }: { status?: Task["status"][] }) => page(tasks.filter((task) => !status || status.includes(task.status))),
+    "agents.list": () => ({ roles }),
+    "threads.list": () => page(threads),
+    "decisions.list": () => page([]),
+    "runs.list": () => page([]),
+    "mesh.pods.list": () => ({ pods: [] }),
+    "quietTime.get": () => ({ config: QuietTimeConfig.parse({}) }),
+    "memory.blocks.list": () => ({ blocks: [] }),
+    "routing.rules.list": () => ({ rules: [] }),
+    "connectors.list": () => ({ connectors: [] }),
+    "allowances.list": () => page([]),
+    "memory.proposals.list": () => page([]),
+    "events.list": () => page([]),
+    "tasks.create": (input: { title: string; domain: Task["domain"]; status: Task["status"]; ownerRoleId?: Task["ownerRoleId"] }) => {
+      const now = nowIso();
+      const task: Task = {
+        id: newId("task"), key: `T-${tasks.length + 1}`, title: input.title, description: "", status: input.status, domain: input.domain,
+        priority: "normal", ownerRoleId: input.ownerRoleId, assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: now, updatedAt: now,
+      };
+      tasks.push(task);
+      return { task };
+    },
+    "threads.create": (input: { roleId: Thread["roleId"]; taskId?: Thread["taskId"]; kind: Thread["kind"]; title: string }) => {
+      const now = nowIso();
+      const thread: Thread = { id: newId("thread"), roleId: input.roleId, taskId: input.taskId, kind: input.kind, title: input.title,
+        status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now, updatedAt: now };
+      threads.push(thread);
+      return { thread };
+    },
+    "threads.send": (input: { threadId: Thread["id"]; content: string }) => {
+      const message: ThreadMessage = { id: newId("message"), threadId: input.threadId, authorType: "owner", authorId: "owner", authorName: "Owner",
+        content: input.content, attachments: [], toolCalls: [], createdAt: nowIso() };
+      messages.push(message);
+      return { message };
+    },
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request, srv) {
+      if (!online) return new Response("Pod starting", { status: 503 });
+      const url = new URL(request.url);
+      const presented = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? url.searchParams.get("token") ?? undefined;
+      if (token && presented !== token) return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (request.method === "GET" && url.pathname === "/ws/events") {
+        if (srv.upgrade(request)) return;
+        return new Response("Expected WebSocket upgrade", { status: 426 });
+      }
+      const { id, method, params } = RpcRequest.parse(await request.json());
+      calls.push(method);
+      const handler = handlers[method as RpcMethod];
+      if (!handler) return Response.json({ id, ok: false, error: { code: "not_found", message: `No mock for ${method}` } });
+      const result = handler(parseRpcParams(method as RpcMethod, params) as never);
+      return Response.json({ id, ok: true, result: RpcMethods[method as RpcMethod].output.parse(result) });
+    },
+    websocket: {
+      open(ws) { ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "test" })); },
+      message(ws) { ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event: { type: "heartbeat" } })); },
+    },
+  });
+  return {
+    origin: server.url.origin, roles, tasks, threads, messages, calls,
+    setOnline(value: boolean) { online = value; },
+    stop() { server.stop(true); },
+  };
+}
 
-    const first = await demo.call("tasks.list", { status: ["shipped"], limit: 1 });
-    expect(first.items).toHaveLength(1);
-    expect(first.nextCursor).toBeDefined();
-    const second = await demo.call("tasks.list", { status: ["shipped"], limit: 1, cursor: first.nextCursor });
-    expect(second.items[0]?.id).not.toBe(first.items[0]?.id);
-  } finally {
-    demo.dispose();
+async function waitFor<T>(read: () => T | undefined | false, label: string, timeoutMs = 4000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value) return value;
+    await Bun.sleep(20);
   }
-});
+  throw new Error(`Timed out waiting for ${label}`);
+}
 
-test("demo resolves and revokes allowances, and guards memory versions", async () => {
-  const demo = new DemoTransport(() => {});
-  try {
-    const { items: decisions } = await demo.call("decisions.list", { status: ["pending"] });
-    const decision = decisions[0]!;
-    const { allowance, decision: resolved } = await demo.call("decisions.resolve", {
-      id: decision.id,
-      resolution: { kind: "approve_allowance", allowance: { maxUsesPerDay: 2 } },
-    });
-    expect(resolved.status).toBe("approved_allowance");
-    expect(allowance).toMatchObject({ roleId: decision.roleId, toolPattern: decision.actionTool, maxUsesPerDay: 2 });
-    await demo.call("allowances.revoke", { id: allowance!.id });
-    expect((await demo.call("allowances.list", {})).items.some((item) => item.id === allowance?.id)).toBe(false);
+afterEach(() => { useHelmStore.getState().stop(); });
 
-    const { blocks } = await demo.call("memory.blocks.list", { scope: "global" });
-    const block = blocks[0]!;
-    const result = await demo.call("memory.blocks.update", { id: block.id, content: "# Current brief", expectedVersion: block.version });
-    expect(result.block.version).toBe(block.version + 1);
-    await expect(demo.call("memory.blocks.update", { id: block.id, content: "old edit", expectedVersion: block.version })).rejects.toThrow("block changed");
-  } finally {
-    demo.dispose();
-  }
+test("presentation helpers search keys, titles and PR numbers and respect the domain lens", () => {
+  const now = nowIso();
+  const task: Task = {
+    id: newId("task"), key: "T-138", title: "Reconnect the event stream", description: "", status: "working", domain: "engineering",
+    priority: "high", assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: now, updatedAt: now,
+    pr: { repo: "helm/helm", number: 482, url: "https://github.com/helm/helm/pull/482", headSha: "abcdef1234", ciStatus: "passed",
+      codexClean: true, hasUxChanges: false, screenshotsAttached: false, deployStatus: "none" },
+  };
+  expect(taskSearch(task, "PR #482")).toBe(true);
+  expect(taskSearch(task, "t-138 reconnect")).toBe(true);
+  expect(taskSearch(task, "PR #481")).toBe(false);
+  expect(matchesDomain(task, "hybrid")).toBe(true);
+  expect(matchesDomain(task, "engineering")).toBe(true);
+  expect(matchesDomain(task, "ops")).toBe(false);
 });
 
 test("stream deltas are combined, finalized messages replace them and replay is idempotent", () => {
@@ -74,52 +144,86 @@ test("stream deltas are combined, finalized messages replace them and replay is 
   expect(state.streaming[messageId]).toBeUndefined();
 });
 
-test("store falls back to demo, dispatches tasks, and replaces demo state on daemon recovery", async () => {
-  const local = new DemoTransport(() => {});
-  let online = false;
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request, server) {
-      if (!online) return new Response("Daemon starting", { status: 503 });
-      if (request.method === "GET") {
-        if (server.upgrade(request)) return;
-        return new Response("Expected WebSocket upgrade", { status: 426 });
-      }
-      const { id, method, params } = RpcRequest.parse(await request.json());
-      return Response.json({ id, ok: true, result: await local.call(method, parseRpcParams(method, params)) });
-    },
-    websocket: {
-      async open(ws) {
-        const { podId } = await local.call("system.health", {});
-        ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "0.1.0" }));
-      },
-      message() {},
-    },
-  });
-  const waitFor = async (mode: "demo" | "live") => {
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (useHelmStore.getState().mode === mode) return useHelmStore.getState();
-      await Bun.sleep(30);
-    }
-    throw new Error(`Workspace did not switch to ${mode}`);
-  };
-  try {
-    useHelmStore.getState().connect(server.url.origin);
-    const demo = await waitFor("demo");
-    expect(demo.roles.map(({ name }) => name)).toEqual(["Orchestrator", "Builder", "Support", "BizOps", "Growth"]);
-    const task = await demo.quickAdd("Verify immediate dispatch");
-    expect(task.status).toBe("working");
-    expect(useHelmStore.getState().runs.some((item) => item.taskId === task.id && item.status === "running")).toBe(true);
+test("the store starts idle and has no workspace until a pod connects", () => {
+  const initial = useHelmStore.getInitialState();
+  expect(initial.mode).toBe("idle");
+  expect(initial.tasks).toEqual([]);
+  expect(initial.roles).toEqual([]);
+  expect(initial.decisions).toEqual([]);
+  expect(initial.runs).toEqual([]);
+});
 
-    online = true;
-    useHelmStore.getState().connect(server.url.origin);
-    const live = await waitFor("live");
-    expect(live.tasks.some((item) => item.id === task.id)).toBe(false);
-    expect(live.roles.map(({ id }) => id)).not.toEqual(demo.roles.map(({ id }) => id));
+test("an unreachable pod stays offline with an actionable issue, then goes live once it answers", async () => {
+  const pod = mockPod();
+  pod.setOnline(false);
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const offline = await waitFor(() => useHelmStore.getState().mode === "offline" && useHelmStore.getState(), "offline");
+    expect(offline.issue).toBeTruthy();
+    expect(offline.nextRetryAt).toBeGreaterThan(Date.now() - 1);
+    expect(offline.tasks).toEqual([]);
+    await expect(offline.call("tasks.list", {})).rejects.toThrow("Connect to a Helm pod first");
+
+    pod.setOnline(true);
+    useHelmStore.getState().retryNow();
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.issue).toBeUndefined();
+    expect(live.roles.map(({ name }) => name)).toEqual(pod.roles.map(({ name }) => name));
+    await waitFor(() => useHelmStore.getState().streamOnline, "event stream");
   } finally {
-    useHelmStore.getState().stop();
-    local.dispose();
-    server.stop(true);
+    pod.stop();
+  }
+});
+
+test("a token-protected pod reports unauthorized without retry loops and connects with the pairing token", async () => {
+  const pod = mockPod({ token: "pair-123" });
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const denied = await waitFor(() => useHelmStore.getState().mode === "offline" && useHelmStore.getState(), "unauthorized");
+    expect(denied.issueCode).toBe("unauthorized");
+    expect(denied.nextRetryAt).toBeUndefined();
+
+    useHelmStore.getState().connect(pod.origin, "pair-123");
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live with token");
+    expect(live.hasToken).toBe(true);
+    await waitFor(() => useHelmStore.getState().streamOnline, "authenticated stream");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("quick add creates a working task on the live pod and dispatches it to a task thread", async () => {
+  const pod = mockPod();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.tasks).toEqual([]);
+
+    const task = await live.quickAdd("Verify immediate dispatch");
+    expect(task.status).toBe("working");
+    expect(task.ownerRoleId).toBe(pod.roles.find((role) => role.slug === "orchestrator")?.id);
+    expect(useHelmStore.getState().tasks.map(({ id }) => id)).toEqual([task.id]);
+    expect(pod.threads).toHaveLength(1);
+    expect(pod.threads[0]).toMatchObject({ taskId: task.id, kind: "task_thread" });
+    expect(pod.messages[0]?.content).toBe("Verify immediate dispatch");
+    expect(useHelmStore.getState().messages[pod.threads[0]!.id]).toHaveLength(1);
+    expect(useHelmStore.getState().notices.at(-1)).toContain("dispatched");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("disconnect returns to idle and clears the workspace", async () => {
+  const pod = mockPod();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await waitFor(() => useHelmStore.getState().mode === "live", "live");
+    useHelmStore.getState().disconnect();
+    const state = useHelmStore.getState();
+    expect(state.mode).toBe("idle");
+    expect(state.roles).toEqual([]);
+    expect(state.streamOnline).toBe(false);
+  } finally {
+    pod.stop();
   }
 });

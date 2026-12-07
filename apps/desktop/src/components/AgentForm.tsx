@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
+import { Check, Cpu, KeyRound, RefreshCw, Terminal } from "lucide-react";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
   DEFAULT_RISK_VERDICTS, ModelProvider, ReasoningEffort, TaskDomain,
   type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig,
 } from "@helm/protocol";
-import { Modal, useAction } from "./ui";
-import { domains, textLabel } from "../lib/presentation";
+import { cx, Modal, Segmented, Spinner, useAction, type Tone } from "./ui";
+import { textLabel } from "../lib/presentation";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 export const providerLabels: Record<ModelProvider, string> = {
-  acp: "ACP (Local Agent Harness)",
+  acp: "ACP harness",
   anthropic: "Anthropic",
   openai: "OpenAI",
   gemini: "Gemini",
@@ -17,23 +18,22 @@ export const providerLabels: Record<ModelProvider, string> = {
   "openai-compatible": "OpenAI-compatible",
 };
 
-/** ACP first: local harnesses need no API keys. */
-const PROVIDER_ORDER: ModelProvider[] = ["acp", ...ModelProvider.options.filter((item) => item !== "acp")];
+const apiProviders = ModelProvider.options.filter((item) => item !== "acp");
 
 export function modelSummary(config: ModelConfig): string {
-  if (config.provider !== "acp") return config.model;
+  if (config.provider !== "acp") return `${providerLabels[config.provider]} · ${config.model}`;
   const harness = config.acpPreset && config.acpPreset !== "custom" ? ACP_PRESETS[config.acpPreset].label : config.acpCommand ?? "ACP";
   return config.model && config.model !== ACP_DEFAULT_MODEL ? `${harness} · ${config.model}` : harness;
 }
 
-export function harnessStatus(agent?: AcpAgentInfo): { tone: string; text: string } {
+export function harnessStatus(agent?: AcpAgentInfo): { tone: Tone; text: string } {
   if (!agent) return { tone: "quiet", text: "Unknown" };
-  if (agent.installed) return { tone: "green", text: agent.version ? `Ready · v${agent.version}` : "Ready" };
-  if (agent.available) return { tone: "blue", text: "Via npx" };
+  if (agent.installed) return { tone: "ok", text: agent.version ? `Ready · v${agent.version}` : "Ready" };
+  if (agent.available) return { tone: "info", text: "Via npx" };
   return { tone: "quiet", text: "Not installed" };
 }
 
-/** Harnesses detected on the connected pod (`acp.discover`); empty outside live mode. */
+/** Harnesses detected on the connected pod (`acp.discover`). */
 export function useAcpHarnesses() {
   const { mode, callSystem } = useHelmStore();
   const [agents, setAgents] = useState<AcpAgentInfo[]>();
@@ -70,24 +70,25 @@ function withAcpDefaults(role: Pick<AgentRoleTemplate, "allowedTools" | "policyP
 /** Create or edit an agent role. ACP roles pick a local harness and need no credential. */
 export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: () => void; onSaved?: (role: AgentRole) => void }) {
   const current = role?.modelConfig;
-  const [provider, setProvider] = useState<ModelProvider>(current?.provider ?? "acp");
+  const [kind, setKind] = useState<"acp" | "api">(current && current.provider !== "acp" ? "api" : "acp");
+  const [provider, setProvider] = useState<ModelProvider>(current && current.provider !== "acp" ? current.provider : "anthropic");
   const [preset, setPreset] = useState<AcpPreset>(current?.acpPreset ?? (current?.acpCommand ? "custom" : "opencode"));
-  const { agents } = useAcpHarnesses();
+  const { agents, error, refresh } = useAcpHarnesses();
+  const rescan = useAction();
   const action = useAction();
   const call = useHelmStore((state) => state.call);
-  const acp = provider === "acp";
+  const acp = kind === "acp";
   const spec = preset === "custom" ? undefined : ACP_PRESETS[preset];
   const detected = agents?.find((item) => item.preset === preset);
 
   useEffect(() => {
-    // Prefer a harness that is ready on this pod for new ACP agents.
     if (role || !agents) return;
     const ready = agents.find((item) => item.installed) ?? agents.find((item) => item.available);
     if (ready) setPreset(ready.preset);
   }, [agents, role]);
 
-  return <Modal title={role ? `Edit ${role.name}` : "New agent"} onClose={close}>
-    <form className="modal-form" onSubmit={(e) => {
+  return <Modal title={role ? `Edit ${role.name}` : "New agent"} description="Permanent roles own work; ephemeral roles spin up for a task." onClose={close} width={640}>
+    <form className="flex flex-col gap-5" onSubmit={(e) => {
       e.preventDefault();
       const form = new FormData(e.currentTarget);
       const get = (field: string) => String(form.get(field) ?? "").trim();
@@ -95,7 +96,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
       const args = get("acpArgs");
       const modelConfig: ModelConfig = acp
         ? {
-          provider, model: get("model") || ACP_DEFAULT_MODEL, effort, acpPreset: preset,
+          provider: "acp", model: get("model") || ACP_DEFAULT_MODEL, effort, acpPreset: preset,
           acpCommand: get("acpCommand") || undefined, acpArgs: args ? args.split(/\s+/) : undefined, acpCwd: get("acpCwd") || undefined,
         }
         : {
@@ -121,47 +122,73 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
       });
     }}>
-      <div className="form-grid">
-        <label>Name<input name="name" autoFocus required defaultValue={role?.name} placeholder="Research" /></label>
-        <label>Handle<input name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" defaultValue={role?.slug} placeholder="research" /></label>
-        <label>Lifecycle<select name="kind" defaultValue={role?.kind}>{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
-        <label>Domain<select name="domain" defaultValue={role?.defaultDomain ?? "hybrid"}>{TaskDomain.options.map((value) => <option key={value} value={value}>{domains[value]}</option>)}</select></label>
-        <label>Provider<select value={provider} onChange={(e) => setProvider(ModelProvider.parse(e.target.value))}>
-          {PROVIDER_ORDER.map((item) => <option key={item} value={item}>{providerLabels[item]}</option>)}
-        </select></label>
+      <div className="grid grid-cols-2 gap-3">
+        <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={role?.name} placeholder="Research" /></label>
+        <label className="label">Handle<div className="relative"><span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3">@</span>
+          <input className="field pl-6 font-mono text-sm" name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" defaultValue={role?.slug} placeholder="research" /></div></label>
+        <label className="label">Lifecycle<select className="field" name="kind" defaultValue={role?.kind ?? "permanent"}>{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
+        <label className="label">Domain<select className="field" name="domain" defaultValue={role?.defaultDomain ?? "hybrid"}>{TaskDomain.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
+      </div>
+
+      <section className="flex flex-col gap-3 rounded-xl border border-line bg-field p-4">
+        <div className="flex items-center gap-3">
+          <p className="text-sm font-medium">Runtime</p>
+          <Segmented label="Runtime" size="sm" value={kind} onChange={setKind} options={[
+            { value: "acp", label: <><Terminal size={11} /> Local harness</> },
+            { value: "api", label: <><KeyRound size={11} /> API provider</> },
+          ]} />
+          {acp && <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
+            {rescan.busy ? <Spinner size={11} /> : <RefreshCw size={11} />} Rescan</button>}
+        </div>
         {acp ? <>
-          <label>Harness<select value={preset} onChange={(e) => setPreset(AcpPreset.parse(e.target.value))}>
+          <div className="grid grid-cols-2 gap-2">
             {presetEntries.map(([id, item]) => {
               const found = agents?.find((agent) => agent.preset === id);
-              return <option key={id} value={id}>{item.label}{found ? ` — ${harnessStatus(found).text}` : ""}</option>;
+              const status = harnessStatus(found);
+              const selected = preset === id;
+              return <button type="button" key={id} onClick={() => setPreset(id)} aria-pressed={selected}
+                className={cx("flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                  selected ? "border-line-2 bg-active" : "border-line bg-surface hover:border-line-2")}>
+                <Cpu size={14} className={selected ? "text-fg" : "text-fg-3"} />
+                <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{item.label}</span>
+                  <span className={cx("block text-2xs", status.tone === "ok" ? "text-ok" : status.tone === "info" ? "text-info" : "text-fg-3")}>
+                    {agents ? status.text : error ? "Discovery unavailable" : "Scanning…"}</span></span>
+                {selected && <Check size={13} className="text-fg" />}
+              </button>;
             })}
-            <option value="custom">Custom ACP command</option>
-          </select></label>
-          <label>Command<input key={`cmd-${preset}`} name="acpCommand" required={preset === "custom"}
-            defaultValue={current?.acpPreset === preset ? current?.acpCommand : undefined}
-            placeholder={detected?.path ?? spec?.command ?? "/path/to/acp-agent"} /></label>
-          <label>Arguments<input key={`args-${preset}`} name="acpArgs"
-            defaultValue={current?.acpPreset === preset ? current?.acpArgs?.join(" ") : undefined}
-            placeholder={spec?.args.join(" ") || "none"} /></label>
-          <label>Working directory<input name="acpCwd" defaultValue={current?.acpCwd} placeholder="Daemon working directory" /></label>
-          <label>Model override<input name="model" defaultValue={current?.provider === "acp" && current.model !== ACP_DEFAULT_MODEL ? current.model : undefined}
-            placeholder="Agent default" /></label>
-        </> : <>
-          <label>Model<input name="model" required defaultValue={current?.provider !== "acp" ? current?.model : undefined} placeholder="Model identifier" /></label>
-          <label>Base URL<input name="baseUrl" type="url" defaultValue={current?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
-          <label>Credential reference<input name="credential" defaultValue={current?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
-        </>}
-        <label>Reasoning effort<select name="effort" defaultValue={current?.effort ?? ""}><option value="">{acp ? "Agent default" : "Provider default"}</option>
+            <button type="button" onClick={() => setPreset("custom")} aria-pressed={preset === "custom"}
+              className={cx("flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                preset === "custom" ? "border-line-2 bg-active" : "border-dashed border-line hover:border-line-2")}>
+              <Terminal size={14} className="text-fg-3" /><span className="text-sm font-medium">Custom command</span>
+            </button>
+          </div>
+          <p className="text-xs text-fg-3">{spec?.description.replaceAll("`", "") ?? "Any binary that speaks the Agent Client Protocol over stdio."} No API key needed — the harness uses its own login.
+            Every permission it asks for routes through your policy and Decision Inbox.{detected && !detected.available && ` ${detected.note ?? "Not found on this pod."}`}</p>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="label">Command<input className="field font-mono text-sm" key={`cmd-${preset}`} name="acpCommand" required={preset === "custom"}
+              defaultValue={current?.acpPreset === preset ? current?.acpCommand : undefined} placeholder={detected?.path ?? spec?.command ?? "/path/to/acp-agent"} /></label>
+            <label className="label">Arguments<input className="field font-mono text-sm" key={`args-${preset}`} name="acpArgs"
+              defaultValue={current?.acpPreset === preset ? current?.acpArgs?.join(" ") : undefined} placeholder={spec?.args.join(" ") || "none"} /></label>
+            <label className="label">Working directory<input className="field font-mono text-sm" name="acpCwd" defaultValue={current?.acpCwd} placeholder="Daemon working directory" /></label>
+            <label className="label">Model override<input className="field" name="model" defaultValue={current?.provider === "acp" && current.model !== ACP_DEFAULT_MODEL ? current.model : undefined} placeholder="Harness default" /></label>
+          </div>
+        </> : <div className="grid grid-cols-2 gap-3">
+          <label className="label">Provider<select className="field" value={provider} onChange={(e) => setProvider(ModelProvider.parse(e.target.value))}>
+            {apiProviders.map((item) => <option key={item} value={item}>{providerLabels[item]}</option>)}</select></label>
+          <label className="label">Model<input className="field font-mono text-sm" name="model" required defaultValue={current?.provider !== "acp" ? current?.model : undefined} placeholder="model-id" /></label>
+          <label className="label">Base URL<input className="field font-mono text-sm" name="baseUrl" type="url" defaultValue={current?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
+          <label className="label">Credential reference<input className="field font-mono text-sm" name="credential" defaultValue={current?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
+        </div>}
+        <label className="label w-1/2 pr-1.5">Reasoning effort<select className="field" name="effort" defaultValue={current?.effort ?? ""}><option value="">Default</option>
           {ReasoningEffort.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-        <label>Description<input name="description" defaultValue={role?.description} placeholder="What this agent owns" /></label>
+      </section>
+
+      <label className="label">Description<input className="field" name="description" defaultValue={role?.description} placeholder="What this agent owns" /></label>
+      <label className="label">Instructions<textarea className="field" name="instructions" rows={4} required defaultValue={role?.systemInstructions} placeholder="Describe the agent’s role, standards, and boundaries." /></label>
+      <div className="flex justify-end gap-2 border-t border-line pt-4">
+        <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
+        <button className="btn btn-primary" disabled={action.busy}>{action.busy && <Spinner size={12} className="text-primary-ink" />}{role ? "Save agent" : "Create agent"}</button>
       </div>
-      {acp && <p className="muted">
-        {spec?.description ?? "Any binary that speaks the Agent Client Protocol over stdio."} No API key needed: the harness uses its own login.
-        Helm's tools reach it through <code>/mcp</code>, and every permission it asks for goes through your policy and Decision Inbox.
-        {detected && !detected.available && ` ${detected.note ?? "Not found on this pod."}`}
-      </p>}
-      <label>Instructions<textarea name="instructions" rows={3} required defaultValue={role?.systemInstructions} placeholder="Describe the agent’s role and responsibilities." /></label>
-      <button className="btn primary" disabled={action.busy}>{role ? "Save agent" : "Create agent"}</button>
     </form>
   </Modal>;
 }
