@@ -54,6 +54,7 @@ beforeAll(async () => {
     },
   });
   t = await startDaemon({
+    coreOptions: { seedDefaults: true },
     script: supportScript,
     config: {
       slack: { signingSecret: SLACK_SECRET, botToken: "xoxb-test", apiBaseUrl: `http://127.0.0.1:${slackApi.port}/api`, ownerUserId: "UOWNER", botUserId: "UHELM" },

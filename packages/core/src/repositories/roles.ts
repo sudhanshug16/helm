@@ -122,9 +122,14 @@ export class RoleRepository {
   }
 
   /** Soft delete (keeps history for runs / threads that reference it). */
-  delete(id: string): void {
-    this.require(id);
-    this.ctx.oplog.commit("agent_roles", id, "patch", { deleted_at: nowOf(this.ctx), updated_at: nowOf(this.ctx) });
+  delete(id: string): AgentRole | undefined {
+    return this.ctx.db.tx(() => {
+      const role = this.get(id);
+      if (!role) return undefined;
+      const now = nowOf(this.ctx);
+      this.ctx.oplog.commit("agent_roles", role.id, "patch", { deleted_at: now, updated_at: now });
+      return role;
+    });
   }
 
   /** Prepend a rule to a role's policy profile (first match wins, so new rules take precedence). */

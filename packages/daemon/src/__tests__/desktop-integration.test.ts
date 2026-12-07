@@ -11,6 +11,7 @@ afterAll(cleanupDirs);
 test("Desktop HelmClient uses live system RPCs and both clients receive memory events", async () => {
   const t = await startDaemon({
     config: { allowLoopbackNoAuth: false },
+    coreOptions: { seedDefaults: true },
     script: [
       { toolCalls: [
         { name: "helm_memory_fact_upsert", input: { entity: "Workspace", predicate: "test", object: "bun run test" } },

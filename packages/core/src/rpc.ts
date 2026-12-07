@@ -66,6 +66,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
 
     "agents.list": async () => ({ roles: core.listRoles() }),
     "agents.upsert": async (p) => core.upsertRole(p),
+    "agents.delete": async (p) => ({ deleted: core.deleteRole(p.id) }),
     "runs.list": async (p) => core.listRuns(p),
     "runs.cancel": async (p) => ({ run: core.cancelRun(p.runId) }),
 

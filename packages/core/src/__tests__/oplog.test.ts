@@ -9,7 +9,7 @@ describe("op log hash chain", () => {
     const core = new HelmCore();
     core.createTask({ title: "Chain me" });
     const ops = core.exportOpsSince();
-    expect(ops.length).toBeGreaterThan(5); // 5 seeded roles + task + breadcrumb
+    expect(ops).toHaveLength(2); // task + breadcrumb
 
     let prev = GENESIS_HASH;
     ops.forEach((op, i) => {
@@ -37,7 +37,7 @@ describe("op log hash chain", () => {
   });
 
   test("tampered, gapped, and forged ops are rejected without partial application", () => {
-    const a = new HelmCore();
+    const a = new HelmCore({ seedDefaults: true });
     a.createTask({ title: "Original" });
     const ops = a.exportOpsSince();
 
@@ -78,7 +78,7 @@ describe("two-pod sync", () => {
   test("concurrent edits converge (per-field last-writer-wins by HLC)", () => {
     const ta = testClock("2026-12-07T12:00:00.000Z");
     const tb = testClock("2026-12-07T12:00:00.000Z");
-    const a = new HelmCore({ clock: ta.clock });
+    const a = new HelmCore({ clock: ta.clock, seedDefaults: true });
     const b = new HelmCore({ clock: tb.clock, seedDefaults: false });
 
     const task = a.createTask({ title: "Shared task", priority: "normal" });
@@ -131,7 +131,7 @@ describe("two-pod sync", () => {
   });
 
   test("shuffled batches are re-ordered per pod chain and converge", () => {
-    const a = new HelmCore();
+    const a = new HelmCore({ seedDefaults: true });
     const task = a.createTask({ title: "Parent" });
     a.postTaskMessage(task.id, { content: "hello", authorType: "agent", authorId: "builder", authorName: "Builder" });
     const ops = a.exportOpsSince();
@@ -149,7 +149,7 @@ describe("two-pod sync", () => {
 
   test("standalone pod persists its identity and op log across restarts", () => {
     const path = `/tmp/helm-core-test-${crypto.randomUUID()}.sqlite`;
-    const first = HelmCore.open(path);
+    const first = HelmCore.open(path, { seedDefaults: true });
     const podId = first.podId;
     first.createTask({ title: "Durable" });
     const count = first.oplog.count();

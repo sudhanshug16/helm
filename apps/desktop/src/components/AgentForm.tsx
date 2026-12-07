@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Check, Cpu, KeyRound, RefreshCw, Terminal } from "lucide-react";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
-  DEFAULT_RISK_VERDICTS, ModelProvider, ReasoningEffort, TaskDomain,
+  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, ReasoningEffort, TaskDomain,
   type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig,
 } from "@helm/protocol";
 import { cx, Modal, Segmented, Spinner, useAction, type Tone } from "./ui";
@@ -69,23 +69,33 @@ function withAcpDefaults(role: Pick<AgentRoleTemplate, "allowedTools" | "policyP
 
 /** Create or edit an agent role. ACP roles pick a local harness and need no credential. */
 export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: () => void; onSaved?: (role: AgentRole) => void }) {
-  const current = role?.modelConfig;
-  const [kind, setKind] = useState<"acp" | "api">(current && current.provider !== "acp" ? "api" : "acp");
-  const [provider, setProvider] = useState<ModelProvider>(current && current.provider !== "acp" ? current.provider : "anthropic");
-  const [preset, setPreset] = useState<AcpPreset>(current?.acpPreset ?? (current?.acpCommand ? "custom" : "opencode"));
+  const [pack, setPack] = useState<AgentRoleTemplate>();
+  const [runtime, setRuntime] = useState<"acp" | "api">();
+  const [providerChoice, setProvider] = useState<ModelProvider>();
+  const [presetChoice, setPresetChoice] = useState<AcpPreset>();
   const { agents, error, refresh } = useAcpHarnesses();
   const rescan = useAction();
   const action = useAction();
   const call = useHelmStore((state) => state.call);
+  const starter = role ?? pack;
+  const current = starter?.modelConfig;
+  const installed = agents?.find((item) => item.installed);
+  const discoveredPreset = installed?.preset ?? agents?.find((item) => item.available)?.preset;
+  const defaultToApi = role ? role.modelConfig.provider !== "acp" : pack && !installed;
+  const kind = runtime ?? (defaultToApi ? "api" : "acp");
   const acp = kind === "acp";
+  const provider = providerChoice ?? (current && current.provider !== "acp" ? current.provider : "anthropic");
+  const configuredPreset = current?.acpPreset ?? (current?.acpCommand ? "custom" : undefined);
+  const preset = presetChoice ?? configuredPreset ?? (role ? undefined : discoveredPreset) ?? "opencode";
   const spec = preset === "custom" ? undefined : ACP_PRESETS[preset];
   const detected = agents?.find((item) => item.preset === preset);
 
-  useEffect(() => {
-    if (role || !agents) return;
-    const ready = agents.find((item) => item.installed) ?? agents.find((item) => item.available);
-    if (ready) setPreset(ready.preset);
-  }, [agents, role]);
+  const apiConfig = current?.provider !== "acp" && (!pack || current?.provider === provider) ? current : undefined;
+  const starterKey = pack?.slug ?? "blank";
+  const setPreset = (value: AcpPreset) => {
+    setPresetChoice(value);
+    setRuntime("acp");
+  };
 
   return <Modal title={role ? `Edit ${role.name}` : "New agent"} description="Permanent roles own work; ephemeral roles spin up for a task." onClose={close} width={640}>
     <form className="flex flex-col gap-5" onSubmit={(e) => {
@@ -101,39 +111,53 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         }
         : {
           provider, model: get("model"), baseUrl: get("baseUrl") || undefined, effort, apiKeyEnvOrRef: get("credential") || undefined,
-          temperature: current?.temperature, maxTokens: current?.maxTokens,
+          temperature: apiConfig?.temperature, maxTokens: apiConfig?.maxTokens,
         };
-      const base: Pick<AgentRoleTemplate, "allowedTools" | "policyProfile"> = role
-        ? { allowedTools: role.allowedTools, policyProfile: role.policyProfile }
+      const base: Pick<AgentRoleTemplate, "allowedTools" | "policyProfile"> = starter
+        ? { allowedTools: starter.allowedTools, policyProfile: starter.policyProfile }
         : { allowedTools: [], policyProfile: { name: get("slug"), defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] } };
       const template: AgentRoleTemplate = {
         name: get("name"), slug: get("slug"), description: get("description"),
         kind: AgentKind.parse(get("kind")), defaultDomain: TaskDomain.parse(get("domain")), systemInstructions: get("instructions"),
         modelConfig,
         ...(acp ? withAcpDefaults(base) : base),
-        allowedMcpServers: role?.allowedMcpServers ?? [], autoArchiveSideChats: role?.autoArchiveSideChats ?? true, isDefaultPack: role?.isDefaultPack ?? false,
+        allowedMcpServers: starter?.allowedMcpServers ?? [], autoArchiveSideChats: starter?.autoArchiveSideChats ?? true, isDefaultPack: starter?.isDefaultPack ?? false,
       };
       void action.run(async () => {
         const result = await call("agents.upsert", { id: role?.id, role: template });
-        useHelmStore.setState((state) => ({ roles: upsert(state.roles, result.role) }));
+        useHelmStore.setState((state) => {
+          if (role && !state.roles.some((item) => item.id === role.id)) return {};
+          return { roles: upsert(state.roles, result.role) };
+        });
         onSaved?.(result.role);
         close();
         const { items } = await call("threads.list", { roleId: result.role.id, limit: 100 });
         useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
       });
     }}>
-      <div className="grid grid-cols-2 gap-3">
-        <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={role?.name} placeholder="Research" /></label>
+      {!role && <div className="flex flex-col gap-2">
+        <p className="section-title">Role Pack templates</p>
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Role Pack templates">
+          {[undefined, ...DEFAULT_ROLE_PACKS].map((item) => <button key={item?.slug ?? "blank"} type="button"
+            aria-pressed={pack === item} onClick={() => setPack(item)}
+            className={cx("btn h-7 rounded-full px-3 text-xs", pack === item ? "border-line-2 bg-active text-fg" : "text-fg-2")}>
+            {item?.name ?? "Blank"}
+          </button>)}
+        </div>
+        {pack && <p className="text-xs text-fg-3">{pack.policyProfile.rules.length} starter policy rules included</p>}
+      </div>}
+      <div key={starterKey} className="grid grid-cols-2 gap-3">
+        <label className="label">Name<input className="field" name="name" autoFocus={!pack} required defaultValue={starter?.name} placeholder="Research" /></label>
         <label className="label">Handle<div className="relative"><span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3">@</span>
-          <input className="field pl-6 font-mono text-sm" name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" defaultValue={role?.slug} placeholder="research" /></div></label>
-        <label className="label">Lifecycle<select className="field" name="kind" defaultValue={role?.kind ?? "permanent"}>{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
-        <label className="label">Domain<select className="field" name="domain" defaultValue={role?.defaultDomain ?? "hybrid"}>{TaskDomain.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
+          <input className="field pl-6 font-mono text-sm" name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" defaultValue={starter?.slug} placeholder="research" /></div></label>
+        <label className="label">Lifecycle<select className="field" name="kind" defaultValue={starter?.kind ?? "permanent"}>{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
+        <label className="label">Domain<select className="field" name="domain" defaultValue={starter?.defaultDomain ?? "hybrid"}>{TaskDomain.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
       </div>
 
-      <section className="flex flex-col gap-3 rounded-xl border border-line bg-field p-4">
+      <section key={`runtime-${starterKey}`} className="flex flex-col gap-3 rounded-xl border border-line bg-field p-4">
         <div className="flex items-center gap-3">
           <p className="text-sm font-medium">Runtime</p>
-          <Segmented label="Runtime" size="sm" value={kind} onChange={setKind} options={[
+          <Segmented label="Runtime" size="sm" value={kind} onChange={setRuntime} options={[
             { value: "acp", label: <><Terminal size={11} /> Local harness</> },
             { value: "api", label: <><KeyRound size={11} /> API provider</> },
           ]} />
@@ -172,19 +196,19 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
             <label className="label">Working directory<input className="field font-mono text-sm" name="acpCwd" defaultValue={current?.acpCwd} placeholder="Daemon working directory" /></label>
             <label className="label">Model override<input className="field" name="model" defaultValue={current?.provider === "acp" && current.model !== ACP_DEFAULT_MODEL ? current.model : undefined} placeholder="Harness default" /></label>
           </div>
-        </> : <div className="grid grid-cols-2 gap-3">
+        </> : <div className="grid grid-cols-2 gap-3" onChange={() => setRuntime("api")}>
           <label className="label">Provider<select className="field" value={provider} onChange={(e) => setProvider(ModelProvider.parse(e.target.value))}>
             {apiProviders.map((item) => <option key={item} value={item}>{providerLabels[item]}</option>)}</select></label>
-          <label className="label">Model<input className="field font-mono text-sm" name="model" required defaultValue={current?.provider !== "acp" ? current?.model : undefined} placeholder="model-id" /></label>
-          <label className="label">Base URL<input className="field font-mono text-sm" name="baseUrl" type="url" defaultValue={current?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
-          <label className="label">Credential reference<input className="field font-mono text-sm" name="credential" defaultValue={current?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
+          <label className="label">Model<input key={pack && provider} className="field font-mono text-sm" name="model" required defaultValue={apiConfig?.model} placeholder="model-id" /></label>
+          <label className="label">Base URL<input key={pack && provider} className="field font-mono text-sm" name="baseUrl" type="url" defaultValue={apiConfig?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
+          <label className="label">Credential reference<input key={pack && provider} className="field font-mono text-sm" name="credential" defaultValue={apiConfig?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
         </div>}
         <label className="label w-1/2 pr-1.5">Reasoning effort<select className="field" name="effort" defaultValue={current?.effort ?? ""}><option value="">Default</option>
           {ReasoningEffort.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
       </section>
 
-      <label className="label">Description<input className="field" name="description" defaultValue={role?.description} placeholder="What this agent owns" /></label>
-      <label className="label">Instructions<textarea className="field" name="instructions" rows={4} required defaultValue={role?.systemInstructions} placeholder="Describe the agent’s role, standards, and boundaries." /></label>
+      <label key={`description-${starterKey}`} className="label">Description<input className="field" name="description" defaultValue={starter?.description} placeholder="What this agent owns" /></label>
+      <label key={`instructions-${starterKey}`} className="label">Instructions<textarea className="field" name="instructions" rows={4} required defaultValue={starter?.systemInstructions} placeholder="Describe the agent’s role, standards, and boundaries." /></label>
       <div className="flex justify-end gap-2 border-t border-line pt-4">
         <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy}>{action.busy && <Spinner size={12} className="text-primary-ink" />}{role ? "Save agent" : "Create agent"}</button>

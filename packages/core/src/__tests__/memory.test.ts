@@ -37,7 +37,7 @@ describe("tier 2: bi-temporal facts", () => {
   });
 
   test("role-scoped facts stay private to the role; multi-valued predicates accumulate", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = core.getRole("builder");
     if (!builder) throw new Error("seed");
     core.memory.upsertFact({ entity: "repo", predicate: "deploy_cmd", object: "make ship", scopeRoleId: builder.id });
@@ -215,7 +215,7 @@ describe("tier 3: working memory", () => {
 
 describe("boundary proposals", () => {
   test("approving a proposal materializes its allowance; plain proposals become rule facts", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const support = core.getRole("support");
     if (!support) throw new Error("seed");
 
@@ -250,7 +250,7 @@ describe("boundary proposals", () => {
   });
 
   test("policy-rule proposals prepend a rule to the role's profile", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const growth = core.getRole("growth");
     if (!growth) throw new Error("seed");
     const p = core.memory.createBoundaryProposal({

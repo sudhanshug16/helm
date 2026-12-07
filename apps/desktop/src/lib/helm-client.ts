@@ -1,6 +1,6 @@
 import {
   DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
-  type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
+  type AgentId, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
 
@@ -124,6 +124,10 @@ export class HelmClient implements HelmTransport {
   async call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>> {
     const result = await this.requestRpc(method, parseRpcParams(method, params), signal);
     return RpcMethods[method].output.parse(result) as RpcOutput<M>;
+  }
+
+  deleteAgent(id: AgentId) {
+    return this.call("agents.delete", { id });
   }
 
   async callSystem<M extends DaemonSystemMethod>(
