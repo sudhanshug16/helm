@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, Copy, KeyRound, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
+import { ArrowRight, Check, Copy, Gauge, Globe, KeyRound, Laptop, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
+import { hostOf, latencyText, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
 import { useHelmStore } from "../store/useHelmStore";
-import { cx, Spinner } from "./ui";
+import { cx, Dot, Spinner } from "./ui";
 import logo from "../../src-tauri/icons/icon.png";
 
 const snippets = [
@@ -39,11 +40,73 @@ function useCountdown(target?: number) {
   return target ? Math.max(0, Math.ceil((target - now) / 1000)) : undefined;
 }
 
+function PodReach({ pod, probing }: { pod: PodChoice; probing: boolean }) {
+  if (pod.reachable === undefined) return probing ? <Spinner size={11} /> : <span className="text-2xs text-fg-3">Not checked</span>;
+  return pod.reachable
+    ? <span className="flex items-center gap-1.5 text-2xs text-fg-2 tnum"><Dot tone="ok" />{latencyText(pod.latencyMs) || "Reachable"}</span>
+    : <span className="flex items-center gap-1.5 text-2xs text-fg-3"><Dot />Unreachable</span>;
+}
+
+/** Rows for the Paired pods card: every pod in the shared config (deduplicated by podId) plus this machine. */
+export function pairedPodChoices(config: SharedPodConfig, probes: Record<string, PodProbe>): PodChoice[] {
+  return config.pods.length ? podChoices({ config, probes, includeLocal: true }) : [];
+}
+
+export function PairedPodsList({ pods, origin, connecting, checking, findingPod, connect, findFastest }: {
+  pods: PodChoice[]; origin: string; connecting: boolean; checking: boolean; findingPod: boolean;
+  connect: (baseUrl: string) => void; findFastest: () => void;
+}) {
+  if (!pods.length) return null;
+  return <section aria-label="Paired pods" className="mb-4 flex flex-col gap-2">
+    <div className="flex items-center gap-2">
+      <p className="section-title flex-1">Paired pods</p>
+      <button type="button" className="btn btn-ghost h-6 px-2 text-xs" disabled={findingPod} onClick={findFastest}>
+        {findingPod ? <Spinner size={12} /> : <Gauge size={12} />} Find fastest pod</button>
+    </div>
+    <div role="list" className="flex flex-col overflow-hidden rounded-lg border border-line">
+      {pods.map((pod) => {
+        const current = connecting && pod.urls.includes(origin);
+        return <div role="listitem" key={pod.key} className="flex items-center gap-2.5 border-b border-line px-3 py-2 last:border-0">
+          <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line bg-surface text-fg-3">{pod.isLocal ? <Laptop size={12} /> : <Globe size={12} />}</span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm text-fg">{pod.name}</span>
+            <span className="block truncate font-mono text-2xs text-fg-3">{hostOf(pod.baseUrl)}</span>
+          </span>
+          <PodReach pod={pod} probing={checking} />
+          <button type="button" className={cx("btn h-7 text-xs", pod.reachable && "btn-primary")} disabled={current}
+            aria-label={`Connect to ${pod.name}`} onClick={() => connect(pod.baseUrl)}>
+            {current ? <Spinner size={12} /> : "Connect"}</button>
+        </div>;
+      })}
+    </div>
+  </section>;
+}
+
+/** Pods from the shared config (`~/.helm/pods.json`): one click to connect with the stored token. */
+export function PairedPods() {
+  const { podConfig, podProbes, findingPod, origin, probing, connect, probeKnownPods, probeAndSelectFastestPod } = useHelmStore(useShallow((state) => ({
+    podConfig: state.podConfig, podProbes: state.podProbes, findingPod: state.findingPod, origin: state.origin, probing: state.probing,
+    connect: state.connect, probeKnownPods: state.probeKnownPods, probeAndSelectFastestPod: state.probeAndSelectFastestPod,
+  })));
+  const [checking, setChecking] = useState(false);
+  const known = podConfig.pods.length;
+  useEffect(() => {
+    if (!known) return;
+    let alive = true;
+    const check = () => { setChecking(true); void probeKnownPods().finally(() => { if (alive) setChecking(false); }); };
+    check();
+    const timer = setInterval(check, 10_000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [known, probeKnownPods]);
+  return <PairedPodsList pods={pairedPodChoices(podConfig, podProbes)} origin={origin} connecting={probing} checking={checking}
+    findingPod={findingPod} connect={(baseUrl) => connect(baseUrl)} findFastest={() => void probeAndSelectFastestPod()} />;
+}
+
 /** Shown whenever no pod is connected: calm, centered, and one click from live. */
 export function ConnectPodScreen() {
-  const { origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, connect, retryNow } = useHelmStore(useShallow((state) => ({
+  const { origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, findingPod, connect, retryNow } = useHelmStore(useShallow((state) => ({
     origin: state.origin, mode: state.mode, probing: state.probing, issue: state.issue, issueCode: state.issueCode,
-    nextRetryAt: state.nextRetryAt, hasToken: state.hasToken, connect: state.connect, retryNow: state.retryNow,
+    nextRetryAt: state.nextRetryAt, hasToken: state.hasToken, findingPod: state.findingPod, connect: state.connect, retryNow: state.retryNow,
   })));
   const [url, setUrl] = useState(origin);
   const [token, setToken] = useState("");
@@ -56,7 +119,9 @@ export function ConnectPodScreen() {
   useEffect(() => { if (needsToken) setShowToken(true); }, [needsToken]);
 
   const host = (() => { try { return new URL(origin).host; } catch { return origin; } })();
-  const status = probing
+  const status = findingPod
+    ? { icon: <Spinner size={13} />, text: "Finding the fastest pod…" }
+    : probing
     ? { icon: <Spinner size={13} />, text: <>Looking for a pod at <span className="font-mono text-fg-2">{host}</span>…</> }
     : mode === "idle"
       ? { icon: <span className="dot" />, text: "Not connected. Enter a pod address to continue." }
@@ -94,6 +159,7 @@ export function ConnectPodScreen() {
           {!probing && mode === "offline" && !needsToken && <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={retryNow}>
             <RotateCw size={12} /> Retry</button>}
         </div>
+        <PairedPods />
         <form className="flex flex-col gap-3" onSubmit={(event) => {
           event.preventDefault();
           setError("");

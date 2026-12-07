@@ -40,6 +40,28 @@ export interface MemoryEpisode {
   metadata: Record<string, unknown>;
   occurredAt: string;
   createdAt: string;
+  /** Full content length (set on list / search previews). */
+  contentLength?: number;
+  /** True when `content` is a preview of a longer episode. */
+  truncated?: boolean;
+  /** Excerpt around the first query match (filtered lists / search). */
+  snippet?: string;
+}
+
+export interface ListEpisodesInput {
+  limit?: number;
+  kind?: string;
+  /** Full-text filter: FTS5 over content / actor / kind, plus LIKE over metadata (title, path). */
+  query?: string;
+  /** Preview size per episode (default 4000; `0` = metadata only). */
+  maxContentChars?: number;
+}
+
+export interface ListFactsInput {
+  entity?: string;
+  /** Only facts true now (default true). */
+  onlyCurrent?: boolean;
+  limit?: number;
 }
 
 export interface RecordEpisodeInput {
@@ -218,6 +240,25 @@ interface ProposalRow {
   created_at: string;
   resolved_at: string | null;
   resolved_by: string | null;
+}
+
+/** Lowercased query words (2+ chars) used to locate a snippet. */
+function searchTerms(query: string): string[] {
+  return [...new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => w.length >= 2))];
+}
+
+/** ~240-char excerpt around the earliest occurrence of any term (start of text if none). */
+function excerpt(content: string, terms: string[], radius = 120): string {
+  const lower = content.toLowerCase();
+  let at = -1;
+  for (const t of terms) {
+    const i = lower.indexOf(t);
+    if (i >= 0 && (at < 0 || i < at)) at = i;
+  }
+  if (at < 0) return content.slice(0, radius * 2).replace(/\s+/g, " ").trim();
+  const start = Math.max(0, at - radius);
+  const end = Math.min(content.length, at + radius);
+  return `${start > 0 ? "…" : ""}${content.slice(start, end).replace(/\s+/g, " ").trim()}${end < content.length ? "…" : ""}`;
 }
 
 const episodeFromRow = (r: EpisodeRow): MemoryEpisode =>
@@ -415,6 +456,72 @@ export class MemoryEngine {
     return this.db.all<EpisodeRow>(sql, ...params, opts.limit ?? 200).map(episodeFromRow);
   }
 
+  /**
+   * `memory.episodes.list`: browse episodes newest first, optionally by
+   * `kind`. With `query`, matches FTS5 over content (falling back to LIKE
+   * when the FTS query cannot run) or LIKE over the metadata (title / path),
+   * ranked by BM25 relevance, then recency. Content is cut to a preview of
+   * `maxContentChars` so multi-hundred-KB living guides stay cheap to list.
+   */
+  listEpisodes(input: ListEpisodesInput = {}): { episodes: MemoryEpisode[]; total: number } {
+    const limit = Math.max(1, Math.min(input.limit ?? 50, 500));
+    const maxChars = Math.max(0, input.maxContentChars ?? 4000);
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (input.kind) (where.push("e.kind = ?"), params.push(input.kind));
+    const query = input.query?.trim();
+    let rankJoin = "";
+    let order = "e.occurred_at DESC, e.id DESC";
+    if (query) {
+      const like = `%${query.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      const match = ftsQuery(query);
+      let ftsOk = false;
+      if (match) {
+        try {
+          this.db.get("SELECT rowid FROM memory_episodes_fts WHERE memory_episodes_fts MATCH ? LIMIT 1", match);
+          ftsOk = true;
+        } catch {
+          ftsOk = false;
+        }
+      }
+      if (ftsOk && match) {
+        rankJoin = `LEFT JOIN (SELECT rowid AS rid, bm25(memory_episodes_fts) AS rank FROM memory_episodes_fts WHERE memory_episodes_fts MATCH ?) m ON m.rid = e.rowid`;
+        where.push("(m.rid IS NOT NULL OR e.metadata_json LIKE ? ESCAPE '\\')");
+        params.unshift(match);
+        params.push(like);
+        order = "m.rank IS NULL, m.rank ASC, e.occurred_at DESC, e.id DESC";
+      } else {
+        where.push("(e.content LIKE ? ESCAPE '\\' OR e.metadata_json LIKE ? ESCAPE '\\')");
+        params.push(like, like);
+      }
+    }
+    const filter = `FROM memory_episodes e ${rankJoin} ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`;
+    const total = this.db.get<{ n: number }>(`SELECT COUNT(*) AS n ${filter}`, ...params)?.n ?? 0;
+    const rows = this.db.all<EpisodeRow & { content_length: number }>(
+      `SELECT e.id, e.kind, e.role_id, e.task_id, e.thread_id, e.actor, e.metadata_json, e.occurred_at, e.created_at,
+        length(e.content) AS content_length, ${query ? "e.content" : "substr(e.content, 1, ?)"} AS content
+       ${filter} ORDER BY ${order} LIMIT ?`,
+      ...(query ? [] : [maxChars]),
+      ...params,
+      limit,
+    );
+    const terms = query ? searchTerms(query) : [];
+    return {
+      total,
+      episodes: rows.map((r) => {
+        const full = episodeFromRow(r);
+        const snippet = terms.length ? excerpt(r.content, terms) : undefined;
+        return compact({
+          ...full,
+          content: r.content.slice(0, maxChars),
+          contentLength: r.content_length,
+          truncated: r.content_length > maxChars,
+          snippet,
+        });
+      }),
+    };
+  }
+
   /** Hybrid FTS5 (BM25) + vector cosine + recency search over episodes. */
   async searchEpisodes(
     query: string,
@@ -606,6 +713,39 @@ export class MemoryEngine {
     return this.db
       .all<FactRow>(`SELECT * FROM memory_facts WHERE ${where.join(" AND ")} ORDER BY entity, predicate, valid_from`, ...params)
       .map(factFromRow);
+  }
+
+  /**
+   * `memory.facts.list`: facts (most recently learned first) plus distinct
+   * entity counts, optionally for one entity and/or only those true now.
+   * All scopes are included: this is the owner's view of the graph.
+   */
+  listFacts(input: ListFactsInput = {}): { facts: MemoryFact[]; entities: { entity: string; count: number }[]; total: number } {
+    const limit = Math.max(1, Math.min(input.limit ?? 100, 500));
+    const base: string[] = [];
+    const baseParams: SqlParam[] = [];
+    if (input.onlyCurrent ?? true) {
+      const now = this.now();
+      base.push("superseded_by IS NULL", "valid_from <= ?", "(valid_until IS NULL OR valid_until > ?)");
+      baseParams.push(now, now);
+    }
+    const entityWhere = [...base];
+    const entityParams = [...baseParams];
+    if (input.entity) (entityWhere.push("entity = ?"), entityParams.push(input.entity));
+    const clause = (w: string[]) => (w.length ? `WHERE ${w.join(" AND ")}` : "");
+    const total = this.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM memory_facts ${clause(entityWhere)}`, ...entityParams)?.n ?? 0;
+    const facts = this.db
+      .all<FactRow>(
+        `SELECT * FROM memory_facts ${clause(entityWhere)} ORDER BY ingested_at DESC, valid_from DESC, id DESC LIMIT ?`,
+        ...entityParams,
+        limit,
+      )
+      .map(factFromRow);
+    const entities = this.db.all<{ entity: string; count: number }>(
+      `SELECT entity, COUNT(*) AS count FROM memory_facts ${clause(base)} GROUP BY entity ORDER BY count DESC, entity ASC LIMIT 200`,
+      ...baseParams,
+    );
+    return { facts, entities, total };
   }
 
   /** `memory.facts.history`: every version ever recorded for an entity, oldest first. */

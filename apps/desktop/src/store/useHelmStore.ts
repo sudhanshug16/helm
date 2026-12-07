@@ -1,11 +1,15 @@
 import {
   nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
+  type MemoryEntityCount, type MemoryEpisode, type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { HelmClient, HelmRpcError, normalizeDaemonUrl, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
+import {
+  candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
+  probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
+} from "../lib/pod-config";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -25,6 +29,13 @@ interface Snapshot {
   proposals: BoundaryProposal[];
   blocks: WorkingMemoryBlock[];
   facts: MemoryFact[];
+  /** Tier 1 episodes, newest first (previews; full text via `memory.episodes.get`). */
+  episodes: MemoryEpisode[];
+  episodeTotal: number;
+  /** Knowledge-graph entities with active fact counts. */
+  memoryEntities: MemoryEntityCount[];
+  /** Active facts on the pod (the hydrated `facts` are the most recent of them). */
+  factTotal: number;
   pods: PodNode[];
   connectors: ConnectorConfig[];
   rules: EventRoutingRule[];
@@ -36,7 +47,7 @@ interface Snapshot {
 
 const emptySnapshot = (): Snapshot => ({
   tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
-  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {},
+  episodes: [], episodeTotal: 0, memoryEntities: [], factTotal: 0, pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {},
 });
 
 const clearedView = () => ({
@@ -50,6 +61,18 @@ export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
 
 interface HelmStore extends Snapshot {
   origin: string;
+  /** auto: connect to the fastest reachable pod and fail over · pinned: stay on the chosen pod. */
+  podMode: PodMode;
+  /** Shared pod config (`~/.helm/pods.json` in Tauri, localStorage otherwise). */
+  podConfig: SharedPodConfig;
+  /** podId of the connected pod (from its health check). */
+  connectedPodId?: string;
+  /** Last `GET /health` RTT per pod URL (ms). */
+  podLatencies: Record<string, number>;
+  /** Last probe per pod URL. */
+  podProbes: Record<string, PodProbe>;
+  /** Probing every known pod to pick one. */
+  findingPod: boolean;
   /** idle: never tried / disconnected · connecting: first attempt · offline: retrying in the background · live: connected. */
   mode: ConnectionMode;
   probing: boolean;
@@ -77,7 +100,20 @@ interface HelmStore extends Snapshot {
   callSystem: HelmClient["callSystem"];
   deleteAgent(id: AgentId): Promise<boolean>;
   refreshLive(): Promise<void>;
-  connect(url: string, token?: string): void;
+  /** Connect to one pod. Without a token, a non-loopback pod gets its saved token or the shared mesh token. */
+  connect(url: string, token?: string, opts?: { notice?: string }): void;
+  /** Load the shared pod config, then connect: pinned pod, or the fastest reachable pod in auto mode. */
+  start(): Promise<void>;
+  /** Probe every known pod in parallel and connect to the fastest healthy one. Returns it, if any. */
+  probeAndSelectFastestPod(): Promise<PodProbe | undefined>;
+  /** Refresh reachability / latency of every known pod without switching. */
+  probeKnownPods(): Promise<void>;
+  setPodMode(mode: PodMode): void;
+  /** Pin and connect to a pod (optionally remembering a hand-entered token). */
+  pinPod(baseUrl: string, token?: string, name?: string): void;
+  updatePodConfig(update: (config: SharedPodConfig) => SharedPodConfig): void;
+  /** Reload episodes, facts and entities (Memory view open / after a sync). */
+  loadMemory(): Promise<void>;
   retryNow(): void;
   disconnect(): void;
   stop(): void;
@@ -135,9 +171,11 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
       allPages((cursor) => call("memory.proposals.list", { cursor, limit: 500 })),
       call("events.list", { limit: 50 }),
       rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
+      call("memory.episodes.list", { limit: 50 }),
+      call("memory.facts.list", { limit: 100 }),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync] = extras[0];
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, episodes, facts] = extras[0];
   return {
     tasks, roles,
     ...(threads.status === "fulfilled" && { threads: threads.value }),
@@ -152,7 +190,16 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
     ...(proposals.status === "fulfilled" && { proposals: proposals.value }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
     ...(sync.status === "fulfilled" && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
+    ...(episodes.status === "fulfilled" && { episodes: episodes.value.episodes, episodeTotal: episodes.value.total }),
+    ...(facts.status === "fulfilled" && { facts: facts.value.facts, memoryEntities: facts.value.entities, factTotal: facts.value.total }),
   };
+}
+
+/** Count a newly learned fact into the entity list (most facts first). */
+function countFact(entities: MemoryEntityCount[], entity: string): MemoryEntityCount[] {
+  const found = entities.some((item) => item.entity === entity);
+  const next = found ? entities.map((item) => item.entity === entity ? { ...item, count: item.count + 1 } : item) : [...entities, { entity, count: 1 }];
+  return next.sort((a, b) => b.count - a.count || a.entity.localeCompare(b.entity));
 }
 
 /** Hydrated sync status, keeping any streamed entry that is fresher (peers the pod no longer lists drop out). */
@@ -212,8 +259,10 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return { decisions: upsert(state.decisions, event.decision) };
     case "allowance.changed":
       return { allowances: upsert(state.allowances, event.allowance) };
-    case "memory.fact.added":
-      return { facts: upsert(state.facts, event.fact) };
+    case "memory.fact.added": {
+      if (state.facts.some((item) => item.id === event.fact.id)) return { facts: upsert(state.facts, event.fact) };
+      return { facts: upsert(state.facts, event.fact), memoryEntities: countFact(state.memoryEntities, event.fact.entity), factTotal: state.factTotal + 1 };
+    }
     case "memory.block.updated":
       return { blocks: upsert(state.blocks, event.block) };
     case "memory.proposal.created":
@@ -263,8 +312,52 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     return result;
   };
 
+  /** Persist the shared pod config (Tauri file + localStorage); never throws. */
+  const persistPods = (config: SharedPodConfig) => {
+    const before = get().podConfig;
+    set({ podConfig: config, podMode: config.mode });
+    if (JSON.stringify(before) === JSON.stringify(config)) return;
+    void savePodConfig(config).catch((error) => get().notify(`Could not save the pod list: ${errorText(error)}`));
+  };
+  const recordProbes = (probes: PodProbe[]) => set((state) => ({
+    podProbes: { ...state.podProbes, ...Object.fromEntries(probes.map((probe) => [probe.baseUrl, probe])) },
+    podLatencies: { ...state.podLatencies, ...Object.fromEntries(probes.flatMap((probe) => probe.ok && probe.latencyMs !== undefined ? [[probe.baseUrl, probe.latencyMs]] : [])) },
+  }));
+  const podName = (baseUrl: string, podId?: string) => {
+    const { podConfig, pods } = get();
+    return (podId && pods.find((pod) => pod.id === podId)?.name)
+      || podConfig.pods.find((pod) => pod.baseUrl === baseUrl && pod.name)?.name
+      || (podId && podConfig.pods.find((pod) => pod.podId === podId && pod.name)?.name)
+      || (isLoopbackUrl(baseUrl) ? "Local pod" : hostOf(baseUrl));
+  };
+
+  /**
+   * Auto mode: the connected pod stopped answering. Probe every other known
+   * pod and move to the fastest healthy one, with a short notice. Only pods in
+   * the shared config are candidates (helmd records its own loopback URL there).
+   */
+  let failingOver = false;
+  const failover = async (from: string, current: number): Promise<boolean> => {
+    const { podMode, podConfig } = get();
+    if (podMode !== "auto" || failingOver) return false;
+    const urls = podConfig.pods.map((pod) => pod.baseUrl).filter((url) => url !== from);
+    if (!urls.length) return false;
+    failingOver = true;
+    try {
+      const probes = await probeUntilFastest(urls, { onProbe: (probe) => recordProbes([probe]) });
+      if (epoch !== current) return false;
+      const best = selectFastest(probes);
+      if (!best) return false;
+      get().connect(best.baseUrl, undefined, { notice: `Connected to ${podName(best.baseUrl, best.podId)} · ${latencyText(best.latencyMs)}` });
+      return true;
+    } finally {
+      failingOver = false;
+    }
+  };
+
   return {
     ...emptySnapshot(),
+    podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", domain: "hybrid",
     breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0,
     navigate: (section) => set({ section, taskId: undefined }),
@@ -286,12 +379,81 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     disconnect: () => {
       get().stop();
-      set({ ...emptySnapshot(), mode: "idle", probing: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
-        issueCode: undefined, hasToken: false, session: get().session + 1, ...clearedView() });
+      set({ ...emptySnapshot(), mode: "idle", probing: false, findingPod: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
+        issueCode: undefined, hasToken: false, connectedPodId: undefined, session: get().session + 1, ...clearedView() });
+    },
+    start: async () => {
+      get().stop();
+      const begin = epoch;
+      const config = await loadPodConfig();
+      if (epoch !== begin) return;
+      set({ podConfig: config, podMode: config.mode });
+      if (config.mode === "pinned" && config.pinnedUrl) {
+        get().connect(config.pinnedUrl);
+        return;
+      }
+      const best = await get().probeAndSelectFastestPod();
+      // Nothing answered: keep retrying the last pod (auto mode still fails over on each retry).
+      if (!best && epoch === begin) get().connect(get().origin);
+    },
+    probeAndSelectFastestPod: async () => {
+      const begin = epoch;
+      set({ findingPod: true, ...(get().mode !== "live" && { mode: "connecting", probing: true, issue: undefined, issueCode: undefined }) });
+      try {
+        const probes = await probeUntilFastest(candidateUrls(get().podConfig), { onProbe: (probe) => recordProbes([probe]) });
+        if (epoch !== begin) return undefined;
+        const best = selectFastest(probes);
+        if (!best) {
+          if (get().mode === "connecting") set({ mode: "offline", probing: false, issue: "No pod answered. Start helmd here or check your tailnet." });
+          return undefined;
+        }
+        const state = get();
+        if (!(state.mode === "live" && state.origin === best.baseUrl)) {
+          get().connect(best.baseUrl, undefined, state.mode === "live" ? { notice: `Connected to ${podName(best.baseUrl, best.podId)} · ${latencyText(best.latencyMs)}` } : undefined);
+        }
+        return best;
+      } finally {
+        set({ findingPod: false });
+      }
+    },
+    probeKnownPods: async () => {
+      recordProbes(await probePods(candidateUrls(get().podConfig)));
+    },
+    setPodMode: (podMode) => {
+      const { podConfig, origin } = get();
+      persistPods({ ...podConfig, mode: podMode, ...(podMode === "pinned" ? { pinnedUrl: origin } : { pinnedUrl: undefined }) });
+      if (podMode === "auto") void get().probeAndSelectFastestPod();
+    },
+    pinPod: (baseUrl, token, name) => {
+      const origin = normalizeDaemonUrl(baseUrl);
+      let config: SharedPodConfig = { ...get().podConfig, mode: "pinned", pinnedUrl: origin };
+      if (token || !config.pods.some((pod) => pod.baseUrl === origin)) {
+        config = mergePodsIntoConfig(config, [{ baseUrl: origin, ...(name && { name }), ...(token && { token }) }]);
+      }
+      persistPods(config);
+      get().connect(origin, token);
+    },
+    updatePodConfig: (update) => persistPods(update(get().podConfig)),
+    loadMemory: async () => {
+      const session = get().session;
+      const [episodes, facts] = await Promise.allSettled([
+        get().call("memory.episodes.list", { limit: 50 }),
+        get().call("memory.facts.list", { limit: 100 }),
+      ]);
+      if (session !== get().session) return;
+      set((state) => ({
+        ...(episodes.status === "fulfilled" && { episodes: episodes.value.episodes, episodeTotal: episodes.value.total }),
+        ...(facts.status === "fulfilled" && {
+          // Fresh recent facts first; keep facts fetched earlier (search hits, entity timelines).
+          facts: [...facts.value.facts, ...state.facts.filter((fact) => !facts.value.facts.some((item) => item.id === fact.id))],
+          memoryEntities: facts.value.entities, factTotal: facts.value.total,
+        }),
+      }));
     },
     retryNow: () => { retryProbe?.(); },
-    connect: (url, token) => {
+    connect: (url, explicitToken, opts = {}) => {
       const origin = normalizeDaemonUrl(url);
+      const token = explicitToken ?? tokenForPod(get().podConfig, origin);
       saveDaemonUrl(origin);
       get().stop();
       const current = epoch;
@@ -302,7 +464,28 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       client = live;
       let pendingEvents: HelmStreamEvent[] | undefined;
       set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,
-        issue: undefined, issueCode: undefined, hasToken: !!token, session: get().session + 1, ...clearedView() });
+        issue: undefined, issueCode: undefined, hasToken: !!token, connectedPodId: undefined, session: get().session + 1, ...clearedView() });
+      /** Remember the connected pod, its mesh view, and a working hand-entered token in the shared config. */
+      const rememberPods = (podId: string, meshPods: PodNode[] | undefined) => {
+        const self = meshPods?.find((pod) => pod.id === podId);
+        persistPods(mergePodsIntoConfig(get().podConfig, [
+          ...(meshPods ?? []).map((pod) => ({ podId: pod.id, name: pod.name, baseUrl: pod.baseUrl, lastSeenAt: pod.lastHeartbeatAt })),
+          { podId, baseUrl: origin, lastSeenAt: nowIso(), ...(self && { name: self.name }), ...(isLoopbackUrl(origin) && { isLocal: true }),
+            ...(explicitToken && !isLoopbackUrl(origin) && explicitToken !== get().podConfig.meshToken && { token: explicitToken }) },
+        ]));
+      };
+      /** Stream dropped while live: if the pod itself is gone, fail over (auto mode). */
+      let checking = false;
+      const checkPod = async () => {
+        if (checking || get().podMode !== "auto" || !get().podConfig.pods.length) return;
+        checking = true;
+        try {
+          const probe = await probePod(origin);
+          if (epoch === current && !probe.ok) await failover(origin, current);
+        } finally {
+          checking = false;
+        }
+      };
       const refresh = async () => {
         pendingEvents = [];
         try {
@@ -334,13 +517,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         probing = true;
         set({ probing: true, nextRetryAt: undefined });
         try {
-          await live.health(signal);
+          const started = performance.now();
+          const health = await live.health(signal);
           if (epoch !== current) return;
+          const latency = Math.max(0, Math.round(performance.now() - started));
+          set((state) => ({ connectedPodId: health.podId, podLatencies: { ...state.podLatencies, [origin]: latency } }));
           pendingEvents = [];
           live.connect({
             event: (event) => pendingEvents ? pendingEvents.push(event) : accept(event),
             online: () => set({ streamOnline: true }),
-            offline: () => set({ streamOnline: false }),
+            offline: () => {
+              set({ streamOnline: false });
+              if (get().mode === "live") void checkPod();
+            },
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
           const data = await snapshot(live, signal);
@@ -352,6 +541,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           set({ ...emptySnapshot(), ...data, mode: "live", probing: false, issue: undefined, issueCode: undefined,
             session: get().session + 1, ...clearedView() });
           retryProbe = undefined;
+          rememberPods(health.podId, data.pods);
+          if (opts.notice) get().notify(opts.notice);
           const events = pendingEvents;
           pendingEvents = undefined;
           events.forEach(accept);
@@ -365,6 +556,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           set({ mode: "offline", probing: false, issue: errorText(error), issueCode: code,
             nextRetryAt: delay === undefined ? undefined : Date.now() + delay });
           if (delay !== undefined) probeTimer = setTimeout(() => { void probe(); }, delay);
+          // Auto mode: an unreachable pod hands over to another healthy pod instead of waiting.
+          if (delay !== undefined) void failover(origin, current);
         } finally {
           probing = false;
         }

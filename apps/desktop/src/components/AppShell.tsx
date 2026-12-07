@@ -2,19 +2,20 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Boxes, Brain, Check, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Plus, Search, Settings2, Square, Sun, X,
+  ArrowDownToLine, ArrowUpFromLine, Boxes, Brain, Check, Gauge, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Pin, Search, Settings2, Square, Sun, X,
   type LucideIcon,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isQuietTime } from "@helm/protocol";
-import { DEFAULT_DAEMON, normalizeDaemonUrl, readPodBookmarks, removePodBookmark, savePodBookmark, type PodBookmark } from "../lib/helm-client";
+import { DEFAULT_DAEMON, normalizeDaemonUrl } from "../lib/helm-client";
+import { hostOf, latencyText, podChoices, removePodFromConfig, type PodChoice } from "../lib/pod-config";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
-import { cx, Dot, Kbd, Modal, ProgressBar, Segmented, Spinner, useAction } from "./ui";
+import { cx, Dot, Kbd, Modal, Pill, ProgressBar, Segmented, Spinner, useAction } from "./ui";
 import logo from "../../src-tauri/icons/128x128.png";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
@@ -103,80 +104,96 @@ export function SyncProgressPill() {
   </div>;
 }
 
+/** Active pod: matched by the connected podId, never by falling back to the anchor. */
+function activePodName(state: { pods: { id: string; name: string }[]; connectedPodId?: string; origin: string; podConfig: { pods: { baseUrl: string; podId?: string; name: string }[] } }) {
+  const { pods, connectedPodId, origin, podConfig } = state;
+  return (connectedPodId && pods.find((item) => item.id === connectedPodId)?.name)
+    || (connectedPodId && podConfig.pods.find((item) => item.podId === connectedPodId && item.name)?.name)
+    || podConfig.pods.find((item) => item.baseUrl === origin && item.name)?.name
+    || "helmd";
+}
+
 function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: ThemePref; setTheme: (value: ThemePref) => void }) {
-  const { origin, connect, disconnect, streamOnline, pods, hasToken } = useHelmStore(useShallow((state) => ({
-    origin: state.origin, connect: state.connect, disconnect: state.disconnect, streamOnline: state.streamOnline, pods: state.pods, hasToken: state.hasToken,
+  const state = useHelmStore(useShallow((s) => ({
+    origin: s.origin, disconnect: s.disconnect, streamOnline: s.streamOnline, pods: s.pods, hasToken: s.hasToken,
+    podMode: s.podMode, podConfig: s.podConfig, podProbes: s.podProbes, podLatencies: s.podLatencies, connectedPodId: s.connectedPodId,
+    findingPod: s.findingPod, setPodMode: s.setPodMode, pinPod: s.pinPod, probeKnownPods: s.probeKnownPods, updatePodConfig: s.updatePodConfig,
   })));
-  const pod = pods.find((item) => item.baseUrl === origin) ?? pods.find((item) => item.isAnchor);
-  const [url, setUrl] = useState(origin);
+  const { origin, disconnect, streamOnline, pods, hasToken, podMode, podConfig, podProbes, podLatencies, connectedPodId, findingPod,
+    setPodMode, pinPod, probeKnownPods, updatePodConfig } = state;
+  const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
-  const [bookmarks, setBookmarks] = useState<PodBookmark[]>(readPodBookmarks);
-  const bookmarked = new Set(bookmarks.map((item) => item.origin));
-  // Mesh pods this pod knows about make one-click candidates (they still need their own pairing token).
-  const meshPods = pods.flatMap((item) => {
-    try {
-      const target = normalizeDaemonUrl(item.baseUrl);
-      return bookmarked.has(target) ? [] : [{ origin: target, name: item.name }];
-    } catch { return []; }
-  });
+  useEffect(() => { void probeKnownPods(); }, [probeKnownPods]);
+  const choices = podChoices({ config: podConfig, meshPods: pods, probes: podProbes, origin, connectedPodId, includeLocal: true });
+  const active = choices.find((item) => item.urls.includes(origin));
+  const latencyOf = (item: PodChoice) => item.urls.includes(origin) ? podLatencies[origin] ?? item.latencyMs : item.latencyMs;
 
-  function switchTo(target: string, name?: string) {
+  function addPod() {
     setError("");
     try {
-      const normalized = normalizeDaemonUrl(target);
-      connect(normalized, token.trim() || undefined);
-      setBookmarks(savePodBookmark(normalized, name ?? (normalized === origin ? pod?.name : undefined)));
+      pinPod(normalizeDaemonUrl(url || DEFAULT_DAEMON), token.trim() || undefined);
       close();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   }
 
-  return <Modal title="Settings" description="Pod connection and appearance." onClose={close} width={480}>
+  return <Modal title="Settings" description="Pod connection and appearance." onClose={close} width={500}>
     <div className="flex flex-col gap-5">
       <section className="flex flex-col gap-3">
         <p className="section-title">Pod</p>
         <div className="flex items-center gap-3 rounded-lg border border-line bg-field px-3 py-2.5">
           <Dot tone={streamOnline ? "ok" : "warn"} pulse={streamOnline} />
-          <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{pod?.name ?? "helmd"}</p>
+          <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{activePodName(state)}</p>
             <p className="truncate font-mono text-2xs text-fg-3">{origin}{hasToken ? " · token" : ""}</p></div>
-          <span className="text-xs text-fg-3">{streamOnline ? "Live" : "Reconnecting"}</span>
+          <span className="text-xs text-fg-3 tnum">{streamOnline ? `Live${active && latencyOf(active) !== undefined ? ` · ${latencyText(latencyOf(active))}` : ""}` : "Reconnecting"}</span>
         </div>
-        <div role="list" aria-label="Saved pods" className="flex flex-col overflow-hidden rounded-lg border border-line">
-          {[...bookmarks, ...meshPods.map((item) => ({ ...item, suggested: true }))].map((item) => {
-            const current = item.origin === origin;
-            const local = item.origin === DEFAULT_DAEMON;
-            const suggested = "suggested" in item;
-            return <div role="listitem" key={item.origin} className="group flex items-center gap-2.5 border-b border-line px-3 py-2 last:border-0 hover:bg-hover">
-              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line bg-surface text-fg-3">{local ? <Laptop size={12} /> : <Globe size={12} />}</span>
-              <button type="button" className="min-w-0 flex-1 text-left" disabled={current} onClick={() => switchTo(item.origin, item.name)}
-                title={current ? "Connected" : `Switch to ${item.origin}`}>
-                <span className="block truncate text-sm text-fg">{item.name ?? item.origin.replace(/^https?:\/\//, "")}
-                  {suggested && <span className="ml-1.5 text-2xs text-fg-3">mesh pod</span>}</span>
-                <span className="block truncate font-mono text-2xs text-fg-3">{item.origin}</span>
-              </button>
-              {current ? <Check size={13} className="shrink-0 text-ok" aria-label="Connected" />
-                : <span className="text-2xs text-fg-3 opacity-0 group-hover:opacity-100">Switch</span>}
-              {!local && !suggested && <button type="button" className="icon-btn size-6 opacity-0 group-hover:opacity-100" aria-label={`Forget ${item.origin}`}
-                title="Forget this pod" onClick={() => setBookmarks(removePodBookmark(item.origin))}><X size={12} /></button>}
-              {suggested && <button type="button" className="icon-btn size-6 opacity-0 group-hover:opacity-100" aria-label={`Save ${item.origin}`}
-                title="Save to the list" onClick={() => setBookmarks(savePodBookmark(item.origin, item.name))}><Plus size={12} /></button>}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-3">
+            <span className="text-sm text-fg-2">Selection</span>
+            <span className="ml-auto"><Segmented label="Pod selection" size="sm" value={podMode} onChange={setPodMode} options={[
+              { value: "auto", label: <><Gauge size={11} /> Auto (fastest)</> },
+              { value: "pinned", label: <><Pin size={11} /> Pinned</> },
+            ]} /></span>
+          </div>
+          <p className="text-xs text-fg-3">{podMode === "auto"
+            ? "Connects to the fastest reachable pod and switches to another paired pod if this one stops."
+            : "Stays on the pod you chose, even if another pod is faster."}</p>
+        </div>
+        <div role="list" aria-label="Pods" className="flex flex-col overflow-hidden rounded-lg border border-line">
+          {choices.map((item) => {
+            const current = item.urls.includes(origin);
+            const latency = latencyOf(item);
+            return <div role="listitem" key={item.key} className="group flex items-center gap-2.5 border-b border-line px-3 py-2 last:border-0 hover:bg-hover">
+              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line bg-surface text-fg-3">{item.isLocal ? <Laptop size={12} /> : <Globe size={12} />}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm text-fg">{item.name}{item.isLocal && item.name !== "Local pod" && <span className="ml-1.5 text-2xs text-fg-3">this machine</span>}</span>
+                <span className="block truncate font-mono text-2xs text-fg-3">{hostOf(item.baseUrl)}</span>
+              </span>
+              <span className="text-2xs text-fg-3 tnum">{current || item.reachable ? latencyText(latency) : item.reachable === false ? "Unreachable" : findingPod ? "…" : ""}</span>
+              {current ? <Pill tone="ok"><Check size={10} />Active</Pill>
+                : <button type="button" className="btn h-6 px-2 text-xs" onClick={() => { pinPod(item.baseUrl); close(); }}
+                  title={`Pin and connect to ${item.baseUrl}`}>Use this pod</button>}
+              {item.custom && !current && <button type="button" className="icon-btn size-6 opacity-0 group-hover:opacity-100" aria-label={`Forget ${item.baseUrl}`}
+                title="Forget this pod" onClick={() => updatePodConfig((config) => item.urls.reduce(removePodFromConfig, config))}><X size={12} /></button>}
             </div>;
           })}
         </div>
-        <form className="flex flex-col gap-2.5" onSubmit={(event) => { event.preventDefault(); switchTo(url); }}>
-          <label className="label">Pod address<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
-            placeholder={DEFAULT_DAEMON} /></label>
-          <label className="label">Pairing token<input className="field font-mono text-sm" type="password" value={token} autoComplete="off"
-            onChange={(e) => setToken(e.target.value)} placeholder="Only for remote pods · used when you switch" /></label>
-          {error && <p role="alert" className="text-xs text-bad">{error}</p>}
-          <div className="flex items-center gap-2 pt-1">
-            <button type="button" className="btn btn-ghost text-fg-3" onClick={() => { disconnect(); close(); }}>Disconnect</button>
-            {origin !== DEFAULT_DAEMON && <button type="button" className="btn btn-ghost ml-auto" onClick={() => switchTo(DEFAULT_DAEMON)}>Local pod</button>}
-            <button className={cx("btn btn-primary", origin === DEFAULT_DAEMON && "ml-auto")}>Switch & save</button>
-          </div>
-        </form>
+        <details className="group/details rounded-lg border border-line px-3 py-2 open:pb-3">
+          <summary className="cursor-pointer text-xs text-fg-2 select-none marker:text-fg-3">Add a pod by address</summary>
+          <form className="mt-2.5 flex flex-col gap-2.5" onSubmit={(event) => { event.preventDefault(); addPod(); }}>
+            <label className="label">Pod address<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
+              placeholder="100.75.158.99:4242" /></label>
+            <label className="label">Pairing token<input className="field font-mono text-sm" type="password" value={token} autoComplete="off"
+              onChange={(e) => setToken(e.target.value)} placeholder="Optional · paired pods use the mesh token" /></label>
+            {error && <p role="alert" className="text-xs text-bad">{error}</p>}
+            <button className="btn btn-primary self-end">Connect & pin</button>
+          </form>
+        </details>
+        <div className="flex items-center">
+          <button type="button" className="btn btn-ghost text-fg-3" onClick={() => { disconnect(); close(); }}>Disconnect</button>
+        </div>
       </section>
       <section className="flex flex-col gap-3 border-t border-line pt-4">
         <p className="section-title">Appearance</p>
@@ -193,22 +210,21 @@ function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: 
 export function AppShell() {
   const shell = useHelmStore(useShallow((state) => ({
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
-    origin: state.origin, connect: state.connect, stop: state.stop, session: state.session, notices: state.notices,
-    dismissNotice: state.dismissNotice, pods: state.pods,
+    origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
+    dismissNotice: state.dismissNotice, podName: activePodName(state),
     count: state.decisions.filter((decision) => decision.status === "pending").length,
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, connect, stop, session, notices, dismissNotice, pods, count } = shell;
+  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, count } = shell;
   const [theme, setTheme] = useState<ThemePref>(savedTheme);
   const [palette, setPalette] = useState(false);
   const [settings, setSettings] = useState(false);
   const [focus, setFocus] = useState(0);
   const [quietFocus, setQuietFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
-  const pod = pods.find((item) => item.baseUrl === origin) ?? pods.find((item) => item.isAnchor);
   let quietActive = false;
   try { quietActive = isQuietTime(quiet, clock); } catch { /* The Quiet Time settings can correct an invalid timezone. */ }
 
-  useEffect(() => { connect(useHelmStore.getState().origin); return stop; }, [connect, stop]);
+  useEffect(() => { void start(); return stop; }, [start, stop]);
   useEffect(() => {
     const apply = () => {
       const resolved = resolveTheme(theme);
@@ -297,7 +313,7 @@ export function AppShell() {
           <button type="button" onClick={() => setSettings(true)} title="Pod & appearance settings" aria-label="Pod and appearance settings"
             className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-hover">
             <span className="grid size-[26px] shrink-0 place-items-center rounded-md border border-line bg-surface"><Settings2 size={13} className="text-fg-2" /></span>
-            <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium text-fg">{pod?.name ?? "helmd"}</span>
+            <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium text-fg">{podName}</span>
               <span className="block truncate font-mono text-2xs text-fg-3">{origin.replace(/^https?:\/\//, "")}</span></span>
           </button>
           <button type="button" aria-label="Toggle theme" title="Toggle theme"

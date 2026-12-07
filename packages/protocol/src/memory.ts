@@ -80,3 +80,34 @@ export const MemorySearchHit = z.object({
   matchedBy: z.enum(["fts", "vector", "graph", "hybrid"]),
 });
 export type MemorySearchHit = z.infer<typeof MemorySearchHit>;
+
+/**
+ * Tier 1: an immutable episodic record (a message, run, imported living
+ * guide, daily note, ...). List / search responses may carry a content
+ * preview only: `truncated` is then true and `contentLength` is the full
+ * length; fetch the whole episode with `memory.episodes.get`.
+ */
+export const MemoryEpisode = z.object({
+  id: z.string().min(1),
+  kind: z.string(),
+  roleId: z.string().optional(),
+  taskId: z.string().optional(),
+  threadId: z.string().optional(),
+  actor: z.string(),
+  content: z.string(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  /** ISO timestamp (kept as a plain string: imported history may predate strict validation). */
+  occurredAt: z.string(),
+  createdAt: z.string(),
+  /** Full content length in characters (set when the response may be a preview). */
+  contentLength: z.number().int().nonnegative().optional(),
+  /** True when `content` is a preview of a longer episode. */
+  truncated: z.boolean().optional(),
+  /** Short excerpt around the first query match (search / filtered lists only). */
+  snippet: z.string().optional(),
+});
+export type MemoryEpisode = z.infer<typeof MemoryEpisode>;
+
+/** Distinct entity in the knowledge graph with its fact count. */
+export const MemoryEntityCount = z.object({ entity: z.string(), count: z.number().int().nonnegative() });
+export type MemoryEntityCount = z.infer<typeof MemoryEntityCount>;

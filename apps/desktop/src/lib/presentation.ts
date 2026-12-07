@@ -113,3 +113,54 @@ export function syncedText(p: PeerSyncProgress, now = Date.now()) {
   const moved = p.appliedOps + p.pushedOps;
   return ["Synced", moved ? `${ops(moved)} ops` : "up to date", p.lastSyncedAt ? agoShort(p.lastSyncedAt, now) : undefined].filter(Boolean).join(" · ");
 }
+
+/* ------------------------------ memory ------------------------------ */
+
+const episodeKinds: Record<string, string> = {
+  core_doc: "Core doc", skill_guide: "Skill guide", daily_note: "Daily note", person_note: "Person note",
+  group_note: "Group note", note: "Note", message: "Message", run: "Run", event: "Event", decision: "Decision",
+};
+
+interface EpisodeLike { kind: string; content: string; metadata: Record<string, unknown>; actor?: string }
+const metaText = (episode: EpisodeLike, key: string) => {
+  const value = episode.metadata[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+};
+
+/** The episode's importer doc kind (`metadata.docKind`) or its own kind. */
+export const episodeKind = (episode: EpisodeLike) => metaText(episode, "docKind") ?? episode.kind;
+export const episodeKindLabel = (episode: EpisodeLike) => episodeKinds[episodeKind(episode)] ?? textLabel(episodeKind(episode));
+
+/** `metadata.title`, else `metadata.path`, else the first Markdown heading / line. */
+export function episodeTitle(episode: EpisodeLike): string {
+  const fromMeta = metaText(episode, "title") ?? metaText(episode, "path");
+  if (fromMeta) return fromMeta;
+  const line = episode.content.split("\n").map((item) => item.replace(/^#+\s*/, "").trim()).find(Boolean);
+  return line ? (line.length > 90 ? `${line.slice(0, 89)}…` : line) : episodeKindLabel(episode);
+}
+
+/**
+ * Plain-text preview for list cards: front matter, the leading title heading,
+ * code fences and Markdown markers dropped; whitespace collapsed.
+ */
+export function episodePreview(content: string, max = 220): string {
+  const body = content.slice(0, Math.max(max * 8, 2000))
+    .replace(/^\s*---\n[\s\S]*?\n---\s*\n/, "")
+    .replace(/^\s*#[^\n]*\n/, "")
+    .replace(/```[\s\S]*?(```|$)/g, " ");
+  const plain = body.split("\n")
+    .map((line) => line.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)?(?:\[[ xX]\]\s+)?/, ""))
+    .join(" ")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|`)/g, "")
+    // Markers inside already-flattened text (search snippets): "## Heading", " - [ ] item".
+    .replace(/(^|\s)#{1,6}(?=\s)/g, "$1").replace(/(^|\s)[-*+]\s+(?:\[[ xX]\]\s+)?/g, "$1").replace(/(^|\s)\[[ xX]\](?=\s)/g, "$1")
+    .replace(/\s+/g, " ").trim();
+  return plain.length > max ? `${plain.slice(0, max - 1)}…` : plain;
+}
+
+export function sizeLabel(chars?: number) {
+  if (chars === undefined) return "";
+  if (chars < 1000) return `${chars} chars`;
+  return chars < 1_000_000 ? `${Math.round(chars / 1000)} KB` : `${(chars / 1_000_000).toFixed(1)} MB`;
+}
