@@ -4,7 +4,7 @@ import {
   Thread as ThreadSchema,
   type AgentId,
   type AuthorType,
-  type MessageId,
+  MessageId,
   type RunId,
   type TaskId,
   type TaskThreadMessage,
@@ -136,6 +136,7 @@ export interface CreateThreadInput {
 }
 
 export interface PostMessageInput {
+  id?: MessageId;
   content: string;
   authorType: AuthorType;
   authorId: string;
@@ -347,7 +348,7 @@ export class ThreadRepository {
     }
     const parsedAttachments = (input.attachments ?? []).map((a) => Attachment.parse(a));
     return this.ctx.db.tx(() => {
-      const id = newId("message");
+      const id = this.nextMessageId(input.id);
       const at = input.createdAt ?? nowOf(this.ctx);
       this.ctx.oplog.commit("thread_messages", id, "append", {
         id,
@@ -374,7 +375,7 @@ export class ThreadRepository {
   postToTaskThread(taskId: string, input: PostTaskMessageInput): TaskThreadMessage {
     return this.ctx.db.tx(() => {
       const thread = this.ensureTaskThread(taskId);
-      const id = newId("message");
+      const id = this.nextMessageId(input.id);
       const at = input.createdAt ?? nowOf(this.ctx);
       this.ctx.oplog.commit("task_messages", id, "append", {
         id,
@@ -400,6 +401,13 @@ export class ThreadRepository {
       }
       return taskMessageFromRow(this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id) as TaskMessageRow);
     });
+  }
+
+  private nextMessageId(assigned?: MessageId): MessageId {
+    if (assigned === undefined) return newId("message");
+    const id = MessageId.parse(assigned);
+    if (this.getMessage(id)) throw conflict(`message ${id} already exists`);
+    return id;
   }
 
   ensureTaskThread(taskId: string): Thread {

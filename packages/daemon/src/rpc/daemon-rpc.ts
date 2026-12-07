@@ -1,5 +1,5 @@
 import { dispatchRpc, HelmError, importHelmV1FromJson, importHelmV1FromSqlite, type RpcContext } from "@helm/core";
-import { RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
+import { DaemonSystemMethods, RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
@@ -13,6 +13,10 @@ interface DaemonMethod<I extends z.ZodType = z.ZodType> {
 
 const m = <I extends z.ZodType>(input: I, description: string, handler: DaemonMethod<I>["handler"]): DaemonMethod<I> => ({ input, description, handler });
 const Empty = z.object({}).default({});
+const system = <I extends z.ZodType, O extends z.ZodType>(
+  spec: { input: I; output: O; description: string },
+  handler: (params: z.output<I>, daemon: HelmDaemon) => z.output<O> | Promise<z.output<O>>,
+) => m(spec.input, spec.description, async (params, daemon) => spec.output.parse(await handler(params, daemon)));
 
 /**
  * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
@@ -67,14 +71,17 @@ export const DaemonMethods = {
     },
   ),
 
-  "browser.status": m(Empty, "Browser capabilities: Chrome extension sessions, delegated tabs, managed Playwright, peers.", async (_p, d) => ({
-    podId: d.core.podId,
-    capabilities: d.browser.localCapabilities(),
-    chrome: d.extHub.status(),
-    tabs: d.extHub.tabs(),
-    managed: { available: await d.playwright.detect(), running: d.playwright.running },
-    peers: d.mesh.browserPeers(),
-  })),
+  "browser.status": system(DaemonSystemMethods["browser.status"], async (_p, d) => {
+    const available = await d.playwright.detect();
+    return {
+      podId: d.core.podId,
+      capabilities: d.browser.localCapabilities(),
+      chrome: d.extHub.status(),
+      tabs: d.extHub.tabs(),
+      managed: { available, running: d.playwright.running },
+      peers: d.mesh.browserPeers(),
+    };
+  }),
   "browser.tabs": m(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }), "Delegated Chrome tabs.", async (p, d) => ({
     tabs: p.refresh ? await d.extHub.refreshTabs() : d.extHub.tabs(),
   })),
@@ -96,8 +103,8 @@ export const DaemonMethods = {
     endpoint: `${d.url.replace(/^http/, "ws")}/ws/chrome-ext`,
   })),
 
-  "mcp.servers.list": m(Empty, "Registered MCP servers.", (_p, d) => ({ servers: d.mcpClients.list() })),
-  "mcp.servers.register": m(z.record(z.string(), z.unknown()), "Register a stdio / HTTP MCP server.", (p, d) => ({ server: d.mcpClients.register(p) })),
+  "mcp.servers.list": system(DaemonSystemMethods["mcp.servers.list"], (_p, d) => ({ servers: d.mcpClients.list() })),
+  "mcp.servers.register": system(DaemonSystemMethods["mcp.servers.register"], (p, d) => ({ server: d.mcpClients.register(p) })),
   "mcp.servers.remove": m(z.object({ id: z.string() }), "Remove an MCP server.", (p, d) => ({ ok: d.mcpClients.remove(p.id) })),
   "mcp.tools.list": m(z.object({ server: z.string(), refresh: z.boolean().default(false) }), "Discover an MCP server's tools.", async (p, d) => ({
     tools: await d.mcpClients.discoverTools(p.server, { refresh: p.refresh }),
@@ -108,7 +115,7 @@ export const DaemonMethods = {
     (p, d) => d.mcpClients.callTool(p.server, p.tool, p.arguments),
   ),
 
-  "cli.list": m(Empty, "Discovered + registered CLIs.", (_p, d) => ({ clis: d.cli.discover() })),
+  "cli.list": system(DaemonSystemMethods["cli.list"], (_p, d) => ({ clis: d.cli.discover() })),
   "cli.register": m(z.object({ name: z.string(), path: z.string().optional(), description: z.string().optional() }), "Register a custom CLI.", (p, d) => ({
     cli: d.cli.register(p),
   })),
@@ -118,13 +125,11 @@ export const DaemonMethods = {
     (p, d) => d.cli.run(p),
   ),
 
-  "importer.helm_v1": m(
-    z.union([z.object({ path: z.string().min(1) }), z.object({ data: z.record(z.string(), z.unknown()) })]),
-    "Import a Helm v1 export (SQLite path or JSON).",
+  "importer.helm_v1": system(DaemonSystemMethods["importer.helm_v1"],
     (p, d) => ({ report: "path" in p ? importHelmV1FromSqlite(d.core, p.path) : importHelmV1FromJson(d.core, p.data) }),
   ),
 
-  "learner.run": m(z.object({ since: z.string().optional() }).default({}), "Run the boundary learner now.", async (p, d) => ({
+  "learner.run": system(DaemonSystemMethods["learner.run"], async (p, d) => ({
     proposals: await d.learner.run(p),
   })),
 
@@ -173,8 +178,10 @@ export async function handleRpc(daemon: HelmDaemon, raw: unknown, ctx: RpcContex
   if (Object.prototype.hasOwnProperty.call(RpcMethods, req.method)) {
     return dispatchRpc(daemon.rpcHandlers, { id, method: req.method, params: req.params }, ctx);
   }
-  const method = (DaemonMethods as Record<string, DaemonMethod>)[req.method];
-  if (!method) return { id, ok: false, error: { code: "not_found", message: `unknown method ${req.method}` } };
+  if (!Object.hasOwn(DaemonMethods, req.method)) {
+    return { id, ok: false, error: { code: "not_found", message: `unknown method ${req.method}` } };
+  }
+  const method = DaemonMethods[req.method as DaemonMethodName] as DaemonMethod;
   try {
     const params = method.input.parse(req.params ?? {});
     const result = await method.handler(params, daemon, ctx);

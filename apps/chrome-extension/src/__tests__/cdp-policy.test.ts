@@ -30,6 +30,7 @@ describe("CDP policy", () => {
     expect(() => assertDelegatedTab(tab, { ...grant, managedGroupId: 21 }, false)).toThrow("delegation");
     expect(() => assertDelegatedTab({ ...tab, incognito: true }, grant, false)).toThrow();
     expect(() => assertDelegatedTab({ ...tab, pendingUrl: "file:///tmp/example" }, grant, false)).toThrow();
+    expect(() => assertDelegatedTab({ ...tab, url: "about:blank", pendingUrl: tab.url }, grant, false)).toThrow();
   });
 });
 

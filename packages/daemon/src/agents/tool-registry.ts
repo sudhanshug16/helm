@@ -130,6 +130,7 @@ export class ToolRegistry {
       const args = (input && typeof input === "object" ? input : { value: input }) as Record<string, unknown>;
       const evaluation = this.core.evaluateToolCall({
         roleId: ctx.roleId,
+        runId: ctx.runId,
         requesterType: ctx.requester.type,
         requesterId: ctx.requester.id,
         tool: policyName,

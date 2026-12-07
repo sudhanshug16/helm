@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PROTOCOL_VERSION, RpcMethods, RpcResponse } from "@helm/protocol";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { resolveConfig } from "../config";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, type TestDaemon } from "./helpers";
 
 let t: TestDaemon;
@@ -76,6 +79,37 @@ describe("health + canonical RPC", () => {
     expect(ok.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
     const ws = await fetch(`${t.url}/ws/events`, { headers: { origin: "https://evil.example", upgrade: "websocket", connection: "Upgrade" } });
     expect(ws.status).toBe(403);
+  });
+
+  test("configured browser origins can use owner credentials and still require them", async () => {
+    const origin = "https://desktop.example.test";
+    const locked = await startDaemon({ config: { allowedOrigins: [origin] } });
+    try {
+      const preflight = await fetch(`${locked.url}/api/rpc`, { method: "OPTIONS", headers: { origin } });
+      expect(preflight.status).toBe(204);
+      expect((await locked.rpcRaw("system.health", {}, { origin })).status).toBe(401);
+      const withToken = await locked.rpcRaw("system.health", {}, { origin, authorization: `Bearer ${OWNER_TOKEN}` });
+      expect(withToken.body.ok).toBe(true);
+    } finally {
+      await locked.stop();
+    }
+  });
+
+  test("existing pairing credentials retain their values when mesh credentials are added", () => {
+    const dataDir = t.daemon.config.dataDir;
+    const options = { dataDir };
+    const pairing = { ownerToken: OWNER_TOKEN, chromeToken: "existing-pairing-token" };
+    writeFileSync(join(dataDir, "credentials.json"), JSON.stringify(pairing), { mode: 0o600 });
+    const config = resolveConfig(options, {});
+    expect(config).toMatchObject(pairing);
+    expect(config.meshToken).toBeTruthy();
+    expect(config.meshToken).not.toBe(config.ownerToken);
+    expect(resolveConfig(options, {}).meshToken).toBe(config.meshToken);
+  });
+
+  test("unrestricted CLI execution uses the sensitive policy class for a role", async () => {
+    const result = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["--version"] }, asRole: "builder" });
+    expect(result).toMatchObject({ status: "denied", reason: "denied by rule build-secrets" });
   });
 });
 

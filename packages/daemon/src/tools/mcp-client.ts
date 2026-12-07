@@ -1,32 +1,12 @@
+import { McpServerConfig } from "@helm/protocol";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { z } from "zod";
 import type { SecretStore } from "../secrets";
 import { parseSse } from "../util/sse";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 
-export const McpServerConfig = z
-  .object({
-    /** Stable slug used in tool policy names: `mcp.<id>.<tool>`. */
-    id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
-    name: z.string().min(1).default(""),
-    transport: z.enum(["stdio", "http"]),
-    command: z.string().optional(),
-    args: z.array(z.string()).default([]),
-    cwd: z.string().optional(),
-    /** Values may be `env:VAR` / `secret:name` references (resolved at spawn time). */
-    env: z.record(z.string(), z.string()).default({}),
-    url: z.url().optional(),
-    /** Values may be references, e.g. `{ "Authorization": "secret:linear-mcp" }`. */
-    headers: z.record(z.string(), z.string()).default({}),
-    enabled: z.boolean().default(true),
-    registeredBy: z.string().default("owner"),
-  })
-  .refine((c) => (c.transport === "stdio" ? !!c.command : !!c.url), {
-    message: "stdio servers need command; http servers need url",
-  });
-export type McpServerConfig = z.infer<typeof McpServerConfig>;
+export { McpServerConfig };
 
 export interface McpToolInfo {
   name: string;

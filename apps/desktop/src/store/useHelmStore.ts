@@ -57,7 +57,9 @@ interface HelmStore extends Snapshot {
   history: Record<HistoryStatus, Task[] | undefined>;
   counts: Partial<Record<HistoryStatus, number>>;
   call: HelmTransport["call"];
-  connect(url: string): void;
+  callSystem: HelmClient["callSystem"];
+  refreshLive(): Promise<void>;
+  connect(url: string, token?: string): void;
   stop(): void;
   navigate(section: Section): void;
   setDomain(domain: TaskDomain): void;
@@ -200,6 +202,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }
   };
   let countsGeneration = 0;
+  let refreshLive: (() => Promise<void>) | undefined;
+  let connectionToken: string | undefined;
 
   return {
     ...emptySnapshot(),
@@ -220,10 +224,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       demo?.dispose();
       transport = client = demo = undefined;
       retryDemo = undefined;
+      refreshLive = undefined;
+      connectionToken = undefined;
     },
-    connect: (url) => {
+    connect: (url, token) => {
       const origin = normalizeDaemonUrl(url);
-      if (get().mode === "demo" && get().origin === origin && retryDemo) {
+      if (get().mode === "demo" && get().origin === origin && connectionToken === token && retryDemo) {
         retryDemo();
         return;
       }
@@ -233,7 +239,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const controller = new AbortController();
       const { signal } = controller;
       connection = controller;
-      const live = new HelmClient(origin);
+      connectionToken = token;
+      const live = new HelmClient(origin, undefined, token);
       client = live;
       let pendingEvents: HelmStreamEvent[] | undefined;
       set({ ...emptySnapshot(), origin, mode: "connecting", streamOnline: false, issue: undefined, session: get().session + 1,
@@ -260,6 +267,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           if (epoch === current) events.forEach(accept);
         }
       };
+      let refreshing: Promise<void> | undefined;
+      const refreshOnce = () => refreshing ??= refresh().finally(() => { refreshing = undefined; });
 
       let attempts = 0;
       let probing = false;
@@ -274,13 +283,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             event: (event) => pendingEvents ? pendingEvents.push(event) : accept(event),
             online: () => set({ streamOnline: true }),
             offline: () => set({ streamOnline: false }),
-            reconnect: () => { if (get().mode === "live" && !pendingEvents) void refresh(); },
+            reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
           const data = await snapshot(live, signal);
           if (epoch !== current) return;
           demo?.dispose();
           demo = undefined;
           transport = live;
+          refreshLive = async () => {
+            await refreshing;
+            if (epoch === current) await refreshOnce();
+          };
           set({ ...emptySnapshot(), ...data, mode: "live", issue: undefined, session: get().session + 1,
             taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
             history: { shipped: undefined, archived: undefined }, counts: {} });
@@ -320,6 +333,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (source !== transport) throw new Error("The workspace changed while this request was running. Check its current state.");
       return result;
     },
+    callSystem: async (method, params, signal) => {
+      const source = client;
+      if (!source || transport !== source) throw new Error("Connect to a live daemon to use this operation.");
+      const result = await source.callSystem(method, params, signal);
+      if (source !== transport) throw new Error("The workspace changed while this request was running. Check its current state.");
+      return result;
+    },
+    refreshLive: async () => { await refreshLive?.(); },
     loadTask: async (id) => {
       const { task, breadcrumbs } = await get().call("tasks.get", { id });
       set((state) => ({

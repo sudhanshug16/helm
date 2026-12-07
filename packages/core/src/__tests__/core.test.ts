@@ -38,6 +38,29 @@ describe("bootstrap", () => {
   });
 });
 
+test("preassigned message IDs persist and stream once in both thread stores", () => {
+  const core = new HelmCore();
+  const role = roleId(core, "builder");
+  const { id: taskId } = core.createTask({ title: "Task conversation" });
+  const events: HelmStreamEvent[] = [];
+  core.subscribe((event) => events.push(event));
+  try {
+    for (const thread of [core.ensureRoleMainThread(role), core.threads.ensureTaskThread(taskId)]) {
+      const input = { id: newId("message"), content: "The result", authorType: "agent" as const, authorId: role };
+      const message = core.replyToThread(thread.id, input);
+      expect(message.id).toBe(input.id);
+      expect(core.threads.getMessage(input.id)).toEqual(message);
+      expect(core.getThread(thread.id)?.unreadCount).toBe(1);
+      expect(() => core.replyToThread(thread.id, input)).toThrow("already exists");
+      expect(core.getThread(thread.id)?.unreadCount).toBe(1);
+      expect(events.filter((event) => event.type === "message.created" && event.message.id === input.id)).toHaveLength(1);
+      expect(core.memory.getTimeline({ threadId: thread.id })).toHaveLength(1);
+    }
+  } finally {
+    core.close();
+  }
+});
+
 describe("tasks", () => {
   test("T-N keys, default active list with counts for all 7 statuses, lazy shipped/archived", () => {
     const core = new HelmCore();

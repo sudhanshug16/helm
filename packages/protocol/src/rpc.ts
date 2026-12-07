@@ -31,7 +31,7 @@ import {
   MemorySearchHit,
   WorkingMemoryBlock,
 } from "./memory";
-import { PodNode, PodStatus } from "./mesh";
+import { BrowserCapability, BrowserTabInfo, PodNode, PodStatus } from "./mesh";
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
@@ -57,6 +57,70 @@ const method = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O, d
   output,
   description,
 });
+
+export const McpServerConfig = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
+  name: z.string().default(""),
+  transport: z.enum(["stdio", "http"]),
+  command: z.string().optional(),
+  args: z.array(z.string()).default([]),
+  cwd: z.string().optional(),
+  env: z.record(z.string(), z.string()).default({}),
+  url: z.url().optional(),
+  headers: z.record(z.string(), z.string()).default({}),
+  enabled: z.boolean().default(true),
+  registeredBy: z.string().default("owner"),
+}).refine((config) => config.transport === "stdio" ? !!config.command : !!config.url, {
+  message: "stdio servers need command; http servers need url",
+});
+export type McpServerConfig = z.infer<typeof McpServerConfig>;
+
+const ImportCount = z.object({ imported: z.number().int(), skipped: z.number().int() });
+const ImportReport = z.object({
+  tasks: ImportCount.extend({ remappedKeys: z.array(z.object({ from: z.string(), to: z.string() })) }),
+  messages: ImportCount.extend({ orphaned: z.number().int() }),
+  breadcrumbs: ImportCount.extend({ orphaned: z.number().int() }),
+  preferences: z.number().int(),
+  statuses: z.partialRecord(TaskStatus, z.number().int()),
+  maxKey: z.string().optional(),
+});
+
+/** Owner-facing system operations backed by the daemon runtime. */
+export const DaemonSystemMethods = {
+  "browser.status": method(Empty, z.object({
+    podId: PodId,
+    capabilities: z.array(BrowserCapability),
+    chrome: z.object({
+      connected: z.boolean(),
+      sessions: z.array(z.object({
+        id: z.string(),
+        browser: z.string().optional(),
+        extensionVersion: z.string().optional(),
+        profileLabel: z.string().optional(),
+        tabs: z.number().int(),
+      })),
+      delegatedTabs: z.number().int(),
+    }),
+    tabs: z.array(BrowserTabInfo.extend({ sessionId: z.string(), paused: z.boolean() })),
+    managed: z.object({ available: z.boolean(), running: z.boolean() }),
+    peers: z.array(z.object({ podId: z.string(), baseUrl: z.string(), browsers: z.array(BrowserCapability) })),
+  }), "Browser capabilities and delegated tabs."),
+  "mcp.servers.list": method(Empty, z.object({ servers: z.array(McpServerConfig) }), "Registered MCP servers."),
+  "mcp.servers.register": method(McpServerConfig, z.object({ server: McpServerConfig }), "Register a stdio or HTTP MCP server."),
+  "cli.list": method(Empty, z.object({
+    clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
+  }), "Discovered and registered CLIs."),
+  "importer.helm_v1": method(
+    z.union([z.object({ path: z.string().min(1) }), z.object({ data: z.record(z.string(), z.unknown()) })]),
+    z.object({ report: ImportReport }),
+    "Import a Helm v1 export from JSON or a daemon-local SQLite path.",
+  ),
+  "learner.run": method(z.object({ since: z.string().optional() }).default({}),
+    z.object({ proposals: z.array(BoundaryProposal) }), "Run the boundary learner now."),
+};
+export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;
+export type DaemonSystemInput<M extends DaemonSystemMethod> = z.input<(typeof DaemonSystemMethods)[M]["input"]>;
+export type DaemonSystemOutput<M extends DaemonSystemMethod> = z.output<(typeof DaemonSystemMethods)[M]["output"]>;
 
 export const RpcMethods = {
   /* system */

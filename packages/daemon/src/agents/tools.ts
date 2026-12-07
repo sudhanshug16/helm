@@ -650,6 +650,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     }),
     policyName: (i) => cliPolicyName(i.cli, i.args),
     policyProbe: "shell.x.y",
+    // A process runs with the daemon user's filesystem and credential access.
+    riskClass: "payments_auth_secrets",
     target: (i) => [i.cli, ...i.args].join(" ").slice(0, 500),
     run: async (i) => s.cli.run(i),
   });

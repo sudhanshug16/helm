@@ -81,7 +81,7 @@ export class GithubConnector {
   readonly connector: ConnectorConfig;
 
   constructor(
-    private readonly opts: { core: HelmCore; bus: EventBus; logger: Logger; webhookSecret?: string },
+    private readonly opts: { core: HelmCore; bus: EventBus; logger: Logger; webhookSecret?: string; reviewerLogin?: string },
   ) {
     this.connector = opts.bus.ensureConnector("github", "GitHub", { webhookSecret: "env:GITHUB_WEBHOOK_SECRET" });
   }
@@ -227,16 +227,23 @@ export class GithubConnector {
           touched.add(task.id);
         }
       } else if (kind === "issue_comment" || kind === "pull_request_review" || kind === "pull_request_review_comment") {
-        const body = String(((p.comment ?? p.review ?? {}) as Raw).body ?? "");
-        const state = parseCodexReviewState(body);
-        const number = Number(((p.pull_request ?? p.issue ?? {}) as Raw).number);
+        const subject = (p.pull_request ?? p.issue ?? {}) as Raw;
+        const review = (p.review ?? p.comment ?? {}) as Raw;
+        const author = ((review.user ?? {}) as Raw).login;
+        const sender = ((p.sender ?? {}) as Raw).login;
+        const reviewer = this.opts.reviewerLogin;
+        if (!reviewer || String(author ?? "").toLowerCase() !== reviewer || String(sender ?? "").toLowerCase() !== reviewer ||
+            (kind === "issue_comment" && !subject.pull_request) ||
+            !["created", "submitted", "edited"].includes(String(p.action))) return [...touched];
+        const state = parseCodexReviewState(String(review.body ?? ""));
+        const number = Number(subject.number);
         if (state && number) {
           for (const task of this.tasksForPr(repo, number)) {
-            const onHead = task.pr?.headSha.startsWith(state.headSha) || state.headSha.startsWith(task.pr?.headSha ?? "~");
+            if (!task.pr?.headSha.startsWith(state.headSha)) continue;
             this.patchPr(
               task,
-              { codexReviewSha: onHead ? task.pr!.headSha : state.headSha, codexClean: state.clean },
-              { kind: "review_completed", label: `Automated review ${state.clean ? "clean" : "has blocking findings"} @ ${state.headSha.slice(0, 7)}${onHead ? "" : " (stale head)"}` },
+              { codexReviewSha: task.pr.headSha, codexClean: state.clean },
+              { kind: "review_completed", label: `Automated review ${state.clean ? "clean" : "has blocking findings"} @ ${state.headSha.slice(0, 7)}` },
             );
             touched.add(task.id);
           }

@@ -60,8 +60,13 @@ export class BrowserError extends Error {
  */
 export class ExtensionHub {
   private readonly sessions = new Map<HubSocket, Session>();
-  private readonly pendingActions = new Map<string, { resolve(r: BrowserActionResult): void; reject(e: Error): void; tabId: number }>();
-  private readonly pendingLists = new Map<string, (tabs: BrowserTabInfo[]) => void>();
+  private readonly pendingActions = new Map<string, {
+    sessionId: string;
+    tabId: number;
+    resolve(r: BrowserActionResult): void;
+    reject(e: Error): void;
+  }>();
+  private readonly pendingLists = new Map<string, { sessionId: string; finish(): void }>();
   private readonly listeners = new Set<(e: HubEvent) => void>();
 
   constructor(
@@ -111,11 +116,11 @@ export class ExtensionHub {
     this.sessions.delete(socket);
     clearInterval(session.pingTimer);
     clearTimeout(session.helloTimer);
-    for (const [id, p] of this.pendingActions) {
-      if (session.tabs.has(p.tabId)) {
-        this.pendingActions.delete(id);
-        p.reject(new BrowserError("Chrome extension disconnected", "unavailable"));
-      }
+    this.rejectActions(session.id, new BrowserError("Chrome extension disconnected", "unavailable"));
+    for (const [id, pending] of this.pendingLists) {
+      if (pending.sessionId !== session.id) continue;
+      this.pendingLists.delete(id);
+      pending.finish();
     }
     if (session.authed) this.emit({ type: "session", sessionId: session.id, connected: false });
   }
@@ -173,26 +178,30 @@ export class ExtensionHub {
         if (msg.nonce === session.pendingPing) session.pendingPing = undefined;
         break;
       case "tabs": {
+        const pending = this.pendingLists.get(msg.requestId);
+        if (pending?.sessionId !== session.id) break;
         for (const t of msg.tabs) {
           const prev = session.tabs.get(t.tabId);
           if (t.delegated) session.tabs.set(t.tabId, { ...t, sessionId: session.id, paused: prev?.paused ?? false });
         }
-        this.pendingLists.get(msg.requestId)?.(msg.tabs);
         this.pendingLists.delete(msg.requestId);
+        pending.finish();
         break;
       }
       case "delegate_tab":
-        session.tabs.set(msg.tab.tabId, { ...msg.tab, delegated: true, sessionId: session.id, paused: false });
+        session.tabs.set(msg.tab.tabId, {
+          ...msg.tab, delegated: true, sessionId: session.id, paused: session.tabs.get(msg.tab.tabId)?.paused ?? false,
+        });
         this.emit({ type: "tab_delegated", tabId: msg.tab.tabId, sessionId: session.id });
         break;
       case "revoke_tab":
         session.tabs.delete(msg.tabId);
-        this.rejectTab(msg.tabId, msg.reason ?? "Delegation revoked");
+        this.rejectActions(session.id, new BrowserError(msg.reason ?? "Delegation revoked"), msg.tabId);
         this.emit({ type: "tab_revoked", tabId: msg.tabId, sessionId: session.id });
         break;
       case "action_result": {
         const p = this.pendingActions.get(msg.result.requestId);
-        if (p) {
+        if (p?.sessionId === session.id) {
           this.pendingActions.delete(msg.result.requestId);
           const tab = session.tabs.get(p.tabId);
           if (tab && msg.result.url) tab.url = msg.result.url;
@@ -204,22 +213,19 @@ export class ExtensionHub {
       case "human_takeover": {
         const tab = session.tabs.get(msg.tabId);
         if (tab) tab.paused = msg.active;
-        if (msg.active) this.rejectTab(msg.tabId, "Human takeover is active");
+        if (msg.active) this.rejectActions(session.id, new BrowserError("Human takeover is active", "human_takeover"), msg.tabId);
         this.emit({ type: "takeover", tabId: msg.tabId, active: msg.active, initiatedBy: msg.initiatedBy });
         break;
       }
       case "stop_all":
         session.tabs.clear();
-        for (const [id, p] of this.pendingActions) {
-          this.pendingActions.delete(id);
-          p.reject(new BrowserError(msg.reason ?? "Emergency stop", "failed"));
-        }
+        this.rejectActions(session.id, new BrowserError(msg.reason ?? "Emergency stop"));
         this.emit({ type: "stop_all", reason: msg.reason });
         break;
       case "error":
         if (msg.requestId) {
           const p = this.pendingActions.get(msg.requestId);
-          if (p) {
+          if (p?.sessionId === session.id) {
             this.pendingActions.delete(msg.requestId);
             p.reject(new BrowserError(msg.message));
           }
@@ -231,11 +237,11 @@ export class ExtensionHub {
     }
   }
 
-  private rejectTab(tabId: number, reason: string): void {
+  private rejectActions(sessionId: string, error: BrowserError, tabId?: number): void {
     for (const [id, p] of this.pendingActions) {
-      if (p.tabId === tabId) {
+      if (p.sessionId === sessionId && (tabId === undefined || p.tabId === tabId)) {
         this.pendingActions.delete(id);
-        p.reject(new BrowserError(reason, reason.includes("takeover") ? "human_takeover" : "failed"));
+        p.reject(error);
       }
     }
   }
@@ -269,10 +275,10 @@ export class ExtensionHub {
               this.pendingLists.delete(requestId);
               resolve();
             }, timeoutMs);
-            this.pendingLists.set(requestId, () => {
+            this.pendingLists.set(requestId, { sessionId: s.id, finish: () => {
               clearTimeout(timer);
               resolve();
-            });
+            } });
             this.send(s, { type: "list_tabs", requestId });
           }),
       );
@@ -280,29 +286,32 @@ export class ExtensionHub {
     return this.tabs();
   }
 
-  private sessionForTab(tabId: number): Session | undefined {
-    return [...this.sessions.values()].find((s) => s.authed && s.tabs.has(tabId));
+  private sessionForTab(tabId: number, sessionId?: string): Session | undefined {
+    const matches = [...this.sessions.values()].filter((s) => s.authed && s.tabs.has(tabId) && (sessionId === undefined || s.id === sessionId));
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
   /** Pick a delegated, non-paused tab (explicit `tabId` or the first available). */
   pickTab(tabId?: number): DelegatedTab | undefined {
     const tabs = this.tabs();
-    if (tabId !== undefined) return tabs.find((t) => t.tabId === tabId);
+    if (tabId !== undefined) return this.sessionForTab(tabId)?.tabs.get(tabId);
     return tabs.find((t) => !t.paused && t.active) ?? tabs.find((t) => !t.paused);
   }
 
-  async action(input: Omit<BrowserActionRequest, "id"> & { id?: BrowserActionRequest["id"] }): Promise<BrowserActionResult> {
+  async action(input: Omit<BrowserActionRequest, "id"> & { id?: BrowserActionRequest["id"] }, sessionId?: string): Promise<BrowserActionResult> {
     const request = BrowserActionRequest.parse({ ...input, id: input.id ?? newId("browserAction") });
-    const session = this.sessionForTab(request.tabId);
+    const session = this.sessionForTab(request.tabId, sessionId);
     if (!session) throw new BrowserError(`tab ${request.tabId} is not delegated to Helm`, "no_tab");
     const tab = session.tabs.get(request.tabId)!;
     if (tab.paused) throw new BrowserError("Human takeover is active on this tab", "human_takeover");
+    if (this.pendingActions.has(request.id)) throw new BrowserError("Browser action is already pending");
     return new Promise<BrowserActionResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingActions.delete(request.id);
         reject(new BrowserError("browser action timed out", "timeout"));
       }, request.timeoutMs + 5000);
       this.pendingActions.set(request.id, {
+        sessionId: session.id,
         tabId: request.tabId,
         resolve: (r) => (clearTimeout(timer), resolve(r)),
         reject: (e) => (clearTimeout(timer), reject(e)),
@@ -318,13 +327,14 @@ export class ExtensionHub {
     const tab = session.tabs.get(tabId)!;
     tab.paused = true;
     this.send(session, { type: "human_takeover", tabId, initiatedBy: "agent", reason, active: true });
-    this.rejectTab(tabId, "Human takeover is active");
+    this.rejectActions(session.id, new BrowserError("Human takeover is active", "human_takeover"), tabId);
   }
 
   revoke(tabId: number, reason = "Released by Helm"): void {
     const session = this.sessionForTab(tabId);
     if (!session) return;
     session.tabs.delete(tabId);
+    this.rejectActions(session.id, new BrowserError(reason), tabId);
     this.send(session, { type: "revoke_tab", tabId, reason });
   }
 
@@ -341,15 +351,13 @@ export class ExtensionHub {
   }
 
   shutdown(): void {
-    for (const s of this.sessions.values()) {
-      clearInterval(s.pingTimer);
-      clearTimeout(s.helloTimer);
+    for (const s of [...this.sessions.values()]) {
+      this.close(s.socket);
       try {
         s.socket.close(1001, "daemon stopping");
       } catch {
         // ignore
       }
     }
-    this.sessions.clear();
   }
 }

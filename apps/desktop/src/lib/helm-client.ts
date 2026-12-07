@@ -1,5 +1,6 @@
 import {
-  HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
 
@@ -59,24 +60,45 @@ export class HelmClient implements HelmTransport {
   private connectedOnce = false;
   private callbacks?: StreamCallbacks;
 
-  constructor(readonly origin: string, private readonly request: FetchRequest = globalThis.fetch.bind(globalThis)) {}
+  constructor(
+    readonly origin: string,
+    private readonly request: FetchRequest = globalThis.fetch.bind(globalThis),
+    private readonly token?: string,
+  ) {}
 
   async call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>> {
+    const result = await this.requestRpc(method, parseRpcParams(method, params), signal);
+    return RpcMethods[method].output.parse(result) as RpcOutput<M>;
+  }
+
+  async callSystem<M extends DaemonSystemMethod>(
+    method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
+  ): Promise<DaemonSystemOutput<M>> {
+    const { input, output } = DaemonSystemMethods[method];
+    const timeoutMs = method === "importer.helm_v1" || method === "learner.run" ? 120_000 : undefined;
+    return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
+  }
+
+  private async requestRpc(method: string, params: unknown, signal?: AbortSignal, timeoutMs = 6500): Promise<unknown> {
     const id = newId("command");
-    const payload = { id, method, params: parseRpcParams(method, params) };
+    const payload = { id, method, params };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort();
     signal?.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => controller.abort(new Error("Daemon request timed out.")), 6500);
+    const timer = setTimeout(() => controller.abort(new Error("Daemon request timed out.")), timeoutMs);
     let response: Response;
     let raw: unknown;
     try {
       response = await this.request(`${this.origin}/api/rpc`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(this.token && { authorization: `Bearer ${this.token}` }),
+        },
         body: JSON.stringify(payload),
         signal: controller.signal,
+        redirect: "error",
       });
       raw = await response.json();
     } finally {
@@ -91,7 +113,7 @@ export class HelmClient implements HelmTransport {
       const { code, message, data } = envelope.data.error;
       throw new HelmRpcError(code, message, data);
     }
-    return RpcMethods[method].output.parse(envelope.data.result) as RpcOutput<M>;
+    return envelope.data.result;
   }
 
   async health(signal?: AbortSignal) {
@@ -124,6 +146,7 @@ export class HelmClient implements HelmTransport {
     if (!callbacks) return;
     const url = new URL("/ws/events", this.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    if (this.token) url.searchParams.set("token", this.token);
 
     const retry = () => {
       callbacks.offline();

@@ -5,6 +5,7 @@ import {
   type BoundaryProposal,
   type BoundaryProposalStatus,
   type EventRoutingRule,
+  type HelmStreamEvent,
   type MemoryFact,
   type MemoryFactType,
   type MemoryScope,
@@ -340,6 +341,8 @@ export function validateReadOnlySql(sql: string, allowlist: ReadonlySet<string> 
 
 const DAY_MS = 86_400_000;
 
+type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` }>;
+
 export class MemoryEngine {
   private hooks?: ProposalHooks;
   private readonly weights: { fts: number; vector: number; recency: number };
@@ -352,6 +355,7 @@ export class MemoryEngine {
     private readonly clock: Clock,
     readonly embedder: Embedder,
     opts: MemoryEngineOptions = {},
+    private readonly emit?: (event: MemoryStreamEvent) => void,
   ) {
     this.weights = opts.weights ?? { fts: 0.45, vector: 0.45, recency: 0.1 };
     this.halfLifeDays = opts.recencyHalfLifeDays ?? 30;
@@ -507,6 +511,12 @@ export class MemoryEngine {
    * successor is inserted, preserving full history.
    */
   upsertFact(input: UpsertFactInput): UpsertFactResult {
+    const result = this.db.tx(() => this.writeFact(input));
+    if (result.created) this.emit?.({ type: "memory.fact.added", fact: result.fact });
+    return result;
+  }
+
+  private writeFact(input: UpsertFactInput): UpsertFactResult {
     const entity = input.entity.trim();
     const predicate = input.predicate.trim();
     if (!entity || !predicate) throw badRequest("entity and predicate are required");
@@ -514,54 +524,52 @@ export class MemoryEngine {
     if (confidence < 0 || confidence > 1) throw badRequest("confidence must be within [0, 1]");
     const scope = input.scopeRoleId ?? null;
 
-    return this.db.tx(() => {
-      const now = this.now();
-      const current = this.db.get<FactRow>(
-        `SELECT * FROM memory_facts
-         WHERE entity = ? AND predicate = ? AND scope_role_id IS ? AND superseded_by IS NULL
-           AND (valid_until IS NULL OR valid_until > ?) ${input.multiValued ? "AND object = ?" : ""}
-         ORDER BY valid_from DESC LIMIT 1`,
-        ...([entity, predicate, scope, now, ...(input.multiValued ? [input.object] : [])] as SqlParam[]),
-      );
+    const now = this.now();
+    const current = this.db.get<FactRow>(
+      `SELECT * FROM memory_facts
+       WHERE entity = ? AND predicate = ? AND scope_role_id IS ? AND superseded_by IS NULL
+         AND (valid_until IS NULL OR valid_until > ?) ${input.multiValued ? "AND object = ?" : ""}
+       ORDER BY valid_from DESC LIMIT 1`,
+      ...([entity, predicate, scope, now, ...(input.multiValued ? [input.object] : [])] as SqlParam[]),
+    );
 
-      if (current && current.object === input.object) {
-        // Same value: merge provenance, keep the stronger confidence. No new version.
-        const prov = [...new Set([...parseJson<string[]>(current.provenance_json, []), ...(input.provenanceMessageIds ?? [])])];
-        const nextConfidence = Math.max(current.confidence, confidence);
-        if (prov.length !== parseJson<string[]>(current.provenance_json, []).length || nextConfidence !== current.confidence) {
-          this.oplog.commit("memory_facts", current.id, "patch", {
-            provenance_json: toJson(prov),
-            confidence: nextConfidence,
-          });
-        }
-        return { fact: this.getFact(current.id) as MemoryFact, created: false };
+    if (current && current.object === input.object) {
+      // Same value: merge provenance, keep the stronger confidence. No new version.
+      const prov = [...new Set([...parseJson<string[]>(current.provenance_json, []), ...(input.provenanceMessageIds ?? [])])];
+      const nextConfidence = Math.max(current.confidence, confidence);
+      if (prov.length !== parseJson<string[]>(current.provenance_json, []).length || nextConfidence !== current.confidence) {
+        this.oplog.commit("memory_facts", current.id, "patch", {
+          provenance_json: toJson(prov),
+          confidence: nextConfidence,
+        });
       }
+      return { fact: this.getFact(current.id) as MemoryFact, created: false };
+    }
 
-      const id = newId("memory");
-      const validFrom = input.validFrom ?? now;
-      this.oplog.commit("memory_facts", id, "upsert", {
-        id,
-        entity,
-        predicate,
-        object: input.object,
-        fact_type: input.factType ?? "entity",
-        scope_role_id: scope,
-        confidence,
-        provenance_json: toJson(input.provenanceMessageIds ?? []),
-        valid_from: validFrom,
-        valid_until: null,
-        ingested_at: now,
-        superseded_by: null,
-      });
-
-      let superseded: MemoryFact | undefined;
-      if (current) {
-        const validUntil = validFrom >= current.valid_from ? validFrom : current.valid_from;
-        this.oplog.commit("memory_facts", current.id, "patch", { valid_until: validUntil, superseded_by: id });
-        superseded = this.getFact(current.id);
-      }
-      return compact({ fact: this.getFact(id) as MemoryFact, superseded, created: true });
+    const id = newId("memory");
+    const validFrom = input.validFrom ?? now;
+    this.oplog.commit("memory_facts", id, "upsert", {
+      id,
+      entity,
+      predicate,
+      object: input.object,
+      fact_type: input.factType ?? "entity",
+      scope_role_id: scope,
+      confidence,
+      provenance_json: toJson(input.provenanceMessageIds ?? []),
+      valid_from: validFrom,
+      valid_until: null,
+      ingested_at: now,
+      superseded_by: null,
     });
+
+    let superseded: MemoryFact | undefined;
+    if (current) {
+      const validUntil = validFrom >= current.valid_from ? validFrom : current.valid_from;
+      this.oplog.commit("memory_facts", current.id, "patch", { valid_until: validUntil, superseded_by: id });
+      superseded = this.getFact(current.id);
+    }
+    return compact({ fact: this.getFact(id) as MemoryFact, superseded, created: true });
   }
 
   /** End a fact's validity without a successor (it stopped being true). */
@@ -667,9 +675,9 @@ export class MemoryEngine {
     updatedBy?: string;
   }): WorkingMemoryBlock {
     const scopeId = input.scope === "global" ? "global" : input.scopeId;
-    return this.db.tx(() => {
+    const { block, created } = this.db.tx(() => {
       const existing = this.getWorkingBlock({ scope: input.scope, scopeId, label: input.label });
-      if (existing) return existing;
+      if (existing) return { block: existing, created: false };
       const id = newId("block");
       this.oplog.commit("working_memory_blocks", id, "upsert", {
         id,
@@ -681,8 +689,10 @@ export class MemoryEngine {
         updated_by: input.updatedBy ?? "system",
         updated_at: this.now(),
       });
-      return this.getWorkingBlock(id) as WorkingMemoryBlock;
+      return { block: this.getWorkingBlock(id) as WorkingMemoryBlock, created: true };
     });
+    if (created) this.emit?.({ type: "memory.block.updated", block });
+    return block;
   }
 
   getWorkingBlock(key: string | { scope: MemoryScope; scopeId: string; label: string }): WorkingMemoryBlock | undefined {
@@ -722,7 +732,7 @@ export class MemoryEngine {
   updateWorkingBlock(input: { id: string; content: string; expectedVersion: number; updatedBy?: string }): {
     block: WorkingMemoryBlock;
   } {
-    return this.db.tx(() => {
+    const result = this.db.tx(() => {
       const current = this.getWorkingBlock(input.id);
       if (!current) throw notFound("block", input.id);
       if (current.version !== input.expectedVersion) {
@@ -738,6 +748,8 @@ export class MemoryEngine {
       });
       return { block: this.getWorkingBlock(input.id) as WorkingMemoryBlock };
     });
+    this.emit?.({ type: "memory.block.updated", block: result.block });
+    return result;
   }
 
   /**
@@ -781,7 +793,9 @@ export class MemoryEngine {
       resolved_at: null,
       resolved_by: null,
     });
-    return this.getBoundaryProposal(id) as BoundaryProposal;
+    const proposal = this.getBoundaryProposal(id) as BoundaryProposal;
+    this.emit?.({ type: "memory.proposal.created", proposal });
+    return proposal;
   }
 
   getBoundaryProposal(id: string): BoundaryProposal | undefined {
@@ -812,7 +826,8 @@ export class MemoryEngine {
 
   /** Approve (materializing its effect atomically) or reject a pending proposal. */
   resolveBoundaryProposal(input: { id: string; approve: boolean; resolvedBy?: string }): ResolveProposalResult {
-    return this.db.tx(() => {
+    let addedFact: MemoryFact | undefined;
+    const result = this.db.tx(() => {
       const row = this.db.get<ProposalRow>("SELECT * FROM boundary_proposals WHERE id = ?", input.id);
       if (!row) throw notFound("proposal", input.id);
       if (row.status !== "pending") throw conflict(`proposal already ${row.status}`);
@@ -821,7 +836,9 @@ export class MemoryEngine {
 
       if (input.approve) {
         const spec = parseJson<ProposalMaterialization | null>(row.materialize_json, null);
-        materialized = this.materialize(spec, row, resolvedBy);
+        const effect = this.materialize(spec, row, resolvedBy);
+        materialized = effect.materialized;
+        addedFact = effect.addedFact;
       }
       this.oplog.commit("boundary_proposals", row.id, "patch", {
         status: input.approve ? "approved" : "rejected",
@@ -831,26 +848,28 @@ export class MemoryEngine {
       });
       return compact({ proposal: this.getBoundaryProposal(row.id) as BoundaryProposal, materialized });
     });
+    if (addedFact) this.emit?.({ type: "memory.fact.added", fact: addedFact });
+    return result;
   }
 
   private materialize(
     spec: ProposalMaterialization | null,
     row: ProposalRow,
     resolvedBy: string,
-  ): NonNullable<ResolveProposalResult["materialized"]> {
+  ): { materialized: NonNullable<ResolveProposalResult["materialized"]>; addedFact?: MemoryFact } {
     const needHooks = (): ProposalHooks => {
       if (!this.hooks) throw new HelmError("internal", "proposal hooks not configured");
       return this.hooks;
     };
     if (!spec) {
-      const { fact } = this.upsertFact({
+      const { fact, created } = this.writeFact({
         entity: "boundary",
         predicate: row.title,
         object: row.proposed_rule,
         factType: "rule",
         provenanceMessageIds: parseJson<MessageId[]>(row.evidence_json, []),
       });
-      return { kind: "fact", entityId: fact.id };
+      return { materialized: { kind: "fact", entityId: fact.id }, addedFact: created ? fact : undefined };
     }
     switch (spec.kind) {
       case "allowance": {
@@ -858,22 +877,22 @@ export class MemoryEngine {
           { ...spec.allowance, note: spec.allowance.note ?? `boundary proposal ${row.id}: ${row.title}` },
           resolvedBy,
         );
-        return { kind: "allowance", entityId: a.id };
+        return { materialized: { kind: "allowance", entityId: a.id } };
       }
       case "policy_rule":
         needHooks().addPolicyRule(spec.roleId, spec.rule);
-        return { kind: "policy_rule", entityId: spec.roleId };
+        return { materialized: { kind: "policy_rule", entityId: spec.roleId } };
       case "routing_rule": {
         const r = needHooks().upsertRoutingRule(spec.rule);
-        return { kind: "routing_rule", entityId: r.id };
+        return { materialized: { kind: "routing_rule", entityId: r.id } };
       }
       case "fact": {
-        const { fact } = this.upsertFact({
+        const { fact, created } = this.writeFact({
           ...spec.fact,
           factType: spec.fact.factType ?? "rule",
           provenanceMessageIds: parseJson<MessageId[]>(row.evidence_json, []),
         });
-        return { kind: "fact", entityId: fact.id };
+        return { materialized: { kind: "fact", entityId: fact.id }, addedFact: created ? fact : undefined };
       }
     }
   }

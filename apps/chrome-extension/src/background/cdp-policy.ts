@@ -42,7 +42,8 @@ export function assertDelegatedTab(
     throw new Error("Tab has no active delegation");
   }
   if (paused) throw new Error("Human takeover is active");
-  webUrl(tab.pendingUrl ?? tab.url ?? "");
+  if (tab.url) webUrl(tab.url);
+  if (tab.pendingUrl || !tab.url) webUrl(tab.pendingUrl ?? "");
 }
 
 export function assertCdpMethod(method: string, params: Record<string, unknown> = {}): asserts method is CdpMethod {

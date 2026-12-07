@@ -137,7 +137,7 @@ export class HelmCore {
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles, opts.modelPricing);
     this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
-    this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory);
+    this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory, (event) => this.emit(event));
     this.policy = new PolicyEngine(this.db, this.oplog, this.clock, (id) => this.roles.get(id));
     this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
     this.events = new EventRepository(ctx, {
@@ -331,18 +331,23 @@ export class HelmCore {
     const thread = this.threads.require(threadId);
     const message = this.threads.reply(threadId, input);
     if (this.autoEpisodes) {
-      this.memory.recordEpisode({
-        kind: "message",
-        content: message.content,
-        actor: message.authorName || message.authorId,
-        roleId: thread.roleId,
-        taskId: thread.taskId,
-        threadId,
-        metadata: { messageId: message.id, authorType: message.authorType },
-        occurredAt: message.createdAt,
-      });
+      try {
+        this.memory.recordEpisode({
+          kind: "message",
+          content: message.content,
+          actor: message.authorName || message.authorId,
+          roleId: thread.roleId,
+          taskId: thread.taskId,
+          threadId,
+          metadata: { messageId: message.id, authorType: message.authorType },
+          occurredAt: message.createdAt,
+        });
+      } catch {
+        // Episodic indexing is best-effort after the message is committed.
+      }
     }
     this.emit({ type: "message.created", message });
+    this.emit({ type: "thread.updated", thread: this.threads.require(threadId) });
     return message;
   }
 
