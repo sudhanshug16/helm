@@ -56,6 +56,9 @@ export class LlmRouter {
   }
 
   async complete(req: LlmRequest): Promise<LlmResult> {
+    if (req.config.provider === "acp" && !this.providers.has("acp")) {
+      throw new LlmError("acp roles run through the ACP runner (local agent harness), not the direct LLM router", undefined, "acp");
+    }
     const provider = this.providers.get(req.config.provider);
     if (!provider) throw new LlmError(`no provider registered for ${req.config.provider}`);
     let apiKey: string | undefined;

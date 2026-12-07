@@ -9,6 +9,7 @@ export * from "./common";
 export * from "./ids";
 export * from "./work-graph";
 export * from "./policy";
+export * from "./acp";
 export * from "./agents";
 export * from "./memory";
 export * from "./events";

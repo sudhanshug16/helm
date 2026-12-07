@@ -1,64 +1,14 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowUpRight, GitBranch, MessageCircle, PanelRightClose, PanelRightOpen, Plus } from "lucide-react";
-import {
-  AgentKind, DEFAULT_RISK_VERDICTS, ModelProvider, ReasoningEffort, TaskDomain,
-  type AgentRole, type AgentRoleTemplate, type Thread, type ThreadMessage,
-} from "@helm/protocol";
+import { Archive, ArrowUpRight, GitBranch, MessageCircle, PanelRightClose, PanelRightOpen, Pencil, Plus } from "lucide-react";
+import { type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
+import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
 import { Badge, Composer, Empty, Modal, PageHeading, RoleAvatar, useAction } from "../components/ui";
-import { age, domains, textLabel } from "../lib/presentation";
+import { age, textLabel } from "../lib/presentation";
 import { applyEvent, upsert, useHelmStore } from "../store/useHelmStore";
 
-function NewAgent({ close, onCreate }: { close: () => void; onCreate: (role: AgentRole) => void }) {
-  const [provider, setProvider] = useState<ModelProvider>("anthropic");
-  const action = useAction();
-  const call = useHelmStore((state) => state.call);
-  return <Modal title="New agent" onClose={close}>
-    <form className="modal-form" onSubmit={(e) => {
-      e.preventDefault();
-      const form = new FormData(e.currentTarget);
-      const get = (field: string) => String(form.get(field) ?? "").trim();
-      const role: AgentRoleTemplate = {
-        name: get("name"), slug: get("slug"), description: get("description"),
-        kind: AgentKind.parse(get("kind")), defaultDomain: TaskDomain.parse(get("domain")), systemInstructions: get("instructions"),
-        modelConfig: {
-          provider, model: get("model"), baseUrl: get("baseUrl") || undefined,
-          effort: get("effort") ? ReasoningEffort.parse(get("effort")) : undefined, apiKeyEnvOrRef: get("credential") || undefined,
-        },
-        policyProfile: { name: get("slug"), defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
-        allowedTools: [], allowedMcpServers: [], autoArchiveSideChats: true, isDefaultPack: false,
-      };
-      void action.run(async () => {
-        const result = await call("agents.upsert", { role });
-        useHelmStore.setState((state) => ({ roles: upsert(state.roles, result.role) }));
-        onCreate(result.role);
-        close();
-        const { items } = await call("threads.list", { roleId: result.role.id, limit: 100 });
-        useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
-      });
-    }}>
-      <div className="form-grid">
-        <label>Name<input name="name" autoFocus required placeholder="Research" /></label>
-        <label>Handle<input name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" placeholder="research" /></label>
-        <label>Lifecycle<select name="kind">{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
-        <label>Domain<select name="domain" defaultValue="hybrid">{TaskDomain.options.map((value) => <option key={value} value={value}>{domains[value]}</option>)}</select></label>
-        <label>Provider<select value={provider} onChange={(e) => setProvider(ModelProvider.parse(e.target.value))}>
-          {ModelProvider.options.map((item) => <option key={item} value={item}>{({ anthropic: "Anthropic", openai: "OpenAI", gemini: "Gemini", openrouter: "OpenRouter", "openai-compatible": "OpenAI-compatible" })[item]}</option>)}
-        </select></label>
-        <label>Model<input name="model" required placeholder="Model identifier" /></label>
-        <label>Base URL<input name="baseUrl" type="url" placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
-        <label>Reasoning effort<select name="effort"><option value="">Provider default</option>{ReasoningEffort.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-        <label>Credential reference<input name="credential" placeholder="env:API_KEY" /></label>
-        <label>Description<input name="description" placeholder="What this agent owns" /></label>
-      </div>
-      <label>Instructions<textarea name="instructions" rows={3} required placeholder="Describe the agent’s role and responsibilities." /></label>
-      <button className="btn primary" disabled={action.busy}>Create agent</button>
-    </form>
-  </Modal>;
-}
-
-function ActiveChat({ role, thread, showSide, toggleSide, onFork }: {
-  role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
+function ActiveChat({ role, thread, showSide, toggleSide, onFork, onEdit }: {
+  role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>; onEdit: () => void;
 }) {
   const { call, messageId } = useHelmStore();
   useThreadRead(thread?.id);
@@ -66,8 +16,10 @@ function ActiveChat({ role, thread, showSide, toggleSide, onFork }: {
     <header className="chat-heading">
       <RoleAvatar slug={role?.slug} size={20} /><div><h2>{thread?.title || role?.name || "Agent chat"}</h2>
         <p>{thread?.kind === "role_main" ? "Role main thread" : thread?.kind === "task_thread" ? "Task thread" : "Side chat"}
-          {role ? ` · ${role.modelConfig.model}` : ""}</p></div>
+          {role ? ` · ${modelSummary(role.modelConfig)}` : ""}</p></div>
+      {role?.modelConfig.provider === "acp" && <Badge tone="blue">ACP</Badge>}
       {thread?.status === "archived" && <Badge>Archived</Badge>}
+      {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={17} /></button>}
       <button className="icon-btn" onClick={toggleSide} title="Side chats" aria-label="Toggle side chats" aria-expanded={showSide}>
         {showSide ? <PanelRightClose size={19} /> : <PanelRightOpen size={19} />}
       </button>
@@ -90,6 +42,7 @@ export function AgentsView() {
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
   const [modal, setModal] = useState(false);
+  const [editing, setEditing] = useState<AgentRole>();
   const [newChat, setNewChat] = useState(false);
   const action = useAction();
 
@@ -131,7 +84,7 @@ export function AgentsView() {
         {!roles.length && <p className="muted pad">No agent roles.</p>}
       </aside>
       <ActiveChat key={session} role={role} thread={current} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
-        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)} />
+        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)} onEdit={() => setEditing(role)} />
       {showSide && <aside className="surface side-chats"><header>
         <div><h2>Side chats</h2>{unread > 0 && <Badge tone="accent">{unread}</Badge>}</div>
         <button className="icon-btn" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={17} /></button>
@@ -155,7 +108,8 @@ export function AgentsView() {
         {!side.length && <p className="muted pad">No side chats for this role.</p>}
       </aside>}
     </div>
-    {modal && <NewAgent close={() => setModal(false)} onCreate={(item) => { setRoleId(item.id); select(undefined); }} />}
+    {modal && <AgentForm close={() => setModal(false)} onSaved={(item) => { setRoleId(item.id); select(undefined); }} />}
+    {editing && <AgentForm role={editing} close={() => setEditing(undefined)} />}
     {newChat && <Modal title="New side chat" onClose={() => setNewChat(false)}>
       <form className="modal-form" onSubmit={(e) => {
         e.preventDefault();

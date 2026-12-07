@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, Braces, Database, HardDrive, Plus, SlidersHorizontal, Terminal } from "lucide-react";
-import { McpServerConfig, type DaemonSystemInput, type DaemonSystemOutput } from "@helm/protocol";
+import { ArrowDownToLine, Bot, Braces, Database, HardDrive, Plus, RefreshCw, SlidersHorizontal, Terminal } from "lucide-react";
+import { ACP_PRESETS, McpServerConfig, type DaemonSystemInput, type DaemonSystemOutput } from "@helm/protocol";
+import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { Badge, Empty, Modal, useAction } from "../components/ui";
 import { demoToolInventory } from "../lib/demo-data";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
@@ -50,6 +51,35 @@ function ImportDialog({ close }: { close: () => void }) {
       <button className="btn primary" disabled={action.busy}><ArrowDownToLine size={15} /> {action.busy ? "Importing…" : "Import workspace"}</button>
     </form>}
   </Modal>;
+}
+
+/** Local ACP agent harnesses detected on the pod (`acp.discover`). */
+function AcpHarnesses() {
+  const mode = useHelmStore((state) => state.mode);
+  const { agents, error, refresh } = useAcpHarnesses();
+  const rescan = useAction();
+  const demo = mode === "demo";
+  const ready = agents?.filter((agent) => agent.available).length ?? 0;
+  return <section className="surface table-panel"><header><h2><Bot size={17} /> Detected ACP harnesses</h2>
+    {demo && <Badge>Demo inventory</Badge>}
+    {agents && <Badge tone={ready ? "green" : "quiet"}>{ready} ready</Badge>}
+    {mode === "live" && <button className="btn" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
+      <RefreshCw size={15} /> {rescan.busy ? "Scanning…" : "Rescan"}</button>}
+  </header>
+    <div className="integration-items">
+      {demo && Object.entries(ACP_PRESETS).map(([id, spec]) => <div key={id}><Bot size={15} /><strong>{spec.label}</strong>
+        <span><code>{[spec.command, ...spec.args].join(" ")}</code></span></div>)}
+      {agents?.map((agent) => {
+        const status = harnessStatus(agent);
+        return <div key={agent.preset} title={agent.note ?? agent.path ?? agent.command}><Bot size={15} /><strong>{agent.label}</strong>
+          <span className="inline-gap"><code>{agent.available ? [agent.source === "npx" ? "npx" : agent.command.split("/").pop(), ...agent.args].join(" ") : agent.note}</code>
+            <Badge tone={status.tone}>{status.text}</Badge></span></div>;
+      })}
+    </div>
+    {mode === "live" && !agents && !error && <Empty>Scanning for ACP harnesses…</Empty>}
+    {error && <Empty>ACP discovery · {error}</Empty>}
+    {agents && !ready && <Empty>No ACP harnesses found. Install one (e.g. <code>opencode</code>, <code>gemini</code>, or Node.js for <code>npx</code> adapters) and rescan.</Empty>}
+  </section>;
 }
 
 export function SystemIntegrations() {
@@ -111,6 +141,7 @@ export function SystemIntegrations() {
         </div>
       </section>
     </div>
+    <AcpHarnesses />
     <section className="surface table-panel"><header><h2><SlidersHorizontal size={17} /> Boundary Learner</h2>
       <button className="btn" disabled={!live || learner.busy} onClick={() => void learner.run(async () => {
         const { proposals } = await callSystem("learner.run", {});

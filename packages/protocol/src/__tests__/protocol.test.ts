@@ -132,6 +132,12 @@ describe("agents", () => {
     expect(ModelConfig.safeParse({ provider: "anthropic", model: "m", apiKeyEnvOrRef: "sk-raw-key" }).success).toBe(false);
     expect(ModelConfig.safeParse({ provider: "openai-compatible", model: "m" }).success).toBe(false);
     expect(ModelConfig.safeParse({ provider: "openai-compatible", model: "m", baseUrl: "http://localhost:11434/v1" }).success).toBe(true);
+    // ACP harnesses bring their own login: no apiKeyEnvOrRef, but a command or a known preset.
+    expect(ModelConfig.safeParse({ provider: "acp", model: "default" }).success).toBe(false);
+    expect(ModelConfig.safeParse({ provider: "acp", model: "default", acpPreset: "custom" }).success).toBe(false);
+    expect(ModelConfig.safeParse({ provider: "acp", model: "default", acpPreset: "opencode" }).success).toBe(true);
+    expect(ModelConfig.safeParse({ provider: "acp", model: "default", acpCommand: "/opt/bin/codex-acp", acpArgs: [], acpCwd: "/tmp" }).success).toBe(true);
+    expect(ModelConfig.safeParse({ provider: "acp", model: "default", acpPreset: "nope" }).success).toBe(false);
   });
 
   test("thread invariants", () => {

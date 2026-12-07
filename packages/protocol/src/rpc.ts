@@ -23,6 +23,7 @@ import {
   ThreadMessage,
   ThreadStatus,
 } from "./agents";
+import { AcpAgentInfo } from "./acp";
 import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent } from "./events";
 import {
   BoundaryProposal,
@@ -115,6 +116,8 @@ export const DaemonSystemMethods = {
     z.object({ report: ImportReport }),
     "Import a Helm v1 export from JSON or a daemon-local SQLite path.",
   ),
+  "acp.discover": method(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
+    z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
   "learner.run": method(z.object({ since: z.string().optional() }).default({}),
     z.object({ proposals: z.array(BoundaryProposal) }), "Run the boundary learner now."),
 };
