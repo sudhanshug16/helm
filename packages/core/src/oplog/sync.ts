@@ -2,9 +2,11 @@ import {
   decodeHlc,
   encodeHlc,
   GENESIS_HASH,
+  isTerminalRunStatus,
   newId,
   OpLogEntry,
   tickHlc,
+  type AgentRunStatus,
   type Hlc,
   type HlcParts,
   type OpKind,
@@ -31,6 +33,7 @@ export const SYNCED_TABLES = {
   agent_runs: "id",
   decisions: "id",
   allowances: "id",
+  allowance_uses: "id",
   memory_episodes: "id",
   memory_facts: "id",
   working_memory_blocks: "id",
@@ -40,6 +43,11 @@ export const SYNCED_TABLES = {
   projects: "id",
 } as const;
 export type SyncedTable = keyof typeof SYNCED_TABLES;
+
+type BeforeProjection = (table: SyncedTable, entityId: string) => void;
+
+const runStatusRank = (status: FieldValue | undefined): number =>
+  status === "cancelled" ? 2 : isTerminalRunStatus(status as AgentRunStatus) ? 1 : 0;
 
 /** Column values carried in op payloads: SQLite scalars only (JSON columns are pre-serialized text). */
 export type FieldValue = string | number | null;
@@ -217,7 +225,7 @@ export class OpLogEngine {
    * before anything is applied; the local HLC is merged with every accepted
    * op. Rejected ops are reported, never partially applied.
    */
-  applyRemoteOps(ops: readonly unknown[]): ApplyResult {
+  applyRemoteOps(ops: readonly unknown[], beforeProjection?: BeforeProjection): ApplyResult {
     const result: ApplyResult = { applied: 0, duplicates: 0, rejected: [] };
     const parsed: OpLogEntry[] = [];
     for (const raw of ops) {
@@ -259,11 +267,12 @@ export class OpLogEngine {
         }
         this.hlcState = this.tick(decodeHlc(op.hlc));
         this.insertOp(op);
+        beforeProjection?.((op.payload as unknown as OpPayload).table, op.entityId);
         this.materialize(op);
         result.applied++;
         this.emit(op, "remote");
       }
-      if (result.applied > 0) this.reprojectPending();
+      if (result.applied > 0) this.reprojectPending(beforeProjection);
     });
     return result;
   }
@@ -324,10 +333,16 @@ export class OpLogEngine {
     if (op.kind === "delete") {
       if (!deletedHlc || op.hlc > deletedHlc) deletedHlc = op.hlc;
     } else {
+      const statusRank = table === "agent_runs" && typeof payload.fields.status === "string"
+        ? runStatusRank(payload.fields.status) - runStatusRank(doc.status)
+        : 0;
       for (const [field, value] of Object.entries(payload.fields)) {
         if (field === pk) continue;
+        // A remote cancellation can predate this pod's latest live update.
+        const statusField = field === "status" || (field === "finished_at" && value !== null);
         const prev = clocks[field];
-        if (!prev || op.hlc > prev) {
+        if (statusField && statusRank < 0) continue;
+        if ((statusField && statusRank > 0) || !prev || op.hlc > prev) {
           doc[field] = value;
           clocks[field] = op.hlc;
         }
@@ -366,6 +381,12 @@ export class OpLogEngine {
         this.db.run(`DELETE FROM ${table} WHERE ${pk} = ?`, pkValue(table, entityId));
         return true;
       }
+      if (table === "agent_runs") {
+        // Run and dependency ops can arrive through different pod chains.
+        if (!this.db.get("SELECT 1 FROM agent_roles WHERE id = ?", doc.agent_id ?? null) ||
+            !this.db.get("SELECT 1 FROM threads WHERE id = ?", doc.thread_id ?? null) ||
+            (doc.task_id && !this.db.get("SELECT 1 FROM tasks WHERE id = ?", doc.task_id))) return false;
+      }
       const known = this.columnsOf(table);
       const cols = Object.keys(doc).filter((c) => known.has(c));
       const values = cols.map((c) => doc[c] ?? null);
@@ -382,13 +403,14 @@ export class OpLogEngine {
   }
 
   /** Retry projections that failed because a dependency had not arrived yet. */
-  private reprojectPending(): void {
+  private reprojectPending(beforeProjection?: BeforeProjection): void {
     for (let pass = 0; pass < 8; pass++) {
       const pending = this.db.all<StateRow>("SELECT * FROM sync_entity_state WHERE projected = 0");
       if (pending.length === 0) return;
       let progress = false;
       for (const s of pending) {
         if (!isSyncedTable(s.tbl)) continue;
+        beforeProjection?.(s.tbl, s.entity_id);
         const ok = this.project(s.tbl, s.entity_id, JSON.parse(s.doc_json), JSON.parse(s.clocks_json), s.deleted_hlc);
         if (ok) {
           this.db.run("UPDATE sync_entity_state SET projected = 1 WHERE entity_id = ?", s.entity_id);

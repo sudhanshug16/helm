@@ -91,6 +91,15 @@ const ruleFromRow = (r: RuleRow): EventRoutingRule => ({
   priority: r.priority,
 });
 
+const SELECT_CONNECTOR = `SELECT c.id, c.kind, c.name, c.enabled, c.config_json, c.last_event_at,
+  CASE WHEN c.enabled = 0 THEN 'disabled'
+       WHEN l.status IS NOT NULL THEN l.status
+       WHEN c.kind IN ('slack', 'github') THEN 'disconnected'
+       ELSE c.status END AS status,
+  CASE WHEN l.status IS NOT NULL THEN l.status_message
+       WHEN c.kind NOT IN ('slack', 'github') THEN c.status_message END AS status_message
+  FROM connectors AS c LEFT JOIN local_connector_status AS l ON l.connector_id = c.id`;
+
 const connectorFromRow = (r: ConnectorRow): ConnectorConfig =>
   compact({
     id: r.id as ConnectorId,
@@ -299,14 +308,26 @@ export class EventRepository {
   listConnectors(): { connectors: ConnectorConfig[] } {
     return {
       connectors: this.ctx.db
-        .all<ConnectorRow>("SELECT * FROM connectors WHERE deleted_at IS NULL ORDER BY kind, name, id")
+        .all<ConnectorRow>(`${SELECT_CONNECTOR} WHERE c.deleted_at IS NULL ORDER BY c.kind, c.name, c.id`)
         .map(connectorFromRow),
     };
   }
 
   getConnector(id: string): ConnectorConfig | undefined {
-    const r = this.ctx.db.get<ConnectorRow>("SELECT * FROM connectors WHERE id = ? AND deleted_at IS NULL", id);
+    const r = this.ctx.db.get<ConnectorRow>(`${SELECT_CONNECTOR} WHERE c.id = ? AND c.deleted_at IS NULL`, id);
     return r ? connectorFromRow(r) : undefined;
+  }
+
+  getConnectorByKind(kind: ConnectorKind, preferredName: string): ConnectorConfig | undefined {
+    const row = this.ctx.db.get<ConnectorRow>(
+      `${SELECT_CONNECTOR} WHERE c.kind = ? AND c.deleted_at IS NULL
+       ORDER BY (c.name = ?) DESC, c.name, c.id LIMIT 1`, kind, preferredName,
+    );
+    return row ? connectorFromRow(row) : undefined;
+  }
+
+  hasConnectorKind(kind: ConnectorKind): boolean {
+    return !!this.ctx.db.get("SELECT 1 FROM connectors WHERE kind = ? LIMIT 1", kind);
   }
 
   /** `connectors.upsert`. Rejects inline secrets in config. */
@@ -336,7 +357,11 @@ export class EventRepository {
 
   setConnectorStatus(id: string, status: ConnectorStatus, statusMessage?: string): ConnectorConfig {
     if (!this.getConnector(id)) throw notFound("connector", id);
-    this.ctx.oplog.commit("connectors", id, "patch", { status, status_message: statusMessage ?? null });
+    this.ctx.db.run(
+      `INSERT INTO local_connector_status (connector_id, status, status_message) VALUES (?, ?, ?)
+       ON CONFLICT(connector_id) DO UPDATE SET status = excluded.status, status_message = excluded.status_message`,
+      id, status, statusMessage ?? null,
+    );
     return this.getConnector(id) as ConnectorConfig;
   }
 

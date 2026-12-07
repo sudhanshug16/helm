@@ -105,7 +105,7 @@ describe("migration v1 → v2", () => {
     // Re-opening is idempotent.
     migrated.close();
     const again = core({ path });
-    expect(again.db.schemaVersion).toBe(2);
+    expect(again.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
     expect(again.getTask(task.id).task.projectId).toBe(p.id);
   });
 });

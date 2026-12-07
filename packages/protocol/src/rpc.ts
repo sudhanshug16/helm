@@ -12,6 +12,7 @@ import {
   PodId,
   ProjectId,
   ProposalId,
+  RuleId,
   RunId,
   TaskId,
   TaskKey,
@@ -19,7 +20,7 @@ import {
 } from "./ids";
 import {
   AgentRole,
-  AgentRoleTemplate,
+  AgentRoleUpsertInput,
   AgentRun,
   AgentRunStatus,
   Thread,
@@ -65,6 +66,15 @@ const method = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O, d
   input,
   output,
   description,
+});
+
+export const RunDispatchInput = z.object({
+  agent: z.string().optional(),
+  threadId: z.string().optional(),
+  taskId: z.string().optional(),
+  content: z.string().optional(),
+  title: z.string().optional(),
+  targetPodId: PodId.optional(),
 });
 
 export const McpServerConfig = z.object({
@@ -285,8 +295,8 @@ export const RpcMethods = {
       roleId: AgentId.optional(),
       query: z.string().optional(),
     }),
-    pageOut(Task),
-    "List tasks with optional filters.",
+    pageOut(Task).extend({ counts: z.record(TaskStatus, z.number().int().nonnegative()).optional() }),
+    "List tasks with optional filters and board-wide status counts.",
   ),
   "tasks.get": method(
     z.union([z.object({ id: TaskId }), z.object({ key: TaskKey })]),
@@ -328,6 +338,14 @@ export const RpcMethods = {
     pageOut(ThreadMessage),
     "Page through a thread's messages, newest first.",
   ),
+  "threads.message": method(
+    z.union([
+      z.object({ messageId: MessageId, threadId: ThreadId, taskId: TaskId.optional() }),
+      z.object({ messageId: MessageId, threadId: ThreadId.optional(), taskId: TaskId }),
+    ]),
+    z.object({ message: ThreadMessage }),
+    "Fetch one message by id within its thread or task.",
+  ),
   "threads.send": method(
     z.object({
       threadId: ThreadId,
@@ -335,6 +353,7 @@ export const RpcMethods = {
       attachments: z.array(Attachment).default([]),
       /** Wake the thread's agent after posting (default true). */
       wake: z.boolean().default(true),
+      targetPodId: PodId.optional(),
     }),
     z.object({ message: ThreadMessage, runId: RunId.optional() }),
     "Post a message to a thread and optionally start an agent run.",
@@ -345,7 +364,7 @@ export const RpcMethods = {
   /* agents & runs */
   "agents.list": method(Empty, z.object({ roles: z.array(AgentRole) }), "List agent roles."),
   "agents.upsert": method(
-    z.object({ id: AgentId.optional(), role: AgentRoleTemplate }),
+    AgentRoleUpsertInput,
     z.object({ role: AgentRole }),
     "Create or update an agent role.",
   ),
@@ -478,12 +497,14 @@ export const RpcMethods = {
     z.object({ rule: EventRoutingRule }),
     "Create or update a routing rule.",
   ),
+  "routing.rules.delete": method(z.object({ id: RuleId }), Ok, "Delete a routing rule."),
   "connectors.list": method(Empty, z.object({ connectors: z.array(ConnectorConfig) }), "List connectors."),
   "connectors.upsert": method(
     z.object({ connector: ConnectorConfig.partial({ id: true, status: true }) }),
     z.object({ connector: ConnectorConfig }),
     "Create or update a connector.",
   ),
+  "connectors.delete": method(z.object({ id: ConnectorId }), Ok, "Delete a connector."),
 
   /* mesh */
   "mesh.pods.list": method(Empty, z.object({ pods: z.array(PodNode) }), "List known pods."),

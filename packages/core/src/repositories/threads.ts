@@ -2,6 +2,7 @@ import {
   Attachment,
   newId,
   Thread as ThreadSchema,
+  ThreadId as ThreadIdSchema,
   type AgentId,
   type AuthorType,
   MessageId,
@@ -62,6 +63,7 @@ export interface TaskMessageRow {
   author_name: string;
   content: string;
   attachments_json: string;
+  tool_calls_json: string;
   run_id: string | null;
   source_ref: string | null;
   created_at: string;
@@ -107,6 +109,7 @@ export const taskMessageFromRow = (r: TaskMessageRow): TaskThreadMessage => ({
   authorName: r.author_name,
   content: r.content,
   attachments: parseJson<Attachment[]>(r.attachments_json, []),
+  toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
   createdAt: r.created_at,
 });
 
@@ -119,7 +122,7 @@ const taskMessageAsThreadMessage = (r: TaskMessageRow): ThreadMessage =>
     authorName: r.author_name,
     content: r.content,
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
-    toolCalls: [],
+    toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
     runId: opt(r.run_id) as RunId | undefined,
     createdAt: r.created_at,
   });
@@ -232,11 +235,16 @@ export class ThreadRepository {
     return this.listMessages(threadId, { limit: 100_000, order: "asc" }).items;
   }
 
-  getMessage(id: string): ThreadMessage | undefined {
+  getMessage(id: string, scope: { threadId?: string; taskId?: string } = {}): ThreadMessage | undefined {
     const r = this.ctx.db.get<ThreadMessageRow>("SELECT * FROM thread_messages WHERE id = ?", id);
-    if (r) return messageFromRow(r);
+    if (r) {
+      if (scope.threadId && r.thread_id !== scope.threadId) return undefined;
+      if (scope.taskId && this.get(r.thread_id)?.taskId !== scope.taskId) return undefined;
+      return messageFromRow(r);
+    }
     const t = this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id);
-    return t ? taskMessageAsThreadMessage(t) : undefined;
+    if (!t || (scope.threadId && t.thread_id !== scope.threadId) || (scope.taskId && t.task_id !== scope.taskId)) return undefined;
+    return taskMessageAsThreadMessage(t);
   }
 
   /* ------------------------------- writes -------------------------------- */
@@ -259,7 +267,7 @@ export class ThreadRepository {
   /** Valid AgentId sentinel for task threads created on a pod that has no agents yet. */
   private static readonly UNASSIGNED_TASK_ROLE_ID = "agt_00000000000000000000000000" as AgentId;
 
-  private insertThread(input: CreateThreadInput): Thread {
+  private insertThread(input: CreateThreadInput, id = newId("thread")): Thread {
     const kind = input.kind ?? "side_chat";
     const allowUnassigned = kind === "task_thread" && input.roleId === ThreadRepository.UNASSIGNED_TASK_ROLE_ID;
     const role = allowUnassigned ? undefined : this.roles.require(input.roleId);
@@ -269,7 +277,6 @@ export class ThreadRepository {
     }
     return this.ctx.db.tx(() => {
       if (input.parentThreadId) this.require(input.parentThreadId);
-      const id = newId("thread");
       const now = nowOf(this.ctx);
       const autoArchive =
         input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && Boolean(role?.autoArchiveSideChats));
@@ -333,13 +340,22 @@ export class ThreadRepository {
 
   /** The role's primary conversation, created on first use. */
   ensureRoleMainThread(roleId: string): Thread {
-    const existing = this.ctx.db.get<ThreadRow>(
-      "SELECT * FROM threads WHERE role_id = ? AND kind = 'role_main' ORDER BY created_at, id LIMIT 1",
-      roleId,
-    );
-    if (existing) return threadFromRow(existing);
-    const role = this.roles.require(roleId);
-    return this.create({ roleId, kind: "role_main", title: role.name });
+    return this.ensureRoleMainThreadWithResult(roleId).thread;
+  }
+
+  ensureRoleMainThreadWithResult(roleId: string): { thread: Thread; created: boolean } {
+    return this.ctx.db.tx(() => {
+      const existing = this.ctx.db.get<ThreadRow>(
+        "SELECT * FROM threads WHERE role_id = ? AND kind = 'role_main' ORDER BY created_at, id LIMIT 1",
+        roleId,
+      );
+      if (existing) return { thread: threadFromRow(existing), created: false };
+      const role = this.roles.require(roleId);
+      // Two pods repairing the same legacy role converge on one main thread.
+      const id = ThreadIdSchema.parse(`thr_${role.id.slice("agt_".length)}`);
+      const thread = this.insertThread({ roleId, kind: "role_main", title: role.name }, id);
+      return { thread, created: true };
+    });
   }
 
   /** `threads.send` (without the run): append a message; side effects on unread counts. */
@@ -391,6 +407,7 @@ export class ThreadRepository {
         author_name: input.authorName ?? "",
         content: input.content,
         attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
+        tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
         source_ref: input.sourceRef ?? null,
         created_at: at,

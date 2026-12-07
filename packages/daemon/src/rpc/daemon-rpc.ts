@@ -7,7 +7,7 @@ import {
   importMuseBundleFromDir,
   type RpcContext,
 } from "@helm/core";
-import { DaemonSystemMethods, RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
+import { DaemonSystemMethods, RpcMethods, RunDispatchInput, TaskStatus, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
@@ -43,13 +43,7 @@ export const DaemonMethods = {
     return d.updates.configChanged();
   }),
   "run.dispatch": m(
-    z.object({
-      agent: z.string().optional(),
-      threadId: z.string().optional(),
-      taskId: z.string().optional(),
-      content: z.string().optional(),
-      title: z.string().optional(),
-    }),
+    RunDispatchInput,
     "Start an agent run: post `content` to a thread (or the agent's main chat / a new task side chat) and wake it.",
     (p, d) => d.runtime.dispatch(p),
   ),
@@ -192,6 +186,7 @@ export const DaemonMethods = {
 
   "secrets.set": m(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), "Store a local secret (referenced as secret:<name>).", (p, d) => {
     d.secrets.set(p.name, p.value);
+    d.reloadConnectors();
     return { ref: `secret:${p.name}` };
   }),
   "secrets.list": m(Empty, "Names of local secrets (never values).", (_p, d) => ({ names: d.secrets.names() })),

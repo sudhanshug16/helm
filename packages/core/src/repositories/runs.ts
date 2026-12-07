@@ -70,6 +70,7 @@ export interface StartRunInput {
   taskId?: string;
   model?: string;
   triggerEventId?: string;
+  targetPodId?: PodId;
   /** `queued` (default) or `running` (stamps startedAt). */
   status?: "queued" | "running";
 }
@@ -126,7 +127,7 @@ export class RunRepository {
       agent_id: role.id,
       thread_id: input.threadId,
       task_id: input.taskId ?? null,
-      pod_id: this.ctx.podId,
+      pod_id: input.targetPodId ?? role.preferredPodId ?? this.ctx.podId,
       status,
       model: input.model ?? role.modelConfig.model,
       input_tokens: 0,

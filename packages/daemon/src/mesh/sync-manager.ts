@@ -1,4 +1,4 @@
-import { ANCHOR_LEASE, type HelmCore, type SyncCursor } from "@helm/core";
+import { ANCHOR_LEASE, receivedSyncProgress, type ApplyResult, type HelmCore, type SyncCursor } from "@helm/core";
 import {
   isSyncActive,
   PodCapabilities,
@@ -139,6 +139,7 @@ export class SyncManager implements BrowserPeerDirectory {
   private readonly tuning: SyncTuning;
   /** Last published progress per peer URL. */
   private readonly progress = new Map<string, PeerSyncProgress>();
+  private electedAnchor?: string;
 
   constructor(
     private readonly opts: {
@@ -156,6 +157,7 @@ export class SyncManager implements BrowserPeerDirectory {
       logger: Logger;
       fetch?: typeof fetch;
       onPodStatus?: (pod: PodNode) => void;
+      onAnchorChanged?: () => void;
       /** Persist a peer learned from an authenticated heartbeat. */
       onPeerLearned?: (peer: { url: string; podId: string; podName: string }) => void;
       /** Owner removed this peer: do not re-learn it from heartbeats. */
@@ -451,7 +453,7 @@ export class SyncManager implements BrowserPeerDirectory {
         this.reveal(run);
         p.phase = "applying";
         this.publish(run);
-        const r = core.applyRemoteOps(ops);
+        const r = core.applyRemoteOps(ops, { reportBulkProgress: false });
         p.pulledOps += ops.length;
         p.appliedOps += r.applied;
         p.phase = "pulling";
@@ -495,6 +497,7 @@ export class SyncManager implements BrowserPeerDirectory {
       // Errors from background ticks emit once (on the transition), not every tick.
       if (run.visible || !wasError) this.publish(run, true, true);
       else this.store(run);
+      this.publishReceivedOps(p.pulledOps, p.appliedOps);
       throw e;
     }
   }
@@ -722,9 +725,16 @@ export class SyncManager implements BrowserPeerDirectory {
     return { podId: this.opts.core.podId, ...page, cursor: this.opts.core.getSyncCursor() };
   }
 
-  importOps(ops: unknown[]): { applied: unknown; cursor: SyncCursor } {
-    const applied = this.opts.core.applyRemoteOps(ops);
+  importOps(ops: unknown[]): { applied: ApplyResult; cursor: SyncCursor } {
+    const applied = this.opts.core.applyRemoteOps(ops, { reportBulkProgress: false });
+    this.publishReceivedOps(ops.length, applied.applied);
     return { applied, cursor: this.opts.core.getSyncCursor() };
+  }
+
+  private publishReceivedOps(received: number, applied: number): void {
+    if (applied > 0) {
+      for (const progress of receivedSyncProgress(received, applied, iso(Date.now()))) this.emit(progress);
+    }
   }
 
   /* ------------------------------- anchor --------------------------------- */
@@ -750,11 +760,15 @@ export class SyncManager implements BrowserPeerDirectory {
     const current = core.getLease(ANCHOR_LEASE);
     if (current && current.holderPodId === desired) {
       core.renewLease(ANCHOR_LEASE, desired, current.fenceToken, ttl);
-      return desired;
+    } else {
+      if (current) core.releaseLease(ANCHOR_LEASE, current.holderPodId, current.fenceToken);
+      const r = core.acquireLease(ANCHOR_LEASE, desired, ttl);
+      if (r.ok && current) this.opts.logger.info("anchor changed", { from: current.holderPodId, to: desired, fence: r.lease.fenceToken });
     }
-    if (current) core.releaseLease(ANCHOR_LEASE, current.holderPodId, current.fenceToken);
-    const r = core.acquireLease(ANCHOR_LEASE, desired, ttl);
-    if (r.ok && current) this.opts.logger.info("anchor changed", { from: current.holderPodId, to: desired, fence: r.lease.fenceToken });
+    if (this.electedAnchor !== desired) {
+      this.electedAnchor = desired;
+      this.opts.onAnchorChanged?.();
+    }
     return desired;
   }
 

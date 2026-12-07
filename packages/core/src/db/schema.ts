@@ -538,6 +538,34 @@ CREATE VIEW IF NOT EXISTS v_projects AS
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
+  {
+    version: 3,
+    name: "task message tool calls",
+    sql: "ALTER TABLE task_messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'",
+  },
+  {
+    version: 4,
+    name: "replicated allowance usage",
+    sql: `
+      CREATE TABLE allowance_uses (
+        id TEXT PRIMARY KEY,
+        allowance_id TEXT NOT NULL REFERENCES allowances(id) ON DELETE CASCADE,
+        used_day TEXT NOT NULL
+      );
+      CREATE INDEX idx_allowance_uses_day ON allowance_uses(allowance_id, used_day);
+    `,
+  },
+  {
+    version: 5,
+    name: "pod-local connector status",
+    sql: `
+      CREATE TABLE local_connector_status (
+        connector_id TEXT PRIMARY KEY REFERENCES connectors(id) ON DELETE CASCADE,
+        status TEXT NOT NULL,
+        status_message TEXT
+      );
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

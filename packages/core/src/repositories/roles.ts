@@ -11,7 +11,7 @@ import {
   type TaskDomain,
 } from "@helm/protocol";
 import { badRequest, conflict, notFound } from "../util/errors";
-import { parseJson, toJson } from "../util/rows";
+import { compact, parseJson, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 
 interface RoleRow {
@@ -33,23 +33,32 @@ interface RoleRow {
   deleted_at: string | null;
 }
 
-const roleFromRow = (r: RoleRow): AgentRole => ({
-  id: r.id as AgentId,
-  slug: r.slug,
-  name: r.name,
-  description: r.description,
-  kind: r.kind as AgentKind,
-  defaultDomain: r.default_domain as TaskDomain,
-  systemInstructions: r.system_instructions,
-  modelConfig: parseJson<ModelConfig>(r.model_config_json, {} as ModelConfig),
-  allowedTools: parseJson<string[]>(r.allowed_tools_json, []),
-  allowedMcpServers: parseJson<string[]>(r.allowed_mcp_servers_json, []),
-  policyProfile: parseJson<PolicyProfile>(r.policy_profile_json, {} as PolicyProfile),
-  autoArchiveSideChats: r.auto_archive_side_chats === 1,
-  isDefaultPack: r.is_default_pack === 1,
-  createdAt: r.created_at,
-  updatedAt: r.updated_at,
-});
+type StoredModelConfig = ModelConfig & Pick<AgentRole, "preferredPodId" | "podOverrides">;
+
+const roleFromRow = (r: RoleRow): AgentRole => {
+  const { preferredPodId, podOverrides, ...modelConfig } = parseJson<StoredModelConfig>(
+    r.model_config_json, {} as StoredModelConfig,
+  );
+  return compact({
+    id: r.id as AgentId,
+    slug: r.slug,
+    name: r.name,
+    description: r.description,
+    kind: r.kind as AgentKind,
+    defaultDomain: r.default_domain as TaskDomain,
+    systemInstructions: r.system_instructions,
+    modelConfig,
+    preferredPodId,
+    podOverrides,
+    allowedTools: parseJson<string[]>(r.allowed_tools_json, []),
+    allowedMcpServers: parseJson<string[]>(r.allowed_mcp_servers_json, []),
+    policyProfile: parseJson<PolicyProfile>(r.policy_profile_json, {} as PolicyProfile),
+    autoArchiveSideChats: r.auto_archive_side_chats === 1,
+    isDefaultPack: r.is_default_pack === 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  });
+};
 
 const roleFields = (role: AgentRoleTemplate) => ({
   slug: role.slug,
@@ -58,7 +67,7 @@ const roleFields = (role: AgentRoleTemplate) => ({
   kind: role.kind,
   default_domain: role.defaultDomain,
   system_instructions: role.systemInstructions,
-  model_config_json: toJson(role.modelConfig),
+  model_config_json: toJson({ ...role.modelConfig, preferredPodId: role.preferredPodId, podOverrides: role.podOverrides }),
   allowed_tools_json: toJson(role.allowedTools),
   allowed_mcp_servers_json: toJson(role.allowedMcpServers),
   policy_profile_json: toJson(role.policyProfile),

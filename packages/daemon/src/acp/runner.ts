@@ -256,7 +256,7 @@ export class AcpRunner {
       if (thread && thread.status === "active") {
         setTimeout(() => {
           try {
-            core.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId });
+            core.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId, targetPodId: core.podId });
           } catch (e) {
             this.opts.logger.warn("acp follow-up wake failed", { threadId, error: errorMessage(e) });
           }
@@ -270,7 +270,9 @@ export class AcpRunner {
     const messageId = newId("message") as MessageId;
     const cancelled = (): AcpTurnResult => ({ text: "", messageId, toolCalls: [], stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
-    if (!current || isTerminalRunStatus(current.status)) return cancelled();
+    if (!current || current.podId !== core.podId ||
+        (current.status !== "queued" && !(current.status === "waiting_decision" && input.note))) return cancelled();
+    core.updateRunStatus(current.id, "running");
 
     const session = await this.ensureSession(input);
     const conn = session.conn;
@@ -300,6 +302,7 @@ export class AcpRunner {
     try {
       const res = await acp.prompt(conn.proc, session.sessionId, prompt);
       if (lastSeen) session.lastMessageId = lastSeen;
+      if (turn.cancelled) return { ...cancelled(), toolCalls: [...turn.toolCalls.values()] };
       const usage = res?.usage ?? undefined;
       const costUsd = Math.max(0, session.lastCostUsd - startCost);
       if (usage || costUsd) {
@@ -310,7 +313,7 @@ export class AcpRunner {
           costUsd,
         });
       }
-      const stopReason: AcpStopReason = turn.cancelled ? "cancelled" : (res?.stopReason ?? "end_turn");
+      const stopReason: AcpStopReason = res?.stopReason ?? "end_turn";
       return { text: turn.text.trim(), messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
     } catch (e) {
       if (turn.cancelled) return { ...cancelled(), toolCalls: [...turn.toolCalls.values()] };
@@ -370,7 +373,7 @@ export class AcpRunner {
 
   private async ensureSession(input: AcpTurnInput): Promise<Session> {
     const env = this.env();
-    const launch = resolveAcpLaunch(input.role.modelConfig, env);
+    const launch = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, env);
     const key = JSON.stringify([launch.command, launch.args, launch.cwd, input.role.id, input.role.updatedAt]);
     const existing = this.sessions.get(input.thread.id);
     if (existing && existing.key === key && existing.conn.proc.alive) return existing;

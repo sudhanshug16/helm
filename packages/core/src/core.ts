@@ -1,8 +1,8 @@
 import {
   isIdOf,
+  isTerminalRunStatus,
   newId,
   PROTOCOL_VERSION,
-  type AgentId,
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
@@ -15,6 +15,7 @@ import {
   type HelmStreamEvent,
   type InboundEvent,
   type OpLogEntry,
+  type PeerSyncProgress,
   type PodId,
   type PodNode,
   type PodStatus,
@@ -34,7 +35,7 @@ import {
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
-import { OpLogEngine, type ApplyResult, type OpPayload, type SyncCursor } from "./oplog/sync";
+import { OpLogEngine, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
 import {
   DecisionInbox,
   PolicyEngine,
@@ -61,7 +62,7 @@ import {
   type TaskMeta,
 } from "./repositories/tasks";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
-import { systemClock, type Clock } from "./util/clock";
+import { systemClock, utcDay, type Clock } from "./util/clock";
 import { HelmError } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
@@ -88,6 +89,11 @@ export interface HelmCoreOptions {
 
 const POD_ID_META = "pod_id";
 const SEEDED_META = "seeded_default_roles";
+const REPLICATION_EVENT_LIMIT = 50;
+const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects"]);
+const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "task_messages", "allowances", "allowance_uses"]);
+
+type ProjectedRow = Record<string, FieldValue>;
 
 /**
  * Helm's embedded core: one SQLite file holding the work graph, agent roles
@@ -115,6 +121,7 @@ export class HelmCore {
   private readonly startedAt: number;
   private readonly autoEpisodes: boolean;
   private readonly listeners = new Set<(e: HelmStreamEvent) => void>();
+  private readonly connectorListeners = new Set<() => void>();
 
   constructor(opts: HelmCoreOptions = {}) {
     this.clock = opts.clock ?? systemClock;
@@ -181,6 +188,7 @@ export class HelmCore {
 
   close(): void {
     this.listeners.clear();
+    this.connectorListeners.clear();
     this.db.close();
   }
 
@@ -286,13 +294,17 @@ export class HelmCore {
   /** Validated transition + breadcrumb; shipping / archiving auto-archives linked side chats. */
   moveTaskStatus(idOrKey: string, to: TaskStatus, actor = "owner", note?: string): MoveStatusResult {
     const result = this.tasks.moveStatus(this.tasks.require(idOrKey).id, to, actor, note);
+    this.emitTaskTransition(result);
+    return result;
+  }
+
+  private emitTaskTransition(result: MoveStatusResult): void {
     this.emit({ type: "task.updated", task: result.task, changed: ["status"] });
     if (result.breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb: result.breadcrumb });
     for (const id of result.archivedThreadIds) {
       const thread = this.threads.get(id);
       if (thread) this.emit({ type: "thread.updated", thread });
     }
-    return result;
   }
 
   addBreadcrumb(input: AddBreadcrumbInput): Breadcrumb {
@@ -320,7 +332,7 @@ export class HelmCore {
   }
 
   private afterTaskMessage(m: TaskThreadMessage): void {
-    if (this.autoEpisodes) {
+    if (this.autoEpisodes && m.content.trim()) {
       this.memory.recordEpisode({
         kind: "message",
         content: m.content,
@@ -372,7 +384,7 @@ export class HelmCore {
   replyToThread(threadId: string, input: PostMessageInput): ThreadMessage {
     const thread = this.threads.require(threadId);
     const message = this.threads.reply(threadId, input);
-    if (this.autoEpisodes) {
+    if (this.autoEpisodes && message.content.trim()) {
       try {
         this.memory.recordEpisode({
           kind: "message",
@@ -399,12 +411,12 @@ export class HelmCore {
    */
   sendToThread(
     threadId: string,
-    input: PostMessageInput & { wake?: boolean },
+    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId },
   ): { message: ThreadMessage; runId?: AgentRun["id"] } {
     const message = this.replyToThread(threadId, input);
     if (input.wake === false) return { message };
     const thread = this.threads.require(threadId);
-    const run = this.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId });
+    const run = this.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId });
     return { message, runId: run.id };
   }
 
@@ -430,7 +442,9 @@ export class HelmCore {
   }
 
   ensureRoleMainThread(roleId: string): Thread {
-    return this.threads.ensureRoleMainThread(roleId);
+    const { thread, created } = this.threads.ensureRoleMainThreadWithResult(roleId);
+    if (created) this.emit({ type: "thread.created", thread });
+    return thread;
   }
 
   /* ======================================================================== */
@@ -446,7 +460,12 @@ export class HelmCore {
   }
 
   upsertRole(input: { id?: string; role: unknown }): { role: AgentRole } {
-    return this.roles.upsert(input);
+    const { role, main } = this.db.tx(() => {
+      const { role } = this.roles.upsert(input);
+      return { role, main: this.threads.ensureRoleMainThreadWithResult(role.id) };
+    });
+    if (main.created) this.emit({ type: "thread.created", thread: main.thread });
+    return { role };
   }
 
   deleteRole(id: string): boolean {
@@ -526,21 +545,33 @@ export class HelmCore {
 
   /** Open a decision; links it to the task (breadcrumb + attention flag) when `taskId` is set. */
   requestDecision(input: RequestDecisionInput): { decision: DecisionRequest; created: boolean } {
-    return this.db.tx(() => {
+    let breadcrumb: Breadcrumb | undefined;
+    let transition: MoveStatusResult | undefined;
+    const r = this.db.tx(() => {
       const r = this.decisions.requestDecision(input);
-      if (r.created && r.decision.taskId) {
-        this.addBreadcrumb({
-          taskId: r.decision.taskId,
-          kind: "decision_requested",
-          label: r.decision.summary,
-          actorId: r.decision.roleId,
-          payload: { decisionId: r.decision.id, tool: r.decision.actionTool, riskClass: r.decision.riskClass },
-        });
-        this.oplog.commit("tasks", r.decision.taskId, "patch", { needs_attention: 1 });
+      const taskId = r.decision.taskId;
+      if (taskId) {
+        if (r.created) {
+          breadcrumb = this.tasks.addBreadcrumb({
+            taskId,
+            kind: "decision_requested",
+            label: r.decision.summary,
+            actorId: r.decision.roleId,
+            payload: { decisionId: r.decision.id, tool: r.decision.actionTool, riskClass: r.decision.riskClass },
+          });
+        }
+        if (this.tasks.get(taskId)?.status === "working") {
+          transition = this.tasks.moveStatus(taskId, "needs_decision", r.decision.roleId);
+        } else if (r.created) {
+          this.oplog.commit("tasks", taskId, "patch", { needs_attention: 1 });
+        }
       }
-      if (r.created) this.emit({ type: "decision.requested", decision: r.decision });
       return r;
     });
+    if (breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb });
+    if (transition) this.emitTaskTransition(transition);
+    if (r.created) this.emit({ type: "decision.requested", decision: r.decision });
+    return r;
   }
 
   getNextOwnerDecision(opts: { respectQuietTime?: boolean } = {}): NextDecision {
@@ -556,21 +587,32 @@ export class HelmCore {
     resolution: DecisionResolution,
     resolvedBy = "owner",
   ): { decision: DecisionRequest; allowance?: Allowance } {
-    return this.db.tx(() => {
+    let breadcrumb: Breadcrumb | undefined;
+    let transition: MoveStatusResult | undefined;
+    const r = this.db.tx(() => {
       const r = this.decisions.resolveDecision(id, resolution, resolvedBy);
-      if (r.decision.taskId) {
-        this.addBreadcrumb({
-          taskId: r.decision.taskId,
+      const taskId = r.decision.taskId;
+      if (taskId) {
+        breadcrumb = this.tasks.addBreadcrumb({
+          taskId,
           kind: "decision_resolved",
           label: `${r.decision.summary} → ${r.decision.status}`,
           actorId: resolvedBy,
           payload: { decisionId: r.decision.id, status: r.decision.status, allowanceId: r.allowance?.id ?? null },
         });
+        const approved = r.decision.status === "approved_once" || r.decision.status === "approved_allowance";
+        if (approved && this.tasks.get(taskId)?.status === "needs_decision" &&
+            this.decisions.listDecisions({ status: ["pending"], taskId, limit: 1 }).items.length === 0) {
+          transition = this.tasks.moveStatus(taskId, "working", resolvedBy);
+        }
       }
-      this.emit({ type: "decision.resolved", decision: r.decision });
-      if (r.allowance) this.emit({ type: "allowance.changed", allowance: r.allowance });
       return r;
     });
+    if (breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb });
+    if (transition) this.emitTaskTransition(transition);
+    this.emit({ type: "decision.resolved", decision: r.decision });
+    if (r.allowance) this.emit({ type: "allowance.changed", allowance: r.allowance });
+    return r;
   }
 
   createAllowance(input: CreateAllowanceInput): Allowance {
@@ -670,7 +712,24 @@ export class HelmCore {
   }
 
   upsertConnector(input: Parameters<EventRepository["upsertConnector"]>[0]) {
-    return this.events.upsertConnector(input);
+    const { connector } = this.events.upsertConnector(input);
+    this.emitConnectorChange();
+    return { connector: this.events.getConnector(connector.id) ?? connector };
+  }
+
+  onConnectorChange(listener: () => void): () => void {
+    this.connectorListeners.add(listener);
+    return () => this.connectorListeners.delete(listener);
+  }
+
+  private emitConnectorChange(): void {
+    for (const listener of this.connectorListeners) {
+      try {
+        listener();
+      } catch {
+        // Runtime listeners never affect writes.
+      }
+    }
   }
 
   setConnectorStatus(id: string, status: Parameters<EventRepository["setConnectorStatus"]>[1], message?: string) {
@@ -681,6 +740,7 @@ export class HelmCore {
 
   deleteConnector(id: string): void {
     this.events.deleteConnector(id);
+    this.emitConnectorChange();
   }
 
   /* ======================================================================== */
@@ -749,33 +809,101 @@ export class HelmCore {
     return this.oplog.exportPage(cursor, limit);
   }
 
-  applyRemoteOps(ops: readonly unknown[]): ApplyResult {
-    const deletedAgents = new Set<AgentId>();
-    const knownProjects = new Set<string>(this.projects.list({ includeArchived: true }).map((p) => p.id));
-    const touchedProjects = new Set<string>();
-    const unsubscribe = this.oplog.subscribe((op, origin) => {
-      if (origin !== "remote") return;
-      const { table, fields } = op.payload as unknown as OpPayload;
-      if (table === "agent_roles" && typeof fields.deleted_at === "string" && isIdOf("agent", op.entityId)) {
-        deletedAgents.add(op.entityId);
+  applyRemoteOps(ops: readonly unknown[], opts: { reportBulkProgress?: boolean } = {}): ApplyResult {
+    const bulk = ops.length > REPLICATION_EVENT_LIMIT;
+    const changes = new Map<string, { table: SyncedTable; before?: ProjectedRow }>();
+    const read = (table: SyncedTable, id: string) =>
+      this.db.get<ProjectedRow>(`SELECT * FROM ${table} WHERE ${SYNCED_TABLES[table]} = ?`, id);
+    const result = this.oplog.applyRemoteOps(ops, (table, id) => {
+      if (changes.has(id)) return;
+      if (LIVE_REPLICATION_TABLES.has(table) || (!bulk && DETAIL_REPLICATION_TABLES.has(table))) {
+        changes.set(id, { table, before: read(table, id) });
       }
-      if (table === "projects") touchedProjects.add(op.entityId);
     });
-    let result: ApplyResult;
-    try {
-      result = this.oplog.applyRemoteOps(ops);
-    } finally {
-      unsubscribe();
+
+    const events: HelmStreamEvent[] = [];
+    const allowances = new Set<string>();
+    let connectorChanged = false;
+    for (const [id, { table, before }] of changes) {
+      const after = read(table, id);
+      const changed = Object.keys(after ?? before ?? {}).filter((key) => before?.[key] !== after?.[key]);
+      if (!changed.length) continue;
+      switch (table) {
+        case "agent_roles":
+          if (isIdOf("agent", id) && ((after?.deleted_at && !before?.deleted_at) || (!after && before && !before.deleted_at))) {
+            events.push({ type: "agent.deleted", agentId: id });
+          }
+          break;
+        case "agent_runs": {
+          const run = this.runs.get(id);
+          if (!run) break;
+          if (isTerminalRunStatus(run.status) && before?.status !== run.status) events.push({ type: "run.finished", run });
+          else if (!before || (run.status === "queued" && before.status !== run.status)) events.push({ type: "run.started", run });
+          else events.push({ type: "run.updated", run });
+          break;
+        }
+        case "decisions": {
+          const decision = this.decisions.getDecision(id);
+          if (!decision || decision.status === before?.status) break;
+          if (decision.status !== "pending") events.push({ type: "decision.resolved", decision });
+          else if (!bulk) events.push({ type: "decision.requested", decision });
+          break;
+        }
+        case "tasks": {
+          const task = this.tasks.get(id);
+          if (!task) break;
+          if (!before) events.push({ type: "task.created", task });
+          else {
+            const fields = changed.map((key) => key === "assigned_role_id"
+              ? "ownerRoleId"
+              : key.replace(/_json$/, "").replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()));
+            events.push({ type: "task.updated", task, changed: fields });
+          }
+          break;
+        }
+        case "threads": {
+          const thread = this.threads.get(id);
+          if (thread) events.push({ type: before ? "thread.updated" : "thread.created", thread });
+          break;
+        }
+        case "thread_messages":
+        case "task_messages": {
+          const message = !before && this.threads.getMessage(id);
+          if (message) events.push({ type: "message.created", message });
+          break;
+        }
+        case "allowances":
+          allowances.add(id);
+          break;
+        case "allowance_uses": {
+          const usage = after ?? before;
+          if (usage?.used_day === utcDay(this.clock()) && typeof usage.allowance_id === "string") allowances.add(usage.allowance_id);
+          break;
+        }
+        case "connectors":
+          if (changed.some((key) => ["kind", "name", "enabled", "config_json", "deleted_at"].includes(key))) connectorChanged = true;
+          break;
+        case "projects": {
+          const project = this.projects.get(id);
+          if (!project) break;
+          events.push({
+            type: !before ? "project.created" : project.archivedAt && !before.archived_at ? "project.archived" : "project.updated",
+            project,
+          });
+          break;
+        }
+      }
     }
-    // Check the final projection after the batch commits and pending ops are retried.
-    for (const agentId of deletedAgents) {
-      if (!this.roles.get(agentId)) this.emit({ type: "agent.deleted", agentId });
+    for (const id of allowances) {
+      const allowance = this.policy.getAllowance(id);
+      if (allowance) events.push({ type: "allowance.changed", allowance });
     }
-    // Replicated projects stream live like local ones (pickers update without a reload).
-    for (const id of touchedProjects) {
-      const project = this.projects.get(id);
-      if (!project) continue;
-      this.emit({ type: !knownProjects.has(id) ? "project.created" : project.archivedAt ? "project.archived" : "project.updated", project });
+    for (const event of events) this.emit(event);
+    if (connectorChanged) this.emitConnectorChange();
+    if (bulk && result.applied > 0 && opts.reportBulkProgress !== false) {
+      for (const progress of receivedSyncProgress(ops.length, result.applied, this.clock().toISOString())) {
+        this.emit({ type: "mesh.sync.progress", progress });
+      }
     }
     return result;
   }
@@ -784,4 +912,14 @@ export class HelmCore {
   pullFrom(peer: Pick<HelmCore, "exportOpsSince">): ApplyResult {
     return this.applyRemoteOps(peer.exportOpsSince(this.getSyncCursor()));
   }
+}
+
+/** Clients refresh when a sync goes from applying to idle. Publish incoming
+ * batches under a separate key to preserve progress for active peer pulls. */
+export function receivedSyncProgress(received: number, applied: number, at: string): [PeerSyncProgress, PeerSyncProgress] {
+  const progress = { peerUrl: "mesh:incoming", pulledOps: received, appliedOps: applied, pushedOps: 0, updatedAt: at };
+  return [
+    { ...progress, phase: "applying" },
+    { ...progress, phase: "idle", lastSyncedAt: at, percent: 100 },
+  ];
 }

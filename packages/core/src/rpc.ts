@@ -7,7 +7,7 @@ import {
   type RpcResponse,
 } from "@helm/protocol";
 import type { HelmCore } from "./core";
-import { HelmError } from "./util/errors";
+import { HelmError, notFound } from "./util/errors";
 
 /** Context passed by transports: who is calling. */
 export interface RpcContext {
@@ -33,7 +33,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "projects.archive": async (p) => ({ project: core.archiveProject(p.id, p.archived) }),
 
     "tasks.list": async (p) => {
-      const { items, nextCursor } = core.listTasks({
+      return core.listTasks({
         status: p.status,
         domain: p.domain,
         projectId: p.projectId,
@@ -42,7 +42,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
         limit: p.limit,
         cursor: p.cursor,
       });
-      return nextCursor ? { items, nextCursor } : { items };
     },
     "tasks.get": async (p) => core.getTask(p),
     "tasks.create": async (p, ctx) => ({ task: core.createTask(p, { actor: actor(ctx) }) }),
@@ -52,6 +51,11 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "threads.list": async (p) => core.listThreads(p),
     "threads.create": async (p) => ({ thread: core.createThread(p) }),
     "threads.messages": async (p) => core.listThreadMessages(p.threadId, { limit: p.limit, cursor: p.cursor }),
+    "threads.message": async (p) => {
+      const message = core.threads.getMessage(p.messageId, p);
+      if (!message) throw notFound("message", p.messageId);
+      return { message };
+    },
     "threads.send": async (p, ctx) =>
       core.sendToThread(p.threadId, {
         content: p.content,
@@ -60,6 +64,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
         authorId: actor(ctx),
         authorName: ctx?.actorName ?? "",
         wake: p.wake,
+        targetPodId: p.targetPodId,
       }),
     "threads.markRead": async (p) => {
       core.markThreadRead(p.threadId);
@@ -108,8 +113,17 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "events.list": async (p) => core.listEvents(p),
     "routing.rules.list": async () => core.listRoutingRules(),
     "routing.rules.upsert": async (p) => core.upsertRoutingRule(p),
+    "routing.rules.delete": async (p) => {
+      core.deleteRoutingRule(p.id);
+      return { ok: true as const };
+    },
     "connectors.list": async () => core.listConnectors(),
     "connectors.upsert": async (p) => core.upsertConnector(p),
+
+    "connectors.delete": async (p) => {
+      core.deleteConnector(p.id);
+      return { ok: true as const };
+    },
 
     "mesh.pods.list": async () => core.listPods(),
   };

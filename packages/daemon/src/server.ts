@@ -226,6 +226,7 @@ export class HelmDaemon {
       fetch: opts.fetch,
       sync: opts.meshSync,
       onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
+      onAnchorChanged: () => this.reloadConnectors(),
     });
 
     const releases = new ReleaseClient(HELMD_VERSION, { fetch: opts.fetch, token: env.HELM_GITHUB_TOKEN || env.GITHUB_TOKEN });
@@ -261,12 +262,17 @@ export class HelmDaemon {
     this.bus = new EventBus(this.core, this.logger);
     this.androidConnectorId = this.bus.ensureConnector("android", "Android").id;
     this.slack = new SlackConnector({
+      core: this.core,
+      secrets: this.secrets,
+      isAnchor: () => this.mesh.isAnchor(),
+      socketMode: opts.config?.slack?.socketMode !== undefined || env.HELM_SLACK_SOCKET_MODE !== undefined
+        ? this.config.slack.socketMode : undefined,
       bus: this.bus,
       logger: this.logger,
       fetch: opts.fetch,
-      signingSecret: this.secrets.resolveMaybe(this.config.slack.signingSecret),
-      botToken: this.secrets.resolveMaybe(this.config.slack.botToken),
-      appToken: this.secrets.resolveMaybe(this.config.slack.appToken),
+      signingSecret: this.config.slack.signingSecret,
+      botToken: this.config.slack.botToken,
+      appToken: this.config.slack.appToken,
       ownerUserId: this.config.slack.ownerUserId,
       botUserId: this.config.slack.botUserId,
       apiBaseUrl: this.config.slack.apiBaseUrl,
@@ -277,7 +283,8 @@ export class HelmDaemon {
       core: this.core,
       bus: this.bus,
       logger: this.logger,
-      webhookSecret: this.secrets.resolveMaybe(this.config.github.webhookSecret),
+      secrets: this.secrets,
+      webhookSecret: this.config.github.webhookSecret,
       reviewerLogin: this.config.github.reviewerLogin,
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
@@ -319,6 +326,7 @@ export class HelmDaemon {
       }),
     );
 
+    this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = createRpcHandlers(this.core);
     this.mcpServer = new McpServer(this.core, this.tools, (roleId, threadId) => this.runtime.acp?.toolContextFor(roleId, threadId));
     this.app = this.buildApp();
@@ -615,6 +623,11 @@ export class HelmDaemon {
     });
   }
 
+  reloadConnectors(): void {
+    this.github.reload();
+    void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
+  }
+
   async start(): Promise<this> {
     const auto = isAutoHost(this.config.host);
     const host = auto ? "127.0.0.1" : this.config.host;
@@ -630,7 +643,7 @@ export class HelmDaemon {
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
-      if (this.slack.configured.socketMode) void this.slack.startSocketMode();
+      void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
     this.logger.info("helmd listening", { urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode });
@@ -645,6 +658,7 @@ export class HelmDaemon {
     this.mesh.stop();
     this.cron.stop();
     this.slack.stop();
+    this.github.stop();
     this.learner.stop();
     this.extHub.shutdown();
     this.mcpClients.close();
@@ -818,7 +832,7 @@ export class HelmDaemon {
         pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, isAnchor: p.isAnchor, browsers: p.capabilities.browsers })),
         connectors: {
           slack: { ...this.slack.configured, socket: this.slack.connectionStatus },
-          github: { configured: !!cfg.github.webhookSecret },
+          github: { configured: this.github.configured },
         },
         stream: { lastSeq: this.hub.lastSeq },
       });

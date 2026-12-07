@@ -103,7 +103,9 @@ describe("live mesh pairing", () => {
       }
       for (const client of [origin, peer]) {
         expect(await client.call("agents.list", {})).toEqual({ roles: [] });
-        expect((await client.call("threads.list", { roleId: role.id })).items).toEqual([thread]);
+        expect((await client.call("threads.list", { roleId: role.id })).items).toEqual([
+          thread, expect.objectContaining({ kind: "role_main", roleId: role.id }),
+        ]);
         expect(await client.deleteAgent(role.id)).toEqual({ deleted: false });
       }
     } finally {

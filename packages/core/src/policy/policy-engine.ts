@@ -129,6 +129,7 @@ interface AllowanceRow {
   source_decision_id: string | null;
   created_at: string;
   note: string;
+  synced_uses?: number;
 }
 
 interface DecisionRow {
@@ -157,6 +158,10 @@ interface DecisionRow {
   consumed_at: string | null;
 }
 
+const SELECT_WITH_ALLOWANCE_USES = `SELECT a.*,
+  (SELECT COUNT(*) FROM allowance_uses AS u WHERE u.allowance_id = a.id AND u.used_day = ?) AS synced_uses
+  FROM allowances AS a`;
+
 function allowanceFromRow(r: AllowanceRow, today: string): Allowance {
   return compact({
     id: r.id as AllowanceId,
@@ -168,7 +173,7 @@ function allowanceFromRow(r: AllowanceRow, today: string): Allowance {
     argConstraints: r.arg_constraints_json ? parseJson(r.arg_constraints_json, undefined) : undefined,
     maxUsesPerDay: opt(r.max_uses_per_day),
     // Usage counts reset at UTC midnight.
-    usesToday: r.uses_day === today ? r.uses_today : 0,
+    usesToday: (r.synced_uses ?? 0) + (r.uses_day === today ? r.uses_today : 0),
     expiresAt: opt(r.expires_at),
     revokedAt: opt(r.revoked_at),
     createdAt: r.created_at,
@@ -420,8 +425,9 @@ export class PolicyEngine {
       };
       const today = utcDay(now);
       const rows = this.db.all<AllowanceRow>(
-        `SELECT * FROM allowances WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+        `${SELECT_WITH_ALLOWANCE_USES} WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
            AND (role_id IS NULL OR role_id = ?) ORDER BY created_at, id`,
+        today,
         nowIso,
         role.id,
       );
@@ -432,13 +438,10 @@ export class PolicyEngine {
           "SELECT 1 FROM decisions WHERE allowance_id = ? AND risk_class = ? AND status = 'approved_allowance' LIMIT 1",
           row.id, base.riskClass,
         )) continue;
-        // Replicated counters converge asynchronously. Only the issuing pod can spend a capped grant.
-        if (allowance.maxUsesPerDay !== undefined && !this.db.get(
-          "SELECT 1 FROM op_log WHERE entity_id = ? AND kind = 'upsert' AND pod_id = ? LIMIT 1",
-          row.id, this.oplog.podId,
-        )) continue;
         if (consume) {
-          this.oplog.commit("allowances", row.id, "patch", { uses_today: allowance.usesToday + 1, uses_day: today });
+          // Each spend has its own identity so concurrent writes add up after sync.
+          // The cap is checked against the uses this pod has observed.
+          this.oplog.commit("allowance_uses", newId("op"), "append", { allowance_id: row.id, used_day: today });
         }
         return compact({
           ...base,
@@ -486,8 +489,9 @@ export class PolicyEngine {
   }
 
   getAllowance(id: string): Allowance | undefined {
-    const r = this.db.get<AllowanceRow>("SELECT * FROM allowances WHERE id = ?", id);
-    return r ? allowanceFromRow(r, utcDay(this.clock())) : undefined;
+    const today = utcDay(this.clock());
+    const r = this.db.get<AllowanceRow>(`${SELECT_WITH_ALLOWANCE_USES} WHERE id = ?`, today, id);
+    return r ? allowanceFromRow(r, today) : undefined;
   }
 
   listAllowances(q: { roleId?: string; includeRevoked?: boolean; limit?: number; cursor?: string } = {}): {
@@ -500,14 +504,15 @@ export class PolicyEngine {
     const params: SqlParam[] = [];
     if (q.roleId) (where.push("role_id = ?"), params.push(q.roleId));
     if (!q.includeRevoked) where.push("revoked_at IS NULL");
+    const today = utcDay(this.clock());
     const rows = this.db.all<AllowanceRow>(
-      `SELECT * FROM allowances ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      `${SELECT_WITH_ALLOWANCE_USES} ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
        ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      today,
       ...params,
       limit + 1,
       offset,
     );
-    const today = utcDay(this.clock());
     return pageResult(
       rows.map((r) => allowanceFromRow(r, today)),
       limit,
@@ -574,9 +579,11 @@ export class DecisionInbox {
     const digest = computeActionDigest(input.actionTool, target, input.args);
     return this.db.tx(() => {
       const existing = this.db.get<DecisionRow>(
-        "SELECT * FROM decisions WHERE action_digest = ? AND role_id = ? AND status = 'pending' LIMIT 1",
+        `SELECT * FROM decisions WHERE action_digest = ? AND role_id = ? AND status = 'pending'
+           AND run_id IS ? LIMIT 1`,
         digest,
         input.roleId,
+        input.runId ?? null,
       );
       if (existing) return { decision: decisionFromRow(existing), created: false };
       const id = newId("decision");
@@ -617,6 +624,14 @@ export class DecisionInbox {
 
   getDecision(id: string): DecisionRequest | undefined {
     const r = this.db.get<DecisionRow>("SELECT * FROM decisions WHERE id = ?", id);
+    return r ? decisionFromRow(r) : undefined;
+  }
+
+  latestForRun(runId: string): DecisionRequest | undefined {
+    const r = this.db.get<DecisionRow>(
+      "SELECT * FROM decisions WHERE run_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+      runId,
+    );
     return r ? decisionFromRow(r) : undefined;
   }
 

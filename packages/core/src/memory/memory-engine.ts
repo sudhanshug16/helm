@@ -1,6 +1,7 @@
 import {
   newId,
   type AgentId,
+  type Allowance,
   type BlockId,
   type BoundaryProposal,
   type BoundaryProposalStatus,
@@ -190,7 +191,7 @@ export interface ProposalHooks {
   createAllowance(
     spec: Extract<ProposalMaterialization, { kind: "allowance" }>["allowance"],
     grantedBy: string,
-  ): { id: string };
+  ): Allowance;
   addPolicyRule(roleId: AgentId, rule: PolicyRule): void;
   upsertRoutingRule(rule: Omit<EventRoutingRule, "id">): { id: string };
 }
@@ -414,7 +415,7 @@ export function validateReadOnlySql(sql: string, allowlist: ReadonlySet<string> 
 
 const DAY_MS = 86_400_000;
 
-type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` }>;
+type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` | "allowance.changed" }>;
 
 export class MemoryEngine {
   private hooks?: ProposalHooks;
@@ -1071,6 +1072,7 @@ export class MemoryEngine {
   /** Approve (materializing its effect atomically) or reject a pending proposal. */
   resolveBoundaryProposal(input: { id: string; approve: boolean; resolvedBy?: string }): ResolveProposalResult {
     let addedFact: MemoryFact | undefined;
+    let addedAllowance: Allowance | undefined;
     const result = this.db.tx(() => {
       const row = this.db.get<ProposalRow>("SELECT * FROM boundary_proposals WHERE id = ?", input.id);
       if (!row) throw notFound("proposal", input.id);
@@ -1083,6 +1085,7 @@ export class MemoryEngine {
         const effect = this.materialize(spec, row, resolvedBy);
         materialized = effect.materialized;
         addedFact = effect.addedFact;
+        addedAllowance = effect.addedAllowance;
       }
       this.oplog.commit("boundary_proposals", row.id, "patch", {
         status: input.approve ? "approved" : "rejected",
@@ -1093,6 +1096,7 @@ export class MemoryEngine {
       return compact({ proposal: this.getBoundaryProposal(row.id) as BoundaryProposal, materialized });
     });
     if (addedFact) this.emit?.({ type: "memory.fact.added", fact: addedFact });
+    if (addedAllowance) this.emit?.({ type: "allowance.changed", allowance: addedAllowance });
     return result;
   }
 
@@ -1100,7 +1104,7 @@ export class MemoryEngine {
     spec: ProposalMaterialization | null,
     row: ProposalRow,
     resolvedBy: string,
-  ): { materialized: NonNullable<ResolveProposalResult["materialized"]>; addedFact?: MemoryFact } {
+  ): { materialized: NonNullable<ResolveProposalResult["materialized"]>; addedFact?: MemoryFact; addedAllowance?: Allowance } {
     const needHooks = (): ProposalHooks => {
       if (!this.hooks) throw new HelmError("internal", "proposal hooks not configured");
       return this.hooks;
@@ -1121,7 +1125,7 @@ export class MemoryEngine {
           { ...spec.allowance, note: spec.allowance.note ?? `boundary proposal ${row.id}: ${row.title}` },
           resolvedBy,
         );
-        return { materialized: { kind: "allowance", entityId: a.id } };
+        return { materialized: { kind: "allowance", entityId: a.id }, addedAllowance: a };
       }
       case "policy_rule":
         needHooks().addPolicyRule(spec.roleId, spec.rule);

@@ -8,6 +8,7 @@ import {
   type DecisionRequest,
   type HelmStreamEvent,
   type MessageId,
+  type PodId,
   type RequesterType,
   type RunId,
   type Thread,
@@ -56,6 +57,7 @@ export interface DispatchInput {
   taskId?: string;
   content?: string;
   title?: string;
+  targetPodId?: PodId;
   author?: { type: "owner" | "team_member" | "system"; id: string; name: string };
 }
 
@@ -104,19 +106,23 @@ export class AgentRuntime {
 
   start(): void {
     const { core } = this.deps;
+    if (this.unsubscribe) return;
     this.unsubscribe = core.subscribe((e) => this.onCoreEvent(e));
     this.acp?.start();
-    // Recover from a restart: runs that were executing are lost; queued runs start now.
+    // Restore local work from the persisted run and decision state.
     for (const run of core.listActiveRuns()) {
       if (run.podId !== core.podId) continue;
       if (run.status === "running") core.updateRunStatus(run.id, "failed", { error: "daemon restarted during the run" });
-      else if (run.status === "queued") setTimeout(() => void this.execute(run.id), 0);
+      else if (run.status === "queued") this.defer(() => this.execute(run.id));
+      else if (run.status === "waiting_decision") this.defer(() => this.reconcileDecision(run.id));
     }
   }
 
   stop(): void {
     this.unsubscribe?.();
+    this.unsubscribe = undefined;
     for (const s of this.states.values()) s.abort.abort(new Error("daemon stopping"));
+    this.states.clear();
     this.acp?.stop();
   }
 
@@ -129,20 +135,35 @@ export class AgentRuntime {
     return [...this.active];
   }
 
+  private defer(work: () => Promise<void>): void {
+    const subscription = this.unsubscribe;
+    queueMicrotask(() => {
+      if (!subscription || this.unsubscribe !== subscription) return;
+      void work().catch((e) => this.deps.logger.warn("agent runtime event failed", { error: errorMessage(e) }));
+    });
+  }
+
   private onCoreEvent(e: HelmStreamEvent): void {
     const { core } = this.deps;
-    if (e.type === "run.started" && e.run.status === "queued" && e.run.podId === core.podId) {
-      const id = e.run.id;
-      // Defer: run.started is emitted inside the core transaction that created the run.
-      setTimeout(() => void this.execute(id), 0);
-    } else if (e.type === "decision.resolved" && e.decision.runId) {
-      setTimeout(() => void this.resume(e.decision), 0);
-    } else if ((e.type === "run.finished" || e.type === "run.updated") && e.run.status === "cancelled") {
-      const s = this.states.get(e.run.id);
-      s?.abort.abort(new Error("run cancelled"));
-      this.states.delete(e.run.id);
-      this.acp?.cancel(e.run.id);
+    if (e.type === "decision.resolved" && e.decision.runId) {
+      this.defer(() => this.resume(e.decision));
+    } else if (e.type === "run.started" || e.type === "run.updated" || e.type === "run.finished") {
+      const run = e.run;
+      if (run.podId !== core.podId) return;
+      if (e.type === "run.started" && run.status === "queued") this.defer(() => this.execute(run.id));
+      else if (run.status === "waiting_decision" && !this.active.has(run.id)) this.defer(() => this.reconcileDecision(run.id));
+      else if (isTerminalRunStatus(run.status)) {
+        this.states.get(run.id)?.abort.abort(new Error(`run ${run.status}`));
+        this.states.delete(run.id);
+        this.acp?.cancel(run.id);
+      }
     }
+  }
+
+  private async reconcileDecision(runId: string): Promise<void> {
+    if (this.deps.core.runs.get(runId)?.status !== "waiting_decision") return;
+    const decision = this.deps.core.decisions.latestForRun(runId);
+    if (decision && decision.status !== "pending") await this.resume(decision);
   }
 
   /** Start a run: post `content` (if any) to the thread and wake its agent. */
@@ -160,10 +181,10 @@ export class AgentRuntime {
     }
     const author = input.author ?? { type: "owner", id: "owner", name: "Owner" };
     if (input.content) {
-      const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content, wake: true });
+      const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content, wake: true, targetPodId: input.targetPodId });
       return { runId: r.runId as RunId, threadId: thread.id, messageId: r.message.id };
     }
-    const run = core.startRun({ agentId: thread.roleId, threadId: thread.id, taskId: thread.taskId });
+    const run = core.startRun({ agentId: thread.roleId, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
     return { runId: run.id, threadId: thread.id };
   }
 
@@ -202,7 +223,7 @@ export class AgentRuntime {
     if (this.active.has(runId)) return;
     const run = core.runs.get(runId);
     if (!run || isTerminalRunStatus(run.status) || run.podId !== core.podId) return;
-    if (run.status !== "queued" && !note) return;
+    if (run.status !== "queued" && !(run.status === "waiting_decision" && note)) return;
     this.active.add(runId);
     try {
       const role = core.getRole(run.agentId);
@@ -215,11 +236,11 @@ export class AgentRuntime {
         core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
         return;
       }
-      core.updateRunStatus(run.id, "running");
       if (role.modelConfig.provider === "acp") {
         await this.executeAcp(run, role, thread, history, note);
         return;
       }
+      core.updateRunStatus(run.id, "running");
       const state: RunState = {
         run,
         role,
@@ -274,18 +295,19 @@ export class AgentRuntime {
    * permission request): tell the agent the outcome in its thread and wake it
    * to retry when approved.
    */
-  private acpDecisionFollowUp(decision: DecisionRequest, approved: boolean): void {
+  private acpDecisionFollowUp(decision: DecisionRequest, approved: boolean, targetPodId: PodId): void {
     const { core } = this.deps;
     const threadId = decision.threadId as string;
     const thread = core.getThread(threadId);
     if (!thread || thread.status !== "active" || !this.acp) return;
-    const busy = this.acp.busy(threadId) || core.listActiveRuns().some((r) => r.threadId === threadId);
+    const busy = this.acp.busy(threadId) || core.listActiveRuns().some((r) => r.podId === core.podId && r.threadId === threadId);
     core.sendToThread(threadId, {
       authorType: "system",
       authorId: "helm",
       authorName: "Helm",
       content: `Owner ${approved ? "approved" : "denied"} decision ${decision.id} (${decision.actionTool}${decision.actionTarget ? ` on ${decision.actionTarget}` : ""}). ${approved ? "Retry that action now." : "Do not retry it."}`,
       wake: approved && !busy,
+      targetPodId,
     });
     if (approved && busy) this.acp.requestWake(threadId);
   }
@@ -352,9 +374,13 @@ export class AgentRuntime {
         messages: state.messages,
         tools: state.tools,
         signal: state.abort.signal,
-        onTextDelta: (delta) =>
-          hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta }),
+        onTextDelta: (delta) => {
+          if (!state.abort.signal.aborted) {
+            hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta });
+          }
+        },
       });
+      if (state.abort.signal.aborted) return;
       core.updateRunTokens(state.run.id, {
         inputTokens: res.usage.inputTokens + res.usage.cacheWriteTokens,
         outputTokens: res.usage.outputTokens,
@@ -428,6 +454,7 @@ export class AgentRuntime {
         record.error = "invalid JSON input";
       } else {
         const inv = await this.deps.tools.invoke(call.name, call.input, this.ctxFor(state));
+        if (state.abort.signal.aborted) return "parked";
         if (inv.status === "needs_approval") {
           state.pending = { calls, index: i, results, decisionId: inv.decision.id };
           record.status = "blocked";
@@ -463,14 +490,17 @@ export class AgentRuntime {
     const state = this.states.get(runId);
     const run = core.runs.get(runId);
     const approved = decision.status === "approved_once" || decision.status === "approved_allowance";
-    if (run && run.status !== "waiting_decision" && decision.threadId && core.getRole(run.agentId)?.modelConfig.provider === "acp") {
-      this.acpDecisionFollowUp(decision, approved);
+    if (!run || run.podId !== core.podId || run.status === "cancelled") return;
+    if (run.status !== "waiting_decision") {
+      if (decision.threadId && !decision.previewPayload.harness && core.getRole(run.agentId)?.modelConfig.provider === "acp") {
+        this.acpDecisionFollowUp(decision, approved, run.podId);
+      }
       return;
     }
-    if (!run || run.status !== "waiting_decision") return;
-    if (!state?.pending || state.pending.decisionId !== decision.id) {
+    if (state?.pending && state.pending.decisionId !== decision.id) return;
+    if (!state?.pending) {
       // Parked state was lost (daemon restart): continue from the thread with the outcome as a note.
-      if (this.active.has(runId)) return;
+      if (this.active.has(runId) || core.decisions.latestForRun(runId)?.id !== decision.id) return;
       this.states.delete(runId);
       await this.execute(
         runId,
@@ -510,7 +540,7 @@ export class AgentRuntime {
   private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
     const { core } = this.deps;
     this.states.delete(state.run.id);
-    if (text) {
+    if (text || state.toolCalls.length > 0) {
       postAgentMessage(core, state.thread.id, messageId, {
         content: text,
         authorId: state.role.id,
@@ -546,13 +576,14 @@ export class AgentRuntime {
     if (!landedNow && !ephemeralDone) return;
     try {
       if (ephemeralDone) core.archiveThread(thread.id);
-      if (text) {
+      if (text || state.toolCalls.length > 0) {
         core.postTaskResult(thread.taskId, {
           authorType: "agent",
           authorId: state.role.id,
           authorName: state.role.name,
           runId: state.run.id,
           content: text,
+          toolCalls: state.toolCalls,
         });
       }
     } catch (e) {
