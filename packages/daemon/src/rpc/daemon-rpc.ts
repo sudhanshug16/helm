@@ -7,7 +7,7 @@ import {
   importMuseBundleFromDir,
   type RpcContext,
 } from "@helm/core";
-import { DaemonSystemMethods, RpcMethods, RunDispatchInput, TaskStatus, type RpcResponse } from "@helm/protocol";
+import { DaemonSystemMethods, RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
