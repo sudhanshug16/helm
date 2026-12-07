@@ -1,0 +1,355 @@
+import { z } from "zod";
+import { Attachment, Timestamp } from "./common";
+import {
+  AgentId,
+  AllowanceId,
+  BlockId,
+  ConnectorId,
+  DecisionId,
+  MessageId,
+  PodId,
+  ProposalId,
+  RunId,
+  TaskId,
+  TaskKey,
+  ThreadId,
+} from "./ids";
+import {
+  AgentRole,
+  AgentRoleTemplate,
+  AgentRun,
+  AgentRunStatus,
+  Thread,
+  ThreadMessage,
+  ThreadStatus,
+} from "./agents";
+import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent } from "./events";
+import {
+  BoundaryProposal,
+  MemoryFact,
+  MemoryScope,
+  MemorySearchHit,
+  WorkingMemoryBlock,
+} from "./memory";
+import { PodNode, PodStatus } from "./mesh";
+import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
+import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
+
+/**
+ * "UI = Agent": every capability the desktop/mobile UI has is exposed through
+ * the same typed RPC surface agents call as tools. One method map, one stream.
+ */
+export const PROTOCOL_VERSION = 1;
+
+const Page = z.object({
+  limit: z.number().int().min(1).max(500).default(50),
+  /** Opaque cursor returned as `nextCursor` by the previous page. */
+  cursor: z.string().optional(),
+});
+const pageOut = <T extends z.ZodType>(item: T) =>
+  z.object({ items: z.array(item), nextCursor: z.string().optional() });
+
+const Empty = z.object({}).default({});
+const Ok = z.object({ ok: z.literal(true) });
+
+const method = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O, description: string) => ({
+  input,
+  output,
+  description,
+});
+
+export const RpcMethods = {
+  /* system */
+  "system.health": method(
+    Empty,
+    z.object({
+      ok: z.boolean(),
+      podId: PodId,
+      version: z.string(),
+      protocolVersion: z.number().int(),
+      uptimeSec: z.number().nonnegative(),
+    }),
+    "Daemon liveness and version info.",
+  ),
+
+  /* tasks */
+  "tasks.list": method(
+    Page.extend({
+      status: z.array(TaskStatus).optional(),
+      domain: TaskDomain.optional(),
+      roleId: AgentId.optional(),
+      query: z.string().optional(),
+    }),
+    pageOut(Task),
+    "List tasks with optional filters.",
+  ),
+  "tasks.get": method(
+    z.union([z.object({ id: TaskId }), z.object({ key: TaskKey })]),
+    z.object({ task: Task, breadcrumbs: z.array(Breadcrumb) }),
+    "Fetch a task by id or human key (T-12) with its timeline.",
+  ),
+  "tasks.create": method(TaskCreateInput, z.object({ task: Task }), "Create a task."),
+  "tasks.update": method(
+    z.object({ id: TaskId, patch: TaskUpdateInput }),
+    z.object({ task: Task }),
+    "Patch a task. Status changes are validated against allowed transitions.",
+  ),
+  "tasks.comment": method(
+    z.object({ id: TaskId, text: z.string().min(1) }),
+    z.object({ breadcrumb: Breadcrumb }),
+    "Append a comment breadcrumb to a task.",
+  ),
+
+  /* threads */
+  "threads.list": method(
+    Page.extend({ roleId: AgentId.optional(), taskId: TaskId.optional(), status: ThreadStatus.optional() }),
+    pageOut(Thread),
+    "List threads.",
+  ),
+  "threads.create": method(
+    z.object({
+      roleId: AgentId,
+      title: z.string().default(""),
+      kind: z.enum(["side_chat", "task_thread"]).default("side_chat"),
+      taskId: TaskId.optional(),
+      parentThreadId: ThreadId.optional(),
+      branchFromMessageId: MessageId.optional(),
+    }),
+    z.object({ thread: Thread }),
+    "Open a side chat or task thread, optionally branched from a message.",
+  ),
+  "threads.messages": method(
+    Page.extend({ threadId: ThreadId }),
+    pageOut(ThreadMessage),
+    "Page through a thread's messages, newest first.",
+  ),
+  "threads.send": method(
+    z.object({
+      threadId: ThreadId,
+      content: z.string().min(1),
+      attachments: z.array(Attachment).default([]),
+      /** Wake the thread's agent after posting (default true). */
+      wake: z.boolean().default(true),
+    }),
+    z.object({ message: ThreadMessage, runId: RunId.optional() }),
+    "Post a message to a thread and optionally start an agent run.",
+  ),
+  "threads.markRead": method(z.object({ threadId: ThreadId }), Ok, "Reset unread count."),
+  "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread."),
+
+  /* agents & runs */
+  "agents.list": method(Empty, z.object({ roles: z.array(AgentRole) }), "List agent roles."),
+  "agents.upsert": method(
+    z.object({ id: AgentId.optional(), role: AgentRoleTemplate }),
+    z.object({ role: AgentRole }),
+    "Create or update an agent role.",
+  ),
+  "runs.list": method(
+    Page.extend({
+      agentId: AgentId.optional(),
+      threadId: ThreadId.optional(),
+      taskId: TaskId.optional(),
+      status: z.array(AgentRunStatus).optional(),
+    }),
+    pageOut(AgentRun),
+    "List agent runs.",
+  ),
+  "runs.cancel": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Cancel a run."),
+
+  /* decisions & allowances */
+  "decisions.list": method(
+    Page.extend({ status: z.array(DecisionStatus).optional(), taskId: TaskId.optional() }),
+    pageOut(DecisionRequest),
+    "List decision requests (the approval inbox).",
+  ),
+  "decisions.resolve": method(
+    z.object({ id: DecisionId, resolution: DecisionResolution }),
+    z.object({ decision: DecisionRequest, allowance: Allowance.optional() }),
+    "Approve once, approve and grant a standing allowance, or deny.",
+  ),
+  "allowances.list": method(
+    Page.extend({ roleId: AgentId.optional(), includeRevoked: z.boolean().default(false) }),
+    pageOut(Allowance),
+    "List standing allowances.",
+  ),
+  "allowances.revoke": method(z.object({ id: AllowanceId }), z.object({ allowance: Allowance }), "Revoke."),
+  "quietTime.get": method(Empty, z.object({ config: QuietTimeConfig }), "Read quiet-time settings."),
+  "quietTime.set": method(z.object({ config: QuietTimeConfig }), z.object({ config: QuietTimeConfig }), "Update."),
+
+  /* memory */
+  "memory.search": method(
+    z.object({
+      query: z.string().min(1),
+      scopeRoleId: AgentId.optional(),
+      asOf: Timestamp.optional(),
+      limit: z.number().int().min(1).max(100).default(20),
+    }),
+    z.object({ hits: z.array(MemorySearchHit) }),
+    "Hybrid (FTS + vector + graph) search over current facts.",
+  ),
+  "memory.facts.history": method(
+    z.object({ entity: z.string().min(1), predicate: z.string().optional() }),
+    z.object({ facts: z.array(MemoryFact) }),
+    "Full bi-temporal history for an entity.",
+  ),
+  "memory.blocks.list": method(
+    z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional() }),
+    z.object({ blocks: z.array(WorkingMemoryBlock) }),
+    "List working-memory blocks.",
+  ),
+  "memory.blocks.update": method(
+    z.object({ id: BlockId, content: z.string(), expectedVersion: z.number().int().nonnegative() }),
+    z.object({ block: WorkingMemoryBlock }),
+    "Update a block with optimistic concurrency (fails on version mismatch).",
+  ),
+  "memory.proposals.list": method(
+    Page.extend({ status: z.enum(["pending", "approved", "rejected"]).optional() }),
+    pageOut(BoundaryProposal),
+    "List boundary proposals.",
+  ),
+  "memory.proposals.resolve": method(
+    z.object({ id: ProposalId, approve: z.boolean() }),
+    z.object({ proposal: BoundaryProposal }),
+    "Approve or reject a boundary proposal.",
+  ),
+
+  /* events & connectors */
+  "events.list": method(
+    Page.extend({ source: EventSource.optional() }),
+    pageOut(InboundEvent),
+    "List inbound events.",
+  ),
+  "routing.rules.list": method(Empty, z.object({ rules: z.array(EventRoutingRule) }), "List routing rules."),
+  "routing.rules.upsert": method(
+    z.object({ rule: EventRoutingRule.partial({ id: true }) }),
+    z.object({ rule: EventRoutingRule }),
+    "Create or update a routing rule.",
+  ),
+  "connectors.list": method(Empty, z.object({ connectors: z.array(ConnectorConfig) }), "List connectors."),
+  "connectors.upsert": method(
+    z.object({ connector: ConnectorConfig.partial({ id: true, status: true }) }),
+    z.object({ connector: ConnectorConfig }),
+    "Create or update a connector.",
+  ),
+
+  /* mesh */
+  "mesh.pods.list": method(Empty, z.object({ pods: z.array(PodNode) }), "List known pods."),
+} as const;
+
+export type RpcMethodMap = typeof RpcMethods;
+export type RpcMethod = keyof RpcMethodMap;
+export const RpcMethodName = z.enum(Object.keys(RpcMethods) as [RpcMethod, ...RpcMethod[]]);
+
+/** What callers pass (defaults optional). */
+export type RpcInput<M extends RpcMethod> = z.input<RpcMethodMap[M]["input"]>;
+/** What handlers receive after parsing (defaults applied). */
+export type RpcParams<M extends RpcMethod> = z.output<RpcMethodMap[M]["input"]>;
+export type RpcOutput<M extends RpcMethod> = z.output<RpcMethodMap[M]["output"]>;
+
+/** Server-side handler map shape — implement once in core, expose over HTTP/WS and as agent tools. */
+export type RpcHandlers<Ctx = unknown> = {
+  [M in RpcMethod]: (params: RpcParams<M>, ctx: Ctx) => Promise<RpcOutput<M>>;
+};
+
+export const RpcRequest = z.object({
+  id: z.string().min(1),
+  method: RpcMethodName,
+  params: z.unknown().optional(),
+});
+export type RpcRequest = z.infer<typeof RpcRequest>;
+
+export const RpcErrorCode = z.enum([
+  "bad_request",
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "conflict",
+  "needs_approval",
+  "rate_limited",
+  "internal",
+  "unavailable",
+]);
+export type RpcErrorCode = z.infer<typeof RpcErrorCode>;
+
+export const RpcError = z.object({
+  code: RpcErrorCode,
+  message: z.string(),
+  data: z.unknown().optional(),
+});
+export type RpcError = z.infer<typeof RpcError>;
+
+export const RpcResponse = z.discriminatedUnion("ok", [
+  z.object({ id: z.string(), ok: z.literal(true), result: z.unknown() }),
+  z.object({ id: z.string(), ok: z.literal(false), error: RpcError }),
+]);
+export type RpcResponse = z.infer<typeof RpcResponse>;
+
+/** Validate params for a known method. Throws ZodError on invalid input. */
+export function parseRpcParams<M extends RpcMethod>(m: M, params: unknown): RpcParams<M> {
+  return RpcMethods[m].input.parse(params ?? {}) as RpcParams<M>;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Live stream (WebSocket frames / SSE `data:` payloads)                    */
+/* ------------------------------------------------------------------------ */
+
+export const HelmStreamEvent = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("task.created"), task: Task }),
+  z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
+  z.object({ type: z.literal("breadcrumb.added"), breadcrumb: Breadcrumb }),
+  z.object({ type: z.literal("thread.created"), thread: Thread }),
+  z.object({ type: z.literal("thread.updated"), thread: Thread }),
+  z.object({ type: z.literal("message.created"), message: ThreadMessage }),
+  /** Incremental assistant text while a run streams; finalized by `message.created`. */
+  z.object({
+    type: z.literal("message.delta"),
+    threadId: ThreadId,
+    runId: RunId,
+    messageId: MessageId,
+    delta: z.string(),
+  }),
+  z.object({ type: z.literal("run.started"), run: AgentRun }),
+  z.object({ type: z.literal("run.updated"), run: AgentRun }),
+  z.object({ type: z.literal("run.finished"), run: AgentRun }),
+  z.object({ type: z.literal("decision.requested"), decision: DecisionRequest }),
+  z.object({ type: z.literal("decision.resolved"), decision: DecisionRequest }),
+  z.object({ type: z.literal("allowance.changed"), allowance: Allowance }),
+  z.object({ type: z.literal("memory.fact.added"), fact: MemoryFact }),
+  z.object({ type: z.literal("memory.block.updated"), block: WorkingMemoryBlock }),
+  z.object({ type: z.literal("memory.proposal.created"), proposal: BoundaryProposal }),
+  z.object({ type: z.literal("event.received"), event: InboundEvent }),
+  z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),
+  z.object({ type: z.literal("pod.status"), podId: PodId, status: PodStatus }),
+  z.object({ type: z.literal("quiet_time.changed"), config: QuietTimeConfig }),
+  z.object({ type: z.literal("heartbeat") }),
+]);
+export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;
+export type HelmStreamEventType = HelmStreamEvent["type"];
+
+/** Topic = prefix before the first dot (`task`, `run`, `decision`, ...). */
+export const streamTopicOf = (e: Pick<HelmStreamEvent, "type">): string => e.type.split(".")[0] ?? e.type;
+
+export const HelmClientFrame = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("rpc"), request: RpcRequest }),
+  z.object({
+    kind: z.literal("subscribe"),
+    /** Empty or omitted = all topics. */
+    topics: z.array(z.string()).default([]),
+    /** Resume after this sequence number (replays missed events if retained). */
+    sinceSeq: z.number().int().nonnegative().optional(),
+  }),
+  z.object({ kind: z.literal("unsubscribe"), topics: z.array(z.string()).default([]) }),
+]);
+export type HelmClientFrame = z.infer<typeof HelmClientFrame>;
+
+export const HelmServerFrame = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("hello"),
+    podId: PodId,
+    serverVersion: z.string(),
+    protocolVersion: z.number().int(),
+  }),
+  z.object({ kind: z.literal("rpc_result"), response: RpcResponse }),
+  z.object({ kind: z.literal("event"), seq: z.number().int().nonnegative(), at: Timestamp, event: HelmStreamEvent }),
+]);
+export type HelmServerFrame = z.infer<typeof HelmServerFrame>;

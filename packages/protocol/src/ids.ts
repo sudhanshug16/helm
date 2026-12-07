@@ -1,0 +1,153 @@
+import { z } from "zod";
+
+/**
+ * Prefixed, lexicographically sortable IDs: `<prefix>_<ULID>`.
+ *
+ * ULIDs are 26 Crockford base32 chars (48-bit ms timestamp + 80 bits of
+ * randomness), so IDs sort by creation time and are safe to generate on any
+ * pod without coordination.
+ */
+
+export const ID_PREFIXES = {
+  task: "task",
+  thread: "thr",
+  message: "msg",
+  agent: "agt",
+  run: "run",
+  decision: "dec",
+  allowance: "alw",
+  event: "evt",
+  memory: "mem",
+  block: "blk",
+  pod: "pod",
+  browserAction: "brw",
+  proposal: "prop",
+  op: "op",
+  breadcrumb: "crumb",
+  connector: "conn",
+  rule: "rule",
+  command: "cmd",
+} as const;
+
+export type IdKind = keyof typeof ID_PREFIXES;
+export type IdPrefix = (typeof ID_PREFIXES)[IdKind];
+export type PrefixedId<P extends IdPrefix = IdPrefix> = `${P}_${string}`;
+
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+export const ULID_REGEX = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+
+let lastTime = -1;
+let lastRandom: number[] = [];
+
+function randomChars(n: number): number[] {
+  const bytes = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(bytes, (b) => b & 31);
+}
+
+/**
+ * Monotonic ULID: strictly increasing across calls in this process. If `now`
+ * is the same as or earlier than the previous call (same ms or clock skew),
+ * the previous timestamp is reused and its randomness incremented.
+ */
+export function ulid(now: number = Date.now()): string {
+  if (!Number.isSafeInteger(now) || now < 0) throw new RangeError(`invalid ULID time: ${now}`);
+  let random: number[];
+  if (now <= lastTime && lastRandom.length === 16) {
+    // Same (or skewed-back) ms: increment previous randomness to stay monotonic.
+    random = [...lastRandom];
+    let i = 15;
+    while (i >= 0 && random[i] === 31) random[i--] = 0;
+    if (i < 0) throw new Error("ULID randomness overflow within one millisecond");
+    random[i] = (random[i] ?? 0) + 1;
+    now = lastTime;
+  } else {
+    random = randomChars(16);
+  }
+  lastTime = now;
+  lastRandom = random;
+
+  let time = "";
+  let t = now;
+  for (let i = 0; i < 10; i++) {
+    time = CROCKFORD[t % 32] + time;
+    t = Math.floor(t / 32);
+  }
+  return time + random.map((c) => CROCKFORD[c]).join("");
+}
+
+/** Decode the millisecond timestamp embedded in a ULID or prefixed ID. */
+export function ulidTime(idOrUlid: string): number {
+  const u = idOrUlid.slice(idOrUlid.lastIndexOf("_") + 1);
+  if (!ULID_REGEX.test(u)) throw new Error(`not a ULID: ${idOrUlid}`);
+  let t = 0;
+  for (const ch of u.slice(0, 10)) t = t * 32 + CROCKFORD.indexOf(ch);
+  return t;
+}
+
+export function newId<K extends IdKind>(kind: K, now?: number): PrefixedId<(typeof ID_PREFIXES)[K]> {
+  return `${ID_PREFIXES[kind]}_${ulid(now)}` as PrefixedId<(typeof ID_PREFIXES)[K]>;
+}
+
+export function idSchema<P extends IdPrefix>(prefix: P) {
+  return z.templateLiteral([z.literal(`${prefix}_`), z.string().regex(ULID_REGEX)]);
+}
+
+export function isIdOf<K extends IdKind>(kind: K, value: unknown): value is PrefixedId<(typeof ID_PREFIXES)[K]> {
+  return typeof value === "string" && idSchema(ID_PREFIXES[kind]).safeParse(value).success;
+}
+
+export const TaskId = idSchema("task");
+export const ThreadId = idSchema("thr");
+export const MessageId = idSchema("msg");
+export const AgentId = idSchema("agt");
+export const RunId = idSchema("run");
+export const DecisionId = idSchema("dec");
+export const AllowanceId = idSchema("alw");
+export const EventId = idSchema("evt");
+export const MemoryId = idSchema("mem");
+export const BlockId = idSchema("blk");
+export const PodId = idSchema("pod");
+export const BrowserActionId = idSchema("brw");
+export const ProposalId = idSchema("prop");
+export const OpId = idSchema("op");
+export const BreadcrumbId = idSchema("crumb");
+export const ConnectorId = idSchema("conn");
+export const RuleId = idSchema("rule");
+export const CommandId = idSchema("cmd");
+
+export type TaskId = z.infer<typeof TaskId>;
+export type ThreadId = z.infer<typeof ThreadId>;
+export type MessageId = z.infer<typeof MessageId>;
+export type AgentId = z.infer<typeof AgentId>;
+export type RunId = z.infer<typeof RunId>;
+export type DecisionId = z.infer<typeof DecisionId>;
+export type AllowanceId = z.infer<typeof AllowanceId>;
+export type EventId = z.infer<typeof EventId>;
+export type MemoryId = z.infer<typeof MemoryId>;
+export type BlockId = z.infer<typeof BlockId>;
+export type PodId = z.infer<typeof PodId>;
+export type BrowserActionId = z.infer<typeof BrowserActionId>;
+export type ProposalId = z.infer<typeof ProposalId>;
+export type OpId = z.infer<typeof OpId>;
+export type BreadcrumbId = z.infer<typeof BreadcrumbId>;
+export type ConnectorId = z.infer<typeof ConnectorId>;
+export type RuleId = z.infer<typeof RuleId>;
+export type CommandId = z.infer<typeof CommandId>;
+
+/* ------------------------------------------------------------------------ */
+/* Human-readable task keys: T-1, T-2, ...                                  */
+/* ------------------------------------------------------------------------ */
+
+export const TASK_KEY_REGEX = /^T-[1-9]\d*$/;
+export const TaskKey = z.templateLiteral([z.literal("T-"), z.string().regex(/^[1-9]\d*$/)]);
+export type TaskKey = z.infer<typeof TaskKey>;
+
+export function formatTaskKey(seq: number): TaskKey {
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError(`task key sequence must be >= 1, got ${seq}`);
+  return `T-${seq}`;
+}
+
+export function parseTaskKey(key: string): number {
+  if (!TASK_KEY_REGEX.test(key)) throw new Error(`invalid task key: ${key}`);
+  return Number(key.slice(2));
+}

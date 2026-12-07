@@ -1,0 +1,146 @@
+import { z } from "zod";
+import { Attachment, AuthorType, Timestamp, ToolCall } from "./common";
+import { AgentId, EventId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
+import { PolicyProfile } from "./policy";
+import { TaskDomain } from "./work-graph";
+
+export const ModelProvider = z.enum(["anthropic", "openai", "gemini", "openrouter", "openai-compatible"]);
+export type ModelProvider = z.infer<typeof ModelProvider>;
+
+export const ReasoningEffort = z.enum(["low", "medium", "high", "xhigh", "max"]);
+export type ReasoningEffort = z.infer<typeof ReasoningEffort>;
+
+export const ModelConfig = z
+  .object({
+    provider: ModelProvider,
+    model: z.string().min(1),
+    /** Required for `openai-compatible`; optional override elsewhere. */
+    baseUrl: z.url().optional(),
+    /**
+     * Where to find the credential: `env:VAR_NAME` or `secret:<ref>` (OS keychain / vault ref).
+     * Raw keys never travel over the protocol.
+     */
+    apiKeyEnvOrRef: z
+      .string()
+      .regex(/^(env|secret):[\w./-]+$/, "use env:VAR or secret:ref, never a raw key")
+      .optional(),
+    effort: ReasoningEffort.optional(),
+    /** Ignored by providers/models that reject sampling params. */
+    temperature: z.number().min(0).max(2).optional(),
+    maxTokens: z.number().int().positive().optional(),
+  })
+  .refine((m) => m.provider !== "openai-compatible" || !!m.baseUrl, {
+    message: "openai-compatible provider requires baseUrl",
+    path: ["baseUrl"],
+  });
+export type ModelConfig = z.infer<typeof ModelConfig>;
+
+export const AgentKind = z.enum(["permanent", "ephemeral"]);
+export type AgentKind = z.infer<typeof AgentKind>;
+
+export const AgentRole = z.object({
+  id: AgentId,
+  /** URL/mention-safe handle, e.g. `builder` → `@builder`. */
+  slug: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/),
+  name: z.string().min(1),
+  description: z.string(),
+  kind: AgentKind,
+  defaultDomain: TaskDomain.default("hybrid"),
+  systemInstructions: z.string().min(1),
+  modelConfig: ModelConfig,
+  /** Glob patterns over tool names. Empty = no tools. */
+  allowedTools: z.array(z.string()).default([]),
+  allowedMcpServers: z.array(z.string()).default([]),
+  policyProfile: PolicyProfile,
+  /** Archive side chats spawned by this role once their task lands. */
+  autoArchiveSideChats: z.boolean().default(true),
+  isDefaultPack: z.boolean().default(false),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+});
+export type AgentRole = z.infer<typeof AgentRole>;
+
+/** Role definition without identity/timestamps — what role packs ship and what `agents.upsert` accepts. */
+export const AgentRoleTemplate = AgentRole.omit({ id: true, createdAt: true, updatedAt: true });
+export type AgentRoleTemplate = z.infer<typeof AgentRoleTemplate>;
+
+export const ThreadKind = z.enum(["role_main", "side_chat", "task_thread"]);
+export type ThreadKind = z.infer<typeof ThreadKind>;
+
+export const ThreadStatus = z.enum(["active", "archived"]);
+export type ThreadStatus = z.infer<typeof ThreadStatus>;
+
+export const Thread = z
+  .object({
+    id: ThreadId,
+    roleId: AgentId,
+    taskId: TaskId.optional(),
+    title: z.string(),
+    kind: ThreadKind,
+    parentThreadId: ThreadId.optional(),
+    branchFromMessageId: MessageId.optional(),
+    status: ThreadStatus.default("active"),
+    autoArchiveOnTaskLand: z.boolean().default(false),
+    unreadCount: z.number().int().nonnegative().default(0),
+    lastReadAt: Timestamp.optional(),
+    createdAt: Timestamp,
+    updatedAt: Timestamp,
+  })
+  .refine((t) => t.kind !== "task_thread" || !!t.taskId, {
+    message: "task_thread requires taskId",
+    path: ["taskId"],
+  })
+  .refine((t) => !t.branchFromMessageId || !!t.parentThreadId, {
+    message: "branchFromMessageId requires parentThreadId",
+    path: ["parentThreadId"],
+  });
+export type Thread = z.infer<typeof Thread>;
+
+export const ThreadMessage = z.object({
+  id: MessageId,
+  threadId: ThreadId,
+  authorType: AuthorType,
+  authorId: z.string().min(1),
+  authorName: z.string(),
+  content: z.string(),
+  attachments: z.array(Attachment).default([]),
+  toolCalls: z.array(ToolCall).default([]),
+  /** Run that produced this message, for agent-authored messages. */
+  runId: RunId.optional(),
+  createdAt: Timestamp,
+});
+export type ThreadMessage = z.infer<typeof ThreadMessage>;
+
+export const AgentRunStatus = z.enum([
+  "queued",
+  "running",
+  "waiting_decision",
+  "waiting_input",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type AgentRunStatus = z.infer<typeof AgentRunStatus>;
+
+export const TERMINAL_RUN_STATUSES: readonly AgentRunStatus[] = ["completed", "failed", "cancelled"];
+export const isTerminalRunStatus = (s: AgentRunStatus): boolean => TERMINAL_RUN_STATUSES.includes(s);
+
+export const AgentRun = z.object({
+  id: RunId,
+  agentId: AgentId,
+  threadId: ThreadId,
+  taskId: TaskId.optional(),
+  podId: PodId,
+  status: AgentRunStatus,
+  model: z.string(),
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  cachedTokens: z.number().int().nonnegative().default(0),
+  estimatedCostUsd: z.number().nonnegative().default(0),
+  triggerEventId: EventId.optional(),
+  startedAt: Timestamp.optional(),
+  finishedAt: Timestamp.optional(),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+});
+export type AgentRun = z.infer<typeof AgentRun>;

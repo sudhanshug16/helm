@@ -1,0 +1,82 @@
+import { z } from "zod";
+import { Timestamp } from "./common";
+import { AgentId, BlockId, MemoryId, MessageId, ProposalId } from "./ids";
+
+export const MemoryFactType = z.enum(["entity", "rule", "decision", "preference", "source_of_record"]);
+export type MemoryFactType = z.infer<typeof MemoryFactType>;
+
+/**
+ * Bi-temporal fact triple.
+ * - Valid time: `validFrom` / `validUntil` — when the fact was true in the world.
+ * - Transaction time: `ingestedAt` / `supersededBy` — when Helm learned / replaced it.
+ */
+export const MemoryFact = z
+  .object({
+    id: MemoryId,
+    entity: z.string().min(1),
+    predicate: z.string().min(1),
+    object: z.string(),
+    factType: MemoryFactType,
+    /** Unset = global; set = only visible to this role. */
+    scopeRoleId: AgentId.optional(),
+    confidence: z.number().min(0).max(1),
+    provenanceMessageIds: z.array(MessageId).default([]),
+    validFrom: Timestamp,
+    validUntil: Timestamp.optional(),
+    ingestedAt: Timestamp,
+    supersededBy: MemoryId.optional(),
+  })
+  .refine((f) => !f.validUntil || f.validUntil >= f.validFrom, {
+    message: "validUntil must not precede validFrom",
+    path: ["validUntil"],
+  });
+export type MemoryFact = z.infer<typeof MemoryFact>;
+
+/** True if the fact is current (not superseded) and valid at `at`. */
+export function isFactCurrent(fact: MemoryFact, at: Date = new Date()): boolean {
+  if (fact.supersededBy) return false;
+  const t = at.getTime();
+  if (new Date(fact.validFrom).getTime() > t) return false;
+  return !fact.validUntil || new Date(fact.validUntil).getTime() > t;
+}
+
+export const MemoryScope = z.enum(["global", "role", "task"]);
+export type MemoryScope = z.infer<typeof MemoryScope>;
+
+/** Always-in-context, small, editable memory block (persona, project brief, task scratchpad). */
+export const WorkingMemoryBlock = z.object({
+  id: BlockId,
+  scope: MemoryScope,
+  /** `"global"` for global scope, else the role / task id. */
+  scopeId: z.string().min(1),
+  label: z.string().min(1),
+  content: z.string(),
+  /** Optimistic-concurrency version; increments on every write. */
+  version: z.number().int().nonnegative(),
+  updatedBy: z.string().min(1),
+  updatedAt: Timestamp,
+});
+export type WorkingMemoryBlock = z.infer<typeof WorkingMemoryBlock>;
+
+export const BoundaryProposalStatus = z.enum(["pending", "approved", "rejected"]);
+export type BoundaryProposalStatus = z.infer<typeof BoundaryProposalStatus>;
+
+/** Agent-proposed rule/boundary learned from interactions; owner approves before it binds. */
+export const BoundaryProposal = z.object({
+  id: ProposalId,
+  title: z.string().min(1),
+  rationale: z.string(),
+  proposedRule: z.string().min(1),
+  evidenceMessageIds: z.array(MessageId).default([]),
+  status: BoundaryProposalStatus.default("pending"),
+  createdAt: Timestamp,
+  resolvedAt: Timestamp.optional(),
+});
+export type BoundaryProposal = z.infer<typeof BoundaryProposal>;
+
+export const MemorySearchHit = z.object({
+  fact: MemoryFact,
+  score: z.number(),
+  matchedBy: z.enum(["fts", "vector", "graph", "hybrid"]),
+});
+export type MemorySearchHit = z.infer<typeof MemorySearchHit>;

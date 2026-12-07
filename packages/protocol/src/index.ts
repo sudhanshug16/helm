@@ -1,0 +1,17 @@
+/**
+ * @helm/protocol — the canonical contract shared by every Helm subsystem
+ * (core, daemon, desktop, mobile, chrome-extension, android-control).
+ *
+ * Every export is a Zod schema plus a same-named TypeScript type, or a small
+ * pure helper. No I/O, no runtime state beyond the monotonic ULID generator.
+ */
+export * from "./common";
+export * from "./ids";
+export * from "./work-graph";
+export * from "./policy";
+export * from "./agents";
+export * from "./memory";
+export * from "./events";
+export * from "./mesh";
+export * from "./rpc";
+export * from "./role-packs";

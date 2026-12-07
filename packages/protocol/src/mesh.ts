@@ -1,0 +1,270 @@
+import { z } from "zod";
+import { JsonObject, Timestamp } from "./common";
+import { BrowserActionId, CommandId, OpId, PodId, RunId } from "./ids";
+
+/* ------------------------------------------------------------------------ */
+/* Pods                                                                     */
+/* ------------------------------------------------------------------------ */
+
+export const BrowserCapability = z.enum(["chrome_extension", "managed_playwright"]);
+export type BrowserCapability = z.infer<typeof BrowserCapability>;
+
+export const PodCapabilities = z.object({
+  browsers: z.array(BrowserCapability).default([]),
+  hasAndroidControl: z.boolean().default(false),
+  hasT3: z.boolean().default(false),
+  os: z.enum(["macos", "linux", "windows", "android", "ios"]),
+  arch: z.enum(["x64", "arm64"]),
+  labels: z.array(z.string()).default([]),
+});
+export type PodCapabilities = z.infer<typeof PodCapabilities>;
+
+export const PodStatus = z.enum(["online", "degraded", "offline"]);
+export type PodStatus = z.infer<typeof PodStatus>;
+
+export const PodNode = z.object({
+  id: PodId,
+  name: z.string().min(1),
+  tailscaleIp: z.union([z.ipv4(), z.ipv6()]).optional(),
+  baseUrl: z.url(),
+  capabilities: PodCapabilities,
+  status: PodStatus,
+  /** Holds the anchor lease: sequencing authority for the op log & owner of connectors. */
+  isAnchor: z.boolean().default(false),
+  lastHeartbeatAt: Timestamp,
+  version: z.string(),
+});
+export type PodNode = z.infer<typeof PodNode>;
+
+/* ------------------------------------------------------------------------ */
+/* Hybrid logical clock + op log                                            */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * HLC encoded as `"<wallMs:13 digits>.<counter:4 hex>.<podId>"` — fixed-width
+ * so plain string comparison gives causal order (ties broken by pod id).
+ */
+export const HLC_REGEX = /^\d{13}\.[0-9a-f]{4}\.pod_[0-9A-HJKMNP-TV-Z]{26}$/;
+export const Hlc = z.string().regex(HLC_REGEX);
+export type Hlc = z.infer<typeof Hlc>;
+
+export interface HlcParts {
+  wallMs: number;
+  counter: number;
+  podId: string;
+}
+
+export function encodeHlc({ wallMs, counter, podId }: HlcParts): Hlc {
+  if (counter < 0 || counter > 0xffff) throw new RangeError(`HLC counter out of range: ${counter}`);
+  return `${String(wallMs).padStart(13, "0")}.${counter.toString(16).padStart(4, "0")}.${podId}`;
+}
+
+export function decodeHlc(hlc: Hlc): HlcParts {
+  const [wall, counter, podId] = hlc.split(".");
+  if (!wall || !counter || !podId) throw new Error(`invalid HLC: ${hlc}`);
+  return { wallMs: Number(wall), counter: parseInt(counter, 16), podId };
+}
+
+export const compareHlc = (a: Hlc, b: Hlc): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Advance a local HLC for a send/local event, or merge with a received remote HLC. */
+export function tickHlc(local: HlcParts, now: number = Date.now(), remote?: HlcParts): HlcParts {
+  const maxWall = Math.max(now, local.wallMs, remote?.wallMs ?? 0);
+  let counter = 0;
+  if (maxWall === local.wallMs && remote && maxWall === remote.wallMs) {
+    counter = Math.max(local.counter, remote.counter) + 1;
+  } else if (maxWall === local.wallMs) {
+    counter = local.counter + 1;
+  } else if (remote && maxWall === remote.wallMs) {
+    counter = remote.counter + 1;
+  }
+  return { wallMs: maxWall, counter, podId: local.podId };
+}
+
+export const OpKind = z.enum(["upsert", "patch", "delete", "append"]);
+export type OpKind = z.infer<typeof OpKind>;
+
+/** Hash-chained, per-pod replicated operation. `hash = sha256(prevHash + canonicalJSON(entry sans hash))`. */
+export const OpLogEntry = z.object({
+  seq: z.number().int().nonnegative(),
+  podId: PodId,
+  hlc: Hlc,
+  opId: OpId,
+  kind: OpKind,
+  /** Prefixed id of the entity touched (task_, thr_, mem_, ...). */
+  entityId: z.string().min(1),
+  payload: JsonObject,
+  prevHash: z.string().regex(/^[0-9a-f]{64}$/),
+  hash: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type OpLogEntry = z.infer<typeof OpLogEntry>;
+
+export const GENESIS_HASH = "0".repeat(64);
+
+/* ------------------------------------------------------------------------ */
+/* Browser control (helmd <-> apps/chrome-extension over WebSocket)         */
+/* ------------------------------------------------------------------------ */
+
+export const BrowserTabInfo = z.object({
+  tabId: z.number().int(),
+  windowId: z.number().int(),
+  url: z.string(),
+  title: z.string(),
+  favIconUrl: z.string().optional(),
+  active: z.boolean(),
+  /** User explicitly handed this tab to Helm. Agents may only act on delegated tabs. */
+  delegated: z.boolean(),
+  delegatedAt: Timestamp.optional(),
+});
+export type BrowserTabInfo = z.infer<typeof BrowserTabInfo>;
+
+export const BrowserAction = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("snapshot_aria"), interestingOnly: z.boolean().default(true) }),
+  z.object({ kind: z.literal("click"), ref: z.string().min(1) }),
+  z.object({
+    kind: z.literal("type"),
+    ref: z.string().min(1),
+    text: z.string(),
+    submit: z.boolean().default(false),
+  }),
+  z.object({ kind: z.literal("navigate"), url: z.url() }),
+  z.object({ kind: z.literal("screenshot"), fullPage: z.boolean().default(false) }),
+]);
+export type BrowserAction = z.infer<typeof BrowserAction>;
+export type BrowserActionKind = BrowserAction["kind"];
+
+export const BrowserActionRequest = z.object({
+  id: BrowserActionId,
+  tabId: z.number().int(),
+  runId: RunId.optional(),
+  action: BrowserAction,
+  timeoutMs: z.number().int().positive().default(15_000),
+});
+export type BrowserActionRequest = z.infer<typeof BrowserActionRequest>;
+
+export const BrowserActionResult = z.object({
+  requestId: BrowserActionId,
+  ok: z.boolean(),
+  error: z.string().optional(),
+  /** Present for `snapshot_aria`: YAML-ish ARIA tree with `[ref=...]` handles. */
+  ariaSnapshot: z.string().optional(),
+  /** Present for `screenshot`. */
+  screenshot: z.object({ mimeType: z.enum(["image/png", "image/jpeg"]), base64: z.string() }).optional(),
+  /** Page state after the action. */
+  url: z.string().optional(),
+  title: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
+});
+export type BrowserActionResult = z.infer<typeof BrowserActionResult>;
+
+export const CHROME_EXT_PROTOCOL_VERSION = 1;
+
+/** Every frame on the helmd <-> extension socket. Comments mark which side sends each frame. */
+export const ChromeExtMessage = z.discriminatedUnion("type", [
+  // ext -> helmd
+  z.object({
+    type: z.literal("hello"),
+    protocolVersion: z.number().int(),
+    extensionVersion: z.string(),
+    browser: z.string(),
+    profileLabel: z.string().optional(),
+    /** Pairing token issued by helmd (shown in the desktop app). */
+    token: z.string().min(1),
+  }),
+  // helmd -> ext
+  z.object({ type: z.literal("auth_ok"), podId: PodId, sessionId: z.string() }),
+  z.object({ type: z.literal("auth_failed"), reason: z.string() }),
+  // both directions
+  z.object({ type: z.literal("ping"), nonce: z.string() }),
+  z.object({ type: z.literal("pong"), nonce: z.string() }),
+  // helmd -> ext
+  z.object({ type: z.literal("list_tabs"), requestId: z.string() }),
+  // ext -> helmd
+  z.object({ type: z.literal("tabs"), requestId: z.string(), tabs: z.array(BrowserTabInfo) }),
+  // ext -> helmd (user delegated a tab from the extension UI)
+  z.object({ type: z.literal("delegate_tab"), tab: BrowserTabInfo }),
+  // both: user revoked in UI, or helmd releases the tab
+  z.object({ type: z.literal("revoke_tab"), tabId: z.number().int(), reason: z.string().optional() }),
+  // helmd -> ext
+  z.object({ type: z.literal("action"), request: BrowserActionRequest }),
+  // ext -> helmd
+  z.object({ type: z.literal("action_result"), result: BrowserActionResult }),
+  // both: agent asks human to take over (captcha / login), or human grabbed control
+  z.object({
+    type: z.literal("human_takeover"),
+    tabId: z.number().int(),
+    initiatedBy: z.enum(["agent", "human"]),
+    reason: z.string(),
+    active: z.boolean(),
+  }),
+  // both: emergency stop — cancel in-flight actions and revoke all delegations
+  z.object({ type: z.literal("stop_all"), reason: z.string().optional() }),
+  z.object({ type: z.literal("error"), message: z.string(), requestId: z.string().optional() }),
+]);
+export type ChromeExtMessage = z.infer<typeof ChromeExtMessage>;
+export type ChromeExtMessageType = ChromeExtMessage["type"];
+
+/* ------------------------------------------------------------------------ */
+/* Android control (helmd <-> apps/android-control)                         */
+/* ------------------------------------------------------------------------ */
+
+export const AndroidControlEvent = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("notification_received"),
+    notificationKey: z.string(),
+    packageName: z.string(),
+    appName: z.string(),
+    title: z.string(),
+    text: z.string(),
+    canInlineReply: z.boolean(),
+    postedAt: Timestamp,
+  }),
+  z.object({
+    type: z.literal("sms_received"),
+    from: z.string(),
+    body: z.string(),
+    receivedAt: Timestamp,
+  }),
+  z.object({
+    type: z.literal("accessibility_snapshot"),
+    commandId: CommandId,
+    packageName: z.string(),
+    /** Serialized node tree with stable `ref`s for tapping. */
+    tree: z.string(),
+  }),
+  z.object({
+    type: z.literal("command_result"),
+    commandId: CommandId,
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+]);
+export type AndroidControlEvent = z.infer<typeof AndroidControlEvent>;
+
+export const AndroidCommand = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("inline_reply"),
+    commandId: CommandId,
+    notificationKey: z.string(),
+    text: z.string().min(1),
+  }),
+  z.object({ type: z.literal("sms_send"), commandId: CommandId, to: z.string().min(3), body: z.string().min(1) }),
+  z.object({
+    type: z.literal("launch_intent"),
+    commandId: CommandId,
+    action: z.string(),
+    packageName: z.string().optional(),
+    data: z.string().optional(),
+    extras: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  }),
+  z.object({ type: z.literal("accessibility_snapshot"), commandId: CommandId, packageName: z.string().optional() }),
+  z.object({
+    type: z.literal("accessibility_tap"),
+    commandId: CommandId,
+    target: z.union([
+      z.object({ ref: z.string().min(1) }),
+      z.object({ x: z.number().nonnegative(), y: z.number().nonnegative() }),
+    ]),
+  }),
+]);
+export type AndroidCommand = z.infer<typeof AndroidCommand>;

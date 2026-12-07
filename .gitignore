@@ -1,0 +1,42 @@
+# deps
+node_modules/
+.pnp.*
+
+# build output
+dist/
+build/
+out/
+target/
+*.tsbuildinfo
+.turbo/
+
+# runtime data
+*.sqlite
+*.sqlite-*
+*.sqlite3*
+*.db
+*.db-*
+.helm/
+logs/
+*.log
+
+# env & secrets
+.env
+.env.*
+!.env.example
+
+# mobile / desktop toolchains
+.expo/
+.expo-shared/
+ios/Pods/
+android/.gradle/
+*.apk
+*.aab
+
+# editors & OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+coverage/
