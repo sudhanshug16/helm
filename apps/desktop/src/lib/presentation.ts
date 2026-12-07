@@ -4,12 +4,13 @@ export const taskStatuses: Record<TaskStatus, string> = {
   backlog: "Backlog", working: "Working", needs_decision: "Needs decision", parked: "Parked",
   ready: "Ready", shipped: "Shipped", archived: "Archived",
 };
-export const domains: Record<TaskDomain, string> = { hybrid: "Hybrid", engineering: "Engineering", ops: "Ops" };
+export const domains: Record<TaskDomain, string> = { hybrid: "All", engineering: "Engineering", ops: "Ops" };
+export const domainTags: Record<TaskDomain, string> = { hybrid: "Hybrid", engineering: "Eng", ops: "Ops" };
 
 export const textLabel = (value: string) => value.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
 export const matchesDomain = (task: Task, domain: TaskDomain) => domain === "hybrid" || task.domain === domain || task.domain === "hybrid";
 export const sortTasks = (a: Task, b: Task) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
-export const priorityTone = { urgent: "danger", high: "amber", normal: "quiet", low: "quiet" };
+export const priorityTone = { urgent: "bad", high: "warn", normal: "quiet", low: "quiet" } as const;
 export const roleIcons = { orchestrator: "Orbit", builder: "Code", support: "Headphones", bizops: "Layers", growth: "TrendingUp" } as const;
 
 export function dateTime(value?: string) {
@@ -36,4 +37,14 @@ export function taskSearch(task: Task, query: string) {
 
 export function isEditing(target: EventTarget | null) {
   return target instanceof HTMLElement && !!target.closest("input, textarea, select, [contenteditable=true], dialog");
+}
+
+export const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+export const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+
+export function shortTime(value?: string, now = Date.now()) {
+  if (!value) return "—";
+  const date = new Date(value);
+  const sameDay = new Date(now).toDateString() === date.toDateString();
+  return new Intl.DateTimeFormat(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" }).format(date);
 }

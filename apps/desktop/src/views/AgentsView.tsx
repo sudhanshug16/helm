@@ -1,128 +1,179 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowUpRight, GitBranch, MessageCircle, PanelRightClose, PanelRightOpen, Pencil, Plus } from "lucide-react";
-import { type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
+import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus } from "lucide-react";
+import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
 import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
-import { Badge, Composer, Empty, Modal, PageHeading, RoleAvatar, useAction } from "../components/ui";
-import { age, textLabel } from "../lib/presentation";
+import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader } from "../components/ui";
+import { age } from "../lib/presentation";
 import { applyEvent, upsert, useHelmStore } from "../store/useHelmStore";
 
-function ActiveChat({ role, thread, showSide, toggleSide, onFork, onEdit }: {
-  role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>; onEdit: () => void;
+function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, isMain, onNewChat }: {
+  role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>; onEdit: () => void; isMain: boolean; onNewChat: () => void;
 }) {
-  const { call, messageId } = useHelmStore();
+  const { call, messageId, runs } = useHelmStore();
   useThreadRead(thread?.id);
-  return <section className="surface chat-pane">
-    <header className="chat-heading">
-      <RoleAvatar slug={role?.slug} size={20} /><div><h2>{thread?.title || role?.name || "Agent chat"}</h2>
-        <p>{thread?.kind === "role_main" ? "Role main thread" : thread?.kind === "task_thread" ? "Task thread" : "Side chat"}
-          {role ? ` · ${modelSummary(role.modelConfig)}` : ""}</p></div>
-      {role?.modelConfig.provider === "acp" && <Badge tone="blue">ACP</Badge>}
-      {thread?.status === "archived" && <Badge>Archived</Badge>}
-      {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={17} /></button>}
-      <button className="icon-btn" onClick={toggleSide} title="Side chats" aria-label="Toggle side chats" aria-expanded={showSide}>
-        {showSide ? <PanelRightClose size={19} /> : <PanelRightOpen size={19} />}
+  const running = !!thread && runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status));
+  return <section className="flex min-w-0 flex-1 flex-col">
+    <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-5">
+      <RoleAvatar slug={role?.slug} live={running} />
+      <div className="min-w-0 flex-1">
+        <h2 className="truncate text-sm font-semibold text-fg">{isMain || !thread ? role?.name ?? "Agent" : thread.title || "Side chat"}</h2>
+        <p className="truncate text-2xs text-fg-3">{!thread ? role?.description || "Agent" : isMain ? "Main thread" : thread.kind === "task_thread" ? "Task thread" : "Side chat"}{role ? ` · ${modelSummary(role.modelConfig)}` : ""}</p>
+      </div>
+      {running && <Pill tone="info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
+      {role?.modelConfig.provider === "acp" && <Pill>ACP</Pill>}
+      {thread?.status === "archived" && <Pill>Archived</Pill>}
+      {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
+      <button className="icon-btn" onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
+        {showSide ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
       </button>
     </header>
     {thread ? <>
-      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} stickToBottom />
-      <div className="chat-composer"><Composer key={thread.id} placeholder={thread.status === "archived" ? "Thread archived" : "Message this agent…"}
-        disabled={thread.status === "archived"} send={async (content) => {
-          const { message } = await call("threads.send", { threadId: thread.id, content, wake: true });
-          useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
-        }} /></div>
-    </> : <Empty>{role ? "The daemon has not provisioned a main thread for this role." : "Select an agent to start."}</Empty>}
+      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} />
+      <div className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
+        <Composer key={thread.id} autoFocus placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
+          disabled={thread.status === "archived"} send={async (content) => {
+            const { message } = await call("threads.send", { threadId: thread.id, content, wake: true });
+            useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
+          }} />
+      </div></div>
+    </> : <EmptyState icon={MessageSquare} title={role ? `No conversation with ${role.name} yet` : "Pick an agent"}
+      action={role && <button className="btn btn-primary" onClick={onNewChat}><Plus size={13} /> Start a chat</button>}>
+      {role ? "Open a chat to brief this agent, explore an idea, or hand off work. Its main thread appears here once it starts working." : "Choose a role on the left, or create a new agent."}
+    </EmptyState>}
   </section>;
 }
 
 export function AgentsView() {
   const state = useHelmStore();
-  const { roles, threads, threadId, openThread, call, tasks, session } = state;
+  const { roles, threads, threadId, openThread, call, tasks, session, runs } = state;
   const [roleId, setRoleId] = useState<AgentRole["id"]>();
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<AgentRole>();
   const [newChat, setNewChat] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const action = useAction();
 
   useEffect(() => {
-    if (threadId) {
-      setSelectedId(threadId);
-      setShowSide(true);
-    }
+    if (threadId) { setSelectedId(threadId); setShowSide(true); }
   }, [threadId]);
   const role = roles.find((item) => item.id === threads.find((thread) => thread.id === selectedId)?.roleId)
     ?? roles.find((item) => item.id === roleId) ?? roles[0];
   const roleThreads = threads.filter((item) => item.roleId === role?.id);
   const main = roleThreads.find((thread) => thread.kind === "role_main");
   const current = roleThreads.find((thread) => thread.id === selectedId) ?? main;
-  const side = roleThreads.filter((thread) => thread.kind === "side_chat").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const unread = side.reduce((count, item) => count + item.unreadCount, 0);
+  const side = roleThreads.filter((thread) => thread.kind !== "role_main").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const activeSide = side.filter((thread) => thread.status !== "archived");
+  const archivedSide = side.filter((thread) => thread.status === "archived");
   const select = (thread?: Thread) => { setSelectedId(thread?.id); if (thread) openThread(thread.id); };
+  const isLive = (id: AgentRole["id"]) => runs.some((run) => run.agentId === id && !isTerminalRunStatus(run.status));
+  const unreadFor = (id: AgentRole["id"]) => threads.filter((thread) => thread.roleId === id).reduce((sum, thread) => sum + thread.unreadCount, 0);
   const createSide = async (title: string, source?: Thread, message?: ThreadMessage, taskId?: Thread["taskId"]) => {
     if (!role) return;
     const { thread } = await call("threads.create", {
       roleId: role.id, kind: "side_chat", title, taskId: taskId ?? source?.taskId, parentThreadId: source?.id, branchFromMessageId: message?.id,
     });
-    useHelmStore.setState((state) => ({ threads: upsert(state.threads, thread) }));
+    useHelmStore.setState((s) => ({ threads: upsert(s.threads, thread) }));
     select(thread);
     setShowSide(true);
     setNewChat(false);
   };
+  const permanent = roles.filter((item) => item.kind === "permanent");
+  const ephemeral = roles.filter((item) => item.kind !== "permanent");
 
-  return <main className="agents-page">
-    <PageHeading title="Agents" subtitle="Your role packs and their conversations." actions={
-      <button className="btn primary" onClick={() => setModal(true)}><Plus size={16} /> New agent</button>
-    } />
-    <div className="agent-layout" data-side={showSide}>
-      <aside className="surface agents-roster">
-        <header><h2>Roles</h2><Badge>{roles.length}</Badge></header>
-        {roles.map((item) => <button className="agent-item" key={item.id} data-active={role?.id === item.id} onClick={() => {
-          setRoleId(item.id); select(threads.find((thread) => thread.kind === "role_main" && thread.roleId === item.id));
-        }}><RoleAvatar slug={item.slug} /><span><strong>{item.name}</strong><small>{item.isDefaultPack ? "Role pack" : textLabel(item.kind)}</small></span></button>)}
-        {!roles.length && <p className="muted pad">No agent roles.</p>}
+  const roleButton = (item: AgentRole) => {
+    const unread = unreadFor(item.id);
+    const active = role?.id === item.id;
+    return <div key={item.id} className={cx("group flex items-center rounded-lg transition-colors", active ? "bg-active" : "hover:bg-hover")}>
+      <button className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left" onClick={() => {
+        setRoleId(item.id); select(threads.find((thread) => thread.kind === "role_main" && thread.roleId === item.id));
+      }}>
+        <RoleAvatar slug={item.slug} live={isLive(item.id)} />
+        <span className="min-w-0 flex-1"><span className={cx("block truncate text-[13px] font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
+          <span className="block truncate text-2xs text-fg-3">{modelSummary(item.modelConfig)}</span></span>
+        {unread > 0 && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{unread}</span>}
+      </button>
+      <button className="icon-btn mr-1 size-6 opacity-0 group-hover:opacity-100" aria-label={`Edit ${item.name}`} title="Edit" onClick={() => setEditing(item)}><Pencil size={12} /></button>
+    </div>;
+  };
+
+  const sideItem = (thread: Thread) => {
+    const task = tasks.find((item) => item.id === thread.taskId);
+    const active = current?.id === thread.id;
+    return <div key={thread.id} className={cx("group rounded-lg border px-3 py-2.5 transition-colors", active ? "border-line-2 bg-active" : "border-transparent hover:bg-hover")}>
+      <button className="flex w-full items-start gap-2 text-left" onClick={() => select(thread)}>
+        {thread.parentThreadId ? <GitBranch size={13} className="mt-0.5 shrink-0 text-fg-3" /> : <MessageSquare size={13} className="mt-0.5 shrink-0 text-fg-3" />}
+        <span className="min-w-0 flex-1"><span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{thread.title || "Untitled side chat"}</span>
+          <span className="mt-1 flex flex-wrap items-center gap-1 text-2xs text-fg-3">
+            {task && <span className="font-mono">{task.key}</span>}
+            <span className="tnum">{age(thread.updatedAt)}</span>
+            {thread.status !== "archived" && thread.autoArchiveOnTaskLand && <Pill className="h-4 px-1">Auto-archives on ship</Pill>}
+          </span></span>
+        {thread.unreadCount > 0 && <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread" />}
+      </button>
+      <div className="mt-1.5 flex gap-0.5 pl-5 opacity-0 transition-opacity group-hover:opacity-100 data-[active=true]:opacity-100" data-active={active}>
+        <button className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${thread.title}`, thread))}><GitBranch size={11} /> Fork</button>
+        {thread.status !== "archived" && <button className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy} onClick={() => void action.run(async () => {
+          await call("threads.archive", { threadId: thread.id });
+          useHelmStore.setState((s) => ({ threads: s.threads.map((item) => item.id === thread.id ? { ...item, status: "archived" } : item) }));
+          if (active) select(main);
+        })}><Archive size={11} /> Archive</button>}
+        {thread.taskId && <button className="btn btn-ghost h-6 px-1.5 text-2xs" onClick={() => state.openTask(thread.taskId)}><ArrowUpRight size={11} /> Task</button>}
+      </div>
+    </div>;
+  };
+
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <ViewHeader title="Agents" icon={Boxes} meta={<span className="text-xs text-fg-3 tnum">{roles.length}</span>}>
+      <button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} strokeWidth={2.2} /> New agent</button>
+    </ViewHeader>
+    {!roles.length ? <EmptyState icon={Boxes} title="No agents on this pod"
+      action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> Create an agent</button>}>
+      Agents are roles — Builder, Support, BizOps — backed by a local ACP harness or an API model.
+    </EmptyState> : <div className="flex min-h-0 flex-1">
+      <aside className="flex w-[248px] shrink-0 flex-col gap-4 overflow-y-auto border-r border-line bg-rail p-2.5">
+        {[{ title: "Permanent", items: permanent }, { title: "Ephemeral", items: ephemeral }].filter((group) => group.items.length).map((group) =>
+          <div key={group.title} className="flex flex-col gap-0.5"><p className="section-title px-2 pb-1.5">{group.title}</p>
+            {group.items.map(roleButton)}</div>)}
       </aside>
-      <ActiveChat key={session} role={role} thread={current} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
-        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)} onEdit={() => setEditing(role)} />
-      {showSide && <aside className="surface side-chats"><header>
-        <div><h2>Side chats</h2>{unread > 0 && <Badge tone="accent">{unread}</Badge>}</div>
-        <button className="icon-btn" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={17} /></button>
-      </header>
-        {side.map((thread) => <article className="side-chat" key={thread.id} data-active={current?.id === thread.id}>
-          <button className="side-chat-title" onClick={() => select(thread)}><MessageCircle size={15} /><strong>{thread.title || "Untitled side chat"}</strong>
-            {thread.unreadCount > 0 && <i className="unread-dot" aria-label="Unread" />}</button>
-          <div className="side-chat-meta">{thread.status === "archived" ? <Badge>Archived</Badge>
-            : thread.autoArchiveOnTaskLand ? <Badge tone="accent">Auto-archives on task ship</Badge> : <span>{age(thread.updatedAt)}</span>}</div>
-          <div className="side-chat-actions">
-            <button className="icon-btn" aria-label="Fork side chat" title="Fork / branch" disabled={action.busy}
-              onClick={() => void action.run(() => createSide(`Branch · ${thread.title}`, thread))}><GitBranch size={15} /></button>
-            {thread.status !== "archived" && <button className="icon-btn" aria-label="Archive side chat" title="Archive chat" disabled={action.busy} onClick={() => void action.run(async () => {
-              await call("threads.archive", { threadId: thread.id });
-              useHelmStore.setState((s) => ({ threads: s.threads.map((item) => item.id === thread.id ? { ...item, status: "archived" } : item) }));
-            })}><Archive size={15} /></button>}
-            {thread.taskId && <button className="icon-btn" aria-label="Open linked task" title="Open linked task"
-              onClick={() => state.openTask(thread.taskId)}><ArrowUpRight size={15} /></button>}
-          </div>
-        </article>)}
-        {!side.length && <p className="muted pad">No side chats for this role.</p>}
+      <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
+        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)} onEdit={() => setEditing(role)} onNewChat={() => setNewChat(true)} />
+      {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
+        <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
+          <h2 className="text-sm font-semibold">Side chats</h2><span className="text-xs text-fg-3 tnum">{activeSide.length}</span>
+          <button className="icon-btn ml-auto" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={14} /></button>
+        </header>
+        <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2">
+          {main && <button onClick={() => select(main)} className={cx("flex items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] font-medium",
+            current?.id === main.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}><RoleAvatar slug={role?.slug} size="sm" />Main thread
+            {main.unreadCount > 0 && <span className="ml-auto size-1.5 rounded-full bg-info" />}</button>}
+          {main && activeSide.length > 0 && <div className="my-1 h-px bg-line" />}
+          {activeSide.map(sideItem)}
+          {!activeSide.length && <EmptyState compact title="No side chats">Explore an idea without cluttering the main thread. Task chats archive themselves when the task ships.</EmptyState>}
+          {archivedSide.length > 0 && <button className="mt-2 px-3 text-left text-xs text-fg-3 hover:text-fg-2" onClick={() => setShowArchived(!showArchived)}>
+            {showArchived ? "Hide" : "Show"} archived <span className="tnum">({archivedSide.length})</span></button>}
+          {showArchived && archivedSide.map(sideItem)}
+        </div>
       </aside>}
-    </div>
+    </div>}
     {modal && <AgentForm close={() => setModal(false)} onSaved={(item) => { setRoleId(item.id); select(undefined); }} />}
     {editing && <AgentForm role={editing} close={() => setEditing(undefined)} />}
-    {newChat && <Modal title="New side chat" onClose={() => setNewChat(false)}>
-      <form className="modal-form" onSubmit={(e) => {
+    {newChat && <Modal title="New side chat" description={role ? `A focused thread with ${role.name}.` : undefined} onClose={() => setNewChat(false)} width={460}>
+      <form className="flex flex-col gap-4" onSubmit={(e) => {
         e.preventDefault();
         const form = new FormData(e.currentTarget);
         const taskId = tasks.find((item) => item.id === form.get("task"))?.id;
         void action.run(() => createSide(String(form.get("title")).trim(), main, undefined, taskId));
       }}>
-        <label>Title<input name="title" autoFocus required placeholder="What are you exploring?" /></label>
-        <label>Linked task<select name="task"><option value="">No task</option>
+        <label className="label">Title<input className="field" name="title" autoFocus required placeholder="What are you exploring?" /></label>
+        <label className="label">Linked task<select className="field" name="task"><option value="">No task</option>
           {tasks.map((task) => <option key={task.id} value={task.id}>{task.key} · {task.title}</option>)}
         </select></label>
-        <button className="btn primary" disabled={action.busy}>Create side chat</button>
+        <div className="flex justify-end gap-2"><button type="button" className="btn btn-ghost" onClick={() => setNewChat(false)}>Cancel</button>
+          <button className="btn btn-primary" disabled={action.busy}>Create side chat</button></div>
       </form>
     </Modal>}
-  </main>;
+  </div>;
 }

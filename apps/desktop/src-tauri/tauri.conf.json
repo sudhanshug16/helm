@@ -16,10 +16,10 @@
         "title": "Helm",
         "width": 1440,
         "height": 900,
-        "minWidth": 880,
-        "minHeight": 600,
+        "minWidth": 960,
+        "minHeight": 620,
         "decorations": false,
-        "backgroundColor": "#14151a"
+        "backgroundColor": "#090a0d"
       }
     ],
     "security": {

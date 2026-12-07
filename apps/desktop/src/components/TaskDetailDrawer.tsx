@@ -1,29 +1,38 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowRight, Camera, Check, ChevronRight, Circle, Clock, ExternalLink, GitCommitHorizontal, GitPullRequest,
-  ListChecks, MessageCircle, Plus, Rocket, ShieldCheck, X,
+  Activity, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitCommitHorizontal, GitPullRequest,
+  MessageSquare, Pencil, Plus, Rocket, ShieldCheck, X,
 } from "lucide-react";
-import { canTransitionTask, isPRReadyToShip, TaskDomain, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput } from "@helm/protocol";
-import { dateTime, domains, priorityTone, taskStatuses, textLabel } from "../lib/presentation";
+import {
+  canTransitionTask, isPRReadyToShip, TaskDomain, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput,
+} from "@helm/protocol";
+import { dateTime, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { DecisionCard } from "./DecisionCard";
+import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { ThreadMessages, useThreadRead } from "./ThreadMessages";
-import { Badge, Composer, Empty, Markdown, Modal, openExternal, RoleAvatar, useAction } from "./ui";
+import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, RoleAvatar, Segmented, Spinner, useAction, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
   if (kind.startsWith("decision_") || kind === "review_completed") return ShieldCheck;
   if (kind.startsWith("agent_run")) return Clock;
   if (kind.startsWith("deploy_")) return Rocket;
-  if (kind === "comment") return MessageCircle;
+  if (kind === "comment") return MessageSquare;
   if (kind === "task_created") return Plus;
   if (kind === "ci_status_changed") return GitCommitHorizontal;
   return Circle;
 };
 
-export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, canNext, keyAllowed }: {
-  id: Task["id"]; initial?: Task; onClose: () => void; onNavigate: (direction: number) => void;
-  canPrev: boolean; canNext: boolean; keyAllowed: (target: EventTarget | null) => boolean;
+function Gate({ icon: Icon, label, tone, value }: { icon: typeof Circle; label: string; tone: Tone; value: string }) {
+  return <div className="flex h-8 items-center gap-2 text-sm">
+    <Icon size={13} className="text-fg-3" /><span className="text-fg-2">{label}</span>
+    <span className="ml-auto"><Pill tone={tone}>{value}</Pill></span>
+  </div>;
+}
+
+export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, canNext }: {
+  id: Task["id"]; initial?: Task; onClose: () => void; onNavigate: (direction: number) => void; canPrev: boolean; canNext: boolean;
 }) {
   const state = useHelmStore();
   const { call, roles, loadTask, sendTaskMessage } = state;
@@ -32,10 +41,12 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const [detail, setDetail] = useState<Task | undefined>(initial);
   const task = current ?? detail;
   const [error, setError] = useState("");
-  const [editor, setEditor] = useState<"title" | "description">();
+  const [editing, setEditing] = useState<"title" | "description">();
+  const [draft, setDraft] = useState("");
+  const [pane, setPane] = useState<"thread" | "activity">("thread");
   const action = useAction();
-  const actions = useRef({ onNavigate, canPrev, canNext, keyAllowed });
-  actions.current = { onNavigate, canPrev, canNext, keyAllowed };
+  const actions = useRef({ onNavigate, canPrev, canNext });
+  actions.current = { onNavigate, canPrev, canNext };
   const dialog = useRef<HTMLDialogElement>(null);
   const focus = useRef<HTMLElement | null>(null);
   const thread = state.threads.find((item) => item.taskId === id && item.kind === "task_thread");
@@ -43,9 +54,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   useThreadRead(threadId);
 
   useEffect(() => {
-    const element = dialog.current;
     focus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    element?.showModal();
+    dialog.current?.showModal();
     return () => focus.current?.focus({ preventScroll: true });
   }, []);
   useEffect(() => {
@@ -61,11 +71,11 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   }, [id, call]);
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLElement && event.target.matches("input, textarea, select, [contenteditable=true]")) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
       const options = actions.current;
-      if (options.keyAllowed(event.target) && event.target !== dialog.current &&
-          event.target instanceof HTMLElement && event.target.matches("input, textarea, select, [contenteditable=true]")) return;
-      if (event.key === "[" && options.canPrev) options.onNavigate(-1);
-      if (event.key === "]" && options.canNext) options.onNavigate(1);
+      if ((event.key === "[" || event.key === "k") && options.canPrev) { event.preventDefault(); options.onNavigate(-1); }
+      if ((event.key === "]" || event.key === "j") && options.canNext) { event.preventDefault(); options.onNavigate(1); }
     };
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
@@ -86,85 +96,152 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     void loadTask(id).catch(() => {});
     if (patch.status) void state.getCounts().catch(() => {});
   };
+  const startEdit = (field: "title" | "description") => { if (task) { setDraft(field === "title" ? task.title : task.description); setEditing(field); } };
+  const saveEdit = () => void action.run(async () => {
+    if (!editing) return;
+    const value = editing === "title" ? draft.trim() : draft;
+    if (editing === "title" && !value) return;
+    await update(editing === "title" ? { title: value } : { description: value });
+    setEditing(undefined);
+  });
 
   const owner = roles.find((role) => role.id === task?.ownerRoleId);
-  const crumbs = [...(state.breadcrumbs[id] ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const decisions = state.decisions.filter((item) => item.taskId === id);
-  return <dialog ref={dialog} className="detail-drawer" aria-label={task?.title ?? "Task detail"}
-    onCancel={(event) => { event.preventDefault(); onClose(); }}>
-    <header className="drawer-top">
-      <div><strong>Task Board</strong><ChevronRight size={14} /><span className="mono">{task?.key ?? "Task"}</span></div>
-      <div><button className="icon-btn" aria-label="Previous task" title="Previous task [" disabled={!canPrev} onClick={() => onNavigate(-1)}><ArrowLeft size={17} /></button>
-        <button className="icon-btn" aria-label="Next task" title="Next task ]" disabled={!canNext} onClick={() => onNavigate(1)}><ArrowRight size={17} /></button>
-        <button className="icon-btn" aria-label="Close task" title="Close task (Esc)" onClick={onClose}><X size={19} /></button></div>
-    </header>
-    {!task ? <Empty>{error || "Loading task…"}</Empty> : <div className="drawer-grid">
-      <div className="drawer-main">
-        <div className="drawer-title"><div className="inline-gap"><Badge tone="accent">{domains[task.domain]}</Badge><Badge tone={priorityTone[task.priority]}>{textLabel(task.priority)}</Badge></div>
-          <button type="button" className="edit-title" title="Edit task title" onClick={() => setEditor("title")}><h1>{task.title}</h1></button>
-          <p>Created by {task.createdBy} · {dateTime(task.createdAt)}</p>
-        </div>
-        <section className="drawer-section"><header><h2>Description</h2><button className="btn subtle" onClick={() => setEditor("description")}>Edit</button></header>
-          {task.description ? <Markdown content={task.description} /> : <p className="muted">No description yet.</p>}
-        </section>
-        {decisions.length > 0 && <section className="drawer-section"><header><h2>Decisions</h2></header>
-          <div className="stack">{decisions.map((item) => <DecisionCard decision={item} key={item.id} compact />)}</div>
-        </section>}
-        <section className="drawer-section"><header><h2>Thread</h2></header><ThreadMessages key={threadId} threadId={threadId} />
-          <Composer placeholder="Reply and wake the agent…" disabled={thread?.status === "archived"} send={(text) => sendTaskMessage(task, text)} />
-        </section>
-        <section className="drawer-section"><header><h2>Timeline</h2><Badge>{crumbs.length}</Badge></header>
-          <ol className="breadcrumb-timeline">{crumbs.map((crumb) => {
-            const Icon = crumbIcon(crumb.kind);
-            const actor = roles.find((role) => role.id === crumb.actorId)?.name ?? crumb.actorId;
-            return <li key={crumb.id}><span className="timeline-icon"><Icon size={14} /></span>
-              <div><strong>{crumb.label}</strong><small>{actor} · {dateTime(crumb.createdAt)}</small></div></li>;
-          })}</ol>
-          {!crumbs.length && <p className="muted">No activity recorded.</p>}
-        </section>
+  const crumbs = [...(state.breadcrumbs[id] ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  const decisions = state.decisions.filter((item) => item.taskId === id)
+    .sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending") || b.createdAt.localeCompare(a.createdAt));
+  const messageCount = threadId ? state.messages[threadId]?.length ?? 0 : 0;
+  const pr = task?.pr;
+
+  return <dialog ref={dialog} aria-label={task?.title ?? "Task detail"}
+    className="fixed inset-y-0 right-0 left-auto m-0 hidden h-full max-h-none w-[min(1080px,calc(100vw-72px))] max-w-none flex-col border-l border-line-2 bg-canvas p-0 text-fg shadow-pop animate-slide-in backdrop:bg-scrim backdrop:animate-fade-in open:flex"
+    onCancel={(event) => { event.preventDefault(); if (editing) setEditing(undefined); else onClose(); }}
+    onMouseDown={(event) => { if (event.target === event.currentTarget && event.clientX < event.currentTarget.getBoundingClientRect().left) onClose(); }}>
+    <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
+      <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
+      {task && <StatusIcon status={task.status} size={13} />}
+      <span className="font-mono text-sm text-fg-2">{task?.key ?? "Task"}</span>
+      <div className="ml-auto flex items-center gap-0.5">
+        <button className="icon-btn" aria-label="Previous task" title="Previous task  [" disabled={!canPrev} onClick={() => onNavigate(-1)}><ChevronUp size={15} /></button>
+        <button className="icon-btn" aria-label="Next task" title="Next task  ]" disabled={!canNext} onClick={() => onNavigate(1)}><ChevronDown size={15} /></button>
+        <span className="mx-1 h-4 w-px bg-line" />
+        <button className="icon-btn" aria-label="Close task" title="Close  Esc" onClick={onClose}><X size={15} /></button>
       </div>
-      <aside className="inspector">
-        <section><h2>Properties</h2>
-          <label>Status<select value={task.status} disabled={action.busy} onChange={(e) => void action.run(() => update({ status: TaskStatus.parse(e.target.value) }))}>
-            {TaskStatus.options.filter((status) => canTransitionTask(task.status, status)).map((status) => <option key={status} value={status}>{taskStatuses[status]}</option>)}
-          </select></label>
-          <label>Domain<select value={task.domain} disabled={action.busy} onChange={(e) => void action.run(() => update({ domain: TaskDomain.parse(e.target.value) }))}>
-            {TaskDomain.options.map((domain) => <option key={domain} value={domain}>{domains[domain]}</option>)}
-          </select></label>
-          <label>Priority<select value={task.priority} disabled={action.busy} onChange={(e) => void action.run(() => update({ priority: TaskPriority.parse(e.target.value) }))}>
-            {TaskPriority.options.map((priority) => <option key={priority} value={priority}>{textLabel(priority)}</option>)}
-          </select></label>
-          <label>Owner<span className="inline-gap"><RoleAvatar slug={owner?.slug} /> {owner?.name ?? "Unassigned"}</span></label>
-          {task.dueAt && <label>SLA<span>{dateTime(task.dueAt)}</span></label>}
-        </section>
-        <section><h2><ListChecks size={16} /> PR & gates</h2>
-          {task.pr ? <><button className="btn pr-link" onClick={() => void action.run(() => openExternal(task.pr!.url))}>
-            <GitPullRequest size={15} /> #{task.pr.number} <ExternalLink size={13} /></button>
-            <p className="mono head-sha">{task.pr.headSha.slice(0, 12)}</p>
-            <div className="gate"><span><Circle size={13} /> CI</span><Badge tone={task.pr.ciStatus === "passed" ? "green" : task.pr.ciStatus === "failed" ? "danger" : "amber"}>{textLabel(task.pr.ciStatus)}</Badge></div>
-            <div className="gate"><span><ShieldCheck size={14} /> Codex</span><Badge tone={task.pr.codexClean && task.pr.codexReviewSha === task.pr.headSha ? "green" : "amber"}>
-              {task.pr.codexReviewSha === task.pr.headSha ? task.pr.codexClean ? "Head clean" : "Findings" : task.pr.codexReviewSha ? "Stale review" : "Awaiting review"}</Badge></div>
-            <div className="gate"><span><Camera size={14} /> UX evidence</span><Badge tone={task.pr.screenshotsAttached ? "green" : task.pr.hasUxChanges ? "amber" : "quiet"}>
-              {task.pr.screenshotsAttached ? "Attached" : task.pr.hasUxChanges ? "Required" : "No UX changes"}</Badge></div>
-            <div className="gate"><span><Rocket size={14} /> Deploy</span><Badge>{textLabel(task.pr.deployStatus)}</Badge></div>
-            {isPRReadyToShip(task.pr) && <Badge tone="green"><Check size={13} /> Ready to ship</Badge>}
-          </> : <p className="muted">No pull request linked.</p>}
-        </section>
-      </aside>
-    </div>}
-    {task && editor && <Modal title={editor === "title" ? "Edit title" : "Edit description"} onClose={() => setEditor(undefined)}>
-      <form className="modal-form" onSubmit={(event) => {
-        event.preventDefault();
-        const value = String(new FormData(event.currentTarget).get("value") ?? "");
-        void action.run(async () => {
-          await update(editor === "title" ? { title: value.trim() } : { description: value });
-          setEditor(undefined);
-        });
-      }}>
-        {editor === "title" ? <input aria-label="Title" name="value" defaultValue={task.title} maxLength={300} required autoFocus />
-          : <textarea aria-label="Markdown description" name="value" defaultValue={task.description} rows={9} autoFocus />}
-        <button className="btn primary" disabled={action.busy}>Save changes</button>
-      </form>
-    </Modal>}
+    </header>
+    {!task ? <div className="grid flex-1 place-items-center">{error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}</div>
+      : <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="mx-auto flex max-w-[720px] flex-col gap-7 px-8 pt-7 pb-8">
+              <div>
+                {editing === "title"
+                  ? <textarea autoFocus value={draft} rows={1} maxLength={300} aria-label="Task title" onChange={(e) => setDraft(e.target.value)} onBlur={saveEdit}
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveEdit(); } }}
+                    className="block w-full resize-none rounded-md bg-field px-1.5 py-0.5 -mx-1.5 text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-fg outline-none" />
+                  : <h1 onClick={() => startEdit("title")} title="Click to edit"
+                    className="-mx-1.5 cursor-text rounded-md px-1.5 py-0.5 text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-fg transition-colors hover:bg-hover">{task.title}</h1>}
+                <p className="mt-1.5 text-sm text-fg-3">Opened by {task.createdBy} · {dateTime(task.createdAt)}</p>
+              </div>
+
+              <section className="group/desc">
+                {editing === "description" ? <div className="flex flex-col gap-2">
+                  <textarea autoFocus className="field min-h-[160px] font-mono text-sm" value={draft} onChange={(e) => setDraft(e.target.value)}
+                    aria-label="Markdown description" placeholder="Add context in Markdown…"
+                    onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit(); }} />
+                  <div className="flex items-center gap-2"><span className="text-2xs text-fg-3"><Kbd>⌘↵</Kbd> save · <Kbd>Esc</Kbd> cancel</span>
+                    <button className="btn btn-ghost ml-auto" onClick={() => setEditing(undefined)}>Cancel</button>
+                    <button className="btn btn-primary" disabled={action.busy} onClick={saveEdit}>Save</button></div>
+                </div> : task.description
+                  ? <div className="relative"><Markdown content={task.description} />
+                    <button className="btn btn-ghost absolute -top-1 right-0 h-6 px-1.5 opacity-0 transition-opacity group-hover/desc:opacity-100" onClick={() => startEdit("description")}><Pencil size={12} /> Edit</button></div>
+                  : <button onClick={() => startEdit("description")} className="text-sm text-fg-3 hover:text-fg-2">Add a description…</button>}
+              </section>
+
+              {decisions.length > 0 && <section className="flex flex-col gap-3">
+                <h2 className="section-title">Decisions</h2>
+                {decisions.map((item) => <DecisionCard decision={item} key={item.id} compact />)}
+              </section>}
+
+              <section className="flex flex-col gap-4">
+                <div className="flex items-center gap-3 border-b border-line pb-2">
+                  <Segmented label="Task pane" size="sm" value={pane} onChange={setPane} options={[
+                    { value: "thread", label: <><MessageSquare size={12} /> Thread</>, count: messageCount },
+                    { value: "activity", label: <><Activity size={12} /> Activity</>, count: crumbs.length },
+                  ]} />
+                </div>
+                {pane === "thread" ? <ThreadMessages key={threadId} threadId={threadId} variant="document" />
+                  : crumbs.length ? <ol className="relative flex flex-col">
+                    <span aria-hidden className="absolute top-3 bottom-3 left-[11px] w-px bg-line" />
+                    {crumbs.map((crumb) => {
+                      const Icon = crumbIcon(crumb.kind);
+                      const actor = roles.find((role) => role.id === crumb.actorId)?.name ?? (crumb.actorId === "system" ? "Helm" : crumb.actorId);
+                      return <li key={crumb.id} className="relative flex items-start gap-3 py-1.5">
+                        <span className="relative z-[1] grid size-[23px] shrink-0 place-items-center rounded-full border border-line bg-canvas text-fg-3"><Icon size={11} strokeWidth={2} /></span>
+                        <span className="min-w-0 flex-1 pt-0.5 text-sm"><span className="text-fg">{crumb.label}</span>
+                          <span className="text-fg-3"> · {actor}</span></span>
+                        <time className="shrink-0 pt-0.5 text-xs text-fg-3 tnum" dateTime={crumb.createdAt} title={dateTime(crumb.createdAt)}>{shortTime(crumb.createdAt)}</time>
+                      </li>;
+                    })}
+                  </ol> : <p className="text-sm text-fg-3">No activity recorded yet.</p>}
+              </section>
+            </div>
+          </div>
+          <div className="shrink-0 px-8 pb-5">
+            <div className="mx-auto max-w-[720px]">
+              <Composer placeholder={thread?.status === "archived" ? "Thread archived" : `Reply to ${owner?.name ?? "the agent"} — Enter wakes it…`}
+                disabled={thread?.status === "archived"} send={(text) => sendTaskMessage(task, text)} />
+            </div>
+          </div>
+        </div>
+
+        <aside className="flex w-[296px] shrink-0 flex-col gap-6 overflow-y-auto border-l border-line bg-rail px-5 py-5">
+          <section className="flex flex-col gap-0.5">
+            <h2 className="section-title mb-2">Properties</h2>
+            <PropRow label="Status"><div className="relative flex items-center">
+              <span className="pointer-events-none absolute left-2"><StatusIcon status={task.status} size={13} /></span>
+              <select className="field h-7 pl-7 text-sm" aria-label="Status" value={task.status} disabled={action.busy}
+                onChange={(e) => void action.run(() => update({ status: TaskStatus.parse(e.target.value) }))}>
+                {TaskStatus.options.filter((status) => status === task.status || canTransitionTask(task.status, status)).map((status) =>
+                  <option key={status} value={status}>{taskStatuses[status]}</option>)}
+              </select></div></PropRow>
+            <PropRow label="Priority"><div className="relative flex items-center">
+              <span className="pointer-events-none absolute left-2"><PriorityIcon priority={task.priority} size={13} /></span>
+              <select className="field h-7 pl-7 text-sm" aria-label="Priority" value={task.priority} disabled={action.busy}
+                onChange={(e) => void action.run(() => update({ priority: TaskPriority.parse(e.target.value) }))}>
+                {TaskPriority.options.map((priority) => <option key={priority} value={priority}>{textLabel(priority)}</option>)}
+              </select></div></PropRow>
+            <PropRow label="Domain"><select className="field h-7 text-sm" aria-label="Domain" value={task.domain} disabled={action.busy}
+              onChange={(e) => void action.run(() => update({ domain: TaskDomain.parse(e.target.value) }))}>
+              {TaskDomain.options.map((domain) => <option key={domain} value={domain}>{textLabel(domain)}</option>)}
+            </select></PropRow>
+            <PropRow label="Role"><span className="flex items-center gap-2 px-0.5">{owner ? <><RoleAvatar slug={owner.slug} size="sm" />{owner.name}</> : <span className="text-fg-3">Unassigned</span>}</span></PropRow>
+            {task.dueAt && <PropRow label="SLA"><span className="px-0.5 tnum">{dateTime(task.dueAt)}</span></PropRow>}
+            <PropRow label="Updated"><span className="px-0.5 text-fg-2 tnum">{dateTime(task.updatedAt)}</span></PropRow>
+            {task.labels.length > 0 && <PropRow label="Labels"><span className="flex flex-wrap gap-1 py-1">{task.labels.map((label) => <Pill key={label}>{label}</Pill>)}</span></PropRow>}
+          </section>
+
+          <section className="flex flex-col">
+            <h2 className="section-title mb-2">Pull request & gates</h2>
+            {pr ? <>
+              <button className="group flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-left transition-colors hover:border-line-2"
+                onClick={() => void action.run(() => openExternal(pr.url))}>
+                <GitPullRequest size={14} className={isPRReadyToShip(pr) ? "text-ok" : "text-fg-2"} />
+                <span className="min-w-0 flex-1"><span className="block text-sm font-medium tnum">#{pr.number}</span>
+                  <span className="block truncate font-mono text-2xs text-fg-3">{pr.repo}</span></span>
+                <ExternalLink size={12} className="text-fg-3 group-hover:text-fg-2" />
+              </button>
+              <p className="mt-2 mb-1 flex items-center gap-1.5 font-mono text-2xs text-fg-3"><GitCommitHorizontal size={12} />{pr.headSha.slice(0, 12)}</p>
+              <Gate icon={Circle} label="CI" tone={pr.ciStatus === "passed" ? "ok" : pr.ciStatus === "failed" ? "bad" : pr.ciStatus === "none" ? "quiet" : "warn"} value={textLabel(pr.ciStatus)} />
+              <Gate icon={ShieldCheck} label="Codex" tone={pr.codexClean && pr.codexReviewSha === pr.headSha ? "ok" : pr.codexReviewSha === pr.headSha ? "bad" : "warn"}
+                value={pr.codexReviewSha === pr.headSha ? pr.codexClean ? `Clean · ${pr.headSha.slice(0, 7)}` : "Findings" : pr.codexReviewSha ? "Stale review" : "Awaiting"} />
+              <Gate icon={Camera} label="UX screenshots" tone={pr.screenshotsAttached ? "ok" : pr.hasUxChanges ? "warn" : "quiet"}
+                value={pr.screenshotsAttached ? "Attached" : pr.hasUxChanges ? "Required" : "Not needed"} />
+              <Gate icon={Rocket} label="Deploy" tone={pr.deployStatus === "deployed" ? "ok" : pr.deployStatus === "failed" || pr.deployStatus === "rolled_back" ? "bad" : "quiet"} value={textLabel(pr.deployStatus)} />
+              <div className={cx("mt-3 flex items-center gap-2 rounded-lg px-3 py-2 text-sm", isPRReadyToShip(pr) ? "bg-ok-soft text-ok" : "bg-field text-fg-3")}>
+                {isPRReadyToShip(pr) ? <><Check size={13} /> Ready to ship</> : <><Clock size={13} /> Waiting on gates</>}
+              </div>
+            </> : <p className="rounded-lg border border-dashed border-line px-3 py-3 text-sm text-fg-3">No pull request linked. Agents attach one when they open a PR.</p>}
+          </section>
+        </aside>
+      </div>}
   </dialog>;
 }

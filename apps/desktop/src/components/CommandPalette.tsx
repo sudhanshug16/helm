@@ -1,65 +1,84 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, CircleHelp, Command, Database, LayoutGrid, MessageCircle, Moon, Plus, Search } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Boxes, Brain, CornerDownLeft, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2, SplitSquareHorizontal } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
-import { taskSearch } from "../lib/presentation";
-import { useHelmStore } from "../store/useHelmStore";
-import { Modal, useAction } from "./ui";
+import { domains, taskSearch } from "../lib/presentation";
+import { useHelmStore, type Section } from "../store/useHelmStore";
+import { StatusIcon } from "./TaskGlyphs";
+import { cx, Kbd, Spinner, useAction } from "./ui";
 
-type Item = { key: string; title: string; meta: string; icon: typeof Plus; run: () => void | Promise<unknown> };
+type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
+
+const sectionItems: { id: Section; label: string; icon: typeof Inbox }[] = [
+  { id: "board", label: "Board", icon: LayoutGrid }, { id: "inbox", label: "Inbox", icon: Inbox }, { id: "agents", label: "Agents", icon: Boxes },
+  { id: "memory", label: "Memory", icon: Brain }, { id: "system", label: "System", icon: Settings2 },
+];
 
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
-  const state = useHelmStore();
-  const { call, mode, tasks, threads, history, facts, quiet, domain, setDomain, openTask, openThread, openFact, navigate } = state;
+  const { call, tasks, threads, history, facts, quiet, domain, setDomain, openTask, openThread, openFact, navigate } = useHelmStore();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const [remoteTasks, setRemoteTasks] = useState<Task[]>([]);
   const [remoteFacts, setRemoteFacts] = useState<MemoryFact[]>([]);
+  const [searching, setSearching] = useState(false);
   const action = useAction();
   const active = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
   const term = query.trim().toLowerCase();
+  useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
-    if (!term || mode === "connecting") return;
+    if (!term) { setSearching(false); return; }
     const abort = new AbortController();
+    setSearching(true);
     const timer = window.setTimeout(() => {
       const key = TaskKey.safeParse(term.toUpperCase());
-      const taskSearchRequest = key.success
+      const taskRequest = key.success
         ? call("tasks.get", { key: key.data }, abort.signal).then(({ task }) => [task])
         : call("tasks.list", { query: term, limit: 15 }, abort.signal).then(({ items }) => items);
-      void taskSearchRequest.then((items) => { if (!abort.signal.aborted) setRemoteTasks(items); }).catch(() => {});
-      void call("memory.search", { query: term, limit: 8 }, abort.signal).then(({ hits }) => {
-        if (!abort.signal.aborted) setRemoteFacts(hits.map((hit) => hit.fact));
-      }).catch(() => {});
-    }, 180);
+      void Promise.allSettled([
+        taskRequest.then((items) => { if (!abort.signal.aborted) setRemoteTasks(items); }),
+        call("memory.search", { query: term, limit: 8 }, abort.signal).then(({ hits }) => { if (!abort.signal.aborted) setRemoteFacts(hits.map((hit) => hit.fact)); }),
+      ]).finally(() => { if (!abort.signal.aborted) setSearching(false); });
+    }, 160);
     return () => { window.clearTimeout(timer); abort.abort(); };
-  }, [term, mode, call]);
+  }, [term, call]);
+
   const items: Item[] = useMemo(() => {
-    const actions: Item[] = [
-      { key: "new", title: "New task", meta: "Action", icon: Plus, run: newTask },
-      { key: "quiet", title: "Toggle Quiet Time", meta: "Action", icon: Moon, run: async () => {
+    const commands: Item[] = [
+      { key: "new", group: "Commands", title: "Create task", meta: "C", icon: <Plus size={15} />, run: newTask },
+      { key: "quiet", group: "Commands", title: quiet.enabled ? "Turn Quiet Time off" : "Turn Quiet Time on", icon: <MoonStar size={15} />, run: async () => {
         const { config } = await call("quietTime.set", { config: { ...quiet, enabled: !quiet.enabled } });
         useHelmStore.setState({ quiet: config });
       } },
-      { key: "inbox", title: "Jump to Decision Inbox", meta: "Navigate", icon: CircleHelp, run: () => navigate("inbox") },
-      { key: "switch", title: "Switch Tech / Ops view", meta: "Action", icon: LayoutGrid, run: () => {
-        setDomain(domain === "engineering" ? "ops" : "engineering");
-        navigate("board");
-      } },
-    ].filter(({ title }) => title.toLowerCase().includes(term));
-    if (!term) return actions;
+      ...(["hybrid", "engineering", "ops"] as const).filter((value) => value !== domain).map((value) => ({
+        key: `lens-${value}`, group: "Commands", title: `Switch lens to ${domains[value]}`, icon: <SplitSquareHorizontal size={15} />,
+        run: () => { setDomain(value); navigate("board"); },
+      })),
+      ...sectionItems.map(({ id, label, icon: Icon }, index) => ({
+        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: `⌘${index + 1}`, icon: <Icon size={15} />, run: () => navigate(id),
+      })),
+    ].filter(({ title }) => !term || title.toLowerCase().includes(term));
+    if (!term) {
+      const recent = [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5).map((task) => ({
+        key: task.id, group: "Recent tasks", title: task.title, meta: task.key, mono: true, icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
+      }));
+      return [...commands.filter((item) => item.group === "Commands"), ...recent, ...commands.filter((item) => item.group === "Navigate")];
+    }
     const knownTasks = [...new Map([...tasks, ...(history.archived ?? []), ...(history.shipped ?? []), ...remoteTasks].map((item) => [item.id, item])).values()];
     const knownFacts = [...new Map([...facts.filter((item) =>
       [item.entity, item.object, item.predicate].join(" ").toLowerCase().includes(term)), ...remoteFacts].map((item) => [item.id, item])).values()];
     return [
-      ...actions,
       ...knownTasks.filter((task) => taskSearch(task, term) || remoteTasks.some((item) => item.id === task.id)).slice(0, 8).map((task) => ({
-        key: task.id, title: task.title, meta: task.key, icon: LayoutGrid, run: () => openTask(task.id),
+        key: task.id, group: "Tasks", title: task.title, meta: task.key, mono: true, icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
       })),
       ...threads.filter((thread) => thread.title.toLowerCase().includes(term)).slice(0, 6).map((thread) => ({
-        key: thread.id, title: thread.title || "Untitled thread", meta: "Thread", icon: MessageCircle, run: () => openThread(thread.id),
+        key: thread.id, group: "Threads", title: thread.title || "Untitled thread", meta: thread.kind === "side_chat" ? "Side chat" : "Thread",
+        icon: <MessageSquare size={15} />, run: () => openThread(thread.id),
       })),
       ...knownFacts.slice(0, 6).map((fact) => ({
-        key: fact.id, title: `${fact.entity} · ${fact.object}`, meta: "Memory", icon: Database, run: () => openFact(fact.entity),
+        key: fact.id, group: "Memory", title: `${fact.entity} — ${fact.object}`, meta: fact.predicate, icon: <Brain size={15} />, run: () => openFact(fact.entity),
       })),
+      ...commands,
     ];
   }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, setDomain, domain, openTask, openThread, openFact]);
   const index = Math.min(selected, items.length - 1);
@@ -69,21 +88,45 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
     void action.run(async () => { await item.run(); close(); });
   };
 
-  return <Modal title="Command palette" className="command-modal" onClose={close}>
-    <div className="palette-input"><Search size={20} /><input autoFocus placeholder="Search tasks, threads, memory…" aria-label="Search commands"
-      value={query} onChange={(event) => { setQuery(event.target.value); setSelected(0); setRemoteFacts([]); setRemoteTasks([]); }}
-      onKeyDown={(event) => {
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          setSelected(Math.max(0, Math.min(items.length - 1, index + (event.key === "ArrowDown" ? 1 : -1))));
-        } else if (event.key === "Enter") { event.preventDefault(); activate(items[index]); }
-      }} /></div>
-    <div className="palette-results" aria-label="Search results">
-      {items.map((item, i) => <button key={item.key} ref={i === index ? active : undefined} data-active={i === index}
-        onMouseMove={() => setSelected(i)} disabled={action.busy} onClick={() => activate(item)}>
-        <item.icon size={17} /><span>{item.title}</span><small>{item.meta}</small><ChevronRight size={14} /></button>)}
-      {!items.length && <div className="pad muted">No results.</div>}
+  return createPortal(<dialog ref={dialog} aria-label="Command palette"
+    className="mx-auto mt-[13vh] w-[min(640px,calc(100vw-32px))] overflow-hidden rounded-2xl border border-line-2 bg-raised/95 p-0 text-fg shadow-pop backdrop-blur-xl animate-pop-in backdrop:bg-scrim backdrop:backdrop-blur-[6px] backdrop:animate-fade-in"
+    onCancel={(event) => { event.preventDefault(); close(); }}
+    onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
+    <div className="flex h-14 items-center gap-3 border-b border-line px-4">
+      {searching ? <Spinner size={16} /> : <Search size={16} className="text-fg-3" />}
+      <input autoFocus placeholder="Search tasks, threads, memory, or run a command…" aria-label="Search commands"
+        className="min-w-0 flex-1 bg-transparent text-[15px] text-fg outline-none placeholder:text-fg-3"
+        value={query} onChange={(event) => { setQuery(event.target.value); setSelected(0); setRemoteFacts([]); setRemoteTasks([]); }}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp" || (event.ctrlKey && (event.key === "n" || event.key === "p"))) {
+            event.preventDefault();
+            const down = event.key === "ArrowDown" || event.key === "n";
+            setSelected(Math.max(0, Math.min(items.length - 1, index + (down ? 1 : -1))));
+          } else if (event.key === "Enter") { event.preventDefault(); activate(items[index]); }
+        }} />
+      <Kbd>Esc</Kbd>
     </div>
-    <footer className="palette-footer"><span><ArrowUp size={12} /><ArrowDown size={12} /> Navigate</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span><Command size={14} /></footer>
-  </Modal>;
+    <div className="max-h-[min(440px,60vh)] overflow-y-auto p-2" role="listbox" aria-label="Results">
+      {items.map((item, i) => {
+        const header = i === 0 || items[i - 1]!.group !== item.group;
+        return <div key={item.key}>
+          {header && <p className={cx("section-title px-2.5 pb-1.5", i === 0 ? "pt-1" : "pt-3")}>{item.group}</p>}
+          <button ref={i === index ? active : undefined} role="option" aria-selected={i === index}
+            onMouseMove={() => setSelected(i)} disabled={action.busy} onClick={() => activate(item)}
+            className={cx("flex h-10 w-full items-center gap-3 rounded-lg px-2.5 text-left transition-colors duration-75", i === index ? "bg-active text-fg" : "text-fg-2")}>
+            <span className={cx("grid w-4 place-items-center", i === index ? "text-fg" : "text-fg-3")}>{item.icon}</span>
+            <span className="min-w-0 flex-1 truncate text-[13.5px]">{item.title}</span>
+            {item.meta && <span className={cx("shrink-0 text-xs text-fg-3", item.mono && "font-mono")}>{item.meta}</span>}
+            {i === index && <CornerDownLeft size={13} className="shrink-0 text-fg-3" />}
+          </button>
+        </div>;
+      })}
+      {!items.length && <p className="px-3 py-10 text-center text-sm text-fg-3">{searching ? "Searching…" : `No results for “${query.trim()}”`}</p>}
+    </div>
+    <footer className="flex h-10 items-center gap-4 border-t border-line px-4 text-2xs text-fg-3">
+      <span className="flex items-center gap-1.5"><Kbd>↑</Kbd><Kbd>↓</Kbd> navigate</span>
+      <span className="flex items-center gap-1.5"><Kbd>↵</Kbd> open</span>
+      <span className="ml-auto flex items-center gap-1.5">Helm<Kbd>⌘K</Kbd></span>
+    </footer>
+  </dialog>, document.body);
 }

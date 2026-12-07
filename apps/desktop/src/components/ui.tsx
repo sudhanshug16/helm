@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Code2, Headphones, Layers3, LoaderCircle, Orbit, Radio, TrendingUp, X } from "lucide-react";
+import { ArrowUp, Code2, Headphones, Layers3, LoaderCircle, Orbit, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { roleIcons } from "../lib/presentation";
+
+export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
 
 export function useAction() {
   const active = useRef(false);
@@ -24,30 +26,73 @@ export function useAction() {
   return { busy, run };
 }
 
-export function Badge({ children, tone = "quiet" }: { children: ReactNode; tone?: string }) {
-  return <span className={`badge tone-${tone}`}>{children}</span>;
+export type Tone = "ok" | "warn" | "bad" | "info" | "quiet";
+const toneClass: Record<Tone, string> = { ok: "pill-ok", warn: "pill-warn", bad: "pill-bad", info: "pill-info", quiet: "" };
+const dotClass: Record<Tone, string> = { ok: "bg-ok", warn: "bg-warn", bad: "bg-bad", info: "bg-info", quiet: "bg-fg-3" };
+
+export function Pill({ children, tone = "quiet", title, className }: { children: ReactNode; tone?: Tone; title?: string; className?: string }) {
+  return <span className={cx("pill", toneClass[tone], className)} title={title}>{children}</span>;
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="empty-state"><Radio size={20} strokeWidth={1.4} /><div>{children}</div></div>;
+export function Dot({ tone = "quiet", pulse = false, className }: { tone?: Tone; pulse?: boolean; className?: string }) {
+  return <span aria-hidden className={cx("dot", dotClass[tone], pulse && "animate-pulse-dot", className)} />;
 }
 
-export function PageHeading({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: ReactNode }) {
-  return <header className="page-heading"><div><h1>{title}</h1>{subtitle && <p>{subtitle}</p>}</div>{actions && <div className="page-actions">{actions}</div>}</header>;
+export function Kbd({ children }: { children: ReactNode }) {
+  return <kbd className="kbd">{children}</kbd>;
 }
 
-export function Segment<T extends string>({ label, value, options, onChange }: {
-  label: string; value: T; options: { value: T; label: ReactNode; title?: string }[]; onChange: (value: T) => void;
+export function Spinner({ size = 14, className }: { size?: number; className?: string }) {
+  return <LoaderCircle size={size} className={cx("animate-spin text-fg-3", className)} aria-hidden />;
+}
+
+/** Calm, actionable empty state. */
+export function EmptyState({ icon: Icon, title, children, action, compact = false }: {
+  icon?: LucideIcon; title: string; children?: ReactNode; action?: ReactNode; compact?: boolean;
 }) {
-  return <div className="segment" role="group" aria-label={label}>
-    {options.map((option) => <button key={option.value} type="button" title={option.title}
-      aria-label={option.title} aria-pressed={value === option.value} data-active={value === option.value}
-      onClick={() => onChange(option.value)}>{option.label}</button>)}
+  return <div className={cx("flex flex-col items-center justify-center text-center", compact ? "gap-2 px-4 py-8" : "gap-3 px-6 py-16")}>
+    {Icon && <span className={cx("grid place-items-center rounded-xl border border-line bg-surface text-fg-2 shadow-card", compact ? "size-8" : "size-10")}>
+      <Icon size={compact ? 15 : 18} strokeWidth={1.6} /></span>}
+    <div className="flex max-w-[340px] flex-col gap-1">
+      <p className={cx("font-medium text-fg", compact ? "text-sm" : "text-base")}>{title}</p>
+      {children && <div className="text-sm text-fg-3">{children}</div>}
+    </div>
+    {action && <div className="mt-1 flex items-center gap-2">{action}</div>}
   </div>;
 }
 
-export function Modal({ title, children, onClose, className = "" }: {
-  title: string; children: ReactNode; onClose: () => void; className?: string;
+/** 52px view header; doubles as the window drag region. */
+export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
+  return <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
+    <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+      {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
+      <h1 data-tauri-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
+      {meta}
+    </div>
+    <div data-tauri-drag-region className="ml-auto flex items-center gap-2">{children}</div>
+  </header>;
+}
+
+export function Segmented<T extends string>({ label, value, options, onChange, size = "md" }: {
+  label: string; value: T; options: { value: T; label: ReactNode; title?: string; count?: number }[]; onChange: (value: T) => void; size?: "sm" | "md";
+}) {
+  return <div role="group" aria-label={label} className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-line bg-field p-0.5">
+    {options.map((option) => {
+      const active = value === option.value;
+      return <button key={option.value} type="button" title={option.title} aria-label={option.title} aria-pressed={active}
+        onClick={() => onChange(option.value)}
+        className={cx("inline-flex items-center gap-1.5 rounded-md font-medium transition-colors duration-100",
+          size === "sm" ? "h-[22px] px-2 text-xs" : "h-6 px-2.5 text-sm",
+          active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.04)_inset,0_1px_2px_rgb(0_0_0/0.25)]" : "text-fg-3 hover:text-fg-2")}>
+        {option.label}
+        {option.count !== undefined && <span className={cx("tnum text-2xs", active ? "text-fg-2" : "text-fg-3")}>{option.count}</span>}
+      </button>;
+    })}
+  </div>;
+}
+
+export function Modal({ title, description, children, onClose, width = 520, bare = false }: {
+  title: string; description?: ReactNode; children: ReactNode; onClose: () => void; width?: number; bare?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const previous = useRef<HTMLElement | null>(null);
@@ -56,19 +101,26 @@ export function Modal({ title, children, onClose, className = "" }: {
     ref.current?.showModal();
     return () => { previous.current?.focus({ preventScroll: true }); };
   }, []);
-  return <dialog ref={ref} className={`modal ${className}`} aria-label={title}
+  return <dialog ref={ref} aria-label={title} style={{ width: `min(${width}px, calc(100vw - 32px))` }}
+    className="m-auto max-h-[min(760px,calc(100vh-48px))] overflow-hidden rounded-xl border border-line-2 bg-raised p-0 text-fg shadow-pop animate-pop-in backdrop:bg-scrim backdrop:backdrop-blur-[3px] backdrop:animate-fade-in"
     onCancel={(e) => { e.preventDefault(); e.stopPropagation(); onClose(); }}
-    onClick={(e) => {
+    onMouseDown={(e) => {
       const bounds = e.currentTarget.getBoundingClientRect();
       if (e.target === e.currentTarget && (e.clientX < bounds.left || e.clientX > bounds.right || e.clientY < bounds.top || e.clientY > bounds.bottom)) onClose();
     }}>
-    <header className="modal-heading"><h2>{title}</h2><button className="icon-btn" aria-label="Close" onClick={onClose}><X size={17} /></button></header>
-    {children}
+    {bare ? children : <>
+      <header className="flex items-start gap-3 px-5 pt-4 pb-3">
+        <div className="min-w-0 flex-1"><h2 className="text-base font-semibold tracking-[-0.01em]">{title}</h2>
+          {description && <p className="mt-0.5 text-sm text-fg-3">{description}</p>}</div>
+        <button type="button" className="icon-btn -mr-1.5 -mt-0.5" aria-label="Close" onClick={onClose}><X size={15} /></button>
+      </header>
+      <div className="max-h-[calc(min(760px,100vh-48px)-64px)] overflow-y-auto px-5 pb-5">{children}</div>
+    </>}
   </dialog>;
 }
 
-export function Markdown({ content }: { content: string }) {
-  return <div className="markdown"><ReactMarkdown skipHtml components={{
+export function Markdown({ content, className }: { content: string; className?: string }) {
+  return <div className={cx("markdown", className)}><ReactMarkdown skipHtml components={{
     a: ({ href, children }) => {
       const url = href && validWebUrl(href);
       return url ? <a href={url} target="_blank" rel="noreferrer" onClick={(e) => {
@@ -98,29 +150,92 @@ export async function openExternal(value: string) {
   else window.open(url, "_blank", "noopener,noreferrer");
 }
 
-export function RoleAvatar({ slug, size = 15 }: { slug?: string; size?: number }) {
+export function RoleAvatar({ slug, size = "md", live = false }: { slug?: string; size?: "sm" | "md" | "lg"; live?: boolean }) {
   const glyph = slug && roleIcons[slug as keyof typeof roleIcons];
   const Icon = glyph === "Code" ? Code2 : glyph === "Headphones" ? Headphones : glyph === "Layers" ? Layers3
     : glyph === "TrendingUp" ? TrendingUp : Orbit;
-  return <span className="role-avatar" data-role={slug}><Icon size={size} strokeWidth={1.7} /></span>;
+  const box = size === "sm" ? "size-[18px] rounded-[5px]" : size === "lg" ? "size-8 rounded-lg" : "size-6 rounded-md";
+  const icon = size === "sm" ? 11 : size === "lg" ? 16 : 13;
+  return <span className={cx("relative grid shrink-0 place-items-center border border-line-2 text-fg-2", box)}
+    style={{ background: "linear-gradient(180deg, color-mix(in srgb, var(--c-fg) 9%, transparent), color-mix(in srgb, var(--c-fg) 3%, transparent))" }}>
+    <Icon size={icon} strokeWidth={1.8} />
+    {live && <span className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-2 border-rail bg-ok animate-pulse-dot" />}
+  </span>;
 }
 
-export function Composer({ placeholder, send, disabled = false }: {
-  placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean;
+export function Initial({ name }: { name: string }) {
+  return <span className="grid size-6 shrink-0 place-items-center rounded-full bg-active text-2xs font-semibold text-fg-2">
+    {(name.trim().charAt(0) || "•").toUpperCase()}
+  </span>;
+}
+
+/** Rounded floating composer: Enter sends, Shift+Enter inserts a newline. */
+export function Composer({ placeholder, send, disabled = false, hint, autoFocus = false }: {
+  placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; autoFocus?: boolean;
 }) {
   const [value, setValue] = useState("");
   const action = useAction();
+  const area = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const node = area.current;
+    if (!node) return;
+    node.style.height = "auto";
+    node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
+  }, [value]);
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
     const text = value.trim();
     if (text && !disabled) void action.run(async () => { await send(text); setValue(""); });
   };
-  return <form className="composer" onSubmit={submit}>
-    <textarea aria-label={placeholder} placeholder={placeholder} rows={2} value={value}
+  return <form onSubmit={submit}
+    className={cx("rounded-xl border border-line-2 bg-raised shadow-card transition-[border-color,box-shadow] focus-within:border-[color-mix(in_srgb,var(--c-fg)_22%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]",
+      disabled && "opacity-60")}>
+    <textarea ref={area} aria-label={placeholder} placeholder={placeholder} rows={1} value={value} autoFocus={autoFocus}
       onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
-      onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit(e); }} />
-    <footer><span>⌘ / Ctrl + Enter</span><button className="btn primary" type="submit" disabled={disabled || !value.trim() || action.busy}>
-      {action.busy && <LoaderCircle size={13} className="spinner" />} Send
-    </button></footer>
+      onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e); }}
+      className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-base text-fg outline-none placeholder:text-fg-3" />
+    <footer className="flex items-center gap-2 px-2.5 pb-2">
+      <span className="flex items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
+      <button type="submit" aria-label="Send" title="Send (Enter)" disabled={disabled || !value.trim() || action.busy}
+        className="ml-auto grid size-7 place-items-center rounded-lg bg-primary text-primary-ink transition-opacity disabled:opacity-25">
+        {action.busy ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
+      </button>
+    </footer>
   </form>;
+}
+
+/** Property row used by inspector rails. */
+export function PropRow({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="grid min-h-8 grid-cols-[92px_minmax(0,1fr)] items-center gap-2">
+    <span className="text-sm text-fg-3">{label}</span>
+    <div className="min-w-0 text-sm text-fg">{children}</div>
+  </div>;
+}
+
+/** Card with a quiet header for bento layouts. */
+export function Panel({ title, icon: Icon, actions, children, className, bodyClassName }: {
+  title: string; icon?: LucideIcon; actions?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string;
+}) {
+  return <section className={cx("card flex min-w-0 flex-col overflow-hidden", className)}>
+    <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
+      {Icon && <Icon size={14} strokeWidth={1.8} className="text-fg-3" />}
+      <h2 className="text-sm font-semibold text-fg">{title}</h2>
+      <div className="ml-auto flex items-center gap-1.5">{actions}</div>
+    </header>
+    <div className={cx("min-h-0 flex-1", bodyClassName)}>{children}</div>
+  </section>;
+}
+
+export function Toggle({ checked, onChange, label, description, name }: {
+  checked: boolean; onChange: (value: boolean) => void; label: ReactNode; description?: ReactNode; name?: string;
+}) {
+  return <label className="flex cursor-default items-start gap-3">
+    <span className="relative mt-0.5 inline-flex shrink-0">
+      <input type="checkbox" name={name} className="peer sr-only" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span className="h-[18px] w-[30px] rounded-full border border-line-2 bg-active transition-colors peer-checked:border-transparent peer-checked:bg-primary peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-line-2" />
+      <span className="absolute top-[3px] left-[3px] size-3 rounded-full bg-fg-3 transition-all peer-checked:left-[15px] peer-checked:bg-primary-ink" />
+    </span>
+    <span className="flex flex-col gap-0.5"><span className="text-sm font-medium text-fg">{label}</span>
+      {description && <span className="text-xs text-fg-3">{description}</span>}</span>
+  </label>;
 }

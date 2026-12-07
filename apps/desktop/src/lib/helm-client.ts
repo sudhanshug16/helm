@@ -23,6 +23,10 @@ export function normalizeDaemonUrl(value: string): string {
   return url.origin;
 }
 
+export function saveDaemonUrl(origin: string) {
+  try { localStorage.setItem(DAEMON_KEY, origin); } catch { /* storage may be disabled */ }
+}
+
 export function readDaemonUrl(): string {
   try {
     return normalizeDaemonUrl(localStorage.getItem(DAEMON_KEY) ?? DEFAULT_DAEMON);
@@ -99,8 +103,17 @@ export class HelmClient implements HelmTransport {
         body: JSON.stringify(payload),
         signal: controller.signal,
         redirect: "error",
+      }).catch((error: unknown) => {
+        if (controller.signal.aborted) throw controller.signal.reason instanceof Error ? controller.signal.reason : error;
+        throw new Error(`No Helm pod is answering at ${this.origin}.`);
       });
-      raw = await response.json();
+      if (response.status === 401) {
+        throw new HelmRpcError("unauthorized", this.token ? "The pairing token was rejected by this pod." : "This pod requires a pairing token.");
+      }
+      if (response.status === 403) throw new HelmRpcError("forbidden", "This pod does not accept requests from this app's origin.");
+      raw = await response.json().catch(() => {
+        throw new Error(`The pod answered with HTTP ${response.status} instead of Helm RPC.`);
+      });
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);

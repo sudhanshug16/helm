@@ -35,6 +35,17 @@ describe("daemon RPC", () => {
     await expect(wrongResult.call("tasks.list", {})).rejects.toThrow();
   });
 
+  test("maps auth failures and unreachable pods to actionable errors", async () => {
+    const locked = new HelmClient("http://100.92.18.7:4242", async () => Response.json({ error: "unauthorized" }, { status: 401 }));
+    await expect(locked.call("system.health", {})).rejects.toMatchObject({ code: "unauthorized", message: "This pod requires a pairing token." });
+    const rejected = new HelmClient("http://100.92.18.7:4242", async () => Response.json({ error: "unauthorized" }, { status: 401 }), "wrong");
+    await expect(rejected.call("system.health", {})).rejects.toMatchObject({ code: "unauthorized", message: "The pairing token was rejected by this pod." });
+    const down = new HelmClient("http://127.0.0.1:4242", async () => { throw new TypeError("fetch failed"); });
+    await expect(down.call("system.health", {})).rejects.toThrow("No Helm pod is answering at http://127.0.0.1:4242.");
+    const html = new HelmClient("http://127.0.0.1:4242", async () => new Response("<html>", { status: 502 }));
+    await expect(html.call("system.health", {})).rejects.toThrow("HTTP 502");
+  });
+
   test("accepts local or Tailscale HTTP(S) origins", () => {
     expect(normalizeDaemonUrl("100.92.18.7:4242")).toBe("http://100.92.18.7:4242");
     expect(normalizeDaemonUrl("100.92.18.7")).toBe("http://100.92.18.7:4242");

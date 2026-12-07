@@ -1,0 +1,126 @@
+import { useEffect, useState } from "react";
+import { ArrowRight, Check, Copy, KeyRound, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import { DEFAULT_DAEMON } from "../lib/helm-client";
+import { useHelmStore } from "../store/useHelmStore";
+import { cx, Spinner } from "./ui";
+import logo from "../../src-tauri/icons/icon.png";
+
+const snippets = [
+  { label: "Installed", command: "helmd" },
+  { label: "From source", command: "bun run dev:daemon" },
+];
+
+function CopySnippet({ label, command }: { label: string; command: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1400);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return <button type="button" title={`Copy “${command}”`} onClick={() => {
+    void navigator.clipboard.writeText(command).then(() => setCopied(true))
+      .catch(() => useHelmStore.getState().notify("Clipboard is unavailable. Select the command to copy it."));
+  }} className="group flex h-9 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-3 text-left transition-colors hover:border-line-2 hover:bg-hover">
+    <span className="font-mono text-xs text-fg-3 select-none">$</span>
+    <code className="flex-1 truncate font-mono text-sm text-fg">{command}</code>
+    <span className="text-2xs text-fg-3 group-hover:hidden">{label}</span>
+    <span className="hidden text-fg-2 group-hover:inline">{copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}</span>
+  </button>;
+}
+
+function useCountdown(target?: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!target) return;
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [target]);
+  return target ? Math.max(0, Math.ceil((target - now) / 1000)) : undefined;
+}
+
+/** Shown whenever no pod is connected: calm, centered, and one click from live. */
+export function ConnectPodScreen() {
+  const { origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, connect, retryNow } = useHelmStore(useShallow((state) => ({
+    origin: state.origin, mode: state.mode, probing: state.probing, issue: state.issue, issueCode: state.issueCode,
+    nextRetryAt: state.nextRetryAt, hasToken: state.hasToken, connect: state.connect, retryNow: state.retryNow,
+  })));
+  const [url, setUrl] = useState(origin);
+  const [token, setToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
+  const [error, setError] = useState("");
+  const seconds = useCountdown(nextRetryAt);
+  const needsToken = issueCode === "unauthorized";
+  const tokenVisible = showToken || needsToken || hasToken;
+  useEffect(() => { setUrl(origin); }, [origin]);
+  useEffect(() => { if (needsToken) setShowToken(true); }, [needsToken]);
+
+  const host = (() => { try { return new URL(origin).host; } catch { return origin; } })();
+  const status = probing
+    ? { icon: <Spinner size={13} />, text: <>Looking for a pod at <span className="font-mono text-fg-2">{host}</span>…</> }
+    : mode === "idle"
+      ? { icon: <span className="dot" />, text: "Not connected. Enter a pod address to continue." }
+      : needsToken
+        ? { icon: <KeyRound size={13} className="text-warn" />, text: issue ?? "This pod requires a pairing token." }
+        : issueCode === "forbidden"
+          ? { icon: <ShieldAlert size={13} className="text-bad" />, text: issue }
+          : { icon: <WifiOff size={13} className="text-fg-3" />, text: <>No pod at <span className="font-mono text-fg-2">{host}</span>
+            {seconds !== undefined && <span className="tnum"> · retry in {seconds}s</span>}</> };
+
+  return <div className="relative flex h-full flex-col overflow-hidden bg-canvas">
+    <div data-tauri-drag-region className="absolute inset-x-0 top-0 z-10 h-10" />
+    {/* Titanium spotlight */}
+    <div aria-hidden className="pointer-events-none absolute inset-0"
+      style={{ background: "radial-gradient(640px 420px at 50% 18%, color-mix(in srgb, var(--c-fg) 7%, transparent), transparent 70%)" }} />
+    <div aria-hidden className="pointer-events-none absolute inset-0 opacity-[0.35]"
+      style={{ backgroundImage: "linear-gradient(var(--c-line) 1px, transparent 1px), linear-gradient(90deg, var(--c-line) 1px, transparent 1px)",
+        backgroundSize: "48px 48px", maskImage: "radial-gradient(520px 360px at 50% 22%, black, transparent 75%)" }} />
+
+    <main className="relative z-0 m-auto flex w-full max-w-[420px] flex-col items-center px-4 py-10 animate-pop-in">
+      <div className="relative mb-6">
+        <div aria-hidden className="absolute -inset-6 rounded-full opacity-60 blur-2xl"
+          style={{ background: "radial-gradient(circle, color-mix(in srgb, var(--c-fg) 14%, transparent), transparent 70%)" }} />
+        <img src={logo} alt="Helm" width={72} height={72} draggable={false}
+          className="relative size-[72px] rounded-[18px] shadow-[0_0_0_1px_rgb(255_255_255/0.08),0_18px_40px_-10px_rgb(0_0_0/0.8)]" />
+      </div>
+      <h1 className="text-[22px] leading-7 font-semibold tracking-[-0.02em] text-fg">Connect to your Helm pod</h1>
+      <p className="mt-1.5 text-center text-sm text-fg-3">Helm runs on <span className="font-mono text-fg-2">helmd</span>, a local-first daemon on this machine or anywhere on your tailnet.</p>
+
+      <div className="mt-7 w-full card p-4 shadow-pop">
+        <div role="status" aria-live="polite" className={cx("mb-4 flex min-h-8 items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm",
+          needsToken ? "bg-warn-soft text-fg-2" : "bg-field text-fg-3")}>
+          <span className="grid w-4 shrink-0 place-items-center">{status.icon}</span>
+          <span className="min-w-0 flex-1">{status.text}</span>
+          {!probing && mode === "offline" && !needsToken && <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={retryNow}>
+            <RotateCw size={12} /> Retry</button>}
+        </div>
+        <form className="flex flex-col gap-3" onSubmit={(event) => {
+          event.preventDefault();
+          setError("");
+          try { connect(url || DEFAULT_DAEMON, token.trim() || undefined); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+        }}>
+          <label className="label">Pod address
+            <input className="field h-9 font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
+              autoComplete="off" placeholder={DEFAULT_DAEMON} aria-invalid={!!error} />
+          </label>
+          {tokenVisible ? <label className="label animate-fade-in">Pairing token
+            <input className="field h-9 font-mono text-sm" type="password" value={token} onChange={(e) => setToken(e.target.value)}
+              autoComplete="off" placeholder="HELM_TOKEN from the pod" autoFocus={needsToken} />
+          </label> : <button type="button" onClick={() => setShowToken(true)}
+            className="-mt-1 self-start text-xs text-fg-3 underline decoration-line-2 underline-offset-2 hover:text-fg-2">Remote pod? Add a pairing token</button>}
+          {error && <p role="alert" className="text-xs text-bad">{error}</p>}
+          <button className="btn btn-primary btn-lg mt-1 w-full" disabled={probing && url === origin && !token}>
+            {probing ? <Spinner size={14} className="text-primary-ink" /> : null}
+            {probing ? "Connecting" : "Connect"} {!probing && <ArrowRight size={14} />}
+          </button>
+        </form>
+      </div>
+
+      <div className="mt-6 w-full">
+        <p className="section-title mb-2 px-0.5">Start a pod locally</p>
+        <div className="flex flex-col gap-1.5">{snippets.map((item) => <CopySnippet key={item.command} {...item} />)}</div>
+        <p className="mt-3 px-0.5 text-xs text-fg-3">Helm connects automatically once <span className="font-mono">127.0.0.1:4242</span> answers. For a Tailscale pod, use its <span className="font-mono">100.x</span> address or MagicDNS name.</p>
+      </div>
+    </main>
+  </div>;
+}

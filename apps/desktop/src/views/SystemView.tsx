@@ -1,109 +1,26 @@
 import { useEffect, useState } from "react";
-import {
-  Activity, ArrowRight, Cable, CircleDollarSign, Code2, Cpu, GitFork,
-  Globe2, Link2, Plus, Radio, Server, Zap,
-} from "lucide-react";
-import {
-  ConnectorKind, EventSource, isTerminalRunStatus, RoutingAction, type ConnectorConfig, type DaemonSystemOutput, type EventRoutingRule,
-} from "@helm/protocol";
-import { Badge, Empty, Modal, PageHeading, Segment, useAction } from "../components/ui";
-import { dateTime, textLabel } from "../lib/presentation";
+import { Activity, ArrowUpRight, Chrome, Cpu, Globe, Laptop, Server, Settings2, Square } from "lucide-react";
+import { isTerminalRunStatus, type DaemonSystemOutput } from "@helm/protocol";
+import { cx, EmptyState, Panel, Pill, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
+import { age, compact, textLabel, usd } from "../lib/presentation";
 import { SystemIntegrations } from "./SystemIntegrations";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
-const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-const numbers = new Intl.NumberFormat();
+const integer = new Intl.NumberFormat();
 
-export function ConnectionDialog({ close }: { close: () => void }) {
-  const { origin, mode, issue, connect } = useHelmStore();
-  const [url, setUrl] = useState(origin);
-  const [token, setToken] = useState("");
-  const [error, setError] = useState("");
-  return <Modal title="Pod connection" onClose={close}>
-    <form className="modal-form" onSubmit={(event) => {
-      event.preventDefault();
-      try { connect(url, token.trim() || undefined); close(); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-    }}>
-      <label>Daemon URL<input required value={url} onChange={(e) => setUrl(e.target.value)} autoFocus placeholder="http://127.0.0.1:4242" /></label>
-      <label>Owner token <input type="password" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" /></label>
-      <p className="muted">Pods that require bearer authentication need an owner token. The token is kept for this session.</p>
-      {(error || (mode === "demo" && issue)) && <p role={error ? "alert" : undefined} className={error ? "tone-danger" : "muted"}>{error || issue}</p>}
-      <button className="btn primary"><Link2 size={15} /> Connect to helmd</button>
-    </form>
-  </Modal>;
+function Kpi({ label, value, detail, tone }: { label: string; value: string; detail: string; tone?: Tone }) {
+  return <div className="card flex flex-col gap-1 px-4 py-3.5">
+    <span className="flex items-center gap-1.5 text-xs text-fg-3">{tone && <span className={cx("size-1.5 rounded-full", tone === "ok" ? "bg-ok animate-pulse-dot" : "bg-fg-3")} />}{label}</span>
+    <span className="text-[26px] leading-8 font-semibold tracking-[-0.02em] text-fg tnum">{value}</span>
+    <span className="truncate text-2xs text-fg-3 tnum">{detail}</span>
+  </div>;
 }
 
-function RoutingEditor({ rule, close }: { rule?: EventRoutingRule; close: () => void }) {
-  const { call, roles } = useHelmStore();
-  const action = useAction();
-  return <Modal title={rule ? "Edit routing rule" : "New routing rule"} onClose={close}>
-    <form className="modal-form" onSubmit={(event) => {
-      event.preventDefault();
-      const data = new FormData(event.currentTarget);
-      const role = roles.find((item) => item.id === data.get("role"));
-      if (!role) return;
-      void action.run(async () => {
-        const result = await call("routing.rules.upsert", { rule: {
-          id: rule?.id, name: String(data.get("name")).trim(), source: EventSource.parse(data.get("source")),
-          matchPattern: String(data.get("pattern")).trim(), targetRoleId: role.id, action: RoutingAction.parse(data.get("action")),
-          priority: Number(data.get("priority")), enabled: data.get("enabled") === "on",
-        } });
-        useHelmStore.setState((state) => ({ rules: upsert(state.rules, result.rule) }));
-        close();
-      });
-    }}>
-      <div className="form-grid">
-        <label>Name<input name="name" autoFocus required defaultValue={rule?.name} /></label>
-        <label>Source<select name="source" defaultValue={rule?.source}>{EventSource.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-        <label>Match glob<input name="pattern" required defaultValue={rule?.matchPattern ?? "**"} placeholder="#support:**" /></label>
-        <label>Target role<select name="role" defaultValue={rule?.targetRoleId}>{roles.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
-        <label>Action<select name="action" defaultValue={rule?.action}>{RoutingAction.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-        <label>Priority<input name="priority" type="number" step={1} defaultValue={rule?.priority ?? 0} /></label>
-      </div>
-      <label className="check-field"><input type="checkbox" name="enabled" defaultChecked={rule?.enabled ?? true} /> Enable rule</label>
-      <button className="btn primary" disabled={action.busy || !roles.length}>Save rule</button>
-    </form>
-  </Modal>;
-}
-
-function ConnectorEditor({ connector, close }: { connector?: ConnectorConfig; close: () => void }) {
-  const call = useHelmStore((state) => state.call);
-  const action = useAction();
-  return <Modal title={connector ? "Edit connector" : "New connector"} onClose={close}>
-    <form className="modal-form" onSubmit={(event) => {
-      event.preventDefault();
-      const data = new FormData(event.currentTarget);
-      void action.run(async () => {
-        const config: unknown = JSON.parse(String(data.get("config") || "{}"));
-        if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Connector settings must be a JSON object.");
-        const result = await call("connectors.upsert", { connector: {
-          id: connector?.id, kind: ConnectorKind.parse(data.get("kind")), name: String(data.get("name")).trim(),
-          enabled: data.get("enabled") === "on", config: config as ConnectorConfig["config"],
-        } });
-        useHelmStore.setState((state) => ({ connectors: upsert(state.connectors, result.connector) }));
-        close();
-      });
-    }}>
-      <div className="form-grid">
-        <label>Name<input name="name" autoFocus required defaultValue={connector?.name} /></label>
-        <label>Kind<select name="kind" defaultValue={connector?.kind}>{ConnectorKind.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-      </div>
-      <label>Settings JSON<textarea className="mono" name="config" rows={7} defaultValue={JSON.stringify(connector?.config ?? {}, null, 2)} /></label>
-      <p className="muted">Refer to credentials using <code>env:</code> or <code>secret:</code> references.</p>
-      <label className="check-field"><input type="checkbox" name="enabled" defaultChecked={connector?.enabled ?? true} /> Enable connector</label>
-      <button className="btn primary" disabled={action.busy}>Save connector</button>
-    </form>
-  </Modal>;
-}
-
-export function SystemView({ openConnection }: { openConnection: () => void }) {
-  const { mode, session, runs, roles, tasks, pods, call, callSystem, connectors, rules, events, openTask, openThread, streamOnline } = useHelmStore();
-  const [tab, setTab] = useState<"overview" | "integrations">("overview");
-  const [editRule, setEditRule] = useState<EventRoutingRule | "new">();
-  const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
+export function SystemView({ openSettings }: { openSettings: () => void }) {
+  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, origin } = useHelmStore();
   const [browser, setBrowser] = useState<{ session: number; status?: DaemonSystemOutput<"browser.status"> }>();
+  const action = useAction();
   useEffect(() => {
-    if (mode !== "live" || tab !== "overview") return;
     const controller = new AbortController();
     async function load() {
       try {
@@ -116,99 +33,94 @@ export function SystemView({ openConnection }: { openConnection: () => void }) {
     void load();
     const timer = setInterval(() => void load(), 10_000);
     return () => { controller.abort(); clearInterval(timer); };
-  }, [callSystem, mode, session, tab]);
+  }, [callSystem, session]);
   const browserStatus = browser?.session === session ? browser.status : undefined;
-  const action = useAction();
-  const active = runs.filter((run) => !isTerminalRunStatus(run.status));
-  const all = runs.reduce((total, run) => ({
-    tokens: total.tokens + run.inputTokens + run.outputTokens, cached: total.cached + run.cachedTokens,
-    cost: total.cost + run.estimatedCostUsd,
+  const active = runs.filter((run) => !isTerminalRunStatus(run.status)).sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""));
+  const totals = runs.reduce((total, run) => ({
+    tokens: total.tokens + run.inputTokens + run.outputTokens, cached: total.cached + run.cachedTokens, cost: total.cost + run.estimatedCostUsd,
   }), { tokens: 0, cached: 0, cost: 0 });
-  return <main className="view-scroll">
-    <PageHeading title="System" subtitle="Inspect runs, pods, and integrations." actions={
-      <button className="btn" onClick={openConnection}><Link2 size={15} /> Pod connection</button>
-    } />
-    <div className="view-tabs"><Segment label="System tabs" value={tab} onChange={setTab} options={[
-      { value: "overview", label: <><Activity size={15} /> Overview</> },
-      { value: "integrations", label: <><Cable size={15} /> Integrations</> },
-    ]} /></div>
-    {tab === "overview" ? <div className="stack">
-      <div className="metric-grid">
-        <article className="surface metric"><span><Activity size={15} /> Active runs</span><strong>{active.length}</strong><small>Across {pods.length} {pods.length === 1 ? "pod" : "pods"}</small></article>
-        <article className="surface metric"><span><Zap size={15} /> Total tokens</span><strong>{numbers.format(all.tokens)}</strong><small>{numbers.format(all.cached)} cached</small></article>
-        <article className="surface metric"><span><CircleDollarSign size={15} /> Estimated cost</span><strong>{usd.format(all.cost)}</strong><small>Across {runs.length} loaded runs</small></article>
-        <article className="surface metric"><span><Radio size={15} /> Event stream</span><strong>{mode === "demo" ? "Demo" : streamOnline ? "Live" : "Offline"}</strong><small>{pods.filter((pod) => pod.status === "online").length} pods online</small></article>
+  const online = pods.filter((pod) => pod.status === "online").length;
+  const usage = roles.map((role) => {
+    const roleRuns = runs.filter((run) => run.agentId === role.id);
+    return { role, tokens: roleRuns.reduce((sum, run) => sum + run.inputTokens + run.outputTokens, 0), cost: roleRuns.reduce((sum, run) => sum + run.estimatedCostUsd, 0), count: roleRuns.length };
+  }).filter((item) => item.count > 0).sort((a, b) => b.tokens - a.tokens);
+
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <ViewHeader title="System" icon={Settings2}>
+      <button className="btn" onClick={openSettings}><Server size={13} /> Pod settings</button>
+    </ViewHeader>
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex max-w-[1320px] flex-col gap-4 p-5">
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <Kpi label="Active runs" value={integer.format(active.length)} detail={`${integer.format(runs.length)} runs loaded`} tone={active.length ? "ok" : undefined} />
+          <Kpi label="Total tokens" value={compact.format(totals.tokens)} detail={`${compact.format(totals.cached)} cached`} />
+          <Kpi label="Est. spend" value={usd.format(totals.cost)} detail="Across loaded runs · ACP harnesses bill separately" />
+          <Kpi label="Online pods" value={`${online}/${pods.length || 1}`} detail={streamOnline ? "Event stream live" : "Event stream reconnecting"} tone={streamOnline ? "ok" : undefined} />
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+          <Panel title="Live run registry" icon={Activity} className="xl:col-span-2" actions={<Pill tone={active.length ? "info" : "quiet"}>{active.length} active</Pill>}>
+            {active.length ? <table className="w-full text-sm">
+              <thead><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
+                <th className="px-4 py-2 font-medium">Agent</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
+                <th className="px-4 py-2 font-medium">Status</th><th className="px-4 py-2 text-right font-medium">Tokens</th><th className="w-20 px-4 py-2" /></tr></thead>
+              <tbody>{active.map((run) => {
+                const role = roles.find((item) => item.id === run.agentId);
+                const task = tasks.find((item) => item.id === run.taskId);
+                return <tr key={run.id} className="group border-b border-line last:border-0 hover:bg-hover">
+                  <td className="px-4 py-2.5"><span className="flex items-center gap-2"><RoleAvatar slug={role?.slug} size="sm" live={run.status === "running"} />
+                    <span className="min-w-0"><span className="block truncate font-medium">{role?.name ?? "Agent"}</span><span className="block truncate font-mono text-2xs text-fg-3">{run.model}</span></span></span></td>
+                  <td className="max-w-[260px] px-4 py-2.5"><button className="flex max-w-full items-center gap-1.5 text-left hover:text-fg" onClick={() => run.taskId ? openTask(run.taskId) : openThread(run.threadId)}>
+                    {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
+                    <span className="truncate text-fg-2">{task?.title ?? run.summary ?? "Thread run"}</span><ArrowUpRight size={11} className="shrink-0 text-fg-3" /></button></td>
+                  <td className="px-4 py-2.5 text-fg-2">{pods.find((pod) => pod.id === run.podId)?.name ?? "—"}</td>
+                  <td className="px-4 py-2.5"><Pill tone={run.status === "running" ? "info" : run.status === "waiting_decision" ? "warn" : "quiet"}>{textLabel(run.status)}</Pill>
+                    {run.startedAt && <span className="ml-2 text-2xs text-fg-3 tnum">{age(run.startedAt)}</span>}</td>
+                  <td className="px-4 py-2.5 text-right text-fg-2 tnum">{compact.format(run.inputTokens + run.outputTokens)}</td>
+                  <td className="px-4 py-2.5 text-right"><button className="btn btn-danger h-6 px-2 text-xs opacity-60 group-hover:opacity-100" disabled={action.busy} onClick={() => void action.run(async () => {
+                    const result = await call("runs.cancel", { runId: run.id });
+                    useHelmStore.setState((state) => ({ runs: upsert(state.runs, result.run) }));
+                  })}><Square size={9} fill="currentColor" /> Stop</button></td>
+                </tr>;
+              })}</tbody>
+            </table> : <EmptyState compact icon={Activity} title="No runs in flight">Agents start runs when you dispatch a task, message them, or an event routes to them.</EmptyState>}
+          </Panel>
+          <Panel title="Usage by role" icon={Cpu}>
+            {usage.length ? <div className="flex flex-col gap-3 p-4">{usage.map(({ role, tokens, cost }) => <div key={role.id} className="flex flex-col gap-1.5">
+              <div className="flex items-center gap-2 text-sm"><RoleAvatar slug={role.slug} size="sm" /><span className="flex-1 truncate">{role.name}</span>
+                <span className="text-xs text-fg-2 tnum">{compact.format(tokens)}</span><span className="w-14 text-right text-xs text-fg-3 tnum">{usd.format(cost)}</span></div>
+              <div className="h-1 overflow-hidden rounded-full bg-field"><div className="h-full rounded-full bg-fg-2" style={{ width: `${Math.max(2, (tokens / (totals.tokens || 1)) * 100)}%` }} /></div>
+            </div>)}</div> : <EmptyState compact icon={Cpu} title="No usage yet" />}
+          </Panel>
+        </div>
+
+        <Panel title="Pods & browser routing" icon={Server} actions={<span className="font-mono text-2xs text-fg-3">{origin.replace(/^https?:\/\//, "")}</span>}>
+          <div className="grid grid-cols-1 divide-y divide-line lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+            <div className="flex flex-col">{pods.map((pod) => <div key={pod.id} className="flex items-center gap-3 border-b border-line px-4 py-3 last:border-0">
+              <span className="grid size-8 place-items-center rounded-lg border border-line bg-field text-fg-2">{pod.tailscaleIp ? <Globe size={14} /> : <Laptop size={14} />}</span>
+              <div className="min-w-0 flex-1"><p className="flex items-center gap-2 text-sm font-medium">{pod.name}{pod.isAnchor && <Pill>Anchor</Pill>}</p>
+                <p className="truncate font-mono text-2xs text-fg-3">{pod.tailscaleIp ? `tailscale ${pod.tailscaleIp}` : new URL(pod.baseUrl).host} · {pod.capabilities.os}/{pod.capabilities.arch}</p></div>
+              <Pill tone={pod.status === "online" ? "ok" : pod.status === "degraded" ? "warn" : "quiet"}>{textLabel(pod.status)}</Pill>
+            </div>)}
+              {!pods.length && <EmptyState compact icon={Server} title="No pods reported" />}</div>
+            <div className="flex flex-col gap-3 p-4">
+              {browserStatus ? <>
+                <div className="flex items-center gap-3"><Chrome size={15} className="text-fg-3" /><span className="flex-1 text-sm">Chrome extension</span>
+                  <Pill tone={browserStatus.chrome.connected ? "ok" : "quiet"}>{browserStatus.chrome.connected ? `Connected · ${browserStatus.chrome.delegatedTabs} delegated` : "Not connected"}</Pill></div>
+                <div className="flex items-center gap-3"><Cpu size={15} className="text-fg-3" /><span className="flex-1 text-sm">Managed Playwright</span>
+                  <Pill tone={browserStatus.managed.running ? "ok" : browserStatus.managed.available ? "info" : "quiet"}>{browserStatus.managed.running ? "Running" : browserStatus.managed.available ? "Available" : "Unavailable"}</Pill></div>
+                {browserStatus.peers.length > 0 && <div className="flex items-center gap-3"><Globe size={15} className="text-fg-3" /><span className="flex-1 text-sm">Peer browsers</span>
+                  <span className="text-xs text-fg-3 tnum">{browserStatus.peers.length} pods</span></div>}
+                {browserStatus.tabs.length > 0 && <div className="flex flex-col gap-1 rounded-lg border border-line bg-field p-2">{browserStatus.tabs.slice(0, 5).map((tab) =>
+                  <p key={`${tab.sessionId}-${tab.url}`} className="flex items-center gap-2 truncate text-xs text-fg-2"><span className={cx("size-1.5 shrink-0 rounded-full", tab.paused ? "bg-warn" : "bg-ok")} />
+                    <span className="truncate">{tab.title || tab.url}</span>{tab.paused && <span className="text-fg-3">· human takeover</span>}</p>)}</div>}
+              </> : browser?.session === session ? <p className="text-sm text-fg-3">Browser status unavailable on this pod.</p> : <div className="grid h-16 place-items-center"><Spinner /></div>}
+            </div>
+          </div>
+        </Panel>
+
+        <SystemIntegrations key={session} />
       </div>
-      <section className="surface table-panel"><header><h2><Activity size={17} /> Live run registry</h2><Badge tone="green">{active.length} active</Badge></header>
-        <div className="table-scroll"><table><thead><tr><th>Role / run</th><th>Task or thread</th><th>Pod</th><th>Status</th><th>Actions</th></tr></thead><tbody>
-          {active.map((run) => <tr key={run.id}><td><strong>{roles.find((item) => item.id === run.agentId)?.name ?? run.model}</strong><small>{run.summary || run.model}</small></td>
-            <td><button className="btn subtle" onClick={() => run.taskId ? openTask(run.taskId) : openThread(run.threadId)}>
-              {run.taskId ? tasks.find((item) => item.id === run.taskId)?.key ?? "Open task" : "Open thread"} <ArrowRight size={13} /></button></td>
-            <td>{pods.find((pod) => pod.id === run.podId)?.name ?? "Unknown pod"}</td>
-            <td><Badge tone={run.status === "running" ? "green" : "amber"}>{textLabel(run.status)}</Badge></td>
-            <td><button className="btn" disabled={action.busy} onClick={() => void action.run(async () => {
-              const result = await call("runs.cancel", { runId: run.id });
-              useHelmStore.setState((state) => ({ runs: upsert(state.runs, result.run) }));
-            })}>Cancel run</button></td></tr>)}
-        </tbody></table></div>{!active.length && <Empty>No active runs.</Empty>}</section>
-      <div className="system-split">
-        <section className="surface table-panel"><header><h2><Cpu size={17} /> Usage by role</h2></header>
-          <div className="usage-list">{roles.map((role) => {
-            const roleRuns = runs.filter((run) => run.agentId === role.id);
-            const tokens = roleRuns.reduce((sum, run) => sum + run.inputTokens + run.outputTokens, 0);
-            const cost = roleRuns.reduce((sum, run) => sum + run.estimatedCostUsd, 0);
-            return <div className="usage-row" key={role.id}><strong>{role.name}</strong><meter min={0} max={all.tokens || 1} value={tokens} aria-label={`${role.name} token share`} />
-              <span>{numbers.format(tokens)}</span><span>{usd.format(cost)}</span></div>;
-          })}</div>
-        </section>
-        <section className="surface table-panel"><header><h2><Server size={17} /> Pods & browser health</h2></header>
-          <div className="pod-list">{pods.map((pod) => {
-            const local = browserStatus?.podId === pod.id ? browserStatus : undefined;
-            return <article className="pod-row" key={pod.id}>
-              <div><strong>{pod.name}</strong>{pod.isAnchor && <Badge tone="accent">Anchor</Badge>}<Badge tone={pod.status === "online" ? "green" : "amber"}>{textLabel(pod.status)}</Badge></div>
-              <small>{pod.tailscaleIp ? `Tailscale · ${pod.tailscaleIp}` : `Local · ${new URL(pod.baseUrl).host}`} · {pod.capabilities.os} {pod.capabilities.arch}</small>
-              <div className="pod-capabilities">
-                <Badge tone={(local?.chrome.connected ?? pod.capabilities.browsers.includes("chrome_extension")) ? "blue" : "quiet"}>
-                  <Globe2 size={12} /> {local
-                    ? local.chrome.connected ? `Chrome · ${local.chrome.delegatedTabs} delegated` : "Chrome disconnected"
-                    : pod.capabilities.browsers.includes("chrome_extension") ? mode === "demo" ? "Chrome demo delegated" : "Chrome delegation supported" : "Chrome unavailable"}
-                </Badge>
-                <Badge tone={(local?.managed.available ?? pod.capabilities.browsers.includes("managed_playwright")) ? "green" : "quiet"}>
-                  <Code2 size={12} /> Playwright {local?.managed.running ? "running" : (local?.managed.available ?? pod.capabilities.browsers.includes("managed_playwright")) ? "available" : "unavailable"}
-                </Badge>
-              </div>
-              {local && local.tabs.length > 0 && <small>{local.tabs.map((item) => `${item.title || item.url}${item.paused ? " (human takeover)" : ""}`).join(" · ")}</small>}
-            </article>;
-          })}</div>
-          {!pods.length && <Empty>No pods reported.</Empty>}
-          {mode === "live" && !browserStatus && <Empty>{browser?.session === session ? "Browser status unavailable." : "Loading browser status…"}</Empty>}
-        </section>
-      </div>
-    </div> : <div className="stack">
-      <section className="surface table-panel"><header><h2><Cable size={17} /> Event connectors</h2><button className="btn" onClick={() => setEditConnector("new")}><Plus size={15} /> Add connector</button></header>
-        <div className="table-scroll"><table><thead><tr><th>Connector</th><th>Kind</th><th>Status</th><th>Last event</th><th scope="col">Action</th></tr></thead>
-          <tbody>{connectors.map((item) => <tr key={item.id}><td><strong>{item.name}</strong></td><td>{textLabel(item.kind)}</td>
-            <td><Badge tone={item.enabled && item.status === "connected" ? "green" : "quiet"}>{item.enabled ? textLabel(item.status) : "Disabled"}</Badge></td>
-            <td>{dateTime(item.lastEventAt)}</td><td><button className="btn" onClick={() => setEditConnector(item)}>Edit</button></td>
-          </tr>)}</tbody></table></div>
-        {!connectors.length && <Empty>No connectors configured.</Empty>}
-      </section>
-      <section className="surface table-panel"><header><h2><GitFork size={17} /> Event routing rules</h2>
-        <button className="btn" onClick={() => setEditRule("new")}><Plus size={15} /> New rule</button></header>
-        <div className="table-scroll"><table><thead><tr><th>Rule</th><th>Source / glob</th><th>Action / target</th><th>Priority</th><th scope="col">Action</th></tr></thead><tbody>
-          {[...rules].sort((a, b) => b.priority - a.priority).map((rule) => <tr key={rule.id}><td><strong>{rule.name}</strong>
-            {!rule.enabled && <small>Disabled</small>}</td><td>{textLabel(rule.source)}<small className="mono">{rule.matchPattern}</small></td>
-            <td>{textLabel(rule.action)}<small>{roles.find((role) => role.id === rule.targetRoleId)?.name ?? rule.targetRoleId}</small></td>
-            <td>{rule.priority}</td><td><button className="btn" onClick={() => setEditRule(rule)}>Edit</button></td></tr>)}
-        </tbody></table></div>{!rules.length && <Empty>No deterministic routing rules configured.</Empty>}
-      </section>
-      {events.length > 0 && <section className="surface table-panel"><header><h2><Radio size={17} /> Recent events</h2></header>
-        <div className="pad">{events.slice(0, 6).map((event) => <div className="usage-row" key={event.id}><strong>{event.summary}</strong><span>{event.channelOrRepo}</span>
-          <Badge>{textLabel(event.status)}</Badge><small>{dateTime(event.receivedAt)}</small></div>)}</div>
-      </section>}
-      <SystemIntegrations key={session} />
-    </div>}
-    {editRule && <RoutingEditor rule={editRule === "new" ? undefined : editRule} close={() => setEditRule(undefined)} />}
-    {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}
-  </main>;
+    </div>
+  </div>;
 }
