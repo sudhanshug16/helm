@@ -32,6 +32,8 @@ export class McpServer {
   constructor(
     private readonly core: HelmCore,
     private readonly tools: ToolRegistry,
+    /** Context for calls tagged `X-Helm-Thread` (ACP agents acting inside a Helm run). */
+    private readonly threadContext?: (roleId: string, threadId: string) => Partial<ToolContext> | undefined,
   ) {}
 
   async handle(req: Request): Promise<Response> {
@@ -50,19 +52,26 @@ export class McpServer {
       return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
     }
     const roleRef = req.headers.get("x-helm-role") ?? undefined;
+    const threadRef = req.headers.get("x-helm-thread") ?? undefined;
     const batch = Array.isArray(body);
     const messages = (batch ? body : [body]) as JsonRpcMessage[];
     const headers = new Headers({ "content-type": "application/json" });
     const responses: unknown[] = [];
     for (const msg of messages) {
-      const out = await this.dispatch(msg, roleRef, headers, req.headers.get("mcp-session-id"));
+      const out = await this.dispatch(msg, roleRef, headers, req.headers.get("mcp-session-id"), threadRef);
       if (out !== undefined) responses.push(out);
     }
     if (!responses.length) return new Response(null, { status: 202, headers });
     return new Response(JSON.stringify(batch ? responses : responses[0]), { status: 200, headers });
   }
 
-  private async dispatch(msg: JsonRpcMessage, roleRef: string | undefined, headers: Headers, sessionId: string | null): Promise<unknown> {
+  private async dispatch(
+    msg: JsonRpcMessage,
+    roleRef: string | undefined,
+    headers: Headers,
+    sessionId: string | null,
+    threadRef?: string,
+  ): Promise<unknown> {
     if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
       return msg && "id" in msg ? rpcError(msg.id ?? null, -32600, "Invalid request") : undefined;
     }
@@ -116,7 +125,8 @@ export class McpServer {
           if (roleRef) {
             const role = this.core.getRole(roleRef);
             if (!role) return rpcError(id, -32602, `Unknown Helm role: ${roleRef}`);
-            ctx = { roleId: role.id, requester: { type: "owner", id: "owner", name: "Owner" } };
+            const extra = threadRef ? this.threadContext?.(role.id, threadRef) : undefined;
+            ctx = { requester: { type: "owner", id: "owner", name: "Owner" }, ...extra, roleId: role.id };
           }
           const inv = await this.tools.invoke(name, args, ctx);
           const result =

@@ -1,0 +1,174 @@
+#!/usr/bin/env bun
+/**
+ * A real ACP agent process for tests: JSON-RPC 2.0 over NDJSON on stdio.
+ * Every inbound frame is appended to $MOCK_ACP_LOG. Prompt keywords drive
+ * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, FSWRITE:<abs path>; anything
+ * else streams a greeting with thought/tool/plan/usage updates.
+ */
+import { appendFileSync } from "node:fs";
+
+type Msg = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: any; result?: any; error?: any };
+
+const LOG = process.env.MOCK_ACP_LOG;
+const log = (dir: "in" | "out", m: unknown) => {
+  if (LOG) appendFileSync(LOG, `${JSON.stringify({ dir, m })}\n`);
+};
+const send = (m: Msg) => {
+  log("out", m);
+  process.stdout.write(`${JSON.stringify(m)}\n`);
+};
+
+const sessions = new Map<string, { turns: number; mcpServers: any[]; cancelled: boolean; onCancel?: () => void }>();
+const pending = new Map<number, (m: Msg) => void>();
+let nextOut = 1000;
+let nextSession = 1;
+
+const request = (method: string, params: unknown) =>
+  new Promise<Msg>((resolve) => {
+    const id = nextOut++;
+    pending.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+const update = (sessionId: string, u: Record<string, unknown>) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+const chunk = (sessionId: string, text: string) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+
+const MODEL_OPTION = {
+  id: "model",
+  name: "Model",
+  category: "model",
+  type: "select",
+  currentValue: "mock-small",
+  options: [{ value: "mock-small", name: "Small" }, { value: "mock-large", name: "Large" }],
+};
+
+async function prompt(id: Msg["id"], params: any): Promise<void> {
+  const sid = String(params.sessionId);
+  const s = sessions.get(sid);
+  if (!s) return send({ jsonrpc: "2.0", id, error: { code: -32002, message: "unknown session" } });
+  s.turns++;
+  s.cancelled = false;
+  const text: string = (params.prompt ?? []).map((b: any) => (b.type === "text" ? b.text : "")).join("\n");
+  const done = (stopReason: string, extra: Record<string, unknown> = {}) => send({ jsonrpc: "2.0", id, result: { stopReason, ...extra } });
+
+  if (text.includes("MCPCHECK")) {
+    const http = s.mcpServers.find((m) => m.type === "http");
+    const headers = Object.fromEntries((http?.headers ?? []).map((h: any) => [h.name, h.value]));
+    const call = async (body: unknown, sessionHeader?: string) => {
+      const res = await fetch(http.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers, ...(sessionHeader ? { "mcp-session-id": sessionHeader } : {}) },
+        body: JSON.stringify(body),
+      });
+      return { res, body: (await res.json()) as any };
+    };
+    const init = await call({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "mock", version: "1" } } });
+    const sess = init.res.headers.get("mcp-session-id") ?? undefined;
+    const list = await call({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, sess);
+    const names: string[] = list.body.result.tools.map((t: any) => t.name);
+    const created = await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "helm_task_create", arguments: { title: "Filed by ACP agent" } } }, sess);
+    chunk(sid, `mcp tools: ${names.length}; has helm_task_create: ${names.includes("helm_task_create")}; task created: ${!created.body.result.isError}`);
+    return done("end_turn");
+  }
+
+  const perm = text.match(/PERMISSION:(\w+)/);
+  if (perm) {
+    const kind = perm[1];
+    const toolCallId = `tc-${s.turns}`;
+    update(sid, { sessionUpdate: "tool_call", toolCallId, title: `Run rm -rf build (${kind})`, kind, status: "pending", rawInput: { command: "rm -rf build" } });
+    const options = [
+      { optionId: "opt-allow-once", name: "Allow", kind: "allow_once" },
+      { optionId: "opt-allow-always", name: "Always allow", kind: "allow_always" },
+      { optionId: "opt-reject-once", name: "Reject", kind: "reject_once" },
+      { optionId: "opt-reject-always", name: "Always reject", kind: "reject_always" },
+    ];
+    const res = await request("session/request_permission", { sessionId: sid, toolCall: { toolCallId }, options });
+    const outcome = res.result?.outcome;
+    if (outcome?.outcome === "cancelled" || s.cancelled) {
+      update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+      return done("cancelled");
+    }
+    const chosen = options.find((o) => o.optionId === outcome?.optionId)?.kind ?? "unknown";
+    const allowed = chosen.startsWith("allow");
+    update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: allowed ? "completed" : "failed", rawOutput: allowed ? { exitCode: 0 } : undefined });
+    chunk(sid, `permission:${chosen}`);
+    return done("end_turn");
+  }
+
+  const fsw = text.match(/FSWRITE:(\S+)/);
+  if (fsw) {
+    const res = await request("fs/write_text_file", { sessionId: sid, path: fsw[1], content: "written by mock acp\n" });
+    chunk(sid, res.error ? `fs error: ${res.error.message}` : "fs ok");
+    return done("end_turn");
+  }
+
+  if (text.includes("SLOW")) {
+    chunk(sid, "working…");
+    await new Promise<void>((r) => {
+      s.onCancel = r;
+      if (s.cancelled) r();
+    });
+    return done("cancelled");
+  }
+
+  update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "pondering" } });
+  update(sid, { sessionUpdate: "plan", entries: [{ content: "Greet", priority: "high", status: "in_progress" }] });
+  update(sid, { sessionUpdate: "tool_call", toolCallId: `read-${s.turns}`, title: "Read README.md", kind: "read", status: "in_progress", locations: [{ path: "/tmp/README.md" }] });
+  update(sid, { sessionUpdate: "tool_call_update", toolCallId: `read-${s.turns}`, status: "completed", rawOutput: { bytes: 42 } });
+  for (const part of ["Hello", " from", " mock ACP", ` (turn ${s.turns}, session ${sid})`]) chunk(sid, part);
+  update(sid, { sessionUpdate: "usage_update", used: 100, size: 1000, cost: { amount: 0.01 * s.turns, currency: "USD" } });
+  return done("end_turn", { usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, cachedReadTokens: 2 } });
+}
+
+function onMessage(m: Msg): void {
+  log("in", m);
+  if (m.method === undefined) {
+    if (typeof m.id === "number") pending.get(m.id)?.(m);
+    return;
+  }
+  const { id, method, params } = m;
+  switch (method) {
+    case "initialize":
+      return send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: false, mcpCapabilities: { http: process.env.MOCK_ACP_HTTP !== "0", sse: false }, promptCapabilities: {} },
+          authMethods: [],
+          agentInfo: { name: "mock-acp", version: "9.9.9" },
+        },
+      });
+    case "session/new": {
+      const sessionId = `mock-sess-${nextSession++}`;
+      sessions.set(sessionId, { turns: 0, mcpServers: params?.mcpServers ?? [], cancelled: false });
+      return send({ jsonrpc: "2.0", id, result: { sessionId, configOptions: [MODEL_OPTION] } });
+    }
+    case "session/set_config_option":
+      return send({ jsonrpc: "2.0", id, result: { configOptions: [{ ...MODEL_OPTION, currentValue: params.value }] } });
+    case "session/prompt":
+      void prompt(id, params);
+      return;
+    case "session/cancel": {
+      const s = sessions.get(String(params?.sessionId));
+      if (s) {
+        s.cancelled = true;
+        s.onCancel?.();
+      }
+      return;
+    }
+    default:
+      if (id !== undefined) send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
+  }
+}
+
+let buf = "";
+process.stdin.on("data", (c: Buffer) => {
+  buf += c.toString("utf8");
+  let nl: number;
+  while ((nl = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line) onMessage(JSON.parse(line) as Msg);
+  }
+});
+process.stdin.on("end", () => process.exit(0));

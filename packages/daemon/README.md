@@ -7,6 +7,37 @@ bun run --filter @helm/daemon dev      # or: bun packages/daemon/src/cli.ts
 helmd --print-token                     # owner + Chrome pairing tokens
 ```
 
+## ACP-first quickstart (no API keys)
+
+Helm drives local coding agents over the [Agent Client Protocol](https://agentclientprotocol.com): they bring their own login (subscription or CLI auth), Helm brings the task graph, memory, policy engine and Decision Inbox. Install any harness, then point a role at it:
+
+| Harness | Preset | Launches |
+|---|---|---|
+| OpenCode | `opencode` | `opencode acp` |
+| Claude Code | `claude-acp` | `claude-agent-acp`, or `npx -y @zed-industries/claude-agent-acp` |
+| Codex | `codex-acp` | `codex-acp`, or `npx -y @zed-industries/codex-acp` |
+| Gemini CLI | `gemini-acp` | `gemini --experimental-acp` (newer CLIs also accept `--acp`) |
+| Antigravity | `antigravity-acp` | `antigravity-acp` |
+| anything else | `custom` | your `acpCommand` + `acpArgs` |
+
+```jsonc
+// agents.upsert → role.modelConfig
+{ "provider": "acp", "model": "default", "acpPreset": "opencode", "acpCwd": "/path/to/repo" }
+{ "provider": "acp", "model": "default", "acpCommand": "/opt/bin/my-agent", "acpArgs": ["--stdio"] }
+```
+
+`acp.discover` (and **System → Detected ACP harnesses** in the desktop app) lists what is installed on the pod, what can run through `npx`, and versions. In the desktop **New agent** dialog, *ACP (Local Agent Harness)* is the default provider and needs no credential. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) keep working side by side.
+
+How an ACP run works (`src/acp`):
+
+- One agent process per launch config (`Bun.spawn`, NDJSON JSON-RPC 2.0 on stdio, zero dependencies), `initialize` with protocol version 1, and one ACP session per Helm thread. Follow-up turns in a thread reuse the live session and send only new messages; archiving the thread, editing the role, or 15 idle minutes drops it. Forks start a fresh session.
+- `session/new` attaches Helm's own `/mcp` (`type: "http"` with `Authorization: Bearer <owner token>`, `X-Helm-Role: <slug>`, `X-Helm-Thread: <thread>`), so the agent gets every Helm tool under the role's policy, attributed to the current run and requester. Agents without HTTP MCP support get the same server through a stdio bridge (`src/acp/mcp-stdio-proxy.ts`).
+- A non-`default` `model` / `effort` is applied with `session/set_config_option` (or `session/set_model`) when the agent advertises it.
+- `agent_message_chunk` streams as `message.delta` under the final message id; thoughts, tool calls and plans update the run summary (`run.updated`); tool calls are recorded on the reply; `usage` and `usage_update` costs land on the run.
+- Every `session/request_permission` is evaluated as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, `acp.delete`, `acp.fetch`, …) against the target (path, command or URL) by `core.evaluateToolCall`. `allow` → `allow_once`, `deny` → `reject_once`, `needs_approval` → a Decision Inbox entry with the run in `waiting_decision`; approve once → `allow_once`, approve with allowance → `allow_always` (and the allowance auto-approves the next match), deny → `reject_once`. Credential-looking targets (`.env`, `~/.ssh`, `~/.aws`, …) are classed `payments_auth_secrets` and denied by default. New ACP roles from the desktop start with `helm.*`, `memory.*`, `acp.*` and ask before `acp.execute` / `acp.delete`.
+- Helm advertises no client `fs` / `terminal` capabilities, so harnesses use their own sandboxed tools; if one calls `fs/*` anyway, it is gated as `acp.fs.read` / `acp.fs.write`. `HELM_*` tokens are stripped from the agent's environment.
+- Cancelling a run sends `session/cancel`, answers any pending permission request with `cancelled`, and kills the agent if it ignores the cancel for 10 s. `helmd` shutdown kills all agent processes.
+
 | Env | Default |
 |---|---|
 | `HELM_PORT` / `HELM_HOST` | `4242` / `127.0.0.1` |
@@ -18,7 +49,7 @@ helmd --print-token                     # owner + Chrome pairing tokens
 | `GITHUB_WEBHOOK_SECRET`, `HELM_GITHUB_REVIEWER_LOGIN` | GitHub off. Set the reviewer's GitHub login to let its authenticated comments update the automated review gate. |
 | `HELM_MODEL_PRICING` | JSON overrides for the USD/MTok table |
 
-Model credentials are never stored in the replicated data. Each role's `modelConfig.apiKeyEnvOrRef` points at `env:VAR` or at `secret:name`. Named secrets live in `<data>/secrets.json` (mode 0600) and are set through the `secrets.set` RPC.
+ACP roles need no model credentials. For direct API roles, model credentials are never stored in the replicated data. Each role's `modelConfig.apiKeyEnvOrRef` points at `env:VAR` or at `secret:name`. Named secrets live in `<data>/secrets.json` (mode 0600) and are set through the `secrets.set` RPC.
 
 ## Endpoints
 
@@ -28,7 +59,7 @@ Model credentials are never stored in the replicated data. Each role's `modelCon
 | `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below |
 | `GET /ws/events` (desktop), `GET /ws` (mobile) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
 | `GET /api/events/stream` | owner | SSE. `data:` is the `HelmServerFrame` event frame, `id:` is its seq. Takes `Last-Event-ID` or `?sinceSeq=`, and `?topics=a,b`. |
-| `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Role` adds policy gating | MCP Streamable HTTP (JSON responses), `helm_*` tools |
+| `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Role` adds policy gating (`X-Helm-Thread` attributes calls to that thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
 | `POST /api/events/android` | bearer + `X-Helm-Scope: owner` | `AndroidControlEvent`. `Idempotency-Key` dedupes. Returns 202 when new, 200 for a duplicate, 409 for an unknown command result. |
 | `GET /api/events/android/commands` | bearer + `X-Helm-Scope: owner` | one `AndroidCommand`, or 204 when none is queued |
 | `POST/GET /api/android/commands`, `GET /api/events/android/commands/:id` | owner | enqueue a command, list commands, get one command's status |
@@ -41,6 +72,7 @@ Model credentials are never stored in the replicated data. Each role's `modelCon
 
 Daemon RPC methods:
 
+- ACP: `acp.discover`
 - Agents and tools: `run.dispatch`, `runs.get`, `runs.stats`, `decisions.next`, `tasks.move`, `tools.list`, `tools.call`
 - Browser: `browser.status`, `browser.tabs`, `browser.action`, `browser.takeover`, `browser.revoke`, `browser.stop_all`, `browser.pairing`
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `mcp.tools.list`, `mcp.tools.call`, `cli.list`, `cli.register`, `cli.run`

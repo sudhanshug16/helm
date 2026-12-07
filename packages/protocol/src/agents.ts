@@ -1,10 +1,12 @@
 import { z } from "zod";
 import { Attachment, AuthorType, Timestamp, ToolCall } from "./common";
+import { AcpPreset } from "./acp";
 import { AgentId, EventId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
 import { PolicyProfile } from "./policy";
 import { TaskDomain } from "./work-graph";
 
-export const ModelProvider = z.enum(["anthropic", "openai", "gemini", "openrouter", "openai-compatible"]);
+/** Direct API providers plus `acp`: a local ACP agent harness (no API key; it brings its own login). */
+export const ModelProvider = z.enum(["anthropic", "openai", "gemini", "openrouter", "openai-compatible", "acp"]);
 export type ModelProvider = z.infer<typeof ModelProvider>;
 
 export const ReasoningEffort = z.enum(["low", "medium", "high", "xhigh", "max"]);
@@ -28,10 +30,22 @@ export const ModelConfig = z
     /** Ignored by providers/models that reject sampling params. */
     temperature: z.number().min(0).max(2).optional(),
     maxTokens: z.number().int().positive().optional(),
+    /* ---- `acp` provider (model = "default" keeps the agent's own model) ---- */
+    /** Binary or full path to spawn, e.g. `opencode`, `claude-agent-acp`, `/opt/bin/codex-acp`. */
+    acpCommand: z.string().min(1).optional(),
+    /** Arguments, e.g. `["acp"]` or `["--experimental-acp"]`. Defaults to the preset's. */
+    acpArgs: z.array(z.string()).optional(),
+    /** Working directory for the agent process and its sessions. Defaults to the daemon's cwd. */
+    acpCwd: z.string().min(1).optional(),
+    acpPreset: AcpPreset.optional(),
   })
   .refine((m) => m.provider !== "openai-compatible" || !!m.baseUrl, {
     message: "openai-compatible provider requires baseUrl",
     path: ["baseUrl"],
+  })
+  .refine((m) => m.provider !== "acp" || !!m.acpCommand || (!!m.acpPreset && m.acpPreset !== "custom"), {
+    message: "acp provider requires acpCommand or a non-custom acpPreset",
+    path: ["acpCommand"],
   });
 export type ModelConfig = z.infer<typeof ModelConfig>;
 

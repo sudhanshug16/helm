@@ -14,6 +14,7 @@ import {
   type ThreadMessage,
   type ToolCall,
 } from "@helm/protocol";
+import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import type { LlmBlock, LlmMessage, LlmRouter, LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
@@ -44,6 +45,9 @@ interface RunState {
   abort: AbortController;
   pending?: PendingApproval;
 }
+
+/** What `finish` needs from a run, shared by the direct-API loop and ACP turns. */
+type FinishState = Pick<RunState, "run" | "role" | "thread" | "toolCalls">;
 
 export interface DispatchInput {
   /** Role id or slug. Required unless `threadId` is given. */
@@ -80,6 +84,8 @@ export class AgentRuntime {
   private readonly hops = new Map<string, number>();
   private readonly finishedListeners = new Set<(info: RunFinishedInfo) => void>();
   private unsubscribe?: () => void;
+  /** Runs roles whose provider is `acp` through local ACP harnesses. */
+  readonly acp?: AcpRunner;
 
   constructor(
     private readonly deps: {
@@ -90,12 +96,16 @@ export class AgentRuntime {
       logger: Logger;
       maxTurns: number;
       maxHops?: number;
+      acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger">;
     },
-  ) {}
+  ) {
+    if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger });
+  }
 
   start(): void {
     const { core } = this.deps;
     this.unsubscribe = core.subscribe((e) => this.onCoreEvent(e));
+    this.acp?.start();
     // Recover from a restart: runs that were executing are lost; queued runs start now.
     for (const run of core.listActiveRuns()) {
       if (run.podId !== core.podId) continue;
@@ -107,6 +117,7 @@ export class AgentRuntime {
   stop(): void {
     this.unsubscribe?.();
     for (const s of this.states.values()) s.abort.abort(new Error("daemon stopping"));
+    this.acp?.stop();
   }
 
   onRunFinished(fn: (info: RunFinishedInfo) => void): () => void {
@@ -130,6 +141,7 @@ export class AgentRuntime {
       const s = this.states.get(e.run.id);
       s?.abort.abort(new Error("run cancelled"));
       this.states.delete(e.run.id);
+      this.acp?.cancel(e.run.id);
     }
   }
 
@@ -204,6 +216,10 @@ export class AgentRuntime {
         return;
       }
       core.updateRunStatus(run.id, "running");
+      if (role.modelConfig.provider === "acp") {
+        await this.executeAcp(run, role, thread, history, note);
+        return;
+      }
       const state: RunState = {
         run,
         role,
@@ -225,6 +241,53 @@ export class AgentRuntime {
     } finally {
       this.active.delete(runId);
     }
+  }
+
+  /** One ACP turn: the harness owns the tool loop; Helm streams, gates permissions, and records the reply. */
+  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: ThreadMessage[], note?: string): Promise<void> {
+    const { core } = this.deps;
+    if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
+    const res = await this.acp.runTurn({
+      run,
+      role,
+      thread,
+      history,
+      system: this.systemPrompt(role, thread),
+      note,
+      requester: requesterOf(history),
+    });
+    const now = core.runs.get(run.id);
+    if (!now || isTerminalRunStatus(now.status)) return;
+    if (res.stopReason === "cancelled") {
+      core.updateRunStatus(run.id, "cancelled", { summary: "Cancelled by the ACP agent" });
+      return;
+    }
+    const state: FinishState = { run, role, thread, toolCalls: res.toolCalls };
+    if (res.stopReason === "refusal") this.finish(state, res.text || "The agent declined this request.", res.messageId, "refusal");
+    else if (res.stopReason === "max_turn_requests") this.finish(state, res.text || "Stopped: the ACP agent hit its turn limit.", res.messageId, "turn_limit");
+    else if (res.stopReason === "max_tokens") this.finish(state, `${res.text}\n\n…[stopped: max tokens]`.trim(), res.messageId);
+    else this.finish(state, res.text, res.messageId);
+  }
+
+  /**
+   * A decision opened by an ACP agent's MCP call into helmd (not an in-band
+   * permission request): tell the agent the outcome in its thread and wake it
+   * to retry when approved.
+   */
+  private acpDecisionFollowUp(decision: DecisionRequest, approved: boolean): void {
+    const { core } = this.deps;
+    const threadId = decision.threadId as string;
+    const thread = core.getThread(threadId);
+    if (!thread || thread.status !== "active" || !this.acp) return;
+    const busy = this.acp.busy(threadId) || core.listActiveRuns().some((r) => r.threadId === threadId);
+    core.sendToThread(threadId, {
+      authorType: "system",
+      authorId: "helm",
+      authorName: "Helm",
+      content: `Owner ${approved ? "approved" : "denied"} decision ${decision.id} (${decision.actionTool}${decision.actionTarget ? ` on ${decision.actionTarget}` : ""}). ${approved ? "Retry that action now." : "Do not retry it."}`,
+      wake: approved && !busy,
+    });
+    if (approved && busy) this.acp.requestWake(threadId);
   }
 
   private fail(runId: string, e: unknown): void {
@@ -396,10 +459,15 @@ export class AgentRuntime {
   private async resume(decision: DecisionRequest): Promise<void> {
     const { core, logger } = this.deps;
     const runId = decision.runId as string;
+    if (this.acp?.ownsDecision(decision.id)) return;
     const state = this.states.get(runId);
     const run = core.runs.get(runId);
-    if (!run || run.status !== "waiting_decision") return;
     const approved = decision.status === "approved_once" || decision.status === "approved_allowance";
+    if (run && run.status !== "waiting_decision" && decision.threadId && core.getRole(run.agentId)?.modelConfig.provider === "acp") {
+      this.acpDecisionFollowUp(decision, approved);
+      return;
+    }
+    if (!run || run.status !== "waiting_decision") return;
     if (!state?.pending || state.pending.decisionId !== decision.id) {
       // Parked state was lost (daemon restart): continue from the thread with the outcome as a note.
       if (this.active.has(runId)) return;
@@ -439,7 +507,7 @@ export class AgentRuntime {
     }
   }
 
-  private finish(state: RunState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
+  private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
     const { core } = this.deps;
     this.states.delete(state.run.id);
     if (text) {
@@ -469,7 +537,7 @@ export class AgentRuntime {
    * auto-archived the chat) or an ephemeral agent finished its side chat,
    * archive it and post the outcome to the Task Board.
    */
-  private autoArchive(state: RunState, text: string): void {
+  private autoArchive(state: FinishState, text: string): void {
     const { core } = this.deps;
     const thread = core.getThread(state.thread.id);
     if (!thread || thread.kind !== "side_chat" || !thread.taskId) return;

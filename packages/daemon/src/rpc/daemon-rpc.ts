@@ -129,6 +129,8 @@ export const DaemonMethods = {
     (p, d) => ({ report: "path" in p ? importHelmV1FromSqlite(d.core, p.path) : importHelmV1FromJson(d.core, p.data) }),
   ),
 
+  "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
+
   "learner.run": system(DaemonSystemMethods["learner.run"], async (p, d) => ({
     proposals: await d.learner.run(p),
   })),

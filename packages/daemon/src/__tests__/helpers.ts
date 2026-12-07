@@ -48,7 +48,7 @@ export async function startDaemon(
       syncIntervalMs: 60_000,
       ...opts.config,
     },
-    env: {},
+    env: opts.env ?? {},
   });
   const url = daemon.url;
   let n = 0;

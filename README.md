@@ -15,7 +15,27 @@ mise install          # installs the pinned Bun (see mise.toml)
 bun install
 bun test              # run all tests
 bun run typecheck     # strict TS across every workspace
+bun run dev:daemon    # start helmd on http://127.0.0.1:4242
 ```
+
+### ACP first: zero API keys
+
+Agent roles can run on any local [Agent Client Protocol](https://agentclientprotocol.com) harness
+you are already logged into. No raw API keys are needed: the harness uses its own login,
+and Helm passes its tools in through its `/mcp` server and gates every permission request through
+the owner's policy engine and Decision Inbox.
+
+```sh
+opencode acp                    # OpenCode            → preset "opencode"
+claude-agent-acp                # Claude Code adapter → preset "claude-acp"  (or npx @zed-industries/claude-agent-acp)
+codex-acp                       # Codex adapter       → preset "codex-acp"   (or npx @zed-industries/codex-acp)
+gemini --experimental-acp       # Gemini CLI          → preset "gemini-acp"
+```
+
+Install one, open **System → Detected ACP harnesses** in the desktop app (or call `acp.discover`), then
+create an agent with the *ACP (Local Agent Harness)* provider. Direct API providers
+(`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) remain available through
+`env:VAR` / `secret:name` credential references. Details: [`packages/daemon/README.md`](packages/daemon/README.md#acp-first-quickstart-no-api-keys).
 
 | Script               | What it does                                      |
 | -------------------- | ------------------------------------------------- |
@@ -43,7 +63,8 @@ same-named TypeScript type, or a small pure helper.
 | ------------- | ---------------------------------------------------------------------------------------- |
 | `ids`         | Prefixed monotonic ULIDs (`task_…`, `thr_…`, `dec_…`, …) and task keys (`T-1`)           |
 | `work-graph`  | Tasks, statuses & transitions, PR info / ship-readiness, breadcrumbs                     |
-| `agents`      | Agent roles, model config, threads, messages, runs                                       |
+| `agents`      | Agent roles, model config (direct API or `acp`), threads, messages, runs                 |
+| `acp`         | ACP harness presets, discovery info, default ACP tool globs and policy rules             |
 | `role-packs`  | The five default team roles, ready to instantiate                                        |
 | `memory`      | Bi-temporal facts, working-memory blocks, boundary proposals                             |
 | `policy`      | Risk classes, verdicts, policy evaluation, decisions, allowances, quiet time             |
@@ -59,4 +80,4 @@ import { newId, Task, parseRpcParams, type HelmStreamEvent } from "@helm/protoco
 
 - Bun + TypeScript only, strict mode, ESM, `moduleResolution: bundler`.
 - Timestamps on the wire are ISO-8601 strings; IDs are `<prefix>_<ULID>`.
-- Credentials are referenced as `env:VAR` or `secret:ref` and never sent as raw values.
+- Credentials are referenced as `env:VAR` or `secret:ref` and never sent as raw values; ACP roles need none.

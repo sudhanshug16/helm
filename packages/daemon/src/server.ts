@@ -1,5 +1,6 @@
 import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, type RpcContext } from "@helm/core";
 import {
+  type AcpAgentInfo,
   AndroidControlEvent,
   HelmClientFrame,
   PROTOCOL_VERSION,
@@ -11,6 +12,7 @@ import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { discoverAcpAgents } from "./acp/discover";
 import { BoundaryLearner, type BoundaryExtractor } from "./agents/boundary-learner";
 import { AgentRuntime } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
@@ -99,6 +101,8 @@ export class HelmDaemon {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
   private readonly androidConnectorId: string;
+  private readonly env: Record<string, string | undefined>;
+  private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
 
   constructor(private readonly opts: HelmDaemonOptions = {}) {
     this.config = resolveConfig(opts.config, opts.env ?? process.env);
@@ -111,6 +115,7 @@ export class HelmDaemon {
     this.unsubs.push(this.core.subscribe((e) => this.hub.publish(e)));
 
     const env = opts.env ?? process.env;
+    this.env = env;
     this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env);
     this.llm = new LlmRouter({ secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders });
     this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch);
@@ -192,6 +197,12 @@ export class HelmDaemon {
       tools: this.tools,
       logger: this.logger,
       maxTurns: this.config.maxAgentTurns,
+      acp: {
+        mcpUrl: () => `${this.url}/mcp`,
+        ownerToken: this.config.ownerToken,
+        clientVersion: HELMD_VERSION,
+        env,
+      },
     });
     this.learner = new BoundaryLearner({
       core: this.core,
@@ -207,7 +218,7 @@ export class HelmDaemon {
     );
 
     this.rpcHandlers = createRpcHandlers(this.core);
-    this.mcpServer = new McpServer(this.core, this.tools);
+    this.mcpServer = new McpServer(this.core, this.tools, (roleId, threadId) => this.runtime.acp?.toolContextFor(roleId, threadId));
     this.app = this.buildApp();
   }
 
@@ -221,6 +232,14 @@ export class HelmDaemon {
 
   get port(): number {
     return this.server?.port ?? this.config.port;
+  }
+
+  /** ACP harnesses detected on this pod (cached for a minute; `refresh` re-probes). */
+  discoverAcp(refresh = false): Promise<AcpAgentInfo[]> {
+    if (refresh || !this.acpCache || Date.now() - this.acpCache.at > 60_000) {
+      this.acpCache = { at: Date.now(), agents: discoverAcpAgents({ env: this.env }) };
+    }
+    return this.acpCache.agents;
   }
 
   publish(event: HelmStreamEvent): void {
