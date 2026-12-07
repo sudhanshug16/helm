@@ -1,0 +1,463 @@
+import {
+  Attachment,
+  newId,
+  Thread as ThreadSchema,
+  type AgentId,
+  type AuthorType,
+  type MessageId,
+  type RunId,
+  type TaskId,
+  type TaskThreadMessage,
+  type Thread,
+  type ThreadId,
+  type ThreadKind,
+  type ThreadMessage,
+  type ThreadStatus,
+  type ToolCall,
+} from "@helm/protocol";
+import type { SqlParam } from "../db/database";
+import { badRequest, conflict, notFound } from "../util/errors";
+import { compact, decodeCursor, opt, pageResult, parseJson, toJson } from "../util/rows";
+import { nowOf, type CoreContext } from "./context";
+import type { RoleRepository } from "./roles";
+
+interface ThreadRow {
+  id: string;
+  role_id: string;
+  task_id: string | null;
+  title: string;
+  kind: string;
+  parent_thread_id: string | null;
+  branch_from_message_id: string | null;
+  status: string;
+  auto_archive_on_task_land: number;
+  unread_count: number;
+  last_read_at: string | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ThreadMessageRow {
+  id: string;
+  thread_id: string;
+  author_type: string;
+  author_id: string;
+  author_name: string;
+  content: string;
+  attachments_json: string;
+  tool_calls_json: string;
+  run_id: string | null;
+  copied_from_message_id: string | null;
+  created_at: string;
+}
+
+export interface TaskMessageRow {
+  id: string;
+  task_id: string;
+  thread_id: string;
+  kind: string;
+  author_type: string;
+  author_id: string;
+  author_name: string;
+  content: string;
+  attachments_json: string;
+  run_id: string | null;
+  source_ref: string | null;
+  created_at: string;
+}
+
+const threadFromRow = (r: ThreadRow): Thread =>
+  compact({
+    id: r.id as ThreadId,
+    roleId: r.role_id as AgentId,
+    taskId: opt(r.task_id) as TaskId | undefined,
+    title: r.title,
+    kind: r.kind as ThreadKind,
+    parentThreadId: opt(r.parent_thread_id) as ThreadId | undefined,
+    branchFromMessageId: opt(r.branch_from_message_id) as MessageId | undefined,
+    status: r.status as ThreadStatus,
+    autoArchiveOnTaskLand: r.auto_archive_on_task_land === 1,
+    unreadCount: r.unread_count,
+    lastReadAt: opt(r.last_read_at),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  });
+
+const messageFromRow = (r: ThreadMessageRow): ThreadMessage =>
+  compact({
+    id: r.id as MessageId,
+    threadId: r.thread_id as ThreadId,
+    authorType: r.author_type as AuthorType,
+    authorId: r.author_id,
+    authorName: r.author_name,
+    content: r.content,
+    attachments: parseJson<Attachment[]>(r.attachments_json, []),
+    toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
+    runId: opt(r.run_id) as RunId | undefined,
+    createdAt: r.created_at,
+  });
+
+export const taskMessageFromRow = (r: TaskMessageRow): TaskThreadMessage => ({
+  id: r.id as MessageId,
+  taskId: r.task_id as TaskId,
+  threadId: r.thread_id as ThreadId,
+  authorType: r.author_type as AuthorType,
+  authorId: r.author_id,
+  authorName: r.author_name,
+  content: r.content,
+  attachments: parseJson<Attachment[]>(r.attachments_json, []),
+  createdAt: r.created_at,
+});
+
+const taskMessageAsThreadMessage = (r: TaskMessageRow): ThreadMessage =>
+  compact({
+    id: r.id as MessageId,
+    threadId: r.thread_id as ThreadId,
+    authorType: r.author_type as AuthorType,
+    authorId: r.author_id,
+    authorName: r.author_name,
+    content: r.content,
+    attachments: parseJson<Attachment[]>(r.attachments_json, []),
+    toolCalls: [],
+    runId: opt(r.run_id) as RunId | undefined,
+    createdAt: r.created_at,
+  });
+
+export interface CreateThreadInput {
+  roleId: string;
+  title?: string;
+  kind?: ThreadKind;
+  taskId?: string;
+  parentThreadId?: string;
+  branchFromMessageId?: string;
+  /** Defaults to the role's `autoArchiveSideChats` for side chats linked to a task. */
+  autoArchiveOnTaskLand?: boolean;
+}
+
+export interface PostMessageInput {
+  content: string;
+  authorType: AuthorType;
+  authorId: string;
+  authorName?: string;
+  attachments?: Attachment[];
+  toolCalls?: ToolCall[];
+  runId?: string;
+  createdAt?: string;
+}
+
+export interface PostTaskMessageInput extends PostMessageInput {
+  kind?: "message" | "result";
+  sourceRef?: string;
+}
+
+/** Authors whose messages count as unread for the owner. */
+const countsAsUnread = (t: AuthorType): boolean => t !== "owner";
+
+/**
+ * Threads. Role-main chats and side chats keep messages in `thread_messages`;
+ * a task's dedicated `task_thread` keeps them in `task_messages` (the task's
+ * conversation), so each thread has exactly one message store.
+ */
+export class ThreadRepository {
+  constructor(
+    private readonly ctx: CoreContext,
+    private readonly roles: RoleRepository,
+  ) {}
+
+  /* -------------------------------- reads -------------------------------- */
+
+  get(id: string): Thread | undefined {
+    const r = this.ctx.db.get<ThreadRow>("SELECT * FROM threads WHERE id = ?", id);
+    return r ? threadFromRow(r) : undefined;
+  }
+
+  require(id: string): Thread {
+    const t = this.get(id);
+    if (!t) throw notFound("thread", id);
+    return t;
+  }
+
+  list(
+    q: { roleId?: string; taskId?: string; status?: ThreadStatus; kind?: ThreadKind; limit?: number; cursor?: string } = {},
+  ): { items: Thread[]; nextCursor?: string } {
+    const limit = q.limit ?? 50;
+    const offset = decodeCursor(q.cursor);
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (q.roleId) (where.push("role_id = ?"), params.push(q.roleId));
+    if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
+    if (q.status) (where.push("status = ?"), params.push(q.status));
+    if (q.kind) (where.push("kind = ?"), params.push(q.kind));
+    const rows = this.ctx.db.all<ThreadRow>(
+      `SELECT * FROM threads ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+      ...params,
+      limit + 1,
+      offset,
+    );
+    return pageResult(rows.map(threadFromRow), limit, offset);
+  }
+
+  /** `threads.messages`: newest first by default (protocol contract); `order: "asc"` for transcripts. */
+  listMessages(
+    threadId: string,
+    q: { limit?: number; cursor?: string; order?: "asc" | "desc" } = {},
+  ): { items: ThreadMessage[]; nextCursor?: string } {
+    const thread = this.require(threadId);
+    const limit = q.limit ?? 50;
+    const offset = decodeCursor(q.cursor);
+    const dir = q.order === "asc" ? "ASC" : "DESC";
+    if (thread.kind === "task_thread") {
+      const rows = this.ctx.db.all<TaskMessageRow>(
+        `SELECT * FROM task_messages WHERE thread_id = ? ORDER BY created_at ${dir}, id ${dir} LIMIT ? OFFSET ?`,
+        threadId,
+        limit + 1,
+        offset,
+      );
+      return pageResult(rows.map(taskMessageAsThreadMessage), limit, offset);
+    }
+    const rows = this.ctx.db.all<ThreadMessageRow>(
+      `SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY created_at ${dir}, id ${dir} LIMIT ? OFFSET ?`,
+      threadId,
+      limit + 1,
+      offset,
+    );
+    return pageResult(rows.map(messageFromRow), limit, offset);
+  }
+
+  /** Full transcript, oldest first. */
+  transcript(threadId: string): ThreadMessage[] {
+    return this.listMessages(threadId, { limit: 100_000, order: "asc" }).items;
+  }
+
+  getMessage(id: string): ThreadMessage | undefined {
+    const r = this.ctx.db.get<ThreadMessageRow>("SELECT * FROM thread_messages WHERE id = ?", id);
+    if (r) return messageFromRow(r);
+    const t = this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id);
+    return t ? taskMessageAsThreadMessage(t) : undefined;
+  }
+
+  /* ------------------------------- writes -------------------------------- */
+
+  /**
+   * `threads.create`. With `branchFromMessageId` this is a fork: the new child
+   * thread starts with copies of the parent's history up to and including
+   * that message.
+   */
+  create(input: CreateThreadInput): Thread {
+    const kind = input.kind ?? "side_chat";
+    if (kind === "task_thread") {
+      // A task has exactly one task thread: return (or lazily create) it.
+      if (!input.taskId) throw badRequest("task_thread requires taskId");
+      return this.ensureTaskThread(input.taskId);
+    }
+    return this.insertThread(input);
+  }
+
+  private insertThread(input: CreateThreadInput): Thread {
+    const role = this.roles.require(input.roleId);
+    const kind = input.kind ?? "side_chat";
+    if (input.branchFromMessageId && !input.parentThreadId) throw badRequest("branchFromMessageId requires parentThreadId");
+    if (input.taskId && !this.ctx.db.get("SELECT 1 FROM tasks WHERE id = ?", input.taskId)) {
+      throw notFound("task", input.taskId);
+    }
+    return this.ctx.db.tx(() => {
+      if (input.parentThreadId) this.require(input.parentThreadId);
+      const id = newId("thread");
+      const now = nowOf(this.ctx);
+      const autoArchive =
+        input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && role.autoArchiveSideChats);
+      this.ctx.oplog.commit("threads", id, "upsert", {
+        id,
+        role_id: role.id,
+        task_id: input.taskId ?? null,
+        title: input.title ?? "",
+        kind,
+        parent_thread_id: input.parentThreadId ?? null,
+        branch_from_message_id: input.branchFromMessageId ?? null,
+        status: "active",
+        auto_archive_on_task_land: autoArchive ? 1 : 0,
+        unread_count: 0,
+        last_read_at: null,
+        archived_at: null,
+        created_at: now,
+        updated_at: now,
+      });
+      if (input.parentThreadId && input.branchFromMessageId) {
+        this.copyHistory(input.parentThreadId, input.branchFromMessageId, id);
+      }
+      return ThreadSchema.parse(this.get(id));
+    });
+  }
+
+  /** Fork `threadId` at `branchFromMessageId` into a new side chat (inherits role and task). */
+  branch(threadId: string, branchFromMessageId: string, opts: { title?: string; roleId?: string } = {}): Thread {
+    const parent = this.require(threadId);
+    return this.create({
+      roleId: opts.roleId ?? parent.roleId,
+      title: opts.title ?? (parent.title ? `${parent.title} (branch)` : "Branch"),
+      kind: "side_chat",
+      taskId: parent.taskId,
+      parentThreadId: parent.id,
+      branchFromMessageId,
+    });
+  }
+
+  private copyHistory(parentId: string, upToMessageId: string, childId: string): void {
+    const history = this.transcript(parentId);
+    const idx = history.findIndex((m) => m.id === upToMessageId);
+    if (idx < 0) throw badRequest(`message ${upToMessageId} is not in thread ${parentId}`);
+    for (const m of history.slice(0, idx + 1)) {
+      const id = newId("message");
+      this.ctx.oplog.commit("thread_messages", id, "append", {
+        id,
+        thread_id: childId,
+        author_type: m.authorType,
+        author_id: m.authorId,
+        author_name: m.authorName,
+        content: m.content,
+        attachments_json: toJson(m.attachments),
+        tool_calls_json: toJson(m.toolCalls),
+        run_id: m.runId ?? null,
+        copied_from_message_id: m.id,
+        created_at: m.createdAt,
+      });
+    }
+  }
+
+  /** The role's primary conversation, created on first use. */
+  ensureRoleMainThread(roleId: string): Thread {
+    const existing = this.ctx.db.get<ThreadRow>(
+      "SELECT * FROM threads WHERE role_id = ? AND kind = 'role_main' ORDER BY created_at, id LIMIT 1",
+      roleId,
+    );
+    if (existing) return threadFromRow(existing);
+    const role = this.roles.require(roleId);
+    return this.create({ roleId, kind: "role_main", title: role.name });
+  }
+
+  /** `threads.send` (without the run): append a message; side effects on unread counts. */
+  reply(threadId: string, input: PostMessageInput): ThreadMessage {
+    const thread = this.require(threadId);
+    if (thread.status === "archived") throw conflict(`thread ${threadId} is archived`);
+    if (thread.kind === "task_thread") {
+      const m = this.postToTaskThread(thread.taskId as string, input);
+      return this.getMessage(m.id) as ThreadMessage;
+    }
+    const parsedAttachments = (input.attachments ?? []).map((a) => Attachment.parse(a));
+    return this.ctx.db.tx(() => {
+      const id = newId("message");
+      const at = input.createdAt ?? nowOf(this.ctx);
+      this.ctx.oplog.commit("thread_messages", id, "append", {
+        id,
+        thread_id: threadId,
+        author_type: input.authorType,
+        author_id: input.authorId,
+        author_name: input.authorName ?? "",
+        content: input.content,
+        attachments_json: toJson(parsedAttachments),
+        tool_calls_json: toJson(input.toolCalls ?? []),
+        run_id: input.runId ?? null,
+        copied_from_message_id: null,
+        created_at: at,
+      });
+      this.touch(thread, input.authorType, at);
+      return this.getMessage(id) as ThreadMessage;
+    });
+  }
+
+  /**
+   * Append to a task's dedicated thread (creating it lazily). Owner is the
+   * task's owner role, falling back to the orchestrator.
+   */
+  postToTaskThread(taskId: string, input: PostTaskMessageInput): TaskThreadMessage {
+    return this.ctx.db.tx(() => {
+      const thread = this.ensureTaskThread(taskId);
+      const id = newId("message");
+      const at = input.createdAt ?? nowOf(this.ctx);
+      this.ctx.oplog.commit("task_messages", id, "append", {
+        id,
+        task_id: taskId,
+        thread_id: thread.id,
+        kind: input.kind ?? "message",
+        author_type: input.authorType,
+        author_id: input.authorId,
+        author_name: input.authorName ?? "",
+        content: input.content,
+        attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
+        run_id: input.runId ?? null,
+        source_ref: input.sourceRef ?? null,
+        created_at: at,
+      });
+      this.touch(thread, input.authorType, at);
+      if (countsAsUnread(input.authorType)) {
+        const t = this.ctx.db.get<{ unread_count: number }>("SELECT unread_count FROM tasks WHERE id = ?", taskId);
+        this.ctx.oplog.commit("tasks", taskId, "patch", {
+          unread_count: (t?.unread_count ?? 0) + 1,
+          ...(input.kind === "result" ? { needs_attention: 1 } : {}),
+        });
+      }
+      return taskMessageFromRow(this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id) as TaskMessageRow);
+    });
+  }
+
+  ensureTaskThread(taskId: string): Thread {
+    const task = this.ctx.db.get<{ id: string; title: string; thread_id: string | null; assigned_role_id: string | null; key_num: number }>(
+      "SELECT id, title, thread_id, assigned_role_id, key_num FROM tasks WHERE id = ?",
+      taskId,
+    );
+    if (!task) throw notFound("task", taskId);
+    if (task.thread_id) {
+      const t = this.get(task.thread_id);
+      if (t) return t;
+    }
+    const role =
+      (task.assigned_role_id ? this.roles.get(task.assigned_role_id) : undefined) ??
+      this.roles.getBySlug("orchestrator") ??
+      this.roles.list()[0];
+    if (!role) throw badRequest("no agent role available to own the task thread");
+    return this.ctx.db.tx(() => {
+      const thread = this.insertThread({
+        roleId: role.id,
+        kind: "task_thread",
+        taskId,
+        title: `T-${task.key_num}: ${task.title}`,
+      });
+      this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
+      return thread;
+    });
+  }
+
+  markRead(threadId: string): void {
+    this.require(threadId);
+    const now = nowOf(this.ctx);
+    this.ctx.oplog.commit("threads", threadId, "patch", { unread_count: 0, last_read_at: now });
+  }
+
+  archive(threadId: string): Thread {
+    const t = this.require(threadId);
+    if (t.status === "archived") return t;
+    const now = nowOf(this.ctx);
+    this.ctx.oplog.commit("threads", threadId, "patch", { status: "archived", archived_at: now, updated_at: now });
+    return this.require(threadId);
+  }
+
+  /** Archive the active side chats linked to a task that opted into auto-archive. Returns archived ids. */
+  autoArchiveForTask(taskId: string): ThreadId[] {
+    const rows = this.ctx.db.all<{ id: string }>(
+      `SELECT id FROM threads WHERE task_id = ? AND status = 'active' AND kind = 'side_chat'
+         AND auto_archive_on_task_land = 1 ORDER BY created_at`,
+      taskId,
+    );
+    return this.ctx.db.tx(() => rows.map((r) => this.archive(r.id).id));
+  }
+
+  private touch(thread: Thread, authorType: AuthorType, at: string): void {
+    const unread = countsAsUnread(authorType) ? (this.get(thread.id)?.unreadCount ?? 0) + 1 : undefined;
+    this.ctx.oplog.commit("threads", thread.id, "patch", {
+      updated_at: at > thread.updatedAt ? at : thread.updatedAt,
+      ...(unread !== undefined ? { unread_count: unread } : {}),
+    });
+  }
+}

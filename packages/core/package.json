@@ -1,0 +1,23 @@
+{
+  "name": "@helm/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Embedded bun:sqlite work graph, 3-tier agentic memory, HLC op-log sync engine, policy engine, and Helm v1 importer.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "bun build ./src/index.ts --outdir dist --target bun --format esm --packages external --sourcemap=linked",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@helm/protocol": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}
