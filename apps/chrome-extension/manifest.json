@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "120",
+  "name": "Helm Companion",
+  "version": "0.1.0",
+  "description": "Pair Chrome with your Helm pod and delegate individual tabs.",
+  "permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms", "activeTab"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "Helm Companion", "default_popup": "popup.html" }
+}

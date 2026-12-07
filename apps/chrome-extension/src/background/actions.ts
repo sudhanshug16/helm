@@ -1,0 +1,139 @@
+import type { BrowserAction, BrowserActionResult } from "@helm/protocol/mesh";
+import type { CdpMethod } from "./cdp-policy";
+
+interface AxNode {
+  nodeId: string;
+  parentId?: string;
+  childIds?: string[];
+  ignored: boolean;
+  role?: { value?: string };
+  name?: { value?: string };
+  backendDOMNodeId?: number;
+}
+
+export interface ElementReference {
+  backendNodeId: number;
+  role: string;
+}
+
+interface NodeDescription {
+  node: { nodeName: string; attributes?: string[] };
+}
+
+export type Cdp = <T>(method: CdpMethod, params?: Record<string, unknown>) => Promise<T>;
+
+const actionable = new Set([
+  "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "option",
+  "switch", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "slider", "spinbutton",
+  "treeitem", "listbox", "DisclosureTriangle",
+]);
+const editable = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+const sensitiveAutofill = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[a-z-]+)(?:\s|$)/i;
+const sensitiveFields = 'input[type="password" i], input[autocomplete*="password" i], input[autocomplete*="one-time-code" i], input[autocomplete*="cc-" i]';
+
+function formatTree(nodes: AxNode[], refPrefix: string, interestingOnly: boolean) {
+  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+  const visited = new Set<string>();
+  const refs = new Map<string, ElementReference>();
+  const lines: string[] = [];
+  const visit = (node: AxNode, depth: number) => {
+    if (visited.has(node.nodeId) || lines.length >= 800 || depth > 80) return;
+    visited.add(node.nodeId);
+    const role = node.role?.value ?? "generic";
+    const name = node.name?.value?.slice(0, 240);
+    const show = !node.ignored && (!interestingOnly ||
+      actionable.has(role) || Boolean(name) || ["heading", "main", "RootWebArea", "alert"].includes(role));
+    if (show) {
+      let suffix = "";
+      if (node.backendDOMNodeId && actionable.has(role)) {
+        const ref = `${refPrefix}-${refs.size + 1}`;
+        refs.set(ref, { backendNodeId: node.backendDOMNodeId, role });
+        suffix = ` [ref=${ref}]`;
+      }
+      lines.push(`${"  ".repeat(Math.min(depth, 30))}- ${role}${name ? ` ${JSON.stringify(name)}` : ""}${suffix}`);
+    }
+    for (const childId of node.childIds ?? []) {
+      const child = byId.get(childId);
+      if (child) visit(child, show ? depth + 1 : depth);
+    }
+  };
+  for (const node of nodes) if (!node.parentId || !byId.has(node.parentId)) visit(node, 0);
+  if (lines.length === 800) lines.push("…");
+  return { ariaSnapshot: lines.join("\n"), refs };
+}
+
+async function inspectTarget(cdp: Cdp, reference: ElementReference): Promise<void> {
+  const { node } = await cdp<NodeDescription>("DOM.describeNode", {
+    backendNodeId: reference.backendNodeId,
+  });
+  const attrs = new Map<string, string>();
+  const values = node.attributes ?? [];
+  for (let i = 0; i < values.length; i += 2) attrs.set(values[i]!.toLowerCase(), values[i + 1] ?? "");
+  if (["password", "file"].includes(attrs.get("type")?.toLowerCase() ?? "") ||
+      sensitiveAutofill.test(attrs.get("autocomplete") ?? "") || attrs.has("download")) {
+    throw new Error("This element requires human takeover");
+  }
+}
+
+export async function runBrowserAction(
+  action: BrowserAction,
+  cdp: Cdp,
+  refs: ReadonlyMap<string, ElementReference>,
+  refPrefix: string,
+): Promise<Pick<BrowserActionResult, "ariaSnapshot" | "screenshot"> & { refs?: Map<string, ElementReference> }> {
+  switch (action.kind) {
+    case "snapshot_aria": {
+      const { nodes } = await cdp<{ nodes: AxNode[] }>("Accessibility.getFullAXTree");
+      return formatTree(nodes, refPrefix, action.interestingOnly);
+    }
+    case "navigate": {
+      const response = await cdp<{ errorText?: string; isDownload?: boolean }>("Page.navigate", { url: action.url });
+      if (response.errorText || response.isDownload) throw new Error(response.errorText ?? "Navigation opened a download");
+      return {};
+    }
+    case "click":
+    case "type": {
+      const reference = refs.get(action.ref);
+      if (!reference) throw new Error("Element reference expired. Take a fresh ARIA snapshot.");
+      await inspectTarget(cdp, reference);
+      const node = { backendNodeId: reference.backendNodeId };
+      if (action.kind === "type") {
+        if (!editable.has(reference.role)) throw new Error("This element does not accept text");
+        await cdp("DOM.focus", node);
+        await cdp("Input.insertText", { text: action.text });
+        if (action.submit) {
+          const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+          await cdp("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
+          await cdp("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+        }
+        return {};
+      }
+      await cdp("DOM.scrollIntoViewIfNeeded", node);
+      const { quads } = await cdp<{ quads: number[][] }>("DOM.getContentQuads", node);
+      const quad = quads.find((candidate) => candidate.length === 8 && candidate.every(Number.isFinite));
+      if (!quad) throw new Error("Element is outside the viewport");
+      const x = (quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4;
+      const y = (quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4;
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+      }
+      return {};
+    }
+    case "screenshot": {
+      const { root } = await cdp<{ root: { nodeId: number } }>("DOM.getDocument");
+      const { nodeId } = await cdp<{ nodeId: number }>("DOM.querySelector", { nodeId: root.nodeId, selector: sensitiveFields });
+      if (nodeId) throw new Error("This page requires human takeover");
+      const options: Record<string, unknown> = { format: "png", captureBeyondViewport: action.fullPage };
+      if (action.fullPage) {
+        const { cssContentSize } = await cdp<{ cssContentSize: { x: number; y: number; width: number; height: number } }>("Page.getLayoutMetrics");
+        const { width, height } = cssContentSize;
+        if (width > 16_384 || height > 16_384 || width * height > 40_000_000) {
+          throw new Error("Page is too large for a full-page screenshot");
+        }
+        options.clip = { ...cssContentSize, scale: 1 };
+      }
+      const { data } = await cdp<{ data: string }>("Page.captureScreenshot", options);
+      return { screenshot: { mimeType: "image/png", base64: data } };
+    }
+  }
+}
