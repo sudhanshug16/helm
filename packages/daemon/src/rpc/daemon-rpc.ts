@@ -1,0 +1,188 @@
+import { dispatchRpc, HelmError, importHelmV1FromJson, importHelmV1FromSqlite, type RpcContext } from "@helm/core";
+import { RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
+import { z } from "zod";
+import type { HelmDaemon } from "../server";
+import { BrowserRouteRequest } from "../browser/router";
+import { toolJsonSchema } from "../agents/tool-registry";
+
+interface DaemonMethod<I extends z.ZodType = z.ZodType> {
+  input: I;
+  description: string;
+  handler: (params: z.output<I>, d: HelmDaemon, ctx: RpcContext) => Promise<unknown> | unknown;
+}
+
+const m = <I extends z.ZodType>(input: I, description: string, handler: DaemonMethod<I>["handler"]): DaemonMethod<I> => ({ input, description, handler });
+const Empty = z.object({}).default({});
+
+/**
+ * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
+ * dispatch, browser routing, MCP / CLI management, importer, learner, Android
+ * command queue, mesh and cron control. Same envelope as protocol methods.
+ */
+export const DaemonMethods = {
+  "run.dispatch": m(
+    z.object({
+      agent: z.string().optional(),
+      threadId: z.string().optional(),
+      taskId: z.string().optional(),
+      content: z.string().optional(),
+      title: z.string().optional(),
+    }),
+    "Start an agent run: post `content` to a thread (or the agent's main chat / a new task side chat) and wake it.",
+    (p, d) => d.runtime.dispatch(p),
+  ),
+  "runs.get": m(z.object({ runId: z.string() }), "Fetch one run.", (p, d) => {
+    const run = d.core.runs.get(p.runId);
+    if (!run) throw new HelmError("not_found", `run not found: ${p.runId}`);
+    return { run };
+  }),
+  "runs.stats": m(z.object({ since: z.string().optional(), until: z.string().optional() }).default({}), "Token / cost accounting.", (p, d) => d.core.getRunStats(p)),
+  "decisions.next": m(z.object({ respectQuietTime: z.boolean().optional() }).default({}), "Next decision for the owner (urgent first).", (p, d) =>
+    d.core.getNextOwnerDecision(p),
+  ),
+  "tasks.move": m(z.object({ id: z.string(), status: TaskStatus, note: z.string().optional() }), "Validated status transition.", (p, d, ctx) =>
+    d.core.moveTaskStatus(p.id, p.status, ctx.actorId ?? "owner", p.note),
+  ),
+
+  "tools.list": m(Empty, "Canonical Helm tool surface (same as /mcp and agents).", (_p, d) => ({
+    tools: d.tools.list().map((t) => ({
+      name: t.name,
+      title: t.title,
+      description: t.description,
+      inputSchema: toolJsonSchema(t),
+      readOnly: !!t.readOnly,
+      ownerOnly: !!t.ownerOnly,
+    })),
+  })),
+  "tools.call": m(
+    z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}), asRole: z.string().optional() }),
+    "Invoke a canonical tool as the owner, or gated as a role (`asRole`).",
+    async (p, d) => {
+      const role = p.asRole ? d.core.getRole(p.asRole) : undefined;
+      if (p.asRole && !role) throw new HelmError("not_found", `unknown role ${p.asRole}`);
+      return d.tools.invoke(p.name, p.arguments, {
+        ...(role ? { roleId: role.id } : {}),
+        requester: { type: "owner", id: "owner", name: "Owner" },
+      });
+    },
+  ),
+
+  "browser.status": m(Empty, "Browser capabilities: Chrome extension sessions, delegated tabs, managed Playwright, peers.", async (_p, d) => ({
+    podId: d.core.podId,
+    capabilities: d.browser.localCapabilities(),
+    chrome: d.extHub.status(),
+    tabs: d.extHub.tabs(),
+    managed: { available: await d.playwright.detect(), running: d.playwright.running },
+    peers: d.mesh.browserPeers(),
+  })),
+  "browser.tabs": m(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }), "Delegated Chrome tabs.", async (p, d) => ({
+    tabs: p.refresh ? await d.extHub.refreshTabs() : d.extHub.tabs(),
+  })),
+  "browser.action": m(BrowserRouteRequest, "Route a browser action (local first, then mesh failover).", (p, d) => d.browser.route(p)),
+  "browser.takeover": m(z.object({ tabId: z.number().int(), reason: z.string().default("Agent requested help") }), "Ask the human to take over a tab.", (p, d) => {
+    d.extHub.requestTakeover(p.tabId, p.reason);
+    return { ok: true };
+  }),
+  "browser.revoke": m(z.object({ tabId: z.number().int(), reason: z.string().optional() }), "Release a delegated tab.", (p, d) => {
+    d.extHub.revoke(p.tabId, p.reason);
+    return { ok: true };
+  }),
+  "browser.stop_all": m(z.object({ reason: z.string().optional() }).default({}), "Emergency stop: revoke all delegations.", (p, d) => {
+    d.extHub.stopAll(p.reason);
+    return { ok: true };
+  }),
+  "browser.pairing": m(Empty, "Chrome companion pairing token and endpoint (owner only).", (_p, d) => ({
+    token: d.config.chromeToken,
+    endpoint: `${d.url.replace(/^http/, "ws")}/ws/chrome-ext`,
+  })),
+
+  "mcp.servers.list": m(Empty, "Registered MCP servers.", (_p, d) => ({ servers: d.mcpClients.list() })),
+  "mcp.servers.register": m(z.record(z.string(), z.unknown()), "Register a stdio / HTTP MCP server.", (p, d) => ({ server: d.mcpClients.register(p) })),
+  "mcp.servers.remove": m(z.object({ id: z.string() }), "Remove an MCP server.", (p, d) => ({ ok: d.mcpClients.remove(p.id) })),
+  "mcp.tools.list": m(z.object({ server: z.string(), refresh: z.boolean().default(false) }), "Discover an MCP server's tools.", async (p, d) => ({
+    tools: await d.mcpClients.discoverTools(p.server, { refresh: p.refresh }),
+  })),
+  "mcp.tools.call": m(
+    z.object({ server: z.string(), tool: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) }),
+    "Call an MCP tool as the owner.",
+    (p, d) => d.mcpClients.callTool(p.server, p.tool, p.arguments),
+  ),
+
+  "cli.list": m(Empty, "Discovered + registered CLIs.", (_p, d) => ({ clis: d.cli.discover() })),
+  "cli.register": m(z.object({ name: z.string(), path: z.string().optional(), description: z.string().optional() }), "Register a custom CLI.", (p, d) => ({
+    cli: d.cli.register(p),
+  })),
+  "cli.run": m(
+    z.object({ cli: z.string(), args: z.array(z.string()).default([]), cwd: z.string().optional(), timeoutMs: z.number().int().positive().optional() }),
+    "Run a CLI as the owner.",
+    (p, d) => d.cli.run(p),
+  ),
+
+  "importer.helm_v1": m(
+    z.union([z.object({ path: z.string().min(1) }), z.object({ data: z.record(z.string(), z.unknown()) })]),
+    "Import a Helm v1 export (SQLite path or JSON).",
+    (p, d) => ({ report: "path" in p ? importHelmV1FromSqlite(d.core, p.path) : importHelmV1FromJson(d.core, p.data) }),
+  ),
+
+  "learner.run": m(z.object({ since: z.string().optional() }).default({}), "Run the boundary learner now.", async (p, d) => ({
+    proposals: await d.learner.run(p),
+  })),
+
+  "android.commands.enqueue": m(z.object({ command: z.record(z.string(), z.unknown()) }), "Queue a command for the owner's phone.", (p, d) => ({
+    record: d.android.enqueue(p.command as never, "owner"),
+  })),
+  "android.commands.list": m(Empty, "Android command queue.", (_p, d) => ({ commands: d.android.list() })),
+
+  "mesh.status": m(Empty, "Mesh mode, peers, anchor.", (_p, d) => ({
+    podId: d.core.podId,
+    mode: d.mesh.mode,
+    anchorPodId: d.mesh.anchorPodId(),
+    isAnchor: d.mesh.isAnchor(),
+    peers: d.mesh.peerStates(),
+    pods: d.core.listPods().pods,
+  })),
+  "mesh.sync": m(Empty, "Sync with all peers now.", async (_p, d) => ({ results: await d.mesh.syncNow() })),
+  "mesh.peers.add": m(z.object({ baseUrl: z.url() }), "Add a peer pod URL.", (p, d) => {
+    d.mesh.addPeer(p.baseUrl);
+    return { peers: d.mesh.peerStates() };
+  }),
+
+  "cron.jobs.list": m(Empty, "Scheduled jobs.", (_p, d) => ({ jobs: d.cron.list() })),
+  "cron.jobs.upsert": m(z.record(z.string(), z.unknown()), "Create / update a cron job.", (p, d) => ({ job: d.cron.upsert(p) })),
+  "cron.jobs.remove": m(z.object({ name: z.string() }), "Remove a cron job.", (p, d) => ({ ok: d.cron.remove(p.name) })),
+  "cron.tick": m(z.object({ at: z.string().optional() }).default({}), "Evaluate cron jobs for a minute now.", async (p, d) => ({
+    fired: await d.cron.tick(p.at ? new Date(p.at) : undefined),
+  })),
+
+  "secrets.set": m(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), "Store a local secret (referenced as secret:<name>).", (p, d) => {
+    d.secrets.set(p.name, p.value);
+    return { ref: `secret:${p.name}` };
+  }),
+  "secrets.list": m(Empty, "Names of local secrets (never values).", (_p, d) => ({ names: d.secrets.names() })),
+} satisfies Record<string, DaemonMethod<any>>;
+
+export type DaemonMethodName = keyof typeof DaemonMethods;
+
+/** Dispatch any RPC (protocol or daemon-level) into an `RpcResponse` envelope. */
+export async function handleRpc(daemon: HelmDaemon, raw: unknown, ctx: RpcContext): Promise<RpcResponse> {
+  const req = raw as { id?: unknown; method?: unknown; params?: unknown };
+  const id = typeof req?.id === "string" && req.id ? req.id : "";
+  if (!id || typeof req.method !== "string") {
+    return { id, ok: false, error: { code: "bad_request", message: "request needs string id and method" } };
+  }
+  if (Object.prototype.hasOwnProperty.call(RpcMethods, req.method)) {
+    return dispatchRpc(daemon.rpcHandlers, { id, method: req.method, params: req.params }, ctx);
+  }
+  const method = (DaemonMethods as Record<string, DaemonMethod>)[req.method];
+  if (!method) return { id, ok: false, error: { code: "not_found", message: `unknown method ${req.method}` } };
+  try {
+    const params = method.input.parse(req.params ?? {});
+    const result = await method.handler(params, daemon, ctx);
+    return { id, ok: true, result: result ?? null };
+  } catch (e) {
+    if (e instanceof HelmError) return { id, ok: false, error: { code: e.code, message: e.message, ...(e.data !== undefined ? { data: e.data } : {}) } };
+    if ((e as { name?: string })?.name === "ZodError") return { id, ok: false, error: { code: "bad_request", message: (e as Error).message } };
+    const code = (e as { code?: string })?.code === "unavailable" ? "unavailable" : "internal";
+    return { id, ok: false, error: { code, message: (e as Error)?.message ?? String(e) } };
+  }
+}

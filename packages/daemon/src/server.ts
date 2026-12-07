@@ -1,0 +1,690 @@
+import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, type RpcContext } from "@helm/core";
+import {
+  AndroidControlEvent,
+  HelmClientFrame,
+  PROTOCOL_VERSION,
+  type HelmServerFrame,
+  type HelmStreamEvent,
+  type RpcHandlers,
+} from "@helm/protocol";
+import type { Server, ServerWebSocket } from "bun";
+import { Hono, type Context } from "hono";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { BoundaryLearner, type BoundaryExtractor } from "./agents/boundary-learner";
+import { AgentRuntime } from "./agents/runtime";
+import { ToolRegistry } from "./agents/tool-registry";
+import { registerCoreTools } from "./agents/tools";
+import { AndroidCommandQueue } from "./android/command-queue";
+import { authenticateMesh, authenticateOwner, isAllowedOrigin } from "./auth";
+import { ExtensionHub, type HubSocket } from "./browser/extension-hub";
+import { PlaywrightPod } from "./browser/playwright-pod";
+import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
+import { HELMD_VERSION, resolveConfig, type DaemonConfig, type DaemonConfigInput } from "./config";
+import { EventBus } from "./events/bus";
+import { CronScheduler } from "./events/connectors/cron";
+import { GithubConnector } from "./events/connectors/github";
+import { SlackConnector } from "./events/connectors/slack";
+import { handleGenericWebhook } from "./events/connectors/webhook";
+import { LlmRouter, type LlmProvider } from "./llm/router";
+import { McpServer } from "./mcp/server";
+import { HeartbeatBody, SIGNATURE_HEADER, signBody, SyncManager, verifyBody } from "./mesh/sync-manager";
+import { handleRpc } from "./rpc/daemon-rpc";
+import { SecretStore } from "./secrets";
+import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
+import { McpClientManager } from "./tools/mcp-client";
+import { CliRunner } from "./tools/cli-runner";
+import { createLogger, errorMessage, type Logger } from "./util/log";
+import { sseFrame } from "./util/sse";
+
+export interface HelmDaemonOptions {
+  config?: DaemonConfigInput;
+  env?: Record<string, string | undefined>;
+  /** Bring your own core (tests); otherwise one is opened at `config.dbPath`. */
+  core?: HelmCore;
+  coreOptions?: Omit<HelmCoreOptions, "path">;
+  /** Override / add LLM providers by id (e.g. `{ anthropic: new MockLlmProvider(...) }`). */
+  llmProviders?: Record<string, LlmProvider>;
+  /** fetch used for LLM, Slack, MCP-over-HTTP and mesh calls. */
+  fetch?: typeof fetch;
+  playwrightLoader?: () => Promise<unknown>;
+  learnerSettleMs?: number;
+  learnerExtractor?: BoundaryExtractor;
+  slackWebSocket?: typeof WebSocket;
+  logger?: Logger;
+  /** Start background loops (mesh sync, cron, Slack socket mode). Default true. */
+  background?: boolean;
+}
+
+type WsData =
+  | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void }
+  | { kind: "chrome" };
+
+type Env = { Variables: Record<string, never>; Bindings: { ip?: string } };
+
+const HEARTBEAT_MS = 25_000;
+
+/**
+ * helmd: one Bun process per pod serving the canonical RPC API, live event
+ * stream (WebSocket + SSE), MCP server, Android / Chrome companions, webhooks,
+ * and the mesh, on top of the embedded `@helm/core`.
+ */
+export class HelmDaemon {
+  readonly config: DaemonConfig;
+  readonly logger: Logger;
+  readonly core: HelmCore;
+  readonly hub: EventHub;
+  readonly secrets: SecretStore;
+  readonly llm: LlmRouter;
+  readonly tools: ToolRegistry;
+  readonly runtime: AgentRuntime;
+  readonly learner: BoundaryLearner;
+  readonly bus: EventBus;
+  readonly slack: SlackConnector;
+  readonly github: GithubConnector;
+  readonly cron: CronScheduler;
+  readonly mesh: SyncManager;
+  readonly extHub: ExtensionHub;
+  readonly playwright: PlaywrightPod;
+  readonly browser: BrowserRouter;
+  readonly android: AndroidCommandQueue;
+  readonly mcpClients: McpClientManager;
+  readonly cli: CliRunner;
+  readonly mcpServer: McpServer;
+  readonly rpcHandlers: RpcHandlers<RpcContext>;
+  readonly app: Hono<Env>;
+  private server?: Server<WsData>;
+  private readonly ownsCore: boolean;
+  private readonly unsubs: (() => void)[] = [];
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private readonly startedAt = Date.now();
+  private readonly androidConnectorId: string;
+
+  constructor(private readonly opts: HelmDaemonOptions = {}) {
+    this.config = resolveConfig(opts.config, opts.env ?? process.env);
+    this.logger = opts.logger ?? createLogger(this.config.logLevel);
+    const persistent = this.config.dbPath !== ":memory:";
+    if (persistent || !opts.core) mkdirSync(this.config.dataDir, { recursive: true, mode: 0o700 });
+    this.ownsCore = !opts.core;
+    this.core = opts.core ?? new HelmCore({ ...opts.coreOptions, path: this.config.dbPath });
+    this.hub = new EventHub();
+    this.unsubs.push(this.core.subscribe((e) => this.hub.publish(e)));
+
+    const env = opts.env ?? process.env;
+    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env);
+    this.llm = new LlmRouter({ secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders });
+    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch);
+    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
+    this.android = new AndroidCommandQueue(() => this.core.clock());
+
+    this.extHub = new ExtensionHub({
+      podId: this.core.podId,
+      tokens: () => [this.config.chromeToken, this.config.ownerToken],
+      logger: this.logger,
+    });
+    this.playwright = new PlaywrightPod({
+      profileDir: join(this.config.dataDir, "browser-profile"),
+      headless: this.config.playwrightHeadless,
+      enabled: this.config.enablePlaywright,
+      logger: this.logger,
+      loader: opts.playwrightLoader,
+    });
+    this.browser = new BrowserRouter({
+      podId: this.core.podId,
+      hub: this.extHub,
+      playwright: this.playwright,
+      peers: () => this.mesh,
+      logger: this.logger,
+    });
+    this.mesh = new SyncManager({
+      core: this.core,
+      selfUrl: () => this.url,
+      podName: this.config.podName,
+      version: HELMD_VERSION,
+      meshToken: this.config.meshToken,
+      peers: this.config.peers,
+      tailscale: this.config.tailscale,
+      port: this.config.port,
+      intervalMs: this.config.syncIntervalMs,
+      browserCapabilities: () => this.browser.localCapabilities(),
+      logger: this.logger,
+      fetch: opts.fetch,
+    });
+
+    this.bus = new EventBus(this.core, this.logger);
+    this.androidConnectorId = this.bus.ensureConnector("android", "Android").id;
+    this.slack = new SlackConnector({
+      bus: this.bus,
+      logger: this.logger,
+      fetch: opts.fetch,
+      signingSecret: this.secrets.resolveMaybe(this.config.slack.signingSecret),
+      botToken: this.secrets.resolveMaybe(this.config.slack.botToken),
+      appToken: this.secrets.resolveMaybe(this.config.slack.appToken),
+      ownerUserId: this.config.slack.ownerUserId,
+      botUserId: this.config.slack.botUserId,
+      apiBaseUrl: this.config.slack.apiBaseUrl,
+      WebSocketImpl: opts.slackWebSocket,
+      clock: () => this.core.clock(),
+    });
+    this.github = new GithubConnector({
+      core: this.core,
+      bus: this.bus,
+      logger: this.logger,
+      webhookSecret: this.secrets.resolveMaybe(this.config.github.webhookSecret),
+    });
+    this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
+
+    this.tools = new ToolRegistry(this.core);
+    registerCoreTools(this.tools, {
+      core: this.core,
+      browser: this.browser,
+      extHub: this.extHub,
+      mcp: this.mcpClients,
+      cli: this.cli,
+      android: this.android,
+      slack: () => (this.slack.configured.canPost ? this.slack : undefined),
+    });
+    this.runtime = new AgentRuntime({
+      core: this.core,
+      hub: this.hub,
+      llm: this.llm,
+      tools: this.tools,
+      logger: this.logger,
+      maxTurns: this.config.maxAgentTurns,
+    });
+    this.learner = new BoundaryLearner({
+      core: this.core,
+      logger: this.logger,
+      extractor: opts.learnerExtractor,
+      settleMs: opts.learnerSettleMs,
+      onProposal: (proposal) => this.hub.publish({ type: "memory.proposal.created", proposal }),
+    });
+    this.unsubs.push(this.runtime.onRunFinished(() => this.learner.schedule()));
+    this.unsubs.push(
+      this.core.subscribe((e) => {
+        if (e.type === "decision.resolved") this.learner.schedule();
+      }),
+    );
+
+    this.rpcHandlers = createRpcHandlers(this.core);
+    this.mcpServer = new McpServer(this.core, this.tools);
+    this.app = this.buildApp();
+  }
+
+  /** Base URL this pod is reachable at (advertised to peers). */
+  get url(): string {
+    if (this.config.advertiseUrl) return this.config.advertiseUrl.replace(/\/$/, "");
+    const port = this.server?.port ?? this.config.port;
+    const host = this.config.host === "0.0.0.0" || this.config.host === "::" ? "127.0.0.1" : this.config.host;
+    return `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+  }
+
+  get port(): number {
+    return this.server?.port ?? this.config.port;
+  }
+
+  publish(event: HelmStreamEvent): void {
+    this.hub.publish(event);
+  }
+
+  /* ================================ lifecycle ============================== */
+
+  async start(): Promise<this> {
+    const daemon = this;
+    this.server = Bun.serve<WsData>({
+      hostname: this.config.host,
+      port: this.config.port,
+      idleTimeout: 120,
+      fetch(req, server) {
+        return daemon.fetch(req, server);
+      },
+      websocket: {
+        maxPayloadLength: 16 * 1024 * 1024,
+        idleTimeout: 180,
+        open(ws) {
+          daemon.wsOpen(ws);
+        },
+        message(ws, message) {
+          daemon.wsMessage(ws, message);
+        },
+        close(ws) {
+          daemon.wsClose(ws);
+        },
+      },
+    });
+    this.runtime.start();
+    await this.playwright.detect();
+    this.mesh.registerSelf();
+    this.mesh.electAnchor();
+    if (this.opts.background !== false) {
+      this.mesh.start();
+      this.cron.start();
+      if (this.slack.configured.socketMode) void this.slack.startSocketMode();
+    }
+    this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
+    this.logger.info("helmd listening", { url: this.url, podId: this.core.podId, mode: this.mesh.mode });
+    return this;
+  }
+
+  async stop(): Promise<void> {
+    clearInterval(this.heartbeatTimer);
+    for (const u of this.unsubs.splice(0)) u();
+    this.runtime.stop();
+    this.mesh.stop();
+    this.cron.stop();
+    this.slack.stop();
+    this.learner.stop();
+    this.extHub.shutdown();
+    this.mcpClients.close();
+    await this.playwright.close();
+    this.server?.stop(true);
+    this.server = undefined;
+    if (this.ownsCore) this.core.close();
+  }
+
+  /* ================================= fetch ================================= */
+
+  private fetch(req: Request, server: Server<WsData>): Response | Promise<Response> | undefined {
+    const url = new URL(req.url);
+    const ip = server.requestIP(req)?.address;
+    if (url.pathname === "/ws" || url.pathname === "/ws/events") {
+      if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
+      if (!authenticateOwner(req, ip, this.config, { allowQueryToken: true })) return new Response("Unauthorized", { status: 401 });
+      if (server.upgrade(req, { data: { kind: "events", subscribed: false } })) return undefined;
+      return new Response("Expected WebSocket upgrade", { status: 426 });
+    }
+    if (url.pathname === "/ws/chrome-ext") {
+      if (!isAllowedOrigin(req.headers.get("origin"), this.config, { chromeExtension: true })) return new Response("Forbidden origin", { status: 403 });
+      // Authentication happens in the `hello` frame (pairing token).
+      if (server.upgrade(req, { data: { kind: "chrome" } })) return undefined;
+      return new Response("Expected WebSocket upgrade", { status: 426 });
+    }
+    return this.app.fetch(req, { ip });
+  }
+
+  /* ================================ websocket ============================== */
+
+  private sendFrame(ws: ServerWebSocket<WsData>, frame: HelmServerFrame): void {
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch {
+      // socket closing
+    }
+  }
+
+  private wsOpen(ws: ServerWebSocket<WsData>): void {
+    if (ws.data.kind === "chrome") {
+      this.extHub.open(ws as unknown as HubSocket);
+      return;
+    }
+    this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION });
+  }
+
+  private wsMessage(ws: ServerWebSocket<WsData>, message: string | Buffer): void {
+    const data = ws.data;
+    if (data.kind === "chrome") {
+      this.extHub.message(ws as unknown as HubSocket, message);
+      return;
+    }
+    let frame: HelmClientFrame;
+    try {
+      frame = HelmClientFrame.parse(JSON.parse(typeof message === "string" ? message : message.toString("utf8")));
+    } catch (e) {
+      const id = (() => {
+        try {
+          return String((JSON.parse(String(message)) as { request?: { id?: string } }).request?.id ?? "");
+        } catch {
+          return "";
+        }
+      })();
+      if (id) this.sendFrame(ws, { kind: "rpc_result", response: { id, ok: false, error: { code: "bad_request", message: errorMessage(e) } } });
+      return;
+    }
+    if (frame.kind === "subscribe") {
+      data.unsub?.();
+      data.topics = new Set(frame.topics);
+      data.subscribed = true;
+      if (frame.sinceSeq !== undefined) for (const f of this.hub.replay(frame.sinceSeq, data.topics)) this.sendFrame(ws, f);
+      data.unsub = this.hub.subscribe((f: EventFrame) => {
+        if (matchesTopics(f.event, data.topics)) this.sendFrame(ws, f);
+      });
+    } else if (frame.kind === "unsubscribe") {
+      if (!frame.topics.length) {
+        data.unsub?.();
+        data.unsub = undefined;
+        data.subscribed = false;
+      } else {
+        for (const t of frame.topics) data.topics?.delete(t);
+      }
+    } else if (frame.kind === "rpc") {
+      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner" }).then((response) =>
+        this.sendFrame(ws, { kind: "rpc_result", response }),
+      );
+    }
+  }
+
+  private wsClose(ws: ServerWebSocket<WsData>): void {
+    const data = ws.data;
+    if (data.kind === "chrome") this.extHub.close(ws as unknown as HubSocket);
+    else data.unsub?.();
+  }
+
+  /* ================================= routes ================================ */
+
+  private buildApp(): Hono<Env> {
+    const app = new Hono<Env>();
+    const cfg = this.config;
+
+    // CORS for local browser origins (desktop webview, dev servers).
+    app.use("*", async (c, next) => {
+      const origin = c.req.header("origin") ?? null;
+      const allowed = origin && isAllowedOrigin(origin, cfg);
+      if (c.req.method === "OPTIONS") {
+        if (!allowed) return c.body(null, 403);
+        return c.body(null, 204, {
+          "access-control-allow-origin": origin,
+          "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization, x-helm-scope, idempotency-key, mcp-session-id, mcp-protocol-version, x-helm-role, last-event-id",
+          "access-control-max-age": "600",
+          vary: "origin",
+        });
+      }
+      await next();
+      if (allowed) {
+        c.res.headers.set("access-control-allow-origin", origin);
+        c.res.headers.set("access-control-expose-headers", "mcp-session-id");
+        c.res.headers.append("vary", "origin");
+      }
+    });
+
+    const owner = (c: Context<Env>, opts: { requireBearer?: boolean } = {}) => authenticateOwner(c.req.raw, c.env?.ip, cfg, opts);
+    const unauthorized = (c: Context<Env>) => c.json({ error: "unauthorized" }, 401);
+
+    /* ------------------------------- health ------------------------------- */
+    const health = (c: Context<Env>) => {
+      const base = {
+        ok: true,
+        service: "helmd",
+        podId: this.core.podId,
+        version: HELMD_VERSION,
+        coreVersion: HELM_CORE_VERSION,
+        protocolVersion: PROTOCOL_VERSION,
+        uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+      };
+      if (!owner(c)) return c.json(base);
+      const active = this.core.listActiveRuns();
+      return c.json({
+        ...base,
+        name: cfg.podName,
+        url: this.url,
+        mode: this.mesh.mode,
+        anchorPodId: this.mesh.anchorPodId(),
+        activeRuns: active.length,
+        runs: active.map((r) => ({ id: r.id, agentId: r.agentId, status: r.status, costUsd: r.estimatedCostUsd })),
+        browser: {
+          capabilities: this.browser.localCapabilities(),
+          chromeExtension: this.extHub.status(),
+          managedPlaywright: { available: this.playwright.available, running: this.playwright.running },
+        },
+        peers: this.mesh.peerStates(),
+        pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, isAnchor: p.isAnchor, browsers: p.capabilities.browsers })),
+        connectors: {
+          slack: { ...this.slack.configured, socket: this.slack.connectionStatus },
+          github: { configured: !!cfg.github.webhookSecret },
+        },
+        stream: { lastSeq: this.hub.lastSeq },
+      });
+    };
+    app.get("/health", health);
+    app.get("/api/health", health);
+
+    /* --------------------------------- RPC -------------------------------- */
+    app.post("/api/rpc", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      let body: unknown;
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ id: "", ok: false, error: { code: "bad_request", message: "invalid JSON" } }, 400);
+      }
+      const response = await handleRpc(this, body, { actorId: "owner", actorType: "owner", actorName: "Owner" });
+      return c.json(response, response.id ? 200 : 400);
+    });
+
+    /* --------------------------------- SSE -------------------------------- */
+    app.get("/api/events/stream", (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const q = c.req.query();
+      const topics = new Set((q.topics ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+      const lastId = c.req.header("last-event-id") ?? q.sinceSeq;
+      const since = lastId !== undefined && /^\d+$/.test(lastId) ? Number(lastId) : undefined;
+      const hub = this.hub;
+      const podId = this.core.podId;
+      let unsub: (() => void) | undefined;
+      const enc = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const send = (f: EventFrame) => {
+            try {
+              controller.enqueue(enc.encode(sseFrame(JSON.stringify(f), { event: f.event.type, ...(f.event.type === "heartbeat" ? {} : { id: f.seq }) })));
+            } catch {
+              unsub?.();
+            }
+          };
+          controller.enqueue(enc.encode(`retry: 3000\n\n`));
+          controller.enqueue(
+            enc.encode(sseFrame(JSON.stringify({ kind: "hello", podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION }), { event: "hello" })),
+          );
+          if (since !== undefined) for (const f of hub.replay(since, topics)) send(f);
+          unsub = hub.subscribe((f) => {
+            if (matchesTopics(f.event, topics)) send(f);
+          });
+          c.req.raw.signal.addEventListener("abort", () => {
+            unsub?.();
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+        cancel() {
+          unsub?.();
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-accel-buffering": "no" },
+      });
+    });
+
+    /* --------------------------------- MCP -------------------------------- */
+    app.all("/mcp", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      return this.mcpServer.handle(c.req.raw);
+    });
+
+    /* ------------------------------ Android ------------------------------- */
+    const deviceAuth = (c: Context<Env>) => owner(c, { requireBearer: true }) && (c.req.header("x-helm-scope") ?? "owner") === "owner";
+    app.post("/api/events/android", async (c) => {
+      if (!deviceAuth(c)) return unauthorized(c);
+      let event: AndroidControlEvent;
+      try {
+        event = AndroidControlEvent.parse(await c.req.json());
+      } catch (e) {
+        return c.json({ error: `invalid AndroidControlEvent: ${errorMessage(e)}` }, 400);
+      }
+      const idem = c.req.header("idempotency-key");
+      if (event.type === "command_result" || event.type === "accessibility_snapshot") {
+        const known = this.android.report(event);
+        if (!known) return c.json({ ok: false, error: "unknown or expired command" }, 409);
+        return c.json({ ok: true, commandId: event.commandId, record: this.android.get(event.commandId) });
+      }
+      const r =
+        event.type === "notification_received"
+          ? this.bus.ingest({
+              source: "android_notification",
+              connectorId: this.androidConnectorId,
+              dedupeKey: idem ?? `${event.notificationKey}@${event.postedAt}`,
+              actorId: event.packageName,
+              actorName: event.appName,
+              isOwner: true,
+              channelOrRepo: event.packageName,
+              summary: [event.title, event.text].filter(Boolean).join(" — ").slice(0, 500),
+              payload: { ...event },
+              receivedAt: event.postedAt,
+            })
+          : this.bus.ingest({
+              source: "android_sms",
+              connectorId: this.androidConnectorId,
+              dedupeKey: idem ?? `${event.from}@${event.receivedAt}`,
+              actorId: event.from,
+              actorName: event.from,
+              isOwner: false,
+              channelOrRepo: event.from,
+              summary: event.body.slice(0, 500),
+              payload: { ...event },
+              receivedAt: event.receivedAt,
+            });
+      return c.json({ ok: true, duplicate: r.duplicate, eventId: r.event.id, status: r.event.status, runId: r.runId }, r.duplicate ? 200 : 202);
+    });
+    app.get("/api/events/android/commands", (c) => {
+      if (!deviceAuth(c)) return unauthorized(c);
+      const command = this.android.pickup();
+      if (!command) return c.body(null, 204);
+      return c.json(command);
+    });
+    app.get("/api/events/android/commands/:commandId", (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const rec = this.android.get(c.req.param("commandId"));
+      return rec ? c.json(rec) : c.json({ error: "not found" }, 404);
+    });
+    app.post("/api/android/commands", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      try {
+        const body = (await c.req.json()) as { command?: unknown };
+        return c.json({ record: this.android.enqueue((body.command ?? body) as never, "owner") }, 201);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 400);
+      }
+    });
+    app.get("/api/android/commands", (c) => (owner(c) ? c.json({ commands: this.android.list() }) : unauthorized(c)));
+
+    /* ------------------------------ Importer ------------------------------ */
+    app.post("/api/import/helm-v1", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const type = c.req.header("content-type") ?? "";
+      try {
+        const { importHelmV1FromJson, importHelmV1FromSqlite } = await import("@helm/core");
+        if (type.includes("json")) {
+          const body = (await c.req.json()) as Record<string, unknown>;
+          if (typeof body.path === "string") return c.json({ ok: true, report: importHelmV1FromSqlite(this.core, body.path) });
+          const data = (body.data ?? body) as Record<string, unknown>;
+          return c.json({ ok: true, report: importHelmV1FromJson(this.core, data) });
+        }
+        const bytes = new Uint8Array(await c.req.arrayBuffer());
+        if (!bytes.length) return c.json({ error: "empty body" }, 400);
+        const dir = join(cfg.dataDir, "tmp");
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const file = join(dir, `helm-v1-${crypto.randomUUID()}.sqlite`);
+        writeFileSync(file, bytes, { mode: 0o600 });
+        try {
+          return c.json({ ok: true, report: importHelmV1FromSqlite(this.core, file) });
+        } finally {
+          rmSync(file, { force: true });
+        }
+      } catch (e) {
+        return c.json({ ok: false, error: errorMessage(e) }, 400);
+      }
+    });
+
+    /* ------------------------------ Webhooks ------------------------------ */
+    app.post("/api/webhooks/slack", async (c) => {
+      const raw = await c.req.text();
+      const r = this.slack.handleHttp(raw, c.req.raw.headers);
+      return c.json((r.body ?? {}) as Record<string, unknown>, r.status as 200);
+    });
+    app.post("/api/webhooks/github", async (c) => {
+      const raw = await c.req.text();
+      const r = this.github.handle(raw, c.req.raw.headers);
+      return c.json(r.body, r.status as 200);
+    });
+    app.post("/api/webhooks/:connectorId", async (c) => {
+      const raw = await c.req.text();
+      const r = handleGenericWebhook({ core: this.core, bus: this.bus, secrets: this.secrets }, c.req.param("connectorId"), raw, c.req.raw.headers);
+      return c.json(r.body, r.status as 200);
+    });
+
+    /* -------------------------------- Mesh -------------------------------- */
+    const signedJson = (c: Context<Env>, body: unknown, status = 200) => {
+      const text = JSON.stringify(body);
+      return c.body(text, status as 200, { "content-type": "application/json", [SIGNATURE_HEADER]: signBody(cfg.meshToken, text) });
+    };
+    const meshBody = async (c: Context<Env>): Promise<{ ok: true; body: unknown } | { ok: false; res: Response }> => {
+      if (!authenticateMesh(c.req.raw, cfg)) return { ok: false, res: unauthorized(c) };
+      const text = await c.req.text();
+      if (!verifyBody(cfg.meshToken, text, c.req.header(SIGNATURE_HEADER) ?? null)) return { ok: false, res: c.json({ error: "invalid mesh signature" }, 401) };
+      try {
+        return { ok: true, body: JSON.parse(text) };
+      } catch {
+        return { ok: false, res: c.json({ error: "invalid json" }, 400) };
+      }
+    };
+    app.get("/api/mesh/ops", (c) => {
+      if (!authenticateMesh(c.req.raw, cfg)) return unauthorized(c);
+      let cursor: Record<string, number> = {};
+      const raw = c.req.query("cursors") ?? c.req.query("cursor");
+      if (raw) {
+        try {
+          cursor = JSON.parse(raw) as Record<string, number>;
+        } catch {
+          return c.json({ error: "cursors must be JSON {podId: seq}" }, 400);
+        }
+      }
+      const limit = Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000);
+      return signedJson(c, this.mesh.exportOps(cursor, limit));
+    });
+    app.post("/api/mesh/ops", async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      const ops = (r.body as { ops?: unknown[] }).ops;
+      if (!Array.isArray(ops)) return c.json({ error: "ops[] required" }, 400);
+      try {
+        return signedJson(c, this.mesh.importOps(ops));
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 400);
+      }
+    });
+    app.post("/api/mesh/heartbeat", async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      const parsed = HeartbeatBody.safeParse(r.body);
+      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
+      return signedJson(c, this.mesh.acceptHeartbeat(parsed.data));
+    });
+    app.post("/api/mesh/browser/action", async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      const parsed = BrowserRouteRequest.safeParse(r.body);
+      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
+      try {
+        const result = await this.browser.route({ ...parsed.data, noForward: true });
+        return c.json(result);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 503);
+      }
+    });
+
+    app.notFound((c) => c.json({ error: "not found" }, 404));
+    app.onError((e, c) => {
+      this.logger.error("request failed", { path: c.req.path, error: errorMessage(e) });
+      return c.json({ error: "internal error" }, 500);
+    });
+    return app;
+  }
+}
+
+/** Construct and start a daemon. */
+export async function createHelmDaemon(opts: HelmDaemonOptions = {}): Promise<HelmDaemon> {
+  const d = new HelmDaemon(opts);
+  return d.start();
+}

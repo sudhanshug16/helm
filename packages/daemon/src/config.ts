@@ -1,0 +1,132 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
+import { randomToken } from "./util/crypto";
+import type { LogLevel } from "./util/log";
+
+export const HELMD_VERSION = "0.1.0";
+export const DEFAULT_PORT = 4242;
+
+export interface DaemonConfig {
+  host: string;
+  port: number;
+  /** Directory for the database, credentials, secrets, MCP registry and browser profiles. */
+  dataDir: string;
+  /** SQLite file (`:memory:` for ephemeral pods). */
+  dbPath: string;
+  /** Owner bearer token for remote clients (mobile, remote desktop, MCP). */
+  ownerToken: string;
+  /** Pairing token for the Chrome companion's `hello` frame. */
+  chromeToken: string;
+  /** Shared secret for pod-to-pod mesh calls (defaults to the owner token). */
+  meshToken: string;
+  podName: string;
+  /** Advertised base URL other pods use to reach this one. */
+  advertiseUrl?: string;
+  /** Explicit peer base URLs (`HELM_PEERS`). */
+  peers: string[];
+  /** Discover peers via `tailscale status --json` when the CLI is present. */
+  tailscale: boolean;
+  /** Trust unauthenticated loopback requests (local desktop app) when Host/Origin are local. */
+  allowLoopbackNoAuth: boolean;
+  /** Extra browser origins allowed for CORS / WebSocket upgrades. */
+  allowedOrigins: string[];
+  syncIntervalMs: number;
+  /** Max agent loop turns per run. */
+  maxAgentTurns: number;
+  enablePlaywright: boolean;
+  playwrightHeadless: boolean;
+  logLevel: LogLevel;
+  /** Slack connector (secrets are `env:` / `secret:` references or raw env values read at startup). */
+  slack: {
+    signingSecret?: string;
+    botToken?: string;
+    appToken?: string;
+    ownerUserId?: string;
+    botUserId?: string;
+    apiBaseUrl: string;
+    socketMode: boolean;
+  };
+  github: { webhookSecret?: string };
+}
+
+export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github">> & {
+  slack?: Partial<DaemonConfig["slack"]>;
+  github?: Partial<DaemonConfig["github"]>;
+};
+
+interface StoredCredentials {
+  ownerToken: string;
+  chromeToken: string;
+  meshToken?: string;
+}
+
+/** Load (or create, 0600) the locally persisted pairing tokens. */
+export function loadOrCreateCredentials(dataDir: string): StoredCredentials {
+  const file = join(dataDir, "credentials.json");
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<StoredCredentials>;
+      if (parsed.ownerToken && parsed.chromeToken) return parsed as StoredCredentials;
+    } catch {
+      // fall through and regenerate
+    }
+  }
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const creds: StoredCredentials = { ownerToken: randomToken(), chromeToken: randomToken() };
+  writeFileSync(file, JSON.stringify(creds, null, 2), { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    // best effort on platforms without POSIX modes
+  }
+  return creds;
+}
+
+const bool = (v: string | undefined, fallback: boolean): boolean =>
+  v === undefined || v === "" ? fallback : !/^(0|false|no|off)$/i.test(v);
+
+const list = (v: string | undefined): string[] =>
+  (v ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+/** Resolve configuration from env + overrides. Tokens auto-generate and persist under `dataDir`. */
+export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string, string | undefined> = process.env): DaemonConfig {
+  const dataDir = input.dataDir ?? env.HELM_DATA_DIR ?? join(homedir(), ".helm");
+  const needsCreds = !input.ownerToken || !input.chromeToken;
+  const stored = needsCreds && !env.HELM_TOKEN ? loadOrCreateCredentials(dataDir) : undefined;
+  const ownerToken = input.ownerToken ?? env.HELM_TOKEN ?? stored?.ownerToken ?? randomToken();
+  const chromeToken = input.chromeToken ?? env.HELM_CHROME_TOKEN ?? stored?.chromeToken ?? randomToken();
+  return {
+    host: input.host ?? env.HELM_HOST ?? "127.0.0.1",
+    port: input.port ?? (env.HELM_PORT ? Number(env.HELM_PORT) : DEFAULT_PORT),
+    dataDir,
+    dbPath: input.dbPath ?? env.HELM_DB_PATH ?? join(dataDir, "helm.db"),
+    ownerToken,
+    chromeToken,
+    meshToken: input.meshToken ?? env.HELM_MESH_TOKEN ?? stored?.meshToken ?? ownerToken,
+    podName: input.podName ?? env.HELM_POD_NAME ?? hostname(),
+    advertiseUrl: input.advertiseUrl ?? env.HELM_ADVERTISE_URL,
+    peers: input.peers ?? list(env.HELM_PEERS),
+    tailscale: input.tailscale ?? bool(env.HELM_TAILSCALE, true),
+    allowLoopbackNoAuth: input.allowLoopbackNoAuth ?? bool(env.HELM_ALLOW_LOOPBACK_NOAUTH, true),
+    allowedOrigins: input.allowedOrigins ?? list(env.HELM_ALLOWED_ORIGINS),
+    syncIntervalMs: input.syncIntervalMs ?? Number(env.HELM_SYNC_INTERVAL_MS ?? 5000),
+    maxAgentTurns: input.maxAgentTurns ?? Number(env.HELM_MAX_AGENT_TURNS ?? 24),
+    enablePlaywright: input.enablePlaywright ?? bool(env.HELM_PLAYWRIGHT, true),
+    playwrightHeadless: input.playwrightHeadless ?? bool(env.HELM_PLAYWRIGHT_HEADLESS, true),
+    logLevel: input.logLevel ?? ((env.HELM_LOG_LEVEL as LogLevel | undefined) ?? "info"),
+    slack: {
+      signingSecret: input.slack?.signingSecret ?? env.SLACK_SIGNING_SECRET,
+      botToken: input.slack?.botToken ?? env.SLACK_BOT_TOKEN,
+      appToken: input.slack?.appToken ?? env.SLACK_APP_TOKEN,
+      ownerUserId: input.slack?.ownerUserId ?? env.HELM_SLACK_OWNER_ID,
+      botUserId: input.slack?.botUserId ?? env.HELM_SLACK_BOT_USER_ID,
+      apiBaseUrl: input.slack?.apiBaseUrl ?? env.SLACK_API_BASE_URL ?? "https://slack.com/api",
+      socketMode: input.slack?.socketMode ?? bool(env.HELM_SLACK_SOCKET_MODE, !!(input.slack?.appToken ?? env.SLACK_APP_TOKEN)),
+    },
+    github: { webhookSecret: input.github?.webhookSecret ?? env.GITHUB_WEBHOOK_SECRET },
+  };
+}

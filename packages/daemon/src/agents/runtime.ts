@@ -1,0 +1,532 @@
+import type { HelmCore } from "@helm/core";
+import {
+  isTerminalRunStatus,
+  newId,
+  type AgentRole,
+  type AgentRun,
+  type AgentRunStatus,
+  type DecisionRequest,
+  type HelmStreamEvent,
+  type MessageId,
+  type RequesterType,
+  type RunId,
+  type Thread,
+  type ThreadMessage,
+  type ToolCall,
+} from "@helm/protocol";
+import type { LlmBlock, LlmMessage, LlmRouter, LlmToolDef } from "../llm/router";
+import type { EventHub } from "../stream/event-hub";
+import { errorMessage, type Logger } from "../util/log";
+import { postAgentMessage } from "./messages";
+import { toolJsonSchema, type ToolContext, type ToolRegistry } from "./tool-registry";
+
+type ToolUse = Extract<LlmBlock, { type: "tool_use" }>;
+type ToolResult = Extract<LlmBlock, { type: "tool_result" }>;
+
+interface PendingApproval {
+  calls: ToolUse[];
+  index: number;
+  results: ToolResult[];
+  decisionId: string;
+}
+
+interface RunState {
+  run: AgentRun;
+  role: AgentRole;
+  thread: Thread;
+  requester: ToolContext["requester"];
+  system: string;
+  tools: LlmToolDef[];
+  messages: LlmMessage[];
+  toolCalls: ToolCall[];
+  turns: number;
+  hop: number;
+  abort: AbortController;
+  pending?: PendingApproval;
+}
+
+export interface DispatchInput {
+  /** Role id or slug. Required unless `threadId` is given. */
+  agent?: string;
+  threadId?: string;
+  taskId?: string;
+  content?: string;
+  title?: string;
+  author?: { type: "owner" | "team_member" | "system"; id: string; name: string };
+}
+
+export interface RunFinishedInfo {
+  run: AgentRun;
+  role: AgentRole;
+  thread: Thread;
+  finalText: string;
+}
+
+const MAX_RESULT_CHARS = 60_000;
+const MAX_HISTORY = 200;
+
+/**
+ * Flagship-first agent loop. Each run hydrates the role's instructions,
+ * working memory (global + role + task) and thread history, then loops model
+ * turns with the role's tool surface. Every tool call passes the policy gate;
+ * `needs_approval` parks the run in `waiting_decision` and the loop resumes
+ * exactly where it stopped once the owner resolves the decision. Tokens and
+ * cost are recorded on every turn. Side chats of ephemeral agents archive and
+ * post their result to the Task Board when they finish.
+ */
+export class AgentRuntime {
+  private readonly states = new Map<string, RunState>();
+  private readonly active = new Set<string>();
+  private readonly hops = new Map<string, number>();
+  private readonly finishedListeners = new Set<(info: RunFinishedInfo) => void>();
+  private unsubscribe?: () => void;
+
+  constructor(
+    private readonly deps: {
+      core: HelmCore;
+      hub: EventHub;
+      llm: LlmRouter;
+      tools: ToolRegistry;
+      logger: Logger;
+      maxTurns: number;
+      maxHops?: number;
+    },
+  ) {}
+
+  start(): void {
+    const { core } = this.deps;
+    this.unsubscribe = core.subscribe((e) => this.onCoreEvent(e));
+    // Recover from a restart: runs that were executing are lost; queued runs start now.
+    for (const run of core.listActiveRuns()) {
+      if (run.podId !== core.podId) continue;
+      if (run.status === "running") core.updateRunStatus(run.id, "failed", { error: "daemon restarted during the run" });
+      else if (run.status === "queued") setTimeout(() => void this.execute(run.id), 0);
+    }
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    for (const s of this.states.values()) s.abort.abort(new Error("daemon stopping"));
+  }
+
+  onRunFinished(fn: (info: RunFinishedInfo) => void): () => void {
+    this.finishedListeners.add(fn);
+    return () => this.finishedListeners.delete(fn);
+  }
+
+  get activeRunIds(): string[] {
+    return [...this.active];
+  }
+
+  private onCoreEvent(e: HelmStreamEvent): void {
+    const { core } = this.deps;
+    if (e.type === "run.started" && e.run.status === "queued" && e.run.podId === core.podId) {
+      const id = e.run.id;
+      // Defer: run.started is emitted inside the core transaction that created the run.
+      setTimeout(() => void this.execute(id), 0);
+    } else if (e.type === "decision.resolved" && e.decision.runId) {
+      setTimeout(() => void this.resume(e.decision), 0);
+    } else if ((e.type === "run.finished" || e.type === "run.updated") && e.run.status === "cancelled") {
+      const s = this.states.get(e.run.id);
+      s?.abort.abort(new Error("run cancelled"));
+      this.states.delete(e.run.id);
+    }
+  }
+
+  /** Start a run: post `content` (if any) to the thread and wake its agent. */
+  dispatch(input: DispatchInput): { runId: RunId; threadId: string; messageId?: string } {
+    const { core } = this.deps;
+    let thread: Thread | undefined = input.threadId ? core.getThread(input.threadId) : undefined;
+    if (input.threadId && !thread) throw new Error(`unknown thread ${input.threadId}`);
+    if (!thread) {
+      if (!input.agent) throw new Error("agent or threadId is required");
+      const role = core.getRole(input.agent.replace(/^@/, ""));
+      if (!role) throw new Error(`unknown agent ${input.agent}`);
+      thread = input.taskId
+        ? core.createThread({ roleId: role.id, kind: "side_chat", title: input.title ?? "", taskId: core.getTask(input.taskId).task.id })
+        : core.ensureRoleMainThread(role.id);
+    }
+    const author = input.author ?? { type: "owner", id: "owner", name: "Owner" };
+    if (input.content) {
+      const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content, wake: true });
+      return { runId: r.runId as RunId, threadId: thread.id, messageId: r.message.id };
+    }
+    const run = core.startRun({ agentId: thread.roleId, threadId: thread.id, taskId: thread.taskId });
+    return { runId: run.id, threadId: thread.id };
+  }
+
+  /** Resolve when the run reaches one of `statuses` (default: terminal). */
+  waitForRun(runId: string, statuses: AgentRunStatus[] = ["completed", "failed", "cancelled"], timeoutMs = 10_000): Promise<AgentRun> {
+    const { core } = this.deps;
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        const run = core.runs.get(runId);
+        if (run && statuses.includes(run.status)) {
+          cleanup();
+          resolve(run);
+          return true;
+        }
+        return false;
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`run ${runId} did not reach ${statuses.join("/")} (now ${core.runs.get(runId)?.status})`));
+      }, timeoutMs);
+      const unsub = core.subscribe((e) => {
+        if ((e.type === "run.updated" || e.type === "run.finished" || e.type === "run.started") && e.run.id === runId) check();
+      });
+      const cleanup = () => {
+        clearTimeout(timer);
+        unsub();
+      };
+      check();
+    });
+  }
+
+  /* ------------------------------ execution ------------------------------ */
+
+  async execute(runId: string, note?: string): Promise<void> {
+    const { core, logger } = this.deps;
+    if (this.active.has(runId)) return;
+    const run = core.runs.get(runId);
+    if (!run || isTerminalRunStatus(run.status) || run.podId !== core.podId) return;
+    if (run.status !== "queued" && !note) return;
+    this.active.add(runId);
+    try {
+      const role = core.getRole(run.agentId);
+      const thread = core.getThread(run.threadId);
+      if (!role || !thread) throw new Error("run role or thread no longer exists");
+      const history = core.threads.transcript(thread.id).slice(-MAX_HISTORY);
+      const hop = this.hopFor(history);
+      this.hops.set(run.id, hop);
+      if (hop > (this.deps.maxHops ?? 6)) {
+        core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
+        return;
+      }
+      core.updateRunStatus(run.id, "running");
+      const state: RunState = {
+        run,
+        role,
+        thread,
+        requester: requesterOf(history),
+        system: this.systemPrompt(role, thread),
+        tools: this.deps.tools.forRole(role).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
+        messages: toLlmHistory(history, role, note),
+        toolCalls: [],
+        turns: 0,
+        hop,
+        abort: new AbortController(),
+      };
+      this.states.set(run.id, state);
+      await this.loop(state);
+    } catch (e) {
+      this.fail(runId, e);
+      logger.warn("run failed", { runId, error: errorMessage(e) });
+    } finally {
+      this.active.delete(runId);
+    }
+  }
+
+  private fail(runId: string, e: unknown): void {
+    const { core } = this.deps;
+    this.states.delete(runId);
+    const run = core.runs.get(runId);
+    if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
+  }
+
+  private hopFor(history: ThreadMessage[]): number {
+    const last = [...history].reverse().find((m) => m.authorType !== "system");
+    if (!last || last.authorType !== "agent" || !last.runId) return 0;
+    return (this.hops.get(last.runId) ?? 0) + 1;
+  }
+
+  private systemPrompt(role: AgentRole, thread: Thread): string {
+    const { core } = this.deps;
+    const blocks = core.memory.getContextBlocks({ roleId: role.id, taskId: thread.taskId });
+    const parts = [
+      role.systemInstructions.trim(),
+      [
+        "## Helm runtime",
+        `You are @${role.slug} (${role.name}), a ${role.kind} agent running inside Helm on pod ${core.podId}.`,
+        "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, other agents, memory, decisions, browser, MCP servers, CLIs).",
+        "Every side-effecting tool call is checked by the owner's policy engine. If a call needs approval the run pauses until the owner decides; never try to route around a denial.",
+        "Messages in history are prefixed with [message id] author (type). Cite message ids as provenance when recording facts or proposing boundaries.",
+        "Reply with your final answer as plain text when you are done.",
+      ].join("\n"),
+    ];
+    if (blocks.length) {
+      parts.push(
+        [
+          "## Working memory",
+          ...blocks.filter((b) => b.content.trim()).map((b) => `### ${b.label} [${b.scope}${b.scope === "global" ? "" : `:${b.scopeId}`}; ${b.id} v${b.version}]\n${b.content.trim()}`),
+        ].join("\n\n"),
+      );
+    }
+    const ctx = [`## Context`, `Thread: ${thread.id} (${thread.kind}${thread.title ? `, "${thread.title}"` : ""})`];
+    if (thread.taskId) {
+      try {
+        const { task } = core.getTask(thread.taskId);
+        ctx.push(`Task: ${task.key} "${task.title}" — status ${task.status}, priority ${task.priority}${task.pr ? `, PR ${task.pr.repo}#${task.pr.number} CI ${task.pr.ciStatus}` : ""}`);
+        if (task.description) ctx.push(`Task description: ${task.description.slice(0, 2000)}`);
+      } catch {
+        // task removed
+      }
+    }
+    parts.push(ctx.join("\n"));
+    return parts.join("\n\n");
+  }
+
+  private async loop(state: RunState): Promise<void> {
+    const { core, llm, hub } = this.deps;
+    const maxTurns = this.deps.maxTurns;
+    while (state.turns < maxTurns) {
+      if (state.abort.signal.aborted) return;
+      state.turns++;
+      const messageId = newId("message") as MessageId;
+      const res = await llm.complete({
+        config: state.role.modelConfig,
+        system: state.system,
+        messages: state.messages,
+        tools: state.tools,
+        signal: state.abort.signal,
+        onTextDelta: (delta) =>
+          hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta }),
+      });
+      core.updateRunTokens(state.run.id, {
+        inputTokens: res.usage.inputTokens + res.usage.cacheWriteTokens,
+        outputTokens: res.usage.outputTokens,
+        cachedTokens: res.usage.cacheReadTokens,
+        costUsd: res.costUsd,
+      });
+      state.messages.push({ role: "assistant", content: res.content });
+      const text = res.content
+        .filter((b): b is Extract<LlmBlock, { type: "text" }> => b.type === "text")
+        .map((b) => b.text)
+        .join("\n")
+        .trim();
+      const calls = res.content.filter((b): b is ToolUse => b.type === "tool_use");
+
+      if (res.stopReason === "refusal") {
+        this.finish(state, text || "The model declined this request.", messageId, "refusal");
+        return;
+      }
+      if (!calls.length) {
+        this.finish(state, text, messageId);
+        return;
+      }
+      if (text) {
+        postAgentMessage(core, hub, state.thread.id, messageId, {
+          content: text,
+          authorId: state.role.id,
+          authorName: state.role.name,
+          runId: state.run.id,
+        });
+      }
+      if (res.stopReason === "max_tokens") {
+        // Tool inputs may be truncated: never execute them.
+        state.messages.push({
+          role: "user",
+          content: calls.map((c) => ({ type: "tool_result", toolUseId: c.id, toolName: c.name, content: "Output was truncated (max_tokens); the call was not executed. Retry with a smaller input.", isError: true })),
+        });
+        continue;
+      }
+      const outcome = await this.runTools(state, calls, 0, []);
+      if (outcome === "parked") return;
+    }
+    this.finish(state, `Stopped after ${maxTurns} turns without a final answer.`, newId("message") as MessageId, "turn_limit");
+  }
+
+  private ctxFor(state: RunState): ToolContext {
+    return {
+      roleId: state.role.id,
+      runId: state.run.id,
+      threadId: state.thread.id,
+      ...(state.thread.taskId ? { taskId: state.thread.taskId } : {}),
+      requester: state.requester,
+      signal: state.abort.signal,
+    };
+  }
+
+  private async runTools(state: RunState, calls: ToolUse[], start: number, results: ToolResult[], override?: ToolResult): Promise<"continued" | "parked"> {
+    const { core } = this.deps;
+    for (let i = start; i < calls.length; i++) {
+      if (state.abort.signal.aborted) return "parked";
+      const call = calls[i] as ToolUse;
+      const startedAt = new Date().toISOString();
+      let result: ToolResult;
+      const record: ToolCall = { id: call.id, tool: call.name, input: call.input, status: "running", startedAt };
+      if (i === start && override) {
+        result = override;
+        record.status = "blocked";
+        record.error = override.content;
+      } else if (call.invalidInput !== undefined) {
+        result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: "INVALID_JSON: tool input was not valid JSON; re-issue the call.", isError: true };
+        record.status = "failed";
+        record.error = "invalid JSON input";
+      } else {
+        const inv = await this.deps.tools.invoke(call.name, call.input, this.ctxFor(state));
+        if (inv.status === "needs_approval") {
+          state.pending = { calls, index: i, results, decisionId: inv.decision.id };
+          record.status = "blocked";
+          record.decisionId = inv.decision.id;
+          state.toolCalls.push(record);
+          core.updateRunStatus(state.run.id, "waiting_decision", { summary: `Waiting for decision ${inv.decision.id}: ${inv.decision.summary}`.slice(0, 300) });
+          return "parked";
+        }
+        if (inv.status === "ok") {
+          result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: truncate(stringify(inv.output)) };
+          record.status = "succeeded";
+          record.output = inv.output;
+        } else {
+          const msg = inv.status === "denied" ? `DENIED by policy: ${inv.reason}` : `ERROR: ${inv.error}`;
+          result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: msg, isError: true };
+          record.status = inv.status === "denied" ? "blocked" : "failed";
+          record.error = msg;
+        }
+      }
+      record.finishedAt = new Date().toISOString();
+      state.toolCalls.push(record);
+      results.push(result);
+    }
+    state.messages.push({ role: "user", content: results });
+    return "continued";
+  }
+
+  /** Continue a parked run after its decision is resolved. */
+  private async resume(decision: DecisionRequest): Promise<void> {
+    const { core, logger } = this.deps;
+    const runId = decision.runId as string;
+    const state = this.states.get(runId);
+    const run = core.runs.get(runId);
+    if (!run || run.status !== "waiting_decision") return;
+    const approved = decision.status === "approved_once" || decision.status === "approved_allowance";
+    if (!state?.pending || state.pending.decisionId !== decision.id) {
+      // Parked state was lost (daemon restart): continue from the thread with the outcome as a note.
+      if (this.active.has(runId)) return;
+      this.states.delete(runId);
+      await this.execute(
+        runId,
+        `Owner ${approved ? "approved" : "denied"} decision ${decision.id} (${decision.actionTool}${decision.actionTarget ? ` on ${decision.actionTarget}` : ""}). ${approved ? "Retry that action now." : "Do not retry it."}`,
+      );
+      return;
+    }
+    if (this.active.has(runId)) return;
+    this.active.add(runId);
+    try {
+      const pending = state.pending;
+      state.pending = undefined;
+      core.updateRunStatus(runId, "running");
+      const call = pending.calls[pending.index] as ToolUse;
+      const override: ToolResult | undefined = approved
+        ? undefined
+        : {
+            type: "tool_result",
+            toolUseId: call.id,
+            toolName: call.name,
+            content: `DENIED by owner (decision ${decision.id}). Do not retry this action; explain what you would need instead.`,
+            isError: true,
+          };
+      // Drop the blocked record; the retried call records its real outcome.
+      state.toolCalls = state.toolCalls.filter((c) => !(c.id === call.id && c.decisionId === decision.id));
+      const outcome = await this.runTools(state, pending.calls, pending.index, pending.results, override);
+      if (outcome === "parked") return;
+      await this.loop(state);
+    } catch (e) {
+      this.fail(runId, e);
+      logger.warn("resumed run failed", { runId, error: errorMessage(e) });
+    } finally {
+      this.active.delete(runId);
+    }
+  }
+
+  private finish(state: RunState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
+    const { core, hub } = this.deps;
+    this.states.delete(state.run.id);
+    if (text) {
+      postAgentMessage(core, hub, state.thread.id, messageId, {
+        content: text,
+        authorId: state.role.id,
+        authorName: state.role.name,
+        runId: state.run.id,
+        toolCalls: state.toolCalls,
+      });
+    }
+    const summary = (reason === "turn_limit" ? text : text.split("\n")[0] ?? "").slice(0, 280);
+    const run = core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
+    this.autoArchive(state, text);
+    const thread = core.getThread(state.thread.id) ?? state.thread;
+    for (const fn of this.finishedListeners) {
+      try {
+        fn({ run, role: state.role, thread, finalText: text });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * Side chats linked to a task: when the task landed during the run (core
+   * auto-archived the chat) or an ephemeral agent finished its side chat,
+   * archive it and post the outcome to the Task Board.
+   */
+  private autoArchive(state: RunState, text: string): void {
+    const { core } = this.deps;
+    const thread = core.getThread(state.thread.id);
+    if (!thread || thread.kind !== "side_chat" || !thread.taskId) return;
+    const landedNow = thread.status === "archived" && state.thread.status !== "archived";
+    const ephemeralDone = state.role.kind === "ephemeral" && thread.autoArchiveOnTaskLand && thread.status === "active";
+    if (!landedNow && !ephemeralDone) return;
+    try {
+      if (ephemeralDone) core.archiveThread(thread.id);
+      if (text) {
+        core.postTaskResult(thread.taskId, {
+          authorType: "agent",
+          authorId: state.role.id,
+          authorName: state.role.name,
+          runId: state.run.id,
+          content: text,
+        });
+      }
+    } catch (e) {
+      this.deps.logger.warn("auto-archive failed", { threadId: thread.id, error: errorMessage(e) });
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+
+function requesterOf(history: ThreadMessage[]): { type: RequesterType; id: string; name: string } {
+  const last = [...history].reverse().find((m) => m.authorType === "owner" || m.authorType === "team_member");
+  if (!last) return { type: "owner", id: "owner", name: "Owner" };
+  return { type: last.authorType as RequesterType, id: last.authorId, name: last.authorName || last.authorId };
+}
+
+function toLlmHistory(history: ThreadMessage[], role: AgentRole, note?: string): LlmMessage[] {
+  const out: LlmMessage[] = [];
+  const push = (r: "user" | "assistant", text: string) => {
+    const last = out.at(-1);
+    if (last && last.role === r) last.content.push({ type: "text", text });
+    else out.push({ role: r, content: [{ type: "text", text }] });
+  };
+  for (const m of history) {
+    if (!m.content.trim()) continue;
+    if (m.authorType === "agent" && m.authorId === role.id) push("assistant", m.content);
+    else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${m.content}`);
+  }
+  while (out[0]?.role === "assistant") out.shift();
+  if (note) push("user", `[system] ${note}`);
+  if (!out.length) out.push({ role: "user", content: [{ type: "text", text: "[system] You were started without a message. Check your tasks and continue." }] });
+  if (out.at(-1)?.role === "assistant") push("user", "[system] Continue.");
+  return out;
+}
+
+const stringify = (v: unknown): string => {
+  if (typeof v === "string") return v;
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return String(v);
+  }
+};
+
+const truncate = (s: string): string => (s.length > MAX_RESULT_CHARS ? `${s.slice(0, MAX_RESULT_CHARS)}\n…[truncated ${s.length - MAX_RESULT_CHARS} chars]` : s);
