@@ -111,6 +111,9 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       const url = new URL(request.url);
       const presented = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? url.searchParams.get("token") ?? undefined;
       if (token && presented !== token) return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (request.method === "GET" && url.pathname === "/health") {
+        return Response.json({ ok: true, service: "helmd", podId: "pod_mock", version: "0.1.0", coreVersion: "0.1.0", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 });
+      }
       if (request.method === "GET" && url.pathname === "/ws/events") {
         registration = url.searchParams;
         if (srv.upgrade(request)) return;

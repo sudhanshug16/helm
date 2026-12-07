@@ -37,7 +37,7 @@ export interface MemoryEpisode {
   taskId?: string;
   threadId?: string;
   /** Unset = Global. */
-  projectId?: string;
+  projectId?: ProjectId;
   actor: string;
   content: string;
   metadata: Record<string, unknown>;
@@ -296,7 +296,7 @@ const episodeFromRow = (r: EpisodeRow): MemoryEpisode =>
     roleId: opt(r.role_id),
     taskId: opt(r.task_id),
     threadId: opt(r.thread_id),
-    projectId: opt(r.project_id),
+    projectId: opt(r.project_id) as ProjectId | undefined,
     actor: r.actor,
     content: r.content,
     metadata: parseJson<Record<string, unknown>>(r.metadata_json, {}),

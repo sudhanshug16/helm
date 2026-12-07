@@ -97,23 +97,6 @@ export const MemorySearchInput = MemoryProjectScope.extend({
 });
 export type MemorySearchInput = z.input<typeof MemorySearchInput>;
 
-/** A Tier 1 episode (immutable record of something that happened). */
-export const MemoryEpisode = z.object({
-  id: MemoryId,
-  kind: z.string(),
-  roleId: z.string().optional(),
-  taskId: z.string().optional(),
-  threadId: z.string().optional(),
-  /** Unset = Global; inherited from the task when recorded for one. */
-  projectId: ProjectId.optional(),
-  actor: z.string(),
-  content: z.string(),
-  metadata: z.record(z.string(), z.unknown()).default({}),
-  occurredAt: Timestamp,
-  createdAt: Timestamp,
-});
-export type MemoryEpisode = z.infer<typeof MemoryEpisode>;
-
 export const MemorySearchHit = z.object({
   fact: MemoryFact,
   score: z.number(),
@@ -133,6 +116,8 @@ export const MemoryEpisode = z.object({
   roleId: z.string().optional(),
   taskId: z.string().optional(),
   threadId: z.string().optional(),
+  /** Unset = Global; inherited from the task when recorded for one. */
+  projectId: ProjectId.optional(),
   actor: z.string(),
   content: z.string(),
   metadata: z.record(z.string(), z.unknown()).default({}),
