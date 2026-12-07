@@ -2,13 +2,14 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Boxes, Brain, Check, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Plus, Search, Settings2, Square, Sun, X,
+  ArrowDownToLine, ArrowUpFromLine, Boxes, Brain, Check, Download, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Plus, Search, Settings2, Square, Sun, X,
   type LucideIcon,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isQuietTime } from "@helm/protocol";
+import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { DEFAULT_DAEMON, normalizeDaemonUrl, readPodBookmarks, removePodBookmark, savePodBookmark, type PodBookmark } from "../lib/helm-client";
+import { canUpdateClient } from "../lib/desktop-updates";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
@@ -99,6 +100,23 @@ export function SyncProgressPill() {
         {eta && <span className="ml-auto shrink-0">{eta}</span>}
         {extra > 0 && <span className={cx("shrink-0", !eta && "ml-auto")}>+{extra}</span>}
       </span>
+    </button>
+  </div>;
+}
+
+function UpdatePill() {
+  const status = useHelmStore((state) => state.updateStatus);
+  const clientUpdating = useHelmStore((state) => state.clientUpdating);
+  const openUpdates = useHelmStore((state) => state.openUpdates);
+  if (!status) return null;
+  const busy = status.pods.some((pod) => isUpdateActive(pod.phase));
+  const available = status.pods.some((pod) => pod.updateAvailable) || status.clients.some((client) => canUpdateClient(status, client));
+  if (!busy && !clientUpdating && !available) return null;
+  const title = busy ? "Updating mesh…" : clientUpdating ? "Updating Helm Desktop…" : `Update ${status.releaseTag ?? `v${status.latestVersion}`} available`;
+  return <div className="px-2.5 pb-2">
+    <button type="button" onClick={openUpdates} title="Open System → Updates"
+      className="flex w-full items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:border-line-2 hover:bg-hover">
+      <Download size={13} className={cx("shrink-0 text-fg-3", (busy || clientUpdating) && "animate-pulse")} />{title}
     </button>
   </div>;
 }
@@ -286,6 +304,7 @@ export function AppShell() {
           count={id === "inbox" ? count : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
       </nav>
       <div className="mt-auto" />
+      <UpdatePill />
       <SyncProgressPill />
       <div className="flex flex-col gap-1 border-t border-line p-2.5">
         <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}

@@ -312,11 +312,11 @@ export class SyncManager implements BrowserPeerDirectory {
     return res;
   }
 
-  private async getFromPeer(baseUrl: string, path: string): Promise<unknown> {
+  async getFromPeer(baseUrl: string, path: string, timeoutMs = 30_000): Promise<unknown> {
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       headers: { [MESH_TOKEN_HEADER]: this.opts.meshToken() },
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text();
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);

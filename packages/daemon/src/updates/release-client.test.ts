@@ -1,0 +1,129 @@
+import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { UpdateInstaller } from "./installer";
+import { CHECKSUM_NAME, daemonAsset, desktopAssets, desktopCommandAssets, parseSha256Sums, platformKey, ReleaseClient } from "./release-client";
+
+const REPO = "sudhanshug16/helm";
+const tag = "v0.1.4";
+const assetNames = [
+  CHECKSUM_NAME, "helmd-0.1.4-linux-x64.tar.gz", "helmd-0.1.4-darwin-arm64.tar.gz", "helmd-0.1.4-windows-x64.zip",
+  "Helm_0.1.4_aarch64.dmg", "Helm_0.1.4_amd64.AppImage", "Helm_0.1.4_amd64.deb", "Helm_0.1.4_x64-setup.exe", "Helm_0.1.4_x64_en-US.msi",
+];
+const returnedAssets = assetNames.map((name, i) => ({
+  name, id: i + 1, browser_download_url: `https://github.com/${REPO}/releases/download/${tag}/${name}`,
+}));
+const response = () => Response.json({ tag_name: tag, draft: false, prerelease: false, assets: returnedAssets });
+const digest = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
+const temp: string[] = [];
+
+afterEach(async () => { await Promise.all(temp.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
+async function fixture() {
+  const path = await mkdtemp(join(tmpdir(), "helm-updates-test-"));
+  temp.push(path);
+  return path;
+}
+
+test("selects the exact versioned assets published by the release workflow", async () => {
+  const client = new ReleaseClient("0.1.0", { fetch: async () => response() });
+  const release = await client.release(REPO);
+  expect(daemonAsset(release, "linux-x64")?.name).toBe(assetNames[1]!);
+  expect(daemonAsset(release, "darwin-arm64")?.name).toBe(assetNames[2]!);
+  expect(daemonAsset(release, "win32-x64")?.name).toBe(assetNames[3]!);
+  expect(daemonAsset(release, "linux-arm64")).toBeUndefined();
+  expect(desktopAssets(release, platformKey("macos", "aarch64")).map((asset) => asset.name)).toEqual([assetNames[4]!]);
+  expect(desktopAssets(release, platformKey("linux", "x86_64")).map((asset) => asset.name)).toEqual(assetNames.slice(5, 7));
+  expect(desktopAssets(release, platformKey("windows", "x86_64")).map((asset) => asset.name)).toEqual(assetNames.slice(7));
+  expect(desktopCommandAssets(release).map((asset) => asset.name)).not.toContain(assetNames[6]!);
+});
+
+test("uses ETag, supports target tags, and only sends bearer authentication to the API", async () => {
+  const seen: { url: string; headers: Headers }[] = [];
+  const client = new ReleaseClient("0.1.0", { token: "token", fetch: async (url, init) => {
+    const request = { url: String(url), headers: new Headers(init?.headers) };
+    seen.push(request);
+    if (request.url.endsWith("/assets/1")) {
+      return new Response(null, { status: 302, headers: { location: "https://release-assets.githubusercontent.com/checksums" } });
+    }
+    if (request.url.startsWith("https://release-assets.")) return new Response(`${digest("abc")}  file\n`);
+    if (request.headers.get("if-none-match")) return new Response(null, { status: 304 });
+    const result = response();
+    result.headers.set("etag", '"release-v0.1.4"');
+    return result;
+  } });
+  const release = await client.release(REPO);
+  expect(await client.release(REPO)).toBe(release);
+  expect((await client.release(REPO, tag)).tag).toBe(tag);
+  expect((await client.checksums(release)).get("file")).toBe(digest("abc"));
+  expect(seen[0]!.headers.get("user-agent")).toBe("helmd/0.1.0");
+  expect(seen[1]!.headers.get("if-none-match")).toBe('"release-v0.1.4"');
+  expect(seen[2]!.url).toEndWith("/releases/tags/v0.1.4");
+  expect(seen[3]!.headers.get("authorization")).toBe("Bearer token");
+  expect(seen[4]!.headers.has("authorization")).toBe(false);
+});
+
+test("checks a streamed asset and rejects missing, duplicate, and tampered checksums", async () => {
+  const path = await fixture();
+  const body = "compiled helmd";
+  let downloads = 0;
+  let payload = body;
+  const client = new ReleaseClient("0.1.0", { fetch: async (url) => {
+    if (String(url).endsWith("/latest")) return response();
+    downloads++;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(payload.slice(0, 3)));
+        controller.enqueue(Buffer.from(payload.slice(3)));
+        controller.close();
+      },
+    }), { headers: { "content-length": String(payload.length) } });
+  } });
+  const release = await client.release(REPO);
+  const asset = daemonAsset(release, "linux-x64")!;
+  const sumText = `${digest(body).toUpperCase()} *${asset.name}\r\n`;
+  const sums = parseSha256Sums(sumText);
+  expect(() => parseSha256Sums(sumText.repeat(2))).toThrow("Duplicate SHA-256");
+  await expect(client.downloadVerified(release, asset, new Map(), join(path, "missing"))).rejects.toThrow("Missing SHA-256");
+  expect(downloads).toBe(0);
+  const progress: (number | undefined)[] = [];
+  await client.downloadVerified(release, asset, sums, join(path, "valid"), (percent) => progress.push(percent));
+  expect(await readFile(join(path, "valid"), "utf8")).toBe(body);
+  expect(progress[0]).toBe(0);
+  expect(progress.at(-1)).toBe(100);
+  payload = "tampered helmd";
+  await expect(client.downloadVerified(release, asset, sums, join(path, "tampered"))).rejects.toThrow("checksum mismatch");
+});
+
+test("rejects a mismatched download URL and releases with no checksum file", async () => {
+  const insecure = { ...returnedAssets[0]!, browser_download_url: "https://github.example/checksums" };
+  const bad = new ReleaseClient("0.1.0", { fetch: async () => Response.json({ tag_name: tag, assets: [insecure] }) });
+  await expect(bad.release(REPO)).rejects.toThrow("Unexpected GitHub download URL");
+  const empty = new ReleaseClient("0.1.0", { fetch: async () => Response.json({ tag_name: tag, assets: [] }) });
+  await expect(empty.checksums(await empty.release(REPO))).rejects.toThrow(CHECKSUM_NAME);
+});
+
+test("never touches Bun, and only atomically replaces the daemon with a verified archive member", async () => {
+  const path = await fixture();
+  const bun = join(path, "bun");
+  const daemon = join(path, "helmd-installed");
+  const staged = join(path, "helmd");
+  const archive = join(path, "helmd.tar.gz");
+  await Promise.all([writeFile(bun, "Bun"), writeFile(daemon, "previous binary"), writeFile(staged, "updated binary")]);
+  expect(spawnSync("tar", ["-czf", archive, "-C", path, "helmd"]).status).toBe(0);
+  const bytes = await readFile(archive);
+  const client = new ReleaseClient("0.1.0", { fetch: async (url) => String(url).endsWith("/latest") ? response() : new Response(bytes) });
+  const source = new UpdateInstaller(client, { platform: "linux", arch: "x64", home: path, execPath: bun });
+  expect(() => source.daemonTarget()).toThrow("Running helmd from source");
+  const installer = new UpdateInstaller(client, { platform: "linux", arch: "x64", home: path, execPath: daemon });
+  const release = await client.release(REPO);
+  const asset = daemonAsset(release, installer.platform)!;
+  await expect(installer.installDaemon(release, asset, new Map([[asset.name, "0".repeat(64)]]), () => {})).rejects.toThrow("checksum mismatch");
+  expect(await readFile(daemon, "utf8")).toBe("previous binary");
+  const restart = await installer.installDaemon(release, asset, new Map([[asset.name, digest(bytes)]]), () => {});
+  expect(restart).toBeFunction();
+  expect(await readFile(daemon, "utf8")).toBe("updated binary");
+  expect(await readFile(bun, "utf8")).toBe("Bun");
+});

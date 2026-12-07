@@ -1,0 +1,277 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  DaemonSystemMethods, nowIso, PeerUpdateRequest, type ClientUpdateRegistration, type HelmStreamEvent,
+  type PeerUpdateStatus, type UpdateApplyResult,
+} from "@helm/protocol";
+import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until } from "../__tests__/helpers";
+import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody, verifyBody } from "../mesh/sync-manager";
+import { CHECKSUM_NAME, type Release } from "./release-client";
+import { UpdateManager } from "./update-manager";
+
+const VERSION = "0.2.0";
+const REPO = "sudhanshug16/helm";
+const TAG = `v${VERSION}`;
+const ASSETS = [CHECKSUM_NAME, `helmd-${VERSION}-linux-x64.tar.gz`, `Helm_${VERSION}_amd64.AppImage`];
+const urls = (name: string) => `https://github.com/${REPO}/releases/download/${TAG}/${name}`;
+const metadata = { tag_name: TAG, assets: ASSETS.map((name) => ({ name, browser_download_url: urls(name) })) };
+const release: Release = {
+  repo: REPO, version: VERSION, tag: TAG, url: `https://github.com/${REPO}/releases/tag/${TAG}`, stable: true,
+  assets: new Map(ASSETS.map((name) => [name, { name, url: urls(name) }])),
+};
+const desktop: ClientUpdateRegistration = {
+  clientId: "laptop", clientKind: "desktop", version: "0.1.0", platform: "linux-x64", canSelfUpdate: true,
+};
+
+type Options = ConstructorParameters<typeof UpdateManager>[0];
+const managed: UpdateManager[] = [];
+afterEach(() => {
+  managed.splice(0).forEach((manager) => manager.stop());
+  cleanupDirs();
+});
+
+function fixture(options: Partial<Options> = {}) {
+  const values = new Map<string, unknown>();
+  const events: HelmStreamEvent[] = [];
+  const operations: string[] = [];
+  const local = { podId: "pod_a", podName: "Local", baseUrl: "http://local:4242", daemonVersion: "0.1.0" };
+  let version = "0.1.0";
+  const { publish, ...overrides } = options;
+  const manager = new UpdateManager({
+    pod: () => local,
+    peers: () => [],
+    readPeer: async () => { throw new Error("No peer"); },
+    sendPeer: async () => { throw new Error("No peer"); },
+    settings: {
+      get: (key, fallback) => (values.get(key) ?? fallback) as typeof fallback,
+      set: (key, value) => { values.set(key, value); return value; },
+    },
+    releases: { release: async () => release, checksums: async () => new Map() },
+    installer: {
+      platform: "linux-x64",
+      desktop: async () => ({ path: "/opt/Helm.AppImage", version, kind: "appimage" }),
+      desktopAsset: () => release.assets.get(ASSETS[2]!),
+      installDesktop: async (_release, _asset, _sums, _desktop, progress) => {
+        operations.push("local:desktop");
+        progress("verifying", "Verifying Desktop");
+        version = VERSION;
+      },
+      installDaemon: async () => {
+        operations.push("local:daemon");
+        return async () => { operations.push("local:restart"); };
+      },
+    },
+    publish: (event) => {
+      events.push(event);
+      if (event.type === "system.update.client_command") operations.push("local:clients");
+      publish?.(event);
+    },
+    pollMs: 10,
+    settleMs: 300,
+    ...overrides,
+  });
+  managed.push(manager);
+  return { manager, values, events, operations };
+}
+
+test("a fresh check coalesces concurrent work and discovers versions and connected clients on peers", async () => {
+  let requests = 0;
+  const peer: PeerUpdateStatus = {
+    pod: { podId: "pod_b", podName: "Peer", baseUrl: "http://peer:4242", daemonVersion: "0.1.0", desktopInstalled: false, phase: "idle", updateAvailable: false },
+    clients: [{ ...desktop, connectedAt: nowIso(), connectedPodId: "pod_b" }],
+    platform: "linux-x64",
+  };
+  const { manager, events } = fixture({
+    peers: () => [{ baseUrl: peer.pod.baseUrl }],
+    readPeer: async () => peer,
+    releases: { release: async () => { requests++; return release; }, checksums: async () => new Map() },
+  });
+  const pending = manager.check();
+  expect(manager.check()).toBe(pending);
+  const status = await pending;
+  expect(requests).toBe(1);
+  expect(status).toMatchObject({ latestVersion: VERSION, autoUpdate: false, clients: peer.clients });
+  expect(status.pods.map(({ availableComponents }) => availableComponents)).toEqual([["daemon", "desktop"], ["daemon"]]);
+  expect(events.some((event) => event.type === "system.update.status" && "phase" in event.status && event.status.phase === "checking")).toBe(true);
+  await manager.check();
+  expect(requests).toBe(2);
+});
+
+test("auto updates back off, persist a per-version retry cap, and allow a manual retry", async () => {
+  let attempts = 0;
+  let time = 0;
+  const { manager, values } = fixture({
+    now: () => time,
+    releases: {
+      release: async () => release,
+      checksums: async () => { attempts++; throw new Error("tampered release"); },
+    },
+  });
+  manager.config({ autoUpdate: true });
+  manager.start(60_000);
+  await until(() => attempts === 1);
+  await Bun.sleep(0);
+  for (let i = 0; i < 4; i++) await manager.maybeAuto();
+  expect(attempts).toBe(1);
+  time = 30_001;
+  await manager.maybeAuto();
+  await until(() => attempts === 2);
+  await Bun.sleep(0);
+  time += 120_001;
+  await manager.maybeAuto();
+  await until(() => attempts === 3);
+  await Bun.sleep(0);
+  time += 1_000_000;
+  await manager.maybeAuto();
+  expect(attempts).toBe(3);
+  expect(values.get("updates.autoUpdate")).toBe(true);
+  expect(values.get("local.updates.retries")).toMatchObject({ [`${REPO}@${VERSION}:daemon`]: { count: 3 } });
+  await manager.apply({ scope: "daemon" });
+  await until(() => attempts === 4);
+});
+
+test("mesh fan-out starts all remote peers, targets local clients, and waits before the local Desktop and daemon", async () => {
+  const peer = (id: string): PeerUpdateStatus => ({
+    pod: { podId: id, podName: id, baseUrl: `http://${id}:4242`, daemonVersion: "0.1.0",
+      desktopInstalled: true, desktopVersion: "0.1.0", phase: "idle", updateAvailable: false },
+    clients: [{ ...desktop, clientId: `thin-${id}`, connectedAt: nowIso(), connectedPodId: id }],
+    platform: "linux-x64", desktopKind: "appimage",
+  });
+  const peers = [peer("pod_b"), peer("pod_c")];
+  const outbound: string[] = [];
+  let finished = false;
+  let dispatched: Promise<void> | undefined;
+  let bothStarted!: () => void;
+  const { manager, events, operations } = fixture({
+    peers: () => peers.map(({ pod }) => pod),
+    readPeer: async (url) => {
+      const state = peers.find(({ pod }) => pod.baseUrl === url)!;
+      if (!finished) return state;
+      return { ...state, pod: { ...state.pod, daemonVersion: VERSION, desktopVersion: VERSION } };
+    },
+    sendPeer: async (url, raw) => {
+      const input = PeerUpdateRequest.parse(raw);
+      expect(input).toMatchObject({ daemon: true, desktop: true, clients: true, targetVersion: VERSION, reason: "manual" });
+      const { pod } = peers.find(({ pod }) => pod.baseUrl === url)!;
+      dispatched ??= new Promise<void>((resolve) => { bothStarted = resolve; });
+      outbound.push(pod.podId);
+      if (outbound.length === 2) bothStarted();
+      await dispatched;
+      return { accepted: true, started: true, targetVersion: VERSION, clientCommandsSent: 1,
+        targets: [{ podId: pod.podId, podName: pod.podName, components: ["daemon", "desktop"] }] };
+    },
+  });
+  manager.registerClient(desktop, {});
+  await manager.check();
+  const result = await manager.apply({ scope: "mesh" });
+  expect(outbound).toEqual(["pod_b", "pod_c"]);
+  expect(result.clientCommandsSent).toBe(3);
+  expect(result.targets.map((target) => target.podId)).toEqual(["pod_b", "pod_c", "pod_a"]);
+  expect(operations).toEqual(["local:clients"]);
+  expect(events.find((event) => event.type === "system.update.client_command")).toMatchObject({
+    command: { targetClientIds: [desktop.clientId], sha256SumsUrl: urls(CHECKSUM_NAME) },
+  });
+  finished = true;
+  await until(() => operations.includes("local:restart"));
+  expect(operations).toEqual(["local:clients", "local:desktop", "local:daemon", "local:restart"]);
+});
+
+test("an older target cannot downgrade the daemon or any Desktop client", async () => {
+  const { manager, operations } = fixture({
+    pod: () => ({ podId: "local", podName: "Local", baseUrl: "http://local:4242", daemonVersion: "0.4.0" }),
+  });
+  manager.registerClient({ ...desktop, version: "0.3.0" }, {});
+  expect((await manager.apply({ scope: "daemon" })).started).toBe(false);
+  expect((await manager.apply({ scope: "client" }, desktop.clientId)).started).toBe(false);
+  expect(operations).toEqual([]);
+});
+
+test("mesh endpoints require authentication and signed writes, and target only eligible Desktop sockets", async () => {
+  const mockedFetch = (async (url, init) => {
+    if (String(url).startsWith("https://api.github.com/")) return Response.json(metadata);
+    return fetch(url, init);
+  }) as typeof fetch;
+  const daemon = await startDaemon({ fetch: mockedFetch });
+  const stream = await openStream(daemon.url, "/ws/events?clientId=laptop&clientKind=desktop&clientVersion=0.1.0&clientPlatform=linux-x64&canSelfUpdate=true");
+  const other = await openStream(daemon.url, "/ws/events?clientId=tablet&clientKind=desktop&clientVersion=0.1.0&clientPlatform=linux-x64&canSelfUpdate=true");
+  const request = JSON.stringify({ daemon: false, desktop: false, clients: true, targetVersion: VERSION, reason: "manual" });
+  try {
+    stream.send({ kind: "subscribe", topics: [] });
+    other.send({ kind: "subscribe", topics: [] });
+    const statusUrl = `${daemon.url}/api/mesh/update-status`;
+    const applyUrl = `${daemon.url}/api/mesh/update`;
+    const signed = { [MESH_TOKEN_HEADER]: MESH_TOKEN, [SIGNATURE_HEADER]: signBody(MESH_TOKEN, request), "content-type": "application/json" };
+    expect((await fetch(statusUrl)).status).toBe(401);
+    expect((await fetch(applyUrl, { method: "POST", body: request })).status).toBe(401);
+    expect((await fetch(applyUrl, { method: "POST", body: request, headers: { [MESH_TOKEN_HEADER]: MESH_TOKEN } })).status).toBe(401);
+    expect((await fetch(applyUrl, { method: "POST", body: request + " ", headers: signed })).status).toBe(401);
+    const status = await fetch(statusUrl, { headers: { [MESH_TOKEN_HEADER]: MESH_TOKEN } });
+    const text = await status.text();
+    expect(verifyBody(MESH_TOKEN, text, status.headers.get(SIGNATURE_HEADER))).toBe(true);
+    expect(JSON.parse(text).clients.map((item: { clientId: string }) => item.clientId).sort()).toEqual(["laptop", "tablet"]);
+    const checked = await daemon.rpc("system.update_check");
+    expect(DaemonSystemMethods["system.update_status"].output.parse(checked).latestVersion).toBe(VERSION);
+    const self = await daemon.rpc<UpdateApplyResult>("system.update_apply", { scope: "client" }, { "x-helm-client-id": desktop.clientId });
+    expect(self.clientCommandsSent).toBe(1);
+    const command = await stream.waitEvent("system.update.client_command");
+    expect(command.command.targetClientIds).toEqual([desktop.clientId]);
+    expect(other.frames.some((frame) => frame.kind === "event" && frame.event.type === "system.update.client_command")).toBe(false);
+    const accepted = await fetch(applyUrl, { method: "POST", body: request, headers: signed });
+    expect(accepted.status).toBe(202);
+    const body = await accepted.text();
+    expect(verifyBody(MESH_TOKEN, body, accepted.headers.get(SIGNATURE_HEADER))).toBe(true);
+    expect(JSON.parse(body)).toMatchObject({ accepted: true, clientCommandsSent: 2 });
+    await other.waitEvent("system.update.client_command");
+    stream.close();
+    await until(async () => (await daemon.rpc("system.update_status")).clients.length === 1);
+  } finally {
+    stream.close();
+    other.close();
+    await daemon.stop();
+  }
+});
+
+test("update settings replicate over the mesh op log", async () => {
+  const peer = await startDaemon();
+  const local = await startDaemon({ config: { peers: [peer.url] } });
+  try {
+    expect(await local.rpc("system.update_config", { repo: "my-team/helm", autoUpdate: true })).toEqual({
+      repo: "my-team/helm", autoUpdate: true,
+    });
+    await local.daemon.mesh.syncNow();
+    expect(await peer.rpc("system.update_config")).toEqual({ repo: "my-team/helm", autoUpdate: true });
+  } finally {
+    await local.stop();
+    await peer.stop();
+  }
+});
+
+test("a client can find and update a thin Desktop through a mesh relay", async () => {
+  const mockedFetch = (async (url, init) => {
+    if (String(url).startsWith("https://api.github.com/")) return Response.json(metadata);
+    return fetch(url, init);
+  }) as typeof fetch;
+  const leaf = await startDaemon({ fetch: mockedFetch });
+  const relay = await startDaemon({ fetch: mockedFetch, config: { peers: [leaf.url] } });
+  const entry = await startDaemon({ fetch: mockedFetch, config: { peers: [relay.url] } });
+  const stream = await openStream(leaf.url, "/ws/events?clientId=thin&clientKind=desktop&clientVersion=0.1.0&clientPlatform=linux-x64&canSelfUpdate=true");
+  try {
+    stream.send({ kind: "subscribe", topics: [] });
+    await stream.waitEvent("system.update.status");
+    const status = await entry.rpc("system.update_check");
+    expect(status.pods.map(({ podId }: { podId: string }) => podId)).toEqual([
+      entry.daemon.core.podId, relay.daemon.core.podId, leaf.daemon.core.podId,
+    ]);
+    expect(status.clients).toMatchObject([{ clientId: "thin", connectedPodId: leaf.daemon.core.podId }]);
+    const update = await entry.rpc<UpdateApplyResult>("system.update_apply", { scope: "mesh", includeDaemon: false });
+    expect(update).toMatchObject({ started: true, targets: [], clientCommandsSent: 1 });
+    expect((await stream.waitEvent("system.update.client_command")).command.targetClientIds).toEqual(["thin"]);
+    const untrusted = await fetch(`${relay.url}/api/mesh/update-status?via=${encodeURIComponent(JSON.stringify(["https://github.com"]))}`,
+      { headers: { [MESH_TOKEN_HEADER]: MESH_TOKEN } });
+    expect(untrusted.status).toBe(400);
+  } finally {
+    stream.close();
+    await entry.stop();
+    await relay.stop();
+    await leaf.stop();
+  }
+});

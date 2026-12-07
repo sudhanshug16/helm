@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
+import { UpdateClientCommandEvent, UpdateStatusEvent } from "./stream";
 import { Attachment, Timestamp } from "./common";
 import {
   AgentId,
@@ -131,6 +133,10 @@ const optionalText = z.string().trim().min(1).optional();
 
 /** Owner-facing system operations backed by the daemon runtime. */
 export const DaemonSystemMethods = {
+  "system.update_status": method(Empty, MeshUpdateStatus, "Read installed versions and update status across the mesh."),
+  "system.update_check": method(Empty, MeshUpdateStatus, "Check GitHub Releases and refresh pod update status."),
+  "system.update_apply": method(UpdateApplyInput, UpdateApplyResult, "Start a verified release update."),
+  "system.update_config": method(UpdateConfig.partial(), UpdateConfig, "Read or change synced update settings."),
   "browser.status": method(Empty, z.object({
     podId: PodId,
     capabilities: z.array(BrowserCapability),
@@ -502,6 +508,8 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   /** Chunked op-log sync progress with one peer (throttled; always sent on phase changes). */
   z.object({ type: z.literal("mesh.sync.progress"), progress: PeerSyncProgress }),
   z.object({ type: z.literal("quiet_time.changed"), config: QuietTimeConfig }),
+  UpdateStatusEvent,
+  UpdateClientCommandEvent,
   z.object({ type: z.literal("heartbeat") }),
 ]);
 export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;
@@ -528,6 +536,7 @@ export const HelmServerFrame = z.discriminatedUnion("kind", [
     kind: z.literal("hello"),
     podId: PodId,
     serverVersion: z.string(),
+    streamId: z.string().optional(),
     protocolVersion: z.number().int(),
   }),
   z.object({ kind: z.literal("rpc_result"), response: RpcResponse }),

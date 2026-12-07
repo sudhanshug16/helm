@@ -1,7 +1,7 @@
 import {
   DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   type AgentId, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
-  type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
+  type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
 
 export const DEFAULT_DAEMON = "http://127.0.0.1:4242";
@@ -111,6 +111,7 @@ export class HelmClient implements HelmTransport {
   private timer?: ReturnType<typeof setTimeout>;
   private stopHeartbeat?: () => void;
   private sequence?: number;
+  private streamId?: string;
   private retries = 0;
   private connectedOnce = false;
   private callbacks?: StreamCallbacks;
@@ -119,6 +120,7 @@ export class HelmClient implements HelmTransport {
     readonly origin: string,
     private readonly request: FetchRequest = globalThis.fetch.bind(globalThis),
     private readonly token?: string,
+    private readonly registration?: ClientUpdateRegistration,
   ) {}
 
   async call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>> {
@@ -135,7 +137,8 @@ export class HelmClient implements HelmTransport {
   ): Promise<DaemonSystemOutput<M>> {
     const { input, output } = DaemonSystemMethods[method];
     const timeoutMs = method === "importer.helm_v1" || method === "importer.muse_bundle" || method === "learner.run" ? 120_000
-      : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000 : undefined;
+      : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
+      : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }
 
@@ -155,6 +158,7 @@ export class HelmClient implements HelmTransport {
         headers: {
           "content-type": "application/json",
           ...(this.token && { authorization: `Bearer ${this.token}` }),
+          ...(method === "system.update_apply" && this.registration && { "x-helm-client-id": this.registration.clientId }),
         },
         body: JSON.stringify(payload),
         signal: controller.signal,
@@ -206,6 +210,7 @@ export class HelmClient implements HelmTransport {
     this.socket?.close();
     this.socket = undefined;
     this.sequence = undefined;
+    this.streamId = undefined;
     this.retries = 0;
     this.connectedOnce = false;
   }
@@ -216,6 +221,15 @@ export class HelmClient implements HelmTransport {
     const url = new URL("/ws/events", this.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     if (this.token) url.searchParams.set("token", this.token);
+    if (this.registration) {
+      const { clientId, clientKind, version, platform, hostname, canSelfUpdate } = this.registration;
+      for (const [key, value] of Object.entries({
+        clientId, clientKind, clientVersion: version, clientPlatform: platform, clientHostname: hostname,
+        canSelfUpdate: String(canSelfUpdate),
+      })) {
+        if (value !== undefined) url.searchParams.set(key, value);
+      }
+    }
 
     const retry = () => {
       callbacks.offline();
@@ -251,6 +265,8 @@ export class HelmClient implements HelmTransport {
         if (ready) return;
         ready = true;
         this.retries = 0;
+        if (frame.streamId !== this.streamId) this.sequence = undefined;
+        this.streamId = frame.streamId;
         socket.send(JSON.stringify({ kind: "subscribe", topics: [], sinceSeq: this.sequence }));
         callbacks.online();
         if (this.connectedOnce) callbacks.reconnect();

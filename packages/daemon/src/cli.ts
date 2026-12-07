@@ -13,6 +13,8 @@ Environment:
   HELM_HOST (auto: 127.0.0.1 plus the Tailscale IPv4 when Tailscale is up; any other value binds only that address)
   HELM_TOKEN / HELM_CHROME_TOKEN / HELM_MESH_TOKEN (auto-generated, stored in <data>/credentials.json)
   HELM_PEERS (comma-separated peer URLs)  HELM_TAILSCALE (1)  HELM_ADVERTISE_URL  HELM_POD_NAME
+  HELM_UPDATE_REPO (sudhanshug16/helm)  HELM_UPDATE_CHECK_MS (1800000; 0 disables scheduled checks)
+  HELM_GITHUB_TOKEN / GITHUB_TOKEN (optional GitHub Releases authentication)
   SLACK_SIGNING_SECRET SLACK_BOT_TOKEN SLACK_APP_TOKEN HELM_SLACK_OWNER_ID  GITHUB_WEBHOOK_SECRET
   ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY (referenced by role modelConfig)
 `;

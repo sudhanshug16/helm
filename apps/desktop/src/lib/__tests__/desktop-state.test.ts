@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
-  DaemonSystemMethods, type AgentId, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage,
+  DaemonSystemMethods, type AgentId, type ClientUpdateRegistration, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage, type MeshUpdateStatus, type UpdateClientCommand,
 } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
@@ -34,6 +34,9 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   let online = true;
   let sequence = 0;
   const sockets = new Set<ServerWebSocket<unknown>>();
+  let updateStatus: MeshUpdateStatus | undefined;
+  let registration: URLSearchParams | undefined;
+  let streamId = crypto.randomUUID();
   let syncStatus: DaemonSystemOutput<"mesh.sync_status"> | undefined;
   const page = <T,>(items: T[]) => ({ items });
   const handlers: Partial<Record<RpcMethod, (params: never) => unknown>> = {
@@ -89,10 +92,17 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       const presented = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? url.searchParams.get("token") ?? undefined;
       if (token && presented !== token) return Response.json({ error: "unauthorized" }, { status: 401 });
       if (request.method === "GET" && url.pathname === "/ws/events") {
+        registration = url.searchParams;
         if (srv.upgrade(request)) return;
         return new Response("Expected WebSocket upgrade", { status: 426 });
       }
       const body = (await request.json()) as { id: string; method: string };
+      if (body.method === "system.update_status") {
+        calls.push(body.method);
+        return Response.json(updateStatus
+          ? { id: body.id, ok: true, result: DaemonSystemMethods["system.update_status"].output.parse(updateStatus) }
+          : { id: body.id, ok: false, error: { code: "not_found", message: "unknown method system.update_status" } });
+      }
       if (body.method === "mesh.sync_status") {
         calls.push(body.method);
         return Response.json(syncStatus
@@ -109,7 +119,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     websocket: {
       open(ws) {
         sockets.add(ws);
-        ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "test" }));
+        ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "test", streamId }));
       },
       close(ws) { sockets.delete(ws); },
       message(ws) { ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event: { type: "heartbeat" } })); },
@@ -118,6 +128,13 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   return {
     origin: server.url.origin, roles, tasks, threads, messages, calls,
     setOnline(value: boolean) { online = value; },
+    get registration() { return registration; },
+    setUpdateStatus(value: MeshUpdateStatus) { updateStatus = value; },
+    restartStream() {
+      streamId = crypto.randomUUID();
+      sequence = 0;
+      for (const ws of sockets) ws.close();
+    },
     setSyncStatus(value: DaemonSystemOutput<"mesh.sync_status">) { syncStatus = value; },
     emit(event: HelmStreamEvent) {
       for (const ws of sockets) ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event }));
@@ -358,6 +375,77 @@ test("pods without mesh.sync_status still connect with empty sync progress", asy
     useHelmStore.getState().connect(pod.origin);
     const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
     expect(live.syncProgress).toEqual({});
+  } finally {
+    pod.stop();
+  }
+});
+
+test("Desktop hydrates mesh update status, registers its native version, and merges pod progress", async () => {
+  const pod = mockPod();
+  const client: ClientUpdateRegistration = {
+    clientId: "thin-desktop", clientKind: "desktop", version: "0.1.0", platform: "linux-x64", canSelfUpdate: true,
+  };
+  const entry = {
+    podId: "pod_local", podName: "Local pod", baseUrl: pod.origin, daemonVersion: "0.1.0", desktopInstalled: false,
+    updateAvailable: true, phase: "available" as const,
+  };
+  const initial = { repo: "test/helm", latestVersion: "0.2.0", autoUpdate: false, pods: [entry], clients: [] };
+  pod.setUpdateStatus(initial);
+  try {
+    useHelmStore.getState().connect(pod.origin, undefined, { describe: async () => client, install: async () => {} });
+    const status = await waitFor(() => useHelmStore.getState().updateStatus, "update status");
+    expect(pod.calls).toContain("system.update_status");
+    expect(status).toMatchObject(initial);
+    await waitFor(() => useHelmStore.getState().streamOnline, "event stream");
+    expect(pod.registration?.get("clientId")).toBe(client.clientId);
+    expect(pod.registration?.get("clientKind")).toBe("desktop");
+    expect(pod.registration?.get("clientVersion")).toBe("0.1.0");
+    expect(pod.registration?.get("clientPlatform")).toBe("linux-x64");
+    expect(pod.registration?.get("canSelfUpdate")).toBe("true");
+    pod.emit({ type: "system.update.status", status: { ...entry, phase: "downloading", progressPercent: 52 } });
+    await waitFor(() => useHelmStore.getState().updateStatus?.pods[0]?.progressPercent === 52, "update progress");
+    pod.emit({ type: "system.update.status", status: { ...initial, autoUpdate: true } });
+    await waitFor(() => useHelmStore.getState().updateStatus?.autoUpdate, "synced update settings");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("Desktop ignores commands for other clients and deduplicates command IDs across a daemon restart", async () => {
+  const pod = mockPod();
+  const client: ClientUpdateRegistration = {
+    clientId: "thin-client", clientKind: "desktop", version: "0.1.0", platform: "linux-x64", canSelfUpdate: true,
+  };
+  const command: UpdateClientCommand = {
+    commandId: "update-one", targetVersion: "0.2.0", releaseTag: "v0.2.0",
+    releaseUrl: "https://github.com/test/helm/releases/tag/v0.2.0",
+    sha256SumsUrl: "https://github.com/test/helm/releases/download/v0.2.0/SHA256SUMS.txt",
+    assets: [{
+      platform: "linux-x64", name: "Helm_0.2.0_amd64.AppImage",
+      url: "https://github.com/test/helm/releases/download/v0.2.0/Helm_0.2.0_amd64.AppImage",
+    }],
+    targetClientIds: [client.clientId], reason: "manual",
+  };
+  const installs: string[] = [];
+  const status = { repo: "test/helm", latestVersion: "0.2.0", autoUpdate: false, pods: [], clients: [] };
+  pod.setUpdateStatus(status);
+  try {
+    useHelmStore.getState().connect(pod.origin, undefined, {
+      describe: async () => client,
+      async install({ commandId }) { installs.push(commandId); },
+    });
+    await waitFor(() => useHelmStore.getState().streamOnline && useHelmStore.getState().mode === "live", "event stream");
+    pod.emit({ type: "system.update.client_command", command: { ...command, commandId: "other-client", targetClientIds: ["someone-else"] } });
+    pod.emit({ type: "system.update.client_command", command });
+    await waitFor(() => installs.length && !useHelmStore.getState().clientUpdating, "native updater");
+    for (let i = 0; i < 10; i++) pod.emit({ type: "heartbeat" });
+    pod.restartStream();
+    await waitFor(() => !useHelmStore.getState().streamOnline, "stream closing");
+    await waitFor(() => useHelmStore.getState().streamOnline, "stream reopening");
+    pod.emit({ type: "system.update.client_command", command });
+    pod.emit({ type: "system.update.client_command", command: { ...command, commandId: "update-two" } });
+    await waitFor(() => installs.length >= 2, "a new command after restart");
+    expect(installs).toEqual(["update-one", "update-two"]);
   } finally {
     pod.stop();
   }

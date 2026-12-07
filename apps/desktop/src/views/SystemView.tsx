@@ -5,6 +5,7 @@ import { AddPodModal } from "../components/AddPodModal";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
 import { age, compact, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { SystemIntegrations } from "./SystemIntegrations";
+import { SystemUpdates } from "./SystemUpdates";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 const integer = new Intl.NumberFormat();
@@ -231,12 +232,17 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
 }
 
 export function SystemView({ openSettings }: { openSettings: () => void }) {
-  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, podsFocus } = useHelmStore();
+  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, podsFocus, updatesFocus, openUpdates } = useHelmStore();
   useEffect(() => {
     if (!podsFocus) return;
     const frame = requestAnimationFrame(() => document.getElementById("system-pods")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     return () => cancelAnimationFrame(frame);
   }, [podsFocus]);
+  useEffect(() => {
+    if (!updatesFocus) return;
+    const frame = requestAnimationFrame(() => document.getElementById("system-updates")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [updatesFocus]);
   const [browser, setBrowser] = useState<{ session: number; status?: DaemonSystemOutput<"browser.status"> }>();
   const action = useAction();
   useEffect(() => {
@@ -266,6 +272,7 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="System" icon={Settings2}>
+      <button className="btn" onClick={openUpdates}>Updates</button>
       <button className="btn" onClick={openSettings}><Server size={13} /> Pod settings</button>
     </ViewHeader>
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -316,6 +323,8 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
         <div id="system-pods" className="scroll-mt-5">
           <PodsPanel browserStatus={browserStatus} browserLoaded={browser?.session === session} />
         </div>
+
+        <section id="system-updates" className="scroll-mt-5" aria-label="Updates"><SystemUpdates /></section>
 
         <SystemIntegrations key={session} />
       </div>

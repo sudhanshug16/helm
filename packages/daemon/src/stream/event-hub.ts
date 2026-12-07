@@ -32,7 +32,7 @@ export class EventHub {
       at: this.clock().toISOString(),
       event,
     };
-    if (!heartbeat && event.type !== "message.delta") {
+    if (!heartbeat && event.type !== "message.delta" && event.type !== "system.update.client_command") {
       this.ring.push(frame);
       if (this.ring.length > this.capacity) this.ring.splice(0, this.ring.length - this.capacity);
     }

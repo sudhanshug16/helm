@@ -195,6 +195,16 @@ describe("Helm installer", () => {
     );
   });
 
+  test("records the version of an AppImage in the standard install location", async () => {
+    const fixture = releaseFixture();
+    fixture.assets.set(appImage, Buffer.from(executable));
+    fixture.publish();
+    const standardBin = join(fixture.home, ".local", "bin");
+    expect(await fixture.run(["--bin-dir", standardBin, "--desktop-only"])).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(readFileSync(join(fixture.home, ".helm", "desktop-version"), "utf8")).toBe(version + "\n");
+    expect(existsSync(join(standardBin, "Helm.AppImage"))).toBe(true);
+  });
+
   test("hands the verified Debian package to apt-get", async () => {
     const fixture = releaseFixture();
     const log = join(fixture.root, "apt.log");

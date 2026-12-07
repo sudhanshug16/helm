@@ -1,3 +1,5 @@
+mod updater;
+
 use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
@@ -21,7 +23,11 @@ fn external_url(app: tauri::AppHandle, url: &str, open: bool) -> Result<(), Stri
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![external_url])
+        .invoke_handler(tauri::generate_handler![
+            external_url,
+            updater::get_desktop_client_info,
+            updater::apply_desktop_self_update
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run Helm");
 }

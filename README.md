@@ -27,6 +27,27 @@ gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' 'repos
 The installer also accepts `GH_TOKEN` or `GITHUB_TOKEN` with read access to the repository's
 contents. With a local copy of the script, run `bash scripts/install.sh`. For either pipeline,
 use `| bash -s -- --version v0.1.0 --daemon-only` to pin a release and install just `helmd`.
+
+### Updates
+
+In Helm Desktop, open **System → Updates** to check GitHub Releases and see the
+daemon, installed Desktop, and connected client versions across the mesh. You can
+update the current client, an individual pod, or the entire connected network.
+**Auto-update** is a synced setting and applies newer stable releases.
+
+By default, helmd checks `sudhanshug16/helm` at startup and every 30 minutes.
+`HELM_UPDATE_REPO` sets the default GitHub repository, and `HELM_UPDATE_CHECK_MS=0`
+disables scheduled checks. A repository set through `system.update_config` takes
+precedence and syncs across pods. helmd supports `HELM_GITHUB_TOKEN` or
+`GITHUB_TOKEN` for authenticated GitHub requests. Desktop clients download
+their own release assets directly from GitHub. For private releases, they can
+use GitHub CLI credentials on the client machine.
+
+Installations verify release assets against `SHA256SUMS.txt` before replacing
+files. Desktop self-update supports the app in `/Applications/Helm.app`, Linux
+AppImage installations, and Windows installers. Linux `.deb` installations
+use their package manager for updates.
+
 Run with `--help` for all options, including `--desktop-only`, `--deb` for Debian-based Linux,
 and `--with-chrome-ext` to install the unpacked Chrome extension.
 

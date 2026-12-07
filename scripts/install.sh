@@ -55,6 +55,7 @@ cleanup() {
     [[ -z $directory_stage ]] || rm -rf -- "$directory_stage" || status=1
   fi
   [[ -z $binary_stage ]] || rm -rf -- "$binary_stage" || status=1
+  [[ -z $marker_stage ]] || rm -f -- "$marker_stage" || status=1
   if [[ -n $mounted_at ]] && ! hdiutil detach -quiet "$mounted_at" && ! hdiutil detach -quiet -force "$mounted_at"; then
     printf 'Helm installer: could not detach the disk image at %s\n' "$mounted_at" >&2
     return 1
@@ -222,7 +223,16 @@ install_desktop() {
     *.deb)
       "${apt_command[@]}" install -y "$work_dir/$asset" </dev/null
       ;;
-    *.AppImage) install_binary "$work_dir/$asset" Helm.AppImage ;;
+    *.AppImage)
+      install_binary "$work_dir/$asset" Helm.AppImage
+      if [[ $bin_dir == "$HOME/.local/bin" ]]; then
+        mkdir -p -- "$HOME/.helm"
+        marker_stage=$(mktemp "$HOME/.helm/.desktop-version.XXXXXXXX")
+        printf '%s\n' "$version" > "$marker_stage"
+        mv -f -- "$marker_stage" "$HOME/.helm/desktop-version"
+        marker_stage=''
+      fi
+      ;;
   esac
 }
 
@@ -286,7 +296,7 @@ main() {
   [[ $with_chrome == false ]] || require unzip
 
   # EXIT also runs after a signal, and keeps the disk image mounted only during installation.
-  work_dir='' binary_stage='' directory_stage='' directory_target='' mounted_at=''
+  work_dir='' binary_stage='' directory_stage='' directory_target='' mounted_at='' marker_stage=''
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM

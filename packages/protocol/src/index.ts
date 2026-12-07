@@ -16,3 +16,6 @@ export * from "./events";
 export * from "./mesh";
 export * from "./rpc";
 export * from "./role-packs";
+export * from "./updates";
+export * from "./semver";
+export * from "./stream";

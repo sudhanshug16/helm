@@ -2,6 +2,10 @@ import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, t
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
+  ClientId,
+  ClientUpdateRegistration,
+  PeerUpdateRequest,
+  UpdateRelayPath,
   DaemonSystemMethods,
   encodeMeshJoinCode,
   normalizePodUrl,
@@ -55,6 +59,9 @@ import { McpClientManager } from "./tools/mcp-client";
 import { CliRunner } from "./tools/cli-runner";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { sseFrame } from "./util/sse";
+import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
+import { ReleaseClient } from "./updates/release-client";
+import { UpdateManager } from "./updates/update-manager";
 
 export interface HelmDaemonOptions {
   config?: DaemonConfigInput;
@@ -79,6 +86,7 @@ export interface HelmDaemonOptions {
   meshSync?: Partial<SyncTuning>;
   /** How long `mesh.add_peer` waits for the initial backfill before returning `syncing: true` (default 2000 ms). */
   addPeerWaitMs?: number;
+  updateInstaller?: InstallerHooks;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -91,7 +99,7 @@ export interface DaemonListener {
 }
 
 type WsData =
-  | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void }
+  | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void; client?: ClientUpdateRegistration }
   | { kind: "chrome" };
 
 type Env = { Variables: Record<string, never>; Bindings: { ip?: string } };
@@ -118,6 +126,7 @@ export class HelmDaemon {
   readonly github: GithubConnector;
   readonly cron: CronScheduler;
   readonly mesh: SyncManager;
+  readonly updates: UpdateManager;
   readonly meshPeers: MeshPeerStore;
   readonly extHub: ExtensionHub;
   readonly playwright: PlaywrightPod;
@@ -138,6 +147,7 @@ export class HelmDaemon {
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
+  private readonly streamId = crypto.randomUUID();
   private readonly androidConnectorId: string;
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
@@ -212,6 +222,36 @@ export class HelmDaemon {
       sync: opts.meshSync,
       onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
     });
+
+    const releases = new ReleaseClient(HELMD_VERSION, { fetch: opts.fetch, token: env.HELM_GITHUB_TOKEN || env.GITHUB_TOKEN });
+    this.updates = new UpdateManager({
+      pod: () => ({ podId: this.core.podId, podName: this.config.podName, baseUrl: this.advertisedUrl, daemonVersion: HELMD_VERSION }),
+      peers: () => {
+        const registry = this.core.listPods().pods;
+        return this.mesh.peerStates().map((peer) => ({
+          ...peer, version: registry.find((pod) => pod.id === peer.podId || pod.baseUrl === peer.baseUrl)?.version,
+        }));
+      },
+      readPeer: (url, via) => {
+        const query = via.length ? `?via=${encodeURIComponent(JSON.stringify(via))}` : "";
+        return this.mesh.getFromPeer(url, `/api/mesh/update-status${query}`, 3500 + via.length * 1000);
+      },
+      sendPeer: async (url, input) => {
+        const response = await this.mesh.postToPeer(url, "/api/mesh/update", input, 12_000 + (input.via?.length ?? 0) * 1000);
+        if (!response.ok) throw new Error(`Peer update request failed (HTTP ${response.status}): ${(await response.text()).slice(0, 200)}`);
+        return response.json();
+      },
+      releases, settings: this.core.settings, repo: env.HELM_UPDATE_REPO?.trim() || undefined,
+      installer: new UpdateInstaller(releases, { env, shutdown: () => this.stop(), ...opts.updateInstaller }),
+      publish: (event) => this.hub.publish(event),
+    });
+    this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
+      if (origin === "remote" && entry.payload.table === "settings" && /^updates\.(autoUpdate|repo)$/.test(String((entry.payload.fields as { key?: string } | undefined)?.key))) {
+        queueMicrotask(() => {
+          if (this.server) this.updates.configChanged();
+        });
+      }
+    }));
 
     this.bus = new EventBus(this.core, this.logger);
     this.androidConnectorId = this.bus.ensureConnector("android", "Android").id;
@@ -546,6 +586,8 @@ export class HelmDaemon {
     this.mesh.electAnchor();
     if (this.opts.background !== false) {
       this.mesh.start();
+      const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
+      this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
       if (this.slack.configured.socketMode) void this.slack.startSocketMode();
     }
@@ -557,6 +599,7 @@ export class HelmDaemon {
   async stop(): Promise<void> {
     clearInterval(this.heartbeatTimer);
     for (const u of this.unsubs.splice(0)) u();
+    this.updates.stop();
     this.runtime.stop();
     this.mesh.stop();
     this.cron.stop();
@@ -578,7 +621,13 @@ export class HelmDaemon {
     if (url.pathname === "/ws" || url.pathname === "/ws/events") {
       if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
       if (!authenticateOwner(req, ip, this.config, { allowQueryToken: true })) return new Response("Unauthorized", { status: 401 });
-      if (server.upgrade(req, { data: { kind: "events", subscribed: false } })) return undefined;
+      const q = url.searchParams;
+      const metadata = ClientUpdateRegistration.safeParse({
+        clientId: q.get("clientId"), clientKind: q.get("clientKind"), version: q.get("clientVersion"),
+        platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
+        canSelfUpdate: q.get("canSelfUpdate") === "true",
+      });
+      if (server.upgrade(req, { data: { kind: "events", subscribed: false, client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -605,7 +654,7 @@ export class HelmDaemon {
       this.extHub.open(ws as unknown as HubSocket);
       return;
     }
-    this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION });
+    this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId });
   }
 
   private wsMessage(ws: ServerWebSocket<WsData>, message: string | Buffer): void {
@@ -634,18 +683,23 @@ export class HelmDaemon {
       data.subscribed = true;
       if (frame.sinceSeq !== undefined) for (const f of this.hub.replay(frame.sinceSeq, data.topics)) this.sendFrame(ws, f);
       data.unsub = this.hub.subscribe((f: EventFrame) => {
+        if (f.event.type === "system.update.client_command" &&
+            (!data.client?.canSelfUpdate || data.client.clientKind !== "desktop" ||
+             (f.event.command.targetClientIds && !f.event.command.targetClientIds.includes(data.client.clientId)))) return;
         if (matchesTopics(f.event, data.topics)) this.sendFrame(ws, f);
       });
+      if (data.client) this.updates.registerClient(data.client, ws);
     } else if (frame.kind === "unsubscribe") {
       if (!frame.topics.length) {
         data.unsub?.();
         data.unsub = undefined;
         data.subscribed = false;
+        if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
       } else {
         for (const t of frame.topics) data.topics?.delete(t);
       }
     } else if (frame.kind === "rpc") {
-      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner" }).then((response) =>
+      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: data.client?.clientId }).then((response) =>
         this.sendFrame(ws, { kind: "rpc_result", response }),
       );
     }
@@ -654,7 +708,10 @@ export class HelmDaemon {
   private wsClose(ws: ServerWebSocket<WsData>): void {
     const data = ws.data;
     if (data.kind === "chrome") this.extHub.close(ws as unknown as HubSocket);
-    else data.unsub?.();
+    else {
+      data.unsub?.();
+      if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
+    }
   }
 
   /* ================================= routes ================================ */
@@ -672,7 +729,7 @@ export class HelmDaemon {
         return c.body(null, 204, {
           "access-control-allow-origin": origin,
           "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-          "access-control-allow-headers": "content-type, authorization, x-helm-scope, idempotency-key, mcp-session-id, mcp-protocol-version, x-helm-role, last-event-id",
+          "access-control-allow-headers": "content-type, authorization, x-helm-scope, idempotency-key, mcp-session-id, mcp-protocol-version, x-helm-role, last-event-id, x-helm-client-id",
           "access-control-max-age": "600",
           vary: "origin",
         });
@@ -737,7 +794,10 @@ export class HelmDaemon {
       } catch {
         return c.json({ id: "", ok: false, error: { code: "bad_request", message: "invalid JSON" } }, 400);
       }
-      const response = await handleRpc(this, body, { actorId: "owner", actorType: "owner", actorName: "Owner" });
+      const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
+      const response = await handleRpc(this, body, {
+        actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined,
+      });
       return c.json(response, response.id ? 200 : 400);
     });
 
@@ -767,7 +827,7 @@ export class HelmDaemon {
           );
           if (since !== undefined) for (const f of hub.replay(since, topics)) send(f);
           unsub = hub.subscribe((f) => {
-            if (matchesTopics(f.event, topics)) send(f);
+            if (f.event.type !== "system.update.client_command" && matchesTopics(f.event, topics)) send(f);
           });
           c.req.raw.signal.addEventListener("abort", () => {
             unsub?.();
@@ -937,6 +997,31 @@ export class HelmDaemon {
         return { ok: false, res: c.json({ error: "invalid json" }, 400) };
       }
     };
+    app.get("/api/mesh/update-status", async (c) => {
+      if (!authenticateMesh(c.req.raw, cfg)) return unauthorized(c);
+      try {
+        const raw = c.req.query("via");
+        const via = raw ? UpdateRelayPath.parse(JSON.parse(raw)) : [];
+        const status = via.length ? await this.updates.statusVia(via) : await this.updates.localStatus();
+        return signedJson(c, status);
+      } catch (error) {
+        return signedJson(c, { error: errorMessage(error) }, 400);
+      }
+    });
+    app.post("/api/mesh/update", async (c) => {
+      const request = await meshBody(c);
+      if (!request.ok) return request.res;
+      const parsed = PeerUpdateRequest.safeParse(request.body);
+      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
+      try {
+        const result = parsed.data.via?.length
+          ? await this.updates.updateVia(parsed.data)
+          : await this.updates.accept(parsed.data);
+        return signedJson(c, { accepted: true, ...result }, 202);
+      } catch (error) {
+        return signedJson(c, { accepted: false, error: errorMessage(error) }, 409);
+      }
+    });
     app.get("/api/mesh/ops", (c) => {
       if (!authenticateMesh(c.req.raw, cfg)) return unauthorized(c);
       let cursor: Record<string, number> = {};

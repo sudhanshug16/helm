@@ -1,10 +1,11 @@
 import {
-  nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
-  type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
+  isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
+  type ClientUpdateRegistration, type MeshUpdateStatus, type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
+import { desktopUpdates, mergePodUpdate, type DesktopUpdateRuntime } from "../lib/desktop-updates";
 import { HelmClient, HelmRpcError, normalizeDaemonUrl, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
@@ -32,11 +33,12 @@ interface Snapshot {
   quiet: QuietTimeConfig;
   /** Live op-log sync progress per peer URL (`mesh.sync_status` + `mesh.sync.progress`). */
   syncProgress: Record<string, PeerSyncProgress>;
+  updateStatus: MeshUpdateStatus | null;
 }
 
 const emptySnapshot = (): Snapshot => ({
   tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
-  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {},
+  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {}, updateStatus: null,
 });
 
 const clearedView = () => ({
@@ -67,6 +69,10 @@ interface HelmStore extends Snapshot {
   memoryEntity?: string;
   /** Bumped to ask System to scroll its Pods panel into view. */
   podsFocus: number;
+  updatesFocus: number;
+  updateClient?: ClientUpdateRegistration;
+  clientUpdating?: string;
+  clientUpdateError?: string;
   notices: string[];
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
@@ -77,7 +83,7 @@ interface HelmStore extends Snapshot {
   callSystem: HelmClient["callSystem"];
   deleteAgent(id: AgentId): Promise<boolean>;
   refreshLive(): Promise<void>;
-  connect(url: string, token?: string): void;
+  connect(url: string, token?: string, updateRuntime?: DesktopUpdateRuntime): void;
   retryNow(): void;
   disconnect(): void;
   stop(): void;
@@ -88,6 +94,7 @@ interface HelmStore extends Snapshot {
   openFact(entity: string): void;
   /** System → Pods. */
   openPods(): void;
+  openUpdates(): void;
   notify(text: string): void;
   dismissNotice(): void;
   loadTask(id: TaskId): Promise<void>;
@@ -134,10 +141,11 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
       allPages((cursor) => call("allowances.list", { cursor, limit: 500 })),
       allPages((cursor) => call("memory.proposals.list", { cursor, limit: 500 })),
       call("events.list", { limit: 50 }),
-      rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem?.("mesh.sync_status", {}, signal),
+      rpc.callSystem?.("system.update_status", {}, signal),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync] = extras[0];
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates] = extras[0];
   return {
     tasks, roles,
     ...(threads.status === "fulfilled" && { threads: threads.value }),
@@ -151,7 +159,8 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
     ...(allowances.status === "fulfilled" && { allowances: allowances.value }),
     ...(proposals.status === "fulfilled" && { proposals: proposals.value }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
-    ...(sync.status === "fulfilled" && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
+    ...(updates.status === "fulfilled" && updates.value && { updateStatus: updates.value }),
+    ...(sync.status === "fulfilled" && sync.value && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
   };
 }
 
@@ -233,6 +242,10 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       if (current && current.updatedAt > progress.updatedAt) return {};
       return { syncProgress: { ...state.syncProgress, [progress.peerUrl]: progress } };
     }
+    case "system.update.status":
+      if ("pods" in event.status) return { updateStatus: event.status };
+      return state.updateStatus ? { updateStatus: mergePodUpdate(state.updateStatus, event.status) } : {};
+    case "system.update.client_command":
     case "heartbeat":
       return {};
   }
@@ -240,6 +253,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
 
 export const useHelmStore = create<HelmStore>()((set, get) => {
   let syncRefresh: ReturnType<typeof setTimeout> | undefined;
+  const seenUpdateCommands = new Set<string>();
   const accept = (event: HelmStreamEvent) => {
     const before = event.type === "mesh.sync.progress" ? get().syncProgress[event.progress.peerUrl] : undefined;
     set((state) => applyEvent(state, event));
@@ -266,13 +280,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   return {
     ...emptySnapshot(),
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", domain: "hybrid",
-    breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0,
+    breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0, updatesFocus: 0,
     navigate: (section) => set({ section, taskId: undefined }),
     setDomain: (domain) => set({ domain }),
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
     openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
-    openPods: () => set((state) => ({ section: "system", taskId: undefined, podsFocus: state.podsFocus + 1 })),
+    openPods: () => set((state) => ({ section: "system", taskId: undefined, podsFocus: state.podsFocus + 1, updatesFocus: 0 })),
+    openUpdates: () => set((state) => ({ section: "system", taskId: undefined, updatesFocus: state.updatesFocus + 1, podsFocus: 0 })),
     notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {
@@ -287,10 +302,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     disconnect: () => {
       get().stop();
       set({ ...emptySnapshot(), mode: "idle", probing: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
-        issueCode: undefined, hasToken: false, session: get().session + 1, ...clearedView() });
+        issueCode: undefined, hasToken: false, updateClient: undefined, session: get().session + 1, ...clearedView() });
     },
     retryNow: () => { retryProbe?.(); },
-    connect: (url, token) => {
+    connect: (url, token, updateRuntime = desktopUpdates) => {
       const origin = normalizeDaemonUrl(url);
       saveDaemonUrl(origin);
       get().stop();
@@ -298,11 +313,30 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const controller = new AbortController();
       const { signal } = controller;
       connection = controller;
-      const live = new HelmClient(origin, undefined, token);
-      client = live;
+      let live: HelmClient;
+      const describe = updateRuntime.describe();
       let pendingEvents: HelmStreamEvent[] | undefined;
+      const receive = (event: HelmStreamEvent) => {
+        if (event.type !== "system.update.client_command") {
+          if (pendingEvents) pendingEvents.push(event);
+          else accept(event);
+          return;
+        }
+        const { command } = event;
+        const { updateClient, clientUpdating } = get();
+        if (!updateClient?.canSelfUpdate || clientUpdating || seenUpdateCommands.has(command.commandId) ||
+            (command.targetClientIds && !command.targetClientIds.includes(updateClient.clientId)) ||
+            !isNewerVersion(command.targetVersion, updateClient.version)) return;
+        seenUpdateCommands.add(command.commandId);
+        if (seenUpdateCommands.size > 256) seenUpdateCommands.delete(seenUpdateCommands.values().next().value!);
+        set({ clientUpdating: command.targetVersion, clientUpdateError: undefined });
+        void updateRuntime.install(command, updateClient).catch((error) => {
+          set({ clientUpdateError: errorText(error) });
+          get().notify(`Helm Desktop update failed. ${errorText(error)}`);
+        }).finally(() => set({ clientUpdating: undefined }));
+      };
       set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,
-        issue: undefined, issueCode: undefined, hasToken: !!token, session: get().session + 1, ...clearedView() });
+        issue: undefined, issueCode: undefined, updateClient: undefined, hasToken: !!token, session: get().session + 1, ...clearedView() });
       const refresh = async () => {
         pendingEvents = [];
         try {
@@ -334,11 +368,18 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         probing = true;
         set({ probing: true, nextRetryAt: undefined });
         try {
+          if (!live) {
+            const registration = await describe;
+            if (epoch !== current) return;
+            live = new HelmClient(origin, undefined, token, registration);
+            client = live;
+            set({ updateClient: registration });
+          }
           await live.health(signal);
           if (epoch !== current) return;
           pendingEvents = [];
           live.connect({
-            event: (event) => pendingEvents ? pendingEvents.push(event) : accept(event),
+            event: receive,
             online: () => set({ streamOnline: true }),
             offline: () => set({ streamOnline: false }),
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
@@ -357,7 +398,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           events.forEach(accept);
         } catch (error) {
           if (epoch !== current) return;
-          live.close();
+          live?.close();
           pendingEvents = undefined;
           const code = error instanceof HelmRpcError ? error.code : undefined;
           // A rejected token will not fix itself; wait for the owner instead of hammering the pod.
