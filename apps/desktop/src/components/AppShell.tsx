@@ -13,7 +13,7 @@ import { BoardView } from "../views/BoardView";
 
 import { CommandPalette } from "./CommandPalette";
 import { useAction } from "./ui";
-import mark from "../../src-tauri/icons/icon.png";
+import mark from "../../src-tauri/icons/128x128.png";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
 const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));

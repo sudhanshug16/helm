@@ -13,7 +13,6 @@
 body { width: 355px; margin: 0; }
 header { display: flex; align-items: center; justify-content: space-between; padding: 15px 18px; border-bottom: 1px solid var(--border); }
 .brand, .row { display: flex; align-items: center; gap: 8px; }
-.brand-mark { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 9px; color: #102419; background: var(--accent); font-weight: 850; }
 h1, h2, p { margin: 0; }
 h1 { font-size: 19px; letter-spacing: -.04em; }
 h2 { font-size: 13px; margin-bottom: 8px; }

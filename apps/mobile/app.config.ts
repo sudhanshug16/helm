@@ -1,6 +1,8 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
 import { withAndroidManifest } from "expo/config-plugins";
-import { resolveReleaseVersion } from "./release-version";
+import { resolveReleaseVersion } from "./release-version.ts";
+
+const iconBackground = "#0B0D10";
 
 export default ({ config }: ConfigContext): ExpoConfig => {
   const flavor = process.env.HELM_BUILD_FLAVOR ?? "play";
@@ -15,6 +17,12 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     scheme: "helm",
     userInterfaceStyle: "dark",
     orientation: "portrait",
+    icon: "./assets/icon.png",
+    splash: {
+      image: "./assets/splash-icon.png",
+      resizeMode: "contain",
+      backgroundColor: iconBackground,
+    },
     plugins: [
       "expo-router",
       ["expo-audio", { microphonePermission: "Let Helm record short voice messages.", recordAudioAndroid: true }],
@@ -31,8 +39,12 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       package: "dev.helm.mobile",
       allowBackup: false,
       versionCode,
+      adaptiveIcon: {
+        foregroundImage: "./assets/adaptive-icon.png",
+        backgroundColor: iconBackground,
+      },
     },
-    web: { bundler: "metro", output: "single" },
+    web: { bundler: "metro", output: "single", favicon: "./assets/favicon.png" },
     extra: { helmBuildFlavor: flavor },
   }, (mod) => {
     const application = mod.modResults.manifest.application?.[0];

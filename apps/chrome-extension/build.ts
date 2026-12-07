@@ -1,4 +1,4 @@
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, cp, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
 const root = import.meta.dir;
@@ -20,8 +20,13 @@ for (const [entrypoint, name] of [
   if (!result.success) throw new AggregateError(result.logs, `Could not build ${name}`);
 }
 
-await Promise.all([
+const staticFiles = [
   ["manifest.json", "manifest.json"],
   ["src/popup/popup.html", "popup.html"],
   ["src/popup/popup.css", "popup.css"],
-].map(([source, target]) => copyFile(join(root, source!), join(outdir, target!))));
+] as const;
+
+await Promise.all([
+  ...staticFiles.map(([source, target]) => copyFile(join(root, source), join(outdir, target))),
+  cp(join(root, "icons"), join(outdir, "icons"), { recursive: true }),
+]);
