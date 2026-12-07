@@ -1,5 +1,5 @@
 import type { HelmCore, IngestEventInput, IngestEventResult } from "@helm/core";
-import type { ConnectorConfig, ConnectorKind, RunId, ThreadId } from "@helm/protocol";
+import type { ConnectorConfig, ConnectorId, ConnectorKind, RunId, ThreadId } from "@helm/protocol";
 import type { Logger } from "../util/log";
 
 export interface BusIngestResult extends IngestEventResult {
@@ -16,6 +16,18 @@ export interface BusIngestResult extends IngestEventResult {
  * `create_task` lands on the Task Board without any model call; everything
  * else stays in the inbox (`pending`) or is `filtered`.
  */
+/**
+ * Deterministic IDs for built-in default connectors so pods booted before
+ * pairing converge onto one row per connector instead of duplicating on sync.
+ */
+const DEFAULT_CONNECTOR_IDS: Partial<Record<string, ConnectorId>> = {
+  "slack:Slack": "conn_00000000000000000000000001",
+  "github:GitHub": "conn_00000000000000000000000002",
+  "cron:Cron": "conn_00000000000000000000000003",
+  "android:Android": "conn_00000000000000000000000004",
+  "webhook:Webhook": "conn_00000000000000000000000005",
+};
+
 export class EventBus {
   private readonly listeners = new Set<(r: BusIngestResult) => void>();
 
@@ -33,7 +45,8 @@ export class EventBus {
   ensureConnector(kind: ConnectorKind, name: string, config: Record<string, unknown> = {}): ConnectorConfig {
     const existing = this.core.listConnectors().connectors.find((c) => c.kind === kind && c.name === name);
     if (existing) return existing;
-    return this.core.upsertConnector({ connector: { kind, name, enabled: true, config } }).connector;
+    const id = DEFAULT_CONNECTOR_IDS[`${kind}:${name}`];
+    return this.core.upsertConnector({ connector: { ...(id ? { id } : {}), kind, name, enabled: true, config } }).connector;
   }
 
   ingest(input: IngestEventInput, opts: { body?: string } = {}): BusIngestResult {
