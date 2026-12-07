@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { newId, nowIso, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
-import { HelmClient, HelmRpcError, normalizeDaemonUrl } from "../helm-client";
+import { encodeMeshJoinCode, newId, nowIso, parseMeshJoinCode, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
+import {
+  DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, readPodBookmarks, removePodBookmark, savePodBookmark,
+} from "../helm-client";
 
 describe("daemon RPC", () => {
   test("posts the canonical envelope with protocol defaults and validates the result", async () => {
@@ -107,4 +109,85 @@ test("subscribes after hello, drops duplicate events, and resumes on reconnect",
     client.close();
     server.stop(true);
   }
+});
+
+describe("mesh pairing RPC", () => {
+  const podId = newId("pod");
+  const peerId = newId("pod");
+  const peerPod = {
+    id: peerId, name: "jalebi", baseUrl: "http://100.75.158.99:4242", tailscaleIp: "100.75.158.99", status: "online", isAnchor: true,
+    lastHeartbeatAt: nowIso(), version: "0.1.0", capabilities: { browsers: ["chrome_extension"], os: "linux", arch: "x64" },
+  };
+  const joinCode = encodeMeshJoinCode({ url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456", podName: "jalebi" });
+
+  test("join codes are one line and round-trip", () => {
+    expect(joinCode.startsWith("helm-mesh:")).toBe(true);
+    expect(joinCode).not.toMatch(/[\s+/=]/);
+    expect(parseMeshJoinCode(`  ${joinCode.slice(0, 20)}\n${joinCode.slice(20)}  `)).toEqual({ url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456", podName: "jalebi" });
+    expect(() => parseMeshJoinCode("http://100.75.158.99:4242")).toThrow("helm-mesh:");
+    expect(() => parseMeshJoinCode("helm-mesh:not-json")).toThrow("damaged");
+  });
+
+  test("mesh.join_info, mesh.add_peer and mesh.remove_peer use the daemon envelope and validate results", async () => {
+    const seen: { method: string; params: unknown }[] = [];
+    const client = new HelmClient("http://127.0.0.1:4242", async (_url, init) => {
+      const { id, method, params } = JSON.parse(String(init?.body));
+      seen.push({ method, params });
+      const result = method === "mesh.join_info"
+        ? { podId, podName: "mac", advertiseUrl: "http://100.64.0.2:4242", reachable: true, meshToken: "mesh-secret-123456", joinCode, peers: [] }
+        : method === "mesh.add_peer"
+          ? { ok: true, peerUrl: peerPod.baseUrl, podId: peerId, podName: "jalebi", meshTokenChanged: true, syncedOps: { pulled: 42, pushed: 7 }, pods: [peerPod] }
+          : { ok: true, removed: [peerPod.baseUrl], peers: [], pods: [] };
+      return Response.json({ id, ok: true, result });
+    });
+
+    const info = await client.callSystem("mesh.join_info", {});
+    expect(info.joinCode).toBe(joinCode);
+    const added = await client.callSystem("mesh.add_peer", { joinCode });
+    expect(added).toMatchObject({ ok: true, podName: "jalebi", syncedOps: { pulled: 42, pushed: 7 } });
+    expect(added.pods[0]?.isAnchor).toBe(true);
+    await client.callSystem("mesh.add_peer", { url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456" });
+    const removed = await client.callSystem("mesh.remove_peer", { podId: peerId });
+    expect(removed.removed).toEqual([peerPod.baseUrl]);
+    expect(seen.map((item) => item.method)).toEqual(["mesh.join_info", "mesh.add_peer", "mesh.add_peer", "mesh.remove_peer"]);
+    expect(seen[1]?.params).toEqual({ joinCode });
+
+    // Input validation happens before the request leaves the app.
+    await expect(client.callSystem("mesh.add_peer", {})).rejects.toThrow("join code or a pod URL");
+    await expect(client.callSystem("mesh.remove_peer", {})).rejects.toThrow("url or podId");
+    expect(seen).toHaveLength(4);
+  });
+
+  test("surfaces a crisp pairing error from the daemon", async () => {
+    const client = new HelmClient("http://127.0.0.1:4242", async (_url, init) => {
+      const { id } = JSON.parse(String(init?.body));
+      return Response.json({ id, ok: false, error: { code: "forbidden", message: "http://100.75.158.99:4242 rejected this pod's mesh token." } });
+    });
+    await expect(client.callSystem("mesh.add_peer", { url: "http://100.75.158.99:4242" })).rejects.toMatchObject({
+      code: "forbidden", message: expect.stringContaining("rejected this pod's mesh token"),
+    });
+  });
+});
+
+describe("pod bookmarks", () => {
+  test("keep the local pod first, dedupe, and never drop it", () => {
+    const store = new Map<string, string>();
+    const original = globalThis.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) },
+    });
+    try {
+      expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
+      savePodBookmark("100.75.158.99", "jalebi");
+      savePodBookmark("http://100.75.158.99:4242/");
+      expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }, { origin: "http://100.75.158.99:4242", name: "jalebi" }]);
+      expect(removePodBookmark(DEFAULT_DAEMON)[0]?.origin).toBe(DEFAULT_DAEMON);
+      expect(removePodBookmark("http://100.75.158.99:4242")).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
+      store.set("helm.daemon.bookmarks", "{corrupt");
+      expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: original });
+    }
+  });
 });

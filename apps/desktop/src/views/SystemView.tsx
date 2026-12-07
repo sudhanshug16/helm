@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
-import { Activity, ArrowUpRight, Chrome, Cpu, Globe, Laptop, Server, Settings2, Square } from "lucide-react";
-import { isTerminalRunStatus, type DaemonSystemOutput } from "@helm/protocol";
-import { cx, EmptyState, Panel, Pill, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
+import { useCallback, useEffect, useState } from "react";
+import { Activity, ArrowUpRight, Check, Chrome, Copy, Cpu, Globe, Laptop, Plus, RefreshCw, Server, Settings2, Square, X } from "lucide-react";
+import { isTerminalRunStatus, type DaemonSystemOutput, type MeshPeerState, type PodNode } from "@helm/protocol";
+import { AddPodModal } from "../components/AddPodModal";
+import { cx, Dot, EmptyState, Modal, Panel, Pill, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
 import { age, compact, textLabel, usd } from "../lib/presentation";
 import { SystemIntegrations } from "./SystemIntegrations";
-import { upsert, useHelmStore } from "../store/useHelmStore";
+import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 const integer = new Intl.NumberFormat();
 
@@ -16,8 +17,186 @@ function Kpi({ label, value, detail, tone }: { label: string; value: string; det
   </div>;
 }
 
+type MeshStatus = DaemonSystemOutput<"mesh.status">;
+type JoinInfo = DaemonSystemOutput<"mesh.join_info">;
+
+const browserLabel = { chrome_extension: "Chrome", managed_playwright: "Playwright" } as const;
+const podTone = (status?: PodNode["status"]): Tone => status === "online" ? "ok" : status === "degraded" ? "warn" : "quiet";
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
+
+interface PodRow {
+  key: string;
+  pod?: PodNode;
+  peer?: MeshPeerState;
+  self: boolean;
+}
+
+/** Pods known to this pod's registry, plus configured peers that never answered. */
+function podRows(selfId: string | undefined, pods: PodNode[], peers: MeshPeerState[]): PodRow[] {
+  const rows: PodRow[] = pods.map((pod) => ({
+    key: pod.id, pod, self: pod.id === selfId,
+    peer: peers.find((peer) => peer.podId === pod.id) ?? peers.find((peer) => peer.baseUrl === pod.baseUrl),
+  }));
+  for (const peer of peers) {
+    if (!rows.some((row) => row.peer === peer)) rows.push({ key: peer.baseUrl, peer, self: false });
+  }
+  return rows.sort((a, b) => Number(b.self) - Number(a.self));
+}
+
+function JoinCodeModal({ info, close }: { info: JoinInfo; close: () => void }) {
+  return <Modal title="Join code" description="Clipboard access was blocked. Copy this code and paste it into Add pod on the other pod." onClose={close} width={500}>
+    <div className="flex flex-col gap-3">
+      <textarea className="field min-h-[84px] font-mono text-xs break-all" readOnly value={info.joinCode} onFocus={(e) => e.currentTarget.select()} autoFocus />
+      <p className="text-xs text-fg-3">Advertises <span className="font-mono text-fg-2">{info.advertiseUrl}</span></p>
+      {info.warning && <p className="text-xs text-warn">{info.warning}</p>}
+    </div>
+  </Modal>;
+}
+
+function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSystemOutput<"browser.status">; browserLoaded: boolean }) {
+  const { session, pods: storePods, callSystem, refreshLive, notify } = useHelmStore();
+  const [mesh, setMesh] = useState<{ session: number; status: MeshStatus }>();
+  const [adding, setAdding] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [manualCode, setManualCode] = useState<JoinInfo>();
+  const [busyRow, setBusyRow] = useState<string>();
+  const [confirming, setConfirming] = useState<string>();
+  const copy = useAction();
+  const status = mesh?.session === session ? mesh.status : undefined;
+
+  const loadMesh = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const next = await callSystem("mesh.status", {}, signal);
+      if (!signal?.aborted) setMesh({ session, status: next });
+    } catch { /* older pods without mesh.status: fall back to the store's pods */ }
+  }, [callSystem, session]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadMesh(controller.signal);
+    const timer = setInterval(() => void loadMesh(controller.signal), 10_000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [loadMesh]);
+
+  const rows = podRows(status?.podId, status?.pods ?? storePods, status?.peers ?? []);
+
+  async function copyJoinCode() {
+    const info = await callSystem("mesh.join_info", {});
+    try {
+      await navigator.clipboard.writeText(info.joinCode);
+    } catch {
+      setManualCode(info);
+      return;
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+    notify(info.warning ? `Join code copied. ${info.warning}` : `Join code copied · advertises ${info.advertiseUrl}`);
+  }
+
+  async function syncRow(row: PodRow) {
+    setBusyRow(row.key);
+    try {
+      const { results } = await callSystem("mesh.sync", {});
+      const result = row.peer ? results[row.peer.baseUrl] : undefined;
+      if (result && "error" in result) notify(`Sync with ${row.pod?.name ?? row.peer?.baseUrl} failed: ${result.error}`);
+      else notify(result ? `Synced ${row.pod?.name ?? "pod"} · pulled ${result.pulled}, pushed ${result.pushed} ops` : "Mesh synced");
+      await Promise.all([loadMesh(), refreshLive()]);
+    } catch (error) {
+      notify(errorText(error));
+    } finally {
+      setBusyRow(undefined);
+    }
+  }
+
+  async function removeRow(row: PodRow) {
+    const name = row.pod?.name ?? row.peer?.baseUrl ?? "this pod";
+    setConfirming(undefined);
+    setBusyRow(row.key);
+    try {
+      await callSystem("mesh.remove_peer", row.pod ? { podId: row.pod.id, ...(row.peer ? { url: row.peer.baseUrl } : {}) } : { url: row.peer!.baseUrl });
+      notify(`Removed ${name}`);
+      await Promise.all([loadMesh(), refreshLive()]);
+    } catch (error) {
+      notify(errorText(error));
+    } finally {
+      setBusyRow(undefined);
+    }
+  }
+
+  return <Panel title="Pods & browser routing" icon={Server} actions={<>
+    {status && <span className="mr-1 hidden font-mono text-2xs text-fg-3 md:inline" title="This pod's advertised URL">{hostOf(status.advertiseUrl)}</span>}
+    <button className="btn h-7 px-2.5 text-xs" disabled={copy.busy} onClick={() => void copy.run(copyJoinCode)} title="Copy this pod's join code for another pod">
+      {copied ? <Check size={12} className="text-ok" /> : copy.busy ? <Spinner size={12} /> : <Copy size={12} />}{copied ? "Copied" : "Copy join code"}</button>
+    <button className="btn btn-primary h-7 px-2.5 text-xs" onClick={() => setAdding(true)}><Plus size={12} strokeWidth={2.2} /> Add pod</button>
+  </>}>
+    <div className="grid grid-cols-1 divide-y divide-line lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+      <div className="flex flex-col">{rows.map((row) => {
+        const { pod, peer } = row;
+        const unreachable = !pod && !!peer;
+        const tone: Tone = unreachable ? (peer.lastError ? "bad" : "quiet") : podTone(pod?.status);
+        const statusText = unreachable ? (peer.lastError ? "Unreachable" : "Connecting") : pod?.status === "online" ? "Online" : pod?.status === "degraded" ? "Degraded" : "Offline";
+        const address = pod?.tailscaleIp ? `tailscale ${pod.tailscaleIp}` : hostOf(peer?.baseUrl ?? pod?.baseUrl ?? "");
+        const busy = busyRow === row.key;
+        return <div key={row.key} className="group flex items-center gap-3 border-b border-line px-4 py-3 last:border-0">
+          <span className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
+            {pod?.tailscaleIp || (peer && !row.self) ? <Globe size={14} /> : <Laptop size={14} />}
+            <Dot tone={tone} pulse={tone === "ok"} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-surface" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="flex items-center gap-1.5 text-sm font-medium">
+              <span className="truncate">{pod?.name ?? peer?.podName ?? hostOf(peer?.baseUrl ?? "")}</span>
+              {row.self && <span className="text-2xs font-normal text-fg-3">This pod</span>}
+              {pod?.isAnchor && <Pill title="Holds the anchor lease (runs cron and connectors)">Anchor</Pill>}
+              {pod?.capabilities.browsers.map((browser) => <Pill key={browser} tone="info">{browserLabel[browser]}</Pill>)}
+            </p>
+            <p className="truncate font-mono text-2xs text-fg-3" title={peer?.lastError ?? peer?.baseUrl ?? pod?.baseUrl}>
+              {address}{pod ? ` · ${pod.capabilities.os}/${pod.capabilities.arch}` : ""}
+              {peer?.source === "heartbeat" ? " · joined you" : ""}
+              {peer?.lastError && peer.failures > 0 ? ` · ${peer.lastError}` : ""}
+            </p>
+          </div>
+          <span className={cx("shrink-0 text-xs", tone === "ok" ? "text-ok" : tone === "bad" ? "text-bad" : tone === "warn" ? "text-warn" : "text-fg-3")}>{statusText}</span>
+          {!row.self && <span className="flex shrink-0 items-center gap-0.5">
+            {peer && <button className="icon-btn size-7" title="Sync now" aria-label={`Sync with ${pod?.name ?? peer.baseUrl}`} disabled={!!busyRow} onClick={() => void syncRow(row)}>
+              {busy ? <Spinner size={12} /> : <RefreshCw size={13} />}</button>}
+            {confirming === row.key
+              ? <button className="btn btn-danger h-7 px-2 text-xs" autoFocus disabled={!!busyRow} onBlur={() => setConfirming(undefined)}
+                  title="Stops syncing with this pod until you add it again" onClick={() => void removeRow(row)}>Remove?</button>
+              : <button className="icon-btn size-7 opacity-50 group-hover:opacity-100 hover:text-bad" title="Remove pod" aria-label={`Remove ${pod?.name ?? peer?.baseUrl}`}
+                  disabled={!!busyRow} onClick={() => setConfirming(row.key)}><X size={13} /></button>}
+          </span>}
+        </div>;
+      })}
+        {rows.length <= 1 && <div className="flex flex-col items-start gap-2 px-4 py-4">
+          <p className="text-sm text-fg-2">Running solo.</p>
+          <p className="text-xs text-fg-3">Add another pod (a laptop, a server on Tailscale) to share tasks, agents and memory, and to fail browser work over to its Chrome.</p>
+          <button className="btn mt-1 h-7 px-2.5 text-xs" onClick={() => setAdding(true)}><Plus size={12} /> Add pod</button>
+        </div>}
+      </div>
+      <div className="flex flex-col gap-3 p-4">
+        {browserStatus ? <>
+          <div className="flex items-center gap-3"><Chrome size={15} className="text-fg-3" /><span className="flex-1 text-sm">Chrome extension</span>
+            <Pill tone={browserStatus.chrome.connected ? "ok" : "quiet"}>{browserStatus.chrome.connected ? `Connected · ${browserStatus.chrome.delegatedTabs} delegated` : "Not connected"}</Pill></div>
+          <div className="flex items-center gap-3"><Cpu size={15} className="text-fg-3" /><span className="flex-1 text-sm">Managed Playwright</span>
+            <Pill tone={browserStatus.managed.running ? "ok" : browserStatus.managed.available ? "info" : "quiet"}>{browserStatus.managed.running ? "Running" : browserStatus.managed.available ? "Available" : "Unavailable"}</Pill></div>
+          {browserStatus.peers.length > 0 && <div className="flex items-center gap-3"><Globe size={15} className="text-fg-3" /><span className="flex-1 text-sm">Peer browsers</span>
+            <span className="text-xs text-fg-3 tnum">{browserStatus.peers.length} pods</span></div>}
+          {browserStatus.tabs.length > 0 && <div className="flex flex-col gap-1 rounded-lg border border-line bg-field p-2">{browserStatus.tabs.slice(0, 5).map((tab) =>
+            <p key={`${tab.sessionId}-${tab.url}`} className="flex items-center gap-2 truncate text-xs text-fg-2"><span className={cx("size-1.5 shrink-0 rounded-full", tab.paused ? "bg-warn" : "bg-ok")} />
+              <span className="truncate">{tab.title || tab.url}</span>{tab.paused && <span className="text-fg-3">· human takeover</span>}</p>)}</div>}
+        </> : browserLoaded ? <p className="text-sm text-fg-3">Browser status unavailable on this pod.</p> : <div className="grid h-16 place-items-center"><Spinner /></div>}
+      </div>
+    </div>
+    {adding && <AddPodModal close={() => setAdding(false)} onPaired={(result) => {
+      notify(`Paired with ${result.podName ?? result.peerUrl} · pulled ${result.syncedOps.pulled}, pushed ${result.syncedOps.pushed} ops${result.meshTokenChanged ? " · joined its mesh" : ""}`);
+      void Promise.all([loadMesh(), refreshLive()]);
+    }} />}
+    {manualCode && <JoinCodeModal info={manualCode} close={() => setManualCode(undefined)} />}
+  </Panel>;
+}
+
 export function SystemView({ openSettings }: { openSettings: () => void }) {
-  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, origin } = useHelmStore();
+  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline } = useHelmStore();
   const [browser, setBrowser] = useState<{ session: number; status?: DaemonSystemOutput<"browser.status"> }>();
   const action = useAction();
   useEffect(() => {
@@ -94,30 +273,7 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
           </Panel>
         </div>
 
-        <Panel title="Pods & browser routing" icon={Server} actions={<span className="font-mono text-2xs text-fg-3">{origin.replace(/^https?:\/\//, "")}</span>}>
-          <div className="grid grid-cols-1 divide-y divide-line lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-            <div className="flex flex-col">{pods.map((pod) => <div key={pod.id} className="flex items-center gap-3 border-b border-line px-4 py-3 last:border-0">
-              <span className="grid size-8 place-items-center rounded-lg border border-line bg-field text-fg-2">{pod.tailscaleIp ? <Globe size={14} /> : <Laptop size={14} />}</span>
-              <div className="min-w-0 flex-1"><p className="flex items-center gap-2 text-sm font-medium">{pod.name}{pod.isAnchor && <Pill>Anchor</Pill>}</p>
-                <p className="truncate font-mono text-2xs text-fg-3">{pod.tailscaleIp ? `tailscale ${pod.tailscaleIp}` : new URL(pod.baseUrl).host} · {pod.capabilities.os}/{pod.capabilities.arch}</p></div>
-              <Pill tone={pod.status === "online" ? "ok" : pod.status === "degraded" ? "warn" : "quiet"}>{textLabel(pod.status)}</Pill>
-            </div>)}
-              {!pods.length && <EmptyState compact icon={Server} title="No pods reported" />}</div>
-            <div className="flex flex-col gap-3 p-4">
-              {browserStatus ? <>
-                <div className="flex items-center gap-3"><Chrome size={15} className="text-fg-3" /><span className="flex-1 text-sm">Chrome extension</span>
-                  <Pill tone={browserStatus.chrome.connected ? "ok" : "quiet"}>{browserStatus.chrome.connected ? `Connected · ${browserStatus.chrome.delegatedTabs} delegated` : "Not connected"}</Pill></div>
-                <div className="flex items-center gap-3"><Cpu size={15} className="text-fg-3" /><span className="flex-1 text-sm">Managed Playwright</span>
-                  <Pill tone={browserStatus.managed.running ? "ok" : browserStatus.managed.available ? "info" : "quiet"}>{browserStatus.managed.running ? "Running" : browserStatus.managed.available ? "Available" : "Unavailable"}</Pill></div>
-                {browserStatus.peers.length > 0 && <div className="flex items-center gap-3"><Globe size={15} className="text-fg-3" /><span className="flex-1 text-sm">Peer browsers</span>
-                  <span className="text-xs text-fg-3 tnum">{browserStatus.peers.length} pods</span></div>}
-                {browserStatus.tabs.length > 0 && <div className="flex flex-col gap-1 rounded-lg border border-line bg-field p-2">{browserStatus.tabs.slice(0, 5).map((tab) =>
-                  <p key={`${tab.sessionId}-${tab.url}`} className="flex items-center gap-2 truncate text-xs text-fg-2"><span className={cx("size-1.5 shrink-0 rounded-full", tab.paused ? "bg-warn" : "bg-ok")} />
-                    <span className="truncate">{tab.title || tab.url}</span>{tab.paused && <span className="text-fg-3">· human takeover</span>}</p>)}</div>}
-              </> : browser?.session === session ? <p className="text-sm text-fg-3">Browser status unavailable on this pod.</p> : <div className="grid h-16 place-items-center"><Spinner /></div>}
-            </div>
-          </div>
-        </Panel>
+        <PodsPanel browserStatus={browserStatus} browserLoaded={browser?.session === session} />
 
         <SystemIntegrations key={session} />
       </div>

@@ -86,6 +86,22 @@ const ImportReport = z.object({
   maxKey: z.string().optional(),
 });
 
+export const MeshPeerState = z.object({
+  baseUrl: z.string(),
+  podId: z.string().optional(),
+  podName: z.string().optional(),
+  lastOkAt: z.string().optional(),
+  lastError: z.string().optional(),
+  failures: z.number().int(),
+  /** config: HELM_PEERS / --peers · manual: added from the UI / `helmd join` · heartbeat: learned from a peer · tailscale: discovered. */
+  source: z.enum(["config", "manual", "heartbeat", "tailscale"]),
+});
+export type MeshPeerState = z.infer<typeof MeshPeerState>;
+export const MeshSyncStats = z.object({ pulled: z.number().int(), pushed: z.number().int() });
+export type MeshSyncStats = z.infer<typeof MeshSyncStats>;
+
+const optionalText = z.string().trim().min(1).optional();
+
 /** Owner-facing system operations backed by the daemon runtime. */
 export const DaemonSystemMethods = {
   "browser.status": method(Empty, z.object({
@@ -120,6 +136,49 @@ export const DaemonSystemMethods = {
     z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
   "learner.run": method(z.object({ since: z.string().optional() }).default({}),
     z.object({ proposals: z.array(BoundaryProposal) }), "Run the boundary learner now."),
+  "mesh.status": method(Empty, z.object({
+    podId: PodId,
+    podName: z.string(),
+    advertiseUrl: z.string(),
+    mode: z.enum(["standalone", "mesh"]),
+    anchorPodId: z.string().optional(),
+    isAnchor: z.boolean(),
+    peers: z.array(MeshPeerState),
+    pods: z.array(PodNode),
+  }), "Mesh mode, peers, anchor."),
+  "mesh.sync": method(Empty, z.object({
+    results: z.record(z.string(), z.union([MeshSyncStats, z.object({ error: z.string() })])),
+  }), "Sync with all peers now."),
+  "mesh.join_info": method(Empty, z.object({
+    podId: PodId,
+    podName: z.string(),
+    advertiseUrl: z.string(),
+    /** False when the advertised URL is loopback-only, so other machines cannot reach it. */
+    reachable: z.boolean(),
+    warning: z.string().optional(),
+    meshToken: z.string(),
+    joinCode: z.string(),
+    peers: z.array(MeshPeerState),
+  }), "This pod's join code (`helm-mesh:...`) and advertised URL, for pairing another pod."),
+  "mesh.add_peer": method(
+    z.object({ joinCode: optionalText, url: optionalText, meshToken: optionalText })
+      .refine((p) => !!(p.joinCode || p.url), { message: "Provide a join code or a pod URL." }),
+    z.object({
+      ok: z.literal(true),
+      peerUrl: z.string(),
+      podId: z.string().optional(),
+      podName: z.string().optional(),
+      meshTokenChanged: z.boolean(),
+      syncedOps: MeshSyncStats,
+      pods: z.array(PodNode),
+    }),
+    "Pair with a pod live: adopt its mesh token, heartbeat, sync both ways, and remember it across restarts.",
+  ),
+  "mesh.remove_peer": method(
+    z.object({ url: optionalText, podId: optionalText }).refine((p) => !!(p.url || p.podId), { message: "Provide a peer url or podId." }),
+    z.object({ ok: z.literal(true), removed: z.array(z.string()), peers: z.array(MeshPeerState), pods: z.array(PodNode) }),
+    "Forget a peer pod (live and persisted).",
+  ),
 };
 export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;
 export type DaemonSystemInput<M extends DaemonSystemMethod> = z.input<(typeof DaemonSystemMethods)[M]["input"]>;

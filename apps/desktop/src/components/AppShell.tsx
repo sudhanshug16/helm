@@ -2,11 +2,12 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  Boxes, Brain, Inbox, LayoutGrid, Minus, Monitor, Moon, MoonStar, Search, Settings2, Square, Sun, X, type LucideIcon,
+  Boxes, Brain, Check, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Plus, Search, Settings2, Square, Sun, X, type LucideIcon,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isQuietTime } from "@helm/protocol";
+import { DEFAULT_DAEMON, normalizeDaemonUrl, readPodBookmarks, removePodBookmark, savePodBookmark, type PodBookmark } from "../lib/helm-client";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
@@ -75,6 +76,28 @@ function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: 
   const [url, setUrl] = useState(origin);
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
+  const [bookmarks, setBookmarks] = useState<PodBookmark[]>(readPodBookmarks);
+  const bookmarked = new Set(bookmarks.map((item) => item.origin));
+  // Mesh pods this pod knows about make one-click candidates (they still need their own pairing token).
+  const meshPods = pods.flatMap((item) => {
+    try {
+      const target = normalizeDaemonUrl(item.baseUrl);
+      return bookmarked.has(target) ? [] : [{ origin: target, name: item.name }];
+    } catch { return []; }
+  });
+
+  function switchTo(target: string, name?: string) {
+    setError("");
+    try {
+      const normalized = normalizeDaemonUrl(target);
+      connect(normalized, token.trim() || undefined);
+      setBookmarks(savePodBookmark(normalized, name ?? (normalized === origin ? pod?.name : undefined)));
+      close();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
   return <Modal title="Settings" description="Pod connection and appearance." onClose={close} width={480}>
     <div className="flex flex-col gap-5">
       <section className="flex flex-col gap-3">
@@ -85,17 +108,38 @@ function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: 
             <p className="truncate font-mono text-2xs text-fg-3">{origin}{hasToken ? " · token" : ""}</p></div>
           <span className="text-xs text-fg-3">{streamOnline ? "Live" : "Reconnecting"}</span>
         </div>
-        <form className="flex flex-col gap-2.5" onSubmit={(event) => {
-          event.preventDefault();
-          try { connect(url, token.trim() || undefined); close(); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-        }}>
-          <label className="label">Pod address<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} /></label>
+        <div role="list" aria-label="Saved pods" className="flex flex-col overflow-hidden rounded-lg border border-line">
+          {[...bookmarks, ...meshPods.map((item) => ({ ...item, suggested: true }))].map((item) => {
+            const current = item.origin === origin;
+            const local = item.origin === DEFAULT_DAEMON;
+            const suggested = "suggested" in item;
+            return <div role="listitem" key={item.origin} className="group flex items-center gap-2.5 border-b border-line px-3 py-2 last:border-0 hover:bg-hover">
+              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line bg-surface text-fg-3">{local ? <Laptop size={12} /> : <Globe size={12} />}</span>
+              <button type="button" className="min-w-0 flex-1 text-left" disabled={current} onClick={() => switchTo(item.origin, item.name)}
+                title={current ? "Connected" : `Switch to ${item.origin}`}>
+                <span className="block truncate text-sm text-fg">{item.name ?? item.origin.replace(/^https?:\/\//, "")}
+                  {suggested && <span className="ml-1.5 text-2xs text-fg-3">mesh pod</span>}</span>
+                <span className="block truncate font-mono text-2xs text-fg-3">{item.origin}</span>
+              </button>
+              {current ? <Check size={13} className="shrink-0 text-ok" aria-label="Connected" />
+                : <span className="text-2xs text-fg-3 opacity-0 group-hover:opacity-100">Switch</span>}
+              {!local && !suggested && <button type="button" className="icon-btn size-6 opacity-0 group-hover:opacity-100" aria-label={`Forget ${item.origin}`}
+                title="Forget this pod" onClick={() => setBookmarks(removePodBookmark(item.origin))}><X size={12} /></button>}
+              {suggested && <button type="button" className="icon-btn size-6 opacity-0 group-hover:opacity-100" aria-label={`Save ${item.origin}`}
+                title="Save to the list" onClick={() => setBookmarks(savePodBookmark(item.origin, item.name))}><Plus size={12} /></button>}
+            </div>;
+          })}
+        </div>
+        <form className="flex flex-col gap-2.5" onSubmit={(event) => { event.preventDefault(); switchTo(url); }}>
+          <label className="label">Pod address<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
+            placeholder={DEFAULT_DAEMON} /></label>
           <label className="label">Pairing token<input className="field font-mono text-sm" type="password" value={token} autoComplete="off"
-            onChange={(e) => setToken(e.target.value)} placeholder="Only for remote pods" /></label>
+            onChange={(e) => setToken(e.target.value)} placeholder="Only for remote pods · used when you switch" /></label>
           {error && <p role="alert" className="text-xs text-bad">{error}</p>}
           <div className="flex items-center gap-2 pt-1">
             <button type="button" className="btn btn-ghost text-fg-3" onClick={() => { disconnect(); close(); }}>Disconnect</button>
-            <button className="btn btn-primary ml-auto">Switch pod</button>
+            {origin !== DEFAULT_DAEMON && <button type="button" className="btn btn-ghost ml-auto" onClick={() => switchTo(DEFAULT_DAEMON)}>Local pod</button>}
+            <button className={cx("btn btn-primary", origin === DEFAULT_DAEMON && "ml-auto")}>Switch & save</button>
           </div>
         </form>
       </section>

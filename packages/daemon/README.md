@@ -42,7 +42,7 @@ How an ACP run works (`src/acp`):
 |---|---|
 | `HELM_PORT` / `HELM_HOST` | `4242` / `127.0.0.1` |
 | `HELM_DATA_DIR` / `HELM_DB_PATH` | `~/.helm` / `<data>/helm.db` |
-| `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens generated and stored in `<data>/credentials.json` (mode 0600). Set the same `HELM_MESH_TOKEN` on every member of a mesh. |
+| `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens generated and stored in `<data>/credentials.json` (mode 0600). Pods share a mesh token; pairing (below) adopts it live, so you rarely set `HELM_MESH_TOKEN` by hand. |
 | `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no explicit peers. Tailscale discovery considers peers tagged `tag:helm` when the CLI exists. |
 | `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
 | `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
@@ -78,7 +78,7 @@ Daemon RPC methods:
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `mcp.tools.list`, `mcp.tools.call`, `cli.list`, `cli.register`, `cli.run`
 - Import and learning: `importer.helm_v1`, `learner.run`
 - Android: `android.commands.enqueue`, `android.commands.list`
-- Mesh: `mesh.status`, `mesh.sync`, `mesh.peers.add`
+- Mesh: `mesh.status`, `mesh.sync`, `mesh.join_info`, `mesh.add_peer`, `mesh.remove_peer` (`mesh.peers.add` kept for older clients)
 - Cron: `cron.jobs.list`, `cron.jobs.upsert`, `cron.jobs.remove`, `cron.tick`
 - Secrets: `secrets.set`, `secrets.list`
 
@@ -94,6 +94,9 @@ Daemon RPC methods:
 
   It also includes a `MockLlmProvider` for tests.
 - **Mesh** (`src/mesh`). In standalone mode a pod needs nothing else. In mesh mode, pods heartbeat each other, pull and push HLC op-logs, and elect the lowest online pod id as anchor. That pod holds a fenced lease, and when it goes offline the next pod takes over.
+  - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. Desktop: System → Pods → Copy join code / Add pod. CLI: `helmd join <helm-mesh:...|url> [--token T]` (uses the running local helmd, else writes the files below for the next start).
+  - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
+  - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod listening beyond loopback (`--host 0.0.0.0`) advertises `http://<tailscale ip -4>:<port>` when Tailscale is up. A loopback-only pod still pairs outward, but its join code is flagged unreachable.
 - **Browser** (`src/browser`) supports three modes: `user-chrome` uses the extension hub, `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over.
 
 ## Client contract notes

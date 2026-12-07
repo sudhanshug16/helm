@@ -2,6 +2,10 @@ import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, t
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
+  encodeMeshJoinCode,
+  normalizePodUrl,
+  parseMeshJoinCode,
+  type PodNode,
   HelmClientFrame,
   PROTOCOL_VERSION,
   type HelmServerFrame,
@@ -22,7 +26,7 @@ import { authenticateMesh, authenticateOwner, isAllowedOrigin } from "./auth";
 import { ExtensionHub, type HubSocket } from "./browser/extension-hub";
 import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
-import { HELMD_VERSION, resolveConfig, type DaemonConfig, type DaemonConfigInput } from "./config";
+import { HELMD_VERSION, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { EventBus } from "./events/bus";
 import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
@@ -30,7 +34,8 @@ import { SlackConnector } from "./events/connectors/slack";
 import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
-import { HeartbeatBody, SIGNATURE_HEADER, signBody, SyncManager, verifyBody } from "./mesh/sync-manager";
+import { MeshPeerStore } from "./mesh/peer-store";
+import { detectTailscaleIpv4, HeartbeatBody, isLoopbackUrl, MeshPeerError, SIGNATURE_HEADER, signBody, SyncManager, verifyBody } from "./mesh/sync-manager";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { SecretStore } from "./secrets";
 import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
@@ -86,6 +91,7 @@ export class HelmDaemon {
   readonly github: GithubConnector;
   readonly cron: CronScheduler;
   readonly mesh: SyncManager;
+  readonly meshPeers: MeshPeerStore;
   readonly extHub: ExtensionHub;
   readonly playwright: PlaywrightPod;
   readonly browser: BrowserRouter;
@@ -103,6 +109,11 @@ export class HelmDaemon {
   private readonly androidConnectorId: string;
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
+  /** `http://<tailscale-ip>:<port>` detected at startup when no advertise URL is configured. */
+  private detectedAdvertiseUrl?: string;
+  private tailscaleIp?: string;
+  /** Serializes live mesh pairing changes (token adoption is all-or-nothing). */
+  private pairing: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly opts: HelmDaemonOptions = {}) {
     this.config = resolveConfig(opts.config, opts.env ?? process.env);
@@ -141,13 +152,25 @@ export class HelmDaemon {
       peers: () => this.mesh,
       logger: this.logger,
     });
+    this.meshPeers = MeshPeerStore.forDataDir(this.config.dataDir);
     this.mesh = new SyncManager({
       core: this.core,
-      selfUrl: () => this.url,
+      selfUrl: () => this.advertisedUrl,
       podName: this.config.podName,
       version: HELMD_VERSION,
-      meshToken: this.config.meshToken,
-      peers: this.config.peers,
+      meshToken: () => this.config.meshToken,
+      peers: [
+        ...this.config.peers.map((url) => ({ url, source: "config" as const })),
+        ...this.meshPeers.peers().map((p) => ({ url: p.url, source: p.source, podId: p.podId, podName: p.podName })),
+      ],
+      onPeerLearned: (peer) => {
+        try {
+          this.meshPeers.upsert({ url: peer.url, source: "heartbeat", podId: peer.podId, podName: peer.podName });
+        } catch (e) {
+          this.logger.warn("could not persist learned mesh peer", { peer: peer.url, error: errorMessage(e) });
+        }
+      },
+      isForgotten: (url, podId) => this.meshPeers.isForgotten(url, podId),
       tailscale: this.config.tailscale,
       port: this.config.port,
       intervalMs: this.config.syncIntervalMs,
@@ -234,6 +257,134 @@ export class HelmDaemon {
     return this.server?.port ?? this.config.port;
   }
 
+  /** URL other pods should use for this pod: explicit advertise URL, else detected Tailscale URL, else the local URL. */
+  get advertisedUrl(): string {
+    return this.config.advertiseUrl?.replace(/\/$/, "") ?? this.detectedAdvertiseUrl ?? this.url;
+  }
+
+  /** Detect the Tailscale IPv4 so join codes carry a reachable URL (only when listening beyond loopback). */
+  private async detectAdvertiseUrl(): Promise<void> {
+    if (this.config.advertiseUrl || !this.config.tailscale) return;
+    const ip = await detectTailscaleIpv4();
+    if (!ip) return;
+    this.tailscaleIp = ip;
+    const host = this.config.host;
+    if (host === "0.0.0.0" || host === "::" || host === ip) {
+      this.detectedAdvertiseUrl = `http://${ip}:${this.port}`;
+      this.logger.info("advertising Tailscale URL", { url: this.detectedAdvertiseUrl });
+    }
+  }
+
+  /* ================================ mesh pairing ============================ */
+
+  /** `mesh.join_info`: everything another pod needs to join this pod's mesh. */
+  meshJoinInfo() {
+    const advertiseUrl = this.advertisedUrl;
+    const reachable = !isLoopbackUrl(advertiseUrl);
+    const warning = reachable
+      ? undefined
+      : this.tailscaleIp
+        ? `helmd listens on ${this.config.host} only. Restart it with --host 0.0.0.0 (or HELM_HOST=${this.tailscaleIp}) so other pods can reach http://${this.tailscaleIp}:${this.port}.`
+        : `This pod advertises ${advertiseUrl}, which other machines cannot reach. Start helmd with --host 0.0.0.0 and set HELM_ADVERTISE_URL (or run Tailscale).`;
+    return {
+      podId: this.core.podId,
+      podName: this.config.podName,
+      advertiseUrl,
+      reachable,
+      ...(warning ? { warning } : {}),
+      meshToken: this.config.meshToken,
+      joinCode: encodeMeshJoinCode({ url: advertiseUrl, meshToken: this.config.meshToken, podName: this.config.podName }),
+      peers: this.mesh.peerStates(),
+    };
+  }
+
+  /**
+   * `mesh.add_peer`: pair with another pod without restarting. Adopts the
+   * peer's mesh token when it differs, heartbeats + syncs both ways, and only
+   * then persists the peer (mesh-peers.json) and token (credentials.json).
+   * Any failure rolls the token and peer list back.
+   */
+  addMeshPeer(input: { joinCode?: string; url?: string; meshToken?: string }) {
+    const run = this.pairing.then(() => this.addMeshPeerNow(input));
+    this.pairing = run.catch(() => undefined);
+    return run;
+  }
+
+  private async addMeshPeerNow(input: { joinCode?: string; url?: string; meshToken?: string }) {
+    let join: ReturnType<typeof parseMeshJoinCode> | undefined;
+    try {
+      join = input.joinCode ? parseMeshJoinCode(input.joinCode) : undefined;
+    } catch (e) {
+      throw new MeshPeerError(errorMessage(e), "protocol");
+    }
+    const rawUrl = input.url ?? join?.url;
+    if (!rawUrl) throw new MeshPeerError("Provide a join code or a pod URL.", "protocol");
+    let peerUrl: string;
+    try {
+      peerUrl = normalizePodUrl(rawUrl);
+    } catch (e) {
+      throw new MeshPeerError(errorMessage(e), "protocol");
+    }
+    if (peerUrl === this.advertisedUrl || peerUrl === this.url) throw new MeshPeerError(`${peerUrl} is this pod. Pair with a different pod.`, "self");
+    const token = input.meshToken ?? join?.meshToken;
+    if (token !== undefined && token.length < 8) throw new MeshPeerError("That mesh token is too short.", "protocol");
+
+    const previousToken = this.config.meshToken;
+    const meshTokenChanged = !!token && token !== previousToken;
+    const hadPeer = this.mesh.hasPeer(peerUrl);
+    if (meshTokenChanged) this.config.meshToken = token;
+    this.mesh.addPeer(peerUrl, "manual");
+    let stats: Awaited<ReturnType<SyncManager["syncPeerNow"]>>;
+    try {
+      stats = await this.mesh.syncPeerNow(peerUrl);
+    } catch (e) {
+      if (meshTokenChanged) this.config.meshToken = previousToken;
+      if (!hadPeer) this.mesh.removePeer(peerUrl);
+      throw e instanceof MeshPeerError ? e : new MeshPeerError(errorMessage(e), "protocol");
+    }
+    if (meshTokenChanged) {
+      storeMeshToken(this.config.dataDir, this.config.meshToken);
+      if (this.config.meshTokenPinned) {
+        this.logger.warn("joined a mesh with a new token, but HELM_MESH_TOKEN pins the old one at startup; update it to keep this pairing after a restart");
+      }
+      this.logger.info("adopted mesh token from joined pod", { peer: peerUrl });
+    }
+    this.meshPeers.upsert({ url: peerUrl, source: "manual", podId: stats.podId, podName: stats.podName });
+    this.logger.info("mesh peer added", { peer: peerUrl, podId: stats.podId, pulled: stats.pulled, pushed: stats.pushed });
+    return {
+      ok: true as const,
+      peerUrl,
+      ...(stats.podId ? { podId: stats.podId } : {}),
+      ...(stats.podName ? { podName: stats.podName } : {}),
+      meshTokenChanged,
+      syncedOps: { pulled: stats.pulled, pushed: stats.pushed },
+      pods: this.core.listPods().pods,
+    };
+  }
+
+  /** `mesh.remove_peer`: forget a peer live and on disk (heartbeats from it no longer re-add it). */
+  removeMeshPeer(input: { url?: string; podId?: string }) {
+    let url: string | undefined;
+    if (input.url) {
+      try {
+        url = normalizePodUrl(input.url);
+      } catch {
+        url = input.url.replace(/\/$/, "");
+      }
+    }
+    const podId = input.podId ?? (url ? this.mesh.peerStates().find((p) => p.baseUrl === url)?.podId : undefined);
+    if (podId === this.core.podId) throw new MeshPeerError("You can't remove this pod from itself.", "self");
+    const removed = new Set([...this.mesh.removePeers({ url, podId }), ...this.meshPeers.remove({ url, podId })]);
+    const pod: PodNode | undefined = podId ? this.core.listPods().pods.find((p) => p.id === podId) : undefined;
+    if (pod) {
+      this.core.unregisterPod(pod.id);
+      removed.add(pod.baseUrl);
+    }
+    if (!removed.size) throw new MeshPeerError(`No peer matches ${url ?? podId}.`, "protocol");
+    this.mesh.electAnchor();
+    return { ok: true as const, removed: [...removed], peers: this.mesh.peerStates(), pods: this.core.listPods().pods };
+  }
+
   /** ACP harnesses detected on this pod (cached for a minute; `refresh` re-probes). */
   discoverAcp(refresh = false): Promise<AcpAgentInfo[]> {
     if (refresh || !this.acpCache || Date.now() - this.acpCache.at > 60_000) {
@@ -272,7 +423,7 @@ export class HelmDaemon {
       },
     });
     this.runtime.start();
-    await this.playwright.detect();
+    await Promise.all([this.playwright.detect(), this.detectAdvertiseUrl()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
     if (this.opts.background !== false) {
@@ -281,7 +432,7 @@ export class HelmDaemon {
       if (this.slack.configured.socketMode) void this.slack.startSocketMode();
     }
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
-    this.logger.info("helmd listening", { url: this.url, podId: this.core.podId, mode: this.mesh.mode });
+    this.logger.info("helmd listening", { url: this.url, advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode });
     return this;
   }
 
@@ -436,6 +587,7 @@ export class HelmDaemon {
         ...base,
         name: cfg.podName,
         url: this.url,
+        advertiseUrl: this.advertisedUrl,
         mode: this.mesh.mode,
         anchorPodId: this.mesh.anchorPodId(),
         activeRuns: active.length,
@@ -679,7 +831,7 @@ export class HelmDaemon {
       if (!r.ok) return r.res;
       const parsed = HeartbeatBody.safeParse(r.body);
       if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
-      return signedJson(c, this.mesh.acceptHeartbeat(parsed.data));
+      return signedJson(c, this.mesh.acceptHeartbeat(parsed.data, "heartbeat", { remoteIp: c.env?.ip }));
     });
     app.post("/api/mesh/browser/action", async (c) => {
       const r = await meshBody(c);

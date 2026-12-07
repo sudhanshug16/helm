@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { randomToken } from "./util/crypto";
 import type { LogLevel } from "./util/log";
 import pkg from "../package.json" with { type: "json" };
@@ -22,8 +22,10 @@ export interface DaemonConfig {
   ownerToken: string;
   /** Pairing token for the Chrome companion's `hello` frame. */
   chromeToken: string;
-  /** Shared secret for pod-to-pod mesh calls. */
+  /** Shared secret for pod-to-pod mesh calls (replaced live when this pod joins another mesh). */
   meshToken: string;
+  /** True when the mesh token came from `HELM_MESH_TOKEN` / an override, so credentials.json does not decide it at startup. */
+  meshTokenPinned: boolean;
   podName: string;
   /** Advertised base URL other pods use to reach this one. */
   advertiseUrl?: string;
@@ -54,7 +56,7 @@ export interface DaemonConfig {
   github: { webhookSecret?: string; reviewerLogin?: string };
 }
 
-export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github">> & {
+export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github" | "meshTokenPinned">> & {
   slack?: Partial<DaemonConfig["slack"]>;
   github?: Partial<DaemonConfig["github"]>;
 };
@@ -95,6 +97,26 @@ export function loadOrCreateCredentials(dataDir: string): StoredCredentials {
   return creds;
 }
 
+/** Write a JSON file readable only by the owner (0600), atomically via a temp file. */
+export function writePrivateJson(file: string, value: unknown): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    // best effort on platforms without POSIX modes
+  }
+  renameSync(tmp, file);
+}
+
+/** Replace the persisted mesh token in `<dataDir>/credentials.json` (0600), keeping the other tokens. */
+export function storeMeshToken(dataDir: string, meshToken: string): void {
+  const creds = loadOrCreateCredentials(dataDir);
+  if (creds.meshToken === meshToken) return;
+  writePrivateJson(join(dataDir, "credentials.json"), { ...creds, meshToken });
+}
+
 const bool = (v: string | undefined, fallback: boolean): boolean =>
   v === undefined || v === "" ? fallback : !/^(0|false|no|off)$/i.test(v);
 
@@ -119,6 +141,7 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
     ownerToken: ownerToken ?? stored.ownerToken,
     chromeToken: chromeToken ?? stored.chromeToken,
     meshToken: meshToken ?? stored.meshToken,
+    meshTokenPinned: !!meshToken,
     podName: input.podName ?? env.HELM_POD_NAME ?? hostname(),
     advertiseUrl: input.advertiseUrl ?? env.HELM_ADVERTISE_URL,
     peers: input.peers ?? list(env.HELM_PEERS),

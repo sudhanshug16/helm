@@ -37,6 +37,81 @@ export const PodNode = z.object({
 export type PodNode = z.infer<typeof PodNode>;
 
 /* ------------------------------------------------------------------------ */
+/* Mesh pairing                                                             */
+/* ------------------------------------------------------------------------ */
+
+export const DEFAULT_POD_PORT = 4242;
+
+/**
+ * Normalize a pod address to its origin: `100.75.158.99` → `http://100.75.158.99:4242`.
+ * Accepts bare hosts / host:port / IPv6 and http(s) URLs; rejects credentials,
+ * paths, query strings and other schemes.
+ */
+export function normalizePodUrl(value: string): string {
+  const entered = value.trim();
+  if (!entered) throw new Error("Enter a pod address such as http://100.75.158.99:4242.");
+  const hasScheme = entered.includes("://");
+  const bareIpv6 = !hasScheme && /^[a-f0-9:]+$/i.test(entered) && entered.indexOf(":") !== entered.lastIndexOf(":");
+  const address = bareIpv6 ? `[${entered}]` : entered;
+  const authority = address.replace(/\/$/, "");
+  const hasPort = authority.startsWith("[") ? authority.includes("]:") : authority.includes(":");
+  let url: URL;
+  try {
+    url = new URL(hasScheme ? address : `http://${address}`);
+  } catch {
+    throw new Error(`Not a valid pod address: ${entered}`);
+  }
+  if (!hasScheme && !hasPort) url.port = String(DEFAULT_POD_PORT);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Use a pod origin such as http://100.75.158.99:4242 (http or https, no path).");
+  }
+  return url.origin;
+}
+
+export const MESH_JOIN_PREFIX = "helm-mesh:";
+
+/** What a join code carries: where the inviting pod lives and the mesh's shared secret. */
+export const MeshJoinPayload = z.object({
+  url: z.string().min(1),
+  meshToken: z.string().min(8),
+  podName: z.string().optional(),
+});
+export type MeshJoinPayload = z.infer<typeof MeshJoinPayload>;
+
+function toBase64Url(text: string): string {
+  let binary = "";
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(value: string): string {
+  const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  const binary = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  return new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+}
+
+/** `helm-mesh:<base64url(JSON({ url, meshToken, podName }))>` — one line, safe to paste anywhere. */
+export function encodeMeshJoinCode(payload: MeshJoinPayload): string {
+  const p = MeshJoinPayload.parse(payload);
+  return `${MESH_JOIN_PREFIX}${toBase64Url(JSON.stringify({ url: normalizePodUrl(p.url), meshToken: p.meshToken, ...(p.podName ? { podName: p.podName } : {}) }))}`;
+}
+
+/** Parse a join code (whitespace tolerant). Throws a readable error on anything malformed. */
+export function parseMeshJoinCode(code: string): MeshJoinPayload {
+  const trimmed = code.replace(/\s+/g, "");
+  if (!trimmed.startsWith(MESH_JOIN_PREFIX)) throw new Error(`Join codes start with "${MESH_JOIN_PREFIX}".`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fromBase64Url(trimmed.slice(MESH_JOIN_PREFIX.length)));
+  } catch {
+    throw new Error("This join code is damaged. Copy it again from the other pod.");
+  }
+  const parsed = MeshJoinPayload.safeParse(raw);
+  if (!parsed.success) throw new Error("This join code is incomplete. Copy it again from the other pod.");
+  return { ...parsed.data, url: normalizePodUrl(parsed.data.url) };
+}
+
+/* ------------------------------------------------------------------------ */
 /* Hybrid logical clock + op log                                            */
 /* ------------------------------------------------------------------------ */
 

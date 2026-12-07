@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
+import { MeshPeerError } from "../mesh/sync-manager";
 
 interface DaemonMethod<I extends z.ZodType = z.ZodType> {
   input: I;
@@ -140,17 +141,23 @@ export const DaemonMethods = {
   })),
   "android.commands.list": m(Empty, "Android command queue.", (_p, d) => ({ commands: d.android.list() })),
 
-  "mesh.status": m(Empty, "Mesh mode, peers, anchor.", (_p, d) => ({
+  "mesh.status": system(DaemonSystemMethods["mesh.status"], (_p, d) => ({
     podId: d.core.podId,
+    podName: d.config.podName,
+    advertiseUrl: d.advertisedUrl,
     mode: d.mesh.mode,
     anchorPodId: d.mesh.anchorPodId(),
     isAnchor: d.mesh.isAnchor(),
     peers: d.mesh.peerStates(),
     pods: d.core.listPods().pods,
   })),
-  "mesh.sync": m(Empty, "Sync with all peers now.", async (_p, d) => ({ results: await d.mesh.syncNow() })),
-  "mesh.peers.add": m(z.object({ baseUrl: z.url() }), "Add a peer pod URL.", (p, d) => {
-    d.mesh.addPeer(p.baseUrl);
+  "mesh.sync": system(DaemonSystemMethods["mesh.sync"], async (_p, d) => ({ results: await d.mesh.syncNow() })),
+  "mesh.join_info": system(DaemonSystemMethods["mesh.join_info"], (_p, d) => d.meshJoinInfo()),
+  "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
+  "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
+  /** @deprecated use `mesh.add_peer` (kept for older clients). */
+  "mesh.peers.add": m(z.object({ baseUrl: z.url() }), "Add a peer pod URL (pairs live, like mesh.add_peer).", async (p, d) => {
+    await d.addMeshPeer({ url: p.baseUrl });
     return { peers: d.mesh.peerStates() };
   }),
 
@@ -189,6 +196,10 @@ export async function handleRpc(daemon: HelmDaemon, raw: unknown, ctx: RpcContex
     const result = await method.handler(params, daemon, ctx);
     return { id, ok: true, result: result ?? null };
   } catch (e) {
+    if (e instanceof MeshPeerError) {
+      const code = e.reason === "unreachable" ? "unavailable" : e.reason === "unauthorized" ? "forbidden" : "bad_request";
+      return { id, ok: false, error: { code, message: e.message, data: { reason: e.reason } } };
+    }
     if (e instanceof HelmError) return { id, ok: false, error: { code: e.code, message: e.message, ...(e.data !== undefined ? { data: e.data } : {}) } };
     if ((e as { name?: string })?.name === "ZodError") return { id, ok: false, error: { code: "bad_request", message: (e as Error).message } };
     const code = (e as { code?: string })?.code === "unavailable" ? "unavailable" : "internal";

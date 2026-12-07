@@ -35,6 +35,57 @@ export function readDaemonUrl(): string {
   }
 }
 
+const BOOKMARKS_KEY = "helm.daemon.bookmarks";
+
+/** A pod address the owner saved for quick switching (tokens are never stored). */
+export interface PodBookmark {
+  origin: string;
+  name?: string;
+}
+
+/** Saved pods, with the local pod (`http://127.0.0.1:4242`) always first. */
+export function readPodBookmarks(): PodBookmark[] {
+  let saved: PodBookmark[] = [];
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(BOOKMARKS_KEY) ?? "[]");
+    if (Array.isArray(raw)) {
+      saved = raw.flatMap((item) => {
+        if (!item || typeof item !== "object" || typeof (item as PodBookmark).origin !== "string") return [];
+        try {
+          const name = (item as PodBookmark).name;
+          return [{ origin: normalizeDaemonUrl((item as PodBookmark).origin), ...(typeof name === "string" && name ? { name } : {}) }];
+        } catch { return []; }
+      });
+    }
+  } catch { /* storage may be disabled or corrupt */ }
+  const local = saved.find((item) => item.origin === DEFAULT_DAEMON);
+  const rest = saved.filter((item, index) => item.origin !== DEFAULT_DAEMON && saved.findIndex((other) => other.origin === item.origin) === index);
+  return [{ origin: DEFAULT_DAEMON, name: local?.name ?? "Local pod" }, ...rest];
+}
+
+function writeBookmarks(items: PodBookmark[]) {
+  try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(items)); } catch { /* storage may be disabled */ }
+}
+
+/** Save (or rename) a pod bookmark; returns the updated list. */
+export function savePodBookmark(origin: string, name?: string): PodBookmark[] {
+  const normalized = normalizeDaemonUrl(origin);
+  const items = readPodBookmarks();
+  const existing = items.find((item) => item.origin === normalized);
+  const next = existing
+    ? items.map((item) => item.origin === normalized ? { origin: normalized, name: name?.trim() || item.name } : item)
+    : [...items, { origin: normalized, ...(name?.trim() ? { name: name.trim() } : {}) }];
+  writeBookmarks(next);
+  return next;
+}
+
+/** Remove a bookmark (the local pod always stays). */
+export function removePodBookmark(origin: string): PodBookmark[] {
+  const next = readPodBookmarks().filter((item) => item.origin === DEFAULT_DAEMON || item.origin !== origin);
+  writeBookmarks(next);
+  return next;
+}
+
 export class HelmRpcError extends Error {
   constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
     super(message);
@@ -79,7 +130,8 @@ export class HelmClient implements HelmTransport {
     method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
   ): Promise<DaemonSystemOutput<M>> {
     const { input, output } = DaemonSystemMethods[method];
-    const timeoutMs = method === "importer.helm_v1" || method === "learner.run" ? 120_000 : undefined;
+    const timeoutMs = method === "importer.helm_v1" || method === "learner.run" ? 120_000
+      : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }
 

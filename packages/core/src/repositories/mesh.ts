@@ -116,6 +116,10 @@ export class MeshRepository {
     return this.getPod(podId) as PodNode;
   }
 
+  unregisterPod(id: string): boolean {
+    return this.ctx.db.run("DELETE FROM pods WHERE id = ?", id).changes > 0;
+  }
+
   getPod(id: string): PodNode | undefined {
     const r = this.ctx.db.get<PodRow>("SELECT * FROM pods WHERE id = ?", id);
     return r ? this.podFromRow(r) : undefined;

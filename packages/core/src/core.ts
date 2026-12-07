@@ -657,6 +657,12 @@ export class HelmCore {
     return this.mesh.listPods();
   }
 
+  /** Forget a peer pod from this pod's local registry (never this pod itself). */
+  unregisterPod(podId: string): boolean {
+    if (podId === this.podId) return false;
+    return this.mesh.unregisterPod(podId);
+  }
+
   acquireLease(resourceKey: string, podId: string, ttlMs: number): LeaseResult {
     return this.mesh.acquireLease(resourceKey, podId, ttlMs);
   }

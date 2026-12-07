@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
 import { createHelmDaemon } from "./server";
 import { HELMD_VERSION, resolveConfig } from "./config";
+import { JOIN_USAGE, runJoin } from "./mesh/join-cli";
 
 const HELP = `helmd ${HELMD_VERSION} — Helm's local-first daemon
 
 Usage: helmd [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
+       helmd join <helm-mesh:...|http://host:4242> [--token MESH_TOKEN]   pair with another pod's mesh
 
 Environment:
   HELM_PORT (4242)  HELM_HOST (127.0.0.1)  HELM_DATA_DIR (~/.helm)  HELM_DB_PATH (<data>/helm.db)
@@ -38,6 +40,31 @@ const overrides = {
   ...(flag("--data-dir") ? { dataDir: flag("--data-dir") } : {}),
   ...(flag("--peers") ? { peers: (flag("--peers") ?? "").split(",").filter(Boolean) } : {}),
 };
+
+if (args[0] === "join") {
+  const target = args[1];
+  if (!target || target.startsWith("--") || args.includes("--help")) {
+    console.log(JOIN_USAGE);
+    process.exit(target ? 0 : 1);
+  }
+  try {
+    const r = await runJoin(target, { token: flag("--token"), config: overrides });
+    const ops = r.syncedOps ? ` · pulled ${r.syncedOps.pulled}, pushed ${r.syncedOps.pushed} ops` : "";
+    const who = r.podName ? `${r.podName} (${r.peerUrl})` : r.peerUrl;
+    console.log(
+      r.mode === "live"
+        ? `Joined ${who} live${ops}${r.meshTokenChanged ? " · adopted its mesh token" : ""}.`
+        : `Saved ${who} to the mesh peers${r.meshTokenChanged ? " and adopted its mesh token" : ""}. Start helmd to connect.`,
+    );
+    if (r.meshTokenChanged && process.env.HELM_MESH_TOKEN) {
+      console.warn("Note: HELM_MESH_TOKEN is set and overrides credentials.json at startup — update it to the joined mesh's token.");
+    }
+    process.exit(0);
+  } catch (e) {
+    console.error(`helmd join: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
+}
 
 if (args.includes("--print-token")) {
   const cfg = resolveConfig(overrides);
