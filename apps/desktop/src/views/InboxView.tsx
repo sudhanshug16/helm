@@ -3,7 +3,8 @@ import { Check, CheckCheck, Inbox, Link2, MoonStar, Sparkles, X } from "lucide-r
 import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId } from "@helm/protocol";
 import { DecisionCard, RiskPill } from "../components/DecisionCard";
 import { cx, EmptyState, Kbd, Pill, Segmented, Toggle, useAction, ViewHeader } from "../components/ui";
-import { dateTime, isEditing, shortTime, textLabel } from "../lib/presentation";
+import { ProjectBadge, ProjectPicker } from "../components/ProjectPicker";
+import { dateTime, decisionProjectId, isEditing, matchesDecisionProject, projectById, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 export function EvidenceLink({ id }: { id: MessageId }) {
@@ -131,6 +132,7 @@ export function QuietTimeSettings() {
 
 function QueueItem({ decision, active, onSelect }: { decision: DecisionRequest; active: boolean; onSelect: () => void }) {
   const role = useHelmStore((state) => state.roles.find((item) => item.id === decision.roleId));
+  const projectId = useHelmStore((state) => state.activeProjectId === null ? decisionProjectId(decision, state.tasks) : undefined);
   return <button onClick={onSelect} data-active={active}
     className={cx("relative flex w-full flex-col gap-1.5 border-b border-line px-4 py-3 text-left transition-colors",
       active ? "bg-active" : "hover:bg-hover")}>
@@ -141,12 +143,16 @@ function QueueItem({ decision, active, onSelect }: { decision: DecisionRequest; 
       <time className="shrink-0 text-2xs text-fg-3 tnum">{shortTime(decision.createdAt)}</time>
     </span>
     <span className={cx("line-clamp-2 text-[13px] leading-[18px]", decision.status === "pending" ? "font-medium text-fg" : "text-fg-2")}>{decision.summary}</span>
-    <span className="flex items-center gap-1.5"><RiskPill risk={decision.riskClass} /><span className="truncate font-mono text-2xs text-fg-3">{decision.actionTool}</span></span>
+    <span className="flex items-center gap-1.5"><RiskPill risk={decision.riskClass} /><span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{decision.actionTool}</span>
+      <ProjectBadge projectId={projectId} className="max-w-[110px]" /></span>
   </button>;
 }
 
 export function InboxView({ quietFocus }: { quietFocus: number }) {
-  const { decisions, proposals, quiet } = useHelmStore();
+  const { decisions: allDecisions, proposals, quiet, tasks, activeProjectId, projects } = useHelmStore();
+  const activeProject = projectById(projects, activeProjectId ?? undefined);
+  const decisions = useMemo(() => allDecisions.filter((item) => matchesDecisionProject(item, tasks, activeProjectId)),
+    [allDecisions, tasks, activeProjectId]);
   const [tab, setTab] = useState<"decisions" | "boundaries" | "quiet">("decisions");
   const [filter, setFilter] = useState<"pending" | "resolved">("pending");
   const [selected, setSelected] = useState<DecisionRequest["id"]>();
@@ -172,6 +178,7 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Inbox" icon={Inbox}>
+      {tab === "decisions" && <ProjectPicker />}
       <button type="button" onClick={() => setTab("quiet")}
         className={cx("hidden h-7 items-center gap-2 rounded-md px-2 text-xs md:flex", quietNow ? "bg-info-soft text-info" : "text-fg-3 hover:bg-hover hover:text-fg-2")}>
         <MoonStar size={12} />{quiet.enabled ? <>Quiet <span className="font-mono tnum">{hourLabel(quiet.startHour)}–{hourLabel(quiet.endHour)}</span>{quietNow && " · now"}</> : "Quiet Time off"}
@@ -200,7 +207,8 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
             <div className="min-h-0 flex-1 overflow-y-auto">
               {queue.map((decision) => <div key={decision.id} data-decision={decision.id}>
                 <QueueItem decision={decision} active={current?.id === decision.id} onSelect={() => setSelected(decision.id)} /></div>)}
-              {!queue.length && <EmptyState compact icon={CheckCheck} title={filter === "pending" ? "Nothing waiting on you" : "No resolved decisions yet"} />}
+              {!queue.length && <EmptyState compact icon={CheckCheck} title={filter === "pending" ? "Nothing waiting on you" : "No resolved decisions yet"}>
+                {activeProject && `Showing ${activeProject.name} only.`}</EmptyState>}
             </div>
           </aside>
           <section className="min-h-0 min-w-0 flex-1 overflow-y-auto">

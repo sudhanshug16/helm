@@ -16,6 +16,7 @@ import {
   type DecisionRequest,
   type DecisionStatus,
   type PolicyVerdict,
+  type ProjectId,
   type RequesterMatch,
   type RequesterType,
   type RiskClass,
@@ -133,6 +134,7 @@ interface AllowanceRow {
 interface DecisionRow {
   id: string;
   task_id: string | null;
+  project_id: string | null;
   thread_id: string | null;
   run_id: string | null;
   role_id: string;
@@ -178,6 +180,7 @@ export function decisionFromRow(r: DecisionRow): DecisionRequest {
   return compact({
     id: r.id as DecisionId,
     taskId: opt(r.task_id) as TaskId | undefined,
+    projectId: opt(r.project_id) as ProjectId | undefined,
     threadId: opt(r.thread_id) as ThreadId | undefined,
     runId: opt(r.run_id) as RunId | undefined,
     roleId: r.role_id as AgentId,
@@ -538,6 +541,8 @@ export interface RequestDecisionInput {
   previewPayload?: Record<string, unknown>;
   urgentBypass?: boolean;
   taskId?: TaskId;
+  /** Explicit project; when omitted the decision inherits its task's project (else Global). */
+  projectId?: ProjectId;
   threadId?: ThreadId;
   runId?: RunId;
   expiresAt?: string;
@@ -575,9 +580,16 @@ export class DecisionInbox {
       );
       if (existing) return { decision: decisionFromRow(existing), created: false };
       const id = newId("decision");
+      const projectId =
+        input.projectId ??
+        (input.taskId
+          ? this.db.get<{ project_id: string | null }>("SELECT project_id FROM tasks WHERE id = ?", input.taskId)?.project_id
+          : undefined) ??
+        null;
       this.oplog.commit("decisions", id, "upsert", {
         id,
         task_id: input.taskId ?? null,
+        project_id: projectId,
         thread_id: input.threadId ?? null,
         run_id: input.runId ?? null,
         role_id: input.roleId,
@@ -649,7 +661,7 @@ export class DecisionInbox {
   }
 
   listDecisions(
-    q: { status?: DecisionStatus[]; taskId?: string; limit?: number; cursor?: string } = {},
+    q: { status?: DecisionStatus[]; taskId?: string; projectId?: string | null; limit?: number; cursor?: string } = {},
   ): { items: DecisionRequest[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
@@ -657,6 +669,12 @@ export class DecisionInbox {
     const params: SqlParam[] = [];
     if (q.status?.length) (where.push(`status IN (${placeholders(q.status.length)})`), params.push(...q.status));
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
+    if (q.projectId === null) {
+      where.push("project_id IS NULL AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE project_id IS NOT NULL))");
+    } else if (q.projectId) {
+      where.push("(project_id = ? OR task_id IN (SELECT id FROM tasks WHERE project_id = ?))");
+      params.push(q.projectId, q.projectId);
+    }
     const rows = this.db.all<DecisionRow>(
       `SELECT * FROM decisions ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
        ORDER BY (status = 'pending') DESC, urgent_bypass DESC, created_at ASC, id ASC LIMIT ? OFFSET ?`,

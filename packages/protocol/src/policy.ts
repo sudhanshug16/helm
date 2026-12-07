@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { globMatch, JsonObject, Timestamp } from "./common";
-import { AgentId, AllowanceId, DecisionId, RunId, TaskId, ThreadId } from "./ids";
+import { AgentId, AllowanceId, DecisionId, ProjectId, RunId, TaskId, ThreadId } from "./ids";
 
 export const PolicyVerdict = z.enum(["allow", "needs_approval", "deny"]);
 export type PolicyVerdict = z.infer<typeof PolicyVerdict>;
@@ -79,6 +79,8 @@ export type DecisionStatus = z.infer<typeof DecisionStatus>;
 export const DecisionRequest = z.object({
   id: DecisionId,
   taskId: TaskId.optional(),
+  /** Inherited from the linked task when unset; unset = Global. */
+  projectId: ProjectId.optional(),
   threadId: ThreadId.optional(),
   runId: RunId.optional(),
   roleId: AgentId,

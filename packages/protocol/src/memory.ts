@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
-import { AgentId, BlockId, MemoryId, MessageId, ProposalId } from "./ids";
+import { AgentId, BlockId, MemoryId, MessageId, ProjectId, ProposalId } from "./ids";
 
 export const MemoryFactType = z.enum(["entity", "rule", "decision", "preference", "source_of_record"]);
 export type MemoryFactType = z.infer<typeof MemoryFactType>;
@@ -19,6 +19,8 @@ export const MemoryFact = z
     factType: MemoryFactType,
     /** Unset = global; set = only visible to this role. */
     scopeRoleId: AgentId.optional(),
+    /** Unset = Global knowledge; set = belongs to this project (still readable cross-project). */
+    scopeProjectId: ProjectId.optional(),
     confidence: z.number().min(0).max(1),
     provenanceMessageIds: z.array(MessageId).default([]),
     validFrom: Timestamp,
@@ -40,14 +42,14 @@ export function isFactCurrent(fact: MemoryFact, at: Date = new Date()): boolean 
   return !fact.validUntil || new Date(fact.validUntil).getTime() > t;
 }
 
-export const MemoryScope = z.enum(["global", "role", "task"]);
+export const MemoryScope = z.enum(["global", "project", "role", "task"]);
 export type MemoryScope = z.infer<typeof MemoryScope>;
 
 /** Always-in-context, small, editable memory block (persona, project brief, task scratchpad). */
 export const WorkingMemoryBlock = z.object({
   id: BlockId,
   scope: MemoryScope,
-  /** `"global"` for global scope, else the role / task id. */
+  /** `"global"` for global scope, else the project / role / task id. */
   scopeId: z.string().min(1),
   label: z.string().min(1),
   content: z.string(),
@@ -73,6 +75,44 @@ export const BoundaryProposal = z.object({
   resolvedAt: Timestamp.optional(),
 });
 export type BoundaryProposal = z.infer<typeof BoundaryProposal>;
+
+/**
+ * Project scoping shared by memory reads. Omitting `projectId` (or setting
+ * `includeAllProjects`) reads across every project plus Global, so tools are
+ * never walled off from cross-project knowledge. With a `projectId`, results
+ * are that project's memory plus Global (unless `includeGlobal: false`).
+ */
+export const MemoryProjectScope = z.object({
+  projectId: ProjectId.optional(),
+  includeGlobal: z.boolean().default(true),
+  includeAllProjects: z.boolean().default(false),
+});
+export type MemoryProjectScope = z.input<typeof MemoryProjectScope>;
+
+export const MemorySearchInput = MemoryProjectScope.extend({
+  query: z.string().min(1),
+  scopeRoleId: AgentId.optional(),
+  asOf: Timestamp.optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+});
+export type MemorySearchInput = z.input<typeof MemorySearchInput>;
+
+/** A Tier 1 episode (immutable record of something that happened). */
+export const MemoryEpisode = z.object({
+  id: MemoryId,
+  kind: z.string(),
+  roleId: z.string().optional(),
+  taskId: z.string().optional(),
+  threadId: z.string().optional(),
+  /** Unset = Global; inherited from the task when recorded for one. */
+  projectId: ProjectId.optional(),
+  actor: z.string(),
+  content: z.string(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  occurredAt: Timestamp,
+  createdAt: Timestamp,
+});
+export type MemoryEpisode = z.infer<typeof MemoryEpisode>;
 
 export const MemorySearchHit = z.object({
   fact: MemoryFact,

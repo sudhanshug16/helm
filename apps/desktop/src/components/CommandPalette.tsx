@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Brain, CornerDownLeft, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2, SplitSquareHorizontal } from "lucide-react";
+import { Boxes, Brain, CornerDownLeft, FolderPlus, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2 } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
-import { domains, taskSearch } from "../lib/presentation";
+import { activeProjects, taskSearch } from "../lib/presentation";
+import { ProjectDot } from "./ProjectPicker";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { StatusIcon } from "./TaskGlyphs";
 import { cx, Kbd, Spinner, useAction } from "./ui";
@@ -15,7 +16,9 @@ const sectionItems: { id: Section; label: string; icon: typeof Inbox }[] = [
 ];
 
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
-  const { call, tasks, threads, history, facts, quiet, domain, setDomain, openTask, openThread, openFact, navigate } = useHelmStore();
+  const {
+    call, tasks, threads, history, facts, quiet, projects, activeProjectId, setActiveProject, openProjectModal, openTask, openThread, openFact, navigate,
+  } = useHelmStore();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const [remoteTasks, setRemoteTasks] = useState<Task[]>([]);
@@ -50,9 +53,14 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         const { config } = await call("quietTime.set", { config: { ...quiet, enabled: !quiet.enabled } });
         useHelmStore.setState({ quiet: config });
       } },
-      ...(["hybrid", "engineering", "ops"] as const).filter((value) => value !== domain).map((value) => ({
-        key: `lens-${value}`, group: "Commands", title: `Switch lens to ${domains[value]}`, icon: <SplitSquareHorizontal size={15} />,
-        run: () => { setDomain(value); navigate("board"); },
+      { key: "new-project", group: "Commands", title: "New project", icon: <FolderPlus size={15} />, run: () => openProjectModal({ mode: "create" }) },
+      ...(activeProjectId ? [{
+        key: "project-all", group: "Commands", title: "Filter project: All projects", meta: "Global + all", icon: <Globe2 size={15} />,
+        run: () => setActiveProject(null),
+      }] : []),
+      ...activeProjects(projects).filter((project) => project.id !== activeProjectId).map((project) => ({
+        key: `project-${project.id}`, group: "Commands", title: `Filter project: ${project.name}`, icon: <ProjectDot color={project.color} />,
+        run: () => setActiveProject(project.id),
       })),
       ...sectionItems.map(({ id, label, icon: Icon }, index) => ({
         key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: `⌘${index + 1}`, icon: <Icon size={15} />, run: () => navigate(id),
@@ -80,7 +88,8 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       })),
       ...commands,
     ];
-  }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, setDomain, domain, openTask, openThread, openFact]);
+  }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, projects, activeProjectId, setActiveProject,
+    openProjectModal, openTask, openThread, openFact]);
   const index = Math.min(selected, items.length - 1);
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }); }, [index]);
   const activate = (item?: Item) => {

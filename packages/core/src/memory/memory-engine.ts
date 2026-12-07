@@ -12,6 +12,7 @@ import {
   type MemorySearchHit,
   type MessageId,
   type PolicyRule,
+  type ProjectId,
   type ProposalId,
   type RequesterMatch,
   type WorkingMemoryBlock,
@@ -35,6 +36,8 @@ export interface MemoryEpisode {
   roleId?: string;
   taskId?: string;
   threadId?: string;
+  /** Unset = Global. */
+  projectId?: string;
   actor: string;
   content: string;
   metadata: Record<string, unknown>;
@@ -48,9 +51,30 @@ export interface RecordEpisodeInput {
   roleId?: string;
   taskId?: string;
   threadId?: string;
+  /** Defaults to the task's project when `taskId` is set, else Global. */
+  projectId?: string;
   actor?: string;
   metadata?: Record<string, unknown>;
   occurredAt?: string;
+}
+
+/**
+ * Project scoping for memory reads (mirrors `MemoryProjectScope` in the protocol).
+ * - no `projectId`, or `includeAllProjects`: every project + Global.
+ * - `projectId`: that project + Global (Global dropped when `includeGlobal === false`).
+ */
+export interface ProjectScopeQuery {
+  projectId?: string;
+  includeGlobal?: boolean;
+  includeAllProjects?: boolean;
+}
+
+/** SQL predicate for `column` under a project scope (empty when unrestricted). */
+export function projectScopeSql(column: string, q: ProjectScopeQuery = {}): { sql?: string; params: SqlParam[] } {
+  if (!q.projectId || q.includeAllProjects) return { params: [] };
+  return q.includeGlobal === false
+    ? { sql: `${column} = ?`, params: [q.projectId] }
+    : { sql: `(${column} = ? OR ${column} IS NULL)`, params: [q.projectId] };
 }
 
 export interface EpisodeSearchHit {
@@ -65,6 +89,8 @@ export interface UpsertFactInput {
   object: string;
   factType?: MemoryFactType;
   scopeRoleId?: AgentId;
+  /** Unset = Global. A project-scoped fact never supersedes a Global one (or another project's). */
+  scopeProjectId?: ProjectId;
   confidence?: number;
   provenanceMessageIds?: MessageId[];
   /** When the fact became true in the world. Defaults to now. */
@@ -85,7 +111,7 @@ export interface UpsertFactResult {
   created: boolean;
 }
 
-export interface FactQuery {
+export interface FactQuery extends ProjectScopeQuery {
   entity?: string;
   predicate?: string;
   factType?: MemoryFactType;
@@ -172,6 +198,7 @@ interface EpisodeRow {
   role_id: string | null;
   task_id: string | null;
   thread_id: string | null;
+  project_id: string | null;
   actor: string;
   content: string;
   metadata_json: string;
@@ -186,6 +213,7 @@ interface FactRow {
   object: string;
   fact_type: string;
   scope_role_id: string | null;
+  scope_project_id: string | null;
   confidence: number;
   provenance_json: string;
   valid_from: string;
@@ -227,6 +255,7 @@ const episodeFromRow = (r: EpisodeRow): MemoryEpisode =>
     roleId: opt(r.role_id),
     taskId: opt(r.task_id),
     threadId: opt(r.thread_id),
+    projectId: opt(r.project_id),
     actor: r.actor,
     content: r.content,
     metadata: parseJson<Record<string, unknown>>(r.metadata_json, {}),
@@ -242,6 +271,7 @@ export const factFromRow = (r: FactRow): MemoryFact =>
     object: r.object,
     factType: r.fact_type as MemoryFactType,
     scopeRoleId: opt(r.scope_role_id) as AgentId | undefined,
+    scopeProjectId: opt(r.scope_project_id) as ProjectId | undefined,
     confidence: r.confidence,
     provenanceMessageIds: parseJson<MessageId[]>(r.provenance_json, []),
     validFrom: r.valid_from,
@@ -298,6 +328,8 @@ export const READ_ONLY_SQL_ALLOWLIST: ReadonlySet<string> = new Set([
   "memory_facts_fts",
   "working_memory_blocks",
   "boundary_proposals",
+  "projects",
+  "v_projects",
   "event_inbox",
   "event_routing_rules",
 ]);
@@ -379,12 +411,19 @@ export class MemoryEngine {
     if (!input.content.trim()) throw badRequest("episode content is required");
     const id = newId("memory");
     const now = this.now();
+    const projectId =
+      input.projectId ??
+      (input.taskId
+        ? this.db.get<{ project_id: string | null }>("SELECT project_id FROM tasks WHERE id = ?", input.taskId)?.project_id
+        : undefined) ??
+      null;
     this.oplog.commit("memory_episodes", id, "append", {
       id,
       kind: input.kind ?? "note",
       role_id: input.roleId ?? null,
       task_id: input.taskId ?? null,
       thread_id: input.threadId ?? null,
+      project_id: projectId,
       actor: input.actor ?? "",
       content: input.content,
       metadata_json: toJson(input.metadata ?? {}),
@@ -401,10 +440,12 @@ export class MemoryEngine {
 
   /** Chronological episodes (oldest first) filtered by task / role / thread / time window. */
   getTimeline(
-    opts: { taskId?: string; roleId?: string; threadId?: string; since?: string; until?: string; limit?: number } = {},
+    opts: { taskId?: string; roleId?: string; threadId?: string; since?: string; until?: string; limit?: number } & ProjectScopeQuery = {},
   ): MemoryEpisode[] {
     const where: string[] = [];
     const params: SqlParam[] = [];
+    const scope = projectScopeSql("project_id", opts);
+    if (scope.sql) (where.push(scope.sql), params.push(...scope.params));
     if (opts.taskId) (where.push("task_id = ?"), params.push(opts.taskId));
     if (opts.roleId) (where.push("role_id = ?"), params.push(opts.roleId));
     if (opts.threadId) (where.push("thread_id = ?"), params.push(opts.threadId));
@@ -418,10 +459,12 @@ export class MemoryEngine {
   /** Hybrid FTS5 (BM25) + vector cosine + recency search over episodes. */
   async searchEpisodes(
     query: string,
-    opts: { limit?: number; roleId?: string; taskId?: string; since?: string } = {},
+    opts: { limit?: number; roleId?: string; taskId?: string; since?: string } & ProjectScopeQuery = {},
   ): Promise<EpisodeSearchHit[]> {
     const where: string[] = [];
     const params: SqlParam[] = [];
+    const scope = projectScopeSql("project_id", opts);
+    if (scope.sql) (where.push(scope.sql), params.push(...scope.params));
     if (opts.roleId) (where.push("role_id = ?"), params.push(opts.roleId));
     if (opts.taskId) (where.push("task_id = ?"), params.push(opts.taskId));
     if (opts.since) (where.push("occurred_at >= ?"), params.push(opts.since));
@@ -457,8 +500,13 @@ export class MemoryEngine {
     scopeRoleId?: AgentId;
     asOf?: string;
     limit?: number;
-  }): Promise<{ hits: MemorySearchHit[] }> {
-    const facts = this.getCurrentFacts({ scopeRoleId: input.scopeRoleId, asOf: input.asOf });
+  } & ProjectScopeQuery): Promise<{ hits: MemorySearchHit[] }> {
+    const scope: ProjectScopeQuery = {
+      projectId: input.projectId,
+      includeGlobal: input.includeGlobal,
+      includeAllProjects: input.includeAllProjects,
+    };
+    const facts = this.getCurrentFacts({ scopeRoleId: input.scopeRoleId, asOf: input.asOf, ...scope });
     const byId = new Map(facts.map((f) => [f.id as string, f]));
     const ftsAll = this.ftsScores(
       "SELECT f.id AS id, bm25(memory_facts_fts) AS rank FROM memory_facts_fts JOIN memory_facts f ON f.rowid = memory_facts_fts.rowid WHERE memory_facts_fts MATCH ? ORDER BY rank LIMIT 500",
@@ -473,7 +521,7 @@ export class MemoryEngine {
     for (const entity of entities) {
       const eTokens = tokenize(entity);
       if (eTokens.length === 0 || !eTokens.every((t) => qTokens.has(t))) continue;
-      const hood = this.getNeighborhood(entity, { depth: 1, scopeRoleId: input.scopeRoleId, asOf: input.asOf });
+      const hood = this.getNeighborhood(entity, { depth: 1, scopeRoleId: input.scopeRoleId, asOf: input.asOf, ...scope });
       for (const edge of hood.edges) {
         if (byId.has(edge.id)) graph.set(edge.id, Math.max(graph.get(edge.id) ?? 0, edge.entity === entity ? 1 : 0.6));
       }
@@ -523,14 +571,15 @@ export class MemoryEngine {
     const confidence = input.confidence ?? 1;
     if (confidence < 0 || confidence > 1) throw badRequest("confidence must be within [0, 1]");
     const scope = input.scopeRoleId ?? null;
+    const projectScope = input.scopeProjectId ?? null;
 
     const now = this.now();
     const current = this.db.get<FactRow>(
       `SELECT * FROM memory_facts
-       WHERE entity = ? AND predicate = ? AND scope_role_id IS ? AND superseded_by IS NULL
+       WHERE entity = ? AND predicate = ? AND scope_role_id IS ? AND scope_project_id IS ? AND superseded_by IS NULL
          AND (valid_until IS NULL OR valid_until > ?) ${input.multiValued ? "AND object = ?" : ""}
        ORDER BY valid_from DESC LIMIT 1`,
-      ...([entity, predicate, scope, now, ...(input.multiValued ? [input.object] : [])] as SqlParam[]),
+      ...([entity, predicate, scope, projectScope, now, ...(input.multiValued ? [input.object] : [])] as SqlParam[]),
     );
 
     if (current && current.object === input.object) {
@@ -555,6 +604,7 @@ export class MemoryEngine {
       object: input.object,
       fact_type: input.factType ?? "entity",
       scope_role_id: scope,
+      scope_project_id: projectScope,
       confidence,
       provenance_json: toJson(input.provenanceMessageIds ?? []),
       valid_from: validFrom,
@@ -586,7 +636,11 @@ export class MemoryEngine {
     return r ? factFromRow(r) : undefined;
   }
 
-  /** Facts true now (or at `asOf`), global plus those scoped to `scopeRoleId`. */
+  /**
+   * Facts true now (or at `asOf`), global plus those scoped to `scopeRoleId`.
+   * Project scope: every project + Global by default; with `projectId`, that
+   * project + Global (see `ProjectScopeQuery`).
+   */
   getCurrentFacts(q: FactQuery = {}): MemoryFact[] {
     const where: string[] = [];
     const params: SqlParam[] = [];
@@ -603,6 +657,8 @@ export class MemoryEngine {
     if (q.factType) (where.push("fact_type = ?"), params.push(q.factType));
     if (q.scopeRoleId) (where.push("(scope_role_id IS NULL OR scope_role_id = ?)"), params.push(q.scopeRoleId));
     else where.push("scope_role_id IS NULL");
+    const project = projectScopeSql("scope_project_id", q);
+    if (project.sql) (where.push(project.sql), params.push(...project.params));
     return this.db
       .all<FactRow>(`SELECT * FROM memory_facts WHERE ${where.join(" AND ")} ORDER BY entity, predicate, valid_from`, ...params)
       .map(factFromRow);
@@ -620,11 +676,17 @@ export class MemoryEngine {
   /** Multi-hop traversal of the entity graph (subject → object and object ← subject edges). */
   getNeighborhood(
     entity: string,
-    opts: { depth?: number; scopeRoleId?: AgentId; asOf?: string; maxEdges?: number } = {},
+    opts: { depth?: number; scopeRoleId?: AgentId; asOf?: string; maxEdges?: number } & ProjectScopeQuery = {},
   ): Neighborhood {
     const depth = Math.max(1, Math.min(opts.depth ?? 2, 5));
     const maxEdges = opts.maxEdges ?? 500;
-    const facts = this.getCurrentFacts({ scopeRoleId: opts.scopeRoleId, asOf: opts.asOf });
+    const facts = this.getCurrentFacts({
+      scopeRoleId: opts.scopeRoleId,
+      asOf: opts.asOf,
+      projectId: opts.projectId,
+      includeGlobal: opts.includeGlobal,
+      includeAllProjects: opts.includeAllProjects,
+    });
     const out = new Map<string, MemoryFact[]>();
     const inc = new Map<string, MemoryFact[]>();
     for (const f of facts) {
@@ -708,11 +770,20 @@ export class MemoryEngine {
     return r ? blockFromRow(r) : undefined;
   }
 
-  listWorkingBlocks(q: { scope?: MemoryScope; scopeId?: string } = {}): { blocks: WorkingMemoryBlock[] } {
+  /**
+   * List blocks. Project scope: every block by default; with `projectId`, that
+   * project's blocks plus the non-project (Global / role / task) ones — or only
+   * the project's when `includeGlobal === false`.
+   */
+  listWorkingBlocks(q: { scope?: MemoryScope; scopeId?: string } & ProjectScopeQuery = {}): { blocks: WorkingMemoryBlock[] } {
     const where: string[] = [];
     const params: SqlParam[] = [];
     if (q.scope) (where.push("scope = ?"), params.push(q.scope));
     if (q.scopeId) (where.push("scope_id = ?"), params.push(q.scopeId));
+    if (q.projectId && !q.includeAllProjects) {
+      if (q.includeGlobal === false) (where.push("scope = 'project' AND scope_id = ?"), params.push(q.projectId));
+      else (where.push("(scope <> 'project' OR scope_id = ?)"), params.push(q.projectId));
+    }
     const rows = this.db.all<BlockRow>(
       `SELECT * FROM working_memory_blocks ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY scope, scope_id, label`,
       ...params,
@@ -720,12 +791,45 @@ export class MemoryEngine {
     return { blocks: rows.map(blockFromRow) };
   }
 
-  /** Global + role + task blocks — what gets pinned into an agent's context. */
-  getContextBlocks(opts: { roleId?: string; taskId?: string } = {}): WorkingMemoryBlock[] {
+  /**
+   * Global + project + role + task blocks — what gets pinned into an agent's
+   * context. The project defaults to the task's project.
+   */
+  getContextBlocks(opts: { roleId?: string; taskId?: string; projectId?: string } = {}): WorkingMemoryBlock[] {
     const scopes: [MemoryScope, string][] = [["global", "global"]];
+    const projectId =
+      opts.projectId ??
+      (opts.taskId
+        ? this.db.get<{ project_id: string | null }>("SELECT project_id FROM tasks WHERE id = ?", opts.taskId)?.project_id ?? undefined
+        : undefined);
+    if (projectId) scopes.push(["project", projectId]);
     if (opts.roleId) scopes.push(["role", opts.roleId]);
     if (opts.taskId) scopes.push(["task", opts.taskId]);
     return scopes.flatMap(([scope, scopeId]) => this.listWorkingBlocks({ scope, scopeId }).blocks);
+  }
+
+  /**
+   * `memory.blocks.create`: a new block scoped to Global or a project. Returns
+   * the existing block (`created: false`) when the label is already used in
+   * that scope.
+   */
+  createWorkingBlock(input: { label: string; content?: string; projectId?: string; updatedBy?: string }): {
+    block: WorkingMemoryBlock;
+    created: boolean;
+  } {
+    const label = input.label.trim();
+    if (!label) throw badRequest("label is required");
+    if (input.projectId && !this.db.get("SELECT 1 FROM projects WHERE id = ? AND deleted_at IS NULL", input.projectId)) {
+      throw notFound("project", input.projectId);
+    }
+    const scope: MemoryScope = input.projectId ? "project" : "global";
+    const scopeId = input.projectId ?? "global";
+    const existing = this.getWorkingBlock({ scope, scopeId, label });
+    if (existing) return { block: existing, created: false };
+    return {
+      block: this.ensureWorkingBlock({ scope, scopeId, label, content: input.content ?? "", updatedBy: input.updatedBy }),
+      created: true,
+    };
   }
 
   /** `memory.blocks.update`: optimistic concurrency — fails with `conflict` on version mismatch. */

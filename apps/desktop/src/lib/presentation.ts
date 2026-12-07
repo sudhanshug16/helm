@@ -1,4 +1,7 @@
-import { isSyncActive, type PeerSyncProgress, type TaskStatus, type TaskDomain, type Task } from "@helm/protocol";
+import {
+  isSyncActive, type DecisionRequest, type MemoryFact, type PeerSyncProgress, type Project, type ProjectId, type TaskStatus, type TaskDomain,
+  type Task, type WorkingMemoryBlock,
+} from "@helm/protocol";
 
 export const taskStatuses: Record<TaskStatus, string> = {
   backlog: "Backlog", working: "Working", needs_decision: "Needs decision", parked: "Parked",
@@ -9,6 +12,33 @@ export const domainTags: Record<TaskDomain, string> = { hybrid: "Hybrid", engine
 
 export const textLabel = (value: string) => value.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
 export const matchesDomain = (task: Task, domain: TaskDomain) => domain === "hybrid" || task.domain === domain || task.domain === "hybrid";
+/* ------------------------------- projects ------------------------------- */
+
+/** `null` = All projects: everything matches. Otherwise only that project's items. */
+export const matchesProject = (projectId: ProjectId | undefined, active: ProjectId | null) => active === null || projectId === active;
+
+/** A decision belongs to its own project, else to its linked task's project. */
+export function decisionProjectId(decision: DecisionRequest, tasks: readonly Task[]): ProjectId | undefined {
+  return decision.projectId ?? (decision.taskId ? tasks.find((task) => task.id === decision.taskId)?.projectId : undefined);
+}
+
+/** Decisions for the project, plus decisions whose linked task is in it. */
+export const matchesDecisionProject = (decision: DecisionRequest, tasks: readonly Task[], active: ProjectId | null) =>
+  active === null || decision.projectId === active || (!!decision.taskId && tasks.some((task) => task.id === decision.taskId && task.projectId === active));
+
+/** Working blocks: with a project selected, that project's blocks plus every non-project (Global / role / task) block. */
+export const matchesBlockProject = (block: WorkingMemoryBlock, active: ProjectId | null) =>
+  active === null || block.scope !== "project" || block.scopeId === active;
+
+/** Facts: the project's plus Global, unless looking across all projects. */
+export const matchesFactProject = (fact: MemoryFact, active: ProjectId | null, allProjects = false) =>
+  active === null || allProjects || !fact.scopeProjectId || fact.scopeProjectId === active;
+
+export const activeProjects = (projects: readonly Project[]) =>
+  projects.filter((project) => !project.archivedAt).sort((a, b) => a.name.localeCompare(b.name));
+
+export const projectById = (projects: readonly Project[], id: string | undefined) => (id ? projects.find((project) => project.id === id) : undefined);
+
 export const sortTasks = (a: Task, b: Task) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
 export const priorityTone = { urgent: "bad", high: "warn", normal: "quiet", low: "quiet" } as const;
 export const roleIcons = { orchestrator: "Orbit", builder: "Code", support: "Headphones", bizops: "Layers", growth: "TrendingUp" } as const;

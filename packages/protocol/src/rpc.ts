@@ -8,6 +8,7 @@ import {
   DecisionId,
   MessageId,
   PodId,
+  ProjectId,
   ProposalId,
   RunId,
   TaskId,
@@ -28,10 +29,13 @@ import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, Inboun
 import {
   BoundaryProposal,
   MemoryFact,
+  MemoryProjectScope,
   MemoryScope,
   MemorySearchHit,
+  MemorySearchInput,
   WorkingMemoryBlock,
 } from "./memory";
+import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
@@ -249,11 +253,27 @@ export const RpcMethods = {
     "Daemon liveness and version info.",
   ),
 
+  /* projects */
+  "projects.list": method(
+    z.object({ includeArchived: z.boolean().default(false) }).default({ includeArchived: false }),
+    z.object({ projects: z.array(Project) }),
+    "List projects (active only unless includeArchived). Fresh pods have none; everything defaults to Global.",
+  ),
+  "projects.create": method(ProjectCreateInput, z.object({ project: Project }), "Create a project (slug auto-generated from the name)."),
+  "projects.update": method(ProjectUpdateInput, z.object({ project: Project }), "Rename / recolor / re-describe a project."),
+  "projects.archive": method(
+    z.object({ id: ProjectId, archived: z.boolean().default(true) }),
+    z.object({ project: Project }),
+    "Archive (or restore with archived=false) a project. Its tasks, decisions and memory are kept.",
+  ),
+
   /* tasks */
   "tasks.list": method(
     Page.extend({
       status: z.array(TaskStatus).optional(),
       domain: TaskDomain.optional(),
+      /** Only tasks in this project; `null` = only Global tasks. Omit for all. */
+      projectId: ProjectId.nullable().optional(),
       roleId: AgentId.optional(),
       query: z.string().optional(),
     }),
@@ -336,7 +356,12 @@ export const RpcMethods = {
 
   /* decisions & allowances */
   "decisions.list": method(
-    Page.extend({ status: z.array(DecisionStatus).optional(), taskId: TaskId.optional() }),
+    Page.extend({
+      status: z.array(DecisionStatus).optional(),
+      taskId: TaskId.optional(),
+      /** Decisions in this project (directly or via their task); `null` = only Global. Omit for all. */
+      projectId: ProjectId.nullable().optional(),
+    }),
     pageOut(DecisionRequest),
     "List decision requests (the approval inbox).",
   ),
@@ -356,14 +381,9 @@ export const RpcMethods = {
 
   /* memory */
   "memory.search": method(
-    z.object({
-      query: z.string().min(1),
-      scopeRoleId: AgentId.optional(),
-      asOf: Timestamp.optional(),
-      limit: z.number().int().min(1).max(100).default(20),
-    }),
+    MemorySearchInput,
     z.object({ hits: z.array(MemorySearchHit) }),
-    "Hybrid (FTS + vector + graph) search over current facts.",
+    "Hybrid (FTS + vector + graph) search over current facts. With projectId: that project + Global; without: every project + Global.",
   ),
   "memory.facts.history": method(
     z.object({ entity: z.string().min(1), predicate: z.string().optional() }),
@@ -371,9 +391,19 @@ export const RpcMethods = {
     "Full bi-temporal history for an entity.",
   ),
   "memory.blocks.list": method(
-    z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional() }),
+    MemoryProjectScope.extend({ scope: MemoryScope.optional(), scopeId: z.string().optional() }),
     z.object({ blocks: z.array(WorkingMemoryBlock) }),
-    "List working-memory blocks.",
+    "List working-memory blocks. With projectId: that project's blocks (+ Global and role/task blocks unless includeGlobal=false).",
+  ),
+  "memory.blocks.create": method(
+    z.object({
+      label: z.string().trim().min(1).max(120),
+      content: z.string().default(""),
+      /** Omit for a Global block. */
+      projectId: ProjectId.optional(),
+    }),
+    z.object({ block: WorkingMemoryBlock, created: z.boolean() }),
+    "Create a working-memory block scoped to Global or a project (returns the existing one if the label is taken).",
   ),
   "memory.blocks.update": method(
     z.object({ id: BlockId, content: z.string(), expectedVersion: z.number().int().nonnegative() }),
@@ -487,6 +517,9 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     delta: z.string(),
   }),
   z.object({ type: z.literal("agent.deleted"), agentId: AgentId }),
+  z.object({ type: z.literal("project.created"), project: Project }),
+  z.object({ type: z.literal("project.updated"), project: Project }),
+  z.object({ type: z.literal("project.archived"), project: Project }),
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),

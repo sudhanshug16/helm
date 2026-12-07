@@ -27,10 +27,16 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
   return {
     "system.health": async () => core.health(),
 
+    "projects.list": async (p) => ({ projects: core.listProjects(p) }),
+    "projects.create": async (p) => ({ project: core.createProject(p) }),
+    "projects.update": async (p) => ({ project: core.updateProject(p) }),
+    "projects.archive": async (p) => ({ project: core.archiveProject(p.id, p.archived) }),
+
     "tasks.list": async (p) => {
       const { items, nextCursor } = core.listTasks({
         status: p.status,
         domain: p.domain,
+        projectId: p.projectId,
         roleId: p.roleId,
         query: p.query,
         limit: p.limit,
@@ -80,6 +86,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "memory.search": async (p) => core.memory.searchMemory(p),
     "memory.facts.history": async (p) => core.memory.getFactHistory(p),
     "memory.blocks.list": async (p) => core.memory.listWorkingBlocks(p),
+    "memory.blocks.create": async (p, ctx) => core.memory.createWorkingBlock({ ...p, updatedBy: actor(ctx) }),
     "memory.blocks.update": async (p, ctx) => core.memory.updateWorkingBlock({ ...p, updatedBy: actor(ctx) }),
     "memory.proposals.list": async (p) => core.memory.listBoundaryProposals(p),
     "memory.proposals.resolve": async (p, ctx) => ({

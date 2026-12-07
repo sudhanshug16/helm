@@ -12,6 +12,7 @@ import { DEFAULT_DAEMON, normalizeDaemonUrl, readPodBookmarks, removePodBookmark
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
+import { ProjectModal, ProjectsNav } from "./ProjectPicker";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
 import { cx, Dot, Kbd, Modal, ProgressBar, Segmented, Spinner, useAction } from "./ui";
@@ -285,6 +286,7 @@ export function AppShell() {
         {sections.map(({ id, label, icon }, index) => <NavItem key={id} icon={icon} label={label} active={section === id}
           count={id === "inbox" ? count : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
       </nav>
+      <ProjectsNav />
       <div className="mt-auto" />
       <SyncProgressPill />
       <div className="flex flex-col gap-1 border-t border-line p-2.5">
@@ -315,6 +317,7 @@ export function AppShell() {
     <WindowControls />
     {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} />}
     {settings && <SettingsDialog close={() => setSettings(false)} theme={theme} setTheme={setTheme} />}
+    <ProjectModal />
     {toast}
   </div>;
 }

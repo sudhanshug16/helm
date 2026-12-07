@@ -27,6 +27,7 @@ export const ID_PREFIXES = {
   connector: "conn",
   rule: "rule",
   command: "cmd",
+  project: "prj",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -114,6 +115,7 @@ export const BreadcrumbId = idSchema("crumb");
 export const ConnectorId = idSchema("conn");
 export const RuleId = idSchema("rule");
 export const CommandId = idSchema("cmd");
+export const ProjectId = idSchema("prj");
 
 export type TaskId = z.infer<typeof TaskId>;
 export type ThreadId = z.infer<typeof ThreadId>;
@@ -133,6 +135,7 @@ export type BreadcrumbId = z.infer<typeof BreadcrumbId>;
 export type ConnectorId = z.infer<typeof ConnectorId>;
 export type RuleId = z.infer<typeof RuleId>;
 export type CommandId = z.infer<typeof CommandId>;
+export type ProjectId = z.infer<typeof ProjectId>;
 
 /* ------------------------------------------------------------------------ */
 /* Human-readable task keys: T-1, T-2, ...                                  */

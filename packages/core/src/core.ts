@@ -18,6 +18,9 @@ import {
   type PodId,
   type PodNode,
   type PodStatus,
+  type Project,
+  type ProjectCreateInput,
+  type ProjectUpdateInput,
   type QuietTimeConfig,
   type Task,
   type TaskCreateInput,
@@ -45,6 +48,7 @@ import {
 import type { CoreContext } from "./repositories/context";
 import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
 import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
+import { ProjectRepository } from "./repositories/projects";
 import { RoleRepository } from "./repositories/roles";
 import { RunRepository, type ModelPricing, type RunStats, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
@@ -98,6 +102,7 @@ export class HelmCore {
   readonly oplog: OpLogEngine;
   readonly settings: SettingsRepository;
   readonly roles: RoleRepository;
+  readonly projects: ProjectRepository;
   readonly threads: ThreadRepository;
   readonly tasks: TaskRepository;
   readonly runs: RunRepository;
@@ -135,6 +140,7 @@ export class HelmCore {
     const ctx: CoreContext = { db: this.db, oplog: this.oplog, clock: this.clock, podId: this.podId };
     this.settings = new SettingsRepository(ctx);
     this.roles = new RoleRepository(ctx);
+    this.projects = new ProjectRepository(ctx);
     this.threads = new ThreadRepository(ctx, this.roles);
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles, opts.modelPricing);
@@ -206,6 +212,40 @@ export class HelmCore {
       protocolVersion: PROTOCOL_VERSION,
       uptimeSec: Math.max(0, (this.clock().getTime() - this.startedAt) / 1000),
     };
+  }
+
+  /* ======================================================================== */
+  /* Projects                                                                 */
+  /* ======================================================================== */
+
+  listProjects(opts: { includeArchived?: boolean } = {}): Project[] {
+    return this.projects.list(opts);
+  }
+
+  getProject(idOrSlug: string): Project | undefined {
+    return this.projects.resolve(idOrSlug);
+  }
+
+  createProject(input: ProjectCreateInput): Project {
+    const project = this.projects.create(input);
+    this.emit({ type: "project.created", project });
+    return project;
+  }
+
+  updateProject(input: ProjectUpdateInput): Project {
+    const project = this.projects.update(input);
+    this.emit({ type: "project.updated", project });
+    return project;
+  }
+
+  /** Archive (default) or restore a project. Tasks, decisions and memory in it are untouched. */
+  archiveProject(id: string, archived = true): Project {
+    const before = this.projects.require(id);
+    const project = this.projects.archive(before.id, archived);
+    if (!!before.archivedAt !== !!project.archivedAt) {
+      this.emit({ type: archived ? "project.archived" : "project.updated", project });
+    }
+    return project;
   }
 
   /* ======================================================================== */
@@ -507,7 +547,7 @@ export class HelmCore {
     return this.decisions.getNextOwnerDecision(opts);
   }
 
-  listDecisions(q: { status?: DecisionStatus[]; taskId?: string; limit?: number; cursor?: string } = {}) {
+  listDecisions(q: { status?: DecisionStatus[]; taskId?: string; projectId?: string | null; limit?: number; cursor?: string } = {}) {
     return this.decisions.listDecisions(q);
   }
 
@@ -711,12 +751,15 @@ export class HelmCore {
 
   applyRemoteOps(ops: readonly unknown[]): ApplyResult {
     const deletedAgents = new Set<AgentId>();
+    const knownProjects = new Set<string>(this.projects.list({ includeArchived: true }).map((p) => p.id));
+    const touchedProjects = new Set<string>();
     const unsubscribe = this.oplog.subscribe((op, origin) => {
       if (origin !== "remote") return;
       const { table, fields } = op.payload as unknown as OpPayload;
       if (table === "agent_roles" && typeof fields.deleted_at === "string" && isIdOf("agent", op.entityId)) {
         deletedAgents.add(op.entityId);
       }
+      if (table === "projects") touchedProjects.add(op.entityId);
     });
     let result: ApplyResult;
     try {
@@ -727,6 +770,12 @@ export class HelmCore {
     // Check the final projection after the batch commits and pending ops are retried.
     for (const agentId of deletedAgents) {
       if (!this.roles.get(agentId)) this.emit({ type: "agent.deleted", agentId });
+    }
+    // Replicated projects stream live like local ones (pickers update without a reload).
+    for (const id of touchedProjects) {
+      const project = this.projects.get(id);
+      if (!project) continue;
+      this.emit({ type: !knownProjects.has(id) ? "project.created" : project.archivedAt ? "project.archived" : "project.updated", project });
     }
     return result;
   }

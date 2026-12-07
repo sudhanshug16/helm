@@ -7,6 +7,7 @@
  */
 export * from "./common";
 export * from "./ids";
+export * from "./projects";
 export * from "./work-graph";
 export * from "./policy";
 export * from "./acp";

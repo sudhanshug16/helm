@@ -37,6 +37,7 @@ export const SYNCED_TABLES = {
   boundary_proposals: "id",
   event_routing_rules: "id",
   connectors: "id",
+  projects: "id",
 } as const;
 export type SyncedTable = keyof typeof SYNCED_TABLES;
 

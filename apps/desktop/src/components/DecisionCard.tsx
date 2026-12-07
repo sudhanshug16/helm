@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ChevronDown, ShieldCheck, X } from "lucide-react";
 import type { DecisionRequest, DecisionResolution, RiskClass } from "@helm/protocol";
-import { dateTime, isEditing, shortTime, textLabel } from "../lib/presentation";
+import { dateTime, decisionProjectId, isEditing, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
+import { ProjectBadge } from "./ProjectPicker";
 import { cx, Kbd, Pill, RoleAvatar, useAction, type Tone } from "./ui";
 
 export const riskTone: Record<RiskClass, Tone> = {
@@ -56,6 +57,7 @@ export function DecisionCard({ decision, compact = false, shortcuts = false }: {
       <div className="flex items-center gap-2">
         <RiskPill risk={decision.riskClass} />
         {!pending && <Pill tone={decision.status.startsWith("approved") ? "ok" : "quiet"}>{textLabel(decision.status)}</Pill>}
+        {!compact && <ProjectBadge projectId={decisionProjectId(decision, tasks)} />}
         <time className="ml-auto text-xs text-fg-3 tnum" title={dateTime(decision.createdAt)}>{compact ? shortTime(decision.createdAt) : dateTime(decision.createdAt)}</time>
       </div>
       <h2 className={cx("font-semibold tracking-[-0.01em] text-fg", compact ? "text-[14px] leading-5" : "text-[19px] leading-7")}>{decision.summary}</h2>

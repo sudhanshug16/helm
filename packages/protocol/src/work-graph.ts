@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Attachment, AuthorType, JsonObject, Timestamp } from "./common";
-import { AgentId, BreadcrumbId, MessageId, TaskId, TaskKey, ThreadId } from "./ids";
+import { AgentId, BreadcrumbId, MessageId, ProjectId, TaskId, TaskKey, ThreadId } from "./ids";
 
 export const TaskStatus = z.enum(["backlog", "working", "needs_decision", "parked", "ready", "shipped", "archived"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
@@ -102,8 +102,11 @@ export const Task = z.object({
   title: z.string().min(1).max(300),
   description: z.string().default(""),
   status: TaskStatus,
+  /** Legacy lens kept for compatibility; projects replace it in the UI. */
   domain: TaskDomain,
   priority: TaskPriority,
+  /** Unset = Global (not in any project). */
+  projectId: ProjectId.optional(),
   /** Role currently accountable for driving the task. */
   ownerRoleId: AgentId.optional(),
   assigneeRoleIds: z.array(AgentId).default([]),
@@ -140,6 +143,8 @@ export const TaskCreateInput = z.object({
   domain: TaskDomain.default("engineering"),
   priority: TaskPriority.default("normal"),
   status: TaskStatus.extract(["backlog", "working"]).default("backlog"),
+  /** Omit for a Global task. */
+  projectId: ProjectId.optional(),
   ownerRoleId: AgentId.optional(),
   assigneeRoleIds: z.array(AgentId).optional(),
   parentTaskId: TaskId.optional(),
@@ -155,6 +160,8 @@ export const TaskUpdateInput = z
     status: TaskStatus,
     domain: TaskDomain,
     priority: TaskPriority,
+    /** `null` moves the task back to Global. */
+    projectId: ProjectId.nullable(),
     ownerRoleId: AgentId.nullable(),
     assigneeRoleIds: z.array(AgentId),
     labels: z.array(z.string()),

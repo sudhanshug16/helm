@@ -4,11 +4,12 @@ import {
   MessageSquare, Pencil, Plus, Rocket, ShieldCheck, X,
 } from "lucide-react";
 import {
-  canTransitionTask, isPRReadyToShip, TaskDomain, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput,
+  canTransitionTask, isPRReadyToShip, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput,
 } from "@helm/protocol";
 import { dateTime, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { DecisionCard } from "./DecisionCard";
+import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { ThreadMessages, useThreadRead } from "./ThreadMessages";
 import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, RoleAvatar, Segmented, Spinner, useAction, type Tone } from "./ui";
@@ -209,10 +210,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                 onChange={(e) => void action.run(() => update({ priority: TaskPriority.parse(e.target.value) }))}>
                 {TaskPriority.options.map((priority) => <option key={priority} value={priority}>{textLabel(priority)}</option>)}
               </select></div></PropRow>
-            <PropRow label="Domain"><select className="field h-7 text-sm" aria-label="Domain" value={task.domain} disabled={action.busy}
-              onChange={(e) => void action.run(() => update({ domain: TaskDomain.parse(e.target.value) }))}>
-              {TaskDomain.options.map((domain) => <option key={domain} value={domain}>{textLabel(domain)}</option>)}
-            </select></PropRow>
+            <PropRow label="Project"><ProjectSelect value={task.projectId ?? null} disabled={action.busy}
+              onChange={(projectId) => void action.run(() => update({ projectId }))} /></PropRow>
             <PropRow label="Role"><span className="flex items-center gap-2 px-0.5">{owner ? <><RoleAvatar slug={owner.slug} size="sm" />{owner.name}</> : <span className="text-fg-3">Unassigned</span>}</span></PropRow>
             {task.dueAt && <PropRow label="SLA"><span className="px-0.5 tnum">{dateTime(task.dueAt)}</span></PropRow>}
             <PropRow label="Updated"><span className="px-0.5 text-fg-2 tnum">{dateTime(task.updatedAt)}</span></PropRow>
