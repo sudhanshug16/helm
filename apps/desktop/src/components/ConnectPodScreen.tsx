@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowRight, Check, Copy, Gauge, Globe, KeyRound, Laptop, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
-import { hostOf, latencyText, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
+import { hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 import { cx, Dot, Spinner } from "./ui";
 import logo from "../../src-tauri/icons/icon.png";
@@ -104,9 +104,10 @@ export function PairedPods() {
 
 /** Shown whenever no pod is connected: calm, centered, and one click from live. */
 export function ConnectPodScreen() {
-  const { origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, findingPod, connect, retryNow } = useHelmStore(useShallow((state) => ({
+  const { origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, findingPod, connect, retryNow, updatePodConfig } = useHelmStore(useShallow((state) => ({
     origin: state.origin, mode: state.mode, probing: state.probing, issue: state.issue, issueCode: state.issueCode,
     nextRetryAt: state.nextRetryAt, hasToken: state.hasToken, findingPod: state.findingPod, connect: state.connect, retryNow: state.retryNow,
+    updatePodConfig: state.updatePodConfig,
   })));
   const [url, setUrl] = useState(origin);
   const [token, setToken] = useState("");
@@ -163,11 +164,19 @@ export function ConnectPodScreen() {
         <form className="flex flex-col gap-3" onSubmit={(event) => {
           event.preventDefault();
           setError("");
-          try { connect(url || DEFAULT_DAEMON, token.trim() || undefined); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+          try {
+            const target = parsePodTarget(url, token);
+            if (target.meshToken) {
+              updatePodConfig((config) => mergePodsIntoConfig({ ...config, meshToken: target.meshToken }, [{ baseUrl: target.baseUrl, ...(target.name && { name: target.name }) }]));
+            }
+            connect(target.baseUrl, target.token);
+          } catch (reason) {
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
         }}>
-          <label className="label">Pod address
+          <label className="label">Pod address or join code
             <input className="field h-9 font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
-              autoComplete="off" placeholder={DEFAULT_DAEMON} aria-invalid={!!error} />
+              autoComplete="off" placeholder={`${DEFAULT_DAEMON} or helm-mesh:…`} aria-invalid={!!error} />
           </label>
           {tokenVisible ? <label className="label animate-fade-in">Pairing token
             <input className="field h-9 font-mono text-sm" type="password" value={token} onChange={(e) => setToken(e.target.value)}
@@ -185,7 +194,7 @@ export function ConnectPodScreen() {
       <div className="mt-6 w-full">
         <p className="section-title mb-2 px-0.5">Start a pod locally</p>
         <div className="flex flex-col gap-1.5">{snippets.map((item) => <CopySnippet key={item.command} {...item} />)}</div>
-        <p className="mt-3 px-0.5 text-xs text-fg-3">Helm connects automatically once <span className="font-mono">127.0.0.1:4242</span> answers. For a Tailscale pod, use its <span className="font-mono">100.x</span> address or MagicDNS name.</p>
+        <p className="mt-3 px-0.5 text-xs text-fg-3">Helm connects automatically once <span className="font-mono">127.0.0.1:4242</span> answers. For a remote pod, paste its <span className="font-mono">helm-mesh:</span> join code or its <span className="font-mono">100.x</span> Tailscale address.</p>
       </div>
     </main>
   </div>;

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcRequest, type PodNode, type RpcMethod } from "@helm/protocol";
+import { encodeMeshJoinCode, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcRequest, type PodNode, type RpcMethod } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { useHelmStore } from "../../store/useHelmStore";
 import { ConnectPodScreen, pairedPodChoices, PairedPodsList } from "../../components/ConnectPodScreen";
 import { DEFAULT_DAEMON } from "../helm-client";
 import {
-  candidateUrls, dedupeProbes, probeUntilFastest, emptyPodConfig, isLoopbackUrl, mergePodsIntoConfig, parsePodConfig, podChoices, probePod, probePods,
+  candidateUrls, dedupeProbes, probeUntilFastest, emptyPodConfig, isLoopbackUrl, mergePodsIntoConfig, parsePodConfig, parsePodTarget, podChoices, probePod, probePods,
   removePodFromConfig, selectFastest, tokenForPod, type PodProbe, type SharedPodConfig,
 } from "../pod-config";
 import { episodeKindLabel, episodePreview, episodeTitle, sizeLabel } from "../presentation";
@@ -317,7 +317,23 @@ describe("ConnectPodScreen paired pods", () => {
   });
 
   test("the screen renders without a connected pod", () => {
-    expect(renderToStaticMarkup(<ConnectPodScreen />)).toContain("Connect to your Helm pod");
+    const html = renderToStaticMarkup(<ConnectPodScreen />);
+    expect(html).toContain("Connect to your Helm pod");
+    expect(html).toContain("Pod address or join code");
+  });
+
+  test("parsePodTarget unpacks helm-mesh join codes as well as plain pod URLs", () => {
+    const code = encodeMeshJoinCode({ url: "http://100.75.158.99:4242", meshToken: "mesh-secret-token", podName: "jalebi" });
+    expect(parsePodTarget(code)).toEqual({
+      baseUrl: "http://100.75.158.99:4242",
+      token: "mesh-secret-token",
+      meshToken: "mesh-secret-token",
+      name: "jalebi",
+    });
+    expect(parsePodTarget("100.75.158.99:4242", "tok")).toEqual({
+      baseUrl: "http://100.75.158.99:4242",
+      token: "tok",
+    });
   });
 });
 

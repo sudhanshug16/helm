@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { MESH_JOIN_PREFIX, parseMeshJoinCode } from "@helm/protocol";
 import { DEFAULT_DAEMON, normalizeDaemonUrl, readPodBookmarks } from "./helm-client";
 
 /**
@@ -336,3 +337,25 @@ export function podChoices(input: {
 }
 
 export const latencyText = (ms?: number) => (ms === undefined ? "" : ms < 1 ? "<1ms" : `${Math.round(ms)}ms`);
+
+/**
+ * Accept either a pod URL (`http://100.x:4242`) or a `helm-mesh:...` join code.
+ * A join code unpacks the pod URL, mesh token, and optional name in one paste.
+ */
+export function parsePodTarget(raw: string, explicitToken?: string): { baseUrl: string; token?: string; meshToken?: string; name?: string } {
+  const value = raw.trim();
+  if (value.startsWith(MESH_JOIN_PREFIX)) {
+    const join = parseMeshJoinCode(value);
+    const baseUrl = normalizeDaemonUrl(join.url);
+    return {
+      baseUrl,
+      token: explicitToken?.trim() || join.meshToken,
+      meshToken: join.meshToken,
+      ...(join.podName && { name: join.podName }),
+    };
+  }
+  return {
+    baseUrl: normalizeDaemonUrl(value || DEFAULT_DAEMON),
+    ...(explicitToken?.trim() && { token: explicitToken.trim() }),
+  };
+}

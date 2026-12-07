@@ -8,9 +8,8 @@ import {
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
-import { DEFAULT_DAEMON, normalizeDaemonUrl } from "../lib/helm-client";
 import { canUpdateClient } from "../lib/desktop-updates";
-import { hostOf, latencyText, podChoices, removePodFromConfig, type PodChoice } from "../lib/pod-config";
+import { hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, removePodFromConfig, type PodChoice } from "../lib/pod-config";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
@@ -149,7 +148,11 @@ function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: 
   function addPod() {
     setError("");
     try {
-      pinPod(normalizeDaemonUrl(url || DEFAULT_DAEMON), token.trim() || undefined);
+      const target = parsePodTarget(url, token);
+      if (target.meshToken) {
+        updatePodConfig((config) => mergePodsIntoConfig({ ...config, meshToken: target.meshToken }, [{ baseUrl: target.baseUrl, ...(target.name && { name: target.name }) }]));
+      }
+      pinPod(target.baseUrl, target.token, target.name);
       close();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -198,10 +201,10 @@ function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: 
           })}
         </div>
         <details className="group/details rounded-lg border border-line px-3 py-2 open:pb-3">
-          <summary className="cursor-pointer text-xs text-fg-2 select-none marker:text-fg-3">Add a pod by address</summary>
+          <summary className="cursor-pointer text-xs text-fg-2 select-none marker:text-fg-3">Add a pod by address or join code</summary>
           <form className="mt-2.5 flex flex-col gap-2.5" onSubmit={(event) => { event.preventDefault(); addPod(); }}>
-            <label className="label">Pod address<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
-              placeholder="100.75.158.99:4242" /></label>
+            <label className="label">Pod address or join code<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
+              placeholder="100.75.158.99:4242 or helm-mesh:…" /></label>
             <label className="label">Pairing token<input className="field font-mono text-sm" type="password" value={token} autoComplete="off"
               onChange={(e) => setToken(e.target.value)} placeholder="Optional · paired pods use the mesh token" /></label>
             {error && <p role="alert" className="text-xs text-bad">{error}</p>}
