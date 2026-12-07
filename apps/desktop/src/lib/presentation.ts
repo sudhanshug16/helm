@@ -1,6 +1,6 @@
 import {
-  isSyncActive, type DecisionRequest, type MemoryFact, type PeerSyncProgress, type Project, type ProjectId, type TaskStatus, type TaskDomain,
-  type Task, type WorkingMemoryBlock,
+  isSyncActive, isTerminalRunStatus, type AgentRun, type DecisionRequest, type MemoryFact, type PeerSyncProgress, type Project, type ProjectId,
+  type TaskStatus, type TaskDomain, type Task, type WorkingMemoryBlock,
 } from "@helm/protocol";
 
 export const taskStatuses: Record<TaskStatus, string> = {
@@ -61,8 +61,48 @@ export function age(value: string, now = Date.now()) {
 
 export function taskSearch(task: Task, query: string) {
   const number = task.pr?.number;
-  const fields = [task.key, task.title, number ? `#${number} PR ${number} PR #${number} ${task.pr?.repo}` : ""].join(" ").toLowerCase();
+  const fields = [
+    task.key, task.title, task.description, ...task.labels, task.labels.map((label) => `#${label}`).join(" "),
+    number ? `#${number} PR ${number} PR #${number} ${task.pr?.repo}` : "",
+  ].join(" ").toLowerCase();
   return query.trim().toLowerCase().split(/\s+/).every((term) => fields.includes(term));
+}
+
+/** `⌘` on macOS, `Ctrl` elsewhere — for shortcut hints. */
+export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
+export const modKey = isMac ? "⌘" : "Ctrl";
+
+/** Run wall time: "42s", "3m 05s", "1h 12m"; live runs measure to `now`. */
+export function runDuration(run: Pick<AgentRun, "startedAt" | "finishedAt">, now = Date.now()) {
+  if (!run.startedAt) return "—";
+  const end = run.finishedAt ? new Date(run.finishedAt).getTime() : now;
+  const seconds = Math.max(0, Math.round((end - new Date(run.startedAt).getTime()) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+  return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+const runTime = (run: AgentRun) => run.startedAt ?? run.finishedAt ?? "";
+
+/** The most recent run on a thread (by start time), live or finished. */
+export function latestRun(runs: readonly AgentRun[], threadId?: string): AgentRun | undefined {
+  if (!threadId) return undefined;
+  let latest: AgentRun | undefined;
+  for (const run of runs) {
+    if (run.threadId !== threadId) continue;
+    if (!latest || runTime(run) > runTime(latest) || (runTime(run) === runTime(latest) && run.id > latest.id)) latest = run;
+  }
+  return latest;
+}
+
+/** Runs that still hold the agent: queued, running, or parked on a decision / input. */
+export const isLiveRun = (run: AgentRun) => !isTerminalRunStatus(run.status);
+
+/** Finished runs, most recently finished first. */
+export function recentRuns(runs: readonly AgentRun[], limit = 50): AgentRun[] {
+  return runs.filter((run) => isTerminalRunStatus(run.status))
+    .sort((a, b) => (b.finishedAt ?? b.startedAt ?? "").localeCompare(a.finishedAt ?? a.startedAt ?? "") || b.id.localeCompare(a.id))
+    .slice(0, limit);
 }
 
 export function isEditing(target: EventTarget | null) {

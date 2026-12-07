@@ -228,4 +228,13 @@
   .markdown hr { @apply border-line; }
   .markdown table { @apply w-full border-collapse text-sm; }
   .markdown th, .markdown td { @apply border border-line px-2 py-1 text-left; }
+  .markdown th { @apply bg-field font-semibold; }
+  .markdown-table { @apply max-w-full overflow-x-auto; }
+  .markdown del { @apply text-fg-3; }
+  .markdown ul.contains-task-list { @apply list-none pl-1; }
+  .markdown .task-list-item { @apply flex items-baseline gap-2; }
+  .markdown .task-list-item > ul, .markdown .task-list-item > ol { @apply basis-full; }
+  .markdown-check { @apply relative top-px size-3.5 shrink-0 accent-[var(--c-fg-2)]; }
+  .markdown-image { @apply max-h-[320px] max-w-full rounded-lg border border-line; }
+  .markdown a.markdown-image-link { @apply inline-flex max-w-full items-center gap-1.5 rounded-md border border-line bg-field px-2 py-0.5 text-xs no-underline hover:border-line-2; }
 }

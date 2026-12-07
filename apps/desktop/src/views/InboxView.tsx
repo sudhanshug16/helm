@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, CheckCheck, Inbox, Link2, MoonStar, Sparkles, X } from "lucide-react";
 import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
 import { DecisionCard, RiskPill } from "../components/DecisionCard";
-import { cx, EmptyState, Kbd, Pill, Segmented, Toggle, useAction, ViewHeader } from "../components/ui";
+import { cx, EmptyState, Kbd, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
 import { ProjectBadge, ProjectPicker } from "../components/ProjectPicker";
 import { dateTime, decisionProjectId, isEditing, matchesDecisionProject, projectById, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 export function EvidenceLink({ id }: { id: MessageId }) {
-  const { messages, openThread, notify, call, threads } = useHelmStore();
+  const { openThread, notify, call } = useHelmStore(useShallow((state) => ({ openThread: state.openThread, notify: state.notify, call: state.call })));
   const action = useAction();
   return <button className="pill font-mono hover:border-line-2 hover:text-fg" disabled={action.busy} title={`Open source message ${id}`} onClick={() => void action.run(async () => {
+    const { messages, threads } = useHelmStore.getState();
     const known = Object.values(messages).flat().find((message) => message.id === id);
     if (known) { openThread(known.threadId, id); return; }
     for (const thread of threads) {
@@ -60,8 +62,9 @@ export function QuietBar({ config }: { config: QuietTimeConfig }) {
 
 function BoundaryCard({ proposal }: { proposal: BoundaryProposal }) {
   const action = useAction();
-  const { call, messages } = useHelmStore();
-  const known = Object.values(messages).flat();
+  const call = useHelmStore((state) => state.call);
+  const known = useHelmStore(useShallow((state) => proposal.evidenceMessageIds
+    .map((id) => Object.values(state.messages).flat().find((message) => message.id === id))));
   const resolve = (approve: boolean) => void action.run(async () => {
     const result = await call("memory.proposals.resolve", { id: proposal.id, approve });
     useHelmStore.setState((state) => ({ proposals: upsert(state.proposals, result.proposal) }));
@@ -77,8 +80,8 @@ function BoundaryCard({ proposal }: { proposal: BoundaryProposal }) {
     <pre className="rounded-lg border border-line bg-canvas px-3 py-2.5 font-mono text-xs leading-5 whitespace-pre-wrap text-fg">{proposal.proposedRule}</pre>
     {proposal.evidenceMessageIds.length > 0 && <div className="flex flex-col gap-2">
       <p className="section-title">Evidence</p>
-      {proposal.evidenceMessageIds.map((id) => {
-        const message = known.find((item) => item.id === id);
+      {proposal.evidenceMessageIds.map((id, index) => {
+        const message = known[index];
         return <div key={id} className="flex items-start gap-2">
           {message ? <blockquote className="min-w-0 flex-1 border-l-2 border-line-2 pl-3 text-sm text-fg-2 italic">
             “{message.content.length > 220 ? `${message.content.slice(0, 220)}…` : message.content}”
@@ -95,7 +98,7 @@ function BoundaryCard({ proposal }: { proposal: BoundaryProposal }) {
 }
 
 export function QuietTimeSettings() {
-  const { quiet, call, notify } = useHelmStore();
+  const { quiet, call, notify } = useHelmStore(useShallow((state) => ({ quiet: state.quiet, call: state.call, notify: state.notify })));
   const [draft, setDraft] = useState(quiet);
   const [mutedKinds, setMutedKinds] = useState(quiet.mutedEventKinds.join(", "));
   const action = useAction();
@@ -149,10 +152,19 @@ function QueueItem({ decision, active, onSelect }: { decision: DecisionRequest; 
 }
 
 export function InboxView({ quietFocus }: { quietFocus: number }) {
-  const { decisions: allDecisions, proposals, quiet, tasks, activeProjectId, projects } = useHelmStore();
+  const { decisions: allDecisions, proposals, quiet, tasks, activeProjectId, projects, callSystem, notify } = useHelmStore(useShallow((state) => ({
+    decisions: state.decisions, proposals: state.proposals, quiet: state.quiet, tasks: state.tasks,
+    activeProjectId: state.activeProjectId, projects: state.projects, callSystem: state.callSystem, notify: state.notify,
+  })));
   const activeProject = projectById(projects, activeProjectId ?? undefined);
   const decisions = useMemo(() => allDecisions.filter((item) => matchesDecisionProject(item, tasks, activeProjectId)),
     [allDecisions, tasks, activeProjectId]);
+  const learner = useAction();
+  const runLearner = () => void learner.run(async () => {
+    const { proposals: found } = await callSystem("learner.run", {});
+    useHelmStore.setState((state) => ({ proposals: found.reduce(upsert, state.proposals) }));
+    notify(found.length ? `${found.length} new boundary ${found.length === 1 ? "proposal" : "proposals"}` : "No new boundary proposals yet — resolve a few more decisions first.");
+  });
   const [tab, setTab] = useState<"decisions" | "boundaries" | "quiet">("decisions");
   const [filter, setFilter] = useState<"pending" | "resolved">("pending");
   const [selected, setSelected] = useState<DecisionRequest["id"]>();
@@ -168,7 +180,7 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
   try { quietNow = isQuietTime(quiet); } catch { /* invalid timezone is surfaced in the settings form */ }
   useEffect(() => {
     const keydown = (e: KeyboardEvent) => {
-      if (tab !== "decisions" || isEditing(e.target) || e.metaKey || e.ctrlKey || (e.key !== "j" && e.key !== "k" && e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+      if (tab !== "decisions" || isEditing(e.target) || e.metaKey || e.ctrlKey || e.altKey || document.querySelector("dialog[open]") || (e.key !== "j" && e.key !== "k" && e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
       const item = queue[index + (e.key === "j" || e.key === "ArrowDown" ? 1 : -1)];
       if (item) { e.preventDefault(); setSelected(item.id); document.querySelector(`[data-decision="${item.id}"]`)?.scrollIntoView({ block: "nearest" }); }
     };
@@ -191,10 +203,13 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
     </ViewHeader>
     {tab === "quiet" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto max-w-[640px] px-6 py-8"><QuietTimeSettings /></div></div>
       : tab === "boundaries" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-6 py-8">
-        <p className="text-sm text-fg-3">The Boundary Learner reads how you resolve decisions and proposes durable rules. Nothing changes until you approve.</p>
+        <div className="flex items-start gap-4">
+          <p className="flex-1 text-sm text-fg-3">The Boundary Learner reads how you resolve decisions and proposes durable rules. Nothing changes until you approve.</p>
+          <button className="btn shrink-0" disabled={learner.busy} onClick={runLearner}>{learner.busy ? <Spinner size={12} /> : <Sparkles size={13} />} Run boundary learner</button>
+        </div>
         {[...proposals].sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending") || b.createdAt.localeCompare(a.createdAt))
           .map((proposal) => <BoundaryCard key={proposal.id} proposal={proposal} />)}
-        {!proposals.length && <EmptyState icon={Sparkles} title="No proposals yet">After a few decisions, run the learner from System to suggest rules that save you approvals.</EmptyState>}
+        {!proposals.length && <EmptyState icon={Sparkles} title="No proposals yet">After a few decisions, run the boundary learner to suggest rules that save you approvals.</EmptyState>}
       </div></div>
         : <div className="flex min-h-0 flex-1">
           <aside className="flex w-[340px] shrink-0 flex-col border-r border-line bg-rail">

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, ArrowUpRight, Check, Chrome, Copy, Cpu, Globe, Laptop, Plus, RefreshCw, Server, Settings2, Square, X } from "lucide-react";
-import { isSyncActive, isTerminalRunStatus, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
+import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
-import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
-import { age, compact, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
+import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
+import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { SystemIntegrations } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
@@ -78,7 +79,9 @@ function JoinCodeModal({ info, close }: { info: JoinInfo; close: () => void }) {
 }
 
 function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSystemOutput<"browser.status">; browserLoaded: boolean }) {
-  const { session, pods: storePods, callSystem, refreshLive, notify, syncProgress } = useHelmStore();
+  const { session, pods: storePods, callSystem, refreshLive, notify, syncProgress } = useHelmStore(useShallow((state) => ({
+    session: state.session, pods: state.pods, callSystem: state.callSystem, refreshLive: state.refreshLive, notify: state.notify, syncProgress: state.syncProgress,
+  })));
   const [now, setNow] = useState(() => Date.now());
   const [mesh, setMesh] = useState<{ session: number; status: MeshStatus }>();
   const [adding, setAdding] = useState(false);
@@ -231,8 +234,34 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
   </Panel>;
 }
 
+const finishedTone: Partial<Record<AgentRun["status"], Tone>> = { completed: "ok", failed: "bad", cancelled: "quiet" };
+
+function RecentRunRow({ run, role, task, pod, openThread }: {
+  run: AgentRun; role?: { name: string; slug: string }; task?: { key: string; title: string }; pod?: PodNode; openThread: (id: AgentRun["threadId"]) => void;
+}) {
+  return <tr className="group border-b border-line align-top last:border-0 hover:bg-hover">
+    <td className="px-4 py-2.5"><span className="flex items-center gap-2"><RoleAvatar slug={role?.slug} size="sm" />
+      <span className="min-w-0"><span className="block truncate font-medium">{role?.name ?? "Agent"}</span><span className="block truncate font-mono text-2xs text-fg-3">{run.model}</span></span></span></td>
+    <td className="max-w-[300px] px-4 py-2.5">
+      <button className="flex max-w-full items-center gap-1.5 text-left hover:text-fg" title="Open thread" onClick={() => openThread(run.threadId)}>
+        {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
+        <span className="truncate text-fg-2">{task?.title ?? run.summary ?? "Thread run"}</span><ArrowUpRight size={11} className="shrink-0 text-fg-3" /></button>
+      {run.status === "failed" && <p className="mt-1 line-clamp-2 text-xs text-bad selectable" title={run.error}>{run.error?.trim() || "Failed without an error message"}</p>}
+    </td>
+    <td className="px-4 py-2.5 text-fg-2">{pod?.name ?? "—"}</td>
+    <td className="px-4 py-2.5"><Pill tone={finishedTone[run.status] ?? "quiet"}>{textLabel(run.status)}</Pill></td>
+    <td className="px-4 py-2.5 text-right text-fg-2 tnum">{runDuration(run)}</td>
+    <td className="px-4 py-2.5 text-right text-2xs text-fg-3 tnum">{shortTime(run.finishedAt ?? run.startedAt)}</td>
+  </tr>;
+}
+
 export function SystemView({ openSettings }: { openSettings: () => void }) {
-  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, podsFocus, updatesFocus, openUpdates } = useHelmStore();
+  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, podsFocus, updatesFocus, openUpdates } = useHelmStore(useShallow((state) => ({
+    session: state.session, runs: state.runs, roles: state.roles, tasks: state.tasks, pods: state.pods, call: state.call, callSystem: state.callSystem,
+    openTask: state.openTask, openThread: state.openThread, streamOnline: state.streamOnline, podsFocus: state.podsFocus,
+    updatesFocus: state.updatesFocus, openUpdates: state.openUpdates,
+  })));
+  const [runView, setRunView] = useState<"active" | "recent">("active");
   useEffect(() => {
     if (!podsFocus) return;
     const frame = requestAnimationFrame(() => document.getElementById("system-pods")?.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -261,6 +290,8 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
   }, [callSystem, session]);
   const browserStatus = browser?.session === session ? browser.status : undefined;
   const active = runs.filter((run) => !isTerminalRunStatus(run.status)).sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""));
+  const recent = recentRuns(runs);
+  const failedRecent = recent.filter((run) => run.status === "failed").length;
   const totals = runs.reduce((total, run) => ({
     tokens: total.tokens + run.inputTokens + run.outputTokens, cached: total.cached + run.cachedTokens, cost: total.cost + run.estimatedCostUsd,
   }), { tokens: 0, cached: 0, cost: 0 });
@@ -285,8 +316,11 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
         </div>
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-          <Panel title="Live run registry" icon={Activity} className="xl:col-span-2" actions={<Pill tone={active.length ? "info" : "quiet"}>{active.length} active</Pill>}>
-            {active.length ? <table className="w-full text-sm">
+          <Panel title="Live run registry" icon={Activity} className="xl:col-span-2" actions={<Segmented label="Runs" size="sm" value={runView} onChange={setRunView} options={[
+            { value: "active", label: "Active", count: active.length },
+            { value: "recent", label: <>Recent{failedRecent > 0 && <span className="size-1.5 rounded-full bg-bad" aria-label={`${failedRecent} failed`} />}</>, count: recent.length },
+          ]} />}>
+            {runView === "active" ? active.length ? <table className="w-full text-sm">
               <thead><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
                 <th className="px-4 py-2 font-medium">Agent</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
                 <th className="px-4 py-2 font-medium">Status</th><th className="px-4 py-2 text-right font-medium">Tokens</th><th className="w-20 px-4 py-2" /></tr></thead>
@@ -309,7 +343,14 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
                   })}><Square size={9} fill="currentColor" /> Stop</button></td>
                 </tr>;
               })}</tbody>
-            </table> : <EmptyState compact icon={Activity} title="No runs in flight">Agents start runs when you dispatch a task, message them, or an event routes to them.</EmptyState>}
+            </table> : <EmptyState compact icon={Activity} title="No runs in flight">Agents start runs when you dispatch a task, message them, or an event routes to them.</EmptyState>
+              : recent.length ? <div className="max-h-[420px] overflow-y-auto"><table className="w-full text-sm">
+                <thead className="sticky top-0 bg-surface"><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
+                  <th className="px-4 py-2 font-medium">Agent</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
+                  <th className="px-4 py-2 font-medium">Status</th><th className="px-4 py-2 text-right font-medium">Duration</th><th className="px-4 py-2 text-right font-medium">Finished</th></tr></thead>
+                <tbody>{recent.map((run) => <RecentRunRow key={run.id} run={run} role={roles.find((item) => item.id === run.agentId)}
+                  task={tasks.find((item) => item.id === run.taskId)} pod={pods.find((pod) => pod.id === run.podId)} openThread={openThread} />)}</tbody>
+              </table></div> : <EmptyState compact icon={Activity} title="No finished runs loaded">Completed, failed and cancelled runs show up here with their errors.</EmptyState>}
           </Panel>
           <Panel title="Usage by role" icon={Cpu}>
             {usage.length ? <div className="flex flex-col gap-3 p-4">{usage.map(({ role, tokens, cost }) => <div key={role.id} className="flex flex-col gap-1.5">

@@ -16,7 +16,7 @@ import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal, ProjectsNav } from "./ProjectPicker";
 import { ConnectPodScreen } from "./ConnectPodScreen";
-import { activeSyncs, etaText, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
+import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
 import { cx, Dot, Kbd, Modal, Pill, ProgressBar, Segmented, Spinner, useAction } from "./ui";
 import logo from "../../src-tauri/icons/128x128.png";
 
@@ -35,8 +35,6 @@ const sections = [
 
 type ThemePref = "dark" | "light" | "system";
 const platform = isTauri() ? (/Mac/.test(navigator.userAgent) ? "mac" : "desktop") : "web";
-const isMac = /Mac/.test(navigator.userAgent);
-const mod = isMac ? "⌘" : "Ctrl";
 
 function savedTheme(): ThemePref {
   try {
@@ -231,7 +229,8 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state),
-    count: state.decisions.filter((decision) => decision.status === "pending").length,
+    // Inbox badge: decisions waiting on the owner plus boundary rules waiting for review.
+    count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length,
   })));
   const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, count } = shell;
   const [theme, setTheme] = useState<ThemePref>(savedTheme);
@@ -260,6 +259,18 @@ export function AppShell() {
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 30_000);
     return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    // Global `C`: new task from anywhere (Board's quick add), unless typing or a dialog is open.
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== "c" || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.repeat) return;
+      if (isEditing(event.target) || document.querySelector("dialog[open]") || useHelmStore.getState().mode !== "live") return;
+      event.preventDefault();
+      useHelmStore.getState().navigate("board");
+      setFocus((value) => value + 1);
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
   }, []);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {

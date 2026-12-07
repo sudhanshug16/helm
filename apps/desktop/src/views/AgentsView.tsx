@@ -1,19 +1,35 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Trash2 } from "lucide-react";
-import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
+import { ActiveRunBar } from "../components/ActiveRunBar";
 import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
 import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader } from "../components/ui";
 import { age } from "../lib/presentation";
 import { applyEvent, upsert, useHelmStore } from "../store/useHelmStore";
 
-function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDelete, isMain, onNewChat }: {
+/** The role's main thread, or — before one exists — its most recently active chat. */
+export function defaultThreadFor(roleThreads: readonly Thread[]): Thread | undefined {
+  return roleThreads.find((thread) => thread.kind === "role_main")
+    ?? [...roleThreads].filter((thread) => thread.status === "active").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+}
+
+function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDelete, isMain, onNewChat, onStarted }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
-  onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void;
+  onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void; onStarted: (threadId: ThreadId) => void;
 }) {
-  const { call, messageId, runs } = useHelmStore();
+  const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({ call: state.call, callSystem: state.callSystem, messageId: state.messageId })));
+  const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
-  const running = !!thread && runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status));
+  /** First message to an agent with no chat yet: opens its main thread and wakes it. */
+  const startChat = async (content: string) => {
+    if (!role) return;
+    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content });
+    const { items } = await call("threads.list", { roleId: role.id, limit: 100 });
+    useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
+    onStarted(threadId as ThreadId);
+  };
   return <section className="flex min-w-0 flex-1 flex-col">
     <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-5">
       <RoleAvatar slug={role?.slug} live={running} />
@@ -33,22 +49,37 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
     {thread ? <>
       <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} />
       <div className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
+        <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
         <Composer key={thread.id} autoFocus placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
           disabled={thread.status === "archived"} send={async (content) => {
             const { message } = await call("threads.send", { threadId: thread.id, content, wake: true });
             useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
           }} />
       </div></div>
-    </> : <EmptyState icon={MessageSquare} title={role ? `No conversation with ${role.name} yet` : "Pick an agent"}
-      action={role && <button className="btn btn-primary" onClick={onNewChat}><Plus size={13} /> Start a chat</button>}>
-      {role ? "Open a chat to brief this agent, explore an idea, or hand off work. Its main thread appears here once it starts working." : "Choose a role on the left, or create a new agent."}
-    </EmptyState>}
+    </> : <>
+      <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
+        <EmptyState icon={MessageSquare} title={role ? `No conversation with ${role.name} yet` : "Pick an agent"}
+          action={role && <>
+            <button className="btn btn-primary" onClick={() => document.querySelector<HTMLTextAreaElement>("[data-start-chat] textarea")?.focus()}>
+              <Plus size={13} /> Start a chat</button>
+            <button className="btn btn-ghost" onClick={onNewChat}>New side chat</button>
+          </>}>
+          {role ? "Brief this agent, explore an idea, or hand off work. Your first message opens its main thread and wakes it." : "Choose a role on the left, or create a new agent."}
+        </EmptyState>
+      </div>
+      {role && <div data-start-chat className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
+        <Composer key={role.id} autoFocus placeholder={`Message ${role.name}…`} send={startChat} />
+      </div></div>}
+    </>}
   </section>;
 }
 
 export function AgentsView() {
-  const state = useHelmStore();
-  const { roles, threads, threadId, openThread, call, deleteAgent, tasks, session, runs } = state;
+  const { roles, threads, threadId, openThread, openTask, call, deleteAgent, tasks, session, liveAgents } = useHelmStore(useShallow((state) => ({
+    roles: state.roles, threads: state.threads, threadId: state.threadId, openThread: state.openThread, openTask: state.openTask, call: state.call,
+    deleteAgent: state.deleteAgent, tasks: state.tasks, session: state.session,
+    liveAgents: [...new Set(state.runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.agentId))].sort().join(" "),
+  })));
   const [roleId, setRoleId] = useState<AgentRole["id"]>();
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
@@ -67,12 +98,12 @@ export function AgentsView() {
     ?? roles.find((item) => item.id === roleId) ?? roles[0];
   const roleThreads = threads.filter((item) => item.roleId === role?.id);
   const main = roleThreads.find((thread) => thread.kind === "role_main");
-  const current = roleThreads.find((thread) => thread.id === selectedId) ?? main;
+  const current = roleThreads.find((thread) => thread.id === selectedId) ?? defaultThreadFor(roleThreads);
   const side = roleThreads.filter((thread) => thread.kind !== "role_main").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const activeSide = side.filter((thread) => thread.status !== "archived");
   const archivedSide = side.filter((thread) => thread.status === "archived");
   const select = (thread?: Thread) => { setSelectedId(thread?.id); if (thread) openThread(thread.id); };
-  const isLive = (id: AgentRole["id"]) => runs.some((run) => run.agentId === id && !isTerminalRunStatus(run.status));
+  const isLive = (id: AgentRole["id"]) => liveAgents.split(" ").includes(id);
   const unreadFor = (id: AgentRole["id"]) => threads.filter((thread) => thread.roleId === id).reduce((sum, thread) => sum + thread.unreadCount, 0);
   const createSide = async (title: string, source?: Thread, message?: ThreadMessage, taskId?: Thread["taskId"]) => {
     if (!role) return;
@@ -84,6 +115,13 @@ export function AgentsView() {
     setShowSide(true);
     setNewChat(false);
   };
+  // Stable identity so memoized transcript rows don't re-render on every store update.
+  const forkSource = useRef({ current, role, createSide });
+  forkSource.current = { current, role, createSide };
+  const fork = useCallback((message: ThreadMessage) => {
+    const { current: source, role: owner, createSide: create } = forkSource.current;
+    return create(`Branch · ${source?.title || owner?.name}`, source, message);
+  }, [forkSource]);
   const permanent = roles.filter((item) => item.kind === "permanent");
   const ephemeral = roles.filter((item) => item.kind !== "permanent");
 
@@ -124,7 +162,7 @@ export function AgentsView() {
           useHelmStore.setState((s) => ({ threads: s.threads.map((item) => item.id === thread.id ? { ...item, status: "archived" } : item) }));
           if (active) select(main);
         })}><Archive size={11} /> Archive</button>}
-        {thread.taskId && <button className="btn btn-ghost h-6 px-1.5 text-2xs" onClick={() => state.openTask(thread.taskId)}><ArrowUpRight size={11} /> Task</button>}
+        {thread.taskId && <button className="btn btn-ghost h-6 px-1.5 text-2xs" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={11} /> Task</button>}
       </div>
     </div>;
   };
@@ -143,8 +181,8 @@ export function AgentsView() {
             {group.items.map(roleButton)}</div>)}
       </aside>
       <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
-        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)}
-        onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)} />
+        onFork={fork} onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)}
+        onStarted={(id) => { setSelectedId(id); openThread(id); }} />
       {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
           <h2 className="text-sm font-semibold">Side chats</h2><span className="text-xs text-fg-3 tnum">{activeSide.length}</span>

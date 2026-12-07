@@ -87,6 +87,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const [quickProject, setQuickProject] = useState<ProjectId | null>(activeProjectId);
   useEffect(() => { setQuickProject(activeProjectId); }, [activeProjectId]);
   const activeProject = projectById(projects, activeProjectId ?? undefined);
+  /** Quick add either dispatches to an agent right away or files the task in Backlog without waking anyone. */
+  const [addMode, setAddMode] = useState<"dispatch" | "backlog">("dispatch");
   const [filter, setFilter] = useState("");
   const [historyError, setHistoryError] = useState("");
   const quick = useRef<HTMLInputElement>(null);
@@ -96,7 +98,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const scrollKey = `${collection}:${view}`;
 
   useEffect(() => { try { localStorage.setItem("helm.board.view", view); } catch { /* storage may be disabled */ } }, [view]);
-  useEffect(() => { if (addFocus) quick.current?.focus(); }, [addFocus]);
+  useEffect(() => { if (addFocus) { setAddMode("dispatch"); quick.current?.focus(); } }, [addFocus]);
+  const startAdd = (mode: "dispatch" | "backlog") => { setAddMode(mode); quick.current?.focus(); };
   useEffect(() => { void getCounts().catch(() => {}); }, [session, getCounts]);
   useEffect(() => {
     if (collection === "active" || history[collection]) return;
@@ -111,8 +114,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   }, [scrollKey, history]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (isEditing(event.target) || event.metaKey || event.ctrlKey || event.altKey || useHelmStore.getState().taskId) return;
-      if (event.key === "c") { event.preventDefault(); quick.current?.focus(); }
+      if (isEditing(event.target) || event.metaKey || event.ctrlKey || event.altKey || useHelmStore.getState().taskId || document.querySelector("dialog[open]")) return;
+      // `C` (new task) is global — see AppShell.
       if (event.key === "/") { event.preventDefault(); document.getElementById("board-filter")?.focus(); }
     };
     window.addEventListener("keydown", keydown);
@@ -147,9 +150,9 @@ export function BoardView({ addFocus }: { addFocus: number }) {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Board" icon={LayoutGrid}>
-      <label className="relative hidden md:block">
+      <label className="relative block">
         <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
-        <input id="board-filter" className="field h-7 w-52 pr-7 pl-7 text-sm" placeholder="Filter tasks" value={filter}
+        <input id="board-filter" aria-label="Filter tasks" className="field h-7 w-32 pr-7 pl-7 text-sm transition-[width] focus:w-52 md:w-52" placeholder="Filter tasks" value={filter}
           onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { setFilter(""); event.currentTarget.blur(); } }} />
         {filter ? <button type="button" aria-label="Clear filter" onClick={() => setFilter("")} className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>
           : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
@@ -159,7 +162,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
         { value: "board", label: <Columns3 size={13} />, title: "Board" },
         { value: "list", label: <Rows3 size={13} />, title: "List" },
       ]} />
-      <button className="btn btn-primary" onClick={() => quick.current?.focus()} title="New task (C)"><Plus size={13} strokeWidth={2.2} /> New task <span className="ml-0.5 rounded-[3px] bg-primary-ink/10 px-1 text-2xs opacity-70">C</span></button>
+      <button className="btn btn-primary" onClick={() => startAdd("dispatch")} title="New task (C)"><Plus size={13} strokeWidth={2.2} /> New task <span className="ml-0.5 rounded-[3px] bg-primary-ink/10 px-1 text-2xs opacity-70">C</span></button>
     </ViewHeader>
 
     <div className="flex shrink-0 flex-col gap-3 px-5 pt-4 pb-3">
@@ -168,18 +171,22 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
-            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject }); setTitle(""); switchCollection("active"); });
+            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch" }); setTitle(""); switchCollection("active"); });
           }}>
           {action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}
           <input ref={quick} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} aria-label="New task"
             onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }}
             placeholder="New task — bug, feature, ops issue…" disabled={action.busy}
             className="min-w-0 flex-1 bg-transparent text-base text-fg outline-none placeholder:text-fg-3" />
-          <span className={cx("flex items-center gap-1.5 text-2xs text-fg-3 transition-opacity", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
-            <Kbd><CornerDownLeft size={10} /></Kbd> create & dispatch{!roles.length && " (no agents yet)"}
+          <span className={cx("hidden items-center gap-1.5 text-2xs text-fg-3 transition-opacity sm:flex", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
+            <Kbd><CornerDownLeft size={10} /></Kbd> {addMode === "dispatch" ? `create & dispatch${!roles.length ? " (no agents yet)" : ""}` : "add to backlog"}
           </span>
           {projects.length > 0 && <ProjectSelect label="New task project" value={quickProject} onChange={setQuickProject} disabled={action.busy}
             className="h-6 max-w-[150px] border-transparent bg-transparent text-xs text-fg-3 hover:border-line hover:text-fg-2" />}
+          <Segmented label="When created" size="sm" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
+            { value: "dispatch", label: "Dispatch", title: "Create in Working and wake the owner agent" },
+            { value: "backlog", label: "Backlog", title: "File in Backlog without waking an agent" },
+          ]} />
         </form>
         <Segmented label="Collection" value={collection} onChange={switchCollection} options={[
           { value: "active", label: "Active", count: lensTotal },
@@ -231,7 +238,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
                 <header className="flex h-10 shrink-0 items-center gap-2 px-3">
                   <StatusIcon status={status} /><h2 className="text-[13px] font-medium text-fg">{taskStatuses[status]}</h2>
                   <span className="text-xs text-fg-3 tnum">{visible.length}</span>
-                  {status === "backlog" && <button className="icon-btn ml-auto size-6" title="New task (C)" aria-label="Add a task" onClick={() => quick.current?.focus()}><Plus size={13} /></button>}
+                  {status === "backlog" && <button className="icon-btn ml-auto size-6" title="Add to Backlog (no agent is woken)" aria-label="Add a task to Backlog" onClick={() => startAdd("backlog")}><Plus size={13} /></button>}
                 </header>
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
                   {visible.map((task) => <TaskCard key={task.id} task={task} onOpen={open} />)}

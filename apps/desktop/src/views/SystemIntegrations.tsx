@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import {
-  ArrowDownToLine, Bot, Braces, Cable, CircleDot, Database, GitFork, Github, Plus, RefreshCw, Slack, Smartphone, Sparkles, Terminal, Timer, Webhook,
+  ArrowDownToLine, Bot, Braces, Cable, Check, Chrome, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, OctagonX, Plus, RefreshCw, Slack,
+  Smartphone, Sparkles, Terminal, Timer, Trash2, Webhook,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import {
   ConnectorKind, EventSource, McpServerConfig, RoutingAction,
   type ConnectorConfig, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule,
@@ -9,10 +11,13 @@ import {
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { shortTime, textLabel } from "../lib/presentation";
+import { splitArgs } from "../lib/shell-args";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 type ImportReport = DaemonSystemOutput<"importer.helm_v1">["report"];
 type Cli = DaemonSystemOutput<"cli.list">["clis"][number];
+type MuseSummary = DaemonSystemOutput<"importer.muse_bundle">;
+type Pairing = DaemonSystemOutput<"browser.pairing">;
 
 const connectorIcons: Record<ConnectorKind, typeof Slack> = { slack: Slack, github: Github, webhook: Webhook, cron: Timer, android: Smartphone };
 const connectorTone = (item: ConnectorConfig): Tone => !item.enabled ? "quiet" : item.status === "connected" ? "ok" : item.status === "error" ? "bad" : item.status === "connecting" ? "warn" : "quiet";
@@ -50,7 +55,7 @@ function RegisterMcpDialog({ close, onSaved }: { close: () => void; onSaved: (se
         const config = McpServerConfig.parse({
           id: get("id"), name: get("name"), transport, enabled,
           ...(transport === "http" ? { url: get("url"), headers: parsePairs(get("pairs"), "Headers") }
-            : { command: get("command"), args: get("args") ? get("args").split(/\s+/) : [], env: parsePairs(get("pairs"), "Environment") }),
+            : { command: get("command"), args: splitArgs(get("args")), env: parsePairs(get("pairs"), "Environment") }),
         });
         const { server } = await callSystem("mcp.servers.register", config);
         onSaved(server);
@@ -66,7 +71,8 @@ function RegisterMcpDialog({ close, onSaved }: { close: () => void; onSaved: (se
         ? <label className="label">URL<input className="field font-mono text-sm" name="url" type="url" required placeholder="https://mcp.example.com/mcp" /></label>
         : <div className="grid grid-cols-2 gap-3">
           <label className="label">Command<input className="field font-mono text-sm" name="command" required placeholder="npx" /></label>
-          <label className="label">Arguments<input className="field font-mono text-sm" name="args" placeholder="-y @acme/mcp-server" /></label>
+          <label className="label">Arguments<input className="field font-mono text-sm" name="args" placeholder={'-y @acme/mcp-server --root "/My Docs"'}
+            title="Quote arguments that contain spaces" /></label>
         </div>}
       <label className="label">{transport === "http" ? "Headers" : "Environment"}
         <textarea className="field font-mono text-sm" name="pairs" rows={3} placeholder={transport === "http" ? "Authorization=secret:linear_token" : "API_KEY=env:ACME_API_KEY"} /></label>
@@ -79,7 +85,7 @@ function RegisterMcpDialog({ close, onSaved }: { close: () => void; onSaved: (se
 }
 
 function ImportDialog({ close }: { close: () => void }) {
-  const { callSystem, refreshLive } = useHelmStore();
+  const { callSystem, refreshLive } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, refreshLive: state.refreshLive })));
   const [format, setFormat] = useState<"json" | "sqlite">("json");
   const [report, setReport] = useState<ImportReport>();
   const action = useAction();
@@ -119,8 +125,149 @@ function ImportDialog({ close }: { close: () => void }) {
   </Modal>;
 }
 
+/** Import a Muse / Helm v1 pod directory (task board, guides, memory notes) that lives on the pod. */
+function MuseImportDialog({ close }: { close: () => void }) {
+  const { callSystem, refreshLive } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, refreshLive: state.refreshLive })));
+  const [summary, setSummary] = useState<MuseSummary>();
+  const action = useAction();
+  return <Modal title="Import Muse bundle" description="Task board, living guides (MEMORY.md, AGENTS.md, skills) and memory notes. Re-imports are idempotent; secret-looking files are refused." onClose={close} width={520}>
+    {summary ? <div className="flex flex-col gap-4">
+      <div className="grid grid-cols-3 gap-2">{([
+        ["Tasks", summary.tasksImported], ["Messages", summary.messagesImported], ["Breadcrumbs", summary.breadcrumbsImported],
+        ["Episodes", summary.episodesImported], ["Facts", summary.factsImported], ["Memory blocks", summary.workingBlocksUpdated],
+      ] as const).map(([label, value]) =>
+        <div key={label} className="rounded-lg border border-line bg-field p-3"><p className="text-2xs text-fg-3">{label}</p><p className="text-lg font-semibold tnum">{value}</p></div>)}</div>
+      <p className="text-sm text-fg-3 tnum">Scanned {summary.filesScanned} files · {summary.tasksSkipped} tasks skipped · {summary.documentsUnchanged} documents unchanged
+        {summary.factsRetracted > 0 && ` · ${summary.factsRetracted} facts retracted`}.</p>
+      {summary.skippedSecretFiles.length > 0 && <div className="rounded-lg border border-line bg-field p-3">
+        <p className="text-xs font-medium text-warn">Refused {summary.skippedSecretFiles.length} secret-looking {summary.skippedSecretFiles.length === 1 ? "file" : "files"}</p>
+        <ul className="mt-1 max-h-24 overflow-y-auto font-mono text-2xs text-fg-3">{summary.skippedSecretFiles.map((path) => <li key={path} className="truncate">{path}</li>)}</ul></div>}
+      {summary.warnings.length > 0 && <ul className="flex flex-col gap-1 text-xs text-warn">{summary.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
+      <div className="flex justify-end"><button className="btn btn-primary" onClick={close}>Done</button></div>
+    </div> : <form className="flex flex-col gap-4" onSubmit={(event) => {
+      event.preventDefault();
+      const dirPath = String(new FormData(event.currentTarget).get("dirPath") ?? "").trim();
+      void action.run(async () => {
+        if (!dirPath) throw new Error("Enter the pod directory to import.");
+        setSummary(await callSystem("importer.muse_bundle", { dirPath }));
+        await refreshLive();
+      });
+    }}>
+      <label className="label">Pod directory on this pod<input className="field font-mono text-sm" name="dirPath" required autoFocus spellCheck={false}
+        placeholder="/Users/me/muse-pod" /></label>
+      <p className="-mt-2 text-xs text-fg-3">The daemon reads the directory directly — the path must exist on the connected pod, not this computer.</p>
+      <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
+        <button className="btn btn-primary" disabled={action.busy}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <FolderInput size={13} />} Import</button></div>
+    </form>}
+  </Modal>;
+}
+
+/** Local secrets on this pod: names only; values are write-only and never come back over RPC. */
+function SecretsPanel() {
+  const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
+  const [names, setNames] = useState<string[]>();
+  const [loadError, setLoadError] = useState<string>();
+  const [name, setName] = useState("");
+  const [value, setValue] = useState("");
+  const [confirming, setConfirming] = useState<string>();
+  const action = useAction();
+  const load = async (signal?: AbortSignal) => {
+    try {
+      const result = await callSystem("secrets.list", {}, signal);
+      if (!signal?.aborted) { setNames(result.names); setLoadError(undefined); }
+    } catch (error) {
+      if (!signal?.aborted) setLoadError(errorText(error));
+    }
+  };
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [callSystem]);
+  const validName = /^[\w./-]+$/.test(name.trim());
+  return <Panel title="Secrets" icon={KeyRound} actions={names && <span className="text-xs text-fg-3 tnum">{names.length}</span>}>
+    <form className="flex flex-wrap items-end gap-2 border-b border-line p-4" onSubmit={(event) => {
+      event.preventDefault();
+      const key = name.trim();
+      void action.run(async () => {
+        const { ref } = await callSystem("secrets.set", { name: key, value });
+        setValue("");
+        setName("");
+        await load();
+        notify(`Saved · reference it as ${ref}`);
+      });
+    }}>
+      <label className="label min-w-[140px] flex-1">Name<input className="field font-mono text-sm" value={name} onChange={(e) => setName(e.target.value)}
+        required pattern="[\w./\-]+" placeholder="linear_token" spellCheck={false} autoComplete="off" /></label>
+      <label className="label min-w-[180px] flex-[2]">Value<input className="field font-mono text-sm" type="password" value={value} onChange={(e) => setValue(e.target.value)}
+        required placeholder="Write-only · never shown again" autoComplete="new-password" spellCheck={false} /></label>
+      <button className="btn btn-primary h-8" disabled={action.busy || !validName || !value}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Save</button>
+    </form>
+    {names ? names.length ? names.map((secret) => <Row key={secret} icon={KeyRound} title={secret} detail={`secret:${secret}`} mono>
+      <span className="font-mono text-2xs text-fg-3" aria-label="Value hidden">••••••••</span>
+      <button className="icon-btn size-6" title="Copy reference" aria-label={`Copy reference to ${secret}`} onClick={() => void action.run(async () => {
+        await navigator.clipboard.writeText(`secret:${secret}`);
+        notify(`Copied secret:${secret}`);
+      })}><Copy size={12} /></button>
+      {confirming === secret
+        ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={action.busy} onBlur={() => setConfirming(undefined)} onClick={() => void action.run(async () => {
+          setConfirming(undefined);
+          await callSystem("secrets.delete", { name: secret });
+          await load();
+          notify(`Deleted ${secret}`);
+        })}>Delete?</button>
+        : <button className="icon-btn size-6 hover:text-bad" title="Delete secret" aria-label={`Delete ${secret}`} onClick={() => setConfirming(secret)}><Trash2 size={12} /></button>}
+    </Row>) : <EmptyState compact icon={KeyRound} title="No secrets yet">Store API keys here and reference them as <span className="font-mono">secret:name</span> in agents, MCP servers and connectors.</EmptyState>
+      : loadError ? <EmptyState compact title="Couldn’t load secrets">{loadError}</EmptyState> : <div className="grid h-24 place-items-center"><Spinner /></div>}
+  </Panel>;
+}
+
+/** Emergency stop for delegated tabs + the Chrome companion's pairing token. */
+function BrowserControlPanel() {
+  const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
+  const [confirmStop, setConfirmStop] = useState(false);
+  const [pairing, setPairing] = useState<Pairing>();
+  const [copied, setCopied] = useState(false);
+  const action = useAction();
+  return <Panel title="Browser control" icon={Chrome}>
+    <div className="flex flex-col gap-4 p-4">
+      <div className="flex flex-col gap-2">
+        <p className="text-sm text-fg-3">Pair the Helm Chrome extension with this pod. The token grants browser delegation — treat it like a password.</p>
+        <button className="btn self-start" disabled={action.busy} onClick={() => void action.run(async () => {
+          const info = await callSystem("browser.pairing", {});
+          try {
+            await navigator.clipboard.writeText(info.token);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+            notify("Pairing token copied");
+          } catch {
+            setPairing(info);
+          }
+        })}>{copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {copied ? "Copied" : "Copy pairing token"}</button>
+      </div>
+      <div className="flex flex-col gap-2 border-t border-line pt-4">
+        <p className="text-sm text-fg-3">Revoke every delegated tab and stop all browser automation now.</p>
+        {confirmStop
+          ? <div className="flex gap-2"><button className="btn btn-danger" autoFocus disabled={action.busy} onClick={() => void action.run(async () => {
+              await callSystem("browser.stop_all", { reason: "Emergency stop from Helm desktop" });
+              setConfirmStop(false);
+              notify("Stopped all browser delegations");
+            })}><OctagonX size={13} /> Stop everything</button>
+            <button className="btn btn-ghost" onClick={() => setConfirmStop(false)}>Cancel</button></div>
+          : <button className="btn btn-danger self-start" onClick={() => setConfirmStop(true)}><OctagonX size={13} /> Stop all</button>}
+      </div>
+    </div>
+    {pairing && <Modal title="Chrome pairing token" description="Clipboard access was blocked. Copy the token into the Helm extension's settings." onClose={() => setPairing(undefined)} width={480}>
+      <div className="flex flex-col gap-3">
+        <input className="field font-mono text-xs" readOnly value={pairing.token} onFocus={(e) => e.currentTarget.select()} autoFocus aria-label="Pairing token" />
+        <p className="text-xs text-fg-3">Endpoint <span className="font-mono text-fg-2 selectable">{pairing.endpoint}</span></p>
+      </div>
+    </Modal>}
+  </Panel>;
+}
+
 function RoutingEditor({ rule, close }: { rule?: EventRoutingRule; close: () => void }) {
-  const { call, roles } = useHelmStore();
+  const { call, roles } = useHelmStore(useShallow((state) => ({ call: state.call, roles: state.roles })));
   const [enabled, setEnabled] = useState(rule?.enabled ?? true);
   const action = useAction();
   return <Modal title={rule ? "Edit routing rule" : "New routing rule"} description="Deterministic routes run before any model sees the event." onClose={close}>
@@ -188,9 +335,16 @@ function ConnectorEditor({ connector, close }: { connector?: ConnectorConfig; cl
 
 /** ACP harnesses · MCP servers · CLIs · connectors · routing · importer · learner. */
 export function SystemIntegrations() {
-  const { callSystem, notify, connectors, rules, roles, events } = useHelmStore();
+  const { callSystem, notify, connectors, rules, roles, events, mcpServers } = useHelmStore(useShallow((state) => ({
+    callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
+    events: state.events, mcpServers: state.mcpServers,
+  })));
   const { agents, error: acpError, refresh } = useAcpHarnesses();
-  const [servers, setServers] = useState<McpServerConfig[]>();
+  const [serversLoaded, setServersLoaded] = useState(false);
+  const servers = serversLoaded || mcpServers.length ? mcpServers : undefined;
+  const [removing, setRemoving] = useState<string>();
+  const [museImporting, setMuseImporting] = useState(false);
+  const mcpAction = useAction();
   const [clis, setClis] = useState<Cli[]>();
   const [inventoryErrors, setInventoryErrors] = useState<{ mcp?: string; cli?: string }>({});
   const [registering, setRegistering] = useState(false);
@@ -205,7 +359,10 @@ export function SystemIntegrations() {
     const { signal } = controller;
     void Promise.allSettled([callSystem("mcp.servers.list", {}, signal), callSystem("cli.list", {}, signal)]).then(([mcp, cli]) => {
       if (signal.aborted) return;
-      if (mcp.status === "fulfilled") setServers((current) => (current ?? []).reduce(upsert, mcp.value.servers));
+      if (mcp.status === "fulfilled") {
+        useHelmStore.setState({ mcpServers: mcp.value.servers });
+        setServersLoaded(true);
+      }
       if (cli.status === "fulfilled") setClis(cli.value.clis);
       setInventoryErrors({
         mcp: mcp.status === "rejected" ? errorText(mcp.reason) : undefined,
@@ -235,7 +392,16 @@ export function SystemIntegrations() {
       <Panel title="MCP servers" icon={Braces} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
         {servers ? servers.length ? servers.map((server) => <Row key={server.id} icon={Braces} title={server.name || server.id} mono
           detail={server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}>
-          <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}</Row>)
+          <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}
+          {removing === server.id
+            ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
+              setRemoving(undefined);
+              const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
+              useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
+              notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
+            })}>Remove?</button>
+            : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
+        </Row>)
           : <EmptyState compact icon={Braces} title="No MCP servers">Register one to give agents new tools.</EmptyState>
           : inventoryErrors.mcp ? <EmptyState compact title="Couldn’t load servers">{inventoryErrors.mcp}</EmptyState> : loading}
       </Panel>
@@ -275,9 +441,12 @@ export function SystemIntegrations() {
           : <EmptyState compact icon={CircleDot} title="No inbound events yet" />}
       </Panel>
       <div className="flex flex-col gap-4">
-        <Panel title="Helm v1 importer" icon={Database}>
-          <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Migrate tasks and threads from a v1 JSON export or SQLite file.</p>
-            <button className="btn self-start" onClick={() => setImporting(true)}><ArrowDownToLine size={13} /> Import workspace</button></div>
+        <Panel title="Importers" icon={Database}>
+          <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Migrate tasks and threads from a v1 JSON export or SQLite file, or a whole Muse pod directory with its guides and memory.</p>
+            <div className="flex flex-wrap gap-2">
+              <button className="btn" onClick={() => setImporting(true)}><ArrowDownToLine size={13} /> Import workspace</button>
+              <button className="btn" onClick={() => setMuseImporting(true)}><FolderInput size={13} /> Import Muse bundle</button>
+            </div></div>
         </Panel>
         <Panel title="Boundary learner" icon={Sparkles}>
           <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Propose standing rules from how you resolve decisions.</p>
@@ -290,8 +459,17 @@ export function SystemIntegrations() {
       </div>
     </div>
 
-    {registering && <RegisterMcpDialog close={() => setRegistering(false)} onSaved={(server) => setServers((current) => upsert(current ?? [], server))} />}
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+      <div className="flex min-w-0 flex-col xl:col-span-2"><SecretsPanel /></div>
+      <BrowserControlPanel />
+    </div>
+
+    {registering && <RegisterMcpDialog close={() => setRegistering(false)} onSaved={(server) => {
+      useHelmStore.setState((state) => ({ mcpServers: upsert(state.mcpServers, server) }));
+      setServersLoaded(true);
+    }} />}
     {importing && <ImportDialog close={() => setImporting(false)} />}
+    {museImporting && <MuseImportDialog close={() => setMuseImporting(false)} />}
     {editRule && <RoutingEditor rule={editRule === "new" ? undefined : editRule} close={() => setEditRule(undefined)} />}
     {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}
   </>;
