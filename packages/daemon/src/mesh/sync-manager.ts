@@ -185,17 +185,23 @@ export class SyncManager implements BrowserPeerDirectory {
 
   async postToPeer(baseUrl: string, path: string, body: unknown, timeoutMs = 15_000): Promise<Response> {
     const text = JSON.stringify(body);
-    return this.fetchImpl(`${baseUrl.replace(/\/$/, "")}${path}`, {
+    const res = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}${path}`, {
       method: "POST",
       headers: this.signedHeaders(text),
       body: text,
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (res.ok && !verifyBody(this.opts.meshToken, await res.clone().text(), res.headers.get(SIGNATURE_HEADER))) {
+      throw new Error("peer response signature invalid");
+    }
+    return res;
   }
 
   private async getFromPeer(baseUrl: string, path: string): Promise<unknown> {
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       headers: { [MESH_TOKEN_HEADER]: this.opts.meshToken },
+      redirect: "error",
       signal: AbortSignal.timeout(30_000),
     });
     const text = await res.text();
@@ -209,7 +215,6 @@ export class SyncManager implements BrowserPeerDirectory {
       const hb = await this.postToPeer(peer.baseUrl, "/api/mesh/heartbeat", { pod: this.selfInfo(), cursor: this.opts.core.getSyncCursor() });
       const hbText = await hb.text();
       if (!hb.ok) throw new Error(`heartbeat HTTP ${hb.status}: ${hbText.slice(0, 200)}`);
-      if (!verifyBody(this.opts.meshToken, hbText, hb.headers.get(SIGNATURE_HEADER))) throw new Error("heartbeat signature invalid");
       const remote = HeartbeatBody.parse(JSON.parse(hbText));
       this.acceptHeartbeat(remote, peer.source === "config" ? "config" : peer.source);
       peer.podId = remote.pod.id;
@@ -370,7 +375,7 @@ export class SyncManager implements BrowserPeerDirectory {
       this.tailscaleIp = status.Self?.TailscaleIPs?.find((ip) => ip.includes(".")) ?? status.Self?.TailscaleIPs?.[0];
       const found: string[] = [];
       for (const peer of Object.values(status.Peer ?? {})) {
-        if (!peer.Online) continue;
+        if (!peer.Online || !peer.Tags?.includes("tag:helm")) continue;
         const ip = peer.TailscaleIPs?.find((x) => x.includes("."));
         if (!ip) continue;
         const url = `http://${ip}:${this.opts.port}`;

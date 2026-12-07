@@ -84,6 +84,27 @@ describe("Chrome extension relay hub", () => {
     ext.close();
     await until(() => !b.daemon.extHub.connected);
   });
+
+  test("requires an unambiguous tab for an explicit browser action", async () => {
+    const first = await fakeExtension(b.url);
+    const second = await fakeExtension(b.url);
+    try {
+      await Promise.all([first.waitFor("auth_ok"), second.waitFor("auth_ok")]);
+      first.send({ type: "delegate_tab", tab: first.tab });
+      second.send({ type: "delegate_tab", tab: second.tab });
+      await until(() => b.daemon.extHub.tabs().length === 2);
+      const explicit = await b.rpcRaw("browser.action", { mode: "auto", tabId: first.tab.tabId, action: { kind: "snapshot_aria" } });
+      expect(explicit.body.ok).toBe(false);
+
+      const implicit = await b.rpc("browser.action", { mode: "user-chrome", action: { kind: "snapshot_aria" } });
+      expect(implicit).toMatchObject({ ok: true, tabId: first.tab.tabId });
+      expect([...first.received, ...second.received].filter((frame) => frame.type === "action")).toHaveLength(1);
+    } finally {
+      first.close();
+      second.close();
+      await until(() => !b.daemon.extHub.connected);
+    }
+  });
 });
 
 describe("two live helmd pods", () => {
@@ -118,6 +139,17 @@ describe("two live helmd pods", () => {
     const body = JSON.stringify({ ops: [] });
     const unsigned = await fetch(`${b.url}/api/mesh/ops`, { method: "POST", headers: { "x-helm-mesh-token": "mesh-token-for-tests", "content-type": "application/json" }, body });
     expect(unsigned.status).toBe(401);
+  });
+
+  test("mesh client requires a signature on successful peer acknowledgements", async () => {
+    const peer = Bun.serve({
+      hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ cursor: {} }),
+    });
+    try {
+      await expect(a.daemon.mesh.postToPeer(peer.url.origin, "/api/mesh/ops", { ops: [] })).rejects.toThrow("peer response signature invalid");
+    } finally {
+      peer.stop(true);
+    }
   });
 
   test("browser router fails over to a peer pod advertising the user's Chrome", async () => {

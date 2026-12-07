@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { AndroidCommand, newId } from "@helm/protocol";
+import { podRoutes } from "../../../../apps/mobile/src/lib/pod-address";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
 let t: TestDaemon;
@@ -72,8 +73,8 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
 
   test("notification + SMS ingress is owner-authorized and deduped by Idempotency-Key", async () => {
     const notif = { type: "notification_received", notificationKey: "0|com.slack|1", packageName: "com.Slack", appName: "Slack", title: "Dana", text: "Can you review?", canInlineReply: true, postedAt: new Date().toISOString() };
-    expect((await fetch(`${t.url}/api/events/android`, { method: "POST", body: JSON.stringify(notif) })).status).toBe(401);
-    const r1 = await device("/api/events/android", { method: "POST", body: JSON.stringify(notif), headers: { "Idempotency-Key": "evt-1" } });
+    expect((await fetch(`${t.url}${podRoutes.androidEvents}`, { method: "POST", body: JSON.stringify(notif) })).status).toBe(401);
+    const r1 = await device(podRoutes.androidEvents, { method: "POST", body: JSON.stringify(notif), headers: { "Idempotency-Key": "evt-1" } });
     expect(r1.status).toBe(202);
     const b1 = (await r1.json()) as any;
     const r2 = await device("/api/events/android", { method: "POST", body: JSON.stringify(notif), headers: { "Idempotency-Key": "evt-1" } });
@@ -86,14 +87,14 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
     expect(sources).toContain("android_notification");
     expect(sources).toContain("android_sms");
     const n = events.items.find((e: { id: string }) => e.id === b1.eventId);
-    expect(n).toMatchObject({ isOwner: true, channelOrRepo: "com.Slack", summary: "Dana — Can you review?" });
+    expect(n).toMatchObject({ isOwner: false, channelOrRepo: "com.Slack", summary: "Dana — Can you review?" });
     expect((await device("/api/events/android", { method: "POST", body: JSON.stringify({ type: "bogus" }) })).status).toBe(400);
   });
 
   test("command queue: 204 when empty, one AndroidCommand per pickup, results acknowledged", async () => {
     expect((await device("/api/events/android/commands")).status).toBe(204);
     const { record } = await t.rpc("android.commands.enqueue", { command: { type: "sms_send", to: "+15551234567", body: "On my way" } });
-    const r = await device("/api/events/android/commands");
+    const r = await device(podRoutes.androidCommands);
     expect(r.status).toBe(200);
     const cmd = AndroidCommand.parse(await r.json());
     expect(cmd).toMatchObject({ type: "sms_send", commandId: record.command.commandId, to: "+15551234567" });

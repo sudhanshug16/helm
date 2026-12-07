@@ -87,6 +87,22 @@ describe("evaluateToolCall", () => {
     core.close();
   });
 
+  test("sensitive calls require a risk-specific grant even when the tool has a general approval rule", () => {
+    const core = new HelmCore();
+    const builder = role(core, "builder");
+    const action = {
+      roleId: builder.id, requesterType: "owner" as const, requesterId: "owner",
+      tool: "github.merge_pr", pr: READY_PR, files: ["src/auth/session.ts"], riskClass: "code_merge" as const,
+    };
+    expect(core.evaluateToolCall(action)).toMatchObject({
+      verdict: "deny", riskClass: "payments_auth_secrets", matchedRuleId: "build-secrets",
+    });
+    expect(core.evaluateToolCall({ ...action, tool: "github.read_credentials", files: undefined })).toMatchObject({
+      verdict: "deny", riskClass: "payments_auth_secrets",
+    });
+    core.close();
+  });
+
   test("one-time approvals bind to the exact action digest and are consumed once", () => {
     const core = new HelmCore();
     const builder = role(core, "builder");
@@ -188,6 +204,54 @@ describe("evaluateToolCall", () => {
     t.set("2026-12-08T09:00:00.000Z");
     expect(core.evaluateToolCall({ ...ping, notification: { kind: "task.updated" } }).verdict).toBe("allow");
     core.close();
+  });
+
+  test("deferred notifications preserve both daily budget and one-time approvals", () => {
+    const t = testClock("2026-12-07T23:30:00.000Z");
+    const core = new HelmCore({ clock: t.clock });
+    const support = role(core, "support");
+    const action = {
+      roleId: support.id, requesterType: "owner" as const, requesterId: "owner",
+      tool: "slack.post_message", target: "#support", notification: { kind: "task.updated" },
+    };
+    core.setQuietTime({ enabled: true });
+    expect(() => core.setQuietTime({ enabled: true, timezone: "invalid/timezone" })).toThrow("valid timezone");
+    const allowance = core.createAllowance({ ...action, grantedBy: "owner", toolPattern: action.tool, maxUsesPerDay: 1 });
+    expect(core.evaluateToolCall(action)).toMatchObject({ deferred: true, allowanceId: allowance.id });
+    expect(core.policy.getAllowance(allowance.id)?.usesToday).toBe(0);
+
+    const { decision } = core.requestDecision({
+      ...action, requesterName: "Owner", actionTool: action.tool, actionTarget: action.target,
+      riskClass: "external_comms", summary: "Post a support update",
+    });
+    core.resolveDecision(decision.id, { kind: "approve_once" });
+    expect(core.evaluateToolCall(action)).toMatchObject({ deferred: true, decisionId: decision.id });
+    t.set("2026-12-08T09:00:00.000Z");
+    expect(core.evaluateToolCall(action)).toMatchObject({ verdict: "allow", decisionId: decision.id });
+    expect(core.evaluateToolCall(action)).toMatchObject({ verdict: "allow", allowanceId: allowance.id });
+    expect(core.evaluateToolCall(action).verdict).toBe("needs_approval");
+    core.close();
+  });
+
+  test("a replicated capped allowance can be spent only on its issuing pod", () => {
+    const issuer = new HelmCore();
+    const replica = new HelmCore({ seedDefaults: false });
+    try {
+      const support = role(issuer, "support");
+      const action = {
+        roleId: support.id, requesterType: "owner" as const, requesterId: "owner",
+        tool: "slack.post_message", target: "#support",
+      };
+      const grant = issuer.createAllowance({ roleId: support.id, grantedBy: "owner", toolPattern: action.tool, maxUsesPerDay: 1 });
+      replica.applyRemoteOps(issuer.exportOpsSince());
+      expect(replica.policy.getAllowance(grant.id)?.usesToday).toBe(0);
+      expect(replica.evaluateToolCall(action).verdict).toBe("needs_approval");
+      expect(issuer.evaluateToolCall(action)).toMatchObject({ verdict: "allow", allowanceId: grant.id });
+      expect(issuer.evaluateToolCall(action).verdict).toBe("needs_approval");
+    } finally {
+      replica.close();
+      issuer.close();
+    }
   });
 });
 

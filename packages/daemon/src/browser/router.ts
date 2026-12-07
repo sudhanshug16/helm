@@ -85,7 +85,8 @@ export class BrowserRouter {
       return this.forward(peer, req, attempts);
     }
 
-    for (const cap of this.wanted(req.mode)) {
+    const wanted = req.tabId !== undefined && req.mode === "auto" ? ["chrome_extension" as const] : this.wanted(req.mode);
+    for (const cap of wanted) {
       try {
         const r = await this.runLocal(cap, req);
         if (r) return { ...r, attempts };
@@ -106,14 +107,13 @@ export class BrowserRouter {
       }
     }
 
-    if (!req.noForward) {
-      const wanted = this.wanted(req.mode);
+    if (!req.noForward && !req.affinityPodId && req.tabId === undefined) {
       const peers = (this.opts.peers()?.browserPeers() ?? []).filter((p) => p.browsers.some((b) => wanted.includes(b)));
       // Prefer peers with the user's real Chrome when the mode allows it.
       peers.sort((a, b) => Number(b.browsers.includes("chrome_extension")) - Number(a.browsers.includes("chrome_extension")));
       for (const peer of peers) {
         try {
-          return await this.forward(peer, { ...req, tabId: undefined }, attempts);
+          return await this.forward(peer, req, attempts);
         } catch (e) {
           attempts.push({ podId: peer.podId, error: (e as Error).message });
         }
@@ -134,7 +134,7 @@ export class BrowserRouter {
         action: req.action,
         timeoutMs: req.timeoutMs,
         ...(req.runId && /^run_/.test(req.runId) ? { runId: req.runId as `run_${string}` } : {}),
-      });
+      }, tab.sessionId);
       return { ...result, podId: this.opts.podId, via: "chrome_extension", tabId: tab.tabId };
     }
     if (!(await this.opts.playwright.detect())) throw new BrowserError("managed Playwright unavailable on this pod", "unavailable");

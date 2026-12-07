@@ -6,16 +6,9 @@ export function isLoopbackAddress(ip: string | undefined | null): boolean {
   return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
 }
 
-function hostOnly(host: string): string {
-  if (host.startsWith("[")) return host.slice(0, host.indexOf("]") + 1);
-  return host.split(":")[0] ?? host;
-}
-
 /** Host header names a loopback interface (blocks DNS-rebinding against the no-auth loopback path). */
 export function isLoopbackHost(host: string | null): boolean {
-  if (!host) return false;
-  const h = hostOnly(host.toLowerCase());
-  return h === "localhost" || h === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(h);
+  return !!host && /^(localhost|\[::1\]|127(?:\.\d{1,3}){3})(:\d{1,5})?$/i.test(host);
 }
 
 const LOCAL_ORIGIN = /^(https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\]|tauri\.localhost)(:\d+)?|tauri:\/\/localhost)$/i;
@@ -58,11 +51,12 @@ export function authenticateOwner(
     if (t) return safeEqual(t, config.ownerToken);
   }
   if (opts.requireBearer) return false;
+  const origin = req.headers.get("origin");
   return (
     config.allowLoopbackNoAuth &&
     isLoopbackAddress(ip) &&
     isLoopbackHost(req.headers.get("host")) &&
-    isAllowedOrigin(req.headers.get("origin"), config)
+    (!origin || LOCAL_ORIGIN.test(origin))
   );
 }
 

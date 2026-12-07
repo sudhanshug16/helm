@@ -10,7 +10,10 @@ let t: TestDaemon;
 beforeAll(async () => {
   t = await startDaemon({
     script: [{ text: "Triage: acknowledged." }],
-    config: { github: { webhookSecret: GH_SECRET }, slack: { signingSecret: SLACK_SECRET, botUserId: "UHELMBOT", ownerUserId: "UOWNER" } },
+    config: {
+      github: { webhookSecret: GH_SECRET, reviewerLogin: "codex-bot" },
+      slack: { signingSecret: SLACK_SECRET, botUserId: "UHELMBOT", ownerUserId: "UOWNER" },
+    },
   });
 });
 afterAll(async () => {
@@ -82,13 +85,18 @@ describe("GitHub webhook", () => {
       sender: { login: "github-actions" },
       check_suite: { head_sha: "abc1234def5678", status: "completed", conclusion: "success", pull_requests: [{ number: 42 }] },
     });
-    await github("issue_comment", "d-3", {
+    const review = {
       action: "created",
       repository: { full_name: "acme/web" },
       sender: { login: "codex-bot" },
       issue: { number: 42, pull_request: {} },
       comment: { body: 'Review done.\n<!-- codex-review-state:v1 {"head_sha":"abc1234","clean":true} -->', user: { login: "codex-bot" } },
+    };
+    await github("issue_comment", "d-peer-review", {
+      ...review, sender: { login: "human-reviewer" }, comment: { ...review.comment, user: { login: "human-reviewer" } },
     });
+    expect((await t.rpc("tasks.get", { id: task.id })).task.pr.codexClean).toBe(false);
+    await github("issue_comment", "d-3", review);
     got = (await t.rpc("tasks.get", { id: task.id })).task;
     expect(got.pr.ciStatus).toBe("passed");
     expect(got.pr.codexClean).toBe(true);
@@ -106,7 +114,7 @@ describe("GitHub webhook", () => {
     expect(got.status).toBe("shipped");
 
     const events = await t.rpc("events.list", { source: "github" });
-    expect(events.items.length).toBe(5);
+    expect(events.items.length).toBe(6);
     expect(events.items.every((e: { status: string }) => e.status === "pending")).toBe(true);
     expect(t.llm.callCount).toBe(before);
   });

@@ -11,10 +11,11 @@ helmd --print-token                     # owner + Chrome pairing tokens
 |---|---|
 | `HELM_PORT` / `HELM_HOST` | `4242` / `127.0.0.1` |
 | `HELM_DATA_DIR` / `HELM_DB_PATH` | `~/.helm` / `<data>/helm.db` |
-| `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | generated and stored in `<data>/credentials.json` (mode 0600). The mesh token defaults to the owner token, so every pod in a mesh must set the same `HELM_MESH_TOKEN`. |
-| `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no peers (standalone), Tailscale discovery on when the CLI exists |
+| `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens generated and stored in `<data>/credentials.json` (mode 0600). Set the same `HELM_MESH_TOKEN` on every member of a mesh. |
+| `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no explicit peers. Tailscale discovery considers peers tagged `tag:helm` when the CLI exists. |
+| `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
 | `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
-| `GITHUB_WEBHOOK_SECRET` | GitHub off |
+| `GITHUB_WEBHOOK_SECRET`, `HELM_GITHUB_REVIEWER_LOGIN` | GitHub off. Set the reviewer's GitHub login to let its authenticated comments update the automated review gate. |
 | `HELM_MODEL_PRICING` | JSON overrides for the USD/MTok table |
 
 Model credentials are never stored in the replicated data. Each role's `modelConfig.apiKeyEnvOrRef` points at `env:VAR` or at `secret:name`. Named secrets live in `<data>/secrets.json` (mode 0600) and are set through the `secrets.set` RPC.
@@ -65,6 +66,7 @@ Daemon RPC methods:
 
 ## Client contract notes
 
-- The desktop client (`helm-client.ts`) connects to `/ws/events` without credentials. That works because loopback requests with a local Host and Origin count as the owner. Set `HELM_ALLOW_LOOPBACK_NOAUTH=0` to require the bearer token everywhere.
+- Desktop accepts an owner token in the Pod connection dialog and uses it for RPC and `/ws/events`. Local Host and Origin can use tokenless loopback access when enabled.
 - Mobile web cannot send headers on a WebSocket, so `/ws` also accepts `?token=`.
 - `message.delta.messageId` matches the `id` of the final `message.created`, which is what the desktop store needs to close the streaming bubble.
+- Daily allowance budgets are spent on the pod that issued the allowance. Agent CLI subprocesses use the `payments_auth_secrets` policy because they inherit the daemon user's access.

@@ -1,14 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  Activity, ArrowDownToLine, ArrowRight, Braces, Cable, CircleDollarSign, Code2, Cpu, Database, GitFork,
-  Globe2, HardDrive, Link2, Plus, Radio, Server, SlidersHorizontal, Terminal, Zap,
+  Activity, ArrowRight, Cable, CircleDollarSign, Code2, Cpu, GitFork,
+  Globe2, Link2, Plus, Radio, Server, Zap,
 } from "lucide-react";
 import {
-  ConnectorKind, EventSource, isTerminalRunStatus, RoutingAction, type ConnectorConfig, type EventRoutingRule,
+  ConnectorKind, EventSource, isTerminalRunStatus, RoutingAction, type ConnectorConfig, type DaemonSystemOutput, type EventRoutingRule,
 } from "@helm/protocol";
 import { Badge, Empty, Modal, PageHeading, Segment, useAction } from "../components/ui";
 import { dateTime, textLabel } from "../lib/presentation";
-import { demoToolInventory } from "../lib/demo-data";
+import { SystemIntegrations } from "./SystemIntegrations";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -17,14 +17,16 @@ const numbers = new Intl.NumberFormat();
 export function ConnectionDialog({ close }: { close: () => void }) {
   const { origin, mode, issue, connect } = useHelmStore();
   const [url, setUrl] = useState(origin);
+  const [token, setToken] = useState("");
   const [error, setError] = useState("");
   return <Modal title="Pod connection" onClose={close}>
     <form className="modal-form" onSubmit={(event) => {
       event.preventDefault();
-      try { connect(url); close(); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+      try { connect(url, token.trim() || undefined); close(); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     }}>
       <label>Daemon URL<input required value={url} onChange={(e) => setUrl(e.target.value)} autoFocus placeholder="http://127.0.0.1:4242" /></label>
-      <p className="muted">Enter the HTTP or HTTPS origin of your local or Tailscale pod.</p>
+      <label>Owner token <input type="password" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" /></label>
+      <p className="muted">Pods that require bearer authentication need an owner token. The token is kept for this session.</p>
       {(error || (mode === "demo" && issue)) && <p role={error ? "alert" : undefined} className={error ? "tone-danger" : "muted"}>{error || issue}</p>}
       <button className="btn primary"><Link2 size={15} /> Connect to helmd</button>
     </form>
@@ -95,11 +97,27 @@ function ConnectorEditor({ connector, close }: { connector?: ConnectorConfig; cl
 }
 
 export function SystemView({ openConnection }: { openConnection: () => void }) {
-  const { mode, runs, roles, tasks, pods, call, connectors, rules, events, openTask, openThread, streamOnline } = useHelmStore();
+  const { mode, session, runs, roles, tasks, pods, call, callSystem, connectors, rules, events, openTask, openThread, streamOnline } = useHelmStore();
   const [tab, setTab] = useState<"overview" | "integrations">("overview");
   const [editRule, setEditRule] = useState<EventRoutingRule | "new">();
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
-  const [previewImport, setPreviewImport] = useState(false);
+  const [browser, setBrowser] = useState<{ session: number; status?: DaemonSystemOutput<"browser.status"> }>();
+  useEffect(() => {
+    if (mode !== "live" || tab !== "overview") return;
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const status = await callSystem("browser.status", {}, controller.signal);
+        if (!controller.signal.aborted) setBrowser({ session, status });
+      } catch {
+        if (!controller.signal.aborted) setBrowser({ session });
+      }
+    }
+    void load();
+    const timer = setInterval(() => void load(), 10_000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [callSystem, mode, session, tab]);
+  const browserStatus = browser?.session === session ? browser.status : undefined;
   const action = useAction();
   const active = runs.filter((run) => !isTerminalRunStatus(run.status));
   const all = runs.reduce((total, run) => ({
@@ -144,14 +162,26 @@ export function SystemView({ openConnection }: { openConnection: () => void }) {
           })}</div>
         </section>
         <section className="surface table-panel"><header><h2><Server size={17} /> Pods & browser health</h2></header>
-          <div className="pod-list">{pods.map((pod) => <article className="pod-row" key={pod.id}>
-            <div><strong>{pod.name}</strong>{pod.isAnchor && <Badge tone="accent">Anchor</Badge>}<Badge tone={pod.status === "online" ? "green" : "amber"}>{textLabel(pod.status)}</Badge></div>
-            <small>{pod.tailscaleIp ? `Tailscale · ${pod.tailscaleIp}` : `Local · ${new URL(pod.baseUrl).host}`} · {pod.capabilities.os} {pod.capabilities.arch}</small>
-            <div className="pod-capabilities">
-              <Badge tone={pod.capabilities.browsers.includes("chrome_extension") ? "blue" : "quiet"}><Globe2 size={12} /> Chrome {pod.capabilities.browsers.includes("chrome_extension") ? mode === "demo" ? "demo delegated" : "delegation supported" : "unavailable"}</Badge>
-              <Badge tone={pod.capabilities.browsers.includes("managed_playwright") ? "green" : "quiet"}><Code2 size={12} /> Playwright {pod.capabilities.browsers.includes("managed_playwright") ? "available" : "unavailable"}</Badge>
-            </div>
-          </article>)}</div>{!pods.length && <Empty>No pods reported.</Empty>}
+          <div className="pod-list">{pods.map((pod) => {
+            const local = browserStatus?.podId === pod.id ? browserStatus : undefined;
+            return <article className="pod-row" key={pod.id}>
+              <div><strong>{pod.name}</strong>{pod.isAnchor && <Badge tone="accent">Anchor</Badge>}<Badge tone={pod.status === "online" ? "green" : "amber"}>{textLabel(pod.status)}</Badge></div>
+              <small>{pod.tailscaleIp ? `Tailscale · ${pod.tailscaleIp}` : `Local · ${new URL(pod.baseUrl).host}`} · {pod.capabilities.os} {pod.capabilities.arch}</small>
+              <div className="pod-capabilities">
+                <Badge tone={(local?.chrome.connected ?? pod.capabilities.browsers.includes("chrome_extension")) ? "blue" : "quiet"}>
+                  <Globe2 size={12} /> {local
+                    ? local.chrome.connected ? `Chrome · ${local.chrome.delegatedTabs} delegated` : "Chrome disconnected"
+                    : pod.capabilities.browsers.includes("chrome_extension") ? mode === "demo" ? "Chrome demo delegated" : "Chrome delegation supported" : "Chrome unavailable"}
+                </Badge>
+                <Badge tone={(local?.managed.available ?? pod.capabilities.browsers.includes("managed_playwright")) ? "green" : "quiet"}>
+                  <Code2 size={12} /> Playwright {local?.managed.running ? "running" : (local?.managed.available ?? pod.capabilities.browsers.includes("managed_playwright")) ? "available" : "unavailable"}
+                </Badge>
+              </div>
+              {local && local.tabs.length > 0 && <small>{local.tabs.map((item) => `${item.title || item.url}${item.paused ? " (human takeover)" : ""}`).join(" · ")}</small>}
+            </article>;
+          })}</div>
+          {!pods.length && <Empty>No pods reported.</Empty>}
+          {mode === "live" && !browserStatus && <Empty>{browser?.session === session ? "Browser status unavailable." : "Loading browser status…"}</Empty>}
         </section>
       </div>
     </div> : <div className="stack">
@@ -176,28 +206,9 @@ export function SystemView({ openConnection }: { openConnection: () => void }) {
         <div className="pad">{events.slice(0, 6).map((event) => <div className="usage-row" key={event.id}><strong>{event.summary}</strong><span>{event.channelOrRepo}</span>
           <Badge>{textLabel(event.status)}</Badge><small>{dateTime(event.receivedAt)}</small></div>)}</div>
       </section>}
-      <div className="system-split">
-        <section className="surface table-panel"><header><h2><Terminal size={17} /> MCP servers & CLIs</h2>{mode === "demo" && <Badge>Demo inventory</Badge>}</header>
-          {mode === "demo" ? <div className="integration-items">
-            {demoToolInventory.mcp.map((item) => <div key={item.name}><Braces size={15} /><strong>{item.name}</strong><span>{item.detail}</span></div>)}
-            {demoToolInventory.cli.map((item) => <div key={item.name}><Terminal size={15} /><strong>{item.name}</strong><span>{item.detail}</span></div>)}
-          </div> : <Empty>Inventory is unavailable through the daemon protocol.</Empty>}
-        </section>
-        <section className="surface table-panel"><header><h2><Database size={17} /> Helm v1 importer</h2></header>
-          <div className="import-panel"><HardDrive size={22} /><div><p>Bring tasks and threads from a Helm v1 workspace.</p>
-            <small>{mode === "demo" ? "Preview an example import." : "The daemon protocol does not expose an import operation."}</small></div>
-            <button className="btn" disabled={mode !== "demo"} onClick={() => setPreviewImport(true)}><ArrowDownToLine size={15} /> Preview import</button>
-          </div>
-        </section>
-      </div>
+      <SystemIntegrations key={session} />
     </div>}
     {editRule && <RoutingEditor rule={editRule === "new" ? undefined : editRule} close={() => setEditRule(undefined)} />}
     {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}
-    {previewImport && <Modal title="Example Helm v1 import" onClose={() => setPreviewImport(false)}>
-      <div className="modal-form"><div className="inline-gap"><Badge><Database size={13} /> 24 tasks</Badge><Badge><SlidersHorizontal size={13} /> 18 threads</Badge></div>
-        <p className="muted">This demo preview uses sample records. Live imports require a daemon import endpoint.</p>
-        <button className="btn" onClick={() => setPreviewImport(false)}>Done</button>
-      </div>
-    </Modal>}
   </main>;
 }

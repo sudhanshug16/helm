@@ -18,7 +18,7 @@ export interface DaemonConfig {
   ownerToken: string;
   /** Pairing token for the Chrome companion's `hello` frame. */
   chromeToken: string;
-  /** Shared secret for pod-to-pod mesh calls (defaults to the owner token). */
+  /** Shared secret for pod-to-pod mesh calls. */
   meshToken: string;
   podName: string;
   /** Advertised base URL other pods use to reach this one. */
@@ -47,7 +47,7 @@ export interface DaemonConfig {
     apiBaseUrl: string;
     socketMode: boolean;
   };
-  github: { webhookSecret?: string };
+  github: { webhookSecret?: string; reviewerLogin?: string };
 }
 
 export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github">> & {
@@ -58,22 +58,30 @@ export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github">> 
 interface StoredCredentials {
   ownerToken: string;
   chromeToken: string;
-  meshToken?: string;
+  meshToken: string;
 }
 
 /** Load (or create, 0600) the locally persisted pairing tokens. */
 export function loadOrCreateCredentials(dataDir: string): StoredCredentials {
   const file = join(dataDir, "credentials.json");
+  let existing: Partial<StoredCredentials> = {};
   if (existsSync(file)) {
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<StoredCredentials>;
-      if (parsed.ownerToken && parsed.chromeToken) return parsed as StoredCredentials;
+      const parsed: Partial<StoredCredentials> = JSON.parse(readFileSync(file, "utf8")) ?? {};
+      if (typeof parsed.ownerToken === "string") existing.ownerToken = parsed.ownerToken;
+      if (typeof parsed.chromeToken === "string") existing.chromeToken = parsed.chromeToken;
+      if (typeof parsed.meshToken === "string") existing.meshToken = parsed.meshToken;
+      if (existing.ownerToken && existing.chromeToken && existing.meshToken) return existing as StoredCredentials;
     } catch {
       // fall through and regenerate
     }
   }
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const creds: StoredCredentials = { ownerToken: randomToken(), chromeToken: randomToken() };
+  const creds: StoredCredentials = {
+    ownerToken: existing.ownerToken || randomToken(),
+    chromeToken: existing.chromeToken || randomToken(),
+    meshToken: existing.meshToken || randomToken(),
+  };
   writeFileSync(file, JSON.stringify(creds, null, 2), { mode: 0o600 });
   try {
     chmodSync(file, 0o600);
@@ -95,18 +103,18 @@ const list = (v: string | undefined): string[] =>
 /** Resolve configuration from env + overrides. Tokens auto-generate and persist under `dataDir`. */
 export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string, string | undefined> = process.env): DaemonConfig {
   const dataDir = input.dataDir ?? env.HELM_DATA_DIR ?? join(homedir(), ".helm");
-  const needsCreds = !input.ownerToken || !input.chromeToken;
-  const stored = needsCreds && !env.HELM_TOKEN ? loadOrCreateCredentials(dataDir) : undefined;
-  const ownerToken = input.ownerToken ?? env.HELM_TOKEN ?? stored?.ownerToken ?? randomToken();
-  const chromeToken = input.chromeToken ?? env.HELM_CHROME_TOKEN ?? stored?.chromeToken ?? randomToken();
+  const ownerToken = input.ownerToken || env.HELM_TOKEN || undefined;
+  const chromeToken = input.chromeToken || env.HELM_CHROME_TOKEN || undefined;
+  const meshToken = input.meshToken || env.HELM_MESH_TOKEN || undefined;
+  const stored = ownerToken && chromeToken && meshToken ? { ownerToken, chromeToken, meshToken } : loadOrCreateCredentials(dataDir);
   return {
     host: input.host ?? env.HELM_HOST ?? "127.0.0.1",
     port: input.port ?? (env.HELM_PORT ? Number(env.HELM_PORT) : DEFAULT_PORT),
     dataDir,
     dbPath: input.dbPath ?? env.HELM_DB_PATH ?? join(dataDir, "helm.db"),
-    ownerToken,
-    chromeToken,
-    meshToken: input.meshToken ?? env.HELM_MESH_TOKEN ?? stored?.meshToken ?? ownerToken,
+    ownerToken: ownerToken ?? stored.ownerToken,
+    chromeToken: chromeToken ?? stored.chromeToken,
+    meshToken: meshToken ?? stored.meshToken,
     podName: input.podName ?? env.HELM_POD_NAME ?? hostname(),
     advertiseUrl: input.advertiseUrl ?? env.HELM_ADVERTISE_URL,
     peers: input.peers ?? list(env.HELM_PEERS),
@@ -127,6 +135,9 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
       apiBaseUrl: input.slack?.apiBaseUrl ?? env.SLACK_API_BASE_URL ?? "https://slack.com/api",
       socketMode: input.slack?.socketMode ?? bool(env.HELM_SLACK_SOCKET_MODE, !!(input.slack?.appToken ?? env.SLACK_APP_TOKEN)),
     },
-    github: { webhookSecret: input.github?.webhookSecret ?? env.GITHUB_WEBHOOK_SECRET },
+    github: {
+      webhookSecret: input.github?.webhookSecret ?? env.GITHUB_WEBHOOK_SECRET,
+      reviewerLogin: (input.github?.reviewerLogin ?? env.HELM_GITHUB_REVIEWER_LOGIN)?.trim().toLowerCase(),
+    },
   };
 }

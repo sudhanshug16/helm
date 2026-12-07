@@ -84,9 +84,10 @@ export function classifyPRRisk(files: readonly string[], prInfo?: Partial<TaskPR
 export function inferRiskClass(tool: string): RiskClass {
   const t = tool.toLowerCase();
   const verb = t.slice(t.lastIndexOf(".") + 1);
+  if (/(secret|credential|token|password|payment|charge|refund|billing|transfer|payout)/.test(t) ||
+      /(^|[._-])(auth|authn|authz|login|logout|oauth)([._-]|$)/.test(t)) return "payments_auth_secrets";
   if (/merge/.test(verb)) return "code_merge";
   if (/^(read|get|list|search|fetch|view|query|snapshot|describe|show)/.test(verb)) return "read";
-  if (/(secret|credential|token|password|payment|charge|refund|billing|transfer|payout)/.test(t)) return "payments_auth_secrets";
   if (/^(send|post|publish|reply|email|sms|tweet|dm|notify|invite|message)/.test(verb)) return "external_comms";
   if (/^(android|device|sms_send|inline_reply)/.test(t)) return "device_private";
   return "low_write";
@@ -203,6 +204,7 @@ export function decisionFromRow(r: DecisionRow): DecisionRequest {
 
 export interface ToolCallInput {
   roleId: string;
+  runId?: string;
   requesterType: RequesterType;
   /** Requester identity matched against allowance `requesterPattern` (e.g. Slack user id). */
   requesterId: string;
@@ -274,6 +276,11 @@ export class PolicyEngine {
 
   setQuietTime(config: unknown): QuietTimeConfig {
     const parsed = QuietTimeConfig.parse(config);
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: parsed.timezone });
+    } catch {
+      throw badRequest("quiet time requires a valid timezone");
+    }
     this.oplog.commit("settings", settingEntityId(QUIET_TIME_SETTING), "upsert", {
       key: QUIET_TIME_SETTING,
       value_json: toJson(parsed),
@@ -313,7 +320,9 @@ export class PolicyEngine {
     const target = input.target ?? "";
     const actionDigest = computeActionDigest(input.tool, target, input.args);
     const prRisk = input.files ? classifyPRRisk(input.files, input.pr) : undefined;
-    const riskClass: RiskClass = input.riskClass ?? prRisk?.riskClass ?? inferRiskClass(input.tool);
+    const inferred = inferRiskClass(input.tool);
+    const riskClass: RiskClass = inferred === "payments_auth_secrets" || prRisk?.riskClass === "payments_auth_secrets"
+      ? "payments_auth_secrets" : input.riskClass ?? prRisk?.riskClass ?? inferred;
     const base = compact({ riskClass, actionDigest, prRisk });
     const deny = (reason: string, matchedRuleId?: string): ToolCallEvaluation =>
       compact({ ...base, verdict: "deny" as const, reason, matchedRuleId });
@@ -330,25 +339,19 @@ export class PolicyEngine {
       if (!isPRReadyToShip(pr)) return deny(`PR not ready to ship: ${prReadinessGaps(pr).join("; ")}`);
     }
 
-    let policy = evaluatePolicy(role.policyProfile, { tool: input.tool, target, riskClass });
-    // Sensitive floor: a generic tool rule (no riskClass) can't open up auth / payments / secrets.
-    // For those actions only risk-specific rules and the risk default apply.
-    if (SENSITIVE_RISK_CLASSES.has(riskClass) && policy.verdict === "allow") {
-      const matched = role.policyProfile.rules.find((r) => r.id === policy.matchedRuleId);
-      if (!matched?.riskClass) {
-        policy = evaluatePolicy(
-          { ...role.policyProfile, rules: role.policyProfile.rules.filter((r) => r.riskClass) },
-          { tool: input.tool, target, riskClass },
-        );
-      }
-    }
-    let result: ToolCallEvaluation;
+    const profile = role.policyProfile;
+    const policy = evaluatePolicy(SENSITIVE_RISK_CLASSES.has(riskClass)
+      ? { ...profile, rules: profile.rules.filter((rule) => rule.riskClass || rule.verdict === "deny") }
+      : profile, { tool: input.tool, target, riskClass });
     if (policy.verdict === "deny") {
       return deny(
         policy.matchedRuleId ? `denied by rule ${policy.matchedRuleId}` : `${riskClass} is denied by default`,
         policy.matchedRuleId,
       );
-    } else if (policy.verdict === "allow") {
+    }
+    const notification = input.notification && this.shouldNotify(input.notification);
+    let result: ToolCallEvaluation;
+    if (policy.verdict === "allow") {
       result = compact({
         ...base,
         verdict: "allow" as const,
@@ -356,12 +359,12 @@ export class PolicyEngine {
         matchedRuleId: policy.matchedRuleId,
       });
     } else {
-      result = this.tryGrant(input, role, target, actionDigest, base, policy.matchedRuleId);
+      const grantInput = notification?.notify === false ? { ...input, consume: false } : input;
+      result = this.tryGrant(grantInput, role, target, actionDigest, base, policy.matchedRuleId);
     }
 
-    if (result.verdict === "allow" && input.notification) {
-      const n = this.shouldNotify({ kind: input.notification.kind, urgent: input.notification.urgent });
-      if (!n.notify) return { ...result, verdict: "deny", deferred: true, reason: n.reason };
+    if (result.verdict === "allow" && notification?.notify === false) {
+      return { ...result, verdict: "deny", deferred: true, reason: notification.reason };
     }
     return result;
   }
@@ -380,10 +383,17 @@ export class PolicyEngine {
       const now = this.clock();
       const nowIso = now.toISOString();
       const once = this.db.get<DecisionRow>(
-        `SELECT * FROM decisions WHERE action_digest = ? AND role_id = ? AND status = 'approved_once'
+        `SELECT * FROM decisions d WHERE action_digest = ? AND role_id = ? AND requester_type = ?
+           AND risk_class = ? AND status = 'approved_once'
+           AND (run_id IS NULL OR run_id = ?)
+           AND EXISTS (SELECT 1 FROM op_log WHERE entity_id = d.id AND kind = 'upsert' AND pod_id = ?)
            AND consumed_at IS NULL ORDER BY resolved_at LIMIT 1`,
         actionDigest,
         role.id,
+        input.requesterType,
+        base.riskClass,
+        input.runId ?? null,
+        this.oplog.podId,
       );
       if (once) {
         if (consume) this.oplog.commit("decisions", once.id, "patch", { consumed_at: nowIso });
@@ -415,9 +425,16 @@ export class PolicyEngine {
       for (const row of rows) {
         const allowance = allowanceFromRow(row, today);
         if (!allowanceCovers(allowance, action)) continue;
+        if (SENSITIVE_RISK_CLASSES.has(base.riskClass) && !this.db.get(
+          "SELECT 1 FROM decisions WHERE allowance_id = ? AND risk_class = ? AND status = 'approved_allowance' LIMIT 1",
+          row.id, base.riskClass,
+        )) continue;
+        // Replicated counters converge asynchronously. Only the issuing pod can spend a capped grant.
+        if (allowance.maxUsesPerDay !== undefined && !this.db.get(
+          "SELECT 1 FROM op_log WHERE entity_id = ? AND kind = 'upsert' AND pod_id = ? LIMIT 1",
+          row.id, this.oplog.podId,
+        )) continue;
         if (consume) {
-          // Atomic within this transaction: re-check the budget we just read, then increment.
-          if (allowance.maxUsesPerDay !== undefined && allowance.usesToday >= allowance.maxUsesPerDay) continue;
           this.oplog.commit("allowances", row.id, "patch", { uses_today: allowance.usesToday + 1, uses_day: today });
         }
         return compact({
@@ -613,9 +630,13 @@ export class DecisionInbox {
     this.expireStale();
     const pendingCount =
       this.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM decisions WHERE status = 'pending'")?.n ?? 0;
-    const quiet = opts.respectQuietTime !== false && this.policy.isQuietNow();
-    const cfg = quiet ? this.policy.getQuietTime() : undefined;
-    const urgentOnly = quiet ? (cfg?.allowUrgentBypass ? "AND urgent_bypass = 1" : "AND 0") : "";
+    const at = this.clock();
+    const quiet = opts.respectQuietTime !== false && this.policy.isQuietNow(at);
+    let urgentOnly = "";
+    if (quiet) {
+      const urgent = this.policy.shouldNotify({ kind: "decision.requested", urgent: true, at });
+      urgentOnly = urgent.notify ? "AND urgent_bypass = 1" : "AND 0";
+    }
     const row = this.db.get<DecisionRow>(
       `SELECT * FROM decisions WHERE status = 'pending' ${urgentOnly}
        ORDER BY urgent_bypass DESC, created_at ASC, id ASC LIMIT 1`,

@@ -181,8 +181,6 @@ export class BoundaryLearner {
       logger: Logger;
       extractor?: BoundaryExtractor;
       settleMs?: number;
-      /** Called for each new proposal (the daemon publishes `memory.proposal.created`). */
-      onProposal?: (p: BoundaryProposal) => void;
     },
   ) {}
 
@@ -244,7 +242,6 @@ export class BoundaryLearner {
           ...(c.materialize ? { materialize: c.materialize } : {}),
         });
         created.push(proposal);
-        this.opts.onProposal?.(proposal);
       }
       setLocalMeta({ db: core.db }, CURSOR_META, now);
       if (created.length) logger.info("boundary proposals created", { count: created.length });

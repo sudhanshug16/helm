@@ -315,7 +315,7 @@ export class AgentRuntime {
         return;
       }
       if (text) {
-        postAgentMessage(core, hub, state.thread.id, messageId, {
+        postAgentMessage(core, state.thread.id, messageId, {
           content: text,
           authorId: state.role.id,
           authorName: state.role.name,
@@ -440,10 +440,10 @@ export class AgentRuntime {
   }
 
   private finish(state: RunState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
-    const { core, hub } = this.deps;
+    const { core } = this.deps;
     this.states.delete(state.run.id);
     if (text) {
-      postAgentMessage(core, hub, state.thread.id, messageId, {
+      postAgentMessage(core, state.thread.id, messageId, {
         content: text,
         authorId: state.role.id,
         authorName: state.role.name,

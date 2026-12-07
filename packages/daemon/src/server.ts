@@ -171,6 +171,7 @@ export class HelmDaemon {
       bus: this.bus,
       logger: this.logger,
       webhookSecret: this.secrets.resolveMaybe(this.config.github.webhookSecret),
+      reviewerLogin: this.config.github.reviewerLogin,
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
 
@@ -197,7 +198,6 @@ export class HelmDaemon {
       logger: this.logger,
       extractor: opts.learnerExtractor,
       settleMs: opts.learnerSettleMs,
-      onProposal: (proposal) => this.hub.publish({ type: "memory.proposal.created", proposal }),
     });
     this.unsubs.push(this.runtime.onRunFinished(() => this.learner.schedule()));
     this.unsubs.push(
@@ -527,7 +527,8 @@ export class HelmDaemon {
               dedupeKey: idem ?? `${event.notificationKey}@${event.postedAt}`,
               actorId: event.packageName,
               actorName: event.appName,
-              isOwner: true,
+              // The phone authenticates transport. The notification author is an app or its sender.
+              isOwner: false,
               channelOrRepo: event.packageName,
               summary: [event.title, event.text].filter(Boolean).join(" — ").slice(0, 500),
               payload: { ...event },
@@ -668,7 +669,7 @@ export class HelmDaemon {
       if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
       try {
         const result = await this.browser.route({ ...parsed.data, noForward: true });
-        return c.json(result);
+        return signedJson(c, result);
       } catch (e) {
         return c.json({ error: errorMessage(e) }, 503);
       }
