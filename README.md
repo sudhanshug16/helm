@@ -8,6 +8,37 @@ task graph, routes events from Slack/GitHub/webhooks/your phone, and gates conse
 behind an owner-approval policy engine. It works on a single machine with no cloud dependency;
 extra devices join as pods over Tailscale.
 
+## Install (macOS & Linux)
+
+Install or update `helmd` and Helm Desktop on Apple Silicon macOS or x86_64 Linux.
+Use this command for a public repo.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
+```
+
+While `sudhanshug16/helm` is private, sign in with `gh auth login` using an account with
+repo access, then fetch the installer through the authenticated GitHub API.
+
+```sh
+gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' 'repos/sudhanshug16/helm/contents/scripts/install.sh?ref=master' | bash
+```
+
+The installer also accepts `GH_TOKEN` or `GITHUB_TOKEN` with read access to the repository's
+contents. With a local copy of the script, run `bash scripts/install.sh`. For either pipeline,
+use `| bash -s -- --version v0.1.0 --daemon-only` to pin a release and install just `helmd`.
+Run with `--help` for all options, including `--desktop-only`, `--deb` for Debian-based Linux,
+and `--with-chrome-ext` to install the unpacked Chrome extension.
+
+The installer verifies SHA-256 checksums before installing. It puts `helmd` in `~/.local/bin`
+and the desktop app in `/Applications/Helm.app` on macOS or `~/.local/bin/Helm.AppImage` on
+Linux. Use `--app-dir "$HOME/Applications"` for a user-local macOS install. The macOS installer
+clears quarantine attributes on the copied app and daemon. Start `helmd` and launch the desktop
+app with `open -a Helm` on macOS or `~/.local/bin/Helm.AppImage` on Linux.
+
+Download the Windows installer, Android APK, and Chrome extension ZIP from the
+[latest Helm release](https://github.com/sudhanshug16/helm/releases/latest).
+
 ## Quickstart
 
 ```sh
