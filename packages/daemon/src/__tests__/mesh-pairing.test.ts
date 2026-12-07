@@ -2,9 +2,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, parseMeshJoinCode } from "@helm/protocol";
+import { BUILDER_ROLE, DaemonSystemMethods, parseMeshJoinCode } from "@helm/protocol";
+import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
 afterAll(async () => {
@@ -27,9 +28,12 @@ describe("live mesh pairing", () => {
     const a = await pod("pod-a");
     const b = await pod("pod-b");
     expect(a.daemon.config.meshToken).not.toBe(b.daemon.config.meshToken);
+    expect(await a.rpc("agents.list")).toEqual({ roles: [] });
+    expect(await b.rpc("agents.list")).toEqual({ roles: [] });
 
     const { task: onA } = await a.rpc("tasks.create", { title: "Made on A before pairing" });
     const { task: onB } = await b.rpc("tasks.create", { title: "Made on B before pairing" });
+    const { role } = await a.rpc("agents.upsert", { role: BUILDER_ROLE });
 
     const info = DaemonSystemMethods["mesh.join_info"].output.parse(await a.rpc("mesh.join_info"));
     expect(info.joinCode.startsWith("helm-mesh:")).toBe(true);
@@ -68,10 +72,43 @@ describe("live mesh pairing", () => {
     expect(sync.results[b.url]).toMatchObject({ pushed: expect.any(Number) });
     expect(await taskIds(b)).toContain(later.id);
 
-    // Default agent roles converge instead of duplicating.
-    const rolesA = (await a.rpc("agents.list")).roles as { id: string }[];
-    const rolesB = (await b.rpc("agents.list")).roles as { id: string }[];
-    expect(rolesA.map((r) => r.id).sort()).toEqual(rolesB.map((r) => r.id).sort());
+    expect(await a.rpc("agents.list")).toEqual({ roles: [role] });
+    expect(await b.rpc("agents.list")).toEqual({ roles: [role] });
+  });
+
+  test("Desktop agent deletion reaches both pods' live streams and preserves thread history", async () => {
+    const a = await pod("delete-origin");
+    const b = await pod("delete-peer");
+    const origin = new HelmClient(a.url);
+    const peer = new HelmClient(b.url);
+    const { role } = await origin.call("agents.upsert", { role: BUILDER_ROLE });
+    const { thread } = await origin.call("threads.create", { roleId: role.id, title: "Existing chat" });
+    const info = await origin.callSystem("mesh.join_info", {});
+    await peer.callSystem("mesh.add_peer", { joinCode: info.joinCode });
+    expect(await peer.call("agents.list", {})).toEqual({ roles: [role] });
+
+    const streams = await Promise.all([openStream(a.url), openStream(b.url)]);
+    try {
+      await Promise.all(streams.map(async (stream) => {
+        await stream.waitFor((frame) => frame.kind === "hello");
+        stream.send({ kind: "subscribe", topics: ["agent"] });
+        stream.send({ kind: "rpc", request: { id: "ready", method: "system.health", params: {} } });
+        await stream.waitFor((frame) => frame.kind === "rpc_result" && frame.response.id === "ready");
+      }));
+
+      expect(await peer.deleteAgent(role.id)).toEqual({ deleted: true });
+      await peer.callSystem("mesh.sync", {});
+      for (const stream of streams) {
+        expect(await stream.waitEvent("agent.deleted")).toEqual({ type: "agent.deleted", agentId: role.id });
+      }
+      for (const client of [origin, peer]) {
+        expect(await client.call("agents.list", {})).toEqual({ roles: [] });
+        expect((await client.call("threads.list", { roleId: role.id })).items).toEqual([thread]);
+        expect(await client.deleteAgent(role.id)).toEqual({ deleted: false });
+      }
+    } finally {
+      for (const stream of streams) stream.close();
+    }
   });
 
   test("crisp errors for an unreachable pod or a rejected mesh token, with rollback", async () => {

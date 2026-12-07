@@ -57,7 +57,7 @@ afterAll(() => {
 
 describe("Helm v1 importer", () => {
   test("JSON import preserves keys, maps statuses, keeps timestamps, and is idempotent", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const report = importHelmV1FromJson(core, FIXTURE);
     expect(report.tasks).toEqual({ imported: 4, skipped: 0, remappedKeys: [] });
     expect(report.messages).toEqual({ imported: 3, skipped: 0, orphaned: 1 });
@@ -142,7 +142,7 @@ describe("Helm v1 importer", () => {
     }
     v1.close();
 
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const report = importHelmV1FromSqlite(core, path);
     expect(report.tasks.imported).toBe(4);
     expect(report.messages.imported).toBe(3);
@@ -150,7 +150,7 @@ describe("Helm v1 importer", () => {
     expect(importHelmV1FromSqlite(core, path).tasks.skipped).toBe(4);
 
     // `wrangler d1 execute --json` shape: [{ results: [...] }]
-    const enveloped = new HelmCore();
+    const enveloped = new HelmCore({ seedDefaults: true });
     const r = importHelmV1FromJson(enveloped, { tasks: [{ results: FIXTURE.tasks }], messages: { results: FIXTURE.messages } });
     expect(r.tasks.imported).toBe(4);
     expect(r.messages.imported).toBe(3);

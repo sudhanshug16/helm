@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { PROTOCOL_VERSION, RpcMethods, RpcResponse } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE, PROTOCOL_VERSION, RpcMethods, RpcResponse } from "@helm/protocol";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveConfig } from "../config";
@@ -108,7 +108,8 @@ describe("health + canonical RPC", () => {
   });
 
   test("unrestricted CLI execution uses the sensitive policy class for a role", async () => {
-    const result = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["--version"] }, asRole: "builder" });
+    const { role } = t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "cli-builder" } });
+    const result = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["--version"] }, asRole: role.id });
     expect(result).toMatchObject({ status: "denied", reason: "denied by rule build-secrets" });
   });
 });
@@ -145,6 +146,7 @@ describe("live event stream", () => {
   });
 
   test("mobile /ws accepts a bearer-authenticated upgrade; streamed agent deltas finalize under the same message id", async () => {
+    t.daemon.core.upsertRole({ role: BUILDER_ROLE });
     const s = await openStream(t.url, "/ws", { Authorization: `Bearer ${OWNER_TOKEN}` });
     await s.waitFor((f) => f.kind === "hello");
     s.send({ kind: "subscribe", topics: ["task", "decision", "memory", "thread", "message", "run", "pod"] });
@@ -220,6 +222,7 @@ describe("/mcp server", () => {
   });
 
   test("X-Helm-Role gates MCP calls through the role's policy", async () => {
+    t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE });
     const r = await mcp(
       { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "slack_post_message", arguments: { channel: "C9", text: "hi" } } },
       { "x-helm-role": "orchestrator" },

@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { AgentRun, DEFAULT_ROLE_PACKS, HelmStreamEvent, RpcMethods, Task, Thread, ThreadMessage, newId } from "@helm/protocol";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { HelmError } from "../util/errors";
@@ -12,8 +15,20 @@ function roleId(core: HelmCore, slug: string) {
 }
 
 describe("bootstrap", () => {
-  test("a brand-new database seeds the 5 default role packs exactly once", () => {
-    const core = new HelmCore();
+  test("HelmCore.open starts a fresh database with no roles or seeded ops", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-core-"));
+    const core = HelmCore.open(join(dir, "helm.sqlite"));
+    try {
+      expect(core.listRoles()).toEqual([]);
+      expect(core.exportOpsSince()).toEqual([]);
+    } finally {
+      core.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a brand-new database can explicitly seed the 5 default role packs exactly once", () => {
+    const core = new HelmCore({ seedDefaults: true });
     const roles = core.listRoles();
     expect(roles.map((r) => r.slug)).toEqual(DEFAULT_ROLE_PACKS.map((r) => r.slug));
     expect(roles.every((r) => r.isDefaultPack)).toBe(true);
@@ -21,15 +36,15 @@ describe("bootstrap", () => {
     expect(core.db.get<{ journal_mode: string }>("PRAGMA journal_mode")).toBeDefined();
     expect(core.db.get<{ foreign_keys: number }>("PRAGMA foreign_keys")?.foreign_keys).toBe(1);
     expect(core.db.get<{ timeout: number }>("PRAGMA busy_timeout")?.timeout).toBe(5000);
-    expect(new HelmCore({ seedDefaults: false }).listRoles()).toHaveLength(0);
     core.close();
   });
 
   test("agents.upsert enforces slug uniqueness", () => {
     const core = new HelmCore();
-    const { role } = core.upsertRole({ role: { ...DEFAULT_ROLE_PACKS[1], slug: "builder-2", name: "Builder 2", isDefaultPack: false } });
+    const template = { ...DEFAULT_ROLE_PACKS[1], slug: "builder-2", name: "Builder 2", isDefaultPack: false };
+    const { role } = core.upsertRole({ role: template });
     expect(role.slug).toBe("builder-2");
-    expect(() => core.upsertRole({ role: { ...DEFAULT_ROLE_PACKS[1] } })).toThrow(HelmError);
+    expect(() => core.upsertRole({ role: template })).toThrow(HelmError);
     const updated = core.upsertRole({ id: role.id, role: { ...DEFAULT_ROLE_PACKS[1], slug: "builder-2", name: "Renamed" } });
     expect(updated.role.name).toBe("Renamed");
     core.deleteRole(role.id);
@@ -39,7 +54,7 @@ describe("bootstrap", () => {
 });
 
 test("preassigned message IDs persist and stream once in both thread stores", () => {
-  const core = new HelmCore();
+  const core = new HelmCore({ seedDefaults: true });
   const role = roleId(core, "builder");
   const { id: taskId } = core.createTask({ title: "Task conversation" });
   const events: HelmStreamEvent[] = [];
@@ -104,7 +119,7 @@ describe("tasks", () => {
   });
 
   test("messages, results, unread + attention, search across all statuses", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const t = core.createTask({ title: "Checkout bug", description: "500 on /pay" });
     core.postTaskMessage(t.id, { content: "Owner context", authorType: "owner", authorId: "owner" });
     core.postTaskMessage(t.id, { content: "Investigating the stripe webhook", authorType: "agent", authorId: "builder", authorName: "Builder" });
@@ -132,7 +147,7 @@ describe("tasks", () => {
 
 describe("threads & side chats", () => {
   test("branching copies history up to the branch point", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = roleId(core, "builder");
     const main = core.ensureRoleMainThread(builder);
     const m1 = core.replyToThread(main.id, { content: "one", authorType: "owner", authorId: "owner" });
@@ -158,7 +173,7 @@ describe("threads & side chats", () => {
   });
 
   test("shipping a task auto-archives its linked side chats (not unrelated or opted-out ones)", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = roleId(core, "builder");
     const task = core.createTask({ title: "Feature", ownerRoleId: builder });
     const linked = core.createThread({ roleId: builder, taskId: task.id, title: "Spike" });
@@ -182,7 +197,7 @@ describe("threads & side chats", () => {
   });
 
   test("a task has exactly one task thread, shared by threads.create and task messages", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = roleId(core, "builder");
     const task = core.createTask({ title: "One thread" });
     const viaCreate = core.createThread({ roleId: builder, kind: "task_thread", taskId: task.id });
@@ -196,7 +211,7 @@ describe("threads & side chats", () => {
   });
 
   test("threads.send queues a run of the thread's role", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const support = roleId(core, "support");
     const thread = core.createThread({ roleId: support, title: "Help" });
     const { message, runId } = core.sendToThread(thread.id, { content: "Can you check ticket 9?", authorType: "owner", authorId: "owner" });
@@ -209,7 +224,7 @@ describe("threads & side chats", () => {
 
 describe("agent runs", () => {
   test("token accounting, status lifecycle, active runs, stats by role & model", () => {
-    const core = new HelmCore({ modelPricing: { "claude-opus-5-5": { inputPerMTok: 10, outputPerMTok: 50 } } });
+    const core = new HelmCore({ seedDefaults: true, modelPricing: { "claude-opus-5-5": { inputPerMTok: 10, outputPerMTok: 50 } } });
     const builder = roleId(core, "builder");
     const support = roleId(core, "support");
     const task = core.createTask({ title: "Run me" });
@@ -247,7 +262,7 @@ describe("agent runs", () => {
 
 describe("events & connectors", () => {
   test("ingestion is deduplicated and routed deterministically in one transaction", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const support = roleId(core, "support");
     const builder = roleId(core, "builder");
     const { connector } = core.upsertConnector({ connector: { kind: "slack", name: "Workspace", config: { botToken: "env:SLACK_BOT_TOKEN" } } });

@@ -1,6 +1,8 @@
 import {
+  isIdOf,
   newId,
   PROTOCOL_VERSION,
+  type AgentId,
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
@@ -29,7 +31,7 @@ import {
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
-import { OpLogEngine, type ApplyResult, type SyncCursor } from "./oplog/sync";
+import { OpLogEngine, type ApplyResult, type OpPayload, type SyncCursor } from "./oplog/sync";
 import {
   DecisionInbox,
   PolicyEngine,
@@ -65,7 +67,7 @@ export interface HelmCoreOptions {
   path?: string;
   /** Pod identity for a new database. Must match the stored identity of an existing one. */
   podId?: PodId;
-  /** Seed the five default role packs into a brand-new database (default true). Joining mesh pods pass false and sync instead. */
+  /** Opt in to seeding the five role packs into a brand-new database (default false). */
   seedDefaults?: boolean;
   /** Embedding provider; default is the deterministic offline `HashEmbedder`. */
   embedder?: Embedder;
@@ -160,7 +162,7 @@ export class HelmCore {
       upsertRoutingRule: (rule) => this.events.upsertRule({ rule }).rule,
     });
 
-    if (opts.seedDefaults !== false && !getLocalMeta(ctx, SEEDED_META)) {
+    if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
       if (this.roles.list({ includeDeleted: true }).length === 0 && this.oplog.count() === 0) this.roles.seedDefaults();
       setLocalMeta(ctx, SEEDED_META, this.clock().toISOString());
     }
@@ -180,7 +182,7 @@ export class HelmCore {
   /* Stream                                                                   */
   /* ======================================================================== */
 
-  /** Subscribe to `HelmStreamEvent`s produced by local operations. Returns an unsubscribe fn. */
+  /** Subscribe to `HelmStreamEvent`s. Returns an unsubscribe fn. */
   subscribe(fn: (e: HelmStreamEvent) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
@@ -407,8 +409,10 @@ export class HelmCore {
     return this.roles.upsert(input);
   }
 
-  deleteRole(id: string): void {
-    this.roles.delete(id);
+  deleteRole(id: string): boolean {
+    const deleted = this.roles.delete(id);
+    if (deleted) this.emit({ type: "agent.deleted", agentId: deleted.id });
+    return deleted !== undefined;
   }
 
   startRun(input: StartRunInput): AgentRun {
@@ -706,7 +710,25 @@ export class HelmCore {
   }
 
   applyRemoteOps(ops: readonly unknown[]): ApplyResult {
-    return this.oplog.applyRemoteOps(ops);
+    const deletedAgents = new Set<AgentId>();
+    const unsubscribe = this.oplog.subscribe((op, origin) => {
+      if (origin !== "remote") return;
+      const { table, fields } = op.payload as unknown as OpPayload;
+      if (table === "agent_roles" && typeof fields.deleted_at === "string" && isIdOf("agent", op.entityId)) {
+        deletedAgents.add(op.entityId);
+      }
+    });
+    let result: ApplyResult;
+    try {
+      result = this.oplog.applyRemoteOps(ops);
+    } finally {
+      unsubscribe();
+    }
+    // Check the final projection after the batch commits and pending ops are retried.
+    for (const agentId of deletedAgents) {
+      if (!this.roles.get(agentId)) this.emit({ type: "agent.deleted", agentId });
+    }
+    return result;
   }
 
   /** One round of pull-based sync from `peer` (in-process helper; daemons do the same over HTTP). */

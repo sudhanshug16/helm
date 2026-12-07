@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
-  DaemonSystemMethods, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage,
+  DaemonSystemMethods, type AgentId, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage,
 } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
@@ -24,9 +24,9 @@ if (!globalThis.localStorage) {
 }
 
 /** A minimal in-memory Helm pod speaking the real RPC + WebSocket protocol. */
-function mockPod({ token }: { token?: string } = {}) {
+function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults?: boolean } = {}) {
   const podId = newId("pod");
-  const roles = instantiateDefaultRolePacks();
+  const roles = seedDefaults ? instantiateDefaultRolePacks() : [];
   const tasks: Task[] = [];
   const threads: Thread[] = [];
   const messages: ThreadMessage[] = [];
@@ -40,6 +40,12 @@ function mockPod({ token }: { token?: string } = {}) {
     "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
     "tasks.list": ({ status }: { status?: Task["status"][] }) => page(tasks.filter((task) => !status || status.includes(task.status))),
     "agents.list": () => ({ roles }),
+    "agents.delete": ({ id }: { id: AgentId }) => {
+      const index = roles.findIndex((role) => role.id === id);
+      if (index === -1) return { deleted: false };
+      roles.splice(index, 1);
+      return { deleted: true };
+    },
     "threads.list": () => page(threads),
     "decisions.list": () => page([]),
     "runs.list": () => page([]),
@@ -217,7 +223,7 @@ test("a token-protected pod reports unauthorized without retry loops and connect
 });
 
 test("quick add creates a working task on the live pod and dispatches it to a task thread", async () => {
-  const pod = mockPod();
+  const pod = mockPod({ seedDefaults: true });
   try {
     useHelmStore.getState().connect(pod.origin);
     const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
@@ -232,6 +238,27 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     expect(pod.messages[0]?.content).toBe("Verify immediate dispatch");
     expect(useHelmStore.getState().messages[pod.threads[0]!.id]).toHaveLength(1);
     expect(useHelmStore.getState().notices.at(-1)).toContain("dispatched");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("agent deletion updates Desktop state while retaining thread history", async () => {
+  const pod = mockPod({ seedDefaults: true });
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    const task = await live.quickAdd("Existing agent chat");
+    const [thread] = pod.threads;
+    const agentId = task.ownerRoleId!;
+    live.openThread(thread!.id, pod.messages[0]?.id);
+    expect(await live.deleteAgent(agentId)).toBe(true);
+    const state = useHelmStore.getState();
+    expect(state.roles).toEqual(pod.roles);
+    expect(state.threadId).toBeUndefined();
+    expect(state.messageId).toBeUndefined();
+    expect(state.threads).toEqual([thread!]);
+    expect(applyEvent(state, { type: "agent.deleted", agentId }).roles).toEqual(state.roles);
   } finally {
     pod.stop();
   }

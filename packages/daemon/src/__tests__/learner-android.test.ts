@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { AndroidCommand, newId } from "@helm/protocol";
+import { AndroidCommand, BUILDER_ROLE, SUPPORT_ROLE, newId } from "@helm/protocol";
 import { podRoutes } from "../../../../apps/mobile/src/lib/pod-address";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
@@ -15,8 +15,7 @@ afterAll(async () => {
 
 describe("boundary & steering learner", () => {
   test("extracts provenance-linked, propose-only boundaries from owner corrections and repeated approvals", async () => {
-    const { roles } = await t.rpc("agents.list");
-    const builder = roles.find((r: { slug: string }) => r.slug === "builder");
+    const { role: builder } = t.daemon.core.upsertRole({ role: BUILDER_ROLE });
     const { thread } = await t.rpc("threads.create", { roleId: builder.id, title: "deploys" });
     const send = (content: string) => t.rpc("threads.send", { threadId: thread.id, content, wake: false }).then((r) => r.message.id as string);
     const m1 = await send("Never merge PRs on Fridays.");
@@ -121,9 +120,7 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
   });
 
   test("agents reach the phone only through the device_private policy gate", async () => {
-    const { roles } = await t.rpc("agents.list");
-    const support = roles.find((r: { slug: string }) => r.slug === "support");
-    await t.rpc("agents.upsert", { id: support.id, role: { ...support, id: undefined, createdAt: undefined, updatedAt: undefined, allowedTools: [...support.allowedTools, "android.*"] } });
+    t.daemon.core.upsertRole({ role: { ...SUPPORT_ROLE, allowedTools: [...SUPPORT_ROLE.allowedTools, "android.*"] } });
     const inv = await t.rpc("tools.call", { name: "android_command", arguments: { command: { type: "sms_send", to: "+15559990000", body: "hi" } }, asRole: "support" });
     expect(inv.status).toBe("needs_approval");
     expect(inv.decision.riskClass).toBe("device_private");

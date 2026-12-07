@@ -4,8 +4,8 @@ import { newId } from "./ids";
 import { DEFAULT_RISK_VERDICTS, type PolicyProfile, type PolicyRule } from "./policy";
 
 /**
- * The five default team roles Helm installs on first run. These are templates:
- * no org names, people, or secrets. Teams edit them freely after install.
+ * Optional starter templates for five team roles. Teams can customize them
+ * when creating an agent.
  *
  * Flagship-model-first: every role defaults to the strongest model and varies
  * reasoning effort by job, rather than downgrading the model.

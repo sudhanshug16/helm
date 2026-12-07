@@ -1,5 +1,5 @@
 import {
-  nowIso, QuietTimeConfig, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
+  nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
@@ -75,6 +75,7 @@ interface HelmStore extends Snapshot {
   counts: Partial<Record<HistoryStatus, number>>;
   call: HelmTransport["call"];
   callSystem: HelmClient["callSystem"];
+  deleteAgent(id: AgentId): Promise<boolean>;
   refreshLive(): Promise<void>;
   connect(url: string, token?: string): void;
   retryNow(): void;
@@ -193,6 +194,13 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const text = state.streaming[event.messageId]?.text ?? "";
       return { streaming: { ...state.streaming, [event.messageId]: { threadId: event.threadId, runId: event.runId, text: text + event.delta } } };
     }
+    case "agent.deleted": {
+      const selected = state.threads.find((thread) => thread.id === state.threadId);
+      return {
+        roles: state.roles.filter((role) => role.id !== event.agentId),
+        ...(selected?.roleId === event.agentId && { threadId: undefined, messageId: undefined }),
+      };
+    }
     case "run.started":
     case "run.updated":
       return { runs: upsert(state.runs, event.run) };
@@ -247,6 +255,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
   let countsGeneration = 0;
   let refreshLive: (() => Promise<void>) | undefined;
+  const withLiveClient = async <T>(request: (source: HelmClient) => Promise<T>): Promise<T> => {
+    const source = client;
+    if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
+    const result = await request(source);
+    if (source !== client) throw new Error("The pod connection changed while this request was running. Check its current state.");
+    return result;
+  };
 
   return {
     ...emptySnapshot(),
@@ -360,19 +375,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       };
       retryProbe();
     },
-    call: async (method, params, signal) => {
-      const source = client;
-      if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
-      const result = await source.call(method, params, signal);
-      if (source !== client) throw new Error("The pod connection changed while this request was running. Check its current state.");
-      return result;
-    },
-    callSystem: async (method, params, signal) => {
-      const source = client;
-      if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
-      const result = await source.callSystem(method, params, signal);
-      if (source !== client) throw new Error("The pod connection changed while this request was running. Check its current state.");
-      return result;
+    call: (method, params, signal) => withLiveClient((source) => source.call(method, params, signal)),
+    callSystem: (method, params, signal) => withLiveClient((source) => source.callSystem(method, params, signal)),
+    deleteAgent: async (id) => {
+      const { deleted } = await withLiveClient((source) => source.deleteAgent(id));
+      accept({ type: "agent.deleted", agentId: id });
+      return deleted;
     },
     refreshLive: async () => { await refreshLive?.(); },
     loadTask: async (id) => {

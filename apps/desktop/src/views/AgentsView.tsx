@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus } from "lucide-react";
+import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Trash2 } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
 import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
@@ -7,8 +7,9 @@ import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeade
 import { age } from "../lib/presentation";
 import { applyEvent, upsert, useHelmStore } from "../store/useHelmStore";
 
-function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, isMain, onNewChat }: {
-  role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>; onEdit: () => void; isMain: boolean; onNewChat: () => void;
+function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDelete, isMain, onNewChat }: {
+  role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
+  onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void;
 }) {
   const { call, messageId, runs } = useHelmStore();
   useThreadRead(thread?.id);
@@ -24,6 +25,7 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, isMain
       {role?.modelConfig.provider === "acp" && <Pill>ACP</Pill>}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
       {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
+      {role && <button className="icon-btn hover:text-bad" onClick={onDelete} title="Delete agent" aria-label="Delete agent"><Trash2 size={14} /></button>}
       <button className="icon-btn" onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
         {showSide ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
       </button>
@@ -46,15 +48,17 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, isMain
 
 export function AgentsView() {
   const state = useHelmStore();
-  const { roles, threads, threadId, openThread, call, tasks, session, runs } = state;
+  const { roles, threads, threadId, openThread, call, deleteAgent, tasks, session, runs } = state;
   const [roleId, setRoleId] = useState<AgentRole["id"]>();
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<AgentRole>();
+  const [deleteId, setDeleteId] = useState<AgentRole["id"]>();
   const [newChat, setNewChat] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const action = useAction();
+  const deleting = roles.find((item) => item.id === deleteId);
 
   useEffect(() => {
     if (threadId) { setSelectedId(threadId); setShowSide(true); }
@@ -127,11 +131,11 @@ export function AgentsView() {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Agents" icon={Boxes} meta={<span className="text-xs text-fg-3 tnum">{roles.length}</span>}>
-      <button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} strokeWidth={2.2} /> New agent</button>
+      {roles.length > 0 && <button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} strokeWidth={2.2} /> New Agent</button>}
     </ViewHeader>
-    {!roles.length ? <EmptyState icon={Boxes} title="No agents on this pod"
-      action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> Create an agent</button>}>
-      Agents are roles — Builder, Support, BizOps — backed by a local ACP harness or an API model.
+    {!roles.length ? <EmptyState icon={Boxes} title="No agents yet"
+      action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> New Agent</button>}>
+      Create your first agent or start from a Role Pack template.
     </EmptyState> : <div className="flex min-h-0 flex-1">
       <aside className="flex w-[248px] shrink-0 flex-col gap-4 overflow-y-auto border-r border-line bg-rail p-2.5">
         {[{ title: "Permanent", items: permanent }, { title: "Ephemeral", items: ephemeral }].filter((group) => group.items.length).map((group) =>
@@ -139,7 +143,8 @@ export function AgentsView() {
             {group.items.map(roleButton)}</div>)}
       </aside>
       <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
-        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)} onEdit={() => setEditing(role)} onNewChat={() => setNewChat(true)} />
+        onFork={(message) => createSide(`Branch · ${current?.title || role?.name}`, current, message)}
+        onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)} />
       {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
           <h2 className="text-sm font-semibold">Side chats</h2><span className="text-xs text-fg-3 tnum">{activeSide.length}</span>
@@ -159,7 +164,17 @@ export function AgentsView() {
       </aside>}
     </div>}
     {modal && <AgentForm close={() => setModal(false)} onSaved={(item) => { setRoleId(item.id); select(undefined); }} />}
-    {editing && <AgentForm role={editing} close={() => setEditing(undefined)} />}
+    {editing && roles.some((item) => item.id === editing.id) && <AgentForm role={editing} close={() => setEditing(undefined)} />}
+    {deleting && <Modal title={`Delete ${deleting.name}?`} description="This removes the agent from the mesh. Its chat and run history is kept."
+      onClose={() => { if (!action.busy) setDeleteId(undefined); }} width={420}>
+      <div className="mt-2 flex justify-end gap-2">
+        <button className="btn btn-ghost" autoFocus disabled={action.busy} onClick={() => setDeleteId(undefined)}>Cancel</button>
+        <button className="btn btn-danger" disabled={action.busy} onClick={() => void action.run(async () => {
+          await deleteAgent(deleting.id);
+          setDeleteId(undefined);
+        })}>Delete agent</button>
+      </div>
+    </Modal>}
     {newChat && <Modal title="New side chat" description={role ? `A focused thread with ${role.name}.` : undefined} onClose={() => setNewChat(false)} width={460}>
       <form className="flex flex-col gap-4" onSubmit={(e) => {
         e.preventDefault();

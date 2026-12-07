@@ -184,7 +184,7 @@ describe("cron", () => {
   });
 
   test("scheduler emits one deduped cron event per tick on the anchor; rules decide what happens", async () => {
-    const t = await startDaemon();
+    const t = await startDaemon({ coreOptions: { seedDefaults: true } });
     try {
       await t.rpc("cron.jobs.upsert", { name: "daily-digest", schedule: "0 9 * * *", summary: "digest" });
       const { roles } = await t.rpc("agents.list");

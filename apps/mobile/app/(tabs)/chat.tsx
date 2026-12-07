@@ -51,14 +51,24 @@ export default function Chat() {
   useEffect(() => {
     if (!live) return;
     let active = true;
-    void pod.rpc("agents.list", {}).then(({ roles: items }) => {
-      if (active) {
-        setRoles(items);
-        setLoadedRevision(connection.revision);
-      }
-    }).catch((failure) => { if (active) setError(errorText(failure)); });
-    return () => { active = false; };
-  }, [connection.revision, live, pod]);
+    let generation = 0;
+    const load = () => {
+      const request = ++generation;
+      void pod.rpc("agents.list", {}).then(({ roles: items }) => {
+        if (active && request === generation) {
+          setRoles(items);
+          setLoadedRevision(connection.revision);
+        }
+      }).catch((failure) => { if (active && request === generation) setError(errorText(failure)); });
+    };
+    const off = pod.onEvent((event) => {
+      if (event.type !== "agent.deleted") return;
+      setRoles((items) => items.filter((item) => item.id !== event.agentId));
+      load();
+    });
+    load();
+    return () => { active = false; off(); };
+  }, [connection.revision, connection.streaming, live, pod]);
 
   useEffect(() => {
     if (!live) return;
@@ -196,7 +206,7 @@ export default function Chat() {
   return (
     <Screen title="Agent Chat" badge={badge}>
       <View style={ui.stack}>
-        <Text style={ui.label}>Role Pack</Text>
+        <Text style={ui.label}>Agent</Text>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={ui.actions}>
           {visibleRoles.map((role) => <Button key={role.id} label={role.name} tone={role.id === selectedId ? "primary" : "normal"}
             disabled={sending} onPress={() => setRoleId(role.id)} />)}

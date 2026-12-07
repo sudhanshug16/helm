@@ -321,6 +321,7 @@ export const RpcMethods = {
     z.object({ role: AgentRole }),
     "Create or update an agent role.",
   ),
+  "agents.delete": method(z.object({ id: AgentId }), z.object({ deleted: z.boolean() }), "Delete an agent role and retain its history."),
   "runs.list": method(
     Page.extend({
       agentId: AgentId.optional(),
@@ -485,6 +486,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     messageId: MessageId,
     delta: z.string(),
   }),
+  z.object({ type: z.literal("agent.deleted"), agentId: AgentId }),
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),

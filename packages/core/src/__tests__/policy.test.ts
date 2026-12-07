@@ -49,7 +49,7 @@ describe("classifyPRRisk", () => {
 
 describe("evaluateToolCall", () => {
   test("tool allowlist and role rules (first match wins)", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = role(core, "builder");
     const orchestrator = role(core, "orchestrator");
     const base = { requesterType: "owner" as const, requesterId: "owner" };
@@ -66,7 +66,7 @@ describe("evaluateToolCall", () => {
   });
 
   test("merges require isPRReadyToShip, then owner approval; PR file risk drives the class", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = role(core, "builder");
     const merge = { roleId: builder.id, requesterType: "agent" as const, requesterId: "builder", tool: "github.merge_pr", target: "acme/api#42" };
 
@@ -88,7 +88,7 @@ describe("evaluateToolCall", () => {
   });
 
   test("sensitive calls require a risk-specific grant even when the tool has a general approval rule", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = role(core, "builder");
     const action = {
       roleId: builder.id, requesterType: "owner" as const, requesterId: "owner",
@@ -104,7 +104,7 @@ describe("evaluateToolCall", () => {
   });
 
   test("one-time approvals bind to the exact action digest and are consumed once", () => {
-    const core = new HelmCore();
+    const core = new HelmCore({ seedDefaults: true });
     const builder = role(core, "builder");
     const action = { roleId: builder.id, requesterType: "agent" as const, requesterId: "builder", tool: "github.merge_pr", target: "acme/api#42", pr: READY_PR };
     expect(core.evaluateToolCall(action).verdict).toBe("needs_approval");
@@ -130,7 +130,7 @@ describe("evaluateToolCall", () => {
 
   test("allowances: daily budget enforced atomically, resets at UTC midnight, revocable, never override deny", () => {
     const t = testClock("2026-12-07T10:00:00.000Z");
-    const core = new HelmCore({ clock: t.clock });
+    const core = new HelmCore({ seedDefaults: true, clock: t.clock });
     const support = role(core, "support");
     const reply = {
       roleId: support.id,
@@ -185,7 +185,7 @@ describe("evaluateToolCall", () => {
 
   test("quiet time defers owner notifications; urgent bypasses unless muted", () => {
     const t = testClock("2026-12-07T23:30:00.000Z");
-    const core = new HelmCore({ clock: t.clock });
+    const core = new HelmCore({ seedDefaults: true, clock: t.clock });
     const orchestrator = role(core, "orchestrator");
     core.setQuietTime({ enabled: true, timezone: "UTC", startHour: 22, endHour: 8, mutedEventKinds: ["run.finished"] });
 
@@ -208,7 +208,7 @@ describe("evaluateToolCall", () => {
 
   test("deferred notifications preserve both daily budget and one-time approvals", () => {
     const t = testClock("2026-12-07T23:30:00.000Z");
-    const core = new HelmCore({ clock: t.clock });
+    const core = new HelmCore({ seedDefaults: true, clock: t.clock });
     const support = role(core, "support");
     const action = {
       roleId: support.id, requesterType: "owner" as const, requesterId: "owner",
@@ -234,7 +234,7 @@ describe("evaluateToolCall", () => {
   });
 
   test("a replicated capped allowance can be spent only on its issuing pod", () => {
-    const issuer = new HelmCore();
+    const issuer = new HelmCore({ seedDefaults: true });
     const replica = new HelmCore({ seedDefaults: false });
     try {
       const support = role(issuer, "support");
@@ -258,7 +258,7 @@ describe("evaluateToolCall", () => {
 describe("decision inbox", () => {
   test("one at a time: urgent first, then FIFO; dedupes identical pending requests; quiet time holds non-urgent", () => {
     const t = testClock("2026-12-07T12:00:00.000Z");
-    const core = new HelmCore({ clock: t.clock });
+    const core = new HelmCore({ seedDefaults: true, clock: t.clock });
     const builder = role(core, "builder");
     const task = core.createTask({ title: "Ship it" });
     const ask = (summary: string, urgentBypass = false) => {
@@ -306,7 +306,7 @@ describe("decision inbox", () => {
 
   test("expired decisions leave the queue", () => {
     const t = testClock("2026-12-07T12:00:00.000Z");
-    const core = new HelmCore({ clock: t.clock });
+    const core = new HelmCore({ seedDefaults: true, clock: t.clock });
     const builder = role(core, "builder");
     const { decision } = core.requestDecision({
       roleId: builder.id,
