@@ -3,8 +3,12 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { randomToken } from "./util/crypto";
 import type { LogLevel } from "./util/log";
+import pkg from "../package.json" with { type: "json" };
 
-export const HELMD_VERSION = "0.1.0";
+/** Substituted at bundle time by `scripts/build-binary.ts` (`--define`) for release binaries. */
+declare const __HELM_VERSION__: string | undefined;
+
+export const HELMD_VERSION: string = typeof __HELM_VERSION__ === "string" ? __HELM_VERSION__ : pkg.version;
 export const DEFAULT_PORT = 4242;
 
 export interface DaemonConfig {

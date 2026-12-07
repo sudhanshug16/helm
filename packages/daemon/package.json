@@ -17,7 +17,7 @@
     "dev": "bun --watch src/cli.ts",
     "start": "bun src/cli.ts",
     "build": "bun build ./src/cli.ts ./src/index.ts ./src/acp/mcp-stdio-proxy.ts --outdir dist --target bun --format esm --packages external --sourcemap=linked",
-    "build:binary": "bun build ./src/bin.ts --compile --minify --sourcemap --external playwright --outfile dist/bin/helmd",
+    "build:binary": "bun scripts/build-binary.ts",
     "test": "bun test",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

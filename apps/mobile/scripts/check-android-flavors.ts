@@ -9,8 +9,9 @@ import { join } from "node:path";
 
 type Named = { $: Record<string, string> };
 type Introspected = {
+  version?: string;
   extra?: { helmBuildFlavor?: string };
-  android?: { package?: string };
+  android?: { package?: string; versionCode?: number };
   _internal: {
     modResults: {
       android: {
@@ -27,11 +28,11 @@ const sms = ["android.permission.READ_SMS", "android.permission.RECEIVE_SMS", "a
 const accessibility = "dev.helm.androidcontrol.HelmAccessibilityService";
 const smsReceiver = "dev.helm.androidcontrol.HelmSmsReceiver";
 
-function introspect(flavor: string): { code: number; stdout: string; stderr: string } {
-  const result = Bun.spawnSync([process.execPath, expoCli, "config", "--type", "introspect", "--json"], {
-    cwd: root,
-    env: { ...process.env, CI: "1", EXPO_NO_TELEMETRY: "1", HELM_BUILD_FLAVOR: flavor },
-  });
+function introspect(flavor: string, releaseVersion?: string): { code: number; stdout: string; stderr: string } {
+  const env: Record<string, string | undefined> = { ...process.env, CI: "1", EXPO_NO_TELEMETRY: "1", HELM_BUILD_FLAVOR: flavor };
+  if (releaseVersion === undefined) delete env.HELM_RELEASE_VERSION;
+  else env.HELM_RELEASE_VERSION = releaseVersion;
+  const result = Bun.spawnSync([process.execPath, expoCli, "config", "--type", "introspect", "--json"], { cwd: root, env });
   return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
 
@@ -65,6 +66,20 @@ for (const flavor of ["play", "sideload"] as const) {
   console.log(`${flavor}: ${permissions.length} permissions, services=[${services.join(", ")}], receivers=[${receivers.join(", ")}]`);
 }
 
+// HELM_RELEASE_VERSION drives `version` and a monotonic Android versionCode (default 0.1.0 → 100).
+for (const [releaseVersion, expectedVersion, expectedCode] of [
+  [undefined, "0.1.0", 100],
+  ["v1.2.3", "1.2.3", 10203],
+] as const) {
+  const run = introspect("sideload", releaseVersion);
+  if (run.code !== 0) throw new Error(`expo config failed for HELM_RELEASE_VERSION=${releaseVersion} (exit ${run.code}):\n${run.stderr}`);
+  const config = JSON.parse(run.stdout) as Introspected;
+  check(config.version === expectedVersion, `HELM_RELEASE_VERSION=${releaseVersion}: version is ${config.version}, expected ${expectedVersion}`);
+  check(config.android?.versionCode === expectedCode, `HELM_RELEASE_VERSION=${releaseVersion}: versionCode is ${config.android?.versionCode}, expected ${expectedCode}`);
+  console.log(`HELM_RELEASE_VERSION=${releaseVersion ?? "(unset)"}: version ${config.version}, versionCode ${config.android?.versionCode}`);
+}
+check(introspect("sideload", "not-a-version").code !== 0, "an invalid HELM_RELEASE_VERSION must be rejected");
+
 // app.config.ts throws on unknown flavors; the Expo CLI exits non-zero (it does not echo the message).
 check(introspect("bogus").code !== 0, "an invalid HELM_BUILD_FLAVOR must be rejected");
 
@@ -72,4 +87,4 @@ if (failures.length) {
   console.error(`Android flavor check failed:\n- ${failures.join("\n- ")}`);
   process.exit(1);
 }
-console.log("Android flavor config OK (play, sideload, invalid flavor rejected)");
+console.log("Android flavor config OK (play, sideload, release version/versionCode, invalid flavor/version rejected)");

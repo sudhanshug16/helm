@@ -1,5 +1,13 @@
 name: Release
 
+# Three ways in:
+#   - push a v* tag                 → build + publish that exact tag (manual / out-of-band releases)
+#   - workflow_dispatch             → build any version; publish only when asked
+#   - CI succeeds on a master push  → auto-version (scripts/release/next-version.sh), build the tested
+#                                     commit and publish v<next> on it.
+# The auto path never loops: the release (and its tag) is created with GITHUB_TOKEN, and events made
+# with GITHUB_TOKEN never trigger workflows, so neither `push: tags` nor CI fires again. A commit that
+# already carries a v* tag (e.g. you pushed one manually) is skipped instead of released twice.
 on:
   push:
     tags: ["v*"]
@@ -14,10 +22,16 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [master]
 
+# Auto-releases share one group and a newer green master push cancels the superseded run (its
+# commits are folded into the next version). Tag pushes and manual runs keep their own groups.
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.version || github.ref_name }}
-  cancel-in-progress: false
+  group: release-${{ github.event_name == 'workflow_run' && 'auto' || format('{0}-{1}', github.ref, inputs.version || github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
 
 permissions:
   contents: read
@@ -29,27 +43,59 @@ env:
 jobs:
   prepare:
     name: Resolve version
+    # workflow_run fires for every CI completion; only green CI runs of pushes to master release
+    # (PR runs, failures, cancellations and manual CI runs are ignored). Every other job needs this one.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      sha: ${{ steps.meta.outputs.sha }}
       version: ${{ steps.meta.outputs.version }}
       numeric: ${{ steps.meta.outputs.numeric }}
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       publish: ${{ steps.meta.outputs.publish }}
     steps:
+      # Full history + tags so the auto path can find the previous release and the commits since it.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
       - id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
+          # The exact commit to build and tag: the commit CI tested, or the triggering ref's commit.
+          SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            raw="$REF_NAME"; publish=true
-          else
-            raw="$INPUT_VERSION"; publish="${INPUT_PUBLISH:-false}"
-          fi
+          set -euo pipefail
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          case "$EVENT_NAME" in
+            workflow_run)
+              auto="$(scripts/release/next-version.sh "$SHA")"
+              echo "$auto"
+              field() { sed -n "s/^$1=//p" <<< "$auto"; }
+              if [ "$(field should_release)" != "true" ]; then
+                {
+                  echo "should_release=false"
+                  echo "publish=false"
+                } >> "$GITHUB_OUTPUT"
+                echo "No release for ${SHA:0:12}: $(field reason)" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              raw="$(field version)"; publish=true
+              ;;
+            push)
+              raw="$REF_NAME"; publish=true
+              ;;
+            *)
+              raw="$INPUT_VERSION"; publish="${INPUT_PUBLISH:-false}"
+              ;;
+          esac
           version="${raw#v}"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
             echo "::error::'$raw' is not a valid release version (expected X.Y.Z or X.Y.Z-prerelease, optional leading v)"
@@ -58,17 +104,19 @@ jobs:
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
           {
+            echo "should_release=true"
             echo "version=$version"
             echo "numeric=${version%%-*}"
             echo "tag=v$version"
             echo "prerelease=$prerelease"
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
-          echo "Release $version (tag v$version, prerelease=$prerelease, publish=$publish)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release $version (tag v$version on ${SHA:0:12}, prerelease=$prerelease, publish=$publish)" >> "$GITHUB_STEP_SUMMARY"
 
   release-daemon:
     name: helmd (${{ matrix.platform }})
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -92,8 +140,12 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      # Baked into the binary by scripts/build-binary.ts so `helmd --version` reports the release.
+      HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -108,7 +160,8 @@ jobs:
       - name: Smoke test binary
         run: |
           bin="packages/daemon/dist/bin/${{ matrix.exe }}"
-          "$bin" --version
+          reported="$("$bin" --version | tr -d '\r')"
+          if [ "$reported" != "$VERSION" ]; then echo "::error::helmd --version printed '$reported', expected '$VERSION'"; exit 1; fi
           # The embedded stdio MCP bridge must be reachable and fail fast without HELM_MCP_URL.
           set +e
           "$bin" mcp-stdio-proxy < /dev/null
@@ -147,6 +200,7 @@ jobs:
   release-chrome-extension:
     name: Chrome extension
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -154,6 +208,8 @@ jobs:
       NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -195,6 +251,7 @@ jobs:
   release-desktop:
     name: Desktop (${{ matrix.target }})
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -218,6 +275,8 @@ jobs:
       NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - name: Install Tauri system dependencies
         if: runner.os == 'Linux'
@@ -289,14 +348,20 @@ jobs:
   release-android:
     name: Android sideload APK
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     continue-on-error: false
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       HELM_BUILD_FLAVOR: sideload
+      # app.config.ts derives `version` and a monotonic android.versionCode from this, so each APK
+      # installs over the previous release.
+      HELM_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -372,7 +437,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-android]
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -391,12 +456,15 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           ls -la
 
+      # Creates the tag on the exact built commit if it does not exist yet; release notes are
+      # generated from the previous tag.
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Helm ${{ needs.prepare.outputs.version }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ needs.prepare.outputs.sha }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ !contains(needs.prepare.outputs.tag, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*
