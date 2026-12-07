@@ -112,6 +112,46 @@ export function parseMeshJoinCode(code: string): MeshJoinPayload {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Mesh sync progress                                                       */
+/* ------------------------------------------------------------------------ */
+
+export const PeerSyncPhase = z.enum(["idle", "connecting", "pulling", "applying", "pushing", "error"]);
+export type PeerSyncPhase = z.infer<typeof PeerSyncPhase>;
+
+/**
+ * Live state of a (chunked) op-log sync with one peer. Streamed as
+ * `mesh.sync.progress` and returned by `mesh.sync_status`. Counters belong to
+ * the current run while one is active, else to the last run that moved ops.
+ */
+export const PeerSyncProgress = z.object({
+  peerUrl: z.string(),
+  peerPodId: z.string().optional(),
+  peerName: z.string().optional(),
+  phase: PeerSyncPhase,
+  /** Ops received from the peer in this run. */
+  pulledOps: z.number().int().nonnegative(),
+  /** Pulled ops that were new here (duplicates excluded). */
+  appliedOps: z.number().int().nonnegative(),
+  /** Ops sent to the peer in this run. */
+  pushedOps: z.number().int().nonnegative(),
+  /** Ops the peer had for us when the run started (from its first page). */
+  totalRemoteOps: z.number().int().nonnegative().optional(),
+  /** Ops this pod had for the peer when the run started. */
+  totalPushOps: z.number().int().nonnegative().optional(),
+  percent: z.number().min(0).max(100).optional(),
+  opsPerSec: z.number().nonnegative().optional(),
+  etaSec: z.number().nonnegative().optional(),
+  startedAt: Timestamp.optional(),
+  updatedAt: Timestamp,
+  lastSyncedAt: Timestamp.optional(),
+  error: z.string().optional(),
+});
+export type PeerSyncProgress = z.infer<typeof PeerSyncProgress>;
+
+/** A sync is in flight (anything but `idle` / `error`). */
+export const isSyncActive = (p: Pick<PeerSyncProgress, "phase">): boolean => p.phase !== "idle" && p.phase !== "error";
+
+/* ------------------------------------------------------------------------ */
 /* Hybrid logical clock + op log                                            */
 /* ------------------------------------------------------------------------ */
 

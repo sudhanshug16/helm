@@ -184,14 +184,30 @@ export class OpLogEngine {
    * order, so truncating at `limit` never creates gaps.
    */
   exportOpsSince(cursor: SyncCursor = {}, limit = 10_000): OpLogEntry[] {
-    const known = Object.entries(cursor).filter(([, s]) => Number.isSafeInteger(s) && s > 0);
-    const filter = known.length
-      ? `WHERE CASE pod_id ${known.map(() => "WHEN ? THEN pod_seq > ?").join(" ")} ELSE 1 END`
-      : "";
-    const params = known.flatMap(([pod, s]) => [pod, s]);
+    const { filter, params } = cursorFilter(cursor);
     return this.db
       .all<OpRow>(`SELECT * FROM op_log ${filter} ORDER BY seq LIMIT ?`, ...params, Math.max(1, limit))
       .map(rowToEntry);
+  }
+
+  /** How many ops `exportOpsSince(cursor)` would return without a limit (the backfill denominator). */
+  countOpsSince(cursor: SyncCursor = {}): number {
+    const { filter, params } = cursorFilter(cursor);
+    return this.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM op_log ${filter}`, ...params)?.n ?? 0;
+  }
+
+  /**
+   * One page of a chunked export: the ops plus `totalAvailable` (everything
+   * the cursor is missing, so the puller knows its denominator from page 1)
+   * and `remaining` (what is left after this page).
+   */
+  exportPage(cursor: SyncCursor = {}, limit = 500): { ops: OpLogEntry[]; totalAvailable: number; remaining: number; more: boolean } {
+    return this.db.tx(() => {
+      const ops = this.exportOpsSince(cursor, limit);
+      const totalAvailable = ops.length < Math.max(1, limit) ? ops.length : this.countOpsSince(cursor);
+      const remaining = Math.max(0, totalAvailable - ops.length);
+      return { ops, totalAvailable, remaining, more: remaining > 0 };
+    });
   }
 
   /**
@@ -465,6 +481,14 @@ export class OpLogEngine {
       }
     }
   }
+}
+
+function cursorFilter(cursor: SyncCursor): { filter: string; params: (string | number)[] } {
+  const known = Object.entries(cursor).filter(([, s]) => Number.isSafeInteger(s) && s > 0);
+  return {
+    filter: known.length ? `WHERE CASE pod_id ${known.map(() => "WHEN ? THEN pod_seq > ?").join(" ")} ELSE 1 END` : "",
+    params: known.flatMap(([pod, s]) => [pod, s]),
+  };
 }
 
 function pkValue(table: SyncedTable, entityId: string): string {

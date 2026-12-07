@@ -239,3 +239,19 @@ export function Toggle({ checked, onChange, label, description, name }: {
       {description && <span className="text-xs text-fg-3">{description}</span>}</span>
   </label>;
 }
+
+/**
+ * Thin titanium progress bar with a subtle shimmer. Without `percent` it is
+ * indeterminate (a sliding segment), e.g. while a sync is still connecting.
+ */
+export function ProgressBar({ percent, label, className }: { percent?: number; label?: string; className?: string }) {
+  const known = percent !== undefined;
+  return <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={known ? Math.floor(percent) : undefined}
+    className={cx("relative h-1 w-full overflow-hidden rounded-full bg-field shadow-[inset_0_0_0_1px_var(--c-line)]", className)}>
+    {known
+      ? <div className="relative h-full overflow-hidden rounded-full bg-fg-2 transition-[width] duration-300 ease-out" style={{ width: `${Math.min(100, Math.max(3, percent))}%` }}>
+          <span className="absolute inset-0 animate-shimmer bg-[linear-gradient(90deg,transparent,rgb(255_255_255/0.45),transparent)]" />
+        </div>
+      : <div className="absolute inset-y-0 w-[35%] animate-indeterminate rounded-full bg-fg-3" />}
+  </div>;
+}

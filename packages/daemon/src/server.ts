@@ -2,6 +2,7 @@ import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, t
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
+  DaemonSystemMethods,
   encodeMeshJoinCode,
   normalizePodUrl,
   parseMeshJoinCode,
@@ -35,7 +36,18 @@ import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
 import { MeshPeerStore } from "./mesh/peer-store";
-import { detectTailscaleIpv4, HeartbeatBody, isLoopbackUrl, MeshPeerError, SIGNATURE_HEADER, signBody, SyncManager, verifyBody } from "./mesh/sync-manager";
+import {
+  detectTailscaleIpv4,
+  HeartbeatBody,
+  isLoopbackUrl,
+  MeshPeerError,
+  SIGNATURE_HEADER,
+  signBody,
+  SyncManager,
+  verifyBody,
+  type SyncStats,
+  type SyncTuning,
+} from "./mesh/sync-manager";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { SecretStore } from "./secrets";
 import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
@@ -63,6 +75,10 @@ export interface HelmDaemonOptions {
   background?: boolean;
   /** This machine's Tailscale IPv4 (default: network interfaces, then `tailscale ip -4`). Injected by tests. */
   detectTailscaleIp?: () => Promise<string | undefined>;
+  /** Backfill chunk sizes / progress pacing (tests shrink these). */
+  meshSync?: Partial<SyncTuning>;
+  /** How long `mesh.add_peer` waits for the initial backfill before returning `syncing: true` (default 2000 ms). */
+  addPeerWaitMs?: number;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -193,6 +209,8 @@ export class HelmDaemon {
       browserCapabilities: () => this.browser.localCapabilities(),
       logger: this.logger,
       fetch: opts.fetch,
+      sync: opts.meshSync,
+      onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
     });
 
     this.bus = new EventBus(this.core, this.logger);
@@ -361,9 +379,12 @@ export class HelmDaemon {
 
   /**
    * `mesh.add_peer`: pair with another pod without restarting. Adopts the
-   * peer's mesh token when it differs, heartbeats + syncs both ways, and only
+   * peer's mesh token when it differs, heartbeats, and starts the chunked
+   * backfill both ways; returns when the backfill finishes or after
+   * `addPeerWaitMs` (then `syncing: true`, progress keeps streaming), and only
    * then persists the peer (mesh-peers.json) and token (credentials.json).
-   * Any failure rolls the token and peer list back.
+   * A failed handshake, or a backfill failing within the wait, rolls the token
+   * and peer list back.
    */
   addMeshPeer(input: { joinCode?: string; url?: string; meshToken?: string }) {
     const run = this.pairing.then(() => this.addMeshPeerNow(input));
@@ -395,13 +416,40 @@ export class HelmDaemon {
     const hadPeer = this.mesh.hasPeer(peerUrl);
     if (meshTokenChanged) this.config.meshToken = token;
     this.mesh.addPeer(peerUrl, "manual");
-    let stats: Awaited<ReturnType<SyncManager["syncPeerNow"]>>;
-    try {
-      stats = await this.mesh.syncPeerNow(peerUrl);
-    } catch (e) {
+    const rollback = (e: unknown): never => {
       if (meshTokenChanged) this.config.meshToken = previousToken;
       if (!hadPeer) this.mesh.removePeer(peerUrl);
       throw e instanceof MeshPeerError ? e : new MeshPeerError(errorMessage(e), "protocol");
+    };
+    // The heartbeat proves auth and the two-way link synchronously; the
+    // chunked backfill then gets a short head start and keeps streaming
+    // `mesh.sync.progress` in the background if the mesh is large.
+    let run: ReturnType<SyncManager["startPeerSync"]>;
+    try {
+      run = this.mesh.startPeerSync(peerUrl);
+      await run.handshake;
+    } catch (e) {
+      return rollback(e);
+    }
+    const waitMs = this.opts.addPeerWaitMs ?? 2000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let finished: (SyncStats & { podId?: string; podName?: string }) | undefined;
+    try {
+      finished = await Promise.race([
+        run.done,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), waitMs);
+        }),
+      ]);
+    } catch (e) {
+      return rollback(e);
+    } finally {
+      clearTimeout(timer);
+    }
+    const progress = run.progress();
+    const stats = finished ?? { pulled: progress.pulledOps, pushed: progress.pushedOps, podId: progress.peerPodId, podName: progress.peerName };
+    if (!finished) {
+      run.done.catch((e) => this.logger.warn("initial mesh backfill failed", { peer: peerUrl, error: errorMessage(e) }));
     }
     if (meshTokenChanged) {
       storeMeshToken(this.config.dataDir, this.config.meshToken);
@@ -411,7 +459,7 @@ export class HelmDaemon {
       this.logger.info("adopted mesh token from joined pod", { peer: peerUrl });
     }
     this.meshPeers.upsert({ url: peerUrl, source: "manual", podId: stats.podId, podName: stats.podName });
-    this.logger.info("mesh peer added", { peer: peerUrl, podId: stats.podId, pulled: stats.pulled, pushed: stats.pushed });
+    this.logger.info("mesh peer added", { peer: peerUrl, podId: stats.podId, pulled: stats.pulled, pushed: stats.pushed, syncing: !finished });
     return {
       ok: true as const,
       peerUrl,
@@ -419,6 +467,7 @@ export class HelmDaemon {
       ...(stats.podName ? { podName: stats.podName } : {}),
       meshTokenChanged,
       syncedOps: { pulled: stats.pulled, pushed: stats.pushed },
+      syncing: !finished,
       pods: this.core.listPods().pods,
     };
   }
@@ -839,6 +888,23 @@ export class HelmDaemon {
       }
     });
 
+    app.post("/api/import/muse-bundle", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      try {
+        const { importMuseBundle, importMuseBundleFromDir } = await import("@helm/core");
+        const raw = (await c.req.json()) as Record<string, unknown>;
+        // `{ dirPath }`, `{ bundle: { files, tasks } }`, or the bundle itself.
+        const input = DaemonSystemMethods["importer.muse_bundle"].input.parse(
+          typeof raw.dirPath === "string" || raw.bundle ? raw : { bundle: raw },
+        );
+        const summary = "dirPath" in input ? importMuseBundleFromDir(this.core, input.dirPath) : importMuseBundle(this.core, input.bundle);
+        return c.json({ ok: true, summary });
+      } catch (e) {
+        const status = (e as { code?: string })?.code === "not_found" ? 404 : 400;
+        return c.json({ ok: false, error: errorMessage(e) }, status);
+      }
+    });
+
     /* ------------------------------ Webhooks ------------------------------ */
     app.post("/api/webhooks/slack", async (c) => {
       const raw = await c.req.text();
@@ -882,7 +948,8 @@ export class HelmDaemon {
           return c.json({ error: "cursors must be JSON {podId: seq}" }, 400);
         }
       }
-      const limit = Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000);
+      // `remaining` / `totalAvailable` in the reply let pullers page and show progress.
+      const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000));
       return signedJson(c, this.mesh.exportOps(cursor, limit));
     });
     app.post("/api/mesh/ops", async (c) => {

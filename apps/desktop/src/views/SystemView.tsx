@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, ArrowUpRight, Check, Chrome, Copy, Cpu, Globe, Laptop, Plus, RefreshCw, Server, Settings2, Square, X } from "lucide-react";
-import { isTerminalRunStatus, type DaemonSystemOutput, type MeshPeerState, type PodNode } from "@helm/protocol";
+import { isSyncActive, isTerminalRunStatus, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
 import { AddPodModal } from "../components/AddPodModal";
-import { cx, Dot, EmptyState, Modal, Panel, Pill, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
-import { age, compact, textLabel, usd } from "../lib/presentation";
+import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
+import { age, compact, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { SystemIntegrations } from "./SystemIntegrations";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
@@ -43,6 +43,29 @@ function podRows(selfId: string | undefined, pods: PodNode[], peers: MeshPeerSta
   return rows.sort((a, b) => Number(b.self) - Number(a.self));
 }
 
+function progressFor(row: PodRow, progress: Record<string, PeerSyncProgress>): PeerSyncProgress | undefined {
+  if (row.self) return undefined;
+  return (row.peer && progress[row.peer.baseUrl])
+    ?? (row.pod && Object.values(progress).find((item) => item.peerPodId === row.pod?.id));
+}
+
+/** Live backfill bar + stats while syncing; "Synced · N ops · 12s ago" when idle. */
+export function PeerSyncLine({ progress, now }: { progress: PeerSyncProgress; now: number }) {
+  if (isSyncActive(progress)) {
+    return <div className="mt-1.5 flex flex-col gap-1">
+      <ProgressBar percent={progress.phase === "connecting" ? undefined : progress.percent} label={syncStatsText(progress)} className="max-w-[360px]" />
+      <p className="flex items-center gap-2 text-2xs text-fg-2 tnum">
+        <span className="truncate">{syncStatsText(progress)}</span>
+        {progress.percent !== undefined && <span className="ml-auto shrink-0 font-medium text-fg">{Math.floor(progress.percent)}%</span>}
+      </p>
+    </div>;
+  }
+  if (progress.phase === "idle" && progress.lastSyncedAt) {
+    return <p className="mt-0.5 flex items-center gap-1 text-2xs text-fg-3 tnum"><Check size={10} className="text-ok" />{syncedText(progress, now)}</p>;
+  }
+  return null;
+}
+
 function JoinCodeModal({ info, close }: { info: JoinInfo; close: () => void }) {
   return <Modal title="Join code" description="Clipboard access was blocked. Copy this code and paste it into Add pod on the other pod." onClose={close} width={500}>
     <div className="flex flex-col gap-3">
@@ -54,7 +77,8 @@ function JoinCodeModal({ info, close }: { info: JoinInfo; close: () => void }) {
 }
 
 function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSystemOutput<"browser.status">; browserLoaded: boolean }) {
-  const { session, pods: storePods, callSystem, refreshLive, notify } = useHelmStore();
+  const { session, pods: storePods, callSystem, refreshLive, notify, syncProgress } = useHelmStore();
+  const [now, setNow] = useState(() => Date.now());
   const [mesh, setMesh] = useState<{ session: number; status: MeshStatus }>();
   const [adding, setAdding] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -77,6 +101,11 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
     const timer = setInterval(() => void loadMesh(controller.signal), 10_000);
     return () => { controller.abort(); clearInterval(timer); };
   }, [loadMesh]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
 
   const rows = podRows(status?.podId, status?.pods ?? storePods, status?.peers ?? []);
 
@@ -137,6 +166,8 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
         const statusText = unreachable ? (peer.lastError ? "Unreachable" : "Connecting") : pod?.status === "online" ? "Online" : pod?.status === "degraded" ? "Degraded" : "Offline";
         const address = pod?.tailscaleIp ? `tailscale ${pod.tailscaleIp}` : hostOf(peer?.baseUrl ?? pod?.baseUrl ?? "");
         const busy = busyRow === row.key;
+        const progress = progressFor(row, syncProgress);
+        const syncing = !!progress && isSyncActive(progress);
         return <div key={row.key} className="group flex items-center gap-3 border-b border-line px-4 py-3 last:border-0">
           <span className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
             {pod?.tailscaleIp || (peer && !row.self) ? <Globe size={14} /> : <Laptop size={14} />}
@@ -154,11 +185,13 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
               {peer?.source === "heartbeat" ? " · joined you" : ""}
               {peer?.lastError && peer.failures > 0 ? ` · ${peer.lastError}` : ""}
             </p>
+            {progress && <PeerSyncLine progress={progress} now={now} />}
           </div>
           <span className={cx("shrink-0 text-xs", tone === "ok" ? "text-ok" : tone === "bad" ? "text-bad" : tone === "warn" ? "text-warn" : "text-fg-3")}>{statusText}</span>
           {!row.self && <span className="flex shrink-0 items-center gap-0.5">
-            {peer && <button className="icon-btn size-7" title="Sync now" aria-label={`Sync with ${pod?.name ?? peer.baseUrl}`} disabled={!!busyRow} onClick={() => void syncRow(row)}>
-              {busy ? <Spinner size={12} /> : <RefreshCw size={13} />}</button>}
+            {peer && <button className="icon-btn size-7" title={syncing ? "Syncing…" : "Sync now"} aria-label={`Sync with ${pod?.name ?? peer.baseUrl}`}
+              disabled={!!busyRow || syncing} onClick={() => void syncRow(row)}>
+              {busy || syncing ? <Spinner size={12} /> : <RefreshCw size={13} />}</button>}
             {confirming === row.key
               ? <button className="btn btn-danger h-7 px-2 text-xs" autoFocus disabled={!!busyRow} onBlur={() => setConfirming(undefined)}
                   title="Stops syncing with this pod until you add it again" onClick={() => void removeRow(row)}>Remove?</button>
@@ -188,7 +221,9 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
       </div>
     </div>
     {adding && <AddPodModal close={() => setAdding(false)} onPaired={(result) => {
-      notify(`Paired with ${result.podName ?? result.peerUrl} · pulled ${result.syncedOps.pulled}, pushed ${result.syncedOps.pushed} ops${result.meshTokenChanged ? " · joined its mesh" : ""}`);
+      notify(result.syncing
+        ? `Paired with ${result.podName ?? result.peerUrl}${result.meshTokenChanged ? " · joined its mesh" : ""} · backfill continues in the background`
+        : `Paired with ${result.podName ?? result.peerUrl} · pulled ${result.syncedOps.pulled}, pushed ${result.syncedOps.pushed} ops${result.meshTokenChanged ? " · joined its mesh" : ""}`);
       void Promise.all([loadMesh(), refreshLive()]);
     }} />}
     {manualCode && <JoinCodeModal info={manualCode} close={() => setManualCode(undefined)} />}
@@ -196,7 +231,12 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
 }
 
 export function SystemView({ openSettings }: { openSettings: () => void }) {
-  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline } = useHelmStore();
+  const { session, runs, roles, tasks, pods, call, callSystem, openTask, openThread, streamOnline, podsFocus } = useHelmStore();
+  useEffect(() => {
+    if (!podsFocus) return;
+    const frame = requestAnimationFrame(() => document.getElementById("system-pods")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [podsFocus]);
   const [browser, setBrowser] = useState<{ session: number; status?: DaemonSystemOutput<"browser.status"> }>();
   const action = useAction();
   useEffect(() => {
@@ -273,7 +313,9 @@ export function SystemView({ openSettings }: { openSettings: () => void }) {
           </Panel>
         </div>
 
-        <PodsPanel browserStatus={browserStatus} browserLoaded={browser?.session === session} />
+        <div id="system-pods" className="scroll-mt-5">
+          <PodsPanel browserStatus={browserStatus} browserLoaded={browser?.session === session} />
+        </div>
 
         <SystemIntegrations key={session} />
       </div>

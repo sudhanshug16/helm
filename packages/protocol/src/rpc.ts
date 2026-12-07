@@ -32,7 +32,7 @@ import {
   MemorySearchHit,
   WorkingMemoryBlock,
 } from "./memory";
-import { BrowserCapability, BrowserTabInfo, PodNode, PodStatus } from "./mesh";
+import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
@@ -86,6 +86,33 @@ const ImportReport = z.object({
   maxKey: z.string().optional(),
 });
 
+/** Summary of a Muse / Helm v1 historical import (`importer.muse_bundle`). */
+export const MuseImportSummary = z.object({
+  tasksImported: z.number().int(),
+  tasksSkipped: z.number().int(),
+  messagesImported: z.number().int(),
+  breadcrumbsImported: z.number().int(),
+  /** Tier 1 episodes written (one per new or changed document). */
+  episodesImported: z.number().int(),
+  /** Tier 2 facts created (unchanged facts are not counted). */
+  factsImported: z.number().int(),
+  /** Tier 3 working-memory blocks created or changed. */
+  workingBlocksUpdated: z.number().int(),
+  /** Paths refused by the secret-file filter (contents never read). */
+  skippedSecretFiles: z.array(z.string()),
+  /** Documents already imported with identical content. */
+  documentsUnchanged: z.number().int(),
+  /** Facts retracted because a re-imported document no longer states them. */
+  factsRetracted: z.number().int(),
+  filesScanned: z.number().int(),
+  /** Non-fatal problems (e.g. a `.sqlite` file that is not a Helm v1 board). */
+  warnings: z.array(z.string()).default([]),
+});
+export type MuseImportSummary = z.infer<typeof MuseImportSummary>;
+
+export const MuseBundleFile = z.object({ path: z.string().min(1), content: z.string() });
+export type MuseBundleFile = z.infer<typeof MuseBundleFile>;
+
 export const MeshPeerState = z.object({
   baseUrl: z.string(),
   podId: z.string().optional(),
@@ -132,6 +159,20 @@ export const DaemonSystemMethods = {
     z.object({ report: ImportReport }),
     "Import a Helm v1 export from JSON or a daemon-local SQLite path.",
   ),
+  "importer.muse_bundle": method(
+    z.union([
+      z.object({ dirPath: z.string().min(1) }),
+      z.object({
+        bundle: z.object({
+          files: z.array(MuseBundleFile).default([]),
+          /** A Helm v1 / Muse task-board export (`{ tasks, messages, events, users }`). */
+          tasks: z.record(z.string(), z.unknown()).optional(),
+        }),
+      }),
+    ]),
+    MuseImportSummary,
+    "Import Muse / Helm v1 history idempotently: task board, living guides (MEMORY.md, AGENTS.md, custom-skills/*/SKILL.md, ...) and memory/ notes into all three memory tiers. Secret-looking files are refused.",
+  ),
   "acp.discover": method(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
     z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
   "learner.run": method(z.object({ since: z.string().optional() }).default({}),
@@ -169,11 +210,21 @@ export const DaemonSystemMethods = {
       podId: z.string().optional(),
       podName: z.string().optional(),
       meshTokenChanged: z.boolean(),
+      /** Ops moved so far (all of them unless `syncing`). */
       syncedOps: MeshSyncStats,
+      /** The initial backfill is still running in the background; follow `mesh.sync.progress`. */
+      syncing: z.boolean().default(false),
       pods: z.array(PodNode),
     }),
-    "Pair with a pod live: adopt its mesh token, heartbeat, sync both ways, and remember it across restarts.",
+    "Pair with a pod live: adopt its mesh token, heartbeat, start the (chunked) backfill both ways, and remember it across restarts. Returns once the backfill finishes or after a short wait, whichever is first.",
   ),
+  "mesh.sync_status": method(Empty, z.object({
+    /** Some peer sync is in flight. */
+    active: z.boolean(),
+    /** Combined progress of the in-flight syncs, when their totals are known. */
+    overallPercent: z.number().min(0).max(100).optional(),
+    peers: z.array(PeerSyncProgress),
+  }), "Live per-peer op-log sync progress (backfills, pushes, errors)."),
   "mesh.remove_peer": method(
     z.object({ url: optionalText, podId: optionalText }).refine((p) => !!(p.url || p.podId), { message: "Provide a peer url or podId." }),
     z.object({ ok: z.literal(true), removed: z.array(z.string()), peers: z.array(MeshPeerState), pods: z.array(PodNode) }),
@@ -446,6 +497,8 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),
   z.object({ type: z.literal("pod.status"), podId: PodId, status: PodStatus }),
+  /** Chunked op-log sync progress with one peer (throttled; always sent on phase changes). */
+  z.object({ type: z.literal("mesh.sync.progress"), progress: PeerSyncProgress }),
   z.object({ type: z.literal("quiet_time.changed"), config: QuietTimeConfig }),
   z.object({ type: z.literal("heartbeat") }),
 ]);

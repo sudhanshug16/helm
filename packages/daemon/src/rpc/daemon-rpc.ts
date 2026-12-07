@@ -1,4 +1,12 @@
-import { dispatchRpc, HelmError, importHelmV1FromJson, importHelmV1FromSqlite, type RpcContext } from "@helm/core";
+import {
+  dispatchRpc,
+  HelmError,
+  importHelmV1FromJson,
+  importHelmV1FromSqlite,
+  importMuseBundle,
+  importMuseBundleFromDir,
+  type RpcContext,
+} from "@helm/core";
 import { DaemonSystemMethods, RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
@@ -130,6 +138,10 @@ export const DaemonMethods = {
     (p, d) => ({ report: "path" in p ? importHelmV1FromSqlite(d.core, p.path) : importHelmV1FromJson(d.core, p.data) }),
   ),
 
+  "importer.muse_bundle": system(DaemonSystemMethods["importer.muse_bundle"],
+    (p, d) => ("dirPath" in p ? importMuseBundleFromDir(d.core, p.dirPath) : importMuseBundle(d.core, p.bundle)),
+  ),
+
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
 
   "learner.run": system(DaemonSystemMethods["learner.run"], async (p, d) => ({
@@ -152,6 +164,7 @@ export const DaemonMethods = {
     pods: d.core.listPods().pods,
   })),
   "mesh.sync": system(DaemonSystemMethods["mesh.sync"], async (_p, d) => ({ results: await d.mesh.syncNow() })),
+  "mesh.sync_status": system(DaemonSystemMethods["mesh.sync_status"], (_p, d) => d.mesh.syncStatus()),
   "mesh.join_info": system(DaemonSystemMethods["mesh.join_info"], (_p, d) => d.meshJoinInfo()),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),

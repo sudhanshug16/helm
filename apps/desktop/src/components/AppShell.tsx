@@ -2,7 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  Boxes, Brain, Check, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Plus, Search, Settings2, Square, Sun, X, type LucideIcon,
+  ArrowDownToLine, ArrowUpFromLine, Boxes, Brain, Check, Globe, Inbox, Laptop, LayoutGrid, Minus, Monitor, Moon, MoonStar, Plus, Search, Settings2, Square, Sun, X,
+  type LucideIcon,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -12,7 +13,8 @@ import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ConnectPodScreen } from "./ConnectPodScreen";
-import { cx, Dot, Kbd, Modal, Segmented, Spinner, useAction } from "./ui";
+import { activeSyncs, etaText, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
+import { cx, Dot, Kbd, Modal, ProgressBar, Segmented, Spinner, useAction } from "./ui";
 import logo from "../../src-tauri/icons/128x128.png";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
@@ -66,6 +68,39 @@ function NavItem({ icon: Icon, label, active, count, shortcut, onClick }: {
     <span className="flex-1 text-left">{label}</span>
     {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
   </button>;
+}
+
+const opsFormat = new Intl.NumberFormat("en-US");
+
+/** Compact sidebar indicator while any peer backfill / sync is in flight. Opens System → Pods. */
+export function SyncProgressPill() {
+  const { syncProgress, openPods } = useHelmStore(useShallow((state) => ({ syncProgress: state.syncProgress, openPods: state.openPods })));
+  const active = activeSyncs(syncProgress);
+  const lead = active[0];
+  if (!lead) return null;
+  const { done, total, direction } = syncCounts(lead);
+  const extra = active.length - 1;
+  const title = `${syncPillText(lead)}${extra ? ` · +${extra} more` : ""}`;
+  const Icon = direction === "push" ? ArrowUpFromLine : ArrowDownToLine;
+  const eta = etaText(lead.etaSec);
+  return <div className="px-2.5 pb-2">
+    <button type="button" onClick={openPods} title={`${title}\nOpen System → Pods`} aria-label={`${title}. Open System, Pods.`}
+      className="group flex w-full animate-fade-in flex-col gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-2 text-left shadow-[0_1px_0_rgb(255_255_255/0.04)_inset] transition-colors hover:border-line-2 hover:bg-hover">
+      <span className="flex items-center gap-1.5 text-2xs">
+        <Icon size={11} strokeWidth={2} className="shrink-0 text-fg-3 group-hover:text-fg-2" />
+        <span className="min-w-0 flex-1 truncate font-medium text-fg-2">
+          {lead.phase === "connecting" ? `Connecting to ${syncPeerName(lead)}` : `Syncing ${direction === "push" ? "to" : "from"} ${syncPeerName(lead)}`}
+        </span>
+        {lead.percent !== undefined && <span className="tnum font-medium text-fg">{Math.floor(lead.percent)}%</span>}
+      </span>
+      <ProgressBar percent={lead.phase === "connecting" ? undefined : lead.percent} label={title} />
+      <span className="flex items-center gap-1 text-2xs text-fg-3 tnum">
+        <span className="truncate">{total ? `${opsFormat.format(done)} / ${opsFormat.format(total)} ops` : `${opsFormat.format(done)} ops`}</span>
+        {eta && <span className="ml-auto shrink-0">{eta}</span>}
+        {extra > 0 && <span className={cx("shrink-0", !eta && "ml-auto")}>+{extra}</span>}
+      </span>
+    </button>
+  </div>;
 }
 
 function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: ThemePref; setTheme: (value: ThemePref) => void }) {
@@ -250,7 +285,9 @@ export function AppShell() {
         {sections.map(({ id, label, icon }, index) => <NavItem key={id} icon={icon} label={label} active={section === id}
           count={id === "inbox" ? count : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
       </nav>
-      <div className="mt-auto flex flex-col gap-1 border-t border-line p-2.5">
+      <div className="mt-auto" />
+      <SyncProgressPill />
+      <div className="flex flex-col gap-1 border-t border-line p-2.5">
         <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}
           className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover hover:text-fg">
           <MoonStar size={15} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1 text-left">Quiet Time</span>

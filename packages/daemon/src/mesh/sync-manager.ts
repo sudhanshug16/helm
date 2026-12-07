@@ -1,5 +1,13 @@
 import { ANCHOR_LEASE, type HelmCore, type SyncCursor } from "@helm/core";
-import { PodCapabilities, type BrowserCapability, type OpLogEntry, type PodNode, type PodStatus } from "@helm/protocol";
+import {
+  isSyncActive,
+  PodCapabilities,
+  type BrowserCapability,
+  type OpLogEntry,
+  type PeerSyncProgress,
+  type PodNode,
+  type PodStatus,
+} from "@helm/protocol";
 import { arch, platform } from "node:os";
 import { z } from "zod";
 import type { BrowserPeer, BrowserPeerDirectory } from "../browser/router";
@@ -35,7 +43,39 @@ interface PeerState {
   /** Peer's op-log cursor as of its last heartbeat (what it has from each pod). */
   cursor: SyncCursor;
   source: PeerSource;
+  /** The sync run in flight with this peer (one at a time; callers join it). */
+  running?: SyncRun;
 }
+
+/** One heartbeat + chunked pull + chunked push round with a peer. */
+interface SyncRun {
+  /** Settles once the heartbeat proved the link (auth, reachability, not-self). */
+  handshake: Promise<void>;
+  done: Promise<SyncStats>;
+  progress: PeerSyncProgress;
+  /** Published to the stream: owner-initiated, or a background run that found work. */
+  visible: boolean;
+  lastEmitAt: number;
+  startedMs: number;
+}
+
+/** Chunking / pacing knobs for backfill sync. */
+export interface SyncTuning {
+  /** Ops per `GET /api/mesh/ops` page. */
+  pullChunk: number;
+  /** Ops per `POST /api/mesh/ops` batch. */
+  pushChunk: number;
+  /** Minimum gap between per-chunk `mesh.sync.progress` events (phase changes always emit). */
+  progressIntervalMs: number;
+  /** Safety cap on pages per direction per run. */
+  maxPages: number;
+}
+
+export const DEFAULT_SYNC_TUNING: SyncTuning = { pullChunk: 500, pushChunk: 500, progressIntervalMs: 150, maxPages: 10_000 };
+
+/** Let timers, sockets and RPCs run between chunks of a large backfill. */
+const yieldToLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const iso = (ms: number) => new Date(ms).toISOString();
 
 /** Failure talking to a peer, with a message meant for the owner. */
 export class MeshPeerError extends Error {
@@ -96,6 +136,9 @@ export class SyncManager implements BrowserPeerDirectory {
   private discoverTimer?: ReturnType<typeof setInterval>;
   private ticking = false;
   private tailscaleIp?: string;
+  private readonly tuning: SyncTuning;
+  /** Last published progress per peer URL. */
+  private readonly progress = new Map<string, PeerSyncProgress>();
 
   constructor(
     private readonly opts: {
@@ -117,8 +160,12 @@ export class SyncManager implements BrowserPeerDirectory {
       onPeerLearned?: (peer: { url: string; podId: string; podName: string }) => void;
       /** Owner removed this peer: do not re-learn it from heartbeats. */
       isForgotten?: (url: string, podId: string) => boolean;
+      /** Live per-peer sync progress (published as `mesh.sync.progress`). */
+      onProgress?: (progress: PeerSyncProgress) => void;
+      sync?: Partial<SyncTuning>;
     },
   ) {
+    this.tuning = { ...DEFAULT_SYNC_TUNING, ...opts.sync };
     for (const p of opts.peers) {
       if (typeof p === "string") this.addPeer(p, "config");
       else {
@@ -155,7 +202,9 @@ export class SyncManager implements BrowserPeerDirectory {
   }
 
   removePeer(baseUrl: string): void {
-    this.peers.delete(baseUrl.replace(/\/$/, ""));
+    const url = baseUrl.replace(/\/$/, "");
+    this.peers.delete(url);
+    this.progress.delete(url);
   }
 
   /** Remove peers by URL and/or pod id; returns removed URLs. */
@@ -165,6 +214,7 @@ export class SyncManager implements BrowserPeerDirectory {
     for (const [key, p] of this.peers) {
       if ((url && key === url) || (match.podId && p.podId === match.podId)) {
         this.peers.delete(key);
+        this.progress.delete(key);
         removed.push(key);
       }
     }
@@ -229,7 +279,7 @@ export class SyncManager implements BrowserPeerDirectory {
     this.ticking = true;
     try {
       this.registerSelf();
-      await Promise.all([...this.peers.values()].map((p) => this.syncPeer(p).catch(() => undefined)));
+      await Promise.all([...this.peers.values()].map((p) => this.syncPeer(p).done.catch(() => undefined)));
       this.electAnchor();
     } finally {
       this.ticking = false;
@@ -307,59 +357,252 @@ export class SyncManager implements BrowserPeerDirectory {
     return remote;
   }
 
-  private async syncPeer(peer: PeerState): Promise<SyncStats> {
+  /**
+   * Start (or join) a sync run with `peer`: heartbeat, then pull missing ops
+   * page by page, then push what the peer lacks in batches, yielding to the
+   * event loop between chunks so huge backfills never starve RPCs or time out
+   * a single HTTP request. `announce` makes the run visible on the stream even
+   * when it turns out to have nothing to move (owner-initiated syncs).
+   */
+  private syncPeer(peer: PeerState, announce = false): SyncRun {
+    const existing = peer.running;
+    if (existing) {
+      if (announce && !existing.visible) {
+        existing.visible = true;
+        this.publish(existing, true);
+      }
+      return existing;
+    }
+    let handshakeOk!: () => void;
+    let handshakeFailed!: (e: unknown) => void;
+    const handshake = new Promise<void>((resolve, reject) => {
+      handshakeOk = resolve;
+      handshakeFailed = reject;
+    });
+    handshake.catch(() => undefined);
+    const now = Date.now();
+    const run: SyncRun = {
+      handshake,
+      done: Promise.resolve({ pulled: 0, pushed: 0 }),
+      visible: announce,
+      lastEmitAt: 0,
+      startedMs: now,
+      progress: {
+        peerUrl: peer.baseUrl,
+        ...(peer.podId ? { peerPodId: peer.podId } : {}),
+        ...(peer.podName ? { peerName: peer.podName } : {}),
+        phase: "connecting",
+        pulledOps: 0,
+        appliedOps: 0,
+        pushedOps: 0,
+        startedAt: iso(now),
+        updatedAt: iso(now),
+        ...(this.progress.get(peer.baseUrl)?.lastSyncedAt ? { lastSyncedAt: this.progress.get(peer.baseUrl)?.lastSyncedAt } : {}),
+      },
+    };
+    peer.running = run;
+    run.done = this.runSync(peer, run, handshakeOk, handshakeFailed).finally(() => {
+      if (peer.running === run) peer.running = undefined;
+    });
+    if (run.visible) this.publish(run, true);
+    return run;
+  }
+
+  private async runSync(peer: PeerState, run: SyncRun, handshakeOk: () => void, handshakeFailed: (e: unknown) => void): Promise<SyncStats> {
+    const p = run.progress;
+    const core = this.opts.core;
+    const { pullChunk, pushChunk, maxPages } = this.tuning;
     try {
-      const remote = await this.heartbeatPeer(peer);
+      let remote: HeartbeatBody;
+      try {
+        remote = await this.heartbeatPeer(peer);
+      } catch (e) {
+        handshakeFailed(e);
+        throw e;
+      }
       this.acceptHeartbeat(remote, peer.source === "heartbeat" ? "peer-reply" : peer.source);
       peer.podId = remote.pod.id;
       peer.podName = remote.pod.name;
       peer.cursor = remote.cursor;
+      p.peerPodId = remote.pod.id;
+      p.peerName = remote.pod.name;
+      p.totalPushOps = core.countOpsSince(peer.cursor);
+      handshakeOk();
 
-      // Pull what we are missing, page by page.
-      let pulled = 0;
-      for (let page = 0; page < 100; page++) {
-        const cursor = encodeURIComponent(JSON.stringify(this.opts.core.getSyncCursor()));
-        const body = (await this.getFromPeer(peer.baseUrl, `/api/mesh/ops?cursors=${cursor}`)) as { ops: OpLogEntry[]; more: boolean };
-        if (!body.ops.length) break;
-        const r = this.opts.core.applyRemoteOps(body.ops);
-        pulled += body.ops.length;
-        if (!body.more || !r) break;
+      // Pull what we are missing, one chunk per request.
+      this.setPhase(run, "pulling");
+      for (let page = 0; page < maxPages; page++) {
+        const cursor = encodeURIComponent(JSON.stringify(core.getSyncCursor()));
+        const body = (await this.getFromPeer(peer.baseUrl, `/api/mesh/ops?cursors=${cursor}&limit=${pullChunk}`)) as {
+          ops: OpLogEntry[];
+          more: boolean;
+          remaining?: number;
+          totalAvailable?: number;
+        };
+        const ops = Array.isArray(body.ops) ? body.ops : [];
+        const remaining = typeof body.remaining === "number" ? body.remaining : undefined;
+        if (page === 0) {
+          p.totalRemoteOps = typeof body.totalAvailable === "number" ? body.totalAvailable : remaining !== undefined ? ops.length + remaining : undefined;
+        } else if (remaining !== undefined) {
+          // The peer gained ops mid-run: grow the denominator, never shrink it.
+          p.totalRemoteOps = Math.max(p.totalRemoteOps ?? 0, p.pulledOps + ops.length + remaining);
+        }
+        if (!ops.length) break;
+        this.reveal(run);
+        p.phase = "applying";
+        this.publish(run);
+        const r = core.applyRemoteOps(ops);
+        p.pulledOps += ops.length;
+        p.appliedOps += r.applied;
+        p.phase = "pulling";
+        this.publish(run);
+        if (!body.more || (r.applied === 0 && r.duplicates === 0)) break;
+        await yieldToLoop();
       }
 
-      // Push what the peer is missing.
-      let pushed = 0;
-      for (let page = 0; page < 100; page++) {
-        const ops = this.opts.core.exportOpsSince(peer.cursor, 2000);
+      // Push what the peer is missing, in batches.
+      for (let page = 0; page < maxPages; page++) {
+        const ops = core.exportOpsSince(peer.cursor, pushChunk);
         if (!ops.length) break;
-        const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops });
+        this.reveal(run);
+        if (page === 0) this.setPhase(run, "pushing");
+        const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops }, 60_000);
         const text = await res.text();
         if (!res.ok) throw new Error(`push HTTP ${res.status}: ${text.slice(0, 200)}`);
         const ack = JSON.parse(text) as { cursor: SyncCursor };
-        pushed += ops.length;
+        p.pushedOps += ops.length;
+        p.totalPushOps = Math.max(p.totalPushOps ?? 0, p.pushedOps);
         const before = JSON.stringify(peer.cursor);
         peer.cursor = ack.cursor;
-        if (ops.length < 2000 || JSON.stringify(ack.cursor) === before) break;
+        this.publish(run);
+        if (ops.length < pushChunk || JSON.stringify(ack.cursor) === before) break;
+        await yieldToLoop();
       }
+
       peer.lastOkAt = Date.now();
       peer.failures = 0;
       peer.lastError = undefined;
-      return { pulled, pushed };
+      this.finish(run, peer);
+      return { pulled: p.pulledOps, pushed: p.pushedOps };
     } catch (e) {
       peer.failures++;
       peer.lastError = errorMessage(e);
       if (peer.failures === 1 || peer.failures % 20 === 0) this.opts.logger.warn("mesh sync failed", { peer: peer.baseUrl, error: peer.lastError });
+      const wasError = this.progress.get(peer.baseUrl)?.phase === "error";
+      p.phase = "error";
+      p.error = peer.lastError;
+      delete p.etaSec;
+      // Errors from background ticks emit once (on the transition), not every tick.
+      if (run.visible || !wasError) this.publish(run, true, true);
+      else this.store(run);
       throw e;
     }
   }
 
-  /** Heartbeat + pull + push with one peer now (`mesh.add_peer`). Throws `MeshPeerError` on failure. */
-  async syncPeerNow(baseUrl: string): Promise<SyncStats & { podId?: string; podName?: string }> {
+  /** A background run found work: make it visible from here on. */
+  private reveal(run: SyncRun): void {
+    if (run.visible) return;
+    run.visible = true;
+    this.publish(run, true);
+  }
+
+  private setPhase(run: SyncRun, phase: PeerSyncProgress["phase"]): void {
+    if (run.progress.phase === phase) return;
+    run.progress.phase = phase;
+    this.publish(run, true);
+  }
+
+  private finish(run: SyncRun, peer: PeerState): void {
+    const p = run.progress;
+    const now = Date.now();
+    const moved = p.pulledOps + p.pushedOps;
+    const previous = this.progress.get(peer.baseUrl);
+    p.phase = "idle";
+    p.lastSyncedAt = iso(now);
+    delete p.error;
+    if (!run.visible && moved === 0) {
+      // Nothing to do: keep the last real run's counters, refresh the timestamp quietly.
+      const next: PeerSyncProgress = previous
+        ? { ...previous, phase: "idle", peerPodId: p.peerPodId, peerName: p.peerName, lastSyncedAt: p.lastSyncedAt, updatedAt: iso(now) }
+        : { ...this.stamp(run, now), percent: 100, etaSec: 0 };
+      delete next.error;
+      this.progress.set(peer.baseUrl, next);
+      if (previous?.phase === "error") this.emit(next);
+      return;
+    }
+    p.totalRemoteOps = Math.max(p.totalRemoteOps ?? 0, p.pulledOps);
+    p.totalPushOps = Math.max(p.totalPushOps ?? 0, p.pushedOps);
+    this.publish(run, true, true);
+  }
+
+  /** Recompute derived stats (percent, rate, ETA). Percent never goes backwards within a run. */
+  private stamp(run: SyncRun, now = Date.now()): PeerSyncProgress {
+    const p = run.progress;
+    const total = (p.totalRemoteOps ?? 0) + (p.totalPushOps ?? 0);
+    const done = p.pulledOps + p.pushedOps;
+    const elapsed = (now - run.startedMs) / 1000;
+    p.updatedAt = iso(now);
+    if (p.phase === "idle") {
+      p.percent = 100;
+      p.etaSec = 0;
+    } else if (total > 0) {
+      const pct = Math.min(100, Math.floor((done / total) * 1000) / 10);
+      p.percent = Math.max(p.percent ?? 0, pct);
+    }
+    if (elapsed > 0.05 && done > 0) {
+      p.opsPerSec = Math.round(done / elapsed);
+      if (p.phase !== "idle" && p.phase !== "error" && total > 0 && p.opsPerSec > 0) {
+        p.etaSec = Math.ceil(Math.max(0, total - done) / p.opsPerSec);
+      }
+    }
+    return { ...p };
+  }
+
+  private store(run: SyncRun): PeerSyncProgress {
+    const snapshot = this.stamp(run);
+    if (this.peers.has(snapshot.peerUrl)) this.progress.set(snapshot.peerUrl, snapshot);
+    return snapshot;
+  }
+
+  /** Record progress and, for visible runs, emit it (throttled unless `force`). */
+  private publish(run: SyncRun, force = false, always = false): void {
+    const snapshot = this.store(run);
+    if (!run.visible && !always) return;
+    const now = Date.now();
+    if (!force && now - run.lastEmitAt < this.tuning.progressIntervalMs) return;
+    run.lastEmitAt = now;
+    this.emit(snapshot);
+  }
+
+  private emit(progress: PeerSyncProgress): void {
+    try {
+      this.opts.onProgress?.(progress);
+    } catch {
+      // progress listeners never break sync
+    }
+  }
+
+  /**
+   * Start a sync with one peer now (`mesh.add_peer`): `handshake` settles once
+   * the heartbeat proves the link; `done` when the chunked backfill finishes.
+   * Rejections are `MeshPeerError`s for handshake failures.
+   */
+  startPeerSync(baseUrl: string): { handshake: Promise<void>; done: Promise<SyncStats & { podId?: string; podName?: string }>; progress: () => PeerSyncProgress } {
     const peer = this.peers.get(baseUrl.replace(/\/$/, ""));
     if (!peer) throw new MeshPeerError(`${baseUrl} is not a peer of this pod.`, "protocol");
     this.registerSelf();
-    const stats = await this.syncPeer(peer);
-    this.electAnchor();
-    return { ...stats, podId: peer.podId, podName: peer.podName };
+    const run = this.syncPeer(peer, true);
+    const done = run.done.then((stats) => {
+      this.electAnchor();
+      return { ...stats, podId: peer.podId, podName: peer.podName };
+    });
+    done.catch(() => undefined);
+    return { handshake: run.handshake, done, progress: () => ({ ...run.progress }) };
+  }
+
+  /** Heartbeat + full chunked pull + push with one peer. Throws `MeshPeerError` on failure. */
+  async syncPeerNow(baseUrl: string): Promise<SyncStats & { podId?: string; podName?: string }> {
+    return this.startPeerSync(baseUrl).done;
   }
 
   /** Sync with every peer now (tests / `mesh.sync` RPC). */
@@ -369,7 +612,7 @@ export class SyncManager implements BrowserPeerDirectory {
     await Promise.all(
       [...this.peers.values()].map(async (p) => {
         try {
-          out[p.baseUrl] = await this.syncPeer(p);
+          out[p.baseUrl] = await this.syncPeer(p, true).done;
         } catch (e) {
           out[p.baseUrl] = { error: errorMessage(e) };
         }
@@ -377,6 +620,48 @@ export class SyncManager implements BrowserPeerDirectory {
     );
     this.electAnchor();
     return out;
+  }
+
+  /** `mesh.sync_status`: live progress for every peer, plus the combined percent of in-flight syncs. */
+  syncStatus(): { active: boolean; overallPercent?: number; peers: PeerSyncProgress[] } {
+    const nowIso = iso(Date.now());
+    const peers = [...this.peers.values()].map((peer): PeerSyncProgress => {
+      const lastOk = peer.lastOkAt ? iso(peer.lastOkAt) : undefined;
+      const known = peer.running?.visible ? { ...peer.running.progress } : this.progress.get(peer.baseUrl);
+      if (known) {
+        const lastSyncedAt = [known.lastSyncedAt, lastOk].filter((v): v is string => !!v).sort().at(-1);
+        return {
+          ...known,
+          ...(known.peerPodId ?? peer.podId ? { peerPodId: known.peerPodId ?? peer.podId } : {}),
+          ...(known.peerName ?? peer.podName ? { peerName: known.peerName ?? peer.podName } : {}),
+          ...(lastSyncedAt ? { lastSyncedAt } : {}),
+        };
+      }
+      return {
+        peerUrl: peer.baseUrl,
+        ...(peer.podId ? { peerPodId: peer.podId } : {}),
+        ...(peer.podName ? { peerName: peer.podName } : {}),
+        phase: peer.lastError ? "error" : "idle",
+        pulledOps: 0,
+        appliedOps: 0,
+        pushedOps: 0,
+        updatedAt: nowIso,
+        ...(lastOk ? { lastSyncedAt: lastOk } : {}),
+        ...(peer.lastError ? { error: peer.lastError } : {}),
+      };
+    });
+    const active = peers.filter(isSyncActive);
+    let total = 0;
+    let done = 0;
+    for (const p of active) {
+      total += (p.totalRemoteOps ?? 0) + (p.totalPushOps ?? 0);
+      done += p.pulledOps + p.pushedOps;
+    }
+    return {
+      active: active.length > 0,
+      ...(active.length && total > 0 ? { overallPercent: Math.min(100, Math.floor((done / total) * 1000) / 10) } : {}),
+      peers,
+    };
   }
 
   /* ------------------------------- inbound -------------------------------- */
@@ -424,9 +709,17 @@ export class SyncManager implements BrowserPeerDirectory {
     this.opts.onPeerLearned?.({ url, podId: body.pod.id, podName: body.pod.name });
   }
 
-  exportOps(cursor: SyncCursor, limit = 2000): { podId: string; ops: OpLogEntry[]; more: boolean; cursor: SyncCursor } {
-    const ops = this.opts.core.exportOpsSince(cursor, limit);
-    return { podId: this.opts.core.podId, ops, more: ops.length >= limit, cursor: this.opts.core.getSyncCursor() };
+  /**
+   * One page for `GET /api/mesh/ops`: the ops, `remaining` beyond this page,
+   * and `totalAvailable` (everything `cursor` is missing) for the puller's
+   * progress denominator.
+   */
+  exportOps(
+    cursor: SyncCursor,
+    limit = 2000,
+  ): { podId: string; ops: OpLogEntry[]; more: boolean; remaining: number; totalAvailable: number; cursor: SyncCursor } {
+    const page = this.opts.core.exportOpsPage(cursor, limit);
+    return { podId: this.opts.core.podId, ...page, cursor: this.opts.core.getSyncCursor() };
   }
 
   importOps(ops: unknown[]): { applied: unknown; cursor: SyncCursor } {

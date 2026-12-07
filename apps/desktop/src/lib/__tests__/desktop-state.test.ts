@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
-  type HelmStreamEvent, type RpcMethod, type Task, type Thread, type ThreadMessage,
+  DaemonSystemMethods, type DaemonSystemOutput, type HelmStreamEvent, type PeerSyncProgress, type RpcMethod, type Task, type Thread, type ThreadMessage,
 } from "@helm/protocol";
+import type { ServerWebSocket } from "bun";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
-import { matchesDomain, taskSearch } from "../presentation";
+import { activeSyncs, matchesDomain, syncedText, syncPillText, syncStatsText, taskSearch } from "../presentation";
 
 const memory = new Map<string, string>();
 if (!globalThis.localStorage) {
@@ -32,6 +33,8 @@ function mockPod({ token }: { token?: string } = {}) {
   const calls: string[] = [];
   let online = true;
   let sequence = 0;
+  const sockets = new Set<ServerWebSocket<unknown>>();
+  let syncStatus: DaemonSystemOutput<"mesh.sync_status"> | undefined;
   const page = <T,>(items: T[]) => ({ items });
   const handlers: Partial<Record<RpcMethod, (params: never) => unknown>> = {
     "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
@@ -83,7 +86,14 @@ function mockPod({ token }: { token?: string } = {}) {
         if (srv.upgrade(request)) return;
         return new Response("Expected WebSocket upgrade", { status: 426 });
       }
-      const { id, method, params } = RpcRequest.parse(await request.json());
+      const body = (await request.json()) as { id: string; method: string };
+      if (body.method === "mesh.sync_status") {
+        calls.push(body.method);
+        return Response.json(syncStatus
+          ? { id: body.id, ok: true, result: DaemonSystemMethods["mesh.sync_status"].output.parse(syncStatus) }
+          : { id: body.id, ok: false, error: { code: "not_found", message: "unknown method mesh.sync_status" } });
+      }
+      const { id, method, params } = RpcRequest.parse(body);
       calls.push(method);
       const handler = handlers[method as RpcMethod];
       if (!handler) return Response.json({ id, ok: false, error: { code: "not_found", message: `No mock for ${method}` } });
@@ -91,13 +101,21 @@ function mockPod({ token }: { token?: string } = {}) {
       return Response.json({ id, ok: true, result: RpcMethods[method as RpcMethod].output.parse(result) });
     },
     websocket: {
-      open(ws) { ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "test" })); },
+      open(ws) {
+        sockets.add(ws);
+        ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "test" }));
+      },
+      close(ws) { sockets.delete(ws); },
       message(ws) { ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event: { type: "heartbeat" } })); },
     },
   });
   return {
     origin: server.url.origin, roles, tasks, threads, messages, calls,
     setOnline(value: boolean) { online = value; },
+    setSyncStatus(value: DaemonSystemOutput<"mesh.sync_status">) { syncStatus = value; },
+    emit(event: HelmStreamEvent) {
+      for (const ws of sockets) ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event }));
+    },
     stop() { server.stop(true); },
   };
 }
@@ -229,6 +247,90 @@ test("disconnect returns to idle and clears the workspace", async () => {
     expect(state.mode).toBe("idle");
     expect(state.roles).toEqual([]);
     expect(state.streamOnline).toBe(false);
+  } finally {
+    pod.stop();
+  }
+});
+
+const progress = (overrides: Partial<PeerSyncProgress> = {}): PeerSyncProgress => ({
+  peerUrl: "http://100.75.158.99:4242", peerPodId: newId("pod"), peerName: "jalebi", phase: "pulling",
+  pulledOps: 1420, appliedOps: 1420, pushedOps: 0, totalRemoteOps: 2800, totalPushOps: 0, percent: 50.7,
+  opsPerSec: 480, etaSec: 3, startedAt: nowIso(), updatedAt: nowIso(), ...overrides,
+});
+
+test("mesh.sync.progress events update per-peer sync state and ignore stale frames", () => {
+  let state = useHelmStore.getInitialState();
+  const receive = (event: HelmStreamEvent) => { state = { ...state, ...applyEvent(state, event) }; };
+  expect(state.syncProgress).toEqual({});
+
+  const first = progress({ pulledOps: 500, appliedOps: 500, percent: 17.8, updatedAt: "2026-12-08T10:00:01.000Z" });
+  receive({ type: "mesh.sync.progress", progress: first });
+  expect(state.syncProgress[first.peerUrl]).toEqual(first);
+  expect(activeSyncs(state.syncProgress)).toEqual([first]);
+
+  const second = progress({ updatedAt: "2026-12-08T10:00:02.000Z" });
+  receive({ type: "mesh.sync.progress", progress: second });
+  expect(state.syncProgress[first.peerUrl]?.pulledOps).toBe(1420);
+  // A replayed older frame does not roll progress back.
+  receive({ type: "mesh.sync.progress", progress: first });
+  expect(state.syncProgress[first.peerUrl]?.pulledOps).toBe(1420);
+
+  // A second peer is tracked independently.
+  const other = progress({ peerUrl: "http://100.64.0.9:4242", peerName: "laptop", phase: "pushing", pushedOps: 10, totalPushOps: 40 });
+  receive({ type: "mesh.sync.progress", progress: other });
+  expect(Object.keys(state.syncProgress)).toHaveLength(2);
+
+  const done = progress({ phase: "idle", pulledOps: 2800, appliedOps: 2800, percent: 100, etaSec: 0, updatedAt: "2026-12-08T10:00:06.000Z",
+    lastSyncedAt: "2026-12-08T10:00:06.000Z" });
+  receive({ type: "mesh.sync.progress", progress: done });
+  expect(activeSyncs(state.syncProgress).map((p) => p.peerName)).toEqual(["laptop"]);
+});
+
+test("sync progress copy reads like the sidebar pill and pod rows", () => {
+  const live = progress();
+  expect(syncPillText(live)).toBe("Syncing from jalebi · 1,420 / 2,800 ops · 50%");
+  expect(syncStatsText(live)).toBe("Pulling 1,420 / 2,800 ops · 480 ops/s · ~3s left");
+  expect(syncStatsText(progress({ phase: "pushing", pushedOps: 200, totalPushOps: 600, etaSec: 90 }))).toBe("Pushing 200 / 600 ops · 480 ops/s · ~2m left");
+  expect(syncPillText(progress({ phase: "connecting", percent: undefined }))).toBe("Connecting to jalebi…");
+  const now = Date.parse("2026-12-08T10:00:18.000Z");
+  expect(syncedText(progress({ phase: "idle", pulledOps: 2800, appliedOps: 2800, lastSyncedAt: "2026-12-08T10:00:06.000Z" }), now)).toBe("Synced · 2,800 ops · 12s ago");
+  expect(syncedText(progress({ phase: "idle", pulledOps: 0, appliedOps: 0, lastSyncedAt: "2026-12-08T10:00:17.000Z" }), now)).toBe("Synced · up to date · just now");
+});
+
+test("connecting hydrates sync progress from mesh.sync_status, then streams live updates and refreshes on completion", async () => {
+  const pod = mockPod();
+  const peerUrl = "http://100.75.158.99:4242";
+  pod.setSyncStatus({ active: true, overallPercent: 10, peers: [progress({ peerUrl, pulledOps: 280, appliedOps: 280, percent: 10, updatedAt: "2026-12-08T10:00:00.000Z" })] });
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(pod.calls).toContain("mesh.sync_status");
+    expect(live.syncProgress[peerUrl]?.pulledOps).toBe(280);
+    await waitFor(() => useHelmStore.getState().streamOnline, "event stream");
+
+    pod.emit({ type: "mesh.sync.progress", progress: progress({ peerUrl, pulledOps: 1420, updatedAt: "2026-12-08T10:00:03.000Z" }) });
+    await waitFor(() => useHelmStore.getState().syncProgress[peerUrl]?.pulledOps === 1420, "live progress");
+
+    // Ops applied by a backfill do not stream as task events: the store reloads once the sync lands.
+    const listed = pod.calls.filter((call) => call === "tasks.list").length;
+    pod.tasks.push({ id: newId("task"), key: "T-99", title: "Synced from jalebi", description: "", status: "working", domain: "engineering",
+      priority: "normal", assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: nowIso(), updatedAt: nowIso() });
+    pod.emit({ type: "mesh.sync.progress", progress: progress({ peerUrl, phase: "idle", pulledOps: 2800, appliedOps: 2800, percent: 100,
+      updatedAt: "2026-12-08T10:00:06.000Z", lastSyncedAt: "2026-12-08T10:00:06.000Z" }) });
+    await waitFor(() => useHelmStore.getState().syncProgress[peerUrl]?.phase === "idle", "idle progress");
+    await waitFor(() => pod.calls.filter((call) => call === "tasks.list").length > listed && useHelmStore.getState().tasks.some((task) => task.key === "T-99"), "refresh after sync");
+    expect(activeSyncs(useHelmStore.getState().syncProgress)).toEqual([]);
+  } finally {
+    pod.stop();
+  }
+});
+
+test("pods without mesh.sync_status still connect with empty sync progress", async () => {
+  const pod = mockPod();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.syncProgress).toEqual({});
   } finally {
     pod.stop();
   }

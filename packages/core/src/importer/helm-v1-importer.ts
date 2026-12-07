@@ -36,6 +36,8 @@ export interface HelmV1TaskRow {
   last_read_at?: string | null;
   assignee_user_id?: number | null;
   claimed_at?: string | null;
+  /** Some exports carry labels/tags (JSON array text, an array, or comma-separated). */
+  labels?: string | string[] | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -71,7 +73,9 @@ export interface HelmV1UserRow {
 export interface HelmV1Export {
   tasks: HelmV1TaskRow[];
   messages?: HelmV1MessageRow[];
+  /** Task timeline (breadcrumbs). `breadcrumbs` is accepted as an alias. */
   events?: HelmV1EventRow[];
+  breadcrumbs?: HelmV1EventRow[];
   users?: HelmV1UserRow[];
   preferences?: { key: string; value: string | null }[];
 }
@@ -109,7 +113,13 @@ const ref = {
   msg: (id: number) => `helm_v1:msg:${id}`,
   event: (id: number) => `helm_v1:event:${id}`,
   created: (id: number) => `helm_v1:task:${id}:created`,
+  pr: (id: number) => `helm_v1:task:${id}:pr`,
 };
+
+function labelsOf(raw: HelmV1TaskRow["labels"]): string[] {
+  const list = Array.isArray(raw) ? raw : typeof raw === "string" ? (raw.trim().startsWith("[") ? safeParse(raw) : raw.split(",")) : [];
+  return list.filter((l): l is string => typeof l === "string").map((l) => l.trim()).filter(Boolean).slice(0, 50);
+}
 
 function rowsOf<T>(v: unknown): T[] {
   if (Array.isArray(v)) {
@@ -179,7 +189,7 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
   const d = data as Record<string, unknown>;
   const tasks = rowsOf<HelmV1TaskRow>(d.tasks);
   const messages = rowsOf<HelmV1MessageRow>(d.messages);
-  const events = rowsOf<HelmV1EventRow>(d.events);
+  const events = rowsOf<HelmV1EventRow>(d.events ?? d.breadcrumbs);
   const users = new Map(rowsOf<HelmV1UserRow>(d.users).map((u) => [u.id, u]));
   const preferences = rowsOf<{ key: string; value: string | null }>(d.preferences);
 
@@ -206,14 +216,19 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
       }
       const v1Status = (row.status ?? "backlog").toLowerCase();
       const status = HELM_V1_STATUS_MAP[v1Status] ?? "backlog";
-      const createdAt = isoOr(row.created_at, fallbackNow);
+      const createdAt = isoOr(row.created_at ?? row.posted_at, fallbackNow);
       const updatedAt = isoOr(row.updated_at, createdAt);
       const channel = row.channel ?? "board";
       const isSupport = /support/i.test(channel);
       const domain: TaskDomain = isSupport ? "ops" : "engineering";
+      const assignee = row.assignee_user_id != null ? users.get(row.assignee_user_id) : undefined;
       const labels = [
-        ...(channel && channel !== "board" ? [`channel:${channel}`] : []),
-        ...(v1Status === "in_review" ? ["in_review"] : []),
+        ...new Set([
+          ...labelsOf(row.labels),
+          ...(channel && channel !== "board" ? [`channel:${channel}`] : []),
+          ...(v1Status === "in_review" ? ["in_review"] : []),
+          ...(assignee ? [`assignee:${assignee.email}`] : []),
+        ]),
       ];
       let keyNum: number | undefined = keyNumOf(row);
       if (core.tasks.getByKey(`T-${keyNum}`)) {
@@ -265,6 +280,7 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
           actorId: "helm_v1",
           payload: compactPayload({ url: row.pr_url, ciState: row.ci_state, codexState: row.codex_state }),
           createdAt: updatedAt,
+          sourceRef: ref.pr(row.id),
         });
       }
     }

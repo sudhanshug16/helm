@@ -1,11 +1,14 @@
 import {
   nowIso, QuietTimeConfig, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type MemoryFact, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
+  type MemoryFact, type PeerSyncProgress, type PodNode, type RpcInput, type RpcMethod, type Task, type TaskDomain, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { HelmClient, HelmRpcError, normalizeDaemonUrl, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
+
+/** A transport that can also reach daemon system methods (the real client); test transports may not. */
+type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
@@ -27,11 +30,13 @@ interface Snapshot {
   rules: EventRoutingRule[];
   events: InboundEvent[];
   quiet: QuietTimeConfig;
+  /** Live op-log sync progress per peer URL (`mesh.sync_status` + `mesh.sync.progress`). */
+  syncProgress: Record<string, PeerSyncProgress>;
 }
 
 const emptySnapshot = (): Snapshot => ({
   tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
-  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
+  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), syncProgress: {},
 });
 
 const clearedView = () => ({
@@ -60,6 +65,8 @@ interface HelmStore extends Snapshot {
   threadId?: ThreadId;
   messageId?: ThreadMessage["id"];
   memoryEntity?: string;
+  /** Bumped to ask System to scroll its Pods panel into view. */
+  podsFocus: number;
   notices: string[];
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
@@ -78,6 +85,8 @@ interface HelmStore extends Snapshot {
   openTask(id?: TaskId): void;
   openThread(id: ThreadId, messageId?: ThreadMessage["id"]): void;
   openFact(entity: string): void;
+  /** System → Pods. */
+  openPods(): void;
   notify(text: string): void;
   dismissNotice(): void;
   loadTask(id: TaskId): Promise<void>;
@@ -110,7 +119,7 @@ async function allPages<T>(
   return items;
 }
 
-async function snapshot(rpc: HelmTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles">> {
+async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
   const [tasks, { roles }, ...extras] = await Promise.all([
     allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
@@ -124,9 +133,10 @@ async function snapshot(rpc: HelmTransport, signal: AbortSignal): Promise<Partia
       allPages((cursor) => call("allowances.list", { cursor, limit: 500 })),
       allPages((cursor) => call("memory.proposals.list", { cursor, limit: 500 })),
       call("events.list", { limit: 50 }),
+      rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events] = extras[0];
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync] = extras[0];
   return {
     tasks, roles,
     ...(threads.status === "fulfilled" && { threads: threads.value }),
@@ -140,7 +150,16 @@ async function snapshot(rpc: HelmTransport, signal: AbortSignal): Promise<Partia
     ...(allowances.status === "fulfilled" && { allowances: allowances.value }),
     ...(proposals.status === "fulfilled" && { proposals: proposals.value }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
+    ...(sync.status === "fulfilled" && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
   };
+}
+
+/** Hydrated sync status, keeping any streamed entry that is fresher (peers the pod no longer lists drop out). */
+export function mergeSyncProgress(current: Record<string, PeerSyncProgress>, hydrated: Record<string, PeerSyncProgress>): Record<string, PeerSyncProgress> {
+  return Object.fromEntries(Object.entries(hydrated).map(([url, item]) => {
+    const live = current[url];
+    return [url, live && live.updatedAt > item.updatedAt ? live : item];
+  }));
 }
 
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
@@ -199,14 +218,29 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return { pods: state.pods.map((item) => item.id === event.podId ? { ...item, status: event.status } : item) };
     case "quiet_time.changed":
       return { quiet: event.config };
+    case "mesh.sync.progress": {
+      const { progress } = event;
+      const current = state.syncProgress[progress.peerUrl];
+      // Ignore a stale frame (e.g. replayed after a fresher `mesh.sync_status` hydrate).
+      if (current && current.updatedAt > progress.updatedAt) return {};
+      return { syncProgress: { ...state.syncProgress, [progress.peerUrl]: progress } };
+    }
     case "heartbeat":
       return {};
   }
 }
 
 export const useHelmStore = create<HelmStore>()((set, get) => {
+  let syncRefresh: ReturnType<typeof setTimeout> | undefined;
   const accept = (event: HelmStreamEvent) => {
+    const before = event.type === "mesh.sync.progress" ? get().syncProgress[event.progress.peerUrl] : undefined;
     set((state) => applyEvent(state, event));
+    // Ops applied by a backfill do not stream as task/thread events: reload once a sync that moved data lands.
+    if (event.type === "mesh.sync.progress" && event.progress.phase === "idle" && event.progress.appliedOps > 0
+        && before && before.phase !== "idle" && before.phase !== "error") {
+      clearTimeout(syncRefresh);
+      syncRefresh = setTimeout(() => { void get().refreshLive().catch(() => {}); }, 250);
+    }
     if (event.type === "task.updated" && event.changed.includes("status") && get().counts.shipped !== undefined) {
       void get().getCounts().catch(() => {});
     }
@@ -217,12 +251,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   return {
     ...emptySnapshot(),
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", domain: "hybrid",
-    breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [],
+    breadcrumbs: {}, messages: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0,
     navigate: (section) => set({ section, taskId: undefined }),
     setDomain: (domain) => set({ domain }),
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
     openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
+    openPods: () => set((state) => ({ section: "system", taskId: undefined, podsFocus: state.podsFocus + 1 })),
     notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {
@@ -258,7 +293,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         try {
           const data = await snapshot(live, signal);
           if (epoch !== current) return;
-          set(data);
+          set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }) }));
           const { taskId, threadId, history } = get();
           if (taskId) void get().loadTask(taskId).catch(() => {});
           if (threadId) void get().loadMessages(threadId).catch(() => {});

@@ -1,4 +1,4 @@
-import type { TaskStatus, TaskDomain, Task } from "@helm/protocol";
+import { isSyncActive, type PeerSyncProgress, type TaskStatus, type TaskDomain, type Task } from "@helm/protocol";
 
 export const taskStatuses: Record<TaskStatus, string> = {
   backlog: "Backlog", working: "Working", needs_decision: "Needs decision", parked: "Parked",
@@ -47,4 +47,69 @@ export function shortTime(value?: string, now = Date.now()) {
   const date = new Date(value);
   const sameDay = new Date(now).toDateString() === date.toDateString();
   return new Intl.DateTimeFormat(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" }).format(date);
+}
+
+/* ------------------------------ mesh sync ------------------------------ */
+
+const opsFormat = new Intl.NumberFormat("en-US");
+const ops = (n: number) => opsFormat.format(Math.round(n));
+
+/** Peer syncs currently in flight, largest backlog first. */
+export function activeSyncs(progress: Record<string, PeerSyncProgress>): PeerSyncProgress[] {
+  return Object.values(progress).filter(isSyncActive)
+    .sort((a, b) => ((b.totalRemoteOps ?? 0) + (b.totalPushOps ?? 0)) - ((a.totalRemoteOps ?? 0) + (a.totalPushOps ?? 0)));
+}
+
+export function syncPeerName(p: PeerSyncProgress): string {
+  if (p.peerName) return p.peerName;
+  try { return new URL(p.peerUrl).host; } catch { return p.peerUrl; }
+}
+
+/** `{ done, total }` for the direction the sync is currently moving. */
+export function syncCounts(p: PeerSyncProgress): { done: number; total?: number; direction: "pull" | "push" } {
+  if (p.phase === "pushing") return { done: p.pushedOps, total: p.totalPushOps, direction: "push" };
+  return { done: p.pulledOps, total: p.totalRemoteOps, direction: "pull" };
+}
+
+/** "12s ago" with second precision under a minute. */
+export function agoShort(value: string, now = Date.now()) {
+  const seconds = Math.max(0, Math.floor((now - new Date(value).getTime()) / 1000));
+  if (seconds < 5) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  return age(value, now);
+}
+
+export function etaText(seconds?: number) {
+  if (seconds === undefined) return undefined;
+  if (seconds < 60) return `~${Math.max(1, Math.ceil(seconds))}s left`;
+  if (seconds < 3600) return `~${Math.ceil(seconds / 60)}m left`;
+  return `~${Math.round(seconds / 360) / 10}h left`;
+}
+
+/** Sidebar pill: "Syncing from jalebi · 1,420 / 2,800 ops · 51%". */
+export function syncPillText(p: PeerSyncProgress) {
+  const name = syncPeerName(p);
+  if (p.phase === "connecting") return `Connecting to ${name}…`;
+  const { done, total, direction } = syncCounts(p);
+  const head = direction === "push" ? `Syncing to ${name}` : `Syncing from ${name}`;
+  const count = total ? `${ops(done)} / ${ops(total)} ops` : `${ops(done)} ops`;
+  return [head, count, p.percent !== undefined ? `${Math.floor(p.percent)}%` : undefined].filter(Boolean).join(" · ");
+}
+
+/** Pod row while syncing: "Pulling 1,420 / 2,800 ops · 480 ops/s · ~3s left". */
+export function syncStatsText(p: PeerSyncProgress) {
+  if (p.phase === "connecting") return "Connecting…";
+  const { done, total, direction } = syncCounts(p);
+  const verb = direction === "push" ? "Pushing" : p.phase === "applying" ? "Applying" : "Pulling";
+  return [
+    total ? `${verb} ${ops(done)} / ${ops(total)} ops` : `${verb} ${ops(done)} ops`,
+    p.opsPerSec ? `${ops(p.opsPerSec)} ops/s` : undefined,
+    etaText(p.etaSec),
+  ].filter(Boolean).join(" · ");
+}
+
+/** Pod row when idle: "Synced · 2,800 ops · 12s ago". */
+export function syncedText(p: PeerSyncProgress, now = Date.now()) {
+  const moved = p.appliedOps + p.pushedOps;
+  return ["Synced", moved ? `${ops(moved)} ops` : "up to date", p.lastSyncedAt ? agoShort(p.lastSyncedAt, now) : undefined].filter(Boolean).join(" · ");
 }

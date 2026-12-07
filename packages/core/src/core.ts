@@ -695,6 +695,16 @@ export class HelmCore {
     return this.oplog.exportOpsSince(cursor, limit);
   }
 
+  /** Ops a peer at `cursor` is missing (see `OpLogEngine.countOpsSince`). */
+  countOpsSince(cursor: SyncCursor = {}): number {
+    return this.oplog.countOpsSince(cursor);
+  }
+
+  /** One page of a chunked op export with `totalAvailable` / `remaining` counts. */
+  exportOpsPage(cursor: SyncCursor = {}, limit?: number): ReturnType<OpLogEngine["exportPage"]> {
+    return this.oplog.exportPage(cursor, limit);
+  }
+
   applyRemoteOps(ops: readonly unknown[]): ApplyResult {
     return this.oplog.applyRemoteOps(ops);
   }
