@@ -12,7 +12,7 @@ const tabs = [
 export default function TabsLayout() {
   return (
     <Tabs screenOptions={{
-      headerShown: false, tabBarActiveTintColor: colors.green, tabBarInactiveTintColor: colors.muted,
+      headerShown: false, tabBarActiveTintColor: colors.primary, tabBarInactiveTintColor: colors.muted,
       tabBarStyle: { backgroundColor: colors.panel, borderTopColor: colors.line, paddingTop: 4 },
       tabBarLabelStyle: { fontSize: 11, fontWeight: "700" },
     }}>

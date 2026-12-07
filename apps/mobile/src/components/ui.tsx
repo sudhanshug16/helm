@@ -1,4 +1,5 @@
 import type { PropsWithChildren, ReactNode } from "react";
+import { useRouter } from "expo-router";
 import {
   KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
   type TextInputProps,
@@ -6,9 +7,9 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 export const colors = {
-  bg: "#101613", panel: "#1b2620", panelAlt: "#222f27", line: "#3a4a40",
-  text: "#edf6ef", muted: "#b2c2b8", green: "#b0f2c4", greenDark: "#132a1c",
-  gold: "#f1cc98", red: "#ffb1a8", redDark: "#482523",
+  bg: "#090a0d", panel: "#13161d", panelAlt: "#1a1e27", line: "#2d313a",
+  text: "#f3f4f6", muted: "#9ba1ae", primary: "#e5e7eb", primaryInk: "#0b0c10",
+  green: "#34d399", greenDark: "#132a1c", gold: "#fbbf24", red: "#fb7185", redDark: "#35212a",
 };
 
 export const ui = StyleSheet.create({
@@ -21,7 +22,7 @@ export const ui = StyleSheet.create({
   body: { fontSize: 15, color: colors.text, lineHeight: 22 },
   muted: { fontSize: 13, color: colors.muted, lineHeight: 19 },
   label: { fontSize: 13, color: colors.text, fontWeight: "700" },
-  mono: { fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }), fontSize: 12, color: colors.green },
+  mono: { fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }), fontSize: 12, color: colors.primary },
   panel: { backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line, borderRadius: 18, padding: 16, gap: 12 },
   panelClear: { borderColor: colors.line, borderWidth: 1, borderRadius: 18, padding: 16, gap: 10 },
   row: { flexDirection: "row", alignItems: "center", gap: 10 },
@@ -67,14 +68,14 @@ export function Button({ label, onPress, tone = "normal", disabled = false }: {
       style={({ pressed }) => ({
         minHeight: 44, justifyContent: "center", alignItems: "center", borderRadius: 12,
         paddingHorizontal: 13, paddingVertical: 8, borderWidth: 1,
-        backgroundColor: tone === "primary" ? colors.green : tone === "danger" ? colors.redDark : colors.panelAlt,
-        borderColor: tone === "primary" ? colors.green : tone === "danger" ? "#74504a" : colors.line,
+        backgroundColor: tone === "primary" ? colors.primary : tone === "danger" ? colors.redDark : colors.panelAlt,
+        borderColor: tone === "primary" ? colors.primary : tone === "danger" ? "#61313e" : colors.line,
         opacity: disabled ? 0.45 : pressed ? 0.74 : 1,
       })}
     >
       <Text style={{
         fontWeight: "700", textAlign: "center", fontSize: 13,
-        color: tone === "primary" ? colors.greenDark : tone === "danger" ? colors.red : colors.text,
+        color: tone === "primary" ? colors.primaryInk : tone === "danger" ? colors.red : colors.text,
       }}>{label}</Text>
     </Pressable>
   );
@@ -84,13 +85,24 @@ export function Field({ label, ...props }: TextInputProps & { label: string }) {
   return (
     <View style={{ gap: 6 }}>
       <Text style={ui.label}>{label}</Text>
-      <TextInput {...props} accessibilityLabel={label} style={[ui.input, props.style]} placeholderTextColor="#819489" />
+      <TextInput {...props} accessibilityLabel={label} style={[ui.input, props.style]} placeholderTextColor={colors.muted} />
     </View>
   );
 }
 
-export function Panel({ children, title }: { children: ReactNode; title?: string }) {
+export function Panel({ children, title }: { children?: ReactNode; title?: string }) {
   return <View style={ui.panel}>{title && <Text style={ui.subheading}>{title}</Text>}{children}</View>;
+}
+
+export function ConnectPodCard() {
+  const router = useRouter();
+  return (
+    <Panel title="Not connected to a Helm pod">
+      <View style={ui.actions}>
+        <Button label="Pair a pod" tone="primary" onPress={() => router.push("/device")} />
+      </View>
+    </Panel>
+  );
 }
 
 export function Feedback({ text, error = false }: { text?: string; error?: boolean }) {

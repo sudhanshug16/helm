@@ -3,27 +3,26 @@ import { ScrollView, Text, View } from "react-native";
 import {
   RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync, useAudioRecorder,
 } from "expo-audio";
-import type { AgentId, Attachment, Thread, ThreadMessage } from "@helm/protocol";
-import { Button, Feedback, Field, Panel, Screen, ui } from "../../src/components/ui";
-import { demoRoles } from "../../src/lib/demo";
+import type { AgentId, AgentRole, Attachment, Thread, ThreadMessage } from "@helm/protocol";
+import { Button, ConnectPodCard, Feedback, Field, Panel, Screen, ui } from "../../src/components/ui";
 import { errorText, useHelm } from "../../src/lib/helm";
 import { voiceAttachment } from "../../src/lib/voice";
 
 const threadTitle = "Mobile chat";
 const maxRecordingMs = 15_000;
-type Role = (typeof demoRoles)[number];
-type Bubble = { id: string; name: string; text: string; owner: boolean; voice?: boolean };
+const threadQuery = (roleId: AgentId) => ({ roleId, status: "active" as const, limit: 40 });
+const messagesQuery = (threadId: Thread["id"]) => ({ threadId, limit: 60 });
+const isMobileChat = (thread: Thread) => thread.kind === "side_chat" && thread.title === threadTitle;
 
 export default function Chat() {
   const { pod, connection, refresh } = useHelm("thread message run");
   const live = connection.state === "online";
-  const [roles, setRoles] = useState<Role[]>([]);
+  const [roles, setRoles] = useState<AgentRole[]>([]);
   const [loadedRevision, setLoadedRevision] = useState(-1);
   const [findingThread, setFindingThread] = useState(false);
   const [roleId, setRoleId] = useState<AgentId>();
   const [thread, setThread] = useState<Thread>();
   const [messages, setMessages] = useState<ThreadMessage[]>([]);
-  const [sampleChat, setSampleChat] = useState<Bubble[]>([]);
   const [delta, setDelta] = useState<{ id: string; text: string }>();
   const [draft, setDraft] = useState("");
   const [attachment, setAttachment] = useState<Attachment>();
@@ -34,20 +33,27 @@ export default function Chat() {
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const audioTransition = useRef(false);
-  const visibleRoles = live ? (loadedRevision === connection.revision ? roles : []) : demoRoles;
+  const ready = loadedRevision === connection.revision;
+  const cachedRoles = pod.cached("agents.list", {})?.roles;
+  const visibleRoles = ready ? roles : cachedRoles ?? [];
   const selection = visibleRoles.find((role) => role.id === roleId) ?? visibleRoles[0];
   const selectedId = selection?.id;
-  const visibleBubbles: Bubble[] = live ? (loadedRevision === connection.revision ? messages : []).map((message) => ({
-    id: message.id, name: message.authorName || "Helm", text: message.content, owner: message.authorType === "owner",
-    voice: message.attachments.some((item) => item.name === "Voice burst"),
-  })) : sampleChat;
+  const currentThread = ready && thread?.roleId === selectedId ? thread : undefined;
+  const threadId = currentThread?.id;
+  const cachedThread = !live && !threadId && selectedId
+    ? pod.cached("threads.list", threadQuery(selectedId))?.items.find(isMobileChat)
+    : undefined;
+  const visibleMessages = threadId ? messages : cachedThread
+    ? [...(pod.cached("threads.messages", messagesQuery(cachedThread.id))?.items ?? [])].reverse()
+    : [];
+  const visibleDelta = live && threadId ? delta : undefined;
 
   useEffect(() => {
     if (!live) return;
     let active = true;
     void pod.rpc("agents.list", {}).then(({ roles: items }) => {
       if (active) {
-        setRoles(items.map(({ id, name, description }) => ({ id, name, description })));
+        setRoles(items);
         setLoadedRevision(connection.revision);
       }
     }).catch((failure) => { if (active) setError(errorText(failure)); });
@@ -55,15 +61,15 @@ export default function Chat() {
   }, [connection.revision, live, pod]);
 
   useEffect(() => {
+    if (!live) return;
     let active = true;
     setThread(undefined);
     setMessages([]);
-    setSampleChat([]);
     setDelta(undefined);
-    if (live && selectedId) {
+    if (selectedId) {
       setFindingThread(true);
-      void pod.rpc("threads.list", { roleId: selectedId, status: "active", limit: 40 }).then(({ items }) => {
-        if (active) setThread(items.find((item) => item.kind === "side_chat" && item.title === threadTitle));
+      void pod.rpc("threads.list", threadQuery(selectedId)).then(({ items }) => {
+        if (active) setThread(items.find(isMobileChat));
       }).catch((failure) => { if (active) setError(errorText(failure)); })
         .finally(() => { if (active) setFindingThread(false); });
     } else {
@@ -72,18 +78,17 @@ export default function Chat() {
     return () => { active = false; };
   }, [connection.revision, live, pod, selectedId]);
 
-  const threadId = thread?.id;
   useEffect(() => {
     if (!threadId || !live) return;
     let active = true;
-    void pod.rpc("threads.messages", { threadId, limit: 60 }).then(({ items }) => {
+    void pod.rpc("threads.messages", messagesQuery(threadId)).then(({ items }) => {
       if (active) setMessages([...items].reverse());
     }).catch((failure) => { if (active) setError(errorText(failure)); });
     return () => { active = false; };
   }, [threadId, live, pod, refresh]);
 
   useEffect(() => {
-    if (!threadId) return;
+    if (!live || !threadId) return;
     return pod.onEvent((event) => {
       if (event.type === "thread.updated" && event.thread.id === threadId) setThread(event.thread);
       if (event.type === "message.delta" && event.threadId === threadId) {
@@ -97,7 +102,7 @@ export default function Chat() {
         setMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
       }
     });
-  }, [pod, threadId]);
+  }, [live, pod, threadId]);
   useEffect(() => () => { clearTimeout(timer.current); }, []);
 
   async function getVoice() {
@@ -125,6 +130,7 @@ export default function Chat() {
       await getVoice();
       return;
     }
+    if (!live || !selection) return;
     audioTransition.current = true;
     setAudioBusy(true);
     setError("");
@@ -146,29 +152,22 @@ export default function Chat() {
 
   async function send() {
     const text = draft.trim();
-    if (!selection || (!text && !attachment) || sending || audioBusy || recording || findingThread) return;
+    if (!live || !selection || (!text && !attachment) || sending || audioBusy || recording || findingThread) return;
     setSending(true);
     setError("");
     try {
-      if (live) {
-        const active = thread?.roleId === selection.id && thread.status === "active" ? thread :
-          (await pod.rpc("threads.create", { roleId: selection.id, title: threadTitle, kind: "side_chat" })).thread;
-        if (active.id !== thread?.id) {
-          setMessages([]);
-          setDelta(undefined);
-          setThread(active);
-        }
-        const { message } = await pod.rpc("threads.send", {
-          threadId: active.id, content: text || "Voice burst", attachments: attachment ? [attachment] : [],
-        });
-        setMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
-      } else {
-        const id = Date.now();
-        setSampleChat((items) => [...items,
-          { id: `${id}-owner`, name: "You", text: text || "Voice burst", owner: true, voice: Boolean(attachment) },
-          { id: `${id}-demo`, name: selection.name, text: "Pair a pod from Device to start a live conversation.", owner: false },
-        ]);
+      const active = currentThread?.status === "active" ? currentThread :
+        (await pod.rpc("threads.create", { roleId: selection.id, title: threadTitle, kind: "side_chat" })).thread;
+      if (pod.getSnapshot().revision !== connection.revision) throw new Error("Pod connection changed");
+      if (active.id !== threadId) {
+        setMessages([]);
+        setDelta(undefined);
+        setThread(active);
       }
+      const { message } = await pod.rpc("threads.send", {
+        threadId: active.id, content: text || "Voice burst", attachments: attachment ? [attachment] : [],
+      });
+      setMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
       setDraft("");
       setAttachment(undefined);
     } catch (failure) {
@@ -178,43 +177,66 @@ export default function Chat() {
     }
   }
 
+  if (!live && cachedRoles === undefined) {
+    return <Screen title="Agent Chat" badge="Offline"><ConnectPodCard /></Screen>;
+  }
+
+  const badge = live ? "Live" : "Cached";
+  if (!selection) {
+    return (
+      <Screen title="Agent Chat" badge={badge}>
+        {ready || cachedRoles !== undefined
+          ? <Panel title="No roles yet" />
+          : !error && <Panel title="Loading roles…" />}
+        <Feedback text={error} error />
+      </Screen>
+    );
+  }
+
   return (
-    <Screen title="Agent Chat" badge={live ? "Live" : "Demo"}>
+    <Screen title="Agent Chat" badge={badge}>
       <View style={ui.stack}>
         <Text style={ui.label}>Role Pack</Text>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={ui.actions}>
           {visibleRoles.map((role) => <Button key={role.id} label={role.name} tone={role.id === selectedId ? "primary" : "normal"}
             disabled={sending} onPress={() => setRoleId(role.id)} />)}
         </ScrollView>
-        {selection && <Text style={ui.muted}>{selection.description}</Text>}
+        <Text style={ui.muted}>{selection.description}</Text>
       </View>
       <View style={ui.stack}>
-        {visibleBubbles.length === 0 && !delta && <Panel><Text style={ui.muted}>Send a message to begin.</Text></Panel>}
-        {visibleBubbles.map((item) => (
-          <View key={item.id} style={[ui.panel, { maxWidth: "96%", alignSelf: item.owner ? "flex-end" : "flex-start" }]}>
-            <Text style={ui.mono}>{item.owner ? "You" : item.name}</Text>
-            <Text style={ui.body} selectable>{item.text}</Text>
-            {item.voice && <Text style={ui.muted}>Voice burst attached</Text>}
-          </View>
-        ))}
-        {delta && !messages.some((item) => item.id === delta.id) && (
-          <Panel><Text style={ui.body}>{delta.text}</Text></Panel>
+        {visibleMessages.length === 0 && !visibleDelta && (
+          <Panel><Text style={ui.muted}>{live ? "Send a message to begin." : "No cached messages"}</Text></Panel>
+        )}
+        {visibleMessages.map((message) => {
+          const owner = message.authorType === "owner";
+          return (
+            <View key={message.id} style={[ui.panel, { maxWidth: "96%", alignSelf: owner ? "flex-end" : "flex-start" }]}>
+              <Text style={ui.mono}>{owner ? "You" : message.authorName || "Helm"}</Text>
+              <Text style={ui.body} selectable>{message.content}</Text>
+              {message.attachments.some((item) => item.name === "Voice burst") && <Text style={ui.muted}>Voice burst attached</Text>}
+            </View>
+          );
+        })}
+        {visibleDelta && !visibleMessages.some((item) => item.id === visibleDelta.id) && (
+          <Panel><Text style={ui.body}>{visibleDelta.text}</Text></Panel>
         )}
       </View>
-      <Panel>
-        <Field label="Message" placeholder={selection ? `Ask ${selection.name}…` : "Choose a role"} multiline
-          value={draft} onChangeText={setDraft} maxLength={8_000} />
-        {attachment && <View style={ui.spread}>
-          <Text style={ui.muted}>Voice burst ready</Text>
-          <Button label="Remove" onPress={() => setAttachment(undefined)} />
-        </View>}
-        <View style={ui.spread}>
-          <Button label={recording ? "Stop recording" : "Record voice"} tone={recording ? "danger" : "normal"}
-            disabled={sending || audioBusy} onPress={() => void record()} />
-          <Button label={sending ? "Sending…" : "Send"} tone="primary"
-            disabled={!selection || (!draft.trim() && !attachment) || sending || audioBusy || recording || findingThread} onPress={() => void send()} />
-        </View>
-      </Panel>
+      {live && (
+        <Panel>
+          <Field label="Message" placeholder={`Ask ${selection.name}…`} multiline
+            value={draft} onChangeText={setDraft} maxLength={8_000} />
+          {attachment && <View style={ui.spread}>
+            <Text style={ui.muted}>Voice burst ready</Text>
+            <Button label="Remove" onPress={() => setAttachment(undefined)} />
+          </View>}
+          <View style={ui.spread}>
+            <Button label={recording ? "Stop recording" : "Record voice"} tone={recording ? "danger" : "normal"}
+              disabled={sending || audioBusy} onPress={() => void record()} />
+            <Button label={sending ? "Sending…" : "Send"} tone="primary"
+              disabled={(!draft.trim() && !attachment) || sending || audioBusy || recording || findingThread} onPress={() => void send()} />
+          </View>
+        </Panel>
+      )}
       <Feedback text={error} error />
     </Screen>
   );

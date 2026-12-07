@@ -1,6 +1,6 @@
 # Helm Mobile
 
-From the monorepo root, run `bun install` followed by `bun run --filter @helm/mobile dev`. The app opens in demo mode until you pair a pod from the Device tab.
+From the monorepo root, run `bun install` followed by `bun run --filter @helm/mobile dev`. Pair a Helm pod from the Device tab to load your inbox, board, and chat.
 
 Build the native Android app with `HELM_BUILD_FLAVOR=play bun run expo prebuild --platform android` followed by `bun run android` from this directory. Set `HELM_BUILD_FLAVOR=sideload` during prebuild to include direct SMS and Accessibility Service. A native build is required for the Android Control Bridge. The workspace build command exports JavaScript bundles for Android, iOS, and web.
 

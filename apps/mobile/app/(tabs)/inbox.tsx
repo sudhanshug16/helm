@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import type { BoundaryProposal, DecisionRequest, DecisionResolution } from "@helm/protocol";
-import { Button, Feedback, Panel, Screen, ui } from "../../src/components/ui";
-import { demoDecisions, demoProposals } from "../../src/lib/demo";
+import { Button, ConnectPodCard, Feedback, Panel, Screen, ui } from "../../src/components/ui";
 import { errorText, useHelm } from "../../src/lib/helm";
 
 const decisionQuery = { status: ["pending" as const], limit: 50 };
@@ -13,14 +12,14 @@ export default function Inbox() {
   const live = connection.state === "online";
   const [decisions, setDecisions] = useState<DecisionRequest[]>([]);
   const [proposals, setProposals] = useState<BoundaryProposal[]>([]);
-  const [sampleDecisions, setSampleDecisions] = useState(demoDecisions);
-  const [sampleProposals, setSampleProposals] = useState(demoProposals);
   const [busy, setBusy] = useState(false);
   const [loadedRevision, setLoadedRevision] = useState(-1);
   const ready = loadedRevision === connection.revision;
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
-  const pending = live ? (ready ? decisions : []) : sampleDecisions;
-  const learned = live ? (ready ? proposals : []) : sampleProposals;
+  const cachedDecisions = live ? undefined : pod.cached("decisions.list", decisionQuery)?.items;
+  const cachedProposals = live ? undefined : pod.cached("memory.proposals.list", proposalQuery)?.items;
+  const pending = ready ? decisions : cachedDecisions ?? [];
+  const learned = ready ? proposals : cachedProposals ?? [];
   const decision = pending[0];
   const proposal = decision ? undefined : learned[0];
 
@@ -42,13 +41,12 @@ export default function Inbox() {
   }, [connection.revision, live, pod, refresh]);
 
   async function resolve(resolution: DecisionResolution) {
-    if (!decision || busy) return;
+    if (!live || !decision || busy) return;
     setBusy(true);
     setFeedback(undefined);
     try {
-      if (live) await pod.rpc("decisions.resolve", { id: decision.id, resolution });
-      const update = live ? setDecisions : setSampleDecisions;
-      update((items) => items.filter((item) => item.id !== decision.id));
+      await pod.rpc("decisions.resolve", { id: decision.id, resolution });
+      setDecisions((items) => items.filter((item) => item.id !== decision.id));
       setFeedback({ text: resolution.kind === "deny" ? "Request denied" : resolution.kind === "approve_once" ? "Approved once" : "Allowance created" });
     } catch (error) {
       setFeedback({ text: errorText(error), error: true });
@@ -58,13 +56,12 @@ export default function Inbox() {
   }
 
   async function resolveProposal(approve: boolean) {
-    if (!proposal || busy) return;
+    if (!live || !proposal || busy) return;
     setBusy(true);
     setFeedback(undefined);
     try {
-      if (live) await pod.rpc("memory.proposals.resolve", { id: proposal.id, approve });
-      const update = live ? setProposals : setSampleProposals;
-      update((items) => items.filter((item) => item.id !== proposal.id));
+      await pod.rpc("memory.proposals.resolve", { id: proposal.id, approve });
+      setProposals((items) => items.filter((item) => item.id !== proposal.id));
       setFeedback({ text: approve ? "Boundary approved" : "Proposal dismissed" });
     } catch (error) {
       setFeedback({ text: errorText(error), error: true });
@@ -73,8 +70,16 @@ export default function Inbox() {
     }
   }
 
+  if (!live && cachedDecisions === undefined && cachedProposals === undefined) {
+    return <Screen title="Decision Inbox" badge="Offline"><ConnectPodCard /></Screen>;
+  }
+
+  const emptyTitle = ready || cachedDecisions !== undefined
+    ? "No pending decisions"
+    : live ? "Loading decisions…" : "No cached decisions";
+
   return (
-    <Screen title="Decision Inbox" badge={live ? "Live" : "Demo"}>
+    <Screen title="Decision Inbox" badge={live ? "Live" : "Cached"}>
       {decision && (
         <Panel>
           <View style={ui.spread}>
@@ -86,12 +91,14 @@ export default function Inbox() {
           {Object.keys(decision.previewPayload).length > 0 && (
             <Text style={ui.mono} selectable>{JSON.stringify(decision.previewPayload, null, 2).slice(0, 1_500)}</Text>
           )}
-          <View style={ui.stack}>
-            <Button label="Approve Once" tone="primary" disabled={busy} onPress={() => void resolve({ kind: "approve_once" })} />
-            <Button label="Create Allowance" disabled={busy || /[*?{}]/.test(decision.actionTarget + decision.actionTool)}
-              onPress={() => void resolve({ kind: "approve_allowance", allowance: { toolPattern: decision.actionTool, targetPattern: decision.actionTarget, requesterMatch: { requesterType: decision.requesterType } } })} />
-            <Button label="Deny" tone="danger" disabled={busy} onPress={() => void resolve({ kind: "deny" })} />
-          </View>
+          {live && (
+            <View style={ui.stack}>
+              <Button label="Approve Once" tone="primary" disabled={busy} onPress={() => void resolve({ kind: "approve_once" })} />
+              <Button label="Create Allowance" disabled={busy || /[*?{}]/.test(decision.actionTarget + decision.actionTool)}
+                onPress={() => void resolve({ kind: "approve_allowance", allowance: { toolPattern: decision.actionTool, targetPattern: decision.actionTarget, requesterMatch: { requesterType: decision.requesterType } } })} />
+              <Button label="Deny" tone="danger" disabled={busy} onPress={() => void resolve({ kind: "deny" })} />
+            </View>
+          )}
         </Panel>
       )}
       {proposal && (
@@ -99,17 +106,15 @@ export default function Inbox() {
           <Text style={ui.body}>{proposal.title}</Text>
           <Text style={ui.muted}>{proposal.rationale}</Text>
           <Text style={ui.mono}>{proposal.proposedRule}</Text>
-          <View style={ui.actions}>
-            <Button label="Approve boundary" tone="primary" disabled={busy} onPress={() => void resolveProposal(true)} />
-            <Button label="Dismiss" disabled={busy} onPress={() => void resolveProposal(false)} />
-          </View>
+          {live && (
+            <View style={ui.actions}>
+              <Button label="Approve boundary" tone="primary" disabled={busy} onPress={() => void resolveProposal(true)} />
+              <Button label="Dismiss" disabled={busy} onPress={() => void resolveProposal(false)} />
+            </View>
+          )}
         </Panel>
       )}
-      {!decision && !proposal && (
-        <Panel title={live && !ready ? "Loading decisions…" : "You're caught up"}>
-          {(!live || ready) && <Text style={ui.muted}>Pending decisions and boundary proposals will appear here.</Text>}
-        </Panel>
-      )}
+      {!decision && !proposal && (!live || ready || !feedback?.error) && <Panel title={emptyTitle} />}
       <Feedback {...feedback} />
     </Screen>
   );
