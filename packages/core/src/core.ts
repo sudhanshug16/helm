@@ -1,0 +1,695 @@
+import {
+  newId,
+  PROTOCOL_VERSION,
+  type AgentRole,
+  type AgentRun,
+  type AgentRunStatus,
+  type Allowance,
+  type Breadcrumb,
+  type DecisionRequest,
+  type DecisionResolution,
+  type DecisionStatus,
+  type EventRoutingRule,
+  type HelmStreamEvent,
+  type InboundEvent,
+  type OpLogEntry,
+  type PodId,
+  type PodNode,
+  type PodStatus,
+  type QuietTimeConfig,
+  type Task,
+  type TaskCreateInput,
+  type TaskPRInfo,
+  type TaskStatus,
+  type TaskThreadMessage,
+  type TaskUpdateInput,
+  type Thread,
+  type ThreadMessage,
+} from "@helm/protocol";
+import { HelmDatabase } from "./db/database";
+import { HashEmbedder, type Embedder } from "./memory/embedder";
+import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
+import { OpLogEngine, type ApplyResult, type SyncCursor } from "./oplog/sync";
+import {
+  DecisionInbox,
+  PolicyEngine,
+  type CreateAllowanceInput,
+  type NextDecision,
+  type PRRiskClassification,
+  type RequestDecisionInput,
+  type ToolCallEvaluation,
+  type ToolCallInput,
+} from "./policy/policy-engine";
+import type { CoreContext } from "./repositories/context";
+import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
+import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
+import { RoleRepository } from "./repositories/roles";
+import { RunRepository, type ModelPricing, type RunStats, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
+import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
+import {
+  TaskRepository,
+  type AddBreadcrumbInput,
+  type MoveStatusResult,
+  type TaskListQuery,
+  type TaskListResult,
+  type TaskMeta,
+} from "./repositories/tasks";
+import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
+import { systemClock, type Clock } from "./util/clock";
+import { HelmError } from "./util/errors";
+
+export const HELM_CORE_VERSION = "0.1.0";
+
+export interface HelmCoreOptions {
+  /** SQLite file path; default `":memory:"`. */
+  path?: string;
+  /** Pod identity for a new database. Must match the stored identity of an existing one. */
+  podId?: PodId;
+  /** Seed the five default role packs into a brand-new database (default true). Joining mesh pods pass false and sync instead. */
+  seedDefaults?: boolean;
+  /** Embedding provider; default is the deterministic offline `HashEmbedder`. */
+  embedder?: Embedder;
+  memory?: MemoryEngineOptions;
+  /** Injectable clock (tests, simulations). */
+  clock?: Clock;
+  /** USD prices per million tokens, keyed by model id, for run cost estimates. */
+  modelPricing?: Record<string, ModelPricing>;
+  /** Record task / thread messages and routed events as memory episodes (default true). */
+  autoEpisodes?: boolean;
+  /** Pods without a heartbeat for this long are reported offline (default 60s). */
+  podOfflineAfterMs?: number;
+}
+
+const POD_ID_META = "pod_id";
+const SEEDED_META = "seeded_default_roles";
+
+/**
+ * Helm's embedded core: one SQLite file holding the work graph, agent roles
+ * and runs, the decision inbox, three-tier memory, and the replicated op log.
+ * Every capability the UI has is a method here; `createRpcHandlers` maps the
+ * protocol's `RpcMethods` onto it.
+ */
+export class HelmCore {
+  readonly db: HelmDatabase;
+  readonly podId: PodId;
+  readonly clock: Clock;
+  readonly oplog: OpLogEngine;
+  readonly settings: SettingsRepository;
+  readonly roles: RoleRepository;
+  readonly threads: ThreadRepository;
+  readonly tasks: TaskRepository;
+  readonly runs: RunRepository;
+  readonly events: EventRepository;
+  readonly mesh: MeshRepository;
+  readonly memory: MemoryEngine;
+  readonly policy: PolicyEngine;
+  readonly decisions: DecisionInbox;
+
+  private readonly startedAt: number;
+  private readonly autoEpisodes: boolean;
+  private readonly listeners = new Set<(e: HelmStreamEvent) => void>();
+
+  constructor(opts: HelmCoreOptions = {}) {
+    this.clock = opts.clock ?? systemClock;
+    this.startedAt = this.clock().getTime();
+    this.autoEpisodes = opts.autoEpisodes ?? true;
+    this.db = new HelmDatabase({ path: opts.path });
+
+    const stored = getLocalMeta({ db: this.db }, POD_ID_META) as PodId | undefined;
+    if (stored && opts.podId && stored !== opts.podId) {
+      throw new HelmError("conflict", `database belongs to ${stored}, not ${opts.podId}`);
+    }
+    this.podId = stored ?? opts.podId ?? newId("pod");
+    if (!stored) {
+      setLocalMeta({ db: this.db }, POD_ID_META, this.podId);
+      this.db.run(
+        "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('local.pod_identity', ?, ?)",
+        JSON.stringify({ podId: this.podId, createdAt: this.clock().toISOString() }),
+        this.clock().toISOString(),
+      );
+    }
+
+    this.oplog = new OpLogEngine(this.db, this.podId, this.clock);
+    const ctx: CoreContext = { db: this.db, oplog: this.oplog, clock: this.clock, podId: this.podId };
+    this.settings = new SettingsRepository(ctx);
+    this.roles = new RoleRepository(ctx);
+    this.threads = new ThreadRepository(ctx, this.roles);
+    this.tasks = new TaskRepository(ctx, this.threads);
+    this.runs = new RunRepository(ctx, this.roles, opts.modelPricing);
+    this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
+    this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory);
+    this.policy = new PolicyEngine(this.db, this.oplog, this.clock, (id) => this.roles.get(id));
+    this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
+    this.events = new EventRepository(ctx, {
+      createTaskForEvent: (event, rule) => this.createTaskForEvent(event, rule),
+      recordEpisode: (event) => {
+        if (!this.autoEpisodes) return;
+        this.memory.recordEpisode({
+          kind: "event",
+          content: `[${event.source}${event.channelOrRepo ? ` ${event.channelOrRepo}` : ""}] ${event.actorName}: ${event.summary}`.trim(),
+          actor: event.actorName || event.actorId,
+          roleId: event.routedRoleId,
+          metadata: { eventId: event.id, source: event.source, dedupeKey: event.dedupeKey },
+          occurredAt: event.receivedAt,
+        });
+      },
+    });
+    this.memory.setProposalHooks({
+      createAllowance: (spec, grantedBy) => this.policy.createAllowance({ ...spec, grantedBy }),
+      addPolicyRule: (roleId, rule) => void this.roles.addPolicyRule(roleId, rule),
+      upsertRoutingRule: (rule) => this.events.upsertRule({ rule }).rule,
+    });
+
+    if (opts.seedDefaults !== false && !getLocalMeta(ctx, SEEDED_META)) {
+      if (this.roles.list({ includeDeleted: true }).length === 0 && this.oplog.count() === 0) this.roles.seedDefaults();
+      setLocalMeta(ctx, SEEDED_META, this.clock().toISOString());
+    }
+  }
+
+  /** Open (or create) a database file. */
+  static open(path: string, opts: Omit<HelmCoreOptions, "path"> = {}): HelmCore {
+    return new HelmCore({ ...opts, path });
+  }
+
+  close(): void {
+    this.listeners.clear();
+    this.db.close();
+  }
+
+  /* ======================================================================== */
+  /* Stream                                                                   */
+  /* ======================================================================== */
+
+  /** Subscribe to `HelmStreamEvent`s produced by local operations. Returns an unsubscribe fn. */
+  subscribe(fn: (e: HelmStreamEvent) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(e: HelmStreamEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(e);
+      } catch {
+        // listener errors never affect core operations
+      }
+    }
+  }
+
+  health(): { ok: boolean; podId: PodId; version: string; protocolVersion: number; uptimeSec: number } {
+    return {
+      ok: true,
+      podId: this.podId,
+      version: HELM_CORE_VERSION,
+      protocolVersion: PROTOCOL_VERSION,
+      uptimeSec: Math.max(0, (this.clock().getTime() - this.startedAt) / 1000),
+    };
+  }
+
+  /* ======================================================================== */
+  /* Tasks                                                                    */
+  /* ======================================================================== */
+
+  createTask(input: TaskCreateInput, opts: { actor?: string; source?: string; sourceRef?: string; reporter?: string } = {}): Task {
+    const task = this.tasks.create(input, opts);
+    this.emit({ type: "task.created", task });
+    return task;
+  }
+
+  /** `tasks.get` by id, `{ id }`, `{ key }`, or a `T-N` string. */
+  getTask(ref: string | { id: string } | { key: string }): { task: Task; breadcrumbs: Breadcrumb[] } {
+    if (typeof ref === "string") return this.tasks.getWithTimeline({ id: this.tasks.require(ref).id });
+    return this.tasks.getWithTimeline(ref);
+  }
+
+  listTasks(q: TaskListQuery = {}): TaskListResult {
+    return this.tasks.list(q);
+  }
+
+  getTaskCounts(): Record<TaskStatus, number> {
+    return this.tasks.counts();
+  }
+
+  getTaskMeta(idOrKey: string): TaskMeta {
+    return this.tasks.meta(idOrKey);
+  }
+
+  updateTask(idOrKey: string, patch: TaskUpdateInput, actor = "owner"): Task {
+    const before = this.tasks.require(idOrKey);
+    const task = this.tasks.update(before.id, patch, actor);
+    this.emit({ type: "task.updated", task, changed: Object.keys(patch) });
+    return task;
+  }
+
+  /** Validated transition + breadcrumb; shipping / archiving auto-archives linked side chats. */
+  moveTaskStatus(idOrKey: string, to: TaskStatus, actor = "owner", note?: string): MoveStatusResult {
+    const result = this.tasks.moveStatus(this.tasks.require(idOrKey).id, to, actor, note);
+    this.emit({ type: "task.updated", task: result.task, changed: ["status"] });
+    if (result.breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb: result.breadcrumb });
+    for (const id of result.archivedThreadIds) {
+      const thread = this.threads.get(id);
+      if (thread) this.emit({ type: "thread.updated", thread });
+    }
+    return result;
+  }
+
+  addBreadcrumb(input: AddBreadcrumbInput): Breadcrumb {
+    const b = this.tasks.addBreadcrumb({ ...input, taskId: this.tasks.require(input.taskId).id });
+    this.emit({ type: "breadcrumb.added", breadcrumb: b });
+    return b;
+  }
+
+  commentOnTask(idOrKey: string, text: string, actor = "owner"): { breadcrumb: Breadcrumb } {
+    const r = this.tasks.comment(idOrKey, text, actor);
+    this.emit({ type: "breadcrumb.added", breadcrumb: r.breadcrumb });
+    return r;
+  }
+
+  postTaskMessage(idOrKey: string, input: PostTaskMessageInput): TaskThreadMessage {
+    const m = this.tasks.postMessage(idOrKey, input);
+    this.afterTaskMessage(m);
+    return m;
+  }
+
+  postTaskResult(idOrKey: string, input: Omit<PostTaskMessageInput, "kind">): TaskThreadMessage {
+    const m = this.tasks.postResult(idOrKey, input);
+    this.afterTaskMessage(m);
+    return m;
+  }
+
+  private afterTaskMessage(m: TaskThreadMessage): void {
+    if (this.autoEpisodes) {
+      this.memory.recordEpisode({
+        kind: "message",
+        content: m.content,
+        actor: m.authorName || m.authorId,
+        taskId: m.taskId,
+        threadId: m.threadId,
+        metadata: { messageId: m.id, authorType: m.authorType },
+        occurredAt: m.createdAt,
+      });
+    }
+    const message = this.threads.getMessage(m.id);
+    if (message) this.emit({ type: "message.created", message });
+  }
+
+  listTaskMessages(idOrKey: string): TaskThreadMessage[] {
+    return this.tasks.listMessages(idOrKey);
+  }
+
+  markTaskRead(idOrKey: string): Task {
+    return this.tasks.markRead(idOrKey);
+  }
+
+  searchTasks(query: string, limit?: number): Task[] {
+    return this.tasks.search(query, limit);
+  }
+
+  /* ======================================================================== */
+  /* Threads & side chats                                                     */
+  /* ======================================================================== */
+
+  createThread(input: CreateThreadInput): Thread {
+    const thread = this.threads.create(input);
+    this.emit({ type: "thread.created", thread });
+    return thread;
+  }
+
+  getThread(id: string): Thread | undefined {
+    return this.threads.get(id);
+  }
+
+  listThreads(q: Parameters<ThreadRepository["list"]>[0] = {}): { items: Thread[]; nextCursor?: string } {
+    return this.threads.list(q);
+  }
+
+  listThreadMessages(threadId: string, q: Parameters<ThreadRepository["listMessages"]>[1] = {}) {
+    return this.threads.listMessages(threadId, q);
+  }
+
+  replyToThread(threadId: string, input: PostMessageInput): ThreadMessage {
+    const thread = this.threads.require(threadId);
+    const message = this.threads.reply(threadId, input);
+    if (this.autoEpisodes) {
+      this.memory.recordEpisode({
+        kind: "message",
+        content: message.content,
+        actor: message.authorName || message.authorId,
+        roleId: thread.roleId,
+        taskId: thread.taskId,
+        threadId,
+        metadata: { messageId: message.id, authorType: message.authorType },
+        occurredAt: message.createdAt,
+      });
+    }
+    this.emit({ type: "message.created", message });
+    return message;
+  }
+
+  /**
+   * `threads.send`: post a message and, when `wake`, queue a run of the
+   * thread's role (execution belongs to the daemon's agent runtime).
+   */
+  sendToThread(
+    threadId: string,
+    input: PostMessageInput & { wake?: boolean },
+  ): { message: ThreadMessage; runId?: AgentRun["id"] } {
+    const message = this.replyToThread(threadId, input);
+    if (input.wake === false) return { message };
+    const thread = this.threads.require(threadId);
+    const run = this.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId });
+    return { message, runId: run.id };
+  }
+
+  /** Fork a thread at a message into a new side chat carrying the history up to that point. */
+  branchThread(threadId: string, branchFromMessageId: string, opts: { title?: string; roleId?: string } = {}): Thread {
+    const thread = this.threads.branch(threadId, branchFromMessageId, opts);
+    this.emit({ type: "thread.created", thread });
+    return thread;
+  }
+
+  markThreadRead(threadId: string): void {
+    this.threads.markRead(threadId);
+  }
+
+  archiveThread(threadId: string): Thread {
+    const thread = this.threads.archive(threadId);
+    this.emit({ type: "thread.updated", thread });
+    return thread;
+  }
+
+  autoArchiveThreadsForTask(idOrKey: string): Thread["id"][] {
+    return this.threads.autoArchiveForTask(this.tasks.require(idOrKey).id);
+  }
+
+  ensureRoleMainThread(roleId: string): Thread {
+    return this.threads.ensureRoleMainThread(roleId);
+  }
+
+  /* ======================================================================== */
+  /* Agents & runs                                                            */
+  /* ======================================================================== */
+
+  listRoles(): AgentRole[] {
+    return this.roles.list();
+  }
+
+  getRole(idOrSlug: string): AgentRole | undefined {
+    return this.roles.get(idOrSlug) ?? this.roles.getBySlug(idOrSlug);
+  }
+
+  upsertRole(input: { id?: string; role: unknown }): { role: AgentRole } {
+    return this.roles.upsert(input);
+  }
+
+  deleteRole(id: string): void {
+    this.roles.delete(id);
+  }
+
+  startRun(input: StartRunInput): AgentRun {
+    return this.db.tx(() => {
+      const run = this.runs.start(input);
+      if (run.taskId) {
+        this.addBreadcrumb({
+          taskId: run.taskId,
+          kind: "agent_run_started",
+          label: `Run ${run.id} started (${run.model})`,
+          actorId: run.agentId,
+          payload: { runId: run.id },
+        });
+      }
+      this.emit({ type: "run.started", run });
+      return run;
+    });
+  }
+
+  updateRunTokens(runId: string, delta: TokenUsageDelta): AgentRun {
+    const run = this.runs.updateTokens(runId, delta);
+    this.emit({ type: "run.updated", run });
+    return run;
+  }
+
+  updateRunStatus(runId: string, status: AgentRunStatus, extra: { summary?: string; error?: string } = {}): AgentRun {
+    return this.db.tx(() => {
+      const run = this.runs.updateStatus(runId, status, extra);
+      const terminal = run.finishedAt !== undefined;
+      if (terminal && run.taskId) {
+        this.addBreadcrumb({
+          taskId: run.taskId,
+          kind: "agent_run_finished",
+          label: `Run ${run.id} ${run.status}${run.summary ? `: ${run.summary}` : ""}`,
+          actorId: run.agentId,
+          payload: { runId: run.id, status: run.status, costUsd: run.estimatedCostUsd },
+        });
+      }
+      this.emit({ type: terminal ? "run.finished" : "run.updated", run });
+      return run;
+    });
+  }
+
+  cancelRun(runId: string): AgentRun {
+    return this.updateRunStatus(runId, "cancelled");
+  }
+
+  listRuns(q: Parameters<RunRepository["list"]>[0] = {}) {
+    return this.runs.list(q);
+  }
+
+  listActiveRuns(): AgentRun[] {
+    return this.runs.listActive();
+  }
+
+  getRunStats(q: { since?: string; until?: string } = {}): RunStats {
+    return this.runs.stats(q);
+  }
+
+  /* ======================================================================== */
+  /* Policy, decisions & allowances                                           */
+  /* ======================================================================== */
+
+  classifyPRRisk(files: readonly string[], prInfo?: Partial<TaskPRInfo>): PRRiskClassification {
+    return this.policy.classifyPRRisk(files, prInfo);
+  }
+
+  evaluateToolCall(input: ToolCallInput): ToolCallEvaluation {
+    return this.policy.evaluateToolCall(input);
+  }
+
+  /** Open a decision; links it to the task (breadcrumb + attention flag) when `taskId` is set. */
+  requestDecision(input: RequestDecisionInput): { decision: DecisionRequest; created: boolean } {
+    return this.db.tx(() => {
+      const r = this.decisions.requestDecision(input);
+      if (r.created && r.decision.taskId) {
+        this.addBreadcrumb({
+          taskId: r.decision.taskId,
+          kind: "decision_requested",
+          label: r.decision.summary,
+          actorId: r.decision.roleId,
+          payload: { decisionId: r.decision.id, tool: r.decision.actionTool, riskClass: r.decision.riskClass },
+        });
+        this.oplog.commit("tasks", r.decision.taskId, "patch", { needs_attention: 1 });
+      }
+      if (r.created) this.emit({ type: "decision.requested", decision: r.decision });
+      return r;
+    });
+  }
+
+  getNextOwnerDecision(opts: { respectQuietTime?: boolean } = {}): NextDecision {
+    return this.decisions.getNextOwnerDecision(opts);
+  }
+
+  listDecisions(q: { status?: DecisionStatus[]; taskId?: string; limit?: number; cursor?: string } = {}) {
+    return this.decisions.listDecisions(q);
+  }
+
+  resolveDecision(
+    id: string,
+    resolution: DecisionResolution,
+    resolvedBy = "owner",
+  ): { decision: DecisionRequest; allowance?: Allowance } {
+    return this.db.tx(() => {
+      const r = this.decisions.resolveDecision(id, resolution, resolvedBy);
+      if (r.decision.taskId) {
+        this.addBreadcrumb({
+          taskId: r.decision.taskId,
+          kind: "decision_resolved",
+          label: `${r.decision.summary} → ${r.decision.status}`,
+          actorId: resolvedBy,
+          payload: { decisionId: r.decision.id, status: r.decision.status, allowanceId: r.allowance?.id ?? null },
+        });
+      }
+      this.emit({ type: "decision.resolved", decision: r.decision });
+      if (r.allowance) this.emit({ type: "allowance.changed", allowance: r.allowance });
+      return r;
+    });
+  }
+
+  createAllowance(input: CreateAllowanceInput): Allowance {
+    const a = this.policy.createAllowance(input);
+    this.emit({ type: "allowance.changed", allowance: a });
+    return a;
+  }
+
+  listAllowances(q: { roleId?: string; includeRevoked?: boolean; limit?: number; cursor?: string } = {}) {
+    return this.policy.listAllowances(q);
+  }
+
+  revokeAllowance(id: string): { allowance: Allowance } {
+    const r = this.policy.revokeAllowance(id);
+    this.emit({ type: "allowance.changed", allowance: r.allowance });
+    return r;
+  }
+
+  getQuietTime(): QuietTimeConfig {
+    return this.policy.getQuietTime();
+  }
+
+  setQuietTime(config: unknown): QuietTimeConfig {
+    const c = this.policy.setQuietTime(config);
+    this.emit({ type: "quiet_time.changed", config: c });
+    return c;
+  }
+
+  shouldNotify(input: { kind?: string; urgent?: boolean; at?: Date } = {}): { notify: boolean; reason: string } {
+    return this.policy.shouldNotify(input);
+  }
+
+  /* ======================================================================== */
+  /* Events & connectors                                                      */
+  /* ======================================================================== */
+
+  ingestEvent(input: IngestEventInput): IngestEventResult {
+    const r = this.events.ingest(input);
+    if (!r.duplicate) {
+      this.emit({ type: "event.received", event: r.event });
+      if (r.task) this.emit({ type: "task.created", task: r.task });
+    }
+    return r;
+  }
+
+  private createTaskForEvent(event: InboundEvent, rule: EventRoutingRule): Task {
+    const role = this.roles.get(rule.targetRoleId);
+    const title = (event.summary || `${event.source} event from ${event.actorName || event.actorId}`).slice(0, 300);
+    const description = [
+      `From ${event.actorName || event.actorId}${event.isOwner ? " (owner)" : ""} via ${event.source}`,
+      event.channelOrRepo ? `in ${event.channelOrRepo}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const task = this.tasks.create(
+      {
+        title,
+        description,
+        domain: role?.defaultDomain ?? "hybrid",
+        ownerRoleId: rule.targetRoleId,
+      },
+      {
+        actor: "system",
+        source: event.source,
+        sourceRef: `event:${event.id}`,
+        reporter: event.actorName || event.actorId,
+      },
+    );
+    this.tasks.addBreadcrumb({
+      taskId: task.id,
+      kind: "event_linked",
+      label: `Linked ${event.source} event ${event.dedupeKey} via rule "${rule.name}"`,
+      actorId: "system",
+      payload: { eventId: event.id, ruleId: rule.id },
+    });
+    return this.tasks.get(task.id) as Task;
+  }
+
+  listEvents(q: Parameters<EventRepository["list"]>[0] = {}) {
+    return this.events.list(q);
+  }
+
+  listRoutingRules(): { rules: EventRoutingRule[] } {
+    return this.events.listRules();
+  }
+
+  upsertRoutingRule(input: Parameters<EventRepository["upsertRule"]>[0]): { rule: EventRoutingRule } {
+    return this.events.upsertRule(input);
+  }
+
+  deleteRoutingRule(id: string): void {
+    this.events.deleteRule(id);
+  }
+
+  listConnectors() {
+    return this.events.listConnectors();
+  }
+
+  upsertConnector(input: Parameters<EventRepository["upsertConnector"]>[0]) {
+    return this.events.upsertConnector(input);
+  }
+
+  setConnectorStatus(id: string, status: Parameters<EventRepository["setConnectorStatus"]>[1], message?: string) {
+    const c = this.events.setConnectorStatus(id, status, message);
+    this.emit({ type: "connector.status", connectorId: c.id, status: c.status });
+    return c;
+  }
+
+  deleteConnector(id: string): void {
+    this.events.deleteConnector(id);
+  }
+
+  /* ======================================================================== */
+  /* Pods & leases                                                            */
+  /* ======================================================================== */
+
+  registerPod(input: RegisterPodInput): PodNode {
+    const pod = this.mesh.registerPod(input);
+    this.emit({ type: "pod.status", podId: pod.id, status: pod.status });
+    return pod;
+  }
+
+  heartbeat(podId: string, status?: PodStatus): PodNode {
+    return this.mesh.heartbeat(podId, status);
+  }
+
+  listPods(): { pods: PodNode[] } {
+    return this.mesh.listPods();
+  }
+
+  acquireLease(resourceKey: string, podId: string, ttlMs: number): LeaseResult {
+    return this.mesh.acquireLease(resourceKey, podId, ttlMs);
+  }
+
+  renewLease(resourceKey: string, podId: string, fenceToken: number, ttlMs: number): LeaseResult {
+    return this.mesh.renewLease(resourceKey, podId, fenceToken, ttlMs);
+  }
+
+  releaseLease(resourceKey: string, podId: string, fenceToken: number): LeaseResult {
+    return this.mesh.releaseLease(resourceKey, podId, fenceToken);
+  }
+
+  getLease(resourceKey: string): Lease | undefined {
+    return this.mesh.getLease(resourceKey);
+  }
+
+  checkFence(resourceKey: string, fenceToken: number): boolean {
+    return this.mesh.checkFence(resourceKey, fenceToken);
+  }
+
+  /* ======================================================================== */
+  /* Sync                                                                     */
+  /* ======================================================================== */
+
+  getSyncCursor(): SyncCursor {
+    return this.oplog.getCursor();
+  }
+
+  exportOpsSince(cursor: SyncCursor = {}, limit?: number): OpLogEntry[] {
+    return this.oplog.exportOpsSince(cursor, limit);
+  }
+
+  applyRemoteOps(ops: readonly unknown[]): ApplyResult {
+    return this.oplog.applyRemoteOps(ops);
+  }
+
+  /** One round of pull-based sync from `peer` (in-process helper; daemons do the same over HTTP). */
+  pullFrom(peer: Pick<HelmCore, "exportOpsSince">): ApplyResult {
+    return this.applyRemoteOps(peer.exportOpsSince(this.getSyncCursor()));
+  }
+}

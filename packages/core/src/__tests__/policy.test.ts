@@ -1,0 +1,260 @@
+import { describe, expect, test } from "bun:test";
+import type { AgentRole, TaskPRInfo } from "@helm/protocol";
+import { HelmCore } from "../core";
+import { classifyPRRisk } from "../policy/policy-engine";
+import { testClock } from "./helpers";
+
+const READY_PR: TaskPRInfo = {
+  repo: "acme/api",
+  number: 42,
+  url: "https://github.com/acme/api/pull/42",
+  headSha: "abc1234def",
+  ciStatus: "passed",
+  codexReviewSha: "abc1234def",
+  codexClean: true,
+  hasUxChanges: false,
+  screenshotsAttached: false,
+  deployStatus: "none",
+};
+
+function role(core: HelmCore, slug: string): AgentRole {
+  const r = core.getRole(slug);
+  if (!r) throw new Error(`missing role ${slug}`);
+  return r;
+}
+
+describe("classifyPRRisk", () => {
+  test.each([
+    [["src/auth/session.ts"], "payments_auth_secrets"],
+    [["apps/api/billing/invoice.ts"], "payments_auth_secrets"],
+    [["lib/stripe-webhook.ts"], "payments_auth_secrets"],
+    [[".env.production"], "payments_auth_secrets"],
+    [["db/migrations/0042_add_users.sql"], "payments_auth_secrets"],
+    [["config/secrets.yaml"], "payments_auth_secrets"],
+    [["src/components/Button.tsx"], "ux_change"],
+    [["app/screens/Home.jsx"], "ux_change"],
+    [["styles/theme.css"], "ux_change"],
+    [["emails/welcome.mjml.hbs"], "ux_change"],
+    [["src/sms/templates.ts"], "ux_change"],
+    [["src/server/queue.ts", "README.md"], "code_merge"],
+    [["src/components/PricingTable.tsx", "src/payments/charge.ts"], "payments_auth_secrets"],
+  ] as const)("%p → %s", (files, expected) => {
+    expect(classifyPRRisk(files).riskClass).toBe(expected);
+  });
+
+  test("hasUxChanges forces at least ux_change", () => {
+    expect(classifyPRRisk(["src/server/api.ts"], { hasUxChanges: true }).riskClass).toBe("ux_change");
+  });
+});
+
+describe("evaluateToolCall", () => {
+  test("tool allowlist and role rules (first match wins)", () => {
+    const core = new HelmCore();
+    const builder = role(core, "builder");
+    const orchestrator = role(core, "orchestrator");
+    const base = { requesterType: "owner" as const, requesterId: "owner" };
+
+    expect(core.evaluateToolCall({ ...base, roleId: builder.id, tool: "calendar.create_event" }).verdict).toBe("deny");
+    expect(core.evaluateToolCall({ ...base, roleId: builder.id, tool: "github.read_file", riskClass: "read" }).verdict).toBe("allow");
+    const pushMain = core.evaluateToolCall({ ...base, roleId: builder.id, tool: "github.push", target: "acme/api:main", riskClass: "low_write" });
+    expect(pushMain).toMatchObject({ verdict: "deny", matchedRuleId: "build-protected-push" });
+    const pushBranch = core.evaluateToolCall({ ...base, roleId: builder.id, tool: "github.push", target: "acme/api:feat/x", riskClass: "low_write" });
+    expect(pushBranch).toMatchObject({ verdict: "allow", matchedRuleId: "build-branches" });
+    expect(core.evaluateToolCall({ ...base, roleId: orchestrator.id, tool: "helm.tasks.create" }).verdict).toBe("allow");
+    expect(core.evaluateToolCall({ ...base, roleId: "agt_nope", tool: "helm.x" }).verdict).toBe("deny");
+    core.close();
+  });
+
+  test("merges require isPRReadyToShip, then owner approval; PR file risk drives the class", () => {
+    const core = new HelmCore();
+    const builder = role(core, "builder");
+    const merge = { roleId: builder.id, requesterType: "agent" as const, requesterId: "builder", tool: "github.merge_pr", target: "acme/api#42" };
+
+    expect(core.evaluateToolCall({ ...merge }).reason).toContain("requires PR info");
+    const red = core.evaluateToolCall({ ...merge, pr: { ...READY_PR, ciStatus: "failed" } });
+    expect(red.verdict).toBe("deny");
+    expect(red.reason).toContain("CI is failed");
+    const staleReview = core.evaluateToolCall({ ...merge, pr: { ...READY_PR, headSha: "fffffff0000" } });
+    expect(staleReview.reason).toContain("head SHA");
+    const uxNoShots = core.evaluateToolCall({ ...merge, pr: { ...READY_PR, hasUxChanges: true } });
+    expect(uxNoShots.reason).toContain("screenshots");
+
+    const ready = core.evaluateToolCall({ ...merge, pr: READY_PR, files: ["src/server/queue.ts"] });
+    expect(ready).toMatchObject({ verdict: "needs_approval", riskClass: "code_merge", matchedRuleId: "build-merge" });
+
+    const secrets = core.evaluateToolCall({ ...merge, tool: "github.update_pr", pr: READY_PR, files: ["src/auth/login.ts"] });
+    expect(secrets).toMatchObject({ verdict: "deny", riskClass: "payments_auth_secrets" });
+    core.close();
+  });
+
+  test("one-time approvals bind to the exact action digest and are consumed once", () => {
+    const core = new HelmCore();
+    const builder = role(core, "builder");
+    const action = { roleId: builder.id, requesterType: "agent" as const, requesterId: "builder", tool: "github.merge_pr", target: "acme/api#42", pr: READY_PR };
+    expect(core.evaluateToolCall(action).verdict).toBe("needs_approval");
+
+    const { decision } = core.requestDecision({
+      roleId: builder.id,
+      requesterType: "agent",
+      requesterName: "Builder",
+      actionTool: action.tool,
+      actionTarget: action.target,
+      riskClass: "code_merge",
+      summary: "Merge acme/api#42",
+    });
+    core.resolveDecision(decision.id, { kind: "approve_once" });
+
+    const other = core.evaluateToolCall({ ...action, target: "acme/api#43" });
+    expect(other.verdict).toBe("needs_approval");
+    const granted = core.evaluateToolCall(action);
+    expect(granted).toMatchObject({ verdict: "allow", decisionId: decision.id });
+    expect(core.evaluateToolCall(action).verdict).toBe("needs_approval");
+    core.close();
+  });
+
+  test("allowances: daily budget enforced atomically, resets at UTC midnight, revocable, never override deny", () => {
+    const t = testClock("2026-12-07T10:00:00.000Z");
+    const core = new HelmCore({ clock: t.clock });
+    const support = role(core, "support");
+    const reply = {
+      roleId: support.id,
+      requesterType: "team_member" as const,
+      requesterId: "U123",
+      tool: "slack.post_message",
+      target: "#help",
+      riskClass: "external_comms" as const,
+    };
+    expect(core.evaluateToolCall(reply).verdict).toBe("needs_approval");
+
+    const { decision } = core.requestDecision({
+      roleId: support.id,
+      requesterType: "team_member",
+      requesterName: "U123",
+      actionTool: reply.tool,
+      actionTarget: reply.target,
+      riskClass: "external_comms",
+      summary: "Reply in #help",
+    });
+    const { allowance } = core.resolveDecision(decision.id, {
+      kind: "approve_allowance",
+      allowance: { maxUsesPerDay: 2, requesterMatch: { requesterType: "team_member", requesterPattern: "U*" } },
+    });
+    expect(allowance).toBeDefined();
+    expect(core.decisions.getDecision(decision.id)?.status).toBe("approved_allowance");
+
+    // Dry-run evaluation doesn't consume budget.
+    expect(core.evaluateToolCall({ ...reply, consume: false }).allowanceId).toBe(allowance?.id);
+    expect(core.evaluateToolCall(reply)).toMatchObject({ verdict: "allow", allowanceId: allowance?.id });
+    expect(core.evaluateToolCall(reply).verdict).toBe("allow");
+    expect(core.evaluateToolCall(reply).verdict).toBe("needs_approval"); // budget exhausted
+    expect(core.policy.getAllowance(allowance?.id as string)?.usesToday).toBe(2);
+
+    // Other channels / requesters aren't covered.
+    expect(core.evaluateToolCall({ ...reply, target: "#general" }).verdict).toBe("needs_approval");
+
+    t.set("2026-12-08T00:00:01.000Z");
+    expect(core.policy.getAllowance(allowance?.id as string)?.usesToday).toBe(0);
+    expect(core.evaluateToolCall(reply).verdict).toBe("allow");
+
+    core.revokeAllowance(allowance?.id as string);
+    expect(core.evaluateToolCall(reply).verdict).toBe("needs_approval");
+    expect(core.listAllowances().items).toHaveLength(0);
+    expect(core.listAllowances({ includeRevoked: true }).items).toHaveLength(1);
+
+    // An allowance can't unlock a denied risk class.
+    core.createAllowance({ grantedBy: "owner", roleId: support.id, toolPattern: "**" });
+    expect(core.evaluateToolCall({ ...reply, tool: "slack.refund", riskClass: "payments_auth_secrets" }).verdict).toBe("deny");
+    core.close();
+  });
+
+  test("quiet time defers owner notifications; urgent bypasses unless muted", () => {
+    const t = testClock("2026-12-07T23:30:00.000Z");
+    const core = new HelmCore({ clock: t.clock });
+    const orchestrator = role(core, "orchestrator");
+    core.setQuietTime({ enabled: true, timezone: "UTC", startHour: 22, endHour: 8, mutedEventKinds: ["run.finished"] });
+
+    const ping = {
+      roleId: orchestrator.id,
+      requesterType: "agent" as const,
+      requesterId: "orchestrator",
+      tool: "helm.notify_owner",
+      riskClass: "low_write" as const,
+    };
+    const held = core.evaluateToolCall({ ...ping, notification: { kind: "task.updated" } });
+    expect(held).toMatchObject({ verdict: "deny", deferred: true });
+    expect(core.evaluateToolCall({ ...ping, notification: { kind: "task.updated", urgent: true } }).verdict).toBe("allow");
+    expect(core.shouldNotify({ kind: "run.finished", urgent: true }).notify).toBe(false);
+
+    t.set("2026-12-08T09:00:00.000Z");
+    expect(core.evaluateToolCall({ ...ping, notification: { kind: "task.updated" } }).verdict).toBe("allow");
+    core.close();
+  });
+});
+
+describe("decision inbox", () => {
+  test("one at a time: urgent first, then FIFO; dedupes identical pending requests; quiet time holds non-urgent", () => {
+    const t = testClock("2026-12-07T12:00:00.000Z");
+    const core = new HelmCore({ clock: t.clock });
+    const builder = role(core, "builder");
+    const task = core.createTask({ title: "Ship it" });
+    const ask = (summary: string, urgentBypass = false) => {
+      t.advance(1_000);
+      return core.requestDecision({
+        roleId: builder.id,
+        requesterType: "agent",
+        requesterName: "Builder",
+        actionTool: "github.merge_pr",
+        actionTarget: summary,
+        summary,
+        urgentBypass,
+        taskId: task.id,
+      }).decision;
+    };
+    const first = ask("first");
+    const second = ask("second");
+    const urgent = ask("urgent", true);
+    expect(core.requestDecision({ roleId: builder.id, requesterType: "agent", requesterName: "Builder", actionTool: "github.merge_pr", actionTarget: "first", summary: "dup" }).created).toBe(false);
+
+    expect(core.getNextOwnerDecision()).toMatchObject({ decision: { id: urgent.id }, pendingCount: 3 });
+    core.resolveDecision(urgent.id, { kind: "deny", note: "not now" });
+    expect(core.getNextOwnerDecision().decision?.id).toBe(first.id);
+    core.resolveDecision(first.id, { kind: "approve_once" });
+    expect(core.getNextOwnerDecision().decision?.id).toBe(second.id);
+    expect(() => core.resolveDecision(first.id, { kind: "deny" })).toThrow();
+
+    // Breadcrumbs + attention flag on the linked task.
+    const kinds = core.getTask(task.id).breadcrumbs.map((b) => b.kind);
+    expect(kinds.filter((k) => k === "decision_requested")).toHaveLength(3);
+    expect(kinds.filter((k) => k === "decision_resolved")).toHaveLength(2);
+    expect(core.getTaskMeta(task.id).needsAttention).toBe(true);
+
+    // Quiet time: only urgent surfaces.
+    core.setQuietTime({ enabled: true, timezone: "UTC", startHour: 0, endHour: 23 });
+    expect(core.getNextOwnerDecision()).toMatchObject({ pendingCount: 1, heldByQuietTime: true });
+    expect(core.getNextOwnerDecision().decision).toBeUndefined();
+    const fire = ask("prod down", true);
+    expect(core.getNextOwnerDecision().decision?.id).toBe(fire.id);
+    expect(core.getNextOwnerDecision({ respectQuietTime: false }).decision?.id).toBe(fire.id);
+
+    expect(core.listDecisions({ status: ["pending"] }).items.map((d) => d.id)).toEqual([fire.id, second.id]);
+    core.close();
+  });
+
+  test("expired decisions leave the queue", () => {
+    const t = testClock("2026-12-07T12:00:00.000Z");
+    const core = new HelmCore({ clock: t.clock });
+    const builder = role(core, "builder");
+    const { decision } = core.requestDecision({
+      roleId: builder.id,
+      requesterType: "agent",
+      requesterName: "Builder",
+      actionTool: "github.merge_pr",
+      summary: "Expiring",
+      expiresAt: "2026-12-07T13:00:00.000Z",
+    });
+    t.set("2026-12-07T14:00:00.000Z");
+    expect(core.getNextOwnerDecision()).toMatchObject({ pendingCount: 0 });
+    expect(core.decisions.getDecision(decision.id)?.status).toBe("expired");
+    core.close();
+  });
+});

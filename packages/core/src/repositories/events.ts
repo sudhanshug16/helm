@@ -1,0 +1,347 @@
+import {
+  ConnectorConfig,
+  EventRoutingRule,
+  EventSource as EventSourceSchema,
+  newId,
+  routeEvent,
+  type AgentId,
+  type ConnectorId,
+  type ConnectorKind,
+  type ConnectorStatus,
+  type EventId,
+  type EventSource,
+  type InboundEvent,
+  type InboundEventStatus,
+  type RoutingAction,
+  type RuleId,
+  type Task,
+} from "@helm/protocol";
+import type { SqlParam } from "../db/database";
+import { badRequest, notFound } from "../util/errors";
+import { compact, decodeCursor, opt, pageResult, parseJson, toJson } from "../util/rows";
+import { nowOf, type CoreContext } from "./context";
+
+interface EventRow {
+  id: string;
+  source: string;
+  connector_id: string;
+  dedupe_key: string;
+  actor_id: string;
+  actor_name: string;
+  is_owner: number;
+  channel_or_repo: string;
+  summary: string;
+  payload_json: string;
+  received_at: string;
+  routed_role_id: string | null;
+  routed_rule_id: string | null;
+  created_task_id: string | null;
+  status: string;
+}
+
+interface RuleRow {
+  id: string;
+  name: string;
+  enabled: number;
+  source: string;
+  match_pattern: string;
+  target_role_id: string;
+  action: string;
+  priority: number;
+  deleted_at: string | null;
+}
+
+interface ConnectorRow {
+  id: string;
+  kind: string;
+  name: string;
+  enabled: number;
+  config_json: string;
+  status: string;
+  status_message: string | null;
+  last_event_at: string | null;
+  deleted_at: string | null;
+}
+
+const eventFromRow = (r: EventRow): InboundEvent =>
+  compact({
+    id: r.id as EventId,
+    dedupeKey: r.dedupe_key,
+    source: r.source as EventSource,
+    connectorId: r.connector_id as ConnectorId,
+    actorId: r.actor_id,
+    actorName: r.actor_name,
+    isOwner: r.is_owner === 1,
+    channelOrRepo: r.channel_or_repo,
+    summary: r.summary,
+    payload: parseJson<Record<string, unknown>>(r.payload_json, {}),
+    receivedAt: r.received_at,
+    routedRoleId: opt(r.routed_role_id) as AgentId | undefined,
+    status: r.status as InboundEventStatus,
+  });
+
+const ruleFromRow = (r: RuleRow): EventRoutingRule => ({
+  id: r.id as RuleId,
+  name: r.name,
+  enabled: r.enabled === 1,
+  source: r.source as EventSource,
+  matchPattern: r.match_pattern,
+  targetRoleId: r.target_role_id as AgentId,
+  action: r.action as RoutingAction,
+  priority: r.priority,
+});
+
+const connectorFromRow = (r: ConnectorRow): ConnectorConfig =>
+  compact({
+    id: r.id as ConnectorId,
+    kind: r.kind as ConnectorKind,
+    name: r.name,
+    enabled: r.enabled === 1,
+    config: parseJson<Record<string, unknown>>(r.config_json, {}),
+    status: r.status as ConnectorStatus,
+    statusMessage: opt(r.status_message),
+    lastEventAt: opt(r.last_event_at),
+  });
+
+export interface IngestEventInput {
+  dedupeKey: string;
+  source: EventSource;
+  connectorId: string;
+  actorId?: string;
+  actorName?: string;
+  isOwner?: boolean;
+  channelOrRepo?: string;
+  summary?: string;
+  payload?: Record<string, unknown>;
+  receivedAt?: string;
+}
+
+export interface IngestEventResult {
+  event: InboundEvent;
+  /** True when this (source, connector, dedupeKey) was already ingested; nothing else happened. */
+  duplicate: boolean;
+  rule?: EventRoutingRule;
+  /** Task created by a `create_task` rule. */
+  task?: Task;
+}
+
+/** Side effects of routing, provided by HelmCore. */
+export interface EventEffects {
+  createTaskForEvent(event: InboundEvent, rule: EventRoutingRule): Task;
+  recordEpisode(event: InboundEvent): void;
+}
+
+/** Secrets must be references (`env:` / `secret:`), never inlined in connector config. */
+const SECRETISH_KEY = /(token|secret|password|api[_-]?key|private[_-]?key|signing[_-]?key)$/i;
+function assertNoInlineSecrets(config: Record<string, unknown>, path = "config"): void {
+  for (const [k, v] of Object.entries(config)) {
+    if (typeof v === "string" && SECRETISH_KEY.test(k) && !/^(env|secret):[\w./-]+$/.test(v)) {
+      throw badRequest(`${path}.${k} must be an env:VAR or secret:ref reference, not an inline secret`);
+    }
+    if (v && typeof v === "object" && !Array.isArray(v)) assertNoInlineSecrets(v as Record<string, unknown>, `${path}.${k}`);
+  }
+}
+
+export class EventRepository {
+  constructor(
+    private readonly ctx: CoreContext,
+    private readonly effects: EventEffects,
+  ) {}
+
+  /* ------------------------------- inbox --------------------------------- */
+
+  /**
+   * Ingest an inbound event exactly once per `(source, connectorId, dedupeKey)`,
+   * route it with the deterministic `routeEvent`, and apply the rule's action —
+   * all in one transaction.
+   */
+  ingest(input: IngestEventInput): IngestEventResult {
+    const source = EventSourceSchema.parse(input.source);
+    if (!input.dedupeKey) throw badRequest("dedupeKey is required");
+    return this.ctx.db.tx(() => {
+      const existing = this.ctx.db.get<EventRow>(
+        "SELECT * FROM event_inbox WHERE source = ? AND connector_id = ? AND dedupe_key = ?",
+        source,
+        input.connectorId,
+        input.dedupeKey,
+      );
+      if (existing) return { event: eventFromRow(existing), duplicate: true };
+
+      const id = newId("event");
+      const receivedAt = input.receivedAt ?? nowOf(this.ctx);
+      const draft = {
+        source,
+        channelOrRepo: input.channelOrRepo ?? "",
+        summary: input.summary ?? "",
+      };
+      const rule = routeEvent(this.listRules().rules, draft);
+      const status: InboundEventStatus = rule ? (rule.action === "ignore" ? "filtered" : "routed") : "pending";
+      this.ctx.db.run(
+        `INSERT INTO event_inbox (id, source, connector_id, dedupe_key, actor_id, actor_name, is_owner, channel_or_repo,
+           summary, payload_json, received_at, routed_role_id, routed_rule_id, created_task_id, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+        id,
+        source,
+        input.connectorId,
+        input.dedupeKey,
+        input.actorId ?? "",
+        input.actorName ?? "",
+        input.isOwner ? 1 : 0,
+        draft.channelOrRepo,
+        draft.summary,
+        toJson(input.payload ?? {}),
+        receivedAt,
+        rule && rule.action !== "ignore" ? rule.targetRoleId : null,
+        rule?.id ?? null,
+        status,
+      );
+      if (this.ctx.db.get("SELECT 1 FROM connectors WHERE id = ?", input.connectorId)) {
+        this.ctx.oplog.commit("connectors", input.connectorId, "patch", { last_event_at: receivedAt });
+      }
+
+      let event = this.getEvent(id) as InboundEvent;
+      let task: Task | undefined;
+      if (rule?.action === "create_task") {
+        task = this.effects.createTaskForEvent(event, rule);
+        this.ctx.db.run("UPDATE event_inbox SET created_task_id = ? WHERE id = ?", task.id, id);
+      }
+      if (status !== "filtered") this.effects.recordEpisode(event);
+      event = this.getEvent(id) as InboundEvent;
+      return compact({ event, duplicate: false, rule, task });
+    });
+  }
+
+  getEvent(id: string): InboundEvent | undefined {
+    const r = this.ctx.db.get<EventRow>("SELECT * FROM event_inbox WHERE id = ?", id);
+    return r ? eventFromRow(r) : undefined;
+  }
+
+  /** Task created for an event by a `create_task` rule, if any. */
+  createdTaskId(eventId: string): string | undefined {
+    return opt(this.ctx.db.get<{ created_task_id: string | null }>("SELECT created_task_id FROM event_inbox WHERE id = ?", eventId)?.created_task_id);
+  }
+
+  setEventStatus(id: string, status: InboundEventStatus, routedRoleId?: string): InboundEvent {
+    if (!this.getEvent(id)) throw notFound("event", id);
+    this.ctx.db.run(
+      "UPDATE event_inbox SET status = ?, routed_role_id = COALESCE(?, routed_role_id) WHERE id = ?",
+      status,
+      routedRoleId ?? null,
+      id,
+    );
+    return this.getEvent(id) as InboundEvent;
+  }
+
+  list(q: { source?: EventSource; status?: InboundEventStatus; limit?: number; cursor?: string } = {}): {
+    items: InboundEvent[];
+    nextCursor?: string;
+  } {
+    const limit = q.limit ?? 50;
+    const offset = decodeCursor(q.cursor);
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (q.source) (where.push("source = ?"), params.push(q.source));
+    if (q.status) (where.push("status = ?"), params.push(q.status));
+    const rows = this.ctx.db.all<EventRow>(
+      `SELECT * FROM event_inbox ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?`,
+      ...params,
+      limit + 1,
+      offset,
+    );
+    return pageResult(rows.map(eventFromRow), limit, offset);
+  }
+
+  /* ---------------------------- routing rules ---------------------------- */
+
+  listRules(): { rules: EventRoutingRule[] } {
+    return {
+      rules: this.ctx.db
+        .all<RuleRow>("SELECT * FROM event_routing_rules WHERE deleted_at IS NULL ORDER BY priority DESC, name, id")
+        .map(ruleFromRow),
+    };
+  }
+
+  getRule(id: string): EventRoutingRule | undefined {
+    const r = this.ctx.db.get<RuleRow>("SELECT * FROM event_routing_rules WHERE id = ? AND deleted_at IS NULL", id);
+    return r ? ruleFromRow(r) : undefined;
+  }
+
+  /** `routing.rules.upsert`. */
+  upsertRule(input: { rule: Omit<EventRoutingRule, "id" | "enabled" | "priority"> & Partial<EventRoutingRule> }): {
+    rule: EventRoutingRule;
+  } {
+    const rule = EventRoutingRule.parse({ ...input.rule, id: input.rule.id ?? newId("rule") });
+    if (!this.ctx.db.get("SELECT 1 FROM agent_roles WHERE id = ? AND deleted_at IS NULL", rule.targetRoleId)) {
+      throw notFound("agent role", rule.targetRoleId);
+    }
+    this.ctx.oplog.commit("event_routing_rules", rule.id, "upsert", {
+      id: rule.id,
+      name: rule.name,
+      enabled: rule.enabled,
+      source: rule.source,
+      match_pattern: rule.matchPattern,
+      target_role_id: rule.targetRoleId,
+      action: rule.action,
+      priority: rule.priority,
+      deleted_at: null,
+    });
+    return { rule: this.getRule(rule.id) as EventRoutingRule };
+  }
+
+  deleteRule(id: string): void {
+    if (!this.getRule(id)) throw notFound("routing rule", id);
+    this.ctx.oplog.commit("event_routing_rules", id, "patch", { deleted_at: nowOf(this.ctx), enabled: false });
+  }
+
+  /* ------------------------------ connectors ----------------------------- */
+
+  listConnectors(): { connectors: ConnectorConfig[] } {
+    return {
+      connectors: this.ctx.db
+        .all<ConnectorRow>("SELECT * FROM connectors WHERE deleted_at IS NULL ORDER BY kind, name, id")
+        .map(connectorFromRow),
+    };
+  }
+
+  getConnector(id: string): ConnectorConfig | undefined {
+    const r = this.ctx.db.get<ConnectorRow>("SELECT * FROM connectors WHERE id = ? AND deleted_at IS NULL", id);
+    return r ? connectorFromRow(r) : undefined;
+  }
+
+  /** `connectors.upsert`. Rejects inline secrets in config. */
+  upsertConnector(input: {
+    connector: Omit<ConnectorConfig, "id" | "status" | "enabled" | "config"> & Partial<ConnectorConfig>;
+  }): { connector: ConnectorConfig } {
+    const existing = input.connector.id ? this.getConnector(input.connector.id) : undefined;
+    const c = ConnectorConfig.parse({
+      ...input.connector,
+      id: input.connector.id ?? newId("connector"),
+      status: input.connector.status ?? existing?.status ?? "disconnected",
+    });
+    assertNoInlineSecrets(c.config);
+    this.ctx.oplog.commit("connectors", c.id, "upsert", {
+      id: c.id,
+      kind: c.kind,
+      name: c.name,
+      enabled: c.enabled,
+      config_json: toJson(c.config),
+      status: c.status,
+      status_message: c.statusMessage ?? null,
+      last_event_at: c.lastEventAt ?? existing?.lastEventAt ?? null,
+      deleted_at: null,
+    });
+    return { connector: this.getConnector(c.id) as ConnectorConfig };
+  }
+
+  setConnectorStatus(id: string, status: ConnectorStatus, statusMessage?: string): ConnectorConfig {
+    if (!this.getConnector(id)) throw notFound("connector", id);
+    this.ctx.oplog.commit("connectors", id, "patch", { status, status_message: statusMessage ?? null });
+    return this.getConnector(id) as ConnectorConfig;
+  }
+
+  deleteConnector(id: string): void {
+    if (!this.getConnector(id)) throw notFound("connector", id);
+    this.ctx.oplog.commit("connectors", id, "patch", { deleted_at: nowOf(this.ctx), enabled: false, status: "disabled" });
+  }
+}
