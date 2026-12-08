@@ -1,7 +1,7 @@
 import {
   isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type McpServerConfig, type MemoryEntityCount, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
+  type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
@@ -54,12 +54,14 @@ interface Snapshot {
   updateStatus: MeshUpdateStatus | null;
   /** MCP servers registered on the pod (`mcp.servers.list`). */
   mcpServers: McpServerConfig[];
+  /** Pending secure-input cards (`secrets.requests.list` + `secret_request.*`). Metadata only — never values. */
+  secretRequests: SecretRequest[];
 }
 
 const emptySnapshot = (): Snapshot => ({
   projects: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
   episodes: [], episodeTotal: 0, memoryEntities: [], factTotal: 0, pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
-  syncProgress: {}, updateStatus: null, mcpServers: [],
+  syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [],
 });
 
 const clearedView = () => ({
@@ -245,9 +247,11 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Pro
       rpc.callSystem ? rpc.callSystem("mcp.servers.list", {}, signal) : Promise.reject(new Error("no system transport")),
       call("memory.episodes.list", { limit: 50 }),
       call("memory.facts.list", { limit: 100 }),
+      // Older pods lack this method: the rejection just leaves the list empty.
+      rpc.callSystem ? rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal) : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts] = extras[0];
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts, secretRequests] = extras[0];
   return {
     tasks, roles, defaultRoleId,
     ...(projectsResult && { projects: projectsResult }),
@@ -267,6 +271,7 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Pro
     ...(sync.status === "fulfilled" && sync.value && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
     ...(episodes.status === "fulfilled" && { episodes: episodes.value.episodes, episodeTotal: episodes.value.total }),
     ...(facts.status === "fulfilled" && { facts: facts.value.facts, memoryEntities: facts.value.entities, factTotal: facts.value.total }),
+    ...(secretRequests.status === "fulfilled" && { secretRequests: secretRequests.value.items.filter((item) => item.status === "pending") }),
   };
 }
 
@@ -283,6 +288,11 @@ export function mergeSyncProgress(current: Record<string, PeerSyncProgress>, hyd
     const live = current[url];
     return [url, live && live.updatedAt > item.updatedAt ? live : item];
   }));
+}
+
+/** Drop a (resolved) secret request; keeps the same array when it was not there. */
+export function withoutSecretRequest(items: SecretRequest[], id: string): SecretRequest[] {
+  return items.some((item) => item.id === id) ? items.filter((item) => item.id !== id) : items;
 }
 
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
@@ -377,6 +387,11 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "system.update.status":
       if ("pods" in event.status) return { updateStatus: event.status };
       return state.updateStatus ? { updateStatus: mergePodUpdate(state.updateStatus, event.status) } : {};
+    case "secret_request.created":
+      return { secretRequests: event.request.status === "pending"
+        ? upsert(state.secretRequests, event.request) : withoutSecretRequest(state.secretRequests, event.request.id) };
+    case "secret_request.resolved":
+      return { secretRequests: withoutSecretRequest(state.secretRequests, event.request.id) };
     case "system.update.client_command":
     case "heartbeat":
       return {};

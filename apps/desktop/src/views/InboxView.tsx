@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, CheckCheck, Inbox, Link2, MoonStar, ShieldCheck, Sparkles, X } from "lucide-react";
+import { Check, CheckCheck, Inbox, KeyRound, Link2, MoonStar, ShieldCheck, Sparkles, X } from "lucide-react";
 import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { DecisionCard, RiskPill } from "../components/DecisionCard";
+import { SecretRequestCard } from "../components/SecretRequestCard";
 import { cx, EmptyState, Kbd, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
 import { ProjectBadge, ProjectPicker } from "../components/ProjectPicker";
 import { dateTime, decisionProjectId, isEditing, matchesDecisionProject, projectById, shortTime, textLabel } from "../lib/presentation";
@@ -161,6 +162,19 @@ export function QuietTimeSettings() {
   </form>;
 }
 
+/** Pending secure-input cards from any thread (Slack, cron, background runs), completable right here. */
+export function SecretRequestsStrip() {
+  const requests = useHelmStore(useShallow((state) => state.secretRequests.filter((item) => item.status === "pending")));
+  if (!requests.length) return null;
+  const sorted = [...requests].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return <section aria-label="Secret requests" className="max-h-[50vh] shrink-0 overflow-y-auto border-b border-line bg-rail">
+    <div className="mx-auto flex max-w-[760px] flex-col gap-3 px-6 py-4">
+      <p className="section-title flex items-center gap-1.5"><KeyRound size={12} /> Secret requests <Pill tone="warn">{sorted.length}</Pill></p>
+      {sorted.map((request) => <SecretRequestCard key={request.id} request={request} showThreadLink />)}
+    </div>
+  </section>;
+}
+
 function QueueItem({ decision, active, onSelect }: { decision: DecisionRequest; active: boolean; onSelect: () => void }) {
   const role = useHelmStore((state) => state.roles.find((item) => item.id === decision.roleId));
   const projectId = useHelmStore((state) => state.activeProjectId === null ? decisionProjectId(decision, state.tasks) : undefined);
@@ -206,6 +220,7 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
   const current = queue.find((item) => item.id === selected) ?? queue[0];
   const index = queue.findIndex((item) => item.id === current?.id);
   const openProposals = proposals.filter((item) => item.status === "pending").length;
+  const openSecrets = useHelmStore((state) => state.secretRequests.filter((item) => item.status === "pending").length);
   let quietNow = false;
   try { quietNow = isQuietTime(quiet); } catch { /* invalid timezone is surfaced in the settings form */ }
   useEffect(() => {
@@ -230,7 +245,7 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
         <MoonStar size={12} />{quiet.enabled ? <>Quiet <span className="font-mono tnum">{hourLabel(quiet.startHour)}–{hourLabel(quiet.endHour)}</span>{quietNow && " · now"}</> : "Quiet Time off"}
       </button>
       <Segmented label="Inbox" value={tab} onChange={setTab} options={[
-        { value: "decisions", label: "Decisions", count: pending.length },
+        { value: "decisions", label: "Decisions", count: pending.length + openSecrets },
         { value: "approvals", label: "Approvals" },
         { value: "boundaries", label: "Boundary proposals", count: openProposals },
         { value: "quiet", label: "Quiet Time" },
@@ -247,7 +262,7 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
           .map((proposal) => <BoundaryCard key={proposal.id} proposal={proposal} />)}
         {!proposals.length && <EmptyState icon={Sparkles} title="No proposals yet">After a few decisions, run the boundary learner to suggest rules that save you approvals.</EmptyState>}
       </div></div>
-        : <div className="flex min-h-0 flex-1">
+        : <div className="flex min-h-0 flex-1 flex-col"><SecretRequestsStrip /><div className="flex min-h-0 flex-1">
           <aside className="flex w-[340px] shrink-0 flex-col border-r border-line bg-rail">
             <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
               <Segmented label="Queue filter" size="sm" value={filter} onChange={(value) => { setFilter(value); setSelected(undefined); }} options={[
@@ -266,6 +281,6 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
             {current ? <div className="mx-auto max-w-[720px] px-8 py-8"><DecisionCard key={current.id} decision={current} shortcuts={current.status === "pending"} /></div>
               : <EmptyState icon={CheckCheck} title="Inbox zero">Approvals are open & automatic by default. In Manual mode (or when the decision model falls back to you), requests land here. Agents keep working on everything else.</EmptyState>}
           </section>
-        </div>}
+        </div></div>}
   </div>;
 }

@@ -293,7 +293,7 @@ describe("selector stability (useShallow regressions)", () => {
     const files = [
       "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/DecisionCard.tsx", "components/ActiveRunBar.tsx",
       "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
-      "views/ApprovalSettings.tsx",
+      "views/ApprovalSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx",
     ];
     for (const file of files) {
       const source = readFileSync(join(import.meta.dir, "..", file), "utf8");

@@ -127,8 +127,9 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
-    // Inbox badge: decisions waiting on the owner plus boundary rules waiting for review.
-    count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length,
+    // Inbox badge: decisions waiting on the owner, boundary rules waiting for review, and secure-input cards.
+    count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length
+      + state.secretRequests.filter((request) => request.status === "pending").length,
   })));
   const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));

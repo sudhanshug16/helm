@@ -10,6 +10,7 @@ import {
 } from "@helm/protocol";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
+import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
 import { splitArgs } from "../lib/shell-args";
@@ -438,6 +439,7 @@ export function IntegrationsSettings() {
 
   const pending = events.filter((event) => event.status === "pending").length;
   return <div className="flex flex-col gap-4">
+    <DiagnosticsPanel />
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
         {connectors.length ? connectors.map((item) => {

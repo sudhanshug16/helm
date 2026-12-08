@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { runDuration, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { DecisionCard } from "./DecisionCard";
+import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
 import { Dot, Pill, Spinner, useAction, type Tone } from "./ui";
 
 const runTone: Partial<Record<AgentRun["status"], Tone>> = { queued: "quiet", running: "info", waiting_decision: "warn", waiting_input: "warn" };
@@ -35,11 +36,13 @@ export function selectPendingDecisions(threadId?: ThreadId, taskId?: TaskId) {
 /**
  * Live run strip shown above a composer: status, the agent's running summary
  * (`Thinking…`, `⚙ tool`, `Plan 2/5`), a Stop button, and any pending decision
- * for this thread/task rendered inline so it can be approved without leaving.
+ * for this thread/task rendered inline so it can be approved without leaving. Pending secret
+ * requests render here too — even before (or after) any live run row — so the agent can be unblocked.
  */
 export function ActiveRunBar({ threadId, taskId }: { threadId?: ThreadId; taskId?: TaskId }) {
   const run = useHelmStore(selectLiveRun(threadId, taskId));
   const decisions = useHelmStore(useShallow(selectPendingDecisions(threadId, taskId)));
+  const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   const call = useHelmStore((state) => state.call);
   const stop = useAction();
   const [now, setNow] = useState(() => Date.now());
@@ -48,9 +51,12 @@ export function ActiveRunBar({ threadId, taskId }: { threadId?: ThreadId; taskId
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [run]);
-  if (!run && !decisions.length) return null;
+  if (!run && !decisions.length && !secrets.length) return null;
   const [first, ...more] = decisions;
   return <div className="mb-2 flex flex-col gap-2 animate-fade-in">
+    {secrets.length > 0 && <div className="flex max-h-[50vh] flex-col gap-2 overflow-y-auto rounded-xl">
+      {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
+    </div>}
     {first && <div className="max-h-[45vh] overflow-y-auto rounded-xl">
       <DecisionCard key={first.id} decision={first} compact />
     </div>}
