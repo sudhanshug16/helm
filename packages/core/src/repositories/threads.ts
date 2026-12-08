@@ -458,6 +458,14 @@ export class ThreadRepository {
     });
   }
 
+  reassignThread(threadId: string, roleId: AgentId): Thread {
+    this.require(threadId);
+    this.roles.require(roleId);
+    const now = nowOf(this.ctx);
+    this.ctx.oplog.commit("threads", threadId, "patch", { role_id: roleId, updated_at: now });
+    return this.require(threadId);
+  }
+
   reassignActiveTaskThreads(taskId: string, roleId: AgentId): void {
     const rows = this.ctx.db.all<{ id: string }>(
       "SELECT id FROM threads WHERE task_id = ? AND kind = 'task_thread' AND status = 'active' AND role_id <> ?",

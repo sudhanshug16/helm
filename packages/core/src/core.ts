@@ -414,16 +414,46 @@ export class HelmCore {
   /**
    * `threads.send`: post a message and, when `wake`, queue a run of the
    * thread's role (execution belongs to the daemon's agent runtime).
+   *
+   * If a thread's `roleId` is unassigned (e.g. an imported historical task)
+   * or references a deleted role, fall back to the task's owner or the pod's
+   * default/permanent agent and persist the assignment before posting so
+   * failed wakes never leave duplicate messages behind.
    */
   sendToThread(
     threadId: string,
     input: PostMessageInput & { wake?: boolean; targetPodId?: PodId },
   ): { message: ThreadMessage; runId?: AgentRun["id"] } {
-    const message = this.replyToThread(threadId, input);
-    if (input.wake === false) return { message };
     const thread = this.threads.require(threadId);
-    const run = this.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId });
+    let agentId: AgentId | undefined;
+    if (input.wake !== false) {
+      agentId = this.resolveThreadWakeRole(thread);
+    }
+    const message = this.replyToThread(threadId, input);
+    if (!agentId) return { message };
+    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId });
     return { message, runId: run.id };
+  }
+
+  private resolveThreadWakeRole(thread: Thread): AgentId {
+    if (this.getRole(thread.roleId)) return thread.roleId;
+    const task = thread.taskId ? this.tasks.get(thread.taskId) : undefined;
+    const taskOwner = task?.ownerRoleId ? this.getRole(task.ownerRoleId) : undefined;
+    const defaultId = this.getDefaultRoleId();
+    const defaultRole = defaultId ? this.getRole(defaultId) : undefined;
+    const roles = this.listRoles();
+    const fallback = taskOwner
+      ?? defaultRole
+      ?? roles.find((r) => r.slug === "orchestrator")
+      ?? roles.find((r) => r.kind === "permanent")
+      ?? roles[0];
+    if (!fallback) throw notFound("agent role", thread.roleId);
+    const updated = this.threads.reassignThread(thread.id, fallback.id);
+    this.emit({ type: "thread.updated", thread: updated });
+    if (task && (!task.ownerRoleId || !this.getRole(task.ownerRoleId))) {
+      this.updateTask(task.id, { ownerRoleId: fallback.id });
+    }
+    return fallback.id;
   }
 
   /** Fork a thread at a message into a new side chat carrying the history up to that point. */

@@ -220,6 +220,27 @@ describe("threads & side chats", () => {
     expect(core.sendToThread(thread.id, { content: "fyi", authorType: "owner", authorId: "owner", wake: false }).runId).toBeUndefined();
     core.close();
   });
+
+  test("threads.send on an unassigned imported task thread adopts the default agent and never posts orphan messages when no agents exist", () => {
+    const core = new HelmCore();
+    const task = core.createTask({ title: "Imported T-424" });
+    const thread = core.threads.ensureTaskThread(task.id);
+    expect(thread.roleId).toBe("agt_00000000000000000000000000");
+
+    // With zero agents on the pod, waking throws BEFORE posting any message.
+    expect(() => core.sendToThread(thread.id, { content: "can you merge main", authorType: "owner", authorId: "owner" })).toThrow(/agent role not found/);
+    expect(core.listThreadMessages(thread.id).items).toHaveLength(0);
+
+    // Once a default agent exists, sending reassigns the thread + task owner and queues the run cleanly.
+    const { role } = core.ensureDefaultMainAgent();
+    expect(role).toBeDefined();
+    const { message, runId } = core.sendToThread(thread.id, { content: "can you merge main", authorType: "owner", authorId: "owner" });
+    expect(message.content).toBe("can you merge main");
+    expect(core.runs.get(runId as string)?.agentId).toBe(role!.id);
+    expect(core.getThread(thread.id)?.roleId).toBe(role!.id);
+    expect(core.getTask(task.id).task.ownerRoleId).toBe(role!.id);
+    core.close();
+  });
 });
 
 describe("agent runs", () => {
