@@ -35,6 +35,8 @@ export interface HelmTool<I = Record<string, unknown>> {
   policyName: string | ((input: I) => string);
   /** Representative policy name for visibility checks when `policyName` is dynamic. */
   policyProbe?: string;
+  /** Alternate namespace for roles that lack the primary tool permission. */
+  policyAlias?: (primary: string) => string;
   target?: (input: I, ctx: ToolContext) => string;
   riskClass?: RiskClass | ((input: I) => RiskClass | undefined);
   readOnly?: boolean;
@@ -115,8 +117,18 @@ export class ToolRegistry {
       if (t.ownerOnly) return false;
       if (t.visibleTo) return t.visibleTo(role);
       const probe = t.policyProbe ?? (typeof t.policyName === "string" ? t.policyName : undefined);
-      return !!probe && role.allowedTools.some((p) => globMatch(p, probe));
+      if (!probe) return false;
+      const policyName = this.rolePolicyName(t, role, probe);
+      return role.allowedTools.some((p) => globMatch(p, policyName));
     });
+  }
+
+  private rolePolicyName(tool: HelmTool<any>, role: AgentRole, primary: string): string {
+    if (!tool.policyAlias || role.allowedTools.some((pattern) => globMatch(pattern, primary))) return primary;
+    const alias = tool.policyAlias(primary);
+    // Keep explicit rules for the primary name authoritative.
+    return role.policyProfile.rules.some(({ toolPattern }) => globMatch(toolPattern, primary) && !globMatch(toolPattern, alias))
+      ? primary : alias;
   }
 
   /** Validate, gate (for agents), and run a tool. Never throws for tool-level failures. */
@@ -133,7 +145,9 @@ export class ToolRegistry {
 
     if (ctx.roleId) {
       if (tool.ownerOnly) return { status: "denied", reason: `${name} is owner-only` };
-      const policyName = this.policyNameOf(tool, input);
+      const role = this.core.getRole(ctx.roleId);
+      const primary = this.policyNameOf(tool, input);
+      const policyName = role ? this.rolePolicyName(tool, role, primary) : primary;
       const target = tool.target?.(input, ctx) ?? "";
       const riskClass = typeof tool.riskClass === "function" ? tool.riskClass(input) : tool.riskClass;
       const args = (input && typeof input === "object" ? input : { value: input }) as Record<string, unknown>;
@@ -153,7 +167,6 @@ export class ToolRegistry {
       let verdict: "allow" | "needs_approval" = evaluation.verdict;
       let reason = evaluation.reason;
       if (this.decisionGate) {
-        const role = this.core.getRole(ctx.roleId);
         const granted = !!(evaluation.allowanceId || evaluation.decisionId)
           || (evaluation.verdict === "allow" && this.ownerApprovedInRun(ctx, evaluation.actionDigest));
         const gate = await this.decisionGate.evaluate({
@@ -175,7 +188,6 @@ export class ToolRegistry {
         reason = gate.reason;
       }
       if (verdict === "needs_approval") {
-        const role = this.core.getRole(ctx.roleId);
         const { decision } = this.core.requestDecision({
           roleId: ctx.roleId,
           requesterType: ctx.requester.type,

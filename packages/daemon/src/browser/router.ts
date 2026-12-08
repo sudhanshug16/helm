@@ -2,6 +2,7 @@ import { z } from "zod";
 import { BrowserAction, newId, type BrowserActionResult, type BrowserCapability, type PodId } from "@helm/protocol";
 import type { Logger } from "../util/log";
 import { BrowserError, type ExtensionHub } from "./extension-hub";
+import type { CdpBrowserPod } from "./cdp-browser";
 import type { PlaywrightPod } from "./playwright-pod";
 
 export const BrowserMode = z.enum(["user-chrome", "managed-pod", "auto"]);
@@ -55,6 +56,7 @@ export class BrowserRouter {
       podId: PodId;
       hub: ExtensionHub;
       playwright: PlaywrightPod;
+      cdpBrowser?: CdpBrowserPod;
       peers: () => BrowserPeerDirectory | undefined;
       logger: Logger;
     },
@@ -64,8 +66,13 @@ export class BrowserRouter {
   localCapabilities(): BrowserCapability[] {
     const caps: BrowserCapability[] = [];
     if (this.opts.hub.connected) caps.push("chrome_extension");
-    if (this.opts.playwright.available) caps.push("managed_playwright");
+    if (this.opts.cdpBrowser?.available || this.opts.playwright.available) caps.push("managed_playwright");
     return caps;
+  }
+
+  requestTakeover(tabId: number, reason: string): void {
+    if (this.opts.cdpBrowser?.hasTab(tabId)) this.opts.cdpBrowser.requestTakeover(tabId, reason);
+    else this.opts.hub.requestTakeover(tabId, reason);
   }
 
   private wanted(mode: BrowserMode): BrowserCapability[] {
@@ -85,7 +92,10 @@ export class BrowserRouter {
       return this.forward(peer, req, attempts);
     }
 
-    const wanted = req.tabId !== undefined && req.mode === "auto" ? ["chrome_extension" as const] : this.wanted(req.mode);
+    const { cdpBrowser, playwright } = this.opts;
+    const wanted: BrowserCapability[] = req.tabId !== undefined && req.mode === "auto"
+      ? [cdpBrowser?.hasTab(req.tabId) || playwright.hasTab(req.tabId) ? "managed_playwright" : "chrome_extension"]
+      : this.wanted(req.mode);
     for (const cap of wanted) {
       try {
         const r = await this.runLocal(cap, req);
@@ -137,13 +147,23 @@ export class BrowserRouter {
       }, tab.sessionId);
       return { ...result, podId: this.opts.podId, via: "chrome_extension", tabId: tab.tabId };
     }
-    if (!(await this.opts.playwright.detect())) throw new BrowserError("managed Playwright unavailable on this pod", "unavailable");
-    const result = await this.opts.playwright.action({
-      requestId: newId("browserAction"),
-      tabId: req.tabId,
-      action: req.action,
-      timeoutMs: req.timeoutMs,
-    });
+    const { cdpBrowser, playwright } = this.opts;
+    const input = { requestId: newId("browserAction"), tabId: req.tabId, action: req.action, timeoutMs: req.timeoutMs };
+    let cdpFailure: unknown;
+    if (cdpBrowser && (req.tabId === undefined ? (await cdpBrowser.detect()).available : cdpBrowser.hasTab(req.tabId))) {
+      try {
+        const result = await cdpBrowser.action(input);
+        return { ...result, podId: this.opts.podId, via: "managed_playwright" };
+      } catch (error) {
+        if (req.tabId !== undefined || cdpBrowser.running || (error instanceof BrowserError && error.code === "human_takeover")) throw error;
+        cdpFailure = error;
+      }
+    }
+    if (req.tabId !== undefined && !playwright.hasTab(req.tabId)) throw new BrowserError(`No managed tab ${req.tabId}`, "no_tab");
+    if (!(await playwright.detect())) {
+      throw cdpFailure ?? new BrowserError("Managed browser unavailable on this pod", "unavailable");
+    }
+    const result = await playwright.action(input);
     return { ...result, podId: this.opts.podId, via: "managed_playwright" };
   }
 

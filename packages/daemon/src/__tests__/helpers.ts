@@ -46,6 +46,7 @@ export async function startDaemon(
       chromeToken: CHROME_TOKEN,
       meshToken: MESH_TOKEN,
       tailscale: false,
+      enablePlaywright: !!(opts.cdpBrowser || opts.cdpTransport || opts.playwrightLoader),
       podName: "test-pod",
       syncIntervalMs: 60_000,
       ...opts.config,

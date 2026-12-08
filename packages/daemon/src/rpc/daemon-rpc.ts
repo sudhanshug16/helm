@@ -82,13 +82,13 @@ export const DaemonMethods = {
   ),
 
   "browser.status": system(DaemonSystemMethods["browser.status"], async (_p, d) => {
-    const available = await d.playwright.detect();
+    const [cdp, playwright] = await Promise.all([d.cdpBrowser.detect(), d.playwright.detect()]);
     return {
       podId: d.core.podId,
       capabilities: d.browser.localCapabilities(),
       chrome: d.extHub.status(),
       tabs: d.extHub.tabs(),
-      managed: { available, running: d.playwright.running },
+      managed: { available: cdp.available || playwright, running: d.cdpBrowser.running || d.playwright.running },
       peers: d.mesh.browserPeers(),
     };
   }),
@@ -97,17 +97,30 @@ export const DaemonMethods = {
   })),
   "browser.action": m(BrowserRouteRequest, "Route a browser action (local first, then mesh failover).", (p, d) => d.browser.route(p)),
   "browser.takeover": m(z.object({ tabId: z.number().int(), reason: z.string().default("Agent requested help") }), "Ask the human to take over a tab.", (p, d) => {
-    d.extHub.requestTakeover(p.tabId, p.reason);
+    d.browser.requestTakeover(p.tabId, p.reason);
     return { ok: true };
   }),
   "browser.revoke": m(z.object({ tabId: z.number().int(), reason: z.string().optional() }), "Release a delegated tab.", (p, d) => {
     d.extHub.revoke(p.tabId, p.reason);
     return { ok: true };
   }),
-  "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], (p, d) => {
+  "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], async (p, d) => {
     d.extHub.stopAll(p.reason);
+    await d.cdpBrowser.stopAll();
     return { ok: true as const };
   }),
+  "browser.apps.list": system(DaemonSystemMethods["browser.apps.list"], (_p, d) => ({ apps: d.webApps.listApps() })),
+  "browser.apps.upsert": system(DaemonSystemMethods["browser.apps.upsert"], (p, d) => d.webApps.upsertApp(p.app)),
+  "browser.apps.delete": system(DaemonSystemMethods["browser.apps.delete"], (p, d) => d.webApps.deleteApp(p.id)),
+  "browser.tabs.list": system(DaemonSystemMethods["browser.tabs.list"], async (_p, d) => ({
+    ...await d.cdpBrowser.detect(), tabs: await d.cdpBrowser.listTabs(), running: d.cdpBrowser.running,
+  })),
+  "browser.tabs.open": system(DaemonSystemMethods["browser.tabs.open"], (p, d) => d.cdpBrowser.openTab(p)),
+  "browser.tabs.close": system(DaemonSystemMethods["browser.tabs.close"], (p, d) => d.cdpBrowser.closeTab(p.tabId)),
+  "browser.tabs.update": system(DaemonSystemMethods["browser.tabs.update"], (p, d) => d.cdpBrowser.updateTab(p)),
+  "browser.tabs.navigate": system(DaemonSystemMethods["browser.tabs.navigate"], async (p, d) => ({
+    tab: await d.cdpBrowser.navigateTab(p),
+  })),
   "browser.pairing": system(DaemonSystemMethods["browser.pairing"], (_p, d) => ({
     token: d.config.chromeToken,
     endpoint: `${d.url.replace(/^http/, "ws")}/ws/chrome-ext`,

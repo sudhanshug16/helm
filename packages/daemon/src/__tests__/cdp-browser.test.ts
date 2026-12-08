@@ -1,0 +1,404 @@
+import { afterEach, expect, test } from "bun:test";
+import { HelmCore } from "@helm/core";
+import { BrowserAction, BrowserStreamClientMessage, newId, ORCHESTRATOR_ROLE, WEB_APPS_SETTING_KEY, type WebApp } from "@helm/protocol";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CdpBrowserPod, chromiumArgs, detectChromiumBinary, type BrowserStreamViewer, type CdpEvent, type CdpTransport,
+} from "../browser/cdp-browser";
+import { WebAppsStore } from "../browser/web-apps";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+
+class MockCdp implements CdpTransport {
+  readonly calls: { method: string; params: Record<string, unknown>; sessionId?: string }[] = [];
+  readonly targets = new Map<string, { currentIndex: number; entries: { id: number; url: string }[] }>();
+  private nextTarget = 0;
+  private listener?: (event: CdpEvent) => void;
+  private closed?: () => void;
+  private readonly jpeg = "/9j/2Q==";
+
+  async send<T>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    this.calls.push({ method, params, sessionId });
+    const history = sessionId ? this.targets.get(sessionId.replace("session-", "")) : undefined;
+    const reply = (value: unknown) => value as T;
+    switch (method) {
+      case "Browser.getVersion":
+        return reply({ userAgent: "Mozilla/5.0 HeadlessChrome/152.0" });
+      case "Target.getTargets":
+        return reply({ targetInfos: [...this.targets.keys()].map((targetId) => ({ targetId })) });
+      case "Target.createTarget": {
+        const targetId = String(++this.nextTarget);
+        this.targets.set(targetId, { currentIndex: 0, entries: [{ id: 0, url: "about:blank" }] });
+        return reply({ targetId });
+      }
+      case "Target.attachToTarget":
+        return reply({ sessionId: `session-${params.targetId}` });
+      case "Target.closeTarget":
+        return reply({ success: this.targets.delete(String(params.targetId)) });
+      case "Page.navigate": {
+        const id = history!.currentIndex + 1;
+        history!.entries.splice(id, Infinity, { id, url: String(params.url) });
+        history!.currentIndex = id;
+        break;
+      }
+      case "Page.getNavigationHistory":
+        return reply(structuredClone(history));
+      case "Page.navigateToHistoryEntry":
+        history!.currentIndex = history!.entries.findIndex(({ id }) => id === params.entryId);
+        break;
+      case "Runtime.evaluate": {
+        const expression = String(params.expression);
+        const value = expression.includes("const interactive") ? '- button "Continue" [ref=e1]'
+          : expression.includes("const rect") ? { x: 20, y: 40 }
+          : expression.includes("innerText.includes") ? expression.includes("Continue")
+          : expression.includes("document.title") ? { title: "Example", icon: "https://example.com/icon.png" }
+          : undefined;
+        return reply({ result: { value } });
+      }
+      case "Page.getLayoutMetrics":
+        return reply({ cssContentSize: { width: 800, height: 1200 } });
+      case "Page.captureScreenshot":
+        return reply({ data: "iVBORw0KGgo=" });
+    }
+    return reply({});
+  }
+
+  onEvent(listener: (event: CdpEvent) => void) { this.listener = listener; }
+  onClose(listener: () => void) { this.closed = listener; }
+  async close() { this.closed?.(); }
+  emit(method: string, params: Record<string, unknown> = {}, sessionId = "session-1") {
+    this.listener?.({ method, params, sessionId: method.startsWith("Target.") ? undefined : sessionId });
+  }
+  frame() { this.emit("Page.screencastFrame", { data: this.jpeg, sessionId: 98 }); }
+  commands(method: string) { return this.calls.filter((call) => call.method === method); }
+}
+
+const daemons: TestDaemon[] = [];
+const browsers: CdpBrowserPod[] = [];
+
+async function start(opts?: Parameters<typeof startDaemon>[0]) {
+  const daemon = await startDaemon(opts);
+  daemons.push(daemon);
+  return daemon;
+}
+
+afterEach(async () => {
+  for (const daemon of daemons.splice(0)) await daemon.stop();
+  for (const browser of browsers.splice(0)) await browser.stop();
+  cleanupDirs();
+});
+
+function fixture() {
+  const transport = new MockCdp();
+  const browser = new CdpBrowserPod({
+    profileDir: "/unused", headless: true, transport,
+    webApps: { listApps: () => [{ id: "slack", name: "Slack", url: "https://example.com/slack", order: 0, createdAt: new Date().toISOString() }] },
+  });
+  browsers.push(browser);
+  return { browser, transport };
+}
+
+function viewer() {
+  const messages: Parameters<BrowserStreamViewer["sendJson"]>[0][] = [];
+  const frames: Uint8Array[] = [];
+  const stream: BrowserStreamViewer = {
+    sendJson: (message) => { messages.push(message); },
+    sendBinary: (jpeg) => { frames.push(jpeg); },
+  };
+  return { stream, messages, frames };
+}
+
+test("Web Apps validate, sort, persist, and converge through synced settings", () => {
+  let now = new Date("2026-12-01T00:00:00Z");
+  const core = new HelmCore({ path: ":memory:", clock: () => now });
+  const peer = new HelmCore({ path: ":memory:" });
+  try {
+    const store = new WebAppsStore(core);
+    const { app } = store.upsertApp({ name: "Café Slack!", url: "https://example.com", icon: "☕", order: 2 });
+    expect(app.id).toBe("cafe-slack");
+    now = new Date("2026-12-02T00:00:00Z");
+    expect(store.upsertApp({ name: "!!!", url: "http://localhost", order: 1 }).app.id).toMatch(/^app_/);
+    store.upsertApp({ id: "other", name: "Other", url: "https://example.com", order: 2 });
+    const updated = store.upsertApp({ id: app.id, name: "Slack", url: "https://example.com/new", icon: null }).app;
+    expect(updated).toMatchObject({ order: 2, createdAt: app.createdAt });
+    expect(updated.icon).toBeUndefined();
+    expect(store.listApps().map(({ name }) => name)).toEqual(["!!!", "Slack", "Other"]);
+    expect(() => store.upsertApp({ name: "Bad", url: "file:///tmp/no" })).toThrow("HTTP or HTTPS");
+    expect(core.settings.get<WebApp[]>(WEB_APPS_SETTING_KEY, [])).toEqual(store.listApps());
+    expect(peer.pullFrom(core).rejected).toEqual([]);
+    expect(new WebAppsStore(peer).listApps()).toEqual(store.listApps());
+    expect(store.deleteApp(app.id).ok).toBe(true);
+    expect(store.deleteApp(app.id).ok).toBe(false);
+  } finally {
+    core.close();
+    peer.close();
+  }
+});
+
+test("discovers executable overrides, builds persistent launch arguments, and applies a scrubbed UA", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-cdp-bin-"));
+  try {
+    const path = join(dir, "custom-chrome");
+    writeFileSync(path, "#!/bin/sh\nexit 0\n");
+    chmodSync(path, 0o700);
+    expect(detectChromiumBinary({ HELM_CHROMIUM_PATH: path })).toBe(path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const args = chromiumArgs("/persistent", true);
+  expect(args).toContain("--user-data-dir=/persistent");
+  expect(args).toContain("--remote-debugging-port=0");
+  expect(args).toContain("--headless=new");
+  expect(args).toContain("--disable-blink-features=AutomationControlled");
+  expect(args).not.toContain("--enable-automation");
+  expect(chromiumArgs("/persistent", false)).not.toContain("--headless=new");
+  const { browser, transport } = fixture();
+  expect(await browser.detect()).toMatchObject({ available: true, engine: "chromium" });
+  await browser.openTab();
+  for (const method of ["Network.setUserAgentOverride", "Emulation.setUserAgentOverride"]) {
+    expect(transport.commands(method)[0]?.params).toEqual({ userAgent: "Mozilla/5.0 Chrome/152.0" });
+  }
+  expect(transport.commands("Page.addScriptToEvaluateOnNewDocument")[0]?.params.source).toContain("navigator, 'webdriver'");
+});
+
+test("app tabs deduplicate concurrently, pin, navigate, and prune closed targets", async () => {
+  const { browser, transport } = fixture();
+  const [first, second] = await Promise.all([
+    browser.openTab({ appId: "slack", activate: false }), browser.openTab({ appId: "slack" }),
+  ]);
+  const tabId = first.tab.tabId;
+  expect(first.tab).toMatchObject({ appId: "slack", active: false, url: "https://example.com/slack" });
+  expect(second.tab).toMatchObject({ tabId, active: true });
+  expect(transport.commands("Target.createTarget")).toHaveLength(1);
+  const other = await browser.openTab({ url: "example.net", pinned: true });
+  expect(other.tabs.map((tab) => tab.tabId)).toEqual([other.tab.tabId, tabId]);
+  expect((await browser.updateTab({ tabId: other.tab.tabId, pinned: false })).tabs[0]?.tabId).toBe(tabId);
+  expect(await browser.navigateTab({ tabId, url: "example.org" })).toMatchObject({ url: "https://example.org/", canGoBack: true });
+  expect(await browser.navigateTab({ tabId, action: "back" })).toMatchObject({ url: "https://example.com/slack", canGoForward: true });
+  expect(await browser.navigateTab({ tabId, action: "forward" })).toMatchObject({ url: "https://example.org/", canGoForward: false });
+  await browser.navigateTab({ tabId, action: "reload" });
+  expect(transport.commands("Page.reload")).toHaveLength(1);
+  for (const url of ["file:///tmp/no", "javascript:alert(1)", "data:text/plain,hi"]) {
+    await expect(browser.openTab({ url })).rejects.toThrow("HTTP or HTTPS");
+  }
+  transport.targets.delete("2");
+  expect(await browser.listTabs()).toHaveLength(1);
+  const live = viewer();
+  await browser.attachViewer(tabId, live.stream);
+  expect(await browser.closeTab(tabId)).toEqual({ ok: true, tabs: [] });
+  expect(live.messages.at(-1)).toEqual({ type: "closed", tabId });
+  expect((await browser.openTab({ appId: "slack" })).tab.tabId).not.toBe(tabId);
+});
+
+test("CDP actions use refs, dispatch input, honor takeover and deadlines, and report activity", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
+  const live = viewer();
+  await browser.attachViewer(tabId, live.stream);
+  const action = (input: Parameters<typeof BrowserAction.parse>[0], timeoutMs?: number) => browser.action({
+    requestId: newId("browserAction"), tabId, action: BrowserAction.parse(input), timeoutMs,
+  });
+  expect(await action({ kind: "snapshot_aria" })).toMatchObject({
+    ok: true, ariaSnapshot: '- button "Continue" [ref=e1]', url: "https://example.com/", title: "Example",
+  });
+  expect(live.messages).toContainEqual(expect.objectContaining({ tab: expect.objectContaining({ agentActive: true }) }));
+  expect(live.messages.at(-1)).toMatchObject({ tab: { agentActive: false } });
+  for (const input of [
+    { kind: "click", ref: "e1" }, { kind: "type", ref: "e1", text: "hello", submit: true },
+    { kind: "press", key: "Control+a" }, { kind: "press", key: "Meta+c" },
+    { kind: "scroll", direction: "up", amount: 100 }, { kind: "wait", text: "Continue" },
+    { kind: "wait", ms: 50 }, { kind: "navigate", url: "https://example.net" },
+    { kind: "go_back" }, { kind: "go_forward" }, { kind: "reload" },
+  ]) {
+    expect(await action(input)).toMatchObject({ ok: true });
+  }
+  expect(transport.commands("Input.dispatchMouseEvent").map(({ params }) => params.type)).toEqual(["mousePressed", "mouseReleased"]);
+  expect(transport.commands("Input.insertText")[0]?.params).toEqual({ text: "hello" });
+  const keys = transport.commands("Input.dispatchKeyEvent").map(({ params }) => params);
+  expect(keys).toContainEqual(expect.objectContaining({ type: "rawKeyDown", key: "a", modifiers: 2, windowsVirtualKeyCode: 65 }));
+  expect(keys).toContainEqual(expect.objectContaining({ type: "keyUp", key: "c", modifiers: 4 }));
+  expect(await action({ kind: "screenshot", fullPage: true })).toMatchObject({
+    ok: true, screenshot: { mimeType: "image/png", base64: "iVBORw0KGgo=" },
+  });
+  expect(transport.commands("Page.captureScreenshot")[0]?.params).toMatchObject({
+    captureBeyondViewport: true, clip: { width: 800, height: 1200 },
+  });
+  const pending = action({ kind: "wait", ms: 50 });
+  expect(await action({ kind: "click", ref: "e1" })).toMatchObject({ ok: false, error: "Another agent action is active on this tab" });
+  expect(await pending).toMatchObject({ ok: true });
+  expect(await action({ kind: "wait", text: "Absent" }, 25)).toMatchObject({ ok: false, error: "Browser action timed out" });
+  await browser.stopAll();
+  expect(live.messages.at(-1)).toMatchObject({ tab: { paused: true } });
+  await expect(action({ kind: "click", ref: "e1" })).rejects.toMatchObject({ code: "human_takeover" });
+});
+
+test("screencast fans out JPEGs, syncs metadata and inputs, and stops after the last viewer leaves", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab();
+  const a = viewer();
+  const b = viewer();
+  await browser.attachViewer(tabId, a.stream);
+  await browser.attachViewer(tabId, b.stream);
+  expect(a.messages[0]).toMatchObject({ type: "meta", tab: { tabId } });
+  expect(transport.commands("Page.startScreencast")).toHaveLength(1);
+  transport.frame();
+  expect(transport.commands("Page.screencastFrameAck")[0]).toMatchObject({ sessionId: "session-1", params: { sessionId: 98 } });
+  for (const viewer of [a, b]) expect(Array.from(viewer.frames[0]!)).toEqual([255, 216, 255, 217]);
+
+  const send = (msg: unknown) => browser.handleClientMessage(tabId, a.stream, BrowserStreamClientMessage.parse(msg));
+  await send({ type: "mouse", action: "wheel", x: 1, y: 2, deltaY: 30 });
+  await send({ type: "key", action: "down", key: "A", code: "KeyA", keyCode: 65, modifiers: 8 });
+  await send({ type: "paste", text: "from clipboard" });
+  await send({ type: "resize", width: 620, height: 480, dpr: 1 });
+  await send({ type: "resize", width: 640, height: 480, dpr: 2 });
+  await until(() => transport.commands("Page.startScreencast")[1]);
+  expect(transport.commands("Page.startScreencast")[1]?.params).toMatchObject({ maxWidth: 1280, maxHeight: 960 });
+  expect(transport.commands("Emulation.setDeviceMetricsOverride")[1]?.params).toMatchObject({ width: 640, deviceScaleFactor: 2 });
+  expect(transport.commands("Input.dispatchMouseEvent")[0]?.params).toMatchObject({ type: "mouseWheel", x: 1, deltaX: 0, deltaY: 30 });
+  expect(transport.commands("Input.dispatchKeyEvent")[0]?.params).toMatchObject({ type: "keyDown", key: "A", code: "KeyA", text: "A", modifiers: 8 });
+  expect(transport.commands("Input.insertText")[0]?.params).toEqual({ text: "from clipboard" });
+  await send({ type: "navigate", url: "example.org" });
+  expect(a.messages.at(-1)).toMatchObject({ tab: { url: "https://example.org/" } });
+  await send({ type: "nav_action", action: "back" });
+  transport.emit("Page.frameStartedLoading");
+  expect(a.messages.at(-1)).toMatchObject({ tab: { loading: true } });
+  transport.emit("Page.frameStoppedLoading");
+  expect(a.messages.at(-1)).toMatchObject({ tab: { loading: false } });
+  await send({ type: "takeover", paused: true });
+  expect(b.messages.at(-1)).toMatchObject({ tab: { paused: true } });
+  browser.detachViewer(tabId, a.stream);
+  expect(transport.commands("Page.stopScreencast")).toHaveLength(1);
+  browser.detachViewer(tabId, b.stream);
+  await until(() => transport.commands("Page.stopScreencast").length === 2);
+  transport.frame();
+  expect(a.frames).toHaveLength(1);
+  expect(b.frames).toHaveLength(1);
+});
+
+test("daemon RPCs and owner-authenticated WebSocket carry browser state, input, and JPEG frames", async () => {
+  const transport = new MockCdp();
+  const t = await start({ cdpTransport: transport, config: { host: "0.0.0.0", allowLoopbackNoAuth: false } });
+  const auth = { authorization: `Bearer ${OWNER_TOKEN}` };
+  const { app } = await t.rpc("browser.apps.upsert", { app: { name: "Admin", url: "https://example.org" } }, auth);
+  expect(await t.rpc("browser.apps.list", {}, auth)).toEqual({ apps: [app] });
+  expect(await t.rpc("browser.tabs.list", {}, auth)).toMatchObject({ available: true, running: false, tabs: [] });
+  const { tab } = await t.rpc("browser.tabs.open", { appId: app.id }, auth);
+  expect(await t.rpc("browser.tabs.update", { tabId: tab.tabId, pinned: true }, auth)).toMatchObject({ tab: { pinned: true } });
+  expect(await t.rpc("browser.tabs.navigate", { tabId: tab.tabId, action: "reload" }, auth)).toMatchObject({ tab: { tabId: tab.tabId } });
+  expect(await t.rpc("browser.status", {}, auth)).toMatchObject({ managed: { available: true, running: true } });
+
+  const path = "/api/browser/stream";
+  const nonLoopback = Object.values(networkInterfaces()).flat().find((address) => address?.family === "IPv4" && !address.internal)?.address;
+  const url = nonLoopback ? new URL(t.url) : undefined;
+  if (url && nonLoopback) url.hostname = nonLoopback;
+  expect((await fetch(`${url?.origin ?? t.url}${path}`)).status).toBe(401);
+  expect((await fetch(`${t.url}${path}?token=wrong`)).status).toBe(401);
+  expect((await fetch(`${t.url}${path}?token=${OWNER_TOKEN}`, { headers: { origin: "https://untrusted.example" } })).status).toBe(403);
+  const ws = new WebSocket(`${t.url.replace(/^http/, "ws")}${path}?token=${OWNER_TOKEN}`);
+  const messages: unknown[] = [];
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = ({ data }) => messages.push(typeof data === "string" ? JSON.parse(data) : Array.from(new Uint8Array(data)));
+  await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject; });
+  try {
+    ws.send(JSON.stringify({ type: "subscribe", tabId: tab.tabId, width: 800, height: 600 }));
+    await until(() => transport.commands("Page.startScreencast").length);
+    transport.frame();
+    ws.send(JSON.stringify({ type: "paste", text: "hello" }));
+    await until(() => messages.length >= 2 && transport.commands("Input.insertText").length);
+    expect(messages[0]).toMatchObject({ type: "meta", tab: { pinned: true } });
+    expect(messages).toContainEqual([255, 216, 255, 217]);
+    await t.rpc("browser.stop_all", {}, auth);
+    await until(() => messages.some((frame) => (frame as { tab?: { paused: boolean } }).tab?.paused));
+  } finally {
+    ws.close();
+  }
+  await until(() => transport.commands("Page.stopScreencast").length);
+  expect(await t.rpc("browser.tabs.close", { tabId: tab.tabId }, auth)).toEqual({ ok: true, tabs: [] });
+  expect(await t.rpc("browser.apps.delete", { id: app.id }, auth)).toEqual({ ok: true, apps: [] });
+});
+
+test("agent browser tools work for an Orchestrator and runtime supplies structured-tool guidance", async () => {
+  let prompt = "";
+  let offered: string[] = [];
+  const t = await start({
+    cdpTransport: new MockCdp(),
+    script: (request) => {
+      prompt = request.system ?? "";
+      offered = request.tools.map(({ name }) => name);
+      return { text: "Done" };
+    },
+  });
+  const { role } = t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE });
+  const { app } = await t.rpc("browser.apps.upsert", { app: { name: "Slack", url: "https://example.org" } });
+  const call = (name: string, args: Record<string, unknown> = {}) => t.rpc("tools.call", { name, arguments: args, asRole: role.slug });
+  const opened = await call("helm_browser_open", { appId: app.id });
+  expect(opened).toMatchObject({ status: "ok", output: { tab: { appId: app.id } } });
+  const { tabId } = opened.output.tab;
+  expect(await call("helm_browser_tabs")).toMatchObject({ status: "ok", output: { apps: [app], tabs: [{ tabId }], chromeTabs: [] } });
+  expect(await call("helm_browser_action", { tabId, mode: "auto", action: { kind: "snapshot_aria" } })).toMatchObject({
+    status: "ok", output: { via: "managed_playwright", ok: true, tabId },
+  });
+  expect(await call("helm_browser_takeover", { tabId, reason: "Sign in" })).toMatchObject({ status: "ok", output: { paused: true } });
+  expect(await call("helm_browser_action", { tabId, action: { kind: "snapshot_aria" } })).toMatchObject({
+    output: { ok: false, humanTakeover: true },
+  });
+  expect(await call("helm_browser_close", { tabId })).toMatchObject({ status: "ok", output: { ok: true, tabs: [] } });
+  expect(t.daemon.tools.list().filter(({ name }) => /^helm_browser_.*(?:cookie|storage)/.test(name))).toEqual([]);
+  const { runId } = await t.rpc("run.dispatch", { agent: role.slug, message: "Check Slack" });
+  expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+  expect(prompt).toContain("Prefer structured tools (registered MCP servers");
+  expect(prompt).toContain("Never attempt to read cookies or credentials");
+  expect(offered).toContain("helm_browser_action");
+});
+
+test("loopback browser streams can subscribe without a token when configured", async () => {
+  const t = await start({ cdpTransport: new MockCdp(), config: { allowLoopbackNoAuth: true } });
+  const { tab } = await t.rpc("browser.tabs.open");
+  const ws = new WebSocket(`${t.url.replace(/^http/, "ws")}/api/browser/stream`);
+  try {
+    const frames: unknown[] = [];
+    ws.onmessage = ({ data }) => frames.push(JSON.parse(String(data)));
+    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject; });
+    ws.send(JSON.stringify({ type: "subscribe", tabId: tab.tabId, width: 800, height: 600 }));
+    expect(await until(() => frames[0])).toMatchObject({ type: "meta", tab: { tabId: tab.tabId } });
+    await t.rpc("browser.tabs.close", { tabId: tab.tabId });
+    expect(await until(() => frames.find((f) => (f as { type: string }).type === "closed"))).toEqual({ type: "closed", tabId: tab.tabId });
+  } finally {
+    ws.close();
+  }
+});
+
+test("managed routing falls back to Playwright on Chromium startup failure and recognizes its existing tab IDs", async () => {
+  class FailedCdp extends MockCdp {
+    override async send<T>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
+      if (method === "Browser.getVersion") throw new Error("DevTools failed to start");
+      return super.send(method, params, sessionId);
+    }
+  }
+  let started = 0;
+  const t = await start({
+    cdpTransport: new FailedCdp(),
+    playwrightLoader: async () => ({
+      chromium: {
+        launchPersistentContext: async () => {
+          started++;
+          return {
+            close: async () => {},
+            newPage: async () => ({
+              url: () => "about:blank",
+              title: async () => "Fallback",
+              evaluate: async () => "Playwright",
+              isClosed: () => false,
+            }),
+          };
+        },
+      },
+    }),
+  });
+  const action = { kind: "snapshot_aria" };
+  const first = await t.rpc("browser.action", { mode: "managed-pod", action });
+  expect(first).toMatchObject({ via: "managed_playwright", ok: true, ariaSnapshot: "Playwright" });
+  expect(await t.rpc("browser.action", { mode: "auto", tabId: first.tabId, action })).toMatchObject({ tabId: first.tabId, ok: true });
+  expect(started).toBe(1);
+});

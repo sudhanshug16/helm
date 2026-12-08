@@ -6,6 +6,7 @@ import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, t
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
+  BrowserStreamClientMessage,
   ClientId,
   ClientUpdateRegistration,
   PeerUpdateRequest,
@@ -35,6 +36,8 @@ import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
 import { AndroidCommandQueue } from "./android/command-queue";
 import { authenticateMesh, authenticateOwner, isAllowedOrigin } from "./auth";
+import { CdpBrowserPod, type BrowserStreamViewer, type CdpTransport } from "./browser/cdp-browser";
+import { WebAppsStore } from "./browser/web-apps";
 import { ExtensionHub, type HubSocket } from "./browser/extension-hub";
 import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
@@ -84,6 +87,8 @@ export interface HelmDaemonOptions {
   llmProviders?: Record<string, LlmProvider>;
   /** fetch used for LLM, Slack, MCP-over-HTTP and mesh calls. */
   fetch?: typeof fetch;
+  cdpBrowser?: CdpBrowserPod;
+  cdpTransport?: CdpTransport;
   playwrightLoader?: () => Promise<unknown>;
   learnerSettleMs?: number;
   learnerExtractor?: BoundaryExtractor;
@@ -119,7 +124,8 @@ export interface DaemonListener {
 
 type WsData =
   | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void; client?: ClientUpdateRegistration }
-  | { kind: "chrome" };
+  | { kind: "chrome" }
+  | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean };
 
 type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void } };
 
@@ -157,6 +163,8 @@ export class HelmDaemon {
   readonly sharedPods: SharedPodConfigStore;
   readonly extHub: ExtensionHub;
   readonly playwright: PlaywrightPod;
+  readonly webApps: WebAppsStore;
+  readonly cdpBrowser: CdpBrowserPod;
   readonly browser: BrowserRouter;
   readonly android: AndroidCommandQueue;
   readonly secretRequests: SecretRequestManager;
@@ -216,10 +224,20 @@ export class HelmDaemon {
       logger: this.logger,
       loader: opts.playwrightLoader,
     });
+    this.webApps = new WebAppsStore(this.core);
+    this.cdpBrowser = opts.cdpBrowser ?? new CdpBrowserPod({
+      profileDir: join(this.config.dataDir, "browser-profile"),
+      headless: this.config.playwrightHeadless,
+      enabled: this.config.enablePlaywright,
+      webApps: this.webApps,
+      transport: opts.cdpTransport,
+      env,
+    });
     this.browser = new BrowserRouter({
       podId: this.core.podId,
       hub: this.extHub,
       playwright: this.playwright,
+      cdpBrowser: this.cdpBrowser,
       peers: () => this.mesh,
       logger: this.logger,
     });
@@ -341,6 +359,8 @@ export class HelmDaemon {
     registerCoreTools(this.tools, {
       core: this.core,
       browser: this.browser,
+      cdpBrowser: this.cdpBrowser,
+      webApps: this.webApps,
       extHub: this.extHub,
       mcp: this.mcpClients,
       cli: this.cli,
@@ -673,6 +693,9 @@ export class HelmDaemon {
         message(ws, message) {
           daemon.wsMessage(ws, message);
         },
+        drain(ws) {
+          if (ws.data.kind === "browser_stream") ws.data.backpressured = false;
+        },
         close(ws) {
           daemon.wsClose(ws);
         },
@@ -703,7 +726,7 @@ export class HelmDaemon {
     await this.seedMainAgent();
     this.internalEvents.start(this.opts.background !== false);
     this.runtime.start();
-    await Promise.all([this.playwright.detect(), this.setupTailscale()]);
+    await Promise.all([this.cdpBrowser.detect(), this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
     this.syncSharedPods();
@@ -750,7 +773,7 @@ export class HelmDaemon {
     this.decisionGate.stop();
     this.extHub.shutdown();
     this.mcpClients.close();
-    await this.playwright.close();
+    await Promise.all([this.cdpBrowser.stop(), this.playwright.close()]);
     for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
     if (this.ownsCore) this.core.close();
@@ -771,6 +794,12 @@ export class HelmDaemon {
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
       if (server.upgrade(req, { data: { kind: "events", subscribed: false, client: metadata.success ? metadata.data : undefined } })) return undefined;
+      return new Response("Expected WebSocket upgrade", { status: 426 });
+    }
+    if (url.pathname === "/api/browser/stream") {
+      if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
+      if (!authenticateOwner(req, ip, this.config, { allowQueryToken: true })) return new Response("Unauthorized", { status: 401 });
+      if (server.upgrade(req, { data: { kind: "browser_stream" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -797,6 +826,7 @@ export class HelmDaemon {
       this.extHub.open(ws as unknown as HubSocket);
       return;
     }
+    if (ws.data.kind === "browser_stream") return;
     this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId });
   }
 
@@ -804,6 +834,10 @@ export class HelmDaemon {
     const data = ws.data;
     if (data.kind === "chrome") {
       this.extHub.message(ws as unknown as HubSocket, message);
+      return;
+    }
+    if (data.kind === "browser_stream") {
+      void this.browserStreamMessage(ws, data, message);
       return;
     }
     let frame: HelmClientFrame;
@@ -848,10 +882,56 @@ export class HelmDaemon {
     }
   }
 
+  private async browserStreamMessage(
+    ws: ServerWebSocket<WsData>, data: Extract<WsData, { kind: "browser_stream" }>, message: string | Buffer,
+  ): Promise<void> {
+    let subscription: BrowserStreamViewer | undefined;
+    try {
+      const msg = BrowserStreamClientMessage.parse(JSON.parse(String(message)));
+      if (msg.type === "subscribe") {
+        if (data.tabId !== undefined && data.viewer) this.cdpBrowser.detachViewer(data.tabId, data.viewer);
+        const viewer: BrowserStreamViewer = {
+          sendJson: (frame) => {
+            if (data.viewer !== viewer) return;
+            ws.send(JSON.stringify(frame));
+            if (frame.type === "closed") {
+              data.tabId = undefined;
+              data.viewer = undefined;
+            }
+          },
+          sendBinary: (jpeg) => {
+            if (data.viewer === viewer && !data.backpressured && ws.send(jpeg) === -1) data.backpressured = true;
+          },
+        };
+        subscription = viewer;
+        data.tabId = msg.tabId;
+        data.viewer = viewer;
+        await this.cdpBrowser.attachViewer(msg.tabId, viewer, {
+          width: msg.width, height: msg.height, dpr: msg.dpr, quality: msg.quality,
+        });
+      } else {
+        if (data.tabId === undefined || !data.viewer) throw new Error("Subscribe to a browser tab first");
+        await this.cdpBrowser.handleClientMessage(data.tabId, data.viewer, msg);
+      }
+    } catch (error) {
+      if (subscription) {
+        if (data.viewer !== subscription) return;
+        if (data.tabId !== undefined) this.cdpBrowser.detachViewer(data.tabId, subscription);
+        data.tabId = undefined;
+        data.viewer = undefined;
+      }
+      ws.send(JSON.stringify({ type: "error", message: errorMessage(error) }));
+    }
+  }
+
   private wsClose(ws: ServerWebSocket<WsData>): void {
     const data = ws.data;
     if (data.kind === "chrome") this.extHub.close(ws as unknown as HubSocket);
-    else {
+    else if (data.kind === "browser_stream") {
+      if (data.tabId !== undefined && data.viewer) this.cdpBrowser.detachViewer(data.tabId, data.viewer);
+      data.viewer = undefined;
+      data.tabId = undefined;
+    } else {
       data.unsub?.();
       if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
     }
@@ -914,7 +994,7 @@ export class HelmDaemon {
         browser: {
           capabilities: this.browser.localCapabilities(),
           chromeExtension: this.extHub.status(),
-          managedPlaywright: { available: this.playwright.available, running: this.playwright.running },
+          managedPlaywright: { available: this.cdpBrowser.available || this.playwright.available, running: this.cdpBrowser.running || this.playwright.running },
         },
         peers: this.mesh.peerStates(),
         pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, isAnchor: p.isAnchor, browsers: p.capabilities.browsers })),

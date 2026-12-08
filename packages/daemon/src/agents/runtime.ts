@@ -338,6 +338,8 @@ export class AgentRuntime {
         "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, other agents, memory, decisions, browser, MCP servers, CLIs).",
         "Every side-effecting tool call is checked by the owner's policy engine. If a call needs approval the run pauses until the owner decides; never try to route around a denial.",
         "Messages in history are prefixed with [message id] author (type). Cite message ids as provenance when recording facts or proposing boundaries.",
+        "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. Browser automation is slower and uses more tokens. If the user wants help with a service and no structured integration is configured, use helm_browser_* as needed and briefly suggest setting up the integration for faster, cheaper runs.",
+        "When a message references an attached browser tab or sidebar Web App, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
         "Reply with your final answer as plain text when you are done.",
       ].join("\n"),
     ];

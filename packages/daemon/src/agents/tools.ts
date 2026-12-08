@@ -3,6 +3,7 @@ import {
   AgentId,
   AgentKind,
   BrowserAction,
+  DaemonSystemMethods,
   DecisionResolution,
   globMatch,
   MemoryFactType,
@@ -21,6 +22,8 @@ import {
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AndroidCommandQueue } from "../android/command-queue";
+import type { CdpBrowserPod } from "../browser/cdp-browser";
+import type { WebAppsStore } from "../browser/web-apps";
 import type { ExtensionHub } from "../browser/extension-hub";
 import { BrowserMode, type BrowserRouter } from "../browser/router";
 import type { SlackConnector } from "../events/connectors/slack";
@@ -31,6 +34,8 @@ import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
 export interface ToolServices {
   core: HelmCore;
   browser: BrowserRouter;
+  cdpBrowser: CdpBrowserPod;
+  webApps: WebAppsStore;
   extHub: ExtensionHub;
   mcp: McpClientManager;
   cli: CliRunner;
@@ -651,12 +656,51 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
 
   /* ------------------------------- browser ------------------------------- */
 
+  const browserAlias = (primary: string) => `helm.${primary}`;
+
+  t({
+    name: "helm_browser_tabs",
+    title: "List browser tabs and Web Apps",
+    description: "Find configured sidebar Web Apps, pod browser tabs, and delegated Chrome tabs.",
+    input: z.object({}),
+    policyName: "browser.tabs",
+    policyAlias: browserAlias,
+    riskClass: "read",
+    readOnly: true,
+    run: async () => ({ apps: s.webApps.listApps(), tabs: await s.cdpBrowser.listTabs(), chromeTabs: s.extHub.tabs() }),
+  });
+
+  t({
+    name: "helm_browser_open",
+    title: "Open pod browser tab",
+    description: "Open a URL or open and focus a sidebar Web App by appId.",
+    input: DaemonSystemMethods["browser.tabs.open"].input,
+    policyName: "browser.open",
+    policyAlias: browserAlias,
+    riskClass: "low_write",
+    target: (i) => i.appId ? s.webApps.listApps().find(({ id }) => id === i.appId)?.url ?? i.appId : i.url ?? "",
+    run: async (i) => s.cdpBrowser.openTab(i),
+  });
+
+  t({
+    name: "helm_browser_close",
+    title: "Close pod browser tab",
+    description: "Close a pod-hosted browser tab by tabId.",
+    input: DaemonSystemMethods["browser.tabs.close"].input,
+    policyName: "browser.close",
+    policyAlias: browserAlias,
+    riskClass: "low_write",
+    target: (i) => `tab:${i.tabId}`,
+    run: async (i) => s.cdpBrowser.closeTab(i.tabId),
+  });
+
   t({
     name: "helm_browser_status",
     title: "Browser status",
     description: "Browser capabilities across the mesh: delegated Chrome tabs and managed browsers.",
     input: z.object({}),
     policyName: "browser.status",
+    policyAlias: browserAlias,
     riskClass: "read",
     readOnly: true,
     run: async () => ({ local: s.browser.localCapabilities(), chrome: s.extHub.status(), tabs: s.extHub.tabs() }),
@@ -675,6 +719,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       timeoutMs: z.number().int().positive().max(120_000).default(15_000),
     }),
     policyName: (i) => `browser.${i.action.kind}`,
+    policyAlias: browserAlias,
     policyProbe: "browser.navigate",
     riskClass: (i) => (i.action.kind === "snapshot_aria" || i.action.kind === "screenshot" ? "read" : "low_write"),
     target: (i) => (i.action.kind === "navigate" ? i.action.url : i.tabId !== undefined ? `tab:${i.tabId}` : i.mode),
@@ -684,13 +729,14 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_browser_takeover",
     title: "Request human takeover",
-    description: "Ask the human to take over a delegated Chrome tab (captcha, login). Automation pauses until they resume.",
+    description: "Ask the human to take over a pod browser or delegated Chrome tab. Automation pauses until they resume.",
     input: z.object({ tabId: z.number().int(), reason: z.string().min(1) }),
     policyName: "browser.takeover",
+    policyAlias: browserAlias,
     riskClass: "low_write",
     target: (i) => `tab:${i.tabId}`,
     run: async (i) => {
-      s.extHub.requestTakeover(i.tabId, i.reason);
+      s.browser.requestTakeover(i.tabId, i.reason);
       return { ok: true, paused: true };
     },
   });
