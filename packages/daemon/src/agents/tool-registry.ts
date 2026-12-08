@@ -40,6 +40,9 @@ export interface HelmTool<I = Record<string, unknown>> {
   readOnly?: boolean;
   /** Never callable by agents (e.g. resolving decisions). */
   ownerOnly?: boolean;
+  /** Disabled tools are hidden and fail before validation or policy evaluation. */
+  enabled?: () => boolean;
+  disabledMessage?: string;
   /** Custom visibility for a role (defaults to allowedTools glob over policyProbe/policyName). */
   visibleTo?: (role: AgentRole) => boolean;
   run(input: I, ctx: ToolContext): Promise<unknown>;
@@ -99,7 +102,7 @@ export class ToolRegistry {
   }
 
   list(): HelmTool<any>[] {
-    return [...this.tools.values()];
+    return [...this.tools.values()].filter((tool) => tool.enabled?.() ?? true);
   }
 
   policyNameOf(tool: HelmTool<any>, input: unknown): string {
@@ -120,6 +123,7 @@ export class ToolRegistry {
   async invoke(name: string, rawInput: unknown, ctx: ToolContext): Promise<ToolInvocation> {
     const tool = this.tools.get(name);
     if (!tool) return { status: "error", error: `unknown tool ${name}` };
+    if (tool.enabled?.() === false) return { status: "error", error: tool.disabledMessage ?? `${name} is disabled` };
     const parsed = tool.input.safeParse(rawInput ?? {});
     if (!parsed.success) {
       return { status: "error", error: `invalid input for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"} ${i.message}`).join("; ")}` };

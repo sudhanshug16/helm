@@ -68,6 +68,7 @@ import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { CliRunner } from "./tools/cli-runner";
 import { createLogger, errorMessage, type Logger } from "./util/log";
+import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
 import { sseFrame } from "./util/sse";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
@@ -97,6 +98,7 @@ export interface HelmDaemonOptions {
   /** How long `mesh.add_peer` waits for the initial backfill before returning `syncing: true` (default 2000 ms). */
   addPeerWaitMs?: number;
   updateInstaller?: InstallerHooks;
+  t3CodeRunner?: T3CodeCommandRunner;
   /**
    * Seed the Main agent + catch-all routing rule on a pod with no agents
    * (default true; `HELM_SEED_MAIN_AGENT=0` also disables it).
@@ -136,6 +138,7 @@ export class HelmDaemon {
   readonly secrets: SecretStore;
   readonly llm: LlmRouter;
   readonly tools: ToolRegistry;
+  readonly t3Code: T3CodeIntegration;
   /** Pod approval mode: open (default) / decision model / manual Inbox. */
   readonly decisionGate: DecisionModelGate;
   readonly runtime: AgentRuntime;
@@ -333,6 +336,8 @@ export class HelmDaemon {
       reloadSlack: () => this.slack.reload(true),
     });
     this.tools = new ToolRegistry(this.core, this.decisionGate);
+    this.t3Code = new T3CodeIntegration({ core: this.core, env, logger: this.logger, runner: opts.t3CodeRunner });
+    registerT3CodeTools(this.tools, this.t3Code);
     registerCoreTools(this.tools, {
       core: this.core,
       browser: this.browser,
@@ -356,6 +361,7 @@ export class HelmDaemon {
       tools: this.tools,
       logger: this.logger,
       maxTurns: this.config.maxAgentTurns,
+      promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       acp: {
         mcpUrl: () => `${this.url}/mcp`,
         ownerToken: this.config.ownerToken,
@@ -680,6 +686,7 @@ export class HelmDaemon {
       secrets: this.secrets,
       mcpServers: () => this.mcpClients.list(),
       decisionCredential: () => this.decisionGate.getConfig().apiKeyEnvOrRef,
+      t3Code: this.t3Code,
     });
   }
 

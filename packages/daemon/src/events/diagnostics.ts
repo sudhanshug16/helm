@@ -1,6 +1,7 @@
 import type { HelmCore } from "@helm/core";
 import { matchRoutingRule, type DiagnosticIssue, type DiagnosticsResult, type McpServerConfig } from "@helm/protocol";
 import { redactTokens } from "../agents/self-config-tools";
+import type { T3CodeIntegration } from "../integrations/t3-code";
 import { SecretStore } from "../secrets";
 
 interface DiagnosticsServices {
@@ -8,10 +9,21 @@ interface DiagnosticsServices {
   secrets: SecretStore;
   mcpServers: () => McpServerConfig[];
   decisionCredential: () => string | undefined;
+  t3Code?: T3CodeIntegration;
 }
 
-export function diagnostics({ core, secrets, mcpServers, decisionCredential }: DiagnosticsServices): DiagnosticsResult {
+export async function diagnostics({ core, secrets, mcpServers, decisionCredential, t3Code }: DiagnosticsServices): Promise<DiagnosticsResult> {
   const issues: DiagnosticIssue[] = [];
+  if (t3Code?.isEnabled()) {
+    const detection = await t3Code.detect();
+    if (!detection.available && t3Code.isEnabled()) {
+      issues.push({
+        kind: "connector_unavailable", target: "T3 Code",
+        message: "T3 Code is enabled but the t3 CLI is unavailable on this pod.",
+        cause: detection.error ? redactTokens(detection.error) : undefined,
+      });
+    }
+  }
   function checkRefs(target: string, value: unknown): string[] {
     const missing = new Set<string>();
     function visit(entry: unknown): void {

@@ -1,0 +1,388 @@
+import { HelmError, type HelmCore } from "@helm/core";
+import {
+  globMatch, mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeThreadSummary,
+  type AgentRole, type T3CodeConfigPatch, type T3CodeDetection, type Thread,
+} from "@helm/protocol";
+import { resolve } from "node:path";
+import { z } from "zod";
+import { findExecutable, type Env } from "../acp/presets";
+import type { ToolContext, ToolRegistry } from "../agents/tool-registry";
+import { errorMessage, type Logger } from "../util/log";
+
+export interface T3CodeExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+interface CommandOptions {
+  env: Env;
+  stdin?: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export type T3CodeCommandRunner = (binary: string, argv: string[], options: CommandOptions) => Promise<T3CodeExecResult>;
+
+const runCommand: T3CodeCommandRunner = async (binary, argv, { env, stdin, timeoutMs, signal }) => {
+  signal?.throwIfAborted();
+  const proc = Bun.spawn([binary, ...argv], {
+    env,
+    stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  // End the local CLI wait even when the CLI ignores SIGTERM.
+  const kill = () => { proc.kill("SIGKILL"); };
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    kill();
+  }, timeoutMs);
+  signal?.addEventListener("abort", kill, { once: true });
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+    ]);
+    signal?.throwIfAborted();
+    if (timedOut) throw new Error(`timed out after ${timeoutMs} ms. A submitted T3 Code turn may still be running`);
+    return { exitCode, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", kill);
+  }
+};
+
+const SETTINGS = "Settings → Integrations → T3 Code";
+const DISABLED = `T3 Code is disabled. Enable it in ${SETTINGS}.`;
+const COMMAND_TIMEOUT_MS = 15_000;
+const MAX_SHOW_CHARS = 40_000;
+
+const text = z.string().trim().min(1);
+const positional = text.refine((value) => !value.startsWith("-"), "Must not start with a dash");
+const message = z.string().min(1);
+const statusInput = z.object({ refresh: z.boolean().optional() });
+const listInput = z.object({ project: text.optional(), limit: z.number().int().min(1).max(50).optional() });
+const startInput = z.object({
+  project: positional.optional(), message, title: text.optional(), generateTitle: z.boolean().optional(),
+  provider: text.optional(), model: text.optional(),
+  options: z.union([
+    z.array(text.regex(/^[^=]+=/, "Expected id=value")),
+    z.record(text.regex(/^[^=]+$/, "Expected an option id"), z.union([z.string(), z.number(), z.boolean()])),
+  ]).optional(),
+  worktree: text.optional(), branch: text.optional(), wait: z.boolean().optional(),
+});
+const sendInput = z.object({ threadId: positional, message, wait: z.boolean().optional() });
+const showInput = z.object({ threadId: positional, messages: z.number().int().nonnegative().optional() });
+const statusOutput = z.object({
+  service: z.object({ supported: z.boolean(), installed: z.boolean(), installedVersion: z.string().nullish() }),
+  connect: z.object({ enabled: z.boolean() }),
+  lan: z.object({ enabled: z.boolean() }),
+});
+const threadListExtras = z.object({
+  createdAt: z.string().optional().catch(undefined),
+  latestRunId: z.string().optional().catch(undefined),
+});
+const showLink = z.object({ thread: z.object({ link: z.string().nullish() }) });
+const threadOutput = z.looseObject({ threadId: z.string().min(1).optional(), link: z.string().nullish() });
+
+const baseDirArgs = (config: T3CodeConfig) => config.baseDir ? ["--base-dir", config.baseDir] : [];
+
+export class T3CodeIntegration {
+  private readonly env: Env;
+  private readonly runner: T3CodeCommandRunner;
+  private cache?: { binaryPath?: string; baseDir?: string; expiresAt: number; detection: Promise<T3CodeDetection> };
+
+  constructor(private readonly deps: {
+    core: HelmCore;
+    env?: Env;
+    logger?: Logger;
+    runner?: T3CodeCommandRunner;
+    cacheTtlMs?: number;
+  }) {
+    this.env = deps.env ?? process.env;
+    this.runner = deps.runner ?? runCommand;
+  }
+
+  getConfig(): T3CodeConfig {
+    const stored = T3CodeConfig.safeParse(this.deps.core.settings.get<unknown>(T3_CODE_SETTING_KEY, undefined));
+    return stored.success ? stored.data : T3CodeConfig.parse({});
+  }
+
+  setConfig(patch: T3CodeConfigPatch): T3CodeConfig {
+    const current = this.getConfig();
+    const next = mergeT3CodeConfig(current, patch);
+    this.deps.core.settings.set(T3_CODE_SETTING_KEY, next);
+    if (next.binaryPath !== current.binaryPath || next.baseDir !== current.baseDir) this.cache = undefined;
+    return next;
+  }
+
+  isEnabled(): boolean {
+    return this.getConfig().enabled;
+  }
+
+  async detect(refresh = false, configOverride?: T3CodeConfig): Promise<T3CodeDetection> {
+    let config: T3CodeConfig;
+    try {
+      config = configOverride ?? this.getConfig();
+    } catch (error) {
+      return { available: false, error: errorMessage(error) };
+    }
+    if (configOverride) return this.probe(config);
+    const cached = this.cache;
+    if (!refresh && cached && cached.expiresAt > Date.now() &&
+        cached.binaryPath === config.binaryPath && cached.baseDir === config.baseDir) {
+      return cached.detection;
+    }
+    const entry = {
+      binaryPath: config.binaryPath, baseDir: config.baseDir, expiresAt: Infinity,
+      detection: this.probe(config),
+    };
+    this.cache = entry;
+    const detection = await entry.detection;
+    entry.expiresAt = Date.now() + (this.deps.cacheTtlMs ?? 30_000);
+    return detection;
+  }
+
+  private binary(config: T3CodeConfig): string {
+    const command = config.binaryPath ? resolve(config.binaryPath) : "t3";
+    const path = findExecutable(command, this.env)?.path;
+    if (!path) throw new Error(config.binaryPath ? `t3 CLI is missing or not executable at ${command}` : "t3 CLI not found on PATH or in standard install locations");
+    return resolve(path);
+  }
+
+  private async execute(binary: string, argv: string[], options: Omit<CommandOptions, "env">): Promise<T3CodeExecResult> {
+    try {
+      return await this.runner(binary, argv, { env: this.env, ...options });
+    } catch (error) {
+      throw new Error(`t3 ${argv.slice(0, argv[0] === "thread" ? 2 : 1).join(" ")}: ${errorMessage(error)}`);
+    }
+  }
+
+  private checkExit(command: string, result: T3CodeExecResult): void {
+    if (result.exitCode === 0) return;
+    const details = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n").slice(0, 4000);
+    throw new Error(`t3 ${command} exited with code ${result.exitCode}${details ? `: ${details}` : ""}`);
+  }
+
+  private async probe(config: T3CodeConfig): Promise<T3CodeDetection> {
+    let binaryPath: string | undefined;
+    let cliVersion: string | undefined;
+    try {
+      binaryPath = this.binary(config);
+      const options = { timeoutMs: COMMAND_TIMEOUT_MS };
+      const version = await this.execute(binaryPath, ["--version"], options);
+      this.checkExit("--version", version);
+      cliVersion = `${version.stdout}\n${version.stderr}`.match(/\bv?(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)\b/)?.[1];
+      if (!cliVersion) throw new Error("t3 --version returned an unrecognized version");
+      const result = await this.execute(binaryPath, ["status", ...baseDirArgs(config), "--json"], options);
+      this.checkExit("status", result);
+      const { service, connect, lan } = statusOutput.parse(JSON.parse(result.stdout));
+      return {
+        available: true, binaryPath, cliVersion,
+        serviceSupported: service.supported, serviceInstalled: service.installed, serviceVersion: service.installedVersion ?? undefined,
+        connectEnabled: connect.enabled, lanEnabled: lan.enabled,
+      };
+    } catch (error) {
+      return { available: false, binaryPath, cliVersion, error: errorMessage(error) };
+    }
+  }
+
+  async test(patch?: T3CodeConfigPatch, project?: string) {
+    const config = mergeT3CodeConfig(this.getConfig(), patch ?? {});
+    const detection = await this.detect(true, config);
+    if (!detection.available) return { ok: false, detection, error: detection.error ?? "t3 CLI not available" };
+    const resolved = project ?? config.defaultProject;
+    if (!resolved) return { ok: true, detection };
+    try {
+      const threads = await this.readThreads(config, resolved);
+      return { ok: true, detection, sampleThreadCount: threads.length };
+    } catch (error) {
+      return { ok: false, detection, error: errorMessage(error) };
+    }
+  }
+
+  private enabledConfig(): T3CodeConfig {
+    const config = this.getConfig();
+    if (!config.enabled) throw new HelmError("bad_request", DISABLED);
+    return config;
+  }
+
+  async status(refresh?: boolean): Promise<T3CodeDetection> {
+    this.enabledConfig();
+    return this.detect(refresh);
+  }
+
+  private mappedProject(config: T3CodeConfig, taskId?: ToolContext["taskId"]): string | undefined {
+    const task = taskId ? this.deps.core.tasks.get(taskId) : undefined;
+    if (task) {
+      const slug = task.projectId ? this.deps.core.getProject(task.projectId)?.slug : undefined;
+      const mappings = Object.entries(config.projectMappings);
+      for (const key of [task.projectId, slug, task.origin?.channelOrRepo]) {
+        if (!key) continue;
+        const match = mappings.find(([name]) => name === key) ??
+          mappings.find(([name]) => name.toLowerCase() === key.toLowerCase());
+        if (match) return match[1];
+      }
+    }
+    return config.defaultProject;
+  }
+
+  resolveProject(explicitProject?: string, ctx?: ToolContext): string {
+    const project = explicitProject ?? this.mappedProject(this.getConfig(), ctx?.taskId);
+    if (project) return project;
+    throw new HelmError("bad_request", `Pass project or configure a default project or project mapping in ${SETTINGS}.`);
+  }
+
+  private async readThreads(config: T3CodeConfig, project: string, signal?: AbortSignal): Promise<unknown[]> {
+    const result = await this.execute(this.binary(config),
+      ["thread", "list", ...baseDirArgs(config), "--project", project, "--json"], { timeoutMs: COMMAND_TIMEOUT_MS, signal });
+    this.checkExit("thread list", result);
+    return z.array(z.unknown()).parse(JSON.parse(result.stdout));
+  }
+
+  async listThreads(input: z.infer<typeof listInput>, ctx?: ToolContext) {
+    const config = this.enabledConfig();
+    const project = this.resolveProject(input.project, ctx);
+    const threads = await this.readThreads(config, project, ctx?.signal);
+    return threads.flatMap((entry) => {
+      const parsed = T3CodeThreadSummary.safeParse(entry);
+      if (!parsed.success) return [];
+      return [{ ...threadListExtras.parse(entry), ...parsed.data }];
+    }).slice(0, Math.min(input.limit ?? 20, 50));
+  }
+
+  async startThread(input: z.infer<typeof startInput>, ctx?: ToolContext) {
+    const config = this.enabledConfig();
+    const project = this.resolveProject(input.project, ctx);
+    if (!positional.safeParse(project).success) throw new HelmError("bad_request", "The T3 Code project must be nonempty and cannot start with a dash.");
+    const provider = input.provider ?? config.defaultProvider;
+    const model = input.model ?? config.defaultModel;
+    const worktree = input.worktree ?? config.defaultWorktree;
+    const options = Array.isArray(input.options) ? input.options : Object.entries(input.options ?? {}).map(([id, value]) => `${id}=${value}`);
+    if (input.provider && !model) throw new HelmError("bad_request", "Pass a model when specifying a T3 Code provider.");
+    if (options.length && (!provider || !model)) throw new HelmError("bad_request", "T3 Code model options require both a provider and a model.");
+    const args = [
+      ...(input.title ? ["--title", input.title] : []),
+      ...(input.generateTitle ? ["--generate-title"] : []),
+      ...(provider && model ? ["--provider", provider] : []),
+      ...(model ? ["--model", model] : []),
+      ...options.flatMap((option) => ["--option", option]),
+      ...(worktree ? ["--worktree", worktree] : []),
+      ...(input.branch ? ["--branch", input.branch] : []),
+    ];
+    const result = await this.submit(config, "start", args, project, input, ctx);
+    if (ctx?.taskId && result.threadId) {
+      try {
+        this.deps.core.addBreadcrumb({
+          taskId: ctx.taskId, kind: "note", label: `Delegated to T3 Code: ${input.title ?? result.threadId}`.slice(0, 300),
+          actorId: ctx.roleId ?? "owner",
+          payload: { integration: "t3_code", threadId: result.threadId, link: result.link, project, status: result.status },
+        });
+      } catch (error) {
+        this.deps.logger?.warn("could not record T3 Code task breadcrumb", { error: errorMessage(error) });
+      }
+    }
+    return result;
+  }
+
+  async sendThread(input: z.infer<typeof sendInput>, ctx?: ToolContext) {
+    const config = this.enabledConfig();
+    return this.submit(config, "send", [], positional.parse(input.threadId), input, ctx);
+  }
+
+  private async submit(config: T3CodeConfig, command: "start" | "send", args: string[], target: string,
+    input: { wait?: boolean; message: string }, ctx?: ToolContext) {
+    const wait = input.wait ?? config.waitByDefault;
+    const result = await this.execute(this.binary(config),
+      ["thread", command, ...baseDirArgs(config), ...args, ...(wait ? ["--wait"] : []), "--json", target, "-"],
+      { stdin: input.message, timeoutMs: wait ? config.waitTimeoutMs : COMMAND_TIMEOUT_MS, signal: ctx?.signal });
+    const waiting = wait && result.exitCode === 2;
+    if (!waiting) this.checkExit(`thread ${command}`, result);
+    const output = result.stdout.trim();
+    let body: z.infer<typeof threadOutput>;
+    try {
+      body = threadOutput.parse(JSON.parse(output));
+    } catch (error) {
+      if (!waiting) throw new Error(`t3 thread ${command} returned invalid JSON: ${errorMessage(error)}`);
+      body = { detail: (output || result.stderr.trim()).slice(0, 4000) };
+    }
+    const threadId = body.threadId ?? (command === "send" ? target : undefined);
+    let link = body.link ?? undefined;
+    // The CLI's wait response carries a run result without a thread link.
+    if (!link && threadId) {
+      try {
+        const detail = await this.showThread({ threadId, messages: 0 }, ctx);
+        const parsed = showLink.safeParse(detail);
+        if (parsed.success) link = parsed.data.thread.link ?? undefined;
+      } catch {
+        // A failed lookup must not turn a submitted message into a failed call.
+      }
+    }
+    return {
+      ...body, threadId, link,
+      status: waiting ? "waiting_input" : wait ? "completed" : typeof body.status === "string" ? body.status : "queued",
+    };
+  }
+
+  async showThread(input: z.infer<typeof showInput>, ctx?: ToolContext) {
+    const config = this.enabledConfig();
+    const result = await this.execute(this.binary(config), [
+      "thread", "show", ...baseDirArgs(config),
+      ...(input.messages !== undefined ? ["--messages", String(input.messages)] : []), "--json", positional.parse(input.threadId),
+    ], { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx?.signal });
+    this.checkExit("thread show", result);
+    const output = JSON.parse(result.stdout) as unknown;
+    if (result.stdout.length <= MAX_SHOW_CHARS) return output;
+    const detail = z.object({ thread: z.unknown(), messages: z.array(z.unknown()), error: z.unknown() }).parse(output);
+    const messages = [];
+    let remaining = MAX_SHOW_CHARS;
+    for (const entry of detail.messages.slice().reverse()) {
+      const encoded = JSON.stringify(entry);
+      if (encoded.length > remaining) {
+        if (!messages.length) messages.push({ preview: encoded.slice(0, remaining) });
+        break;
+      }
+      messages.push(entry);
+      remaining -= encoded.length;
+    }
+    return { ...detail, messages: messages.reverse(), truncated: true };
+  }
+
+  promptSection(role: AgentRole, thread: Thread): string | undefined {
+    const config = this.getConfig();
+    if (!config.enabled || !role.allowedTools.some((pattern) => globMatch(pattern, "helm.t3.thread.start"))) return undefined;
+    const project = this.mappedProject(config, thread.taskId);
+    return [
+      "## T3 Code delegation",
+      "T3 Code is enabled on this pod for coding, PR, merge, debugging, and repository tasks.",
+      "Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start. Follow up with helm_t3_thread_send, helm_t3_thread_show, or helm_t3_thread_list.",
+      "Use wait: true for short, bounded tasks such as merging main or inspecting a repo. Use wait: false for longer builds and features, and share the returned T3 Code thread link with the user.",
+      project && `T3 Code project for this thread: ${project}`,
+      config.defaultWorktree && `Default worktree: ${config.defaultWorktree}`,
+      config.defaultProvider && `Default provider: ${config.defaultProvider}`,
+      config.defaultModel && `Default model: ${config.defaultModel}`,
+      config.delegationGuidance,
+    ].filter(Boolean).join("\n");
+  }
+}
+
+export function registerT3CodeTools(registry: ToolRegistry, t3: T3CodeIntegration): void {
+  function register<I>(suffix: string, description: string, input: z.ZodType<I>, readOnly: boolean,
+    run: (input: I, ctx: ToolContext) => Promise<unknown>) {
+    const policyName = `helm.t3.${suffix}`;
+    registry.register({
+      name: `helm_t3_${suffix.replaceAll(".", "_")}`, policyName, title: description, description, input, readOnly,
+      riskClass: readOnly ? "read" : "low_write",
+      enabled: () => t3.isEnabled(),
+      disabledMessage: DISABLED,
+      visibleTo: (role) => t3.isEnabled() && role.allowedTools.some((pattern) => globMatch(pattern, policyName)),
+      run,
+    });
+  }
+  register("status", "Check local T3 Code CLI and service availability.", statusInput, true, (p) => t3.status(p.refresh));
+  register("thread.list", "List recent T3 Code threads in a project.", listInput, true, (p, ctx) => t3.listThreads(p, ctx));
+  register("thread.show", "Read a T3 Code thread and its latest messages.", showInput, true, (p, ctx) => t3.showThread(p, ctx));
+  register("thread.start", "Delegate work by starting a T3 Code thread.", startInput, false, (p, ctx) => t3.startThread(p, ctx));
+  register("thread.send", "Send a follow-up message to a T3 Code thread.", sendInput, false, (p, ctx) => t3.sendThread(p, ctx));
+}
