@@ -117,9 +117,22 @@ export function toolCallSummary(input: JudgeInput): string {
   ].join("\n");
 }
 
-/** Deterministic YES/NO parser: leading whitespace / markdown stripped, `YES…` allows, `NO[: reason]` denies. */
+/** Harness diagnostic banners (e.g. Codex unknown-model metadata notice) emitted as agent chunks before the model's reply. */
+const HARNESS_NOTICE_PREFIX_RE = /^\s*Model metadata for\s+`[^`]+`\s+not found\.\s*Defaulting to fallback metadata[^.\n]*\.?\s*/i;
+
+function isHarnessNoticeChunk(text: string): boolean {
+  const trimmed = text.trim();
+  return !!trimmed && trimmed.replace(HARNESS_NOTICE_PREFIX_RE, "") === "";
+}
+
+/** Deterministic YES/NO parser: leading harness notices and markdown stripped, `YES…` allows, `NO[: reason]` denies. */
 export function parseYesNo(text: string): { verdict: "allow" | "deny"; reason: string } | undefined {
-  const t = text.replace(/^[\s*_`#>"'“”‘’\-[\]()]+/, "");
+  const cleaned = text
+    .split(/\r?\n/)
+    .map((line) => line.replace(HARNESS_NOTICE_PREFIX_RE, ""))
+    .filter((line) => line.trim().length > 0)
+    .join("\n");
+  const t = cleaned.replace(/^[\s*_`#>"'“”‘’\-[\]()]+/, "");
   if (/^yes\b/i.test(t)) return { verdict: "allow", reason: firstLine(t.replace(/^yes[\s.:,!\-–—*_`]*/i, "")) || "model answered YES" };
   if (/^no\b/i.test(t)) return { verdict: "deny", reason: firstLine(t.replace(/^no[\s.:,!\-–—*_`]*/i, "")) || "model answered NO" };
   return undefined;
@@ -508,7 +521,10 @@ class AcpJudge {
           if (method !== "session/update") return;
           const n = params as { sessionId?: string; update?: { sessionUpdate?: string; content?: { type?: string; text?: string } } };
           if (n.sessionId !== this.sessionId) return;
-          if (n.update?.sessionUpdate === "agent_message_chunk" && n.update.content?.type === "text") this.buffer += n.update.content.text ?? "";
+          if (n.update?.sessionUpdate === "agent_message_chunk" && n.update.content?.type === "text") {
+            const chunk = n.update.content.text ?? "";
+            if (!isHarnessNoticeChunk(chunk)) this.buffer += chunk;
+          }
         },
       },
       onExit: () => {
@@ -547,8 +563,8 @@ class AcpJudge {
     try {
       if (model && model !== ACP_DEFAULT_MODEL) {
         const opt = res.configOptions?.find((o) => o.category === "model");
-        if (opt && values(opt).includes(model)) await acp.setConfigOption(proc, sessionId, opt.id, model);
-        else if (res.models?.availableModels?.some((m) => m.modelId === model)) await acp.setModel(proc, sessionId, model);
+        if (opt) await acp.setConfigOption(proc, sessionId, opt.id, model);
+        else if (res.models) await acp.setModel(proc, sessionId, model);
       }
     } catch (e) {
       this.opts.logger.debug("acp judge model override unsupported", { model, error: errorMessage(e) });

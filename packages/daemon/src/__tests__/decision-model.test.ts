@@ -251,6 +251,10 @@ describe("standard LLM judge", () => {
     expect(parseYesNo("Yes, routine edit.")?.verdict).toBe("allow");
     expect(parseYesNo("> **No** - wipes the disk\nmore")).toEqual({ verdict: "deny", reason: "wipes the disk" });
     expect(parseYesNo("NO: leaks .env")).toEqual({ verdict: "deny", reason: "leaks .env" });
+    expect(parseYesNo("Model metadata for `gpt-6-luna` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.YES"))
+      .toEqual({ verdict: "allow", reason: "model answered YES" });
+    expect(parseYesNo("Model metadata for `gpt-6.1-sol` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\nNO: wipes root"))
+      .toEqual({ verdict: "deny", reason: "wipes root" });
     expect(parseYesNo("Nope")).toBeUndefined();
     expect(parseYesNo("yesterday")).toBeUndefined();
     expect(toolCallSummary({ tool: "acp.execute", target: "", args: {}, riskClass: "low_write" })).toContain("Target: (none)");

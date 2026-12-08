@@ -409,9 +409,9 @@ export class AcpRunner {
     try {
       if (model && model !== ACP_DEFAULT_MODEL) {
         const opt = res.configOptions?.find((o) => o.category === "model");
-        if (opt && values(opt).includes(model)) await acp.setConfigOption(proc, session.sessionId, opt.id, model);
-        else if (res.models?.availableModels?.some((m) => m.modelId === model)) await acp.setModel(proc, session.sessionId, model);
-        else this.opts.logger.warn("acp agent does not advertise the requested model; using its default", { model, role: role.slug });
+        if (opt) await acp.setConfigOption(proc, session.sessionId, opt.id, model);
+        else if (res.models) await acp.setModel(proc, session.sessionId, model);
+        else this.opts.logger.warn("acp agent does not expose model selection; using its default", { model, role: role.slug });
       }
       const effort = role.modelConfig.effort;
       if (effort) {
