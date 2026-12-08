@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowRight, Columns3, CornerDownLeft, LayoutGrid, Plus, Rows3, Search, Timer, X } from "lucide-react";
+import { Archive, ArrowRight, Columns3, CornerDownLeft, FolderPlus, LayoutGrid, Pencil, Plus, Rows3, Search, Timer, X } from "lucide-react";
 import { type ProjectId, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
@@ -88,9 +88,9 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
     activeProjectId: store.activeProjectId, projects: store.projects, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
     counts: store.counts, history: store.history, loadHistory: store.loadHistory, getCounts: store.getCounts,
-    session: store.session, quickAdd: store.quickAdd,
+    session: store.session, quickAdd: store.quickAdd, openProjectModal: store.openProjectModal,
   })));
-  const { activeProjectId, projects, tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session } = state;
+  const { activeProjectId, projects, tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session, openProjectModal } = state;
   const [view, setView] = useState<"board" | "list">(() => {
     try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
   });
@@ -170,7 +170,13 @@ export function BoardView({ addFocus }: { addFocus: number }) {
         {filter ? <button type="button" aria-label="Clear filter" onClick={() => setFilter("")} className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>
           : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
       </label>
-      <ProjectPicker />
+      <div role="group" aria-label="Project" className="flex items-center gap-1">
+        <ProjectPicker />
+        {activeProject && <button type="button" className="icon-btn size-7" title={`Edit ${activeProject.name}`} aria-label={`Edit project ${activeProject.name}`}
+          onClick={() => openProjectModal({ mode: "edit", id: activeProject.id })}><Pencil size={13} /></button>}
+        <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title="New project" aria-label="New project"
+          onClick={() => openProjectModal({ mode: "create" })}><FolderPlus size={13} /> Project</button>
+      </div>
       <Segmented label="Layout" value={view} onChange={(next) => { remember(); setView(next); }} options={[
         { value: "board", label: <Columns3 size={13} />, title: "Board" },
         { value: "list", label: <Rows3 size={13} />, title: "List" },

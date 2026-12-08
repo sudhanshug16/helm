@@ -7,9 +7,11 @@ import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
 import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
-import { isWaiting, roleWaiting, threadWaiting, waitingThreadFor } from "../lib/attention";
+import { resolveTabContext, TabContextChip, type TabContextChoice } from "../components/AgentDrawer";
+import { isWaiting, threadWaiting } from "../lib/attention";
+import { formatMessageWithTabContext } from "../lib/browser";
 import { age } from "../lib/presentation";
-import { applyEvent, upsert, useHelmStore } from "../store/useHelmStore";
+import { applyEvent, defaultRoleOf, upsert, useHelmStore } from "../store/useHelmStore";
 
 /** The role's main thread, or — before one exists — its most recently active chat. */
 export function defaultThreadFor(roleThreads: readonly Thread[]): Thread | undefined {
@@ -39,9 +41,17 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
   onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void; onStarted: (threadId: ThreadId) => void;
 }) {
-  const { call, callSystem, messageId, defaultRoleId } = useHelmStore(useShallow((state) => ({
-    call: state.call, callSystem: state.callSystem, messageId: state.messageId, defaultRoleId: state.defaultRoleId,
+  const { call, callSystem, messageId, defaultRoleId, hasTabs } = useHelmStore(useShallow((state) => ({
+    call: state.call, callSystem: state.callSystem, messageId: state.messageId, defaultRoleId: state.defaultRoleId, hasTabs: state.browserTabs.length > 0,
   })));
+  // Full-page chats reference a tab only when the owner attaches one.
+  const [tabChoice, setTabChoice] = useState<TabContextChoice>(null);
+  const withTab = (content: string) => {
+    const { browserTabs, webApps } = useHelmStore.getState();
+    const { tab, app } = resolveTabContext(tabChoice, undefined, browserTabs, webApps);
+    return formatMessageWithTabContext(content, tab, app);
+  };
+  const tabHint = hasTabs ? <TabContextChip choice={tabChoice} onChange={setTabChoice} /> : undefined;
   const makeDefault = useSetDefaultAgent();
   const isDefault = !!role && role.id === defaultRoleId;
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
@@ -49,13 +59,13 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
   const startChat = async (content: string) => {
     if (!role) return;
-    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content });
+    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content: withTab(content) });
     const { items } = await call("threads.list", { roleId: role.id, limit: 100 });
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
   };
   return <section className="flex min-w-0 flex-1 flex-col">
-    <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-5">
+    <header data-tauri-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-3 border-b border-line pl-5", showSide ? "pr-5" : "pr-[calc(1.25rem+var(--wc-pad,0px))]")}>
       <RoleAvatar slug={role?.slug} live={running} />
       <div className="min-w-0 flex-1">
         <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-fg">
@@ -80,8 +90,8 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
       <div className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
         <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
         <Composer key={thread.id} autoFocus placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
-          disabled={thread.status === "archived"} send={async (content) => {
-            const { message } = await call("threads.send", { threadId: thread.id, content, wake: true });
+          disabled={thread.status === "archived"} hint={tabHint} send={async (content) => {
+            const { message } = await call("threads.send", { threadId: thread.id, content: withTab(content), wake: true });
             useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
           }} />
       </div></div>
@@ -93,24 +103,23 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
               <Plus size={13} /> Start a chat</button>
             <button className="btn btn-ghost" onClick={onNewChat}>New side chat</button>
           </>}>
-          {role ? "Brief this agent, explore an idea, or hand off work. Your first message opens its main thread and wakes it." : "Choose a role on the left, or create a new agent."}
+          {role ? "Brief this agent, explore an idea, or hand off work. Your first message opens its main thread and wakes it." : "Choose an agent in the sidebar, or create a new one."}
         </EmptyState>
       </div>
       {role && <div data-start-chat className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
-        <Composer key={role.id} autoFocus placeholder={`Message ${role.name}…`} send={startChat} />
+        <Composer key={role.id} autoFocus placeholder={`Message ${role.name}…`} hint={tabHint} send={startChat} />
       </div></div>}
     </>}
   </section>;
 }
 
 export function AgentsView() {
-  const { roles, defaultRoleId, threads, threadId, openThread, openTask, call, deleteAgent, tasks, session, liveAgents, decisions, secretRequests } = useHelmStore(useShallow((state) => ({
-    roles: state.roles, defaultRoleId: state.defaultRoleId, threads: state.threads, threadId: state.threadId, openThread: state.openThread, openTask: state.openTask, call: state.call,
+  const { roles, threads, threadId, agentRoleId, fallbackRoleId, openThread, openTask, openAgent, call, deleteAgent, tasks, session, decisions, secretRequests } = useHelmStore(useShallow((state) => ({
+    roles: state.roles, threads: state.threads, threadId: state.threadId, agentRoleId: state.agentRoleId, fallbackRoleId: defaultRoleOf(state)?.id,
+    openThread: state.openThread, openTask: state.openTask, openAgent: state.openAgent, call: state.call,
     deleteAgent: state.deleteAgent, tasks: state.tasks, session: state.session,
     decisions: state.decisions, secretRequests: state.secretRequests,
-    liveAgents: [...new Set(state.runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.agentId))].sort().join(" "),
   })));
-  const [roleId, setRoleId] = useState<AgentRole["id"]>();
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
   const [modal, setModal] = useState(false);
@@ -121,11 +130,13 @@ export function AgentsView() {
   const action = useAction();
   const deleting = roles.find((item) => item.id === deleteId);
 
+  // The sidebar picks the agent (`openAgent`) and thread (`openThread`); follow both.
   useEffect(() => {
-    if (threadId) { setSelectedId(threadId); setShowSide(true); }
-  }, [threadId]);
+    setSelectedId(threadId);
+    if (threadId) setShowSide(true);
+  }, [threadId, agentRoleId]);
   const role = roles.find((item) => item.id === threads.find((thread) => thread.id === selectedId)?.roleId)
-    ?? roles.find((item) => item.id === roleId) ?? roles[0];
+    ?? roles.find((item) => item.id === agentRoleId) ?? roles.find((item) => item.id === fallbackRoleId) ?? roles[0];
   const roleThreads = threads.filter((item) => item.roleId === role?.id);
   const main = roleThreads.find((thread) => thread.kind === "role_main");
   const current = roleThreads.find((thread) => thread.id === selectedId) ?? defaultThreadFor(roleThreads);
@@ -133,8 +144,6 @@ export function AgentsView() {
   const activeSide = side.filter((thread) => thread.status !== "archived");
   const archivedSide = side.filter((thread) => thread.status === "archived");
   const select = (thread?: Thread) => { setSelectedId(thread?.id); if (thread) openThread(thread.id); };
-  const isLive = (id: AgentRole["id"]) => liveAgents.split(" ").includes(id);
-  const unreadFor = (id: AgentRole["id"]) => threads.filter((thread) => thread.roleId === id).reduce((sum, thread) => sum + thread.unreadCount, 0);
   const createSide = async (title: string, source?: Thread, message?: ThreadMessage, taskId?: Thread["taskId"]) => {
     if (!role) return;
     const { thread } = await call("threads.create", {
@@ -152,33 +161,7 @@ export function AgentsView() {
     const { current: source, role: owner, createSide: create } = forkSource.current;
     return create(`Branch · ${source?.title || owner?.name}`, source, message);
   }, [forkSource]);
-  const permanent = roles.filter((item) => item.kind === "permanent");
-  const ephemeral = roles.filter((item) => item.kind !== "permanent");
-
   const pending = { decisions, secretRequests };
-  const roleButton = (item: AgentRole) => {
-    const unread = unreadFor(item.id);
-    const active = role?.id === item.id;
-    const waiting = roleWaiting(pending, item.id);
-    const blocked = isWaiting(waiting);
-    return <div key={item.id} data-waiting={blocked || undefined} className={cx("group flex items-center rounded-lg border transition-colors",
-      blocked ? cx("border-warn/50", active ? "bg-active" : "bg-warn/5 hover:bg-hover") : cx("border-transparent", active ? "bg-active" : "hover:bg-hover"))}>
-      <button className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left" onClick={() => {
-        // A waiting agent opens the thread holding its pending approval / secure-input card, not just its main thread.
-        const own = threads.filter((thread) => thread.roleId === item.id);
-        setRoleId(item.id); select((blocked ? waitingThreadFor(pending, own, item.id) : undefined) ?? own.find((thread) => thread.kind === "role_main"));
-      }}>
-        <RoleAvatar slug={item.slug} live={isLive(item.id)} />
-        <span className="min-w-0 flex-1"><span className="flex min-w-0 items-center gap-1.5">
-            <span className={cx("truncate text-[13px] font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
-            {item.id === defaultRoleId && <DefaultPill />}</span>
-          {blocked ? <WaitingPill waiting={waiting} className="mt-0.5 h-4 px-1.5 text-2xs" />
-            : <span className="block truncate text-2xs text-fg-3">{modelSummary(item.modelConfig)}</span>}</span>
-        {unread > 0 && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{unread}</span>}
-      </button>
-      <button className="icon-btn mr-1 size-6 opacity-0 group-hover:opacity-100" aria-label={`Edit ${item.name}`} title="Edit" onClick={() => setEditing(item)}><Pencil size={12} /></button>
-    </div>;
-  };
 
   const sideItem = (thread: Thread) => {
     const task = tasks.find((item) => item.id === thread.taskId);
@@ -211,23 +194,18 @@ export function AgentsView() {
   };
 
   return <div className="flex min-h-0 flex-1 flex-col">
-    <ViewHeader title="Agents" icon={Boxes} meta={<span className="text-xs text-fg-3 tnum">{roles.length}</span>}>
-      {roles.length > 0 && <button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} strokeWidth={2.2} /> New Agent</button>}
-    </ViewHeader>
-    {!roles.length ? <EmptyState icon={Boxes} title="No agents yet"
-      action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> New Agent</button>}>
-      Create your first agent or start from a Role Pack template.
-    </EmptyState> : <div className="flex min-h-0 flex-1">
-      <aside className="flex w-[248px] shrink-0 flex-col gap-4 overflow-y-auto border-r border-line bg-rail p-2.5">
-        {[{ title: "Permanent", items: permanent }, { title: "Ephemeral", items: ephemeral }].filter((group) => group.items.length).map((group) =>
-          <div key={group.title} className="flex flex-col gap-0.5"><p className="section-title px-2 pb-1.5">{group.title}</p>
-            {group.items.map(roleButton)}</div>)}
-      </aside>
+    {!roles.length ? <>
+      <ViewHeader title="Agents" icon={Boxes} />
+      <EmptyState icon={Boxes} title="No agents yet"
+        action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> New Agent</button>}>
+        Create your first agent or start from a Role Pack template.
+      </EmptyState>
+    </> : <div className="flex min-h-0 flex-1">
       <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
         onFork={fork} onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)}
         onStarted={(id) => { setSelectedId(id); openThread(id); }} />
       {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
-        <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
+        <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
           <h2 className="text-sm font-semibold">Side chats</h2><span className="text-xs text-fg-3 tnum">{activeSide.length}</span>
           <button className="icon-btn ml-auto" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={14} /></button>
         </header>
@@ -252,7 +230,7 @@ export function AgentsView() {
         </div>
       </aside>}
     </div>}
-    {modal && <AgentForm close={() => setModal(false)} onSaved={(item) => { setRoleId(item.id); select(undefined); }} />}
+    {modal && <AgentForm close={() => setModal(false)} onSaved={(item) => openAgent(item.id)} />}
     {editing && roles.some((item) => item.id === editing.id) && <AgentForm role={editing} close={() => setEditing(undefined)} />}
     {deleting && <Modal title={`Delete ${deleting.name}?`} description="This removes the agent from the mesh. Its chat and run history is kept."
       onClose={() => { if (!action.busy) setDeleteId(undefined); }} width={420}>

@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Boxes, Brain, Download, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Square, Sun, X,
+  ArrowDownToLine, ArrowUpFromLine, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Square, Sun, X,
   type LucideIcon,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
@@ -16,7 +16,9 @@ import { anyAgentWaiting, anyTaskWaiting } from "../lib/attention";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
-import { ProjectModal, ProjectsNav } from "./ProjectPicker";
+import { ProjectModal } from "./ProjectPicker";
+import { AgentsNav, AppsNav } from "./SidebarNav";
+import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
 import { cx, Dot, Kbd, ProgressBar, Spinner, useAction } from "./ui";
@@ -26,12 +28,14 @@ const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ 
 const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));
 const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SettingsView = lazy(() => import("../views/SettingsView").then((module) => ({ default: module.SettingsView })));
+const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
+const AgentForm = lazy(() => import("./AgentForm").then((module) => ({ default: module.AgentForm })));
 
-const sections = [
+/** Primary nav (⌘1…⌘3). Agents and Web Apps have their own sidebar sections; Memory sits beside Settings. */
+export const sections = [
+  { id: "browser", label: "Browser", icon: Globe },
   { id: "board", label: "Board", icon: LayoutGrid },
   { id: "inbox", label: "Inbox", icon: Inbox },
-  { id: "agents", label: "Agents", icon: Boxes },
-  { id: "memory", label: "Memory", icon: Brain },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
 const platform = isTauri() ? (/Mac/.test(navigator.userAgent) ? "mac" : "desktop") : "web";
@@ -139,6 +143,7 @@ export function AppShell() {
   const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
+  const [newAgent, setNewAgent] = useState(false);
   const [focus, setFocus] = useState(0);
   const [quietFocus, setQuietFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
@@ -171,6 +176,13 @@ export function AppShell() {
       if (key === "k") {
         event.preventDefault();
         if (useHelmStore.getState().mode === "live") setPalette((value) => !value);
+        return;
+      }
+      if (key === "j") {
+        const { mode, section: current } = useHelmStore.getState();
+        if (mode !== "live" || (current !== "browser" && current !== "app") || document.querySelector("dialog[open]")) return;
+        event.preventDefault();
+        useHelmStore.getState().toggleAgentDrawer();
         return;
       }
       if (key === ",") {
@@ -228,10 +240,12 @@ export function AppShell() {
       <nav aria-label="Workspace" className="flex flex-col gap-px px-2.5">
         {sections.map(({ id, label, icon }, index) => <NavItem key={id} icon={icon} label={label} active={section === id}
           count={id === "inbox" ? count : undefined}
-          waiting={id === "agents" ? agentsWaiting : id === "board" ? boardWaiting : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
+          waiting={id === "board" ? boardWaiting : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
       </nav>
-      <ProjectsNav />
-      <div className="mt-auto" />
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
+        <AppsNav />
+        <AgentsNav onCreate={() => setNewAgent(true)} />
+      </div>
       <UpdatePill />
       <SyncProgressPill />
       <div className="flex flex-col gap-1 border-t border-line p-2.5">
@@ -240,6 +254,7 @@ export function AppShell() {
           <MoonStar size={15} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1 text-left">Quiet Time</span>
           <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
         </button>
+        <NavItem icon={Brain} label="Memory" active={section === "memory"} onClick={() => navigate("memory")} />
         <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} onClick={() => openSettings()} />
         <div className="flex items-center gap-1">
           <button type="button" onClick={() => openSettings("general")} title={`${podName} · ${origin}\nOpen Settings → General`}
@@ -257,13 +272,18 @@ export function AppShell() {
     </aside>
     <main className="relative flex min-h-0 min-w-0 flex-col" key={session}>
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
-        {section === "board" ? <BoardView addFocus={focus} /> : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
+        {section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
+          : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
           : section === "memory" ? <MemoryView /> : <SettingsView />}
       </Suspense>
     </main>
     <WindowControls />
     {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} />}
     <ProjectModal />
+    <WebAppModal />
+    {newAgent && <Suspense fallback={null}>
+      <AgentForm close={() => setNewAgent(false)} onSaved={(role) => useHelmStore.getState().openAgent(role.id)} />
+    </Suspense>}
     {toast}
   </div>;
 }

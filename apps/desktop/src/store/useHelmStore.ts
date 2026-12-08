@@ -4,6 +4,7 @@ import {
   type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
+  type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
@@ -12,13 +13,15 @@ import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
+import { buildBrowserStreamUrl } from "../lib/browser";
+import { waitingThreadFor } from "../lib/attention";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
-export type Section = "board" | "inbox" | "agents" | "memory" | "settings";
+export type Section = "browser" | "app" | "board" | "inbox" | "agents" | "memory" | "settings";
 /** Settings sub-pages (left rail of the Settings view). */
 export type SettingsTab = "general" | "approvals" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
@@ -56,12 +59,20 @@ interface Snapshot {
   mcpServers: McpServerConfig[];
   /** Pending secure-input cards (`secrets.requests.list` + `secret_request.*`). Metadata only — never values. */
   secretRequests: SecretRequest[];
+  /** Sidebar Web Apps (`browser.apps.list`); empty on pods that predate the browser workspace. */
+  webApps: WebApp[];
+  /** Live tabs in the pod-hosted Chromium (`browser.tabs.list`). */
+  browserTabs: PodBrowserTab[];
+  browserAvailable: boolean;
+  browserEngine?: string;
+  browserError?: string;
 }
 
 const emptySnapshot = (): Snapshot => ({
   projects: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
   episodes: [], episodeTotal: 0, memoryEntities: [], factTotal: 0, pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [],
+  webApps: [], browserTabs: [], browserAvailable: false, browserEngine: undefined, browserError: undefined,
 });
 
 const clearedView = () => ({
@@ -91,6 +102,21 @@ export function validActiveProject(projects: Project[], id: ProjectId | null): P
 }
 
 export type ProjectModalState = { mode: "create" } | { mode: "edit"; id: ProjectId };
+/** Create (no id) or edit a sidebar Web App. */
+export type WebAppModalState = { id?: string };
+export type BrowserTabOpenInput = DaemonSystemInput<"browser.tabs.open">;
+export type BrowserTabUpdateInput = DaemonSystemInput<"browser.tabs.update">;
+export type BrowserTabNavigateInput = DaemonSystemInput<"browser.tabs.navigate">;
+
+type BrowserTabsList = { tabs: PodBrowserTab[]; available: boolean; engine?: string; error?: string };
+const browserFields = (result: BrowserTabsList) => ({
+  browserTabs: result.tabs, browserAvailable: result.available, browserEngine: result.engine, browserError: result.error,
+});
+
+/** WebSocket URL for the connected pod's live browser stream (token appended when the pod needs one). */
+export function browserStreamUrl(state: Pick<HelmState, "origin" | "podConfig">): string {
+  return buildBrowserStreamUrl(state.origin, tokenForPod(state.podConfig, state.origin));
+}
 
 /** Page size for `threads.messages` (newest first). */
 export const MESSAGE_PAGE = 100;
@@ -202,6 +228,35 @@ interface HelmStore extends Snapshot {
   /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to the active project; pass `null` for Global. */
   quickAdd(title: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
+  /** Web App shown when `section === "app"`. */
+  activeAppId?: string;
+  /** Tab shown when `section === "browser"`. */
+  activeBrowserTabId?: number;
+  /** Agent picked from the sidebar (its thread is `threadId` once it has one). */
+  agentRoleId?: AgentId;
+  /** Right-hand Agent Drawer beside a Web App / Browser tab. */
+  agentDrawerOpen: boolean;
+  /** Agent the drawer talks to; falls back to the default agent. */
+  agentDrawerRoleId?: AgentId;
+  webAppModal?: WebAppModalState;
+  openBrowser(tabId?: number): void;
+  openWebApp(appId: string): void;
+  /** Select an agent (its waiting thread, else main thread) and show its chat. */
+  openAgent(roleId: AgentId): void;
+  openWebAppModal(state?: WebAppModalState): void;
+  refreshBrowserState(): Promise<void>;
+  upsertWebApp(input: WebAppUpsertInput): Promise<WebApp>;
+  deleteWebApp(id: string): Promise<void>;
+  openBrowserTab(input?: BrowserTabOpenInput): Promise<PodBrowserTab>;
+  closeBrowserTab(tabId: number): Promise<void>;
+  updateBrowserTab(input: BrowserTabUpdateInput): Promise<PodBrowserTab>;
+  navigateBrowserTab(input: BrowserTabNavigateInput): Promise<PodBrowserTab>;
+  /** Live `meta` frame from the browser stream. */
+  receiveBrowserTab(tab: PodBrowserTab): void;
+  /** `closed` frame from the browser stream. */
+  dropBrowserTab(tabId: number): void;
+  toggleAgentDrawer(open?: boolean): void;
+  setAgentDrawerRole(roleId: AgentId): void;
 }
 
 let client: HelmClient | undefined;
@@ -249,9 +304,14 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Pro
       call("memory.facts.list", { limit: 100 }),
       // Older pods lack this method: the rejection just leaves the list empty.
       rpc.callSystem ? rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal) : Promise.reject(new Error("no system transport")),
+      // Older pods lack the browser workspace: fall back to empty lists so they still connect cleanly.
+      rpc.callSystem ? rpc.callSystem("browser.apps.list", {}, signal).catch(() => ({ apps: [] as WebApp[] })) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem
+        ? rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false }))
+        : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts, secretRequests] = extras[0];
+  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts, secretRequests, webApps, browser] = extras[0];
   return {
     tasks, roles, defaultRoleId,
     ...(projectsResult && { projects: projectsResult }),
@@ -272,6 +332,8 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Pro
     ...(episodes.status === "fulfilled" && { episodes: episodes.value.episodes, episodeTotal: episodes.value.total }),
     ...(facts.status === "fulfilled" && { facts: facts.value.facts, memoryEntities: facts.value.entities, factTotal: facts.value.total }),
     ...(secretRequests.status === "fulfilled" && { secretRequests: secretRequests.value.items.filter((item) => item.status === "pending") }),
+    ...(webApps.status === "fulfilled" && { webApps: webApps.value.apps }),
+    ...(browser.status === "fulfilled" && browserFields(browser.value)),
   };
 }
 
@@ -473,7 +535,69 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
+    agentDrawerOpen: false,
     navigate: (section) => set({ section, taskId: undefined }),
+    openBrowser: (tabId) => set((state) => ({ section: "browser", taskId: undefined, activeBrowserTabId: tabId ?? state.activeBrowserTabId })),
+    openWebApp: (activeAppId) => set({ section: "app", activeAppId, taskId: undefined }),
+    openAgent: (roleId) => {
+      const state = get();
+      const own = state.threads.filter((thread) => thread.roleId === roleId);
+      const thread = waitingThreadFor(state, own, roleId) ?? own.find((item) => item.kind === "role_main");
+      set({ section: "agents", agentRoleId: roleId, threadId: thread?.id, messageId: undefined, taskId: undefined });
+    },
+    openWebAppModal: (webAppModal) => set({ webAppModal }),
+    refreshBrowserState: async () => {
+      const session = get().session;
+      const [apps, tabs] = await Promise.all([
+        get().callSystem("browser.apps.list", {}).catch(() => ({ apps: [] as WebApp[] })),
+        get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
+      ]);
+      if (session === get().session) set({ webApps: apps.apps, ...browserFields(tabs) });
+    },
+    upsertWebApp: async (input) => {
+      const { app, apps } = await get().callSystem("browser.apps.upsert", { app: input });
+      set({ webApps: apps });
+      return app;
+    },
+    deleteWebApp: async (id) => {
+      const { apps } = await get().callSystem("browser.apps.delete", { id });
+      set((state) => ({
+        webApps: apps,
+        ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
+      }));
+    },
+    openBrowserTab: async (input = { activate: true }) => {
+      const { tab, tabs } = await get().callSystem("browser.tabs.open", input);
+      set({ browserTabs: tabs, browserAvailable: true, ...(!input.appId && { activeBrowserTabId: tab.tabId }) });
+      return tab;
+    },
+    closeBrowserTab: async (tabId) => {
+      const { tabs } = await get().callSystem("browser.tabs.close", { tabId });
+      set((state) => {
+        if (state.activeBrowserTabId !== tabId) return { browserTabs: tabs };
+        const browsing = tabs.filter((tab) => !tab.appId);
+        const index = state.browserTabs.filter((tab) => !tab.appId).findIndex((tab) => tab.tabId === tabId);
+        return { browserTabs: tabs, activeBrowserTabId: (browsing[Math.min(Math.max(index, 0), browsing.length - 1)] ?? browsing[0])?.tabId };
+      });
+    },
+    updateBrowserTab: async (input) => {
+      const { tab, tabs } = await get().callSystem("browser.tabs.update", input);
+      set({ browserTabs: tabs });
+      return tab;
+    },
+    navigateBrowserTab: async (input) => {
+      const { tab } = await get().callSystem("browser.tabs.navigate", input);
+      get().receiveBrowserTab(tab);
+      return tab;
+    },
+    receiveBrowserTab: (tab) => set((state) => {
+      const known = state.browserTabs.some((item) => item.tabId === tab.tabId);
+      return { browserTabs: known ? state.browserTabs.map((item) => item.tabId === tab.tabId ? tab : item) : [...state.browserTabs, tab] };
+    }),
+    dropBrowserTab: (tabId) => set((state) => state.browserTabs.some((item) => item.tabId === tabId)
+      ? { browserTabs: state.browserTabs.filter((item) => item.tabId !== tabId) } : {}),
+    toggleAgentDrawer: (open) => set((state) => ({ agentDrawerOpen: open ?? !state.agentDrawerOpen })),
+    setAgentDrawerRole: (agentDrawerRoleId) => set({ agentDrawerRoleId }),
     setActiveProject: (activeProjectId) => {
       saveActiveProject(activeProjectId);
       set({ activeProjectId });
