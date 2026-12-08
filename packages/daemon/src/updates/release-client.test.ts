@@ -127,3 +127,29 @@ test("never touches Bun, and only atomically replaces the daemon with a verified
   expect(await readFile(daemon, "utf8")).toBe("updated binary");
   expect(await readFile(bun, "utf8")).toBe("Bun");
 });
+
+test("falls back to GitHub web redirect + SHA256SUMS.txt when the API is rate-limited (HTTP 403)", async () => {
+  const sumsText = assetNames
+    .filter((name) => name !== CHECKSUM_NAME)
+    .map((name) => `${digest(name)}  ${name}`)
+    .join("\n");
+  const client = new ReleaseClient("0.1.0", {
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.startsWith("https://api.github.com/")) return new Response("API rate limit exceeded", { status: 403 });
+      if (s === `https://github.com/${REPO}/releases/latest`) {
+        return new Response(null, { status: 302, headers: { location: `https://github.com/${REPO}/releases/tag/${tag}` } });
+      }
+      if (s === `https://github.com/${REPO}/releases/download/${tag}/${CHECKSUM_NAME}`) {
+        return new Response(sumsText);
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const release = await client.release(REPO);
+  expect(release.tag).toBe(tag);
+  expect(release.version).toBe("0.1.4");
+  expect(daemonAsset(release, "linux-x64")?.url).toBe(`https://github.com/${REPO}/releases/download/${tag}/helmd-0.1.4-linux-x64.tar.gz`);
+  expect(desktopAssets(release, "darwin-arm64")[0]?.name).toBe("Helm_0.1.4_aarch64.dmg");
+  expect(release.assets.get(CHECKSUM_NAME)?.url).toBe(`https://github.com/${REPO}/releases/download/${tag}/${CHECKSUM_NAME}`);
+});

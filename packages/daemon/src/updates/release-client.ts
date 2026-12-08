@@ -102,6 +102,14 @@ export class ReleaseClient {
     if (cached?.etag) headers.set("If-None-Match", cached.etag);
     const response = await this.fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(10_000) });
     if (response.status === 304 && cached) return cached.release;
+    if (response.status === 403 || response.status === 429) {
+      await response.body?.cancel();
+      try {
+        return await this.releaseViaWeb(repo, target);
+      } catch {
+        throw new Error(`GitHub release check failed for ${repo} (HTTP ${response.status})`);
+      }
+    }
     if (!response.ok) throw new Error(`GitHub release check failed for ${repo} (HTTP ${response.status})`);
     const raw = (await response.json()) as ReleaseResponse;
     const tag = UpdateVersion.parse(raw.tag_name);
@@ -128,6 +136,55 @@ export class ReleaseClient {
     if (this.cache.size >= 32) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(url, { etag: response.headers.get("etag"), release });
     return release;
+  }
+
+  /**
+   * Public-repo fallback when `api.github.com` is rate-limited (HTTP 403/429):
+   * resolves the tag from `github.com/<repo>/releases/latest` (redirect, no API
+   * quota) and reads the release's `SHA256SUMS.txt` to enumerate all assets.
+   */
+  private async releaseViaWeb(repo: string, target?: string): Promise<Release> {
+    let tag: string;
+    if (target) {
+      tag = `v${UpdateVersion.parse(target).replace(/^v/, "")}`;
+    } else {
+      const latestUrl = `https://github.com/${repo}/releases/latest`;
+      const res = await this.fetch(latestUrl, {
+        headers: this.headers("text/html", false),
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      });
+      const location = res.headers.get("location");
+      await res.body?.cancel();
+      if (res.status < 300 || res.status >= 400 || !location) {
+        throw new Error(`GitHub web latest redirect failed for ${repo} (HTTP ${res.status})`);
+      }
+      const targetUrl = new URL(location, latestUrl);
+      const prefix = `/${repo}/releases/tag/`;
+      if (targetUrl.origin !== "https://github.com" || !targetUrl.pathname.startsWith(prefix)) {
+        throw new Error(`Unexpected GitHub release redirect for ${repo}`);
+      }
+      tag = UpdateVersion.parse(decodeURIComponent(targetUrl.pathname.slice(prefix.length)));
+    }
+    const version = tag.replace(/^v/, "");
+    const stable = isStableVersion(version);
+    if (tag !== `v${version}` || (target && target.replace(/^v/, "") !== version) || (!target && !stable)) {
+      throw new Error(`GitHub returned an unexpected release tag: ${tag}`);
+    }
+    const checksumAsset: ReleaseAsset = {
+      name: CHECKSUM_NAME,
+      url: `https://github.com/${repo}/releases/download/${tag}/${CHECKSUM_NAME}`,
+    };
+    const stub: Release = {
+      repo, version, tag, stable, assets: new Map([[CHECKSUM_NAME, checksumAsset]]),
+      url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`,
+    };
+    const sums = parseSha256Sums(await (await this.download(stub, checksumAsset, 30_000)).text());
+    for (const name of sums.keys()) {
+      if (!/^[\w.+-]+$/.test(name) || stub.assets.has(name)) continue;
+      stub.assets.set(name, { name, url: `https://github.com/${repo}/releases/download/${tag}/${name}` });
+    }
+    return stub;
   }
 
   async checksums(release: Release): Promise<Map<string, string>> {
