@@ -107,6 +107,36 @@ beforeEach(async () => {
 
 /* ---------------------------------- tests ---------------------------------- */
 
+test("shell pre-filter skips the judge only for safe calls in writes_and_exec", async () => {
+  await setConfig({ mode: "decision_model", scope: "writes_and_exec" });
+  const gate = new DecisionModelGate({
+    core: t.daemon.core, llm: t.daemon.llm, secrets: t.daemon.secrets, logger: t.daemon.logger,
+    fetch: mockFetch, env: { OPENAI_API_KEY: "sk-openai-env" },
+  });
+  const req = { roleName: "Worker", tool: "acp.execute", target: "ls -la", args: {}, riskClass: "low_write", baseVerdict: "allow", reason: "allowed" } as const;
+  const cli = { ...req, tool: "shell.git.status", target: "git status", args: { cli: "git", args: ["status"] } };
+  for (const call of [req, cli]) {
+    expect(await gate.evaluate(call)).toEqual({
+      action: "allow", reason: "read-only shell command (AST pre-filter)", mode: "decision_model", judged: false,
+    });
+  }
+  expect(decisionCalls()).toHaveLength(0);
+  for (const call of [
+    { ...req, target: "ls && rm -rf build" },
+    { ...req, target: "cat .env" },
+    { ...req, baseVerdict: "needs_approval" as const },
+    { ...cli, args: { cli: "git", args: ["push"] } },
+  ]) {
+    expect(await gate.evaluate(call)).toMatchObject({ judged: true });
+  }
+  expect(decisionCalls()).toHaveLength(4);
+
+  await setConfig({ scope: "all_tools" });
+  expect(await gate.evaluate(req)).toMatchObject({ judged: true });
+  expect(await gate.evaluate(cli)).toMatchObject({ judged: true });
+  expect(decisionCalls()).toHaveLength(6);
+});
+
 describe("open mode (default)", () => {
   test("auto-approves everything without parking or calling any model", async () => {
     const { config, recent } = await t.rpc("policy.approval.get");

@@ -436,3 +436,35 @@ describe("stdio MCP bridge launch", () => {
     expect(mcpStdioProxyLaunch(new URL("file:///nonexistent/helm/src/acp/runner.ts").href)).toBeUndefined();
   });
 });
+
+test("sets advertised ACP modes on new sessions according to Helm approval mode", async () => {
+  const cases = [
+    { approval: "open", shape: "config", expected: "full-access" },
+    { approval: "open", shape: "legacy", expected: "auto" },
+    { approval: "decision_model", shape: "config", expected: "auto" },
+    { approval: "decision_model", shape: "legacy", expected: "auto" },
+    { approval: "manual", shape: "config", expected: undefined },
+    { approval: "manual", shape: "legacy", expected: undefined },
+  ] as const;
+  try {
+    for (const { approval, shape, expected } of cases) {
+      await t.rpc("policy.approval.set", { config: { mode: approval } });
+      const template = roleTemplate(`mode-${approval.replace("_", "-")}-${shape}`);
+      template.modelConfig.acpArgs = [MOCK_AGENT, `--test-modes=${shape}`];
+      const { role: modeRole } = t.daemon.core.upsertRole({ role: template });
+      const thread = t.daemon.core.createThread({ roleId: modeRole.id, kind: "side_chat", title: "Mode test" });
+      const before = frames().length;
+      expect((await t.daemon.runtime.waitForRun(await send(thread.id, "Hello"))).status).toBe("completed");
+      const requests = frames().slice(before).filter(({ dir, m }) => dir === "in" &&
+        (m.method === "session/set_mode" || (m.method === "session/set_config_option" && m.params.configId === "mode")));
+      expect(requests).toHaveLength(expected ? 1 : 0);
+      if (expected) {
+        expect(requests[0]?.m).toMatchObject(shape === "config"
+          ? { method: "session/set_config_option", params: { configId: "mode", value: expected } }
+          : { method: "session/set_mode", params: { modeId: expected } });
+      }
+    }
+  } finally {
+    await t.rpc("policy.approval.set", { config: { mode: "manual" } });
+  }
+});

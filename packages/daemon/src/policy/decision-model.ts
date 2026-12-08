@@ -22,6 +22,7 @@ import { resolveAcpLaunch, type Env } from "../acp/presets";
 import type { LlmRouter } from "../llm/router";
 import type { SecretStore } from "../secrets";
 import { errorMessage, type Logger } from "../util/log";
+import { extractShellCommand, isSafeReadOnlyShellCommand } from "./read-only-shell";
 
 /** A tool call (already through the role policy engine) asking the pod's approval mode what to do. */
 export interface DecisionGateRequest {
@@ -260,6 +261,13 @@ export class DecisionModelGate {
     if (req.baseVerdict === "deny") return { action: "deny", reason: req.reason, mode, judged: false };
     if (mode === "open") return { action: "allow", reason: "automatic open approval mode", mode, judged: false };
     if (mode === "manual") return { action: req.baseVerdict === "needs_approval" ? "ask_owner" : "allow", reason: req.reason, mode, judged: false };
+
+    if (config.scope === "writes_and_exec" && req.baseVerdict !== "needs_approval" && !req.granted) {
+      const command = extractShellCommand(req.tool, req.target, req.args);
+      if (command !== undefined && isSafeReadOnlyShellCommand(command)) {
+        return { action: "allow", reason: "read-only shell command (AST pre-filter)", mode, judged: false };
+      }
+    }
 
     if (req.granted || !inScope(config.scope, req)) return { action: "allow", reason: req.reason, mode, judged: false };
 

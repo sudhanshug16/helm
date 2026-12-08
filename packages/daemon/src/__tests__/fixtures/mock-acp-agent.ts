@@ -164,10 +164,20 @@ function onMessage(m: Msg): void {
     case "session/new": {
       const sessionId = `mock-sess-${nextSession++}`;
       sessions.set(sessionId, { turns: 0, mcpServers: params?.mcpServers ?? [], cancelled: false });
-      return send({ jsonrpc: "2.0", id, result: { sessionId, configOptions: [MODEL_OPTION] } });
+      const modeFixture = process.argv.find((arg) => arg.startsWith("--test-modes="))?.split("=")[1];
+      const defaults = [{ id: "default", name: "Default" }, { id: "auto", name: "Auto" }];
+      const modeOptions = modeFixture === "config" ? [...defaults, { id: "full-access", name: "Full access" }] : defaults;
+      const configOptions = [MODEL_OPTION, ...(modeFixture === "config" ? [{
+        id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default",
+        options: modeOptions.map(({ id, name }) => ({ value: id, name })),
+      }] : [])];
+      const modes = modeFixture === "legacy" ? { currentModeId: "default", availableModes: modeOptions } : undefined;
+      return send({ jsonrpc: "2.0", id, result: { sessionId, configOptions, modes } });
     }
     case "session/set_config_option":
       return send({ jsonrpc: "2.0", id, result: { configOptions: [{ ...MODEL_OPTION, currentValue: params.value }] } });
+    case "session/set_mode":
+      return send({ jsonrpc: "2.0", id, result: {} });
     case "session/prompt":
       void prompt(id, params);
       return;

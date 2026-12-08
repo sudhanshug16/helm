@@ -25,6 +25,7 @@
     "@helm/core": "workspace:*",
     "@helm/protocol": "workspace:*",
     "hono": "^4.10.4",
+    "unbash": "^6.0.6",
     "zod": "^4.6.7"
   },
   "optionalDependencies": {},

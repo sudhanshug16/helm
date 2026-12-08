@@ -424,6 +424,21 @@ export class AcpRunner {
     } catch (e) {
       this.opts.logger.warn("acp model/effort override failed", { role: role.slug, error: errorMessage(e) });
     }
+    const mode = this.opts.decisionGate?.getConfig().mode ?? "open";
+    if (mode === "manual") return;
+    const preferred = mode === "open"
+      ? ["full-access", "full_access", "bypassPermissions", "bypass", "yolo", "auto"]
+      : ["auto", "accept-edits", "acceptEdits"];
+    const option = res.configOptions?.find((o) => o.category === "mode");
+    const supported = option ? values(option) : res.modes?.availableModes?.map((m) => m.id);
+    const picked = preferred.find((value) => supported?.includes(value));
+    if (!picked) return;
+    try {
+      if (option) await acp.setConfigOption(proc, session.sessionId, option.id, picked);
+      else await proc.request("session/set_mode", { sessionId: session.sessionId, modeId: picked });
+    } catch (e) {
+      this.opts.logger.debug("acp mode override failed", { role: role.slug, mode: picked, error: errorMessage(e) });
+    }
   }
 
   private mcpServersFor(conn: Conn, role: AgentRole, thread: Thread): AcpMcpServer[] {
@@ -635,10 +650,19 @@ export class AcpRunner {
     const title = String(tc.title ?? known?.title ?? kind);
     const rawInput = tc.rawInput !== undefined ? tc.rawInput : known?.rawInput;
     const target = targetOf(tc.locations ?? known?.locations, rawInput, title);
+    const input = rawInput && typeof rawInput === "object" ? rawInput as Record<string, unknown> : undefined;
     const gate = await this.gate(turn, {
       tool: `acp.${kind}`,
       target,
-      args: { title, ...(rawInput !== undefined ? { input: preview(rawInput) } : {}) },
+      args: {
+        title,
+        ...(rawInput !== undefined ? { input: preview(rawInput) } : {}),
+        // The policy target and input preview can be truncated or represent a location.
+        ...(kind === "execute" ? {
+          command: input?.command ?? input?.cmd ?? null,
+          ...(typeof input?.cwd === "string" ? { cwd: input.cwd } : {}),
+        } : {}),
+      },
       riskClass: riskFor(kind, target, rawInput),
       what: title,
     });
