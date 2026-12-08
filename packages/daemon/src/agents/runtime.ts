@@ -98,6 +98,7 @@ export class AgentRuntime {
       logger: Logger;
       maxTurns: number;
       maxHops?: number;
+      promptAugment?: (role: AgentRole, thread: Thread) => string | undefined;
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger">;
     },
   ) {
@@ -363,6 +364,8 @@ export class AgentRuntime {
       }
     }
     parts.push(ctx.join("\n"));
+    const augmentation = this.deps.promptAugment?.(role, thread)?.trim();
+    if (augmentation) parts.push(augmentation);
     return parts.join("\n\n");
   }
 

@@ -208,6 +208,14 @@ export const DaemonMethods = {
     };
   }),
 
+  "integrations.t3_code.get": system(DaemonSystemMethods["integrations.t3_code.get"], async (p, d) => ({
+    config: d.t3Code.getConfig(), detection: await d.t3Code.detect(p.refresh),
+  })),
+  "integrations.t3_code.set": system(DaemonSystemMethods["integrations.t3_code.set"], async (p, d) => {
+    const config = d.t3Code.setConfig(p.config);
+    return { config, detection: await d.t3Code.detect(true) };
+  }),
+  "integrations.t3_code.test": system(DaemonSystemMethods["integrations.t3_code.test"], (p, d) => d.t3Code.test(p.config, p.project)),
   "system.diagnostics": system(DaemonSystemMethods["system.diagnostics"], (_p, d) => d.diagnostics()),
   "secrets.requests.list": system(DaemonSystemMethods["secrets.requests.list"], (p, d) => ({ items: d.secretRequests.list(p) })),
   "secrets.requests.submit": system(DaemonSystemMethods["secrets.requests.submit"], (p, d) => {

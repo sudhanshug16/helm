@@ -67,7 +67,7 @@ interface SelfConfigServices {
   secretRequests: SecretRequestManager;
   mcpClients: HelmDaemon["mcpClients"];
   discoverAcp: HelmDaemon["discoverAcp"];
-  diagnostics: () => DiagnosticsResult;
+  diagnostics: () => Promise<DiagnosticsResult>;
 }
 
 export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigServices): void {
