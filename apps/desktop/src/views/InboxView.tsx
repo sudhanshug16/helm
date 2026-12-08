@@ -60,11 +60,34 @@ export function QuietBar({ config }: { config: QuietTimeConfig }) {
   </div>;
 }
 
+function proposalEffect(proposal: BoundaryProposal): { label: string; detail: string; tone: "ok" | "warn" | "info" } {
+  if (proposal.title.startsWith("Allow ")) {
+    return {
+      label: "Standing allowance",
+      detail: "Approving creates a code-enforced allowance (Memory → Working & allowances) so the agent can repeat this action without asking.",
+      tone: "ok",
+    };
+  }
+  if (proposal.title.startsWith("Stop asking:")) {
+    return {
+      label: "Deny policy rule",
+      detail: "Approving adds a code-enforced deny rule to this agent's policy so this action is blocked automatically.",
+      tone: "warn",
+    };
+  }
+  return {
+    label: "Memory rule fact",
+    detail: "Approving saves a rule fact in Memory → Knowledge graph (searchable by agents). It does not edit your system prompt directly.",
+    tone: "info",
+  };
+}
+
 function BoundaryCard({ proposal }: { proposal: BoundaryProposal }) {
   const action = useAction();
   const call = useHelmStore((state) => state.call);
   const known = useHelmStore(useShallow((state) => proposal.evidenceMessageIds
     .map((id) => Object.values(state.messages).flat().find((message) => message.id === id))));
+  const effect = proposalEffect(proposal);
   const resolve = (approve: boolean) => void action.run(async () => {
     const result = await call("memory.proposals.resolve", { id: proposal.id, approve });
     useHelmStore.setState((state) => ({ proposals: upsert(state.proposals, result.proposal) }));
@@ -74,10 +97,14 @@ function BoundaryCard({ proposal }: { proposal: BoundaryProposal }) {
       <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2"><Sparkles size={14} /></span>
       <div className="min-w-0 flex-1"><h2 className="text-[14px] font-semibold text-fg">{proposal.title}</h2>
         <p className="text-xs text-fg-3 tnum">Proposed {dateTime(proposal.createdAt)}</p></div>
+      <Pill tone={effect.tone}>{effect.label}</Pill>
       <Pill tone={proposal.status === "pending" ? "warn" : proposal.status === "approved" ? "ok" : "quiet"}>{textLabel(proposal.status)}</Pill>
     </header>
     {proposal.rationale && <p className="text-sm leading-relaxed text-fg-2">{proposal.rationale}</p>}
     <pre className="rounded-lg border border-line bg-canvas px-3 py-2.5 font-mono text-xs leading-5 whitespace-pre-wrap text-fg">{proposal.proposedRule}</pre>
+    <p className="rounded-lg border border-line bg-field/40 px-3 py-2 text-xs leading-relaxed text-fg-3">
+      <strong className="font-medium text-fg-2">If approved:</strong> {effect.detail}
+    </p>
     {proposal.evidenceMessageIds.length > 0 && <div className="flex flex-col gap-2">
       <p className="section-title">Evidence</p>
       {proposal.evidenceMessageIds.map((id, index) => {

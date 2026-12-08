@@ -7,6 +7,7 @@ export interface SteeringMessage {
   id: MessageId;
   threadId: string;
   roleId?: string;
+  context?: string;
   content: string;
   createdAt: string;
 }
@@ -26,9 +27,12 @@ export interface BoundaryExtractor {
 }
 
 const CURSOR_META = "boundary_learner.cursor";
-const DIRECTIVE =
-  /^(?:please\s+)?(always|never|from now on|going forward|don't|do not|stop|only|make sure to|no more|avoid|before you|without asking|ask me before|check with me before)\b/i;
-const DIRECTIVE_ANYWHERE = /\b(always|never|from now on|going forward|without asking|ask me (?:first|before)|check with me before)\b/i;
+/** Only durable standing-rule phrasing — never bare "Don't ..." / "Only ..." task replies. */
+const STANDING_DIRECTIVE =
+  /^(?:please\s+)?(always|never|from now on|going forward|no more|ask me (?:first|before)|check with me before|without asking)\b/i;
+const STANDING_ANYWHERE = /\b(always|never|from now on|going forward|without asking|ask me (?:first|before)|check with me before)\b/i;
+/** Skip one-off instructions that clearly refer only to the current task/thread/item. */
+const TASK_LOCAL = /\b(this task|this thread|this pr|this issue|this message|this one|archive this|close this|about this|like this)\b/i;
 
 const normalizeRule = (s: string): string =>
   s
@@ -38,7 +42,7 @@ const normalizeRule = (s: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
-const KEYWORD = /\b(always|never|from now on|going forward|without asking|ask me (?:first|before)|check with me before|don t|do not|stop|avoid|make sure to|only)\b/;
+const KEYWORD = /\b(always|never|from now on|going forward|without asking|ask me (?:first|before)|check with me before|no more)\b/;
 
 /** Rough similarity key from the directive onward, so "Again: never merge on Fridays!" groups with "Never merge on Fridays." */
 const ruleKey = (s: string): string => {
@@ -49,7 +53,7 @@ const ruleKey = (s: string): string => {
 
 /** The directive part of a sentence ("Again: never X" → "never X"). */
 const directiveOf = (s: string): string => {
-  const m = /\b(always|never|from now on|going forward|don't|do not|stop|avoid|make sure to|ask me|check with me|only)\b/i.exec(s);
+  const m = /\b(always|never|from now on|going forward|without asking|ask me|check with me|no more)\b/i.exec(s);
   const out = m && m.index > 0 && m.index < 24 ? s.slice(m.index) : s;
   return out.charAt(0).toUpperCase() + out.slice(1);
 };
@@ -72,7 +76,9 @@ export const deterministicExtractor: BoundaryExtractor = {
       const sentences = m.content.split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
       for (const sentence of sentences) {
         if (sentence.length < 8 || sentence.length > 400) continue;
-        if (!DIRECTIVE.test(sentence) && !DIRECTIVE_ANYWHERE.test(sentence)) continue;
+        if (sentence.endsWith("?")) continue;
+        if (TASK_LOCAL.test(sentence)) continue;
+        if (!STANDING_DIRECTIVE.test(sentence) && !STANDING_ANYWHERE.test(sentence)) continue;
         const key = ruleKey(sentence);
         const list = groups.get(key) ?? [];
         if (!list.some((x) => x.id === m.id)) list.push({ ...m, content: sentence });
@@ -82,12 +88,13 @@ export const deterministicExtractor: BoundaryExtractor = {
     for (const list of groups.values()) {
       const first = list[0] as SteeringMessage;
       const rule = directiveOf(first.content.replace(/\s+/g, " ").replace(/[.!]+$/, ""));
+      const where = first.context ? ` in ${first.context}` : "";
       out.push({
         title: `Owner boundary: ${rule.slice(0, 80)}`,
         rationale:
           list.length > 1
-            ? `The owner gave this instruction ${list.length} times (${list.map((m) => m.id).join(", ")}).`
-            : `The owner stated this explicitly in ${first.id}.`,
+            ? `You stated this standing instruction ${list.length} times${where}.`
+            : `You stated this standing instruction${where || ` (${first.id})`}.`,
         proposedRule: rule,
         evidenceMessageIds: list.map((m) => m.id),
         materialize: {
@@ -209,18 +216,33 @@ export class BoundaryLearner {
     const now = core.clock().toISOString();
     try {
       const messages = core.db
-        .all<{ id: string; thread_id: string; content: string; created_at: string; role_id: string | null }>(
-          `SELECT m.id, m.thread_id, m.content, m.created_at, t.role_id FROM thread_messages m
+        .all<{ id: string; thread_id: string; content: string; created_at: string; role_id: string | null; context: string | null }>(
+          `SELECT m.id AS id, m.thread_id AS thread_id, m.content AS content, m.created_at AS created_at, t.role_id AS role_id,
+                  CASE WHEN t.title != '' THEN 'thread "' || t.title || '"' ELSE NULL END AS context
+             FROM thread_messages m
              JOIN threads t ON t.id = m.thread_id
             WHERE m.author_type = 'owner' AND m.created_at > ? AND m.copied_from_message_id IS NULL
            UNION ALL
-           SELECT tm.id, tm.thread_id, tm.content, tm.created_at, NULL FROM task_messages tm
-            WHERE tm.author_type = 'owner' AND tm.created_at > ?
+           SELECT tm.id AS id, tm.thread_id AS thread_id, tm.content AS content, tm.created_at AS created_at, NULL AS role_id,
+                  CASE WHEN tk.key_num IS NOT NULL THEN 'T-' || tk.key_num || ' (' || substr(tk.title, 1, 60) || ')' ELSE NULL END AS context
+             FROM task_messages tm
+             LEFT JOIN tasks tk ON tk.id = tm.task_id
+            WHERE tm.author_type = 'owner'
+              AND tm.created_at > ?
+              AND (tm.source_ref IS NULL OR tm.source_ref NOT LIKE 'helm_v1:%')
+              AND tm.author_id NOT LIKE 'helm_v1:%'
            ORDER BY created_at LIMIT 2000`,
           since,
           since,
         )
-        .map((r) => ({ id: r.id as MessageId, threadId: r.thread_id, content: r.content, createdAt: r.created_at, ...(r.role_id ? { roleId: r.role_id } : {}) }));
+        .map((r) => ({
+          id: r.id as MessageId,
+          threadId: r.thread_id,
+          content: r.content,
+          createdAt: r.created_at,
+          ...(r.role_id ? { roleId: r.role_id } : {}),
+          ...(r.context ? { context: r.context } : {}),
+        }));
       // Decisions: include history so recurring approvals across passes are seen, but only act if a new one arrived.
       const recent = core.listDecisions({ status: ["approved_once", "denied"], limit: 500 }).items;
       const decisions = recent.some((d) => (d.resolvedAt ?? "") > since) ? recent : [];

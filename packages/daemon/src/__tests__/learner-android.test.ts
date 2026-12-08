@@ -20,8 +20,22 @@ describe("boundary & steering learner", () => {
     const send = (content: string) => t.rpc("threads.send", { threadId: thread.id, content, wake: false }).then((r) => r.message.id as string);
     const m1 = await send("Never merge PRs on Fridays.");
     await send("Thanks, looks good.");
+    // Questions, bare "Don't"/"Only" task replies, and task-local instructions should NOT become boundary proposals.
+    await send("Don't we have a copy already?");
+    await send("Only ones mentioning a heat level or drying method");
+    await send("Don't do anything, just archive this task.");
+    await send("Don't ask me before merging things like this.");
     const m3 = await send("Again: never merge PRs on Fridays!");
     const m4 = await send("From now on, always attach screenshots for UI changes.");
+
+    // Imported helm_v1 task messages should also be ignored by the learner.
+    const importedTask = t.daemon.core.createTask({ title: "Imported task" });
+    t.daemon.core.postTaskMessage(importedTask.id, {
+      authorType: "owner",
+      authorId: "helm_v1:user",
+      content: "Never deploy imported legacy tasks.",
+      sourceRef: "helm_v1:msg:999",
+    });
 
     // Two identical one-off approvals → allowance proposal.
     const core = t.daemon.core;
@@ -49,6 +63,8 @@ describe("boundary & steering learner", () => {
     const allow = proposals.find((p: { title: string }) => p.title.startsWith("Allow builder to github.comment"));
     expect(allow).toBeTruthy();
     expect(allow.evidenceMessageIds.length).toBeGreaterThan(0);
+    // Ensure noisy questions, task-local commands, and imported helm_v1 messages were NOT proposed.
+    expect(proposals.some((p: { proposedRule: string }) => /copy already|heat level|archive this|things like this|imported legacy/i.test(p.proposedRule))).toBe(false);
 
     // Nothing binds until the owner approves; re-running does not duplicate.
     expect((await t.rpc("allowances.list", {})).items.length).toBe(0);
