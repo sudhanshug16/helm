@@ -47,6 +47,7 @@ import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig, RiskClass } from "./policy";
 import { DecisionModelConfig, DecisionModelConfigPatch, DecisionModelProvider, DecisionModelVerdictRecord } from "./approval";
+import { T3CodeConfig, T3CodeConfigPatch, T3CodeDetection } from "./t3-code";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
 /**
@@ -319,6 +320,29 @@ export const DaemonSystemMethods = {
     z.object({ url: optionalText, podId: optionalText }).refine((p) => !!(p.url || p.podId), { message: "Provide a peer url or podId." }),
     z.object({ ok: z.literal(true), removed: z.array(z.string()), peers: z.array(MeshPeerState), pods: z.array(PodNode) }),
     "Forget a peer pod (live and persisted).",
+  ),
+  "integrations.t3_code.get": method(
+    z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
+    z.object({ config: T3CodeConfig, detection: T3CodeDetection }),
+    "Read the optional T3 Code integration settings and local CLI detection snapshot.",
+  ),
+  "integrations.t3_code.set": method(
+    z.object({ config: T3CodeConfigPatch }),
+    z.object({ config: T3CodeConfig, detection: T3CodeDetection }),
+    "Update the optional T3 Code integration settings (disabled by default).",
+  ),
+  "integrations.t3_code.test": method(
+    z.object({
+      config: T3CodeConfigPatch.optional(),
+      project: optionalText,
+    }).default({}),
+    z.object({
+      ok: z.boolean(),
+      detection: T3CodeDetection,
+      sampleThreadCount: z.number().int().nonnegative().optional(),
+      error: z.string().optional(),
+    }),
+    "Verify the T3 Code CLI connection (and optional project thread listing) without modifying saved settings.",
   ),
 };
 export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;
