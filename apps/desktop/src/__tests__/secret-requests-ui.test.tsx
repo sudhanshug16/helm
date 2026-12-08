@@ -13,6 +13,7 @@ import { ActiveRunBar } from "../components/ActiveRunBar";
 import { askAgentToFix, diagnosticsPrompt, DiagnosticsView, HEALTHY_DIAGNOSTICS_TEXT } from "../components/DiagnosticsPanel";
 import { SecretRequestsStrip } from "../views/InboxView";
 import { AgentsView } from "../views/AgentsView";
+import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
 import { anyAgentWaiting, anyTaskWaiting, roleWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
 import type { DecisionRequest, Task, TaskId } from "@helm/protocol";
@@ -333,26 +334,26 @@ describe("waiting-on-you visibility", () => {
     expect(anyTaskWaiting(pending, [{ id: newId("task") as TaskId }])).toBe(false);
   });
 
-  test("AgentsView flags waiting agents and the waiting threads in the side rail", () => {
+  test("sidebar Agents flag waiting agents; AgentsView flags the waiting threads in the side rail", () => {
     const main = thread("role_main");
     const side = thread("side_chat", { title: "Deploy notes" });
     renderState({ roles: [builder, otherRole], threads: [main, side], decisions: [decision({ threadId: main.id })], secretRequests: [secretRequest({ roleId: otherRoleId })] });
-    const html = renderToStaticMarkup(<AgentsView />);
+    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
     expect(html).toContain("Approval needed");
     expect(html).toContain("Needs input");
     expect(html).toContain("border-warn/50");
-    expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(3); // two agents + the main thread row
+    expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(3); // two sidebar agents + the main thread row
     expect(html).toMatch(/Main thread.*?>Approval</);
     expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);
   });
 
-  test("AgentsView marks side chats / task threads holding a secret request", () => {
+  test("sidebar + AgentsView mark side chats / task threads holding a secret request", () => {
     const main = thread("role_main");
     const linked = task();
     const side = thread("task_thread", { taskId: linked.id, title: "T-1 thread" });
     renderState({ roles: [builder], threads: [main, side], tasks: [linked], secretRequests: [secretRequest({ taskId: linked.id })] });
-    const html = renderToStaticMarkup(<AgentsView />);
+    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
     expect(html).toContain("Needs input");
     expect(html).toMatch(/T-1 thread.*?>Secret</);
   });

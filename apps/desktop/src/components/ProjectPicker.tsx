@@ -114,34 +114,6 @@ export function ProjectPicker() {
   </div>;
 }
 
-/** Sidebar quick switcher: one click to scope the workspace to a project. */
-export function ProjectsNav() {
-  const { projects, activeProjectId, setActiveProject, openProjectModal } = useHelmStore(useShallow((state) => ({
-    projects: state.projects, activeProjectId: state.activeProjectId, setActiveProject: state.setActiveProject, openProjectModal: state.openProjectModal,
-  })));
-  const live = activeProjects(projects);
-  const item = "flex h-[28px] w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] transition-colors";
-  return <nav aria-label="Projects" className="mt-4 flex flex-col gap-px px-2.5">
-    <div className="group flex h-6 items-center px-2">
-      <span className="section-title flex-1">Projects</span>
-      <button type="button" className="icon-btn size-5 opacity-60 group-hover:opacity-100" title="New project" aria-label="New project"
-        onClick={() => openProjectModal({ mode: "create" })}><Plus size={12} /></button>
-    </div>
-    <button type="button" aria-pressed={!activeProjectId} onClick={() => setActiveProject(null)}
-      className={cx(item, !activeProjectId ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-      <Globe2 size={13} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1">All projects</span>
-    </button>
-    <div className="flex max-h-[220px] flex-col gap-px overflow-y-auto">
-      {live.map((project) => <button key={project.id} type="button" aria-pressed={activeProjectId === project.id} onClick={() => setActiveProject(project.id)}
-        className={cx(item, activeProjectId === project.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-        <span className="grid w-[13px] place-items-center"><ProjectDot color={project.color} /></span><span className="min-w-0 flex-1 truncate">{project.name}</span>
-      </button>)}
-    </div>
-    {!live.length && <button type="button" onClick={() => openProjectModal({ mode: "create" })} className={cx(item, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-      <Plus size={13} /><span>New project</span></button>}
-  </nav>;
-}
-
 /** Create / edit / archive. Rendered once by the shell from `projectModal` in the store. */
 export function ProjectModal() {
   const { projectModal, projects, openProjectModal, createProject, updateProject, archiveProject, setActiveProject, notify } = useHelmStore(useShallow((state) => ({

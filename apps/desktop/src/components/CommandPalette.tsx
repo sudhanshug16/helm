@@ -1,19 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Brain, CornerDownLeft, FolderPlus, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2 } from "lucide-react";
+import { Boxes, Brain, CornerDownLeft, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2 } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
 import { ProjectDot } from "./ProjectPicker";
-import { useHelmStore, type Section, type SettingsTab } from "../store/useHelmStore";
+import { defaultRoleOf, useHelmStore, type Section, type SettingsTab } from "../store/useHelmStore";
+import { sidebarAgents } from "./SidebarNav";
+import { WebAppIcon } from "./WebAppIcon";
 import { StatusIcon } from "./TaskGlyphs";
 import { cx, Kbd, Spinner, useAction } from "./ui";
 
 type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
 
-const sectionItems: { id: Section; label: string; icon: typeof Inbox }[] = [
-  { id: "board", label: "Board", icon: LayoutGrid }, { id: "inbox", label: "Inbox", icon: Inbox }, { id: "agents", label: "Agents", icon: Boxes },
-  { id: "memory", label: "Memory", icon: Brain },
+/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3; Agents and Memory have no number shortcut. */
+const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
+  { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
+  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "agents", label: "Agents", icon: Boxes }, { id: "memory", label: "Memory", icon: Brain },
 ];
 
 /** Settings sub-pages, mirrored from the Settings rail (kept here so the palette stays out of the lazy Settings chunk). */
@@ -25,7 +28,10 @@ const settingsItems: { id: SettingsTab; label: string }[] = [
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
   const {
     call, tasks, threads, history, facts, quiet, projects, activeProjectId, setActiveProject, openProjectModal, openTask, openThread, openFact, navigate, openSettings,
+    webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal,
   } = useHelmStore(useShallow((state) => ({
+    webApps: state.webApps, roles: state.roles, defaultId: defaultRoleOf(state)?.id, openWebApp: state.openWebApp, openAgent: state.openAgent,
+    openBrowserTab: state.openBrowserTab, openBrowser: state.openBrowser, openWebAppModal: state.openWebAppModal,
     call: state.call, tasks: state.tasks, threads: state.threads, history: state.history, facts: state.facts, quiet: state.quiet,
     projects: state.projects, activeProjectId: state.activeProjectId, setActiveProject: state.setActiveProject, openProjectModal: state.openProjectModal,
     openTask: state.openTask, openThread: state.openThread, openFact: state.openFact, navigate: state.navigate, openSettings: state.openSettings,
@@ -65,6 +71,8 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         useHelmStore.setState({ quiet: config });
       } },
       { key: "new-project", group: "Commands", title: "New project", icon: <FolderPlus size={15} />, run: () => openProjectModal({ mode: "create" }) },
+      { key: "new-tab", group: "Commands", title: "New browser tab", icon: <Globe size={15} />, run: async () => { const tab = await openBrowserTab({ activate: true }); openBrowser(tab.tabId); } },
+      { key: "new-web-app", group: "Commands", title: "Add web app", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
       ...(activeProjectId ? [{
         key: "project-all", group: "Commands", title: "Filter project: All projects", meta: "Global + all", icon: <Globe2 size={15} />,
         run: () => setActiveProject(null),
@@ -73,8 +81,17 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         key: `project-${project.id}`, group: "Commands", title: `Filter project: ${project.name}`, icon: <ProjectDot color={project.color} />,
         run: () => setActiveProject(project.id),
       })),
-      ...sectionItems.map(({ id, label, icon: Icon }, index) => ({
-        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: `${modKey}${index + 1}`, icon: <Icon size={15} />, run: () => navigate(id),
+      ...webApps.map((app) => ({
+        key: `app-${app.id}`, group: "Web Apps", title: `Open ${app.name}`, meta: app.url.replace(/^https?:\/\//, "").replace(/\/$/, ""),
+        icon: <WebAppIcon app={app} />, run: () => openWebApp(app.id),
+      })),
+      // Pinned (permanent) agents; temporary agents stay reachable from the sidebar.
+      ...sidebarAgents(roles.filter((role) => role.kind === "permanent"), defaultId).map((role) => ({
+        key: `agent-${role.id}`, group: "Agents", title: `Chat with ${role.name}`, meta: role.id === defaultId ? "Default" : undefined,
+        icon: <MessageSquare size={15} />, run: () => openAgent(role.id),
+      })),
+      ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
+        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: shortcut ? `${modKey}${shortcut}` : undefined, icon: <Icon size={15} />, run: () => navigate(id),
       })),
       { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: `${modKey},`, icon: <Settings2 size={15} />, run: () => openSettings() },
       ...settingsItems.map(({ id, label }) => ({
@@ -85,7 +102,8 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       const recent = [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5).map((task) => ({
         key: task.id, group: "Recent tasks", title: task.title, meta: task.key, mono: true, icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
       }));
-      return [...commands.filter((item) => item.group === "Commands"), ...recent, ...commands.filter((item) => item.group === "Navigate")];
+      const group = (name: string) => commands.filter((item) => item.group === name);
+      return [...group("Commands"), ...recent, ...group("Web Apps"), ...group("Agents"), ...group("Navigate")];
     }
     const knownTasks = [...new Map([...tasks, ...(history.archived ?? []), ...(history.shipped ?? []), ...remoteTasks].map((item) => [item.id, item])).values()];
     const knownFacts = [...new Map([...facts.filter((item) =>
@@ -104,7 +122,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       ...commands,
     ];
   }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, projects, activeProjectId, setActiveProject,
-    openProjectModal, openTask, openThread, openFact, openSettings]);
+    openProjectModal, openTask, openThread, openFact, openSettings, webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal]);
   const index = Math.min(selected, items.length - 1);
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }); }, [index]);
   const activate = (item?: Item) => {
