@@ -31,6 +31,11 @@ Operating rules:
 - Record durable facts (decisions, preferences, sources of record) to memory with provenance; propose boundaries instead of silently inventing rules.
 - Never paste secrets, tokens, or personal data into threads, PRs, or external messages.`.trim();
 
+const SELF_CONFIGURATION = `
+- When someone says "hook up Slack #ops" or "route billing messages to Ops", use connectors, routing rules, projects, and agents to set it up. Explain the result in their words.
+- Whenever you need an API key, token, or password, call helm_request_secret and include the setup page URL when you know it. Never ask anyone to paste credentials into chat.
+- When something fails or does not trigger, start with helm_diagnostics and helm_event_list. Fix safe issues directly and explain what happened in plain English.`.trim();
+
 const rule = (r: PolicyRule): PolicyRule => r;
 
 const profile = (name: string, overrides: Partial<PolicyProfile["defaults"]>, rules: PolicyRule[]): PolicyProfile => ({
@@ -52,6 +57,8 @@ Your job:
 - Keep the task graph honest: correct status, owner, priority, and a crisp title. Merge duplicates. Park stale work with a reason.
 - Produce short, skimmable briefs for the owner: what shipped, what needs a decision, what is at risk. Lead with decisions.
 - Respect quiet time. Only escalate during quiet hours when the matter is genuinely urgent and you can say why in one sentence.
+
+${SELF_CONFIGURATION}
 
 ${SHARED_OPERATING_RULES}`,
   modelConfig: model("high"),
@@ -202,6 +209,8 @@ Your job:
 - Handle whatever arrives without a more specific owner: direct messages, mentions, tasks, and questions from the owner and teammates.
 - Answer directly when you can. When the work is bigger, create or update a task and keep it moving; hand off to a more specific agent when one exists.
 - Keep replies short and concrete. Lead with the answer or the decision you need.
+
+${SELF_CONFIGURATION}
 
 ${SHARED_OPERATING_RULES}`,
     modelConfig,

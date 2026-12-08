@@ -36,7 +36,7 @@ export class McpServer {
     private readonly threadContext?: (roleId: string, threadId: string) => Partial<ToolContext> | undefined,
   ) {}
 
-  async handle(req: Request): Promise<Response> {
+  async handle(req: Request, allowSecretWait?: () => void): Promise<Response> {
     if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
     if (req.method === "DELETE") {
       const sid = req.headers.get("mcp-session-id");
@@ -58,7 +58,8 @@ export class McpServer {
     const headers = new Headers({ "content-type": "application/json" });
     const responses: unknown[] = [];
     for (const msg of messages) {
-      const out = await this.dispatch(msg, roleRef, headers, req.headers.get("mcp-session-id"), threadRef);
+      if (msg?.method === "tools/call" && msg.params?.name === "helm_request_secret") allowSecretWait?.();
+      const out = await this.dispatch(msg, roleRef, headers, req.headers.get("mcp-session-id"), threadRef, req.signal);
       if (out !== undefined) responses.push(out);
     }
     if (!responses.length) return new Response(null, { status: 202, headers });
@@ -70,7 +71,8 @@ export class McpServer {
     roleRef: string | undefined,
     headers: Headers,
     sessionId: string | null,
-    threadRef?: string,
+    threadRef: string | undefined,
+    signal: AbortSignal,
   ): Promise<unknown> {
     if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
       return msg && "id" in msg ? rpcError(msg.id ?? null, -32600, "Invalid request") : undefined;
@@ -128,6 +130,7 @@ export class McpServer {
             const extra = threadRef ? this.threadContext?.(role.id, threadRef) : undefined;
             ctx = { requester: { type: "owner", id: "owner", name: "Owner" }, ...extra, roleId: role.id };
           }
+          if (name === "helm_request_secret") ctx.signal = ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal;
           const inv = await this.tools.invoke(name, args, ctx);
           const result =
             inv.status === "ok"

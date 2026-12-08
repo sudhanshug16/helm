@@ -185,7 +185,7 @@ export class SlackConnector {
     await this.reload();
   }
 
-  async reload(): Promise<void> {
+  async reload(force = false): Promise<void> {
     const connector = this.connector;
     const appToken = this.socketToken(connector);
     const signingSecret = this.secret(connector, "signingSecret");
@@ -194,7 +194,7 @@ export class SlackConnector {
     const next = this.socketModeStarted && connector && appToken && this.opts.isAnchor()
       ? { connector, appToken } : undefined;
     const current = this.socketConfig;
-    if (next && current?.connector.id === next.connector.id && current.appToken === next.appToken) return;
+    if (!force && next && current?.connector.id === next.connector.id && current.appToken === next.appToken) return;
     if (!next && !current) {
       if (connector && (httpChanged || !connector.enabled || !signingSecret)) {
         this.setStatus(connector, connector.enabled ? "disconnected" : "disabled");
@@ -247,7 +247,7 @@ export class SlackConnector {
     } catch (e) {
       if (this.socketConfig !== config) return;
       this.setStatus(config.connector, "error", "Could not open Slack Socket Mode");
-      this.opts.logger.warn("slack socket mode connect failed", { error: errorMessage(e) });
+      this.opts.logger.warn("slack socket mode connect failed", { error: errorMessage(e).replaceAll(config.appToken, "[redacted]") });
       this.scheduleReconnect(config);
     }
   }

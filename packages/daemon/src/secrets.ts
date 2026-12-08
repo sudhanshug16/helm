@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 const REF = /^(env|secret):([\w./-]+)$/;
@@ -28,18 +28,25 @@ export class SecretStore {
   }
 
   set(name: string, value: string): void {
-    if (!/^[\w./-]+$/.test(name)) throw new Error("invalid secret name");
-    const all = { ...this.load(), [name]: value };
-    this.cache = all;
+    this.setMany([[name, value]]);
+  }
+
+  setMany(entries: readonly (readonly [string, string])[]): void {
+    for (const [name] of entries) {
+      if (!/^[\w./-]+$/.test(name)) throw new Error("invalid secret name");
+    }
+    const all = { ...this.load(), ...Object.fromEntries(entries) };
     if (this.file) {
       mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-      writeFileSync(this.file, JSON.stringify(all, null, 2), { mode: 0o600 });
+      const temporary = `${this.file}.${crypto.randomUUID()}.tmp`;
       try {
-        chmodSync(this.file, 0o600);
-      } catch {
-        // best effort
+        writeFileSync(temporary, JSON.stringify(all, null, 2), { mode: 0o600, flag: "wx" });
+        renameSync(temporary, this.file);
+      } finally {
+        rmSync(temporary, { force: true });
       }
     }
+    this.cache = all;
   }
 
   delete(name: string): void {
@@ -64,7 +71,7 @@ export class SecretStore {
     const m = REF.exec(ref);
     if (!m) throw new Error("credentials must be referenced as env:VAR or secret:name");
     const [, kind, name] = m as unknown as [string, "env" | "secret", string];
-    return kind === "env" ? this.env[name] || undefined : this.load()[name];
+    return kind === "env" ? this.env[name] || undefined : (Object.hasOwn(this.load(), name) ? this.load()[name] : undefined);
   }
 
   /** Resolve a reference, or pass through a value that is not a reference (config read from env at startup). */

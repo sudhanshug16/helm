@@ -84,6 +84,8 @@ export function classifyPRRisk(files: readonly string[], prInfo?: Partial<TaskPR
 /** Best-effort risk class from a tool name when the caller does not supply one. */
 export function inferRiskClass(tool: string): RiskClass {
   const t = tool.toLowerCase();
+  // This tool opens an owner-controlled form and returns references.
+  if (t === "helm.secrets.request") return "read";
   const verb = t.slice(t.lastIndexOf(".") + 1);
   if (/(secret|credential|token|password|payment|charge|refund|billing|transfer|payout)/.test(t) ||
       /(^|[._-])(auth|authn|authz|login|logout|oauth)([._-]|$)/.test(t)) return "payments_auth_secrets";
