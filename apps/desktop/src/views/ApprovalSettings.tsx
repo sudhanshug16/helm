@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bot, Check, FlaskConical, Inbox, KeyRound, RefreshCw, RotateCcw, ShieldCheck, Zap } from "lucide-react";
+import { Bot, Check, Cpu, FlaskConical, Inbox, KeyRound, RefreshCw, RotateCcw, ShieldCheck, Terminal, Zap } from "lucide-react";
 import {
   ACP_PRESETS, AcpPreset, DEFAULT_APPROVAL_POLICY, DEFAULT_DECISION_MODEL_PROMPT, DECISION_MODEL_DEFAULT_MODELS, isDecisionApiProvider,
   ReasoningEffort, type ApprovalMode, type DecisionModelConfig, type DecisionModelConfigPatch, type DecisionModelFallback,
@@ -7,7 +7,7 @@ import {
 } from "@helm/protocol";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { effortLabel } from "../components/AgentForm";
+import { effortLabel, harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { cx, Pill, Spinner, useAction, type Tone } from "../components/ui";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { shortTime } from "../lib/presentation";
@@ -154,6 +154,8 @@ export function ApprovalSettings() {
   return <ApprovalSettingsForm config={config} recent={recent} />;
 }
 
+const acpPresetEntries = Object.entries(ACP_PRESETS) as [Exclude<AcpPreset, "custom">, (typeof ACP_PRESETS)[keyof typeof ACP_PRESETS]][];
+
 /** The Approvals form for a given saved config (loads / saves through `useApprovalStore`). */
 export function ApprovalSettingsForm({ config, recent }: { config?: DecisionModelConfig; recent: DecisionModelVerdictRecord[] }) {
   const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
@@ -161,6 +163,8 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
   const [rawKey, setRawKey] = useState("");
   const [sample, setSample] = useState({ tool: "acp.execute", target: "rm -rf build && bun test" });
   const [result, setResult] = useState<{ verdict: "allow" | "deny"; reason: string; probability?: number; latencyMs: number; raw: string }>();
+  const { agents: acpAgents, error: acpError, refresh: refreshAcp } = useAcpHarnesses();
+  const rescanAcp = useAction();
   const save = useAction();
   const saveKey = useAction();
   const test = useAction();
@@ -173,7 +177,8 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
   const decisionApi = isDecisionApiProvider(draft.provider);
   const acp = draft.provider === "acp";
   const cred = PROVIDER_CREDENTIALS[draft.provider];
-  const acpSpec = draft.acpPreset && draft.acpPreset !== "custom" ? ACP_PRESETS[draft.acpPreset] : undefined;
+  const acpPreset = draft.acpPreset ?? "codex-acp";
+  const detectedAcp = acpPreset === "custom" ? undefined : acpAgents?.find((agent) => agent.preset === acpPreset);
 
   const persist = () => void save.run(async () => {
     await useApprovalStore.getState().save(toPatch(draft));
@@ -219,14 +224,52 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
           onChange={(e) => update({ baseUrl: e.target.value || undefined })} placeholder={draft.provider === "openai-compatible" ? "https://proxy.example/v1" : "provider default"} /></label>}
       </div>
 
-      {acp && <div className="grid gap-3 rounded-lg border border-line bg-field/50 p-3 md:grid-cols-3">
-        <label className="label">Harness<select className="field" value={draft.acpPreset ?? "codex-acp"} onChange={(e) => update({ acpPreset: AcpPreset.parse(e.target.value) })}>
-          {AcpPreset.options.map((p) => <option key={p} value={p}>{p === "custom" ? "Custom command" : ACP_PRESETS[p].label}</option>)}</select></label>
-        <label className="label">Command<input className="field font-mono text-sm" value={draft.acpCommand ?? ""} required={draft.acpPreset === "custom"}
-          onChange={(e) => update({ acpCommand: e.target.value || undefined })} placeholder={acpSpec?.command ?? "/path/to/acp-agent"} /></label>
-        <label className="label">Arguments<input className="field font-mono text-sm" value={draft.acpArgs ? joinArgs(draft.acpArgs) : ""}
-          onChange={(e) => update({ acpArgs: e.target.value.trim() ? splitArgs(e.target.value) : undefined })} placeholder={acpSpec?.args.length ? joinArgs(acpSpec.args) : "none"} /></label>
-        <p className="text-2xs leading-4 text-fg-3 md:col-span-3">One warm session with no MCP servers and no workspace context — only your prompt and the tool call. Recycled every 25 decisions. Uses the harness’s own login; no API key.</p>
+      {acp && <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/50 p-3.5">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-fg">Harness</span>
+          <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs" disabled={rescanAcp.busy}
+            onClick={() => void rescanAcp.run(refreshAcp)}>
+            {rescanAcp.busy ? <Spinner size={11} /> : <RefreshCw size={11} />} Rescan
+          </button>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="ACP harness">
+          {acpPresetEntries.map(([id, item]) => {
+            const found = acpAgents?.find((agent) => agent.preset === id);
+            const status = harnessStatus(found);
+            const selected = acpPreset === id;
+            return <button key={id} type="button" role="radio" aria-checked={selected}
+              onClick={() => update({ acpPreset: id, acpCommand: undefined, acpArgs: undefined })}
+              className={cx("flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                selected ? "border-line-2 bg-active" : "border-line bg-surface hover:border-line-2")}>
+              <Cpu size={14} className={selected ? "text-fg" : "text-fg-3"} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium text-fg">{item.label}</span>
+                <span className={cx("block text-2xs", status.tone === "ok" ? "text-ok" : status.tone === "info" ? "text-info" : "text-fg-3")}>
+                  {acpAgents ? status.text : acpError ? "Discovery unavailable" : "Scanning…"}
+                </span>
+              </span>
+              {selected && <Check size={13} className="shrink-0 text-fg" />}
+            </button>;
+          })}
+          <button type="button" role="radio" aria-checked={acpPreset === "custom"}
+            onClick={() => update({ acpPreset: "custom" })}
+            className={cx("flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
+              acpPreset === "custom" ? "border-line-2 bg-active" : "border-dashed border-line hover:border-line-2")}>
+            <Terminal size={14} className="text-fg-3" />
+            <span className="text-sm font-medium text-fg">Custom command</span>
+            {acpPreset === "custom" && <Check size={13} className="ml-auto shrink-0 text-fg" />}
+          </button>
+        </div>
+        {acpPreset === "custom" && <div className="grid gap-3 md:grid-cols-2">
+          <label className="label">Command<input className="field font-mono text-sm" value={draft.acpCommand ?? ""} required
+            onChange={(e) => update({ acpCommand: e.target.value || undefined })} placeholder="/path/to/acp-agent" /></label>
+          <label className="label">Arguments<input className="field font-mono text-sm" value={draft.acpArgs ? joinArgs(draft.acpArgs) : ""}
+            onChange={(e) => update({ acpArgs: e.target.value.trim() ? splitArgs(e.target.value) : undefined })} placeholder="--acp" /></label>
+        </div>}
+        <p className="text-2xs leading-4 text-fg-3">
+          One warm session with no MCP servers and no workspace context — only your prompt and the tool call. Recycled every 25 decisions. Uses the harness’s own login; no API key.
+          {detectedAcp && !detectedAcp.available && ` ${detectedAcp.note ?? "Not found on this pod."}`}
+        </p>
       </div>}
 
       {!acp && cred && <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-field/50 p-3">

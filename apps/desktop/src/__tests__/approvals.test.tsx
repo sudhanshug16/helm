@@ -101,7 +101,12 @@ describe("approval settings view", () => {
     expect(llm).toMatch(/<option value="none" selected="">Disabled<\/option>/);
     const acp = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "acp", model: "default", acpPreset: "claude-acp" });
     expect(acp).toContain("Harness");
+    expect(acp).toContain("Codex (ACP)");
+    expect(acp).toContain("Antigravity (ACP)");
     expect(acp).toContain("no MCP servers");
     expect(acp).not.toContain("Save to Secrets");
+    expect(acp).not.toContain("/path/to/acp-agent");
+    const customAcp = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "acp", model: "default", acpPreset: "custom" });
+    expect(customAcp).toContain("/path/to/acp-agent");
   });
 });
