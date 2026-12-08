@@ -44,14 +44,14 @@ export const ACP_PRESETS: Readonly<Record<Exclude<AcpPreset, "custom">, AcpPrese
   "gemini-acp": {
     label: "Gemini CLI (ACP)",
     command: "gemini",
-    args: ["--experimental-acp"],
-    description: "Google Gemini CLI in ACP mode; uses your Google login.",
+    args: ["--acp"],
+    description: "Google Gemini CLI in ACP mode (`gemini --acp`); uses your Google login.",
   },
   "antigravity-acp": {
     label: "Antigravity (ACP)",
-    command: "antigravity-acp",
-    args: [],
-    description: "Google Antigravity's ACP bridge, when installed.",
+    command: "agy",
+    args: ["acp"],
+    description: "Google Antigravity CLI in ACP mode (`agy acp`); uses your Google login.",
   },
 };
 

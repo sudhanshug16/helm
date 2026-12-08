@@ -89,7 +89,8 @@ the owner's policy engine and Decision Inbox.
 opencode acp                    # OpenCode            → preset "opencode"
 claude-agent-acp                # Claude Code adapter → preset "claude-acp"  (or npx @zed-industries/claude-agent-acp)
 codex-acp                       # Codex adapter       → preset "codex-acp"   (or npx @zed-industries/codex-acp)
-gemini --experimental-acp       # Gemini CLI          → preset "gemini-acp"
+gemini --acp                    # Gemini CLI          → preset "gemini-acp"
+agy acp                         # Antigravity CLI     → preset "antigravity-acp"
 ```
 
 Install one, open **System → Detected ACP harnesses** in the desktop app (or call `acp.discover`), then

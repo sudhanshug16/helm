@@ -29,8 +29,8 @@ Helm drives local coding agents over the [Agent Client Protocol](https://agentcl
 | OpenCode | `opencode` | `opencode acp` |
 | Claude Code | `claude-acp` | `claude-agent-acp`, or `npx -y @zed-industries/claude-agent-acp` |
 | Codex | `codex-acp` | `codex-acp`, or `npx -y @zed-industries/codex-acp` |
-| Gemini CLI | `gemini-acp` | `gemini --experimental-acp` (newer CLIs also accept `--acp`) |
-| Antigravity | `antigravity-acp` | `antigravity-acp` |
+| Gemini CLI | `gemini-acp` | `gemini --acp` |
+| Antigravity | `antigravity-acp` | `agy acp` |
 | anything else | `custom` | your `acpCommand` + `acpArgs` |
 
 ```jsonc

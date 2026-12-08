@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Check, Cpu, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, X } from "lucide-react";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
-  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, ReasoningEffort, RiskClass, TaskDomain,
+  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, ReasoningEffort, RiskClass,
   type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig, type PolicyVerdict,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -198,7 +198,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
       };
       const template: AgentRoleTemplate = {
         name: get("name"), slug: get("slug"), description: get("description"),
-        kind: AgentKind.parse(get("kind")), defaultDomain: TaskDomain.parse(get("domain")), systemInstructions: get("instructions"),
+        kind: AgentKind.parse(get("kind")), defaultDomain: starter?.defaultDomain ?? "hybrid", systemInstructions: get("instructions"),
         modelConfig,
         ...(acp ? withAcpDefaults(base) : base),
         allowedMcpServers: mcp, autoArchiveSideChats: starter?.autoArchiveSideChats ?? true, isDefaultPack: starter?.isDefaultPack ?? false,
@@ -226,12 +226,11 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         </div>
         {pack && <p className="text-xs text-fg-3">{pack.policyProfile.rules.length} starter policy rules included</p>}
       </div>}
-      <div key={starterKey} className="grid grid-cols-2 gap-3">
+      <div key={starterKey} className="grid grid-cols-3 gap-3">
         <label className="label">Name<input className="field" name="name" autoFocus={!pack} required defaultValue={starter?.name} placeholder="Research" /></label>
         <label className="label">Handle<div className="relative"><span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3">@</span>
           <input className="field pl-6 font-mono text-sm" name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" defaultValue={starter?.slug} placeholder="research" /></div></label>
         <label className="label">Lifecycle<select className="field" name="kind" defaultValue={starter?.kind ?? "permanent"}>{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
-        <label className="label">Domain<select className="field" name="domain" defaultValue={starter?.defaultDomain ?? "hybrid"}>{TaskDomain.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
       </div>
 
       <section key={`runtime-${starterKey}`} className="flex flex-col gap-3 rounded-xl border border-line bg-field p-4">

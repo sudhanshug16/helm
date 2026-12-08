@@ -364,8 +364,8 @@ describe("ACP agent runs inside Helm", () => {
     expect(by.opencode).toMatchObject({ installed: true, available: true, source: "path", command: join(BIN, "opencode"), args: ["acp"], version: "2.3.0" });
     expect(by["claude-acp"]).toMatchObject({ installed: false, available: true, source: "npx", args: ["-y", "@zed-industries/claude-agent-acp"] });
     expect(by["codex-acp"]).toMatchObject({ source: "npx", available: true });
-    expect(by["gemini-acp"]).toMatchObject({ installed: false, available: false, args: ["--experimental-acp"] });
-    expect(by["antigravity-acp"]?.available).toBe(false);
+    expect(by["gemini-acp"]).toMatchObject({ installed: false, available: false, args: ["--acp"] });
+    expect(by["antigravity-acp"]).toMatchObject({ installed: false, available: false, command: "agy", args: ["acp"] });
     // Discovery is also usable directly.
     const direct = await discoverAcpAgents({ env: { PATH: BIN, HOME }, probeVersions: false });
     expect(direct.find((a) => a.preset === "opencode")?.version).toBeUndefined();

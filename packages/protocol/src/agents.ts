@@ -33,7 +33,7 @@ export const ModelConfig = z
     /* ---- `acp` provider (model = "default" keeps the agent's own model) ---- */
     /** Binary or full path to spawn, e.g. `opencode`, `claude-agent-acp`, `/opt/bin/codex-acp`. */
     acpCommand: z.string().min(1).optional(),
-    /** Arguments, e.g. `["acp"]` or `["--experimental-acp"]`. Defaults to the preset's. */
+    /** Arguments, e.g. `["acp"]` or `["--acp"]`. Defaults to the preset's. */
     acpArgs: z.array(z.string()).optional(),
     /** Working directory for the agent process and its sessions. Defaults to the daemon's cwd. */
     acpCwd: z.string().min(1).optional(),
