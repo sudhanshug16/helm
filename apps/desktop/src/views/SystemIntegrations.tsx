@@ -11,6 +11,7 @@ import {
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
+import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
 import { splitArgs } from "../lib/shell-args";
@@ -410,7 +411,7 @@ export function ImportersPanel() {
 
 export { BrowserControlPanel, SecretsPanel };
 
-/** Settings → Integrations: connectors · routing · pending events · MCP servers · boundary learner. */
+/** Settings → Integrations: connectors · routing · optional T3 Code · pending events · MCP servers · boundary learner. */
 export function IntegrationsSettings() {
   const { callSystem, notify, connectors, rules, roles, projects, events, mcpServers } = useHelmStore(useShallow((state) => ({
     callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
@@ -461,6 +462,8 @@ export function IntegrationsSettings() {
           : <EmptyState compact icon={GitFork} title="No routing rules">Events stay Pending until a routing rule matches. Add a catch-all rule or route specific channels and repos to an agent.</EmptyState>}
       </Panel>
     </div>
+
+    <T3CodeIntegrationPanel />
 
     <Panel title="Recent events" icon={CircleDot} actions={pending > 0 && <Pill tone="warn">{pending} pending</Pill>} bodyClassName="max-h-[320px] overflow-y-auto">
       {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
