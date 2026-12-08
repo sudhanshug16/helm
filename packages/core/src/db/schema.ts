@@ -566,6 +566,20 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 6,
+    name: "task origin and routing projects",
+    sql: `
+      ALTER TABLE event_routing_rules ADD COLUMN project_id TEXT;
+      ALTER TABLE tasks ADD COLUMN origin_json TEXT;
+      DROP VIEW v_tasks;
+      CREATE VIEW v_tasks AS
+        SELECT id, 'T-' || key_num AS key, title, description, status, domain, priority, project_id, source, reporter,
+               assigned_role_id AS owner_role_id, labels_json, unread_count, needs_attention,
+               created_at, updated_at, shipped_at, archived_at, origin_json
+        FROM tasks;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

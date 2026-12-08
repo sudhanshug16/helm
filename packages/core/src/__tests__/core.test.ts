@@ -88,7 +88,7 @@ describe("tasks", () => {
     core.moveTaskStatus(t3.id, "archived");
     const list = core.listTasks();
     expect(list.items.map((t) => t.key).sort()).toEqual(["T-1", "T-2"]);
-    expect(list.counts).toEqual({ backlog: 1, working: 1, needs_decision: 0, parked: 0, ready: 0, shipped: 0, archived: 1 });
+    expect(list.counts).toEqual({ backlog: 1, working: 1, needs_decision: 0, parked: 0, ready: 0, shipped: 0, archived: 1, blocked: 0, in_review: 0 });
     expect(core.listTasks({ status: ["archived"] }).items.map((t) => t.key)).toEqual(["T-3"]);
     expect(core.getTask("T-2").task.id).toBe(t2.id);
     expect(core.getTask({ key: "T-2" }).task.title).toBe("Second");

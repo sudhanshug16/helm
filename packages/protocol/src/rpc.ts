@@ -28,7 +28,7 @@ import {
   ThreadStatus,
 } from "./agents";
 import { AcpAgentInfo } from "./acp";
-import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent } from "./events";
+import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent, RoutingAction } from "./events";
 import {
   BoundaryProposal,
   MemoryEntityCount,
@@ -150,6 +150,18 @@ const optionalText = z.string().trim().min(1).optional();
 
 /** Owner-facing system operations backed by the daemon runtime. */
 export const DaemonSystemMethods = {
+  "board.dispatch": method(
+    z.object({ taskId: TaskId, body: z.string().optional() }),
+    z.object({
+      task: Task,
+      event: InboundEvent,
+      matchedRuleId: RuleId.optional(),
+      action: RoutingAction.optional(),
+      threadId: ThreadId.optional(),
+      runId: RunId.optional(),
+    }),
+    "Route a task from the board.",
+  ),
   "system.update_status": method(Empty, MeshUpdateStatus, "Read installed versions and update status across the mesh."),
   "system.update_check": method(Empty, MeshUpdateStatus, "Check GitHub Releases and refresh pod update status."),
   "system.update_apply": method(UpdateApplyInput, UpdateApplyResult, "Start a verified release update."),

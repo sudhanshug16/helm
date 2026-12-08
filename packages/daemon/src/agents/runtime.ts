@@ -352,6 +352,10 @@ export class AgentRuntime {
       try {
         const { task } = core.getTask(thread.taskId);
         ctx.push(`Task: ${task.key} "${task.title}" — status ${task.status}, priority ${task.priority}${task.pr ? `, PR ${task.pr.repo}#${task.pr.number} CI ${task.pr.ciStatus}` : ""}`);
+        if (task.origin) {
+          const { source, channelOrRepo, threadRef, actorName, actorId } = task.origin;
+          ctx.push(`Task origin: ${[source, channelOrRepo, threadRef, actorName || actorId].filter(Boolean).join(" / ")}`);
+        }
         if (task.description) ctx.push(`Task description: ${task.description.slice(0, 2000)}`);
       } catch {
         // task removed

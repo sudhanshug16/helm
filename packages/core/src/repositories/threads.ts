@@ -431,7 +431,7 @@ export class ThreadRepository {
     return id;
   }
 
-  ensureTaskThread(taskId: string): Thread {
+  ensureTaskThread(taskId: string, dispatchRoleId?: AgentId): Thread {
     const task = this.ctx.db.get<{ id: string; title: string; thread_id: string | null; assigned_role_id: string | null; key_num: number }>(
       "SELECT id, title, thread_id, assigned_role_id, key_num FROM tasks WHERE id = ?",
       taskId,
@@ -439,9 +439,10 @@ export class ThreadRepository {
     if (!task) throw notFound("task", taskId);
     if (task.thread_id) {
       const t = this.get(task.thread_id);
-      if (t) return t;
+      if (t && (!dispatchRoleId || t.status === "active")) return t;
     }
     const role =
+      (dispatchRoleId ? this.roles.require(dispatchRoleId) : undefined) ??
       (task.assigned_role_id ? this.roles.get(task.assigned_role_id) : undefined) ??
       this.roles.getBySlug("orchestrator") ??
       this.roles.list()[0];
@@ -455,6 +456,15 @@ export class ThreadRepository {
       this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
       return thread;
     });
+  }
+
+  reassignActiveTaskThreads(taskId: string, roleId: AgentId): void {
+    const rows = this.ctx.db.all<{ id: string }>(
+      "SELECT id FROM threads WHERE task_id = ? AND kind = 'task_thread' AND status = 'active' AND role_id <> ?",
+      taskId,
+      roleId,
+    );
+    for (const { id } of rows) this.ctx.oplog.commit("threads", id, "patch", { role_id: roleId });
   }
 
   markRead(threadId: string): void {

@@ -14,6 +14,7 @@ import {
   type EventSource,
   type InboundEvent,
   type InboundEventStatus,
+  type ProjectId,
   type RoutingAction,
   type RoutingSource,
   type RuleId,
@@ -49,6 +50,7 @@ interface RuleRow {
   source: string;
   match_pattern: string;
   target_role_id: string;
+  project_id: string | null;
   action: string;
   priority: number;
   deleted_at: string | null;
@@ -90,6 +92,7 @@ const ruleFromRow = (r: RuleRow): EventRoutingRule => ({
   source: r.source as RoutingSource,
   matchPattern: r.match_pattern,
   targetRoleId: r.target_role_id as AgentId,
+  ...(r.project_id ? { projectId: r.project_id as ProjectId } : {}),
   action: r.action as RoutingAction,
   priority: r.priority,
 });
@@ -133,13 +136,13 @@ export interface IngestEventResult {
   /** True when this (source, connector, dedupeKey) was already ingested; nothing else happened. */
   duplicate: boolean;
   rule?: EventRoutingRule;
-  /** Task created by a `create_task` rule. */
+  /** Task created or updated by routing. */
   task?: Task;
 }
 
 /** Side effects of routing, provided by HelmCore. */
 export interface EventEffects {
-  createTaskForEvent(event: InboundEvent, rule: EventRoutingRule): Task;
+  routeTask(event: InboundEvent, rule?: EventRoutingRule): Task | undefined;
   recordEpisode(event: InboundEvent): void;
 }
 
@@ -213,16 +216,25 @@ export class EventRepository {
         this.ctx.oplog.commit("connectors", input.connectorId, "patch", { last_event_at: receivedAt });
       }
 
-      let event = this.getEvent(id) as InboundEvent;
-      let task: Task | undefined;
-      if (rule?.action === "create_task") {
-        task = this.effects.createTaskForEvent(event, rule);
-        this.ctx.db.run("UPDATE event_inbox SET created_task_id = ? WHERE id = ?", task.id, id);
-      }
+      const event = this.getEvent(id) as InboundEvent;
+      const task = this.effects.routeTask(event, rule);
+      if (task) this.ctx.db.run("UPDATE event_inbox SET created_task_id = ? WHERE id = ?", task.id, id);
       if (status !== "filtered") this.effects.recordEpisode(event);
-      event = this.getEvent(id) as InboundEvent;
       return compact({ event, duplicate: false, rule, task });
     });
+  }
+
+  hasRecentInternalEvent(
+    connectorId: ConnectorId,
+    channelOrRepo: string,
+    scope: { field: "agentId" | "podId"; key: string },
+    since: string,
+  ): boolean {
+    return !!this.ctx.db.get(
+      `SELECT 1 FROM event_inbox WHERE source = 'internal' AND connector_id = ?
+       AND channel_or_repo = ? AND received_at > ? AND json_extract(payload_json, ?) = ? LIMIT 1`,
+      connectorId, channelOrRepo, since, `$.${scope.field}`, scope.key,
+    );
   }
 
   getEvent(id: string): InboundEvent | undefined {
@@ -230,7 +242,7 @@ export class EventRepository {
     return r ? eventFromRow(r) : undefined;
   }
 
-  /** Task created for an event by a `create_task` rule, if any. */
+  /** Task created or updated while routing an event, if any. */
   createdTaskId(eventId: string): string | undefined {
     return opt(this.ctx.db.get<{ created_task_id: string | null }>("SELECT created_task_id FROM event_inbox WHERE id = ?", eventId)?.created_task_id);
   }
@@ -297,6 +309,7 @@ export class EventRepository {
       match_pattern: rule.matchPattern,
       target_role_id: rule.targetRoleId,
       action: rule.action,
+      project_id: rule.projectId ?? null,
       priority: rule.priority,
       deleted_at: null,
     });

@@ -37,6 +37,8 @@ function downgradeToV1(path: string): void {
     DROP VIEW IF EXISTS v_decisions; DROP VIEW IF EXISTS v_projects;
     DROP INDEX IF EXISTS idx_tasks_project; DROP INDEX IF EXISTS idx_decisions_project;
     DROP INDEX IF EXISTS idx_memory_facts_project; DROP INDEX IF EXISTS idx_memory_episodes_project;
+    ALTER TABLE tasks DROP COLUMN origin_json;
+    ALTER TABLE event_routing_rules DROP COLUMN project_id;
     ALTER TABLE tasks DROP COLUMN project_id;
     ALTER TABLE decisions DROP COLUMN project_id;
     ALTER TABLE memory_facts DROP COLUMN scope_project_id;
@@ -51,7 +53,7 @@ function downgradeToV1(path: string): void {
   // Sanity: the file now matches a pristine v1 schema.
   const pristine = new Database(":memory:");
   pristine.exec(MIGRATIONS[0]!.sql);
-  for (const table of ["tasks", "decisions", "memory_facts", "memory_episodes", "working_memory_blocks"]) {
+  for (const table of ["tasks", "event_routing_rules", "decisions", "memory_facts", "memory_episodes", "working_memory_blocks"]) {
     expect(columns(db, table)).toEqual(columns(pristine, table));
   }
   expect(db.query("SELECT name FROM sqlite_master WHERE name = 'projects'").get()).toBeNull();
@@ -59,7 +61,7 @@ function downgradeToV1(path: string): void {
   db.close();
 }
 
-describe("migration v1 → v2", () => {
+describe("migration v1 → v6", () => {
   test("a populated v1 database migrates in place, keeping every row Global", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-projects-"));
     dirs.push(dir);
@@ -78,7 +80,8 @@ describe("migration v1 → v2", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
+    expect(LATEST_SCHEMA_VERSION).toBe(6);
+    expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
     expect(migrated.oplog.count()).toBe(opsBefore);
     expect(migrated.oplog.verifyChain().ok).toBe(true);
@@ -88,6 +91,7 @@ describe("migration v1 → v2", () => {
     const kept = migrated.getTask(task.id).task;
     expect(kept).toMatchObject({ title: "Imported checkout bug", domain: "ops" });
     expect(kept.projectId).toBeUndefined();
+    expect(kept.origin).toBeUndefined();
     expect(migrated.listDecisions().items[0]?.projectId).toBeUndefined();
     expect(migrated.memory.getCurrentFacts()[0]).toMatchObject({ entity: "acme", object: "enterprise" });
     expect(migrated.memory.getCurrentFacts()[0]?.scopeProjectId).toBeUndefined();

@@ -189,7 +189,7 @@ test("routing.rules.delete, scoped threads.message, and unfiltered tasks.list co
     });
     expect(await daemon.rpc("tasks.list", { status: ["archived"], limit: 1 })).toEqual({
       items: [core.getTask(archived.id).task],
-      counts: { backlog: 1, working: 0, needs_decision: 0, parked: 0, ready: 0, shipped: 0, archived: 1 },
+      counts: { backlog: 1, working: 0, needs_decision: 0, parked: 0, ready: 0, shipped: 0, archived: 1, blocked: 0, in_review: 0 },
     });
   } finally {
     await daemon.stop();

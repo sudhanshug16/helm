@@ -35,6 +35,7 @@ const system = <I extends z.ZodType, O extends z.ZodType>(
  * command queue, mesh and cron control. Same envelope as protocol methods.
  */
 export const DaemonMethods = {
+  "board.dispatch": system(DaemonSystemMethods["board.dispatch"], (p, d) => d.bus.dispatchBoardTask(p.taskId, p.body)),
   "system.update_status": system(DaemonSystemMethods["system.update_status"], (_p, d) => d.updates.status()),
   "system.update_check": system(DaemonSystemMethods["system.update_check"], (_p, d) => d.updates.check()),
   "system.update_apply": system(DaemonSystemMethods["system.update_apply"], (p, d, ctx) => d.updates.apply(p, ctx.updateClientId)),
