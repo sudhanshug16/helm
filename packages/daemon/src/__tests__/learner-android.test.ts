@@ -7,6 +7,8 @@ let t: TestDaemon;
 
 beforeAll(async () => {
   t = await startDaemon({ script: [{ text: "noted" }] });
+  // Policy-gate assertions below expect manual Decision Inbox parking (the pod default is open & automatic).
+  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
 });
 afterAll(async () => {
   await t.stop();

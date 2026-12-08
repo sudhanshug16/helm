@@ -90,10 +90,10 @@ describe("Main agent template", () => {
     expect(main.policyProfile).toEqual({ name: "standard", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] });
   });
 
-  test("ACP model adds harness tool kinds and approval rules", () => {
+  test("ACP model adds harness tool kinds and no forced approval rules (open by default)", () => {
     const main = mainAgentTemplate({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" });
     expect(main.allowedTools).toContain("acp.*");
-    expect(main.policyProfile.rules.map((r) => r.toolPattern)).toEqual(["acp.execute", "acp.delete"]);
+    expect(main.policyProfile.rules).toEqual([]);
   });
 });
 

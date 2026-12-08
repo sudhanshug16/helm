@@ -41,6 +41,7 @@ import { SlackConnector } from "./events/connectors/slack";
 import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
+import { DecisionModelGate } from "./policy/decision-model";
 import { MeshPeerStore } from "./mesh/peer-store";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
@@ -129,6 +130,8 @@ export class HelmDaemon {
   readonly secrets: SecretStore;
   readonly llm: LlmRouter;
   readonly tools: ToolRegistry;
+  /** Pod approval mode: open (default) / decision model / manual Inbox. */
+  readonly decisionGate: DecisionModelGate;
   readonly runtime: AgentRuntime;
   readonly learner: BoundaryLearner;
   readonly bus: EventBus;
@@ -298,7 +301,16 @@ export class HelmDaemon {
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
 
-    this.tools = new ToolRegistry(this.core);
+    this.decisionGate = new DecisionModelGate({
+      core: this.core,
+      llm: this.llm,
+      secrets: this.secrets,
+      logger: this.logger,
+      fetch: opts.fetch,
+      env,
+      clientVersion: HELMD_VERSION,
+    });
+    this.tools = new ToolRegistry(this.core, this.decisionGate);
     registerCoreTools(this.tools, {
       core: this.core,
       browser: this.browser,
@@ -320,6 +332,7 @@ export class HelmDaemon {
         ownerToken: this.config.ownerToken,
         clientVersion: HELMD_VERSION,
         env,
+        decisionGate: this.decisionGate,
       },
     });
     this.learner = new BoundaryLearner({
@@ -684,6 +697,7 @@ export class HelmDaemon {
     this.slack.stop();
     this.github.stop();
     this.learner.stop();
+    this.decisionGate.stop();
     this.extHub.shutdown();
     this.mcpClients.close();
     await this.playwright.close();

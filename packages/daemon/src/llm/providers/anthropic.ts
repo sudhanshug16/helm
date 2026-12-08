@@ -84,7 +84,8 @@ export class AnthropicProvider implements LlmProvider {
       messages: toWire(req.messages),
       ...(tools.length ? { tools } : {}),
     };
-    if (ADAPTIVE.test(cfg.model)) {
+    // `effort: "none"` = thinking disabled: send neither `thinking` nor `output_config`.
+    if (ADAPTIVE.test(cfg.model) && cfg.effort !== "none") {
       body.thinking = { type: "adaptive" };
       if (cfg.effort) body.output_config = { effort: cfg.effort };
     }

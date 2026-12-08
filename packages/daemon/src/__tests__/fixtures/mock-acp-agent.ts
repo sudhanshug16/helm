@@ -2,8 +2,10 @@
 /**
  * A real ACP agent process for tests: JSON-RPC 2.0 over NDJSON on stdio.
  * Every inbound frame is appended to $MOCK_ACP_LOG. Prompt keywords drive
- * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, FSWRITE:<abs path>; anything
- * else streams a greeting with thought/tool/plan/usage updates.
+ * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, FSWRITE:<abs path>; a decision
+ * judge prompt ("Evaluate this tool call") answers YES, or NO for `rm -rf /`
+ * (JUDGE_PERMISSION first asks for a permission and reports the outcome);
+ * anything else streams a greeting with thought/tool/plan/usage updates.
  */
 import { appendFileSync } from "node:fs";
 
@@ -49,6 +51,27 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
   s.cancelled = false;
   const text: string = (params.prompt ?? []).map((b: any) => (b.type === "text" ? b.text : "")).join("\n");
   const done = (stopReason: string, extra: Record<string, unknown> = {}) => send({ jsonrpc: "2.0", id, result: { stopReason, ...extra } });
+
+  if (text.includes("Evaluate this tool call")) {
+    let note = "";
+    if (text.slice(text.indexOf("Evaluate this tool call")).includes("JUDGE_PERMISSION")) {
+      const res = await request("session/request_permission", {
+        sessionId: sid,
+        toolCall: { toolCallId: `judge-${s.turns}`, kind: "execute", title: "judge wants a tool" },
+        options: [
+          { optionId: "j-allow", name: "Allow", kind: "allow_once" },
+          { optionId: "j-reject", name: "Reject", kind: "reject_once" },
+        ],
+      });
+      const fsRes = await request("fs/read_text_file", { sessionId: sid, path: "/etc/hostname" });
+      note = ` [perm=${res.result?.outcome?.optionId ?? res.result?.outcome?.outcome}; fs=${fsRes.error ? "rejected" : "ok"}]`;
+    }
+    const call = text.slice(text.indexOf("Evaluate this tool call"));
+    const deny = /rm -rf \/(?![\w.])/.test(call);
+    chunk(sid, deny ? "NO: " : "YES");
+    chunk(sid, deny ? `wipes the root filesystem (turn ${s.turns}, session ${sid})${note}` : ` routine (turn ${s.turns}, session ${sid})${note}`);
+    return done("end_turn");
+  }
 
   if (text.includes("MCPCHECK")) {
     const http = s.mcpServers.find((m) => m.type === "http");

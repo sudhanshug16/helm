@@ -31,6 +31,8 @@ test("a remote approval resumes only the addressed run and persists a tool-only 
   const execution = await start({
     script: [{ toolCalls: [taskTool] }, {}],
   });
+  // Manual Decision Inbox parking (the pod default is open & automatic).
+  await execution.rpc("policy.approval.set", { config: { mode: "manual" } });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
   const { role } = a.upsertRole({
@@ -153,6 +155,7 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
   const log = join(dir, "agent.log");
   const owner = await start();
   const execution = await start({ env: { MOCK_ACP_LOG: log } });
+  await execution.rpc("policy.approval.set", { config: { mode: "manual" } });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
   try {

@@ -38,6 +38,12 @@ let t: TestDaemon;
 let role: AgentRole;
 let stream: Awaited<ReturnType<typeof openStream>>;
 
+/** These tests exercise the manual Decision Inbox: shell + deletes ask the owner (ACP defaults are open now). */
+const ASK_RULES: AgentRoleTemplate["policyProfile"]["rules"] = [
+  { id: "acp-execute-ask", description: "Shell commands need approval.", toolPattern: "acp.execute", verdict: "needs_approval" },
+  { id: "acp-delete-ask", description: "Deletes need approval.", toolPattern: "acp.delete", verdict: "needs_approval" },
+];
+
 const roleTemplate = (slug: string, extraRules: AgentRoleTemplate["policyProfile"]["rules"] = []): AgentRoleTemplate => ({
   slug,
   name: "Coder",
@@ -48,7 +54,7 @@ const roleTemplate = (slug: string, extraRules: AgentRoleTemplate["policyProfile
   modelConfig: { provider: "acp", model: "mock-large", acpCommand: process.execPath, acpArgs: [MOCK_AGENT], acpCwd: work, acpPreset: "custom" },
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: { name: slug, defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [...ACP_DEFAULT_POLICY_RULES, ...extraRules] },
+  policyProfile: { name: slug, defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [...ACP_DEFAULT_POLICY_RULES, ...ASK_RULES, ...extraRules] },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 });
@@ -73,6 +79,7 @@ beforeAll(async () => {
   chmodSync(join(BIN, "opencode"), 0o755);
   chmodSync(join(BIN, "npx"), 0o755);
   t = await startDaemon({ env: { PATH: BIN, HOME, MOCK_ACP_LOG: LOG, HELM_TOKEN: "must-not-leak" } });
+  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
   role = t.daemon.core.upsertRole({ role: roleTemplate("coder", [{ id: "no-moves", description: "never move files", toolPattern: "acp.move", verdict: "deny" }]) }).role;
   stream = await openStream(t.url);
   stream.send({ kind: "subscribe", topics: [] });
@@ -313,6 +320,41 @@ describe("ACP agent runs inside Helm", () => {
     expect(t.daemon.runtime.acp?.sessionInfo(fork.id)?.sessionId).not.toBe(t.daemon.runtime.acp?.sessionInfo(thread.id)?.sessionId);
     await t.rpc("threads.archive", { threadId: thread.id });
     await until(() => !t.daemon.runtime.acp?.hasSession(thread.id));
+  });
+
+  test("approval modes: open answers allow_always without a decision; the decision model answers allow_once / reject_once", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "modes" });
+    try {
+      await t.rpc("policy.approval.set", { config: { mode: "open" } });
+      const r1 = await send(thread.id, "PERMISSION:execute");
+      expect((await t.daemon.runtime.waitForRun(r1)).status).toBe("completed");
+      expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_always");
+      expect((await t.rpc("decisions.list", {})).items.filter((d: any) => d.runId === r1)).toEqual([]);
+
+      // The mock LLM is registered as `anthropic`: use it as a thinking-disabled YES/NO judge.
+      await t.rpc("policy.approval.set", { config: { mode: "decision_model", provider: "anthropic", model: "claude-haiku-5-5", effort: "none" } });
+      t.llm.setScript([{ text: "YES" }]);
+      // (acp.execute on this target has a standing allowance from an earlier test, so it would not be re-judged.)
+      const r2 = await send(thread.id, "PERMISSION:edit");
+      expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
+      expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
+      const judged = t.llm.requests.at(-1)!;
+      expect(judged.config).toMatchObject({ provider: "anthropic", effort: "none", maxTokens: 64, temperature: 0 });
+      expect(judged.tools).toEqual([]);
+      expect(JSON.stringify(judged.messages)).toContain("Tool: acp.edit");
+
+      t.llm.setScript([{ text: "NO: no shell today" }]);
+      const r3 = await send(thread.id, "PERMISSION:delete");
+      expect((await t.daemon.runtime.waitForRun(r3)).status).toBe("completed");
+      expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
+      expect((await t.rpc("decisions.list", {})).items.filter((d: any) => d.runId === r3)).toEqual([]);
+      const { recent } = await t.rpc("policy.approval.get");
+      expect(recent[0]).toMatchObject({ tool: "acp.delete", verdict: "deny", roleName: "Coder" });
+      expect(recent[0].reason).toContain("no shell today");
+    } finally {
+      t.llm.setScript([{ text: "ok" }]);
+      await t.rpc("policy.approval.set", { config: { mode: "manual" } });
+    }
   });
 
   test("client fs requests are policy-gated (credential paths denied)", async () => {

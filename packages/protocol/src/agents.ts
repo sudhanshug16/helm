@@ -9,7 +9,8 @@ import { TaskDomain } from "./work-graph";
 export const ModelProvider = z.enum(["anthropic", "openai", "gemini", "openrouter", "openai-compatible", "acp"]);
 export type ModelProvider = z.infer<typeof ModelProvider>;
 
-export const ReasoningEffort = z.enum(["low", "medium", "high", "xhigh", "max"]);
+/** `none` disables thinking / reasoning entirely (fast, cheap judge calls). */
+export const ReasoningEffort = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
 export type ReasoningEffort = z.infer<typeof ReasoningEffort>;
 
 export const ModelConfig = z

@@ -15,7 +15,7 @@ import {
 
 type Raw = Record<string, unknown>;
 
-/** Helm effort → OpenAI `reasoning.effort` (`max` maps to the highest tier OpenAI exposes). */
+/** Helm effort → OpenAI `reasoning.effort` (`max` maps to the highest tier OpenAI exposes; `none` disables reasoning). */
 const effortOf = (e: string | undefined): string | undefined => (e === "max" ? "xhigh" : e);
 
 /* ========================================================================== */
@@ -58,7 +58,8 @@ export class OpenAIResponsesProvider implements LlmProvider {
       input: toResponsesInput(req.messages),
       stream: true,
       store: false,
-      include: ["reasoning.encrypted_content"],
+      // Thinking disabled: nothing to replay, so skip the encrypted reasoning payload.
+      ...(cfg.effort === "none" ? {} : { include: ["reasoning.encrypted_content"] }),
       ...(cfg.maxTokens ? { max_output_tokens: cfg.maxTokens } : {}),
       ...(req.tools.length
         ? { tools: req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false })) }

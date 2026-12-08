@@ -42,7 +42,8 @@ import {
 } from "./memory";
 import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
-import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
+import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig, RiskClass } from "./policy";
+import { DecisionModelConfig, DecisionModelConfigPatch, DecisionModelProvider, DecisionModelVerdictRecord } from "./approval";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
 /**
@@ -180,6 +181,30 @@ export const DaemonSystemMethods = {
   "secrets.set": method(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), z.object({ ref: z.string() }),
     "Store a local secret (referenced as secret:<name>)."),
   "secrets.delete": method(z.object({ name: z.string().regex(/^[\w./-]+$/) }), z.object({ deleted: z.boolean() }), "Delete a local secret."),
+  "policy.approval.get": method(Empty, z.object({ config: DecisionModelConfig, recent: z.array(DecisionModelVerdictRecord) }),
+    "Pod approval mode (open / decision_model / manual), decision-model config, and recent decision-model verdicts."),
+  "policy.approval.set": method(z.object({ config: DecisionModelConfigPatch }), z.object({ config: DecisionModelConfig }),
+    "Change the approval mode / decision-model config (merged into the synced `policy.approval` setting)."),
+  "policy.approval.test": method(
+    z.object({
+      tool: z.string().min(1),
+      target: z.string().default(""),
+      args: z.record(z.string(), z.unknown()).default({}),
+      riskClass: RiskClass.default("low_write"),
+      /** Unsaved overrides to try before saving. */
+      config: DecisionModelConfigPatch.optional(),
+    }),
+    z.object({
+      verdict: z.enum(["allow", "deny"]),
+      raw: z.string(),
+      reason: z.string(),
+      probability: z.number().min(0).max(1).optional(),
+      latencyMs: z.number(),
+      provider: DecisionModelProvider,
+      model: z.string(),
+    }),
+    "Dry-run the decision model on a sample tool call (YES/NO) without executing anything.",
+  ),
   "run.dispatch": method(
     z.object({
       agent: z.string().optional(),

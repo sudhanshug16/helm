@@ -34,6 +34,7 @@ export const DEFAULT_PRICING: Record<string, Price> = {
   "claude-haiku-5-5": { input: 0.1, output: 0.5 },
   "claude-haiku-4-5": { input: 1, output: 5 },
   // OpenAI
+  "gpt-6-luna": { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.1 },
   "gpt-5.2": { input: 1.75, output: 14, cacheRead: 0.175, cacheWrite: 1.75 },
   "gpt-5.1": { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 },
   "gpt-5": { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 },

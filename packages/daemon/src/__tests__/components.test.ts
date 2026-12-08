@@ -162,6 +162,33 @@ describe("LLM router adapters (native fetch, streaming)", () => {
     expect(r.usage.outputTokens).toBe(10);
   });
 
+  test("effort none disables thinking across providers", async () => {
+    const bodies: { url: string; body: any }[] = [];
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      bodies.push({ url: String(url), body: JSON.parse(String(init.body)) });
+      return url.includes("generativelanguage") ? sse([{ candidates: [{ content: { parts: [{ text: "YES" }] }, finishReason: "STOP" }] }]) : sse([]);
+    }) as typeof fetch;
+    const router = new LlmRouter({ secrets: new SecretStore(undefined, { K: "k" }), fetch: fetchImpl });
+    const ask = (config: Partial<ModelConfig> & Pick<ModelConfig, "provider" | "model">) =>
+      router.complete({ config: { apiKeyEnvOrRef: "env:K", effort: "none", ...config } as ModelConfig, system: "s", messages: [{ role: "user", content: [{ type: "text", text: "q" }] }], tools: [] });
+
+    await ask({ provider: "openai", model: "gpt-6-luna" });
+    expect(bodies.at(-1)!.body.reasoning).toEqual({ effort: "none" });
+    expect(bodies.at(-1)!.body.include).toBeUndefined();
+    await ask({ provider: "openrouter", model: "openai/gpt-6-luna" });
+    expect(bodies.at(-1)!.body.reasoning).toEqual({ effort: "none" });
+    await ask({ provider: "openai-compatible", model: "gpt-6-luna", baseUrl: "http://127.0.0.1:9/v1" });
+    expect(bodies.at(-1)!.body.reasoning_effort).toBe("none");
+    await ask({ provider: "anthropic", model: "claude-haiku-5-5" });
+    expect(bodies.at(-1)!.body.thinking).toBeUndefined();
+    expect(bodies.at(-1)!.body.output_config).toBeUndefined();
+    await ask({ provider: "gemini", model: "gemini-2.5-flash" });
+    expect(bodies.at(-1)!.body.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    await ask({ provider: "gemini", model: "gemini-3-flash" });
+    expect(bodies.at(-1)!.body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
+    expect(lookupPrice("gpt-6-luna")).toBeDefined();
+  });
+
   test("pricing table: prefix + vendor-prefixed lookups", () => {
     expect(lookupPrice("anthropic/claude-opus-5-5")?.input).toBe(4);
     expect(lookupPrice("gpt-5-mini-2026-01-01")?.input).toBe(0.25);

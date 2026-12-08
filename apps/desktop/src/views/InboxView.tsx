@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, CheckCheck, Inbox, Link2, MoonStar, Sparkles, X } from "lucide-react";
+import { Check, CheckCheck, Inbox, Link2, MoonStar, ShieldCheck, Sparkles, X } from "lucide-react";
 import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { DecisionCard, RiskPill } from "../components/DecisionCard";
@@ -7,6 +7,7 @@ import { cx, EmptyState, Kbd, Pill, Segmented, Spinner, Toggle, useAction, ViewH
 import { ProjectBadge, ProjectPicker } from "../components/ProjectPicker";
 import { dateTime, decisionProjectId, isEditing, matchesDecisionProject, projectById, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
+import { ApprovalSettings, approvalModeBadge, useApprovalConfig } from "./ApprovalSettings";
 
 export function EvidenceLink({ id }: { id: MessageId }) {
   const { openThread, notify, call } = useHelmStore(useShallow((state) => ({ openThread: state.openThread, notify: state.notify, call: state.call })));
@@ -192,7 +193,9 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
     useHelmStore.setState((state) => ({ proposals: found.reduce(upsert, state.proposals) }));
     notify(found.length ? `${found.length} new boundary ${found.length === 1 ? "proposal" : "proposals"}` : "No new boundary proposals yet — resolve a few more decisions first.");
   });
-  const [tab, setTab] = useState<"decisions" | "boundaries" | "quiet">("decisions");
+  const [tab, setTab] = useState<"decisions" | "approvals" | "boundaries" | "quiet">("decisions");
+  const approval = useApprovalConfig();
+  const badge = approval ? approvalModeBadge(approval) : undefined;
   const [filter, setFilter] = useState<"pending" | "resolved">("pending");
   const [selected, setSelected] = useState<DecisionRequest["id"]>();
   useEffect(() => { if (quietFocus) setTab("quiet"); }, [quietFocus]);
@@ -218,17 +221,23 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Inbox" icon={Inbox}>
       {tab === "decisions" && <ProjectPicker />}
+      {badge && <button type="button" onClick={() => setTab("approvals")} title="Approval mode — click to change"
+        className="hidden h-7 items-center gap-1.5 rounded-md px-2 text-xs text-fg-3 hover:bg-hover hover:text-fg-2 md:flex">
+        <ShieldCheck size={12} /><Pill tone={badge.tone}>{badge.label}</Pill>
+      </button>}
       <button type="button" onClick={() => setTab("quiet")}
         className={cx("hidden h-7 items-center gap-2 rounded-md px-2 text-xs md:flex", quietNow ? "bg-info-soft text-info" : "text-fg-3 hover:bg-hover hover:text-fg-2")}>
         <MoonStar size={12} />{quiet.enabled ? <>Quiet <span className="font-mono tnum">{hourLabel(quiet.startHour)}–{hourLabel(quiet.endHour)}</span>{quietNow && " · now"}</> : "Quiet Time off"}
       </button>
       <Segmented label="Inbox" value={tab} onChange={setTab} options={[
         { value: "decisions", label: "Decisions", count: pending.length },
+        { value: "approvals", label: "Approvals" },
         { value: "boundaries", label: "Boundary proposals", count: openProposals },
         { value: "quiet", label: "Quiet Time" },
       ]} />
     </ViewHeader>
     {tab === "quiet" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto max-w-[640px] px-6 py-8"><QuietTimeSettings /></div></div>
+      : tab === "approvals" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto max-w-[760px] px-6 py-8"><ApprovalSettings /></div></div>
       : tab === "boundaries" ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-6 py-8">
         <div className="flex items-start gap-4">
           <p className="flex-1 text-sm text-fg-3">The Boundary Learner reads how you resolve decisions and proposes durable rules. Nothing changes until you approve.</p>
@@ -255,7 +264,7 @@ export function InboxView({ quietFocus }: { quietFocus: number }) {
           </aside>
           <section className="min-h-0 min-w-0 flex-1 overflow-y-auto">
             {current ? <div className="mx-auto max-w-[720px] px-8 py-8"><DecisionCard key={current.id} decision={current} shortcuts={current.status === "pending"} /></div>
-              : <EmptyState icon={CheckCheck} title="Inbox zero">When an agent needs approval for something risky (a merge, an external message, a payment), it lands here. Agents keep working on everything else.</EmptyState>}
+              : <EmptyState icon={CheckCheck} title="Inbox zero">Approvals are open & automatic by default. In Manual mode (or when the decision model falls back to you), requests land here. Agents keep working on everything else.</EmptyState>}
           </section>
         </div>}
   </div>;

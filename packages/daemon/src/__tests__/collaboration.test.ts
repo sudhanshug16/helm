@@ -60,6 +60,8 @@ beforeAll(async () => {
       slack: { signingSecret: SLACK_SECRET, botToken: "xoxb-test", apiBaseUrl: `http://127.0.0.1:${slackApi.port}/api`, ownerUserId: "UOWNER", botUserId: "UHELM" },
     },
   });
+  // This flow exercises the manual Decision Inbox (the pod default is open & automatic).
+  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
 });
 afterAll(async () => {
   await t.stop();

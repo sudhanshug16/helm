@@ -11,6 +11,7 @@ import {
   type ThreadId,
 } from "@helm/protocol";
 import { z } from "zod";
+import type { DecisionModelGate } from "../policy/decision-model";
 
 /** Who is invoking a tool. Agents are always policy-gated; the owner (UI / MCP without a role) is not. */
 export interface ToolContext {
@@ -82,7 +83,11 @@ const preview = (v: unknown, max = 4000): Record<string, unknown> => {
 export class ToolRegistry {
   private readonly tools = new Map<string, HelmTool<any>>();
 
-  constructor(private readonly core: HelmCore) {}
+  constructor(
+    private readonly core: HelmCore,
+    /** Pod approval mode (open / decision model / manual Inbox) applied after the role policy. */
+    private readonly decisionGate?: DecisionModelGate,
+  ) {}
 
   register<I>(tool: HelmTool<I>): void {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(tool.name)) throw new Error(`invalid tool name ${tool.name}`);
@@ -141,7 +146,27 @@ export class ToolRegistry {
       if (evaluation.verdict === "deny") {
         return { status: "denied", reason: evaluation.reason, ...(evaluation.deferred ? { deferred: true } : {}) };
       }
-      if (evaluation.verdict === "needs_approval") {
+      let verdict: "allow" | "needs_approval" = evaluation.verdict;
+      let reason = evaluation.reason;
+      if (this.decisionGate) {
+        const role = this.core.getRole(ctx.roleId);
+        const granted = !!(evaluation.allowanceId || evaluation.decisionId)
+          || (evaluation.verdict === "allow" && this.ownerApprovedInRun(ctx, evaluation.actionDigest));
+        const gate = await this.decisionGate.evaluate({
+          roleName: role?.name ?? String(ctx.roleId),
+          tool: policyName,
+          target,
+          args,
+          riskClass: evaluation.riskClass,
+          baseVerdict: evaluation.verdict,
+          reason: evaluation.reason,
+          granted,
+        });
+        if (gate.action === "deny") return { status: "denied", reason: gate.reason };
+        verdict = gate.action === "ask_owner" ? "needs_approval" : "allow";
+        reason = gate.reason;
+      }
+      if (verdict === "needs_approval") {
         const role = this.core.getRole(ctx.roleId);
         const { decision } = this.core.requestDecision({
           roleId: ctx.roleId,
@@ -152,16 +177,16 @@ export class ToolRegistry {
           args,
           riskClass: evaluation.riskClass,
           summary: `${role?.name ?? "Agent"} wants to run ${policyName}${target ? ` on ${target}` : ""} for ${ctx.requester.name || ctx.requester.id}`.slice(0, 300),
-          previewPayload: { tool: name, input: preview(input), reason: evaluation.reason },
+          previewPayload: { tool: name, input: preview(input), reason },
           ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
           ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
           ...(ctx.runId ? { runId: ctx.runId } : {}),
         });
-        return { status: "needs_approval", decision, reason: evaluation.reason };
+        return { status: "needs_approval", decision, reason };
       }
       policy = {
-        verdict: evaluation.verdict,
-        reason: evaluation.reason,
+        verdict,
+        reason,
         ...(evaluation.allowanceId ? { allowanceId: evaluation.allowanceId } : {}),
         ...(evaluation.decisionId ? { decisionId: evaluation.decisionId } : {}),
       };
@@ -173,5 +198,15 @@ export class ToolRegistry {
     } catch (e) {
       return { status: "error", error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  /**
+   * The owner approved this exact action for this run in the Inbox (a decision-model
+   * `manual` fallback on a call the role policy already allows): don't re-judge the retry.
+   */
+  private ownerApprovedInRun(ctx: ToolContext, actionDigest: string): boolean {
+    if (!ctx.runId) return false;
+    const latest = this.core.decisions.latestForRun(ctx.runId);
+    return !!latest && latest.actionDigest === actionDigest && (latest.status === "approved_once" || latest.status === "approved_allowance");
   }
 }

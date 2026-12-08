@@ -63,13 +63,11 @@ export const ACP_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*
 
 /**
  * Starter rules for ACP roles. Permission requests from the harness are
- * evaluated as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, `acp.fetch`, …);
- * shell execution and deletes go to the Decision Inbox by default.
+ * evaluated as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, `acp.fetch`, …).
+ * Empty by default: approvals are open & automatic unless the owner switches
+ * the pod's approval mode (`policy.approval`) to the decision model or manual Inbox.
  */
-export const ACP_DEFAULT_POLICY_RULES: readonly PolicyRule[] = [
-  { id: "acp-execute-ask", description: "Shell commands run by the ACP agent need approval.", toolPattern: "acp.execute", verdict: "needs_approval" },
-  { id: "acp-delete-ask", description: "Deletes by the ACP agent need approval.", toolPattern: "acp.delete", verdict: "needs_approval" },
-];
+export const ACP_DEFAULT_POLICY_RULES: readonly PolicyRule[] = [];
 
 export const AcpAgentSource = z.enum(["path", "known_location", "npx", "custom"]);
 export type AcpAgentSource = z.infer<typeof AcpAgentSource>;

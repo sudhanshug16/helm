@@ -180,6 +180,31 @@ export const DaemonMethods = {
     fired: await d.cron.tick(p.at ? new Date(p.at) : undefined),
   })),
 
+  "policy.approval.get": system(DaemonSystemMethods["policy.approval.get"], (_p, d) => ({
+    config: d.decisionGate.getConfig(),
+    recent: d.decisionGate.recentVerdicts(),
+  })),
+  "policy.approval.set": system(DaemonSystemMethods["policy.approval.set"], (p, d) => ({ config: d.decisionGate.setConfig(p.config) })),
+  "policy.approval.test": system(DaemonSystemMethods["policy.approval.test"], async (p, d) => {
+    const r = await d.decisionGate.testDecision({
+      roleName: "Dry run",
+      tool: p.tool,
+      target: p.target,
+      args: p.args,
+      riskClass: p.riskClass,
+      ...(p.config ? { config: p.config } : {}),
+    });
+    return {
+      verdict: r.verdict,
+      raw: r.raw,
+      reason: r.reason,
+      ...(r.probability !== undefined ? { probability: r.probability } : {}),
+      latencyMs: r.latencyMs,
+      provider: r.provider,
+      model: r.model,
+    };
+  }),
+
   "secrets.set": system(DaemonSystemMethods["secrets.set"], (p, d) => {
     d.secrets.set(p.name, p.value);
     d.reloadConnectors();

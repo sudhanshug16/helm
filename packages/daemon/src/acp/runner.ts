@@ -16,6 +16,7 @@ import {
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import type { ToolContext } from "../agents/tool-registry";
+import type { DecisionModelGate } from "../policy/decision-model";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import {
@@ -50,6 +51,8 @@ export interface AcpRunnerOptions {
   idleMs?: number;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
+  /** Pod approval mode (open / decision model / manual Inbox) applied after the role policy. */
+  decisionGate?: DecisionModelGate;
 }
 
 export interface AcpTurnInput {
@@ -712,8 +715,27 @@ export class AcpRunner {
       riskClass: a.riskClass,
     };
     const ev = core.evaluateToolCall(input);
-    if (ev.verdict === "allow") return { verdict: "allow", reason: ev.reason };
     if (ev.verdict === "deny") return { verdict: "deny", reason: ev.reason };
+    let reason = ev.reason;
+    if (this.opts.decisionGate) {
+      const g = await this.opts.decisionGate.evaluate({
+        roleName: turn.role.name,
+        tool: a.tool,
+        target: a.target,
+        args: a.args,
+        riskClass: ev.riskClass,
+        baseVerdict: ev.verdict,
+        reason: ev.reason,
+        granted: !!(ev.allowanceId || ev.decisionId),
+      });
+      if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
+      if (g.action === "deny") return { verdict: "deny", reason: g.reason };
+      // Open mode: `allow_always` so the harness stops re-asking. Judged calls: `allow` once so each distinct call is judged.
+      if (g.action === "allow") return { verdict: g.mode === "open" && !g.judged ? "allow_always" : "allow", reason: g.reason };
+      reason = g.reason;
+    } else if (ev.verdict === "allow") {
+      return { verdict: "allow", reason: ev.reason };
+    }
     const { decision } = core.requestDecision({
       roleId: turn.role.id,
       requesterType: turn.requester.type,
@@ -723,7 +745,7 @@ export class AcpRunner {
       args: a.args,
       riskClass: ev.riskClass,
       summary: `${turn.role.name} wants to ${a.what}${a.target && !a.what.includes(a.target) ? ` (${a.target})` : ""} for ${turn.requester.name || turn.requester.id}`.slice(0, 300),
-      previewPayload: { tool: a.tool, harness: turn.role.modelConfig.acpPreset ?? turn.role.modelConfig.acpCommand, reason: ev.reason },
+      previewPayload: { tool: a.tool, harness: turn.role.modelConfig.acpPreset ?? turn.role.modelConfig.acpCommand, reason },
       threadId: turn.thread.id,
       runId: turn.runId as AgentRun["id"],
       ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Check, Cpu, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, X } from "lucide-react";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
-  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, ReasoningEffort, RiskClass,
+  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, OPEN_RISK_VERDICTS, ReasoningEffort, RiskClass,
   type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig, type PolicyVerdict,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -42,6 +42,8 @@ export const TOOL_PRESETS = ["helm.*", "memory.*", "browser.*", "shell.*", "gith
 
 type Verdicts = Record<RiskClass, PolicyVerdict>;
 export const POLICY_PRESETS = {
+  /** Default for new agents: everything flows; the pod's approval mode (Inbox → Approvals) decides what gets judged or asked. */
+  open: { label: "Open", defaults: { ...OPEN_RISK_VERDICTS } as Verdicts },
   standard: { label: "Standard", defaults: { ...DEFAULT_RISK_VERDICTS } as Verdicts },
   strict: { label: "Strict", defaults: {
     read: "allow", low_write: "needs_approval", external_comms: "needs_approval", code_merge: "needs_approval",
@@ -53,6 +55,18 @@ export const POLICY_PRESETS = {
   } as Verdicts },
 } as const;
 export type PolicyPreset = keyof typeof POLICY_PRESETS;
+
+/** Policy preset a new agent starts with. */
+export const DEFAULT_POLICY_PRESET: PolicyPreset = "open";
+
+/** Starting preset for a new agent from a pack: the stock (standard) pack defaults become Open; custom ones are kept. */
+export function newAgentPolicyPreset(defaults?: Partial<Verdicts>): PolicyPreset | "custom" {
+  const preset = defaults ? policyPresetOf(defaults) : DEFAULT_POLICY_PRESET;
+  return preset === "standard" ? DEFAULT_POLICY_PRESET : preset;
+}
+
+/** Reasoning effort option labels (`none` = thinking disabled). */
+export const effortLabel = (effort: ReasoningEffort): string => (effort === "none" ? "Disabled" : textLabel(effort));
 
 /** Which preset a profile's risk defaults match, or `custom`. */
 export function policyPresetOf(defaults: Partial<Verdicts>): PolicyPreset | "custom" {
@@ -146,13 +160,13 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
   const mcpServers = useHelmStore((state) => state.mcpServers);
   const [tools, setTools] = useState<string[]>(() => role ? role.allowedTools : [...BLANK_AGENT_TOOLS]);
   const [mcp, setMcp] = useState<string[]>(() => role?.allowedMcpServers ?? []);
-  const [policy, setPolicy] = useState<PolicyPreset | "custom">(() => policyPresetOf(role?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS));
+  const [policy, setPolicy] = useState<PolicyPreset | "custom">(() => role ? policyPresetOf(role.policyProfile.defaults) : DEFAULT_POLICY_PRESET);
   useEffect(() => { void useHelmStore.getState().loadMcpServers().catch(() => {}); }, []);
   const choosePack = (item?: AgentRoleTemplate) => {
     setPack(item);
     setTools(item ? item.allowedTools : [...BLANK_AGENT_TOOLS]);
     setMcp(item?.allowedMcpServers ?? []);
-    setPolicy(policyPresetOf(item?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS));
+    setPolicy(newAgentPolicyPreset(item?.policyProfile.defaults));
   };
   const starter = role ?? pack;
   const current = starter?.modelConfig;
@@ -284,7 +298,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
           <label className="label">Credential reference<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="credential" defaultValue={apiConfig?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
         </div>}
         <label className="label w-1/2 pr-1.5">Reasoning effort<select className="field" name="effort" defaultValue={current?.effort ?? ""}><option value="">Default</option>
-          {ReasoningEffort.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
+          {ReasoningEffort.options.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}</select></label>
       </section>
 
       <section className="flex flex-col gap-4 rounded-xl border border-line bg-field p-4">

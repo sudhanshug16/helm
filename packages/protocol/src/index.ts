@@ -10,6 +10,7 @@ export * from "./ids";
 export * from "./projects";
 export * from "./work-graph";
 export * from "./policy";
+export * from "./approval";
 export * from "./acp";
 export * from "./agents";
 export * from "./memory";

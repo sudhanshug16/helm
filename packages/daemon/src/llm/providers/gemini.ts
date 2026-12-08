@@ -48,10 +48,15 @@ function toContents(messages: LlmMessage[]): Raw[] {
     .filter((c) => c.parts.length > 0);
 }
 
-/** Helm effort → Gemini 3 `thinkingLevel` (Gemini 2.5 uses a dynamic thinking budget). */
+/** Helm effort → Gemini 3/4 `thinkingLevel` (Gemini 2.5 uses a dynamic thinking budget; `none` turns thinking off). */
 function thinkingConfig(model: string, effort: string | undefined): Raw | undefined {
   if (!effort) return undefined;
-  if (/gemini-3/.test(model)) return { thinkingLevel: effort === "low" || effort === "medium" ? "low" : "high" };
+  if (effort === "none") {
+    if (/gemini-2\.5/.test(model)) return { thinkingBudget: 0 };
+    if (/gemini-[34]/.test(model)) return { thinkingLevel: "minimal" };
+    return undefined;
+  }
+  if (/gemini-[34]/.test(model)) return { thinkingLevel: effort === "low" || effort === "medium" ? "low" : "high" };
   if (/gemini-2\.5/.test(model)) return { thinkingBudget: effort === "low" ? 1024 : -1 };
   return undefined;
 }

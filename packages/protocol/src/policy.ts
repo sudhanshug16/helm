@@ -52,6 +52,17 @@ export const DEFAULT_RISK_VERDICTS: Readonly<Record<RiskClass, PolicyVerdict>> =
   device_private: "needs_approval",
 };
 
+/** Open baseline: every risk class flows automatically (the pod's approval mode decides whether anything is judged or asked). */
+export const OPEN_RISK_VERDICTS: Readonly<Record<RiskClass, PolicyVerdict>> = {
+  read: "allow",
+  low_write: "allow",
+  external_comms: "allow",
+  code_merge: "allow",
+  ux_change: "allow",
+  payments_auth_secrets: "allow",
+  device_private: "allow",
+};
+
 export interface PolicyActionInput {
   tool: string;
   target?: string;

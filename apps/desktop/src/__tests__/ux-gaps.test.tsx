@@ -13,7 +13,7 @@ import { joinArgs, splitArgs } from "../lib/shell-args";
 import { Markdown, safeImageSource } from "../components/ui";
 import { selectStreamSignal, selectThreadView, toolArgsPreview } from "../components/ThreadMessages";
 import { selectLiveRun, selectPendingDecisions } from "../components/ActiveRunBar";
-import { BLANK_AGENT_TOOLS, POLICY_PRESETS, policyPresetOf, policySummary } from "../components/AgentForm";
+import { BLANK_AGENT_TOOLS, DEFAULT_POLICY_PRESET, effortLabel, newAgentPolicyPreset, POLICY_PRESETS, policyPresetOf, policySummary } from "../components/AgentForm";
 import { buildConnectorConfig, sanitizeSecretSlug } from "../components/ConnectorForm";
 import { defaultThreadFor } from "../views/AgentsView";
 import { toLocalInput } from "../components/TaskDetailDrawer";
@@ -293,6 +293,7 @@ describe("selector stability (useShallow regressions)", () => {
     const files = [
       "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/DecisionCard.tsx", "components/ActiveRunBar.tsx",
       "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SystemView.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
+      "views/ApprovalSettings.tsx",
     ];
     for (const file of files) {
       const source = readFileSync(join(import.meta.dir, "..", file), "utf8");
@@ -302,8 +303,16 @@ describe("selector stability (useShallow regressions)", () => {
 });
 
 describe("agent form and agents view", () => {
-  test("blank agents start with Helm + memory tools and the standard policy", () => {
+  test("blank agents start with Helm + memory tools and the Open policy", () => {
     expect([...BLANK_AGENT_TOOLS]).toEqual(["helm.*", "memory.*"]);
+    expect(Object.keys(POLICY_PRESETS)[0]).toBe("open");
+    expect(DEFAULT_POLICY_PRESET).toBe("open");
+    expect(policyPresetOf(POLICY_PRESETS.open.defaults)).toBe("open");
+    expect(policySummary(POLICY_PRESETS.open.defaults)).toBe("Never asks");
+    expect(newAgentPolicyPreset(POLICY_PRESETS.standard.defaults)).toBe("open");
+    expect(newAgentPolicyPreset(POLICY_PRESETS.strict.defaults)).toBe("strict");
+    expect(newAgentPolicyPreset()).toBe("open");
+    expect(effortLabel("none")).toBe("Disabled");
     expect(policyPresetOf(POLICY_PRESETS.standard.defaults)).toBe("standard");
     expect(policyPresetOf(POLICY_PRESETS.strict.defaults)).toBe("strict");
     expect(policyPresetOf({ ...POLICY_PRESETS.strict.defaults, read: "deny" })).toBe("custom");
