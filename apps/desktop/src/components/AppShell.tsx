@@ -106,16 +106,30 @@ export function SyncProgressPill() {
 function UpdatePill() {
   const status = useHelmStore((state) => state.updateStatus);
   const clientUpdating = useHelmStore((state) => state.clientUpdating);
+  const clientProgress = useHelmStore((state) => state.clientUpdateProgress);
   const openUpdates = useHelmStore((state) => state.openUpdates);
   if (!status) return null;
   const busy = status.pods.some((pod) => isUpdateActive(pod.phase));
   const available = status.pods.some((pod) => pod.updateAvailable) || status.clients.some((client) => canUpdateClient(status, client));
   if (!busy && !clientUpdating && !available) return null;
-  const title = busy ? "Updating mesh…" : clientUpdating ? "Updating Helm Desktop…" : `Update ${status.releaseTag ?? `v${status.latestVersion}`} available`;
+  const clientLabel = clientProgress?.phase === "verifying"
+    ? "Verifying update…"
+    : clientProgress?.phase === "installing"
+      ? "Installing update…"
+      : clientProgress?.phase === "restarting"
+        ? "Relaunching…"
+        : clientProgress?.progressPercent !== undefined
+          ? `Updating Desktop · ${clientProgress.progressPercent}%`
+          : "Updating Helm Desktop…";
+  const title = busy ? "Updating mesh…" : clientUpdating ? clientLabel : `Update ${status.releaseTag ?? `v${status.latestVersion}`} available`;
   return <div className="px-2.5 pb-2">
     <button type="button" onClick={openUpdates} title="Open System → Updates"
-      className="flex w-full items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:border-line-2 hover:bg-hover">
-      <Download size={13} className={cx("shrink-0 text-fg-3", (busy || clientUpdating) && "animate-pulse")} />{title}
+      className="flex w-full flex-col gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:border-line-2 hover:bg-hover">
+      <span className="flex w-full items-center gap-2">
+        <Download size={13} className={cx("shrink-0 text-fg-3", (busy || clientUpdating) && "animate-pulse")} />
+        <span className="truncate tnum">{title}</span>
+      </span>
+      {clientUpdating && <ProgressBar percent={clientProgress?.progressPercent} label={clientProgress?.detail ?? clientLabel} />}
     </button>
   </div>;
 }

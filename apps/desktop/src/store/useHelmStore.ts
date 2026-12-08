@@ -6,7 +6,7 @@ import {
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { create } from "zustand";
-import { desktopUpdates, mergePodUpdate, type DesktopUpdateRuntime } from "../lib/desktop-updates";
+import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
 import { HelmClient, HelmRpcError, normalizeDaemonUrl, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
 import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
@@ -134,6 +134,7 @@ interface HelmStore extends Snapshot {
   updatesFocus: number;
   updateClient?: ClientUpdateRegistration;
   clientUpdating?: string;
+  clientUpdateProgress?: ClientUpdateProgress;
   clientUpdateError?: string;
   notices: string[];
   breadcrumbs: Record<string, Breadcrumb[]>;
@@ -591,11 +592,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             !isNewerVersion(command.targetVersion, updateClient.version)) return;
         seenUpdateCommands.add(command.commandId);
         if (seenUpdateCommands.size > 256) seenUpdateCommands.delete(seenUpdateCommands.values().next().value!);
-        set({ clientUpdating: command.targetVersion, clientUpdateError: undefined });
-        void updateRuntime.install(command, updateClient).catch((error) => {
+        set({ clientUpdating: command.targetVersion, clientUpdateProgress: { phase: "downloading", detail: `Starting v${command.targetVersion} update…` }, clientUpdateError: undefined });
+        void updateRuntime.install(command, updateClient, (progress) => set({ clientUpdateProgress: progress })).catch((error) => {
           set({ clientUpdateError: errorText(error) });
           get().notify(`Helm Desktop update failed. ${errorText(error)}`);
-        }).finally(() => set({ clientUpdating: undefined }));
+        }).finally(() => set({ clientUpdating: undefined, clientUpdateProgress: undefined }));
       };
       set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,
         issue: undefined, issueCode: undefined, updateClient: undefined, hasToken: !!token, connectedPodId: undefined, session: get().session + 1, ...clearedView() });

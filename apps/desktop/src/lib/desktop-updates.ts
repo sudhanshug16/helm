@@ -1,12 +1,19 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { isNewerVersion, newId, type ClientUpdateRegistration, type MeshUpdateStatus, type PodUpdateState, type UpdateClientCommand } from "@helm/protocol";
+import { listen } from "@tauri-apps/api/event";
+import { isNewerVersion, newId, type ClientUpdateRegistration, type MeshUpdateStatus, type PodUpdateState, type UpdateClientCommand, type UpdatePhase } from "@helm/protocol";
 import pkg from "../../package.json";
 
 type DesktopInfo = { version: string; os: string; arch: string; canSelfUpdate: boolean };
 
+export interface ClientUpdateProgress {
+  phase: UpdatePhase;
+  progressPercent?: number;
+  detail?: string;
+}
+
 export interface DesktopUpdateRuntime {
   describe(): Promise<ClientUpdateRegistration>;
-  install(command: UpdateClientCommand, client: ClientUpdateRegistration): Promise<void>;
+  install(command: UpdateClientCommand, client: ClientUpdateRegistration, onProgress?: (progress: ClientUpdateProgress) => void): Promise<void>;
 }
 
 let id: string | undefined;
@@ -39,12 +46,24 @@ export const desktopUpdates: DesktopUpdateRuntime = {
       return { ...common, clientKind: "desktop", platform: "unknown" };
     }
   },
-  async install(command, client) {
+  async install(command, client, onProgress) {
     const asset = command.assets.find((item) => item.platform === client.platform);
     if (!asset) throw new Error("The release has no installer for this Desktop platform.");
-    await invoke("apply_desktop_self_update", {
-      version: command.targetVersion, assetUrl: asset.url, sha256SumsUrl: command.sha256SumsUrl, assetName: asset.name,
-    });
+    let unlisten: (() => void) | undefined;
+    if (isTauri() && onProgress) {
+      try {
+        unlisten = await listen<ClientUpdateProgress>("helm-client-update-progress", (event) => onProgress(event.payload));
+      } catch {
+        // Progress events are best-effort; the update command still runs cleanly without them.
+      }
+    }
+    try {
+      await invoke("apply_desktop_self_update", {
+        version: command.targetVersion, assetUrl: asset.url, sha256SumsUrl: command.sha256SumsUrl, assetName: asset.name,
+      });
+    } finally {
+      unlisten?.();
+    }
   },
 };
 

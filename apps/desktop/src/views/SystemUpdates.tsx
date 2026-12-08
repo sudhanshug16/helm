@@ -36,6 +36,7 @@ export function SystemUpdates() {
   const notify = useHelmStore((state) => state.notify);
   const client = useHelmStore((state) => state.updateClient);
   const clientUpdating = useHelmStore((state) => state.clientUpdating);
+  const clientProgress = useHelmStore((state) => state.clientUpdateProgress);
   const clientError = useHelmStore((state) => state.clientUpdateError);
   const streamOnline = useHelmStore((state) => state.streamOnline);
   const action = useAction();
@@ -118,16 +119,23 @@ export function SystemUpdates() {
           const available = canUpdateClient(status, item);
           const self = item.clientId === client?.clientId;
           const updating = self && clientUpdating;
+          const activePhase = updating ? phases[clientProgress?.phase ?? "downloading"] : undefined;
           const podName = status.pods.find((pod) => pod.podId === item.connectedPodId)?.podName ?? item.connectedPodId;
-          return <li key={item.clientId} className="grid grid-cols-[minmax(110px,1fr)_minmax(85px,0.6fr)_minmax(105px,1fr)_minmax(95px,auto)] items-center gap-4 px-4 py-2.5">
+          return <li key={item.clientId} className="grid grid-cols-[minmax(110px,1fr)_minmax(85px,0.6fr)_minmax(105px,1fr)_minmax(140px,auto)] items-center gap-4 px-4 py-2.5">
             <span className="flex min-w-0 items-center gap-2 text-sm text-fg"><Laptop size={14} className="shrink-0 text-fg-3" />
               <span className="truncate">{self ? "This client" : item.hostname ?? item.platform}
                 <span className="block text-2xs capitalize text-fg-3">{self || item.hostname ? item.platform : item.clientKind}</span></span></span>
             <Version value={item.version} />
             <span className="truncate text-xs text-fg-2">{podName}</span>
-            <span className="justify-self-end"><Pill tone={updating || available ? "info" : outdated ? "warn" : status.latestVersion ? "ok" : "quiet"}>
-              {updating ? "Updating" : outdated ? "Outdated" : status.latestVersion ? "Up to date" : "Unchecked"}
-            </Pill></span>
+            <div className="flex flex-col items-end gap-1.5 justify-self-end">
+              <Pill tone={updating || available ? "info" : outdated ? "warn" : status.latestVersion ? "ok" : "quiet"}>
+                {activePhase ? activePhase.label : outdated ? "Outdated" : status.latestVersion ? "Up to date" : "Unchecked"}
+              </Pill>
+              {updating && <div className="w-36 max-w-full">
+                <ProgressBar percent={clientProgress?.progressPercent} label={clientProgress?.detail ?? activePhase?.label ?? "Updating"} />
+              </div>}
+              {updating && clientProgress?.detail && <span className="max-w-56 text-right break-words text-2xs text-fg-3 tnum">{clientProgress.detail}</span>}
+            </div>
           </li>;
         })}
       </ul> : <EmptyState compact icon={Laptop} title="No connected clients reported" />}

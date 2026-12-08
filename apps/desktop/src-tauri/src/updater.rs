@@ -1,14 +1,28 @@
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tauri::Emitter;
 
 const SHA256_SUMS: &str = "SHA256SUMS.txt";
+const PROGRESS_EVENT: &str = "helm-client-update-progress";
 static UPDATING: AtomicBool = AtomicBool::new(false);
+
+fn emit_progress(app: &tauri::AppHandle, phase: &str, percent: Option<u8>, detail: &str) {
+    let _ = app.emit(
+        PROGRESS_EVENT,
+        serde_json::json!({
+            "phase": phase,
+            "progressPercent": percent,
+            "detail": detail,
+        }),
+    );
+}
 
 #[tauri::command]
 pub fn get_desktop_client_info(app: tauri::AppHandle) -> tauri::ipc::Response {
@@ -47,18 +61,50 @@ pub async fn apply_desktop_self_update(
         return Err("A Helm Desktop update is already in progress.".into());
     }
     let version = version.to_string();
+    let progress_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let stage = Stage::new(&env::temp_dir(), ".helm-desktop-download")?;
         let sums = stage.path.join(SHA256_SUMS);
         let asset = stage.path.join(&asset_name);
-        download(&sha256_sums_url, &sums, &release, &version, 30)?;
+        emit_progress(&progress_app, "downloading", None, "Fetching checksums…");
+        download(&sha256_sums_url, &sums, &release, &version, 30, None)?;
         let expected = checksum(&fs::read_to_string(&sums).map_err(err)?, &asset_name)?;
-        download(&asset_url, &asset, &release, &version, 600)?;
+        emit_progress(
+            &progress_app,
+            "downloading",
+            Some(0),
+            &format!("Downloading {asset_name}…"),
+        );
+        let download_app = progress_app.clone();
+        let download_name = asset_name.clone();
+        download(
+            &asset_url,
+            &asset,
+            &release,
+            &version,
+            600,
+            Some(&mut |percent| {
+                let detail = match percent {
+                    Some(pct) => format!("Downloading {download_name} ({pct}%)"),
+                    None => format!("Downloading {download_name}…"),
+                };
+                emit_progress(&download_app, "downloading", percent, &detail);
+            }),
+        )?;
+        emit_progress(&progress_app, "verifying", None, "Verifying SHA-256 checksum…");
         verify_checksum(&asset, &expected)?;
+        emit_progress(
+            &progress_app,
+            "installing",
+            None,
+            &format!("Installing Helm v{version}…"),
+        );
         install_and_relaunch(&target, &asset, stage, &version, |v| {
             parse_version(&expected_version, v)
                 .is_some_and(|installed| installed >= expected_version)
-        })
+        })?;
+        emit_progress(&progress_app, "restarting", Some(100), "Relaunching Helm…");
+        Ok(())
     })
     .await;
     match result {
@@ -161,36 +207,119 @@ fn github_release_path(raw: &str, asset: &str, version: &str) -> Result<(String,
     Ok((parts[0].to_ascii_lowercase(), parts[1].to_ascii_lowercase()))
 }
 
+fn parse_curl_progress_percent(segment: &str) -> Option<u8> {
+    let pct_index = segment.rfind('%')?;
+    let before = segment[..pct_index].trim_end();
+    let token = before
+        .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let value: f32 = token.parse().ok()?;
+    if value.is_finite() && (0.0..=100.0).contains(&value) {
+        Some(value.floor() as u8)
+    } else {
+        None
+    }
+}
+
+fn run_curl_download(
+    command: &mut Command,
+    on_progress: &mut Option<&mut dyn FnMut(Option<u8>)>,
+) -> Result<(), String> {
+    if on_progress.is_none() {
+        return run(command).map(|_| ());
+    }
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    let mut stderr = child.stderr.take();
+    let mut last_percent: Option<u8> = None;
+    let mut tail = String::new();
+    if let Some(ref mut pipe) = stderr {
+        let mut buf = [0u8; 512];
+        let mut pending = String::new();
+        loop {
+            let n = pipe.read(&mut buf).map_err(err)?;
+            if n == 0 {
+                break;
+            }
+            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+            while let Some(pos) = pending.find(['\r', '\n']) {
+                let segment = pending[..pos].to_string();
+                pending.drain(..=pos);
+                if let Some(pct) = parse_curl_progress_percent(&segment) {
+                    if last_percent != Some(pct) {
+                        last_percent = Some(pct);
+                        if let Some(cb) = on_progress.as_mut() {
+                            cb(Some(pct));
+                        }
+                    }
+                } else if !segment.trim().is_empty() {
+                    tail = segment.trim().to_string();
+                }
+            }
+        }
+        if !pending.trim().is_empty() {
+            if let Some(pct) = parse_curl_progress_percent(&pending) {
+                if last_percent != Some(pct) {
+                    if let Some(cb) = on_progress.as_mut() {
+                        cb(Some(pct));
+                    }
+                }
+            } else {
+                tail = pending.trim().to_string();
+            }
+        }
+    }
+    let status = child.wait().map_err(err)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} failed: {tail}"))
+    }
+}
+
 fn download(
     url: &str,
     path: &Path,
     release: &(String, String),
     version: &str,
     limit_seconds: u32,
+    mut on_progress: Option<&mut dyn FnMut(Option<u8>)>,
 ) -> Result<(), String> {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let result = run(Command::new(curl)
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-redirs",
-            "5",
-            "--max-time",
-        ])
-        .arg(limit_seconds.to_string())
-        .arg("--output")
-        .arg(path)
-        .arg("--")
-        .arg(url));
+    let mut cmd = Command::new(curl);
+    cmd.arg("-q")
+        .arg(if on_progress.is_some() { "-fL" } else { "-fsSL" });
+    if on_progress.is_some() {
+        cmd.arg("--progress-bar");
+    }
+    cmd.args([
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-redirs",
+        "5",
+        "--max-time",
+    ])
+    .arg(limit_seconds.to_string())
+    .arg("--output")
+    .arg(path)
+    .arg("--")
+    .arg(url);
+    let result = run_curl_download(&mut cmd, &mut on_progress);
     if let Err(curl_error) = result {
         // The GitHub CLI can use credentials already available on this client for private releases.
         let _ = fs::remove_file(path);
+        if let Some(cb) = on_progress.as_mut() {
+            cb(None);
+        }
         let repo = format!("github.com/{}/{}", release.0, release.1);
         let mut gh = Command::new("gh");
         gh.env("GH_PROMPT_DISABLED", "1")
@@ -539,5 +668,13 @@ mod tests {
             "1.2.3"
         )
         .is_err());
+    }
+
+    #[test]
+    fn curl_progress_parses_percentage_from_progress_bar_segments() {
+        assert_eq!(parse_curl_progress_percent("########                  42.7%"), Some(42));
+        assert_eq!(parse_curl_progress_percent("##########################100.0%"), Some(100));
+        assert_eq!(parse_curl_progress_percent("  0.0%"), Some(0));
+        assert_eq!(parse_curl_progress_percent("curl: (22) The requested URL returned error: 404"), None);
     }
 }
