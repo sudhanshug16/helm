@@ -13,6 +13,7 @@ export * from "./policy";
 export * from "./approval";
 export * from "./acp";
 export * from "./agents";
+export * from "./models";
 export * from "./memory";
 export * from "./events";
 export * from "./mesh";

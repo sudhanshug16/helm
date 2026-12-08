@@ -27,7 +27,8 @@ import {
   ThreadMessage,
   ThreadStatus,
 } from "./agents";
-import { AcpAgentInfo } from "./acp";
+import { AcpAgentInfo, AcpPreset } from "./acp";
+import { AcpModelsResult } from "./models";
 import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent, RoutingAction } from "./events";
 import {
   BoundaryProposal,
@@ -253,6 +254,11 @@ export const DaemonSystemMethods = {
   ),
   "acp.discover": method(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
     z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
+  "acp.models": method(
+    z.object({ preset: AcpPreset, command: z.string().min(1).optional(), args: z.array(z.string()).optional(), refresh: z.boolean().optional() }),
+    AcpModelsResult,
+    "Models and reasoning efforts a local ACP harness offers (probed with a bare session, cached for 10 minutes; `refresh` re-probes).",
+  ),
   "learner.run": method(z.object({ since: z.string().optional() }).default({}),
     z.object({ proposals: z.array(BoundaryProposal) }), "Run the boundary learner now."),
   "mesh.status": method(Empty, z.object({

@@ -2,11 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { Check, Cpu, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, X } from "lucide-react";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
-  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, ModelProvider, OPEN_RISK_VERDICTS, ReasoningEffort, RiskClass,
+  DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, DIRECT_PROVIDER_MODELS, ModelProvider, OPEN_RISK_VERDICTS, ReasoningEffort, RiskClass,
   type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig, type PolicyVerdict,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, Modal, Segmented, Spinner, useAction, type Tone } from "./ui";
+import { effortsForModel, ModelPicker, useAcpModels } from "./ModelPicker";
 import { textLabel } from "../lib/presentation";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
@@ -189,6 +190,23 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
     setRuntime("acp");
   };
 
+  // Harness launch used to list models: what's typed in Command / Arguments (on blur), else the saved launch for this preset.
+  const [launchDraft, setLaunchDraft] = useState<{ preset: AcpPreset; command?: string; args?: string }>();
+  const savedLaunch = current?.provider === "acp" && current.acpPreset === preset ? current : undefined;
+  const draftLaunch = launchDraft?.preset === preset ? launchDraft : undefined;
+  const probeCommand = draftLaunch ? draftLaunch.command : savedLaunch?.acpCommand;
+  const probeArgs = draftLaunch ? (draftLaunch.args ? splitArgs(draftLaunch.args) : undefined) : savedLaunch?.acpArgs;
+  const acpModels = useAcpModels(preset, probeCommand, probeArgs, acp);
+
+  // Model choice, reset whenever the runtime / provider / harness / starter changes.
+  const modelKey = acp ? `acp:${preset}:${starterKey}` : `api:${provider}:${starterKey}`;
+  const initialModel = acp
+    ? current?.provider === "acp" ? current.model : ACP_DEFAULT_MODEL
+    : apiConfig?.model ?? DIRECT_PROVIDER_MODELS[provider as Exclude<ModelProvider, "acp">][0]?.id ?? "";
+  const [modelDraft, setModelDraft] = useState<{ key: string; value: string }>();
+  const model = modelDraft?.key === modelKey ? modelDraft.value : initialModel;
+  const efforts = effortsForModel(acp ? "acp" : provider as Exclude<ModelProvider, "acp">, acp ? acpModels.result : undefined, current?.effort, model);
+
   return <Modal title={role ? `Edit ${role.name}` : "New agent"} description="Permanent roles own work; ephemeral roles spin up for a task." onClose={close} width={640}>
     <form className="flex flex-col gap-5" onSubmit={(e) => {
       e.preventDefault();
@@ -283,22 +301,26 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
             Every permission it asks for routes through your policy and Decision Inbox.{detected && !detected.available && ` ${detected.note ?? "Not found on this pod."}`}</p>
           <div className="grid grid-cols-2 gap-3">
             <label className="label">Command<input className="field font-mono text-sm" key={`cmd-${preset}`} name="acpCommand" required={preset === "custom"}
+              onBlur={(e) => setLaunchDraft((d) => ({ preset, command: e.target.value.trim() || undefined, args: d?.preset === preset ? d.args : savedLaunch?.acpArgs && joinArgs(savedLaunch.acpArgs) }))}
               defaultValue={current?.acpPreset === preset ? current?.acpCommand : undefined} placeholder={detected?.path ?? spec?.command ?? "/path/to/acp-agent"} /></label>
             <label className="label">Arguments<input className="field font-mono text-sm" key={`args-${preset}`} name="acpArgs"
+              onBlur={(e) => setLaunchDraft((d) => ({ preset, command: d?.preset === preset ? d.command : savedLaunch?.acpCommand, args: e.target.value.trim() || undefined }))}
               defaultValue={current?.acpPreset === preset && current?.acpArgs ? joinArgs(current.acpArgs) : undefined} placeholder={spec?.args.length ? joinArgs(spec.args) : "none"}
               title={'Quote arguments with spaces, e.g. --cwd "/Users/me/My Project"'} /></label>
             <label className="label">Working directory<input className="field font-mono text-sm" name="acpCwd" defaultValue={current?.acpCwd} placeholder="Daemon working directory" /></label>
-            <label className="label">Model override<input className="field" name="model" defaultValue={current?.provider === "acp" && current.model !== ACP_DEFAULT_MODEL ? current.model : undefined} placeholder="Harness default" /></label>
+            <ModelPicker key={modelKey} provider="acp" name="model" label="Model" value={model} acp={acpModels}
+              onChange={(value) => setModelDraft({ key: modelKey, value })} />
           </div>
         </> : <div className="grid grid-cols-2 gap-3" onChange={() => setRuntime("api")}>
           <label className="label">Provider<select className="field" value={provider} onChange={(e) => setProvider(ModelProvider.parse(e.target.value))}>
             {apiProviders.map((item) => <option key={item} value={item}>{providerLabels[item]}</option>)}</select></label>
-          <label className="label">Model<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="model" required defaultValue={apiConfig?.model} placeholder="model-id" /></label>
+          <ModelPicker key={modelKey} provider={provider as Exclude<ModelProvider, "acp">} name="model" required value={model}
+            onChange={(value) => setModelDraft({ key: modelKey, value })} />
           <label className="label">Base URL<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="baseUrl" type="url" defaultValue={apiConfig?.baseUrl} placeholder="https://proxy.example/v1" required={provider === "openai-compatible"} /></label>
           <label className="label">Credential reference<input key={`${starterKey}-${provider}`} className="field font-mono text-sm" name="credential" defaultValue={apiConfig?.apiKeyEnvOrRef} placeholder="env:API_KEY" /></label>
         </div>}
         <label className="label w-1/2 pr-1.5">Reasoning effort<select className="field" name="effort" defaultValue={current?.effort ?? ""}><option value="">Default</option>
-          {ReasoningEffort.options.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}</select></label>
+          {efforts.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}</select></label>
       </section>
 
       <section className="flex flex-col gap-4 rounded-xl border border-line bg-field p-4">

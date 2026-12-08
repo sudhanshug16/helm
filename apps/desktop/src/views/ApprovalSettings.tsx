@@ -2,12 +2,13 @@ import { useEffect, useState } from "react";
 import { Bot, Check, Cpu, FlaskConical, Inbox, KeyRound, RefreshCw, RotateCcw, ShieldCheck, Terminal, Zap } from "lucide-react";
 import {
   ACP_PRESETS, AcpPreset, DEFAULT_APPROVAL_POLICY, DEFAULT_DECISION_MODEL_PROMPT, DECISION_MODEL_DEFAULT_MODELS, isDecisionApiProvider,
-  ReasoningEffort, type ApprovalMode, type DecisionModelConfig, type DecisionModelConfigPatch, type DecisionModelFallback,
+  ACP_DEFAULT_MODEL, type ApprovalMode, type DecisionModelConfig, type DecisionModelConfigPatch, type DecisionModelFallback,
   type DecisionModelProvider, type DecisionModelScope, type DecisionModelVerdictRecord, type ReasoningEffort as Effort,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { effortLabel, harnessStatus, useAcpHarnesses } from "../components/AgentForm";
+import { effortsForModel, ModelPicker, useAcpModels } from "../components/ModelPicker";
 import { cx, Pill, Spinner, useAction, type Tone } from "../components/ui";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { shortTime } from "../lib/presentation";
@@ -179,6 +180,8 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
   const cred = PROVIDER_CREDENTIALS[draft.provider];
   const acpPreset = draft.acpPreset ?? "codex-acp";
   const detectedAcp = acpPreset === "custom" ? undefined : acpAgents?.find((agent) => agent.preset === acpPreset);
+  const acpModels = useAcpModels(acpPreset, draft.acpCommand, draft.acpArgs, acp && draft.mode === "decision_model");
+  const efforts = effortsForModel(draft.provider, acp ? acpModels.result : undefined, draft.effort, draft.model);
 
   const persist = () => void save.run(async () => {
     await useApprovalStore.getState().save(toPatch(draft));
@@ -212,14 +215,15 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
           {PROVIDER_GROUPS.map((group) => <optgroup key={group.label} label={group.label}>
             {group.providers.map((p) => <option key={p} value={p}>{providerOptionLabel(p)}</option>)}</optgroup>)}
         </select></label>
-        <label className="label">Model<input className="field font-mono text-sm" value={draft.model} required
-          onChange={(e) => update({ model: e.target.value })} placeholder={DECISION_MODEL_DEFAULT_MODELS[draft.provider]} /></label>
+        <ModelPicker key={`${draft.provider}:${acp ? acpPreset : ""}`} provider={draft.provider} value={draft.model} required
+          acp={acp ? acpModels : undefined} placeholder={acp ? undefined : DECISION_MODEL_DEFAULT_MODELS[draft.provider]}
+          onChange={(model) => update({ model: acp ? model.trim() || ACP_DEFAULT_MODEL : model })} />
         {decisionApi
           ? <label className="label">Allow threshold <span className="font-mono text-2xs text-fg-3 tnum">allow when p(allow) ≥ {draft.threshold.toFixed(2)}</span>
             <input className="field tnum" type="number" min={0.05} max={0.99} step={0.01} value={draft.threshold}
               onChange={(e) => update({ threshold: Math.min(0.99, Math.max(0.05, Number(e.target.value) || 0.5)) })} /></label>
           : <label className="label">Thinking / effort<select className="field" value={draft.effort} onChange={(e) => update({ effort: e.target.value as Effort })}>
-            {ReasoningEffort.options.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}</select></label>}
+            {efforts.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}</select></label>}
         {!acp && <label className="label">Base URL<input className="field font-mono text-sm" type="url" value={draft.baseUrl ?? ""} required={draft.provider === "openai-compatible"}
           onChange={(e) => update({ baseUrl: e.target.value || undefined })} placeholder={draft.provider === "openai-compatible" ? "https://proxy.example/v1" : "provider default"} /></label>}
       </div>

@@ -138,6 +138,7 @@ export class HelmClient implements HelmTransport {
     const { input, output } = DaemonSystemMethods[method];
     const timeoutMs = method === "importer.helm_v1" || method === "importer.muse_bundle" || method === "learner.run" ? 120_000
       : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
+      : method === "acp.models" ? 30_000
       : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }

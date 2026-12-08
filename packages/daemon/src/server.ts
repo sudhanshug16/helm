@@ -23,6 +23,7 @@ import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
+import { AcpModelRegistry } from "./acp/models";
 import { BoundaryLearner, type BoundaryExtractor } from "./agents/boundary-learner";
 import { chooseMainAgentModel } from "./agents/default-agent";
 import { AgentRuntime } from "./agents/runtime";
@@ -134,6 +135,8 @@ export class HelmDaemon {
   /** Pod approval mode: open (default) / decision model / manual Inbox. */
   readonly decisionGate: DecisionModelGate;
   readonly runtime: AgentRuntime;
+  /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
+  readonly acpModels: AcpModelRegistry;
   readonly learner: BoundaryLearner;
   readonly bus: EventBus;
   readonly internalEvents: InternalEvents;
@@ -186,6 +189,7 @@ export class HelmDaemon {
 
     const env = opts.env ?? process.env;
     this.env = env;
+    this.acpModels = new AcpModelRegistry({ env, clientVersion: HELMD_VERSION, logger: this.logger });
     this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env);
     this.llm = new LlmRouter({ secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders });
     this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch);

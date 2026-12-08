@@ -143,6 +143,7 @@ export const DaemonMethods = {
   ),
 
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
+  "acp.models": system(DaemonSystemMethods["acp.models"], (p, d) => d.acpModels.get(p)),
 
   "learner.run": system(DaemonSystemMethods["learner.run"], async (p, d) => ({
     proposals: await d.learner.run(p),

@@ -1,0 +1,191 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { AcpModelsResult, CODEX_KNOWN_MODELS, DaemonSystemMethods } from "@helm/protocol";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AcpModelRegistry, parseAcpModels, toReasoningEffort, type AcpModelRegistryOptions } from "../acp/models";
+import { cleanupDirs, startDaemon, until } from "./helpers";
+
+const AGENT = join(import.meta.dir, "fixtures", "mock-acp-models-agent.ts");
+const work = mkdtempSync(join(tmpdir(), "helm-acp-models-"));
+const probeCwd = join(work, "probe");
+let n = 0;
+
+afterAll(() => {
+  rmSync(work, { recursive: true, force: true });
+  cleanupDirs();
+});
+
+function registry(env: Record<string, string> = {}, extra: Partial<AcpModelRegistryOptions> = {}) {
+  const log = join(work, `spawns-${++n}.log`);
+  const reg = new AcpModelRegistry({
+    env: { PATH: process.env.PATH ?? "", HOME: work, MOCK_MODELS_LOG: log, HELM_OWNER_TOKEN: "must-not-leak", HELM_API_KEY: "nope", ...env },
+    clientVersion: "test",
+    probeCwd,
+    ...extra,
+  });
+  const spawns = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  return { reg, spawns };
+}
+const q = { preset: "custom" as const, command: process.execPath, args: [AGENT] };
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+describe("parseAcpModels", () => {
+  test("maps harness effort values onto ReasoningEffort", () => {
+    expect(toReasoningEffort("off")).toBe("none");
+    expect(toReasoningEffort("Disabled")).toBe("none");
+    expect(toReasoningEffort("extra")).toBe("xhigh");
+    expect(toReasoningEffort("HIGH")).toBe("high");
+    expect(toReasoningEffort("max")).toBe("max");
+    expect(toReasoningEffort("ultra-galaxy")).toBeUndefined();
+    expect(toReasoningEffort(42)).toBeUndefined();
+  });
+
+  test("empty / missing session results parse to nothing (no codex augmentation elsewhere)", () => {
+    expect(parseAcpModels("opencode", undefined)).toEqual({ models: [], efforts: [] });
+    expect(parseAcpModels("codex-acp", undefined).models.map((m) => m.id)).toEqual(CODEX_KNOWN_MODELS.map((m) => m.id));
+  });
+});
+
+describe("AcpModelRegistry", () => {
+  test("probes configOptions (grouped models, thought_level efforts) in a clean temp dir with no MCP servers or Helm secrets", async () => {
+    const { reg, spawns } = registry();
+    const r = await reg.get(q);
+    expect(AcpModelsResult.parse(r)).toEqual(r);
+    expect(r.source).toBe("acp_probe");
+    expect(r.models).toEqual([
+      { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { id: "gemini-4-carbon", name: "Gemini 4 Carbon", description: "Deep reasoning" },
+      { id: "gemini-3-flash", name: "gemini-3-flash" },
+    ]);
+    expect(r.defaultModelId).toBe("gemini-4-neon");
+    expect(r.efforts).toEqual(["none", "low", "medium", "high", "xhigh"]);
+    expect(r.defaultEffort).toBe("medium");
+    const [spawn] = spawns();
+    expect(spawn.cwd).toBe(probeCwd);
+    expect(spawn.paramsCwd).toBe(probeCwd);
+    expect(spawn.mcpServers).toEqual([]);
+    expect(spawn.leaked).toEqual([]);
+    await until(() => !alive(spawn.pid), 4000);
+  });
+
+  test("falls back to legacy models.availableModels when configOptions has no model option", async () => {
+    const { reg } = registry({ MOCK_MODELS_MODE: "legacy" });
+    const r = await reg.get(q);
+    expect(r.models).toEqual([
+      { id: "legacy-pro", name: "Legacy Pro", description: "the big one" },
+      { id: "legacy-lite", name: "legacy-lite" },
+    ]);
+    expect(r.defaultModelId).toBe("legacy-pro");
+    expect(r.efforts).toEqual([]);
+    expect(r.defaultEffort).toBeUndefined();
+  });
+
+  test("codex-acp: known flagship models are appended to an older bundled list", async () => {
+    const { reg } = registry({ MOCK_MODELS_MODE: "codex-old" });
+    const r = await reg.get({ ...q, preset: "codex-acp" });
+    expect(r.models.map((m) => m.id)).toEqual(["gpt-5-codex", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]);
+    // The harness's own name for a model it already lists wins.
+    expect(r.models.find((m) => m.id === "gpt-6-luna")?.name).toBe("GPT-6 Luna (bundled)");
+    expect(r.efforts).toEqual(["low", "medium", "high"]);
+    expect(r.defaultModelId).toBe("gpt-6-luna");
+  });
+
+  test("caches for the TTL (source: cached), refresh re-probes, keys include command + args", async () => {
+    const { reg, spawns } = registry();
+    const first = await reg.get(q);
+    const second = await reg.get(q);
+    expect(first.source).toBe("acp_probe");
+    expect(second.source).toBe("cached");
+    expect(second.models).toEqual(first.models);
+    expect(reg.probes).toBe(1);
+    const fresh = await reg.get({ ...q, refresh: true });
+    expect(fresh.source).toBe("acp_probe");
+    expect(reg.probes).toBe(2);
+    await reg.get({ ...q, args: [AGENT, "--other"] });
+    expect(reg.probes).toBe(3);
+    expect(spawns().length).toBe(3);
+    expect(AcpModelRegistry.key(q)).toBe(JSON.stringify(["custom", process.execPath, [AGENT]]));
+  });
+
+  test("expired cache entries are re-probed", async () => {
+    const { reg } = registry({}, { ttlMs: 0 });
+    await reg.get(q);
+    expect((await reg.get(q)).source).toBe("acp_probe");
+    expect(reg.probes).toBe(2);
+  });
+
+  test("concurrent requests for the same harness share one in-flight probe", async () => {
+    const { reg, spawns } = registry({ MOCK_MODELS_DELAY: "300" });
+    const results = await Promise.all([reg.get(q), reg.get(q), reg.get(q)]);
+    expect(reg.probes).toBe(1);
+    expect(spawns().length).toBe(1);
+    expect(new Set(results.map((r) => r.fetchedAt)).size).toBe(1);
+  });
+
+  test("sign-in required → catalog fallback with a note (never throws)", async () => {
+    const { reg } = registry({ MOCK_MODELS_MODE: "auth" });
+    const r = await reg.get(q);
+    expect(r.source).toBe("catalog");
+    expect(r.models).toEqual([]);
+    expect(r.note).toContain("sign in");
+  });
+
+  test("timeout → catalog fallback, and the hung harness is killed", async () => {
+    const { reg, spawns } = registry({ MOCK_MODELS_MODE: "hang" }, { timeoutMs: 500 });
+    const started = Date.now();
+    const r = await reg.get(q);
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(r.source).toBe("catalog");
+    expect(r.note).toContain("timed out");
+    const [spawn] = spawns();
+    await until(() => !alive(spawn.pid), 4000);
+  });
+
+  test("missing binary / crashing harness → catalog fallback; codex-acp still offers known models", async () => {
+    const missing = await registry().reg.get({ preset: "custom", command: join(work, "nope-not-here") });
+    expect(missing.source).toBe("catalog");
+    expect(missing.note).toBeTruthy();
+    const crash = await registry({ MOCK_MODELS_MODE: "crash" }).reg.get(q);
+    expect(crash.source).toBe("catalog");
+    expect(crash.note).toContain("exited");
+    const codex = await registry({ PATH: join(work, "empty-path") }).reg.get({ preset: "codex-acp" });
+    expect(codex.source).toBe("catalog");
+    expect(codex.models.map((m) => m.id)).toContain("gpt-6.2-sol");
+  });
+
+  test("failed probes are cached briefly, refresh retries", async () => {
+    const { reg } = registry({ MOCK_MODELS_MODE: "auth" });
+    await reg.get(q);
+    await reg.get(q);
+    expect(reg.probes).toBe(1);
+    await reg.get({ ...q, refresh: true });
+    expect(reg.probes).toBe(2);
+  });
+});
+
+describe("acp.models RPC", () => {
+  test("is a daemon system method returning AcpModelsResult", async () => {
+    expect(DaemonSystemMethods["acp.models"]).toBeDefined();
+    const t = await startDaemon({ env: { PATH: process.env.PATH ?? "", HOME: work, MOCK_MODELS_MODE: "legacy" } });
+    try {
+      const first = await t.rpc("acp.models", q);
+      expect(first.source).toBe("acp_probe");
+      expect(first.models.map((m: { id: string }) => m.id)).toEqual(["legacy-pro", "legacy-lite"]);
+      expect((await t.rpc("acp.models", q)).source).toBe("cached");
+      expect((await t.rpc("acp.models", { ...q, refresh: true })).source).toBe("acp_probe");
+      const bad = await t.rpcRaw("acp.models", { preset: "nope" });
+      expect(bad.body.ok).toBe(false);
+      expect(bad.body.error.code).toBe("bad_request");
+    } finally {
+      await t.stop();
+    }
+  });
+});
