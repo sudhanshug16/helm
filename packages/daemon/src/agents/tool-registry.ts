@@ -161,6 +161,10 @@ export class ToolRegistry {
           baseVerdict: evaluation.verdict,
           reason: evaluation.reason,
           granted,
+          requesterType: ctx.requester.type,
+          requesterName: ctx.requester.name || ctx.requester.id,
+          ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+          ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
         });
         if (gate.action === "deny") return { status: "denied", reason: gate.reason };
         verdict = gate.action === "ask_owner" ? "needs_approval" : "allow";

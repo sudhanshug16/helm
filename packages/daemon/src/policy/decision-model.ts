@@ -11,6 +11,7 @@ import {
   type DecisionModelVerdictRecord,
   type ModelConfig,
   type PolicyVerdict,
+  type RequesterType,
   type RiskClass,
 } from "@helm/protocol";
 import { mkdirSync } from "node:fs";
@@ -34,6 +35,11 @@ export interface DecisionGateRequest {
   reason: string;
   /** The `allow` came from an explicit owner grant (one-time approval / standing allowance): never re-judged. */
   granted?: boolean;
+  /** Conversation context so the judge knows whether the owner explicitly requested the action. */
+  threadId?: string;
+  taskId?: string;
+  requesterType?: RequesterType;
+  requesterName?: string;
 }
 
 export interface DecisionGateResult {
@@ -45,12 +51,21 @@ export interface DecisionGateResult {
   probability?: number;
 }
 
+export interface JudgeTranscriptMessage {
+  authorType: string;
+  authorName: string;
+  content: string;
+}
+
 export interface JudgeInput {
   roleName?: string;
   tool: string;
   target: string;
   args: Record<string, unknown>;
   riskClass: RiskClass;
+  requester?: string;
+  taskTitle?: string;
+  recentMessages?: JudgeTranscriptMessage[];
 }
 
 export interface JudgeResult {
@@ -76,6 +91,9 @@ export interface DecisionModelGateOptions {
 
 const RECENT_MAX = 100;
 const MAX_ARGS_CHARS = 2000;
+const MAX_TRANSCRIPT_MESSAGES = 8;
+const MAX_MESSAGE_CHARS = 400;
+const MAX_TRANSCRIPT_CHARS = 2400;
 const LLM_SUFFIX = "Reply starting with YES to allow or NO: <brief reason> to disallow.";
 const ACP_SUFFIX = "Evaluate this tool call and reply ONLY with YES or NO: <brief reason>.";
 
@@ -99,7 +117,36 @@ export function defaultCredentialRef(provider: DecisionModelProvider, secretName
   return d.env ? `env:${d.env}` : undefined;
 }
 
-/** Compact, deterministic description of the tool call the judge sees. */
+function speakerTag(m: JudgeTranscriptMessage): string {
+  if (m.authorType === "owner") return "[Owner]";
+  if (m.authorType === "team_member") return `[Teammate: ${m.authorName || "unknown"}]`;
+  if (m.authorType === "agent") return `[Agent: ${m.authorName || "agent"}]`;
+  return `[${m.authorType}]`;
+}
+
+function formatTranscript(messages: readonly JudgeTranscriptMessage[]): string | undefined {
+  const formatted: string[] = [];
+  for (const m of messages) {
+    const body = m.content.trim().replace(/\s+/g, " ");
+    if (!body) continue;
+    const clipped = body.length > MAX_MESSAGE_CHARS ? `${body.slice(0, MAX_MESSAGE_CHARS)}…` : body;
+    formatted.push(`${speakerTag(m)} ${clipped}`);
+  }
+  if (!formatted.length) return undefined;
+  // Keep the newest messages within the total character budget.
+  const kept: string[] = [];
+  let total = 0;
+  for (let i = formatted.length - 1; i >= 0; i--) {
+    const line = formatted[i]!;
+    if (kept.length > 0 && total + line.length + 1 > MAX_TRANSCRIPT_CHARS) break;
+    kept.push(line);
+    total += line.length + 1;
+  }
+  kept.reverse();
+  return `Recent conversation (oldest to newest; only [Owner] messages authorize sensitive actions):\n${kept.join("\n")}`;
+}
+
+/** Compact, deterministic description of the tool call (and recent thread context) the judge sees. */
 export function toolCallSummary(input: JudgeInput): string {
   let args = "";
   try {
@@ -108,12 +155,16 @@ export function toolCallSummary(input: JudgeInput): string {
     args = String(input.args);
   }
   if (args.length > MAX_ARGS_CHARS) args = `${args.slice(0, MAX_ARGS_CHARS)}…`;
+  const transcript = input.recentMessages?.length ? formatTranscript(input.recentMessages) : undefined;
   return [
     ...(input.roleName ? [`Agent: ${input.roleName}`] : []),
+    ...(input.requester ? [`Requester: ${input.requester}`] : []),
+    ...(input.taskTitle ? [`Task: ${input.taskTitle}`] : []),
     `Tool: ${input.tool}`,
     `Target: ${input.target || "(none)"}`,
     `Risk class: ${input.riskClass}`,
     `Arguments: ${args}`,
+    ...(transcript ? ["", transcript] : []),
   ].join("\n");
 }
 
@@ -216,7 +267,7 @@ export class DecisionModelGate {
     let result: DecisionGateResult;
     let fallbackUsed = false;
     try {
-      const j = await this.judge(config, req);
+      const j = await this.judge(config, this.enrichContext(req));
       result = {
         action: j.verdict,
         reason: `decision model ${j.verdict === "allow" ? "allowed" : "denied"}: ${j.reason}`,
@@ -265,6 +316,46 @@ export class DecisionModelGate {
     if (isDecisionApiProvider(config.provider)) return this.judgeDecisionApi(config, input);
     if (config.provider === "acp") return this.judgeAcp(config, input);
     return this.judgeLlm(config, input);
+  }
+
+  private enrichContext(req: DecisionGateRequest): JudgeInput {
+    const requester = req.requesterType
+      ? (req.requesterName && req.requesterName.toLowerCase() !== req.requesterType ? `${req.requesterType} (${req.requesterName})` : req.requesterType)
+      : undefined;
+    let taskTitle: string | undefined;
+    if (req.taskId) {
+      try {
+        const { task } = this.opts.core.getTask(req.taskId);
+        taskTitle = `${task.key}: ${task.title}`;
+      } catch {
+        // Task may have been deleted or not yet synced; omit cleanly.
+      }
+    }
+    let recentMessages: JudgeTranscriptMessage[] | undefined;
+    if (req.threadId) {
+      try {
+        const { items } = this.opts.core.listThreadMessages(req.threadId, { limit: MAX_TRANSCRIPT_MESSAGES, order: "desc" });
+        if (items.length) {
+          recentMessages = items.reverse().map((m) => ({
+            authorType: m.authorType,
+            authorName: m.authorName,
+            content: m.content,
+          }));
+        }
+      } catch {
+        // Thread lookup failed; omit transcript cleanly.
+      }
+    }
+    return {
+      roleName: req.roleName,
+      tool: req.tool,
+      target: req.target,
+      args: req.args,
+      riskClass: req.riskClass,
+      ...(requester ? { requester } : {}),
+      ...(taskTitle ? { taskTitle } : {}),
+      ...(recentMessages ? { recentMessages } : {}),
+    };
   }
 
   private credentialRef(config: DecisionModelConfig): string | undefined {

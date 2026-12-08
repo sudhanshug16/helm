@@ -301,7 +301,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
           <button type="button" className="btn btn-ghost ml-auto h-6 text-xs" disabled={draft.prompt === DEFAULT_DECISION_MODEL_PROMPT}
             onClick={() => update({ prompt: DEFAULT_DECISION_MODEL_PROMPT })}><RotateCcw size={11} /> Reset to default</button></div>
         <textarea className="field font-mono text-xs" rows={12} aria-label="Decision prompt" value={draft.prompt} onChange={(e) => update({ prompt: e.target.value })} />
-        <p className="text-2xs leading-4 text-fg-3">The judge sees this prompt plus the agent name, tool, target, risk class and (truncated) arguments — nothing else.
+        <p className="text-2xs leading-4 text-fg-3">The judge sees this prompt plus the agent, requester, linked task, tool, target, risk class, (truncated) arguments, and the last few messages in the thread (labeled Owner / Teammate / Agent).
           {decisionApi ? " Sent as the question’s instructions; the API returns a probability." : " The model must answer YES or NO: <reason>."}</p>
       </div>
     </section>}

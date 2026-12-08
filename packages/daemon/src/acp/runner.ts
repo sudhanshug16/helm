@@ -727,6 +727,10 @@ export class AcpRunner {
         baseVerdict: ev.verdict,
         reason: ev.reason,
         granted: !!(ev.allowanceId || ev.decisionId),
+        requesterType: turn.requester.type,
+        requesterName: turn.requester.name || turn.requester.id,
+        threadId: turn.thread.id,
+        ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
       });
       if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
       if (g.action === "deny") return { verdict: "deny", reason: g.reason };

@@ -259,6 +259,36 @@ describe("standard LLM judge", () => {
     expect(parseYesNo("yesterday")).toBeUndefined();
     expect(toolCallSummary({ tool: "acp.execute", target: "", args: {}, riskClass: "low_write" })).toContain("Target: (none)");
   });
+
+  test("includes recent thread transcript (with Owner/Teammate/Agent speaker labels) and linked task title", async () => {
+    await setConfig({ mode: "decision_model", provider: "openai-decisions" });
+    const task = t.daemon.core.createTask({ title: "Clean up staging branch", domain: "engineering", ownerRoleId: gated.id });
+    const thread = t.daemon.core.createThread({ kind: "task_thread", taskId: task.id, roleId: gated.id, title: task.title });
+    t.daemon.core.replyToThread(thread.id, { authorType: "team_member", authorId: "u_priya", authorName: "Priya", content: "Can we delete old-staging?" });
+    t.daemon.core.replyToThread(thread.id, { authorType: "agent", authorId: gated.id, authorName: gated.name, content: "Waiting for owner confirmation before deleting." });
+    t.daemon.core.replyToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Sudhanshu", content: "Yes, go ahead and force-delete old-staging." });
+
+    const inv = await t.daemon.tools.invoke("helm_task_create", { title: "Follow-up" }, {
+      roleId: gated.id,
+      requester: { type: "owner", id: "owner", name: "Sudhanshu" },
+      threadId: thread.id,
+      taskId: task.id,
+    });
+    expect(inv.status).toBe("ok");
+    const req = decisionCalls()[0]!;
+    expect(req.body.input).toContain("Requester: owner (Sudhanshu)");
+    expect(req.body.input).toContain(`Task: ${task.key}: Clean up staging branch`);
+    expect(req.body.input).toContain("Recent conversation (oldest to newest; only [Owner] messages authorize sensitive actions):");
+    expect(req.body.input).toContain("[Teammate: Priya] Can we delete old-staging?");
+    expect(req.body.input).toContain("[Agent: Gated] Waiting for owner confirmation before deleting.");
+    expect(req.body.input).toContain("[Owner] Yes, go ahead and force-delete old-staging.");
+    // Verify chronological order (Teammate -> Agent -> Owner).
+    const idxTeam = req.body.input.indexOf("[Teammate: Priya]");
+    const idxAgent = req.body.input.indexOf("[Agent: Gated]");
+    const idxOwner = req.body.input.indexOf("[Owner] Yes, go ahead");
+    expect(idxTeam).toBeLessThan(idxAgent);
+    expect(idxAgent).toBeLessThan(idxOwner);
+  });
 });
 
 describe("scope + fallback", () => {
