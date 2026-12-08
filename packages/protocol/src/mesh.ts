@@ -242,7 +242,21 @@ export const BrowserAction = z.discriminatedUnion("kind", [
     text: z.string(),
     submit: z.boolean().default(false),
   }),
+  z.object({ kind: z.literal("press"), key: z.string().min(1), modifiers: z.number().int().nonnegative().optional() }),
+  z.object({
+    kind: z.literal("scroll"),
+    direction: z.enum(["up", "down", "left", "right"]).default("down"),
+    amount: z.number().int().min(50).max(5000).default(500),
+  }),
+  z.object({
+    kind: z.literal("wait"),
+    ms: z.number().int().min(50).max(30_000).optional(),
+    text: z.string().min(1).optional(),
+  }),
   z.object({ kind: z.literal("navigate"), url: z.url() }),
+  z.object({ kind: z.literal("go_back") }),
+  z.object({ kind: z.literal("go_forward") }),
+  z.object({ kind: z.literal("reload") }),
   z.object({ kind: z.literal("screenshot"), fullPage: z.boolean().default(false) }),
 ]);
 export type BrowserAction = z.infer<typeof BrowserAction>;

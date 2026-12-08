@@ -1,0 +1,58 @@
+import { describe, expect, test } from "bun:test";
+import {
+  BrowserAction,
+  BrowserStreamClientMessage,
+  BrowserStreamServerMessage,
+  DaemonSystemMethods,
+  PodBrowserTab,
+  WEB_APPS_SETTING_KEY,
+  WebApp,
+} from "../index";
+
+describe("browser workspace protocol contract", () => {
+  test("validates WebApp and PodBrowserTab defaults", () => {
+    expect(WEB_APPS_SETTING_KEY).toBe("workspace.web_apps");
+    const app = WebApp.parse({
+      id: "slack",
+      name: "Slack",
+      url: "https://app.slack.com",
+      createdAt: "2026-12-09T00:00:00.000Z",
+    });
+    expect(app.order).toBe(0);
+    const tab = PodBrowserTab.parse({ tabId: 1, url: "https://app.slack.com", title: "Slack", appId: "slack" });
+    expect(tab.pinned).toBe(false);
+    expect(tab.paused).toBe(false);
+    expect(tab.agentActive).toBe(false);
+  });
+
+  test("validates extended BrowserAction kinds", () => {
+    expect(BrowserAction.parse({ kind: "press", key: "Enter" })).toEqual({ kind: "press", key: "Enter" });
+    expect(BrowserAction.parse({ kind: "scroll", direction: "down" })).toEqual({ kind: "scroll", direction: "down", amount: 500 });
+    expect(BrowserAction.parse({ kind: "wait", ms: 500 })).toEqual({ kind: "wait", ms: 500 });
+    expect(BrowserAction.parse({ kind: "go_back" })).toEqual({ kind: "go_back" });
+    expect(BrowserAction.parse({ kind: "go_forward" })).toEqual({ kind: "go_forward" });
+    expect(BrowserAction.parse({ kind: "reload" })).toEqual({ kind: "reload" });
+  });
+
+  test("validates browser stream client and server frames", () => {
+    const sub = BrowserStreamClientMessage.parse({ type: "subscribe", tabId: 1, width: 1280, height: 800 });
+    expect(sub.type).toBe("subscribe");
+    if (sub.type === "subscribe") {
+      expect(sub.dpr).toBe(1);
+      expect(sub.quality).toBe(78);
+    }
+    const meta = BrowserStreamServerMessage.parse({
+      type: "meta",
+      tab: { tabId: 1, url: "https://example.com", title: "Example" },
+    });
+    expect(meta.type).toBe("meta");
+  });
+
+  test("DaemonSystemMethods includes browser.apps.* and browser.tabs.*", () => {
+    expect(DaemonSystemMethods["browser.apps.list"].input.parse(undefined)).toEqual({});
+    expect(DaemonSystemMethods["browser.apps.upsert"].input.parse({ app: { name: "Admin", url: "https://admin.example.com" } }).app.name).toBe("Admin");
+    expect(DaemonSystemMethods["browser.tabs.open"].input.parse(undefined)).toEqual({ activate: true });
+    expect(DaemonSystemMethods["browser.tabs.update"].input.parse({ tabId: 2, pinned: true }).pinned).toBe(true);
+    expect(DaemonSystemMethods["browser.tabs.navigate"].input.parse({ tabId: 2, action: "reload" }).action).toBe("reload");
+  });
+});

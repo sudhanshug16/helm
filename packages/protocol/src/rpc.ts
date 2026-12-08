@@ -48,6 +48,7 @@ import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig, RiskClass } from "./policy";
 import { DecisionModelConfig, DecisionModelConfigPatch, DecisionModelProvider, DecisionModelVerdictRecord } from "./approval";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeDetection } from "./t3-code";
+import { PodBrowserTab, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
 /**
@@ -194,6 +195,63 @@ export const DaemonSystemMethods = {
   }), "Browser capabilities and delegated tabs."),
   "browser.stop_all": method(z.object({ reason: z.string().optional() }).default({}), Ok, "Emergency stop: revoke all delegations."),
   "browser.pairing": method(Empty, z.object({ token: z.string(), endpoint: z.string() }), "Chrome companion pairing token and endpoint (owner only)."),
+  "browser.apps.list": method(Empty, z.object({ apps: z.array(WebApp) }), "List pinned sidebar Web Apps (synced across pods)."),
+  "browser.apps.upsert": method(
+    z.object({ app: WebAppUpsertInput }),
+    z.object({ app: WebApp, apps: z.array(WebApp) }),
+    "Create or update a sidebar Web App.",
+  ),
+  "browser.apps.delete": method(
+    z.object({ id: z.string().min(1) }),
+    z.object({ ok: z.boolean(), apps: z.array(WebApp) }),
+    "Remove a sidebar Web App.",
+  ),
+  "browser.tabs.list": method(
+    Empty,
+    z.object({
+      tabs: z.array(PodBrowserTab),
+      available: z.boolean(),
+      running: z.boolean(),
+      binaryPath: z.string().optional(),
+      engine: z.string().optional(),
+      error: z.string().optional(),
+    }),
+    "List live tabs in the pod-hosted Chromium browser.",
+  ),
+  "browser.tabs.open": method(
+    z.object({
+      url: optionalText,
+      appId: optionalText,
+      pinned: z.boolean().optional(),
+      activate: z.boolean().default(true),
+    }).default({ activate: true }),
+    z.object({ tab: PodBrowserTab, tabs: z.array(PodBrowserTab) }),
+    "Open a new tab (or open/focus a configured Web App's tab) in the pod-hosted Chromium browser.",
+  ),
+  "browser.tabs.close": method(
+    z.object({ tabId: z.number().int().nonnegative() }),
+    z.object({ ok: z.boolean(), tabs: z.array(PodBrowserTab) }),
+    "Close a tab in the pod-hosted Chromium browser.",
+  ),
+  "browser.tabs.update": method(
+    z.object({
+      tabId: z.number().int().nonnegative(),
+      pinned: z.boolean().optional(),
+      active: z.boolean().optional(),
+      paused: z.boolean().optional(),
+    }),
+    z.object({ tab: PodBrowserTab, tabs: z.array(PodBrowserTab) }),
+    "Update tab state (pin/unpin, activate, or pause/resume agent takeover).",
+  ),
+  "browser.tabs.navigate": method(
+    z.object({
+      tabId: z.number().int().nonnegative(),
+      url: optionalText,
+      action: z.enum(["back", "forward", "reload"]).optional(),
+    }),
+    z.object({ tab: PodBrowserTab }),
+    "Navigate a pod browser tab to a URL or trigger back/forward/reload.",
+  ),
   "mcp.servers.list": method(Empty, z.object({ servers: z.array(McpServerConfig) }), "Registered MCP servers."),
   "mcp.servers.register": method(McpServerConfig, z.object({ server: McpServerConfig }), "Register a stdio or HTTP MCP server."),
   "mcp.servers.remove": method(z.object({ id: z.string().min(1) }), z.object({ ok: z.boolean() }), "Remove an MCP server."),

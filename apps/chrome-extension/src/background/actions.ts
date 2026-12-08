@@ -135,5 +135,26 @@ export async function runBrowserAction(
       const { data } = await cdp<{ data: string }>("Page.captureScreenshot", options);
       return { screenshot: { mimeType: "image/png", base64: data } };
     }
+    case "press": {
+      const payload = { key: action.key, ...(action.modifiers ? { modifiers: action.modifiers } : {}) };
+      await cdp("Input.dispatchKeyEvent", { ...payload, type: "rawKeyDown" });
+      await cdp("Input.dispatchKeyEvent", { ...payload, type: "keyUp" });
+      return {};
+    }
+    case "scroll": {
+      const amt = action.amount ?? 500;
+      const deltaX = action.direction === "left" ? -amt : action.direction === "right" ? amt : 0;
+      const deltaY = action.direction === "up" ? -amt : action.direction === "down" ? amt : 0;
+      await cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: 100, y: 100, deltaX, deltaY });
+      return {};
+    }
+    case "wait": {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(action.ms ?? 500, 10_000)));
+      return {};
+    }
+    case "go_back":
+    case "go_forward":
+    case "reload":
+      throw new Error(`Action "${action.kind}" is only supported in Helm's pod browser.`);
   }
 }
