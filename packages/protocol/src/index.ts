@@ -21,3 +21,5 @@ export * from "./role-packs";
 export * from "./updates";
 export * from "./semver";
 export * from "./stream";
+export * from "./secret-requests";
+export * from "./diagnostics";

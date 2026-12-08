@@ -112,6 +112,7 @@ interface Turn {
   toolCalls: Map<string, ToolCall>;
   toolMeta: Map<string, ToolMeta>;
   cancelled: boolean;
+  abort: AbortController;
   /** Pending waits (decisions) to release on cancel. */
   waiters: Set<() => void>;
   costUsd: number;
@@ -208,7 +209,7 @@ export class AcpRunner {
     return {
       threadId: thread.id,
       ...(thread.taskId ? { taskId: thread.taskId } : {}),
-      ...(turn ? { runId: turn.runId as ToolContext["runId"], requester: turn.requester } : {}),
+      ...(turn ? { runId: turn.runId as ToolContext["runId"], requester: turn.requester, signal: turn.abort.signal } : {}),
     };
   }
 
@@ -290,6 +291,7 @@ export class AcpRunner {
       toolCalls: new Map(),
       toolMeta: new Map(),
       cancelled: false,
+      abort: new AbortController(),
       waiters: new Set(),
       costUsd: 0,
       lastSummaryAt: 0,
@@ -323,6 +325,7 @@ export class AcpRunner {
       if (!conn.proc.alive) this.dropSession(input.thread.id);
       throw e;
     } finally {
+      turn.abort.abort();
       conn.turns.delete(session.sessionId);
       this.turnsByRun.delete(input.run.id);
       session.lastUsed = conn.lastUsed = Date.now();
@@ -518,6 +521,7 @@ export class AcpRunner {
 
   private releaseTurn(turn: Turn): void {
     turn.cancelled = true;
+    turn.abort.abort();
     for (const w of [...turn.waiters]) w();
     turn.waiters.clear();
   }

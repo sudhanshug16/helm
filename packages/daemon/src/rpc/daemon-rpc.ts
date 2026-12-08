@@ -14,7 +14,7 @@ import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { MeshPeerError } from "../mesh/sync-manager";
 
-type DaemonRpcContext = RpcContext & { updateClientId?: string };
+type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
 
 interface DaemonMethod<I extends z.ZodType = z.ZodType> {
   input: I;
@@ -70,11 +70,12 @@ export const DaemonMethods = {
   "tools.call": m(
     z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}), asRole: z.string().optional() }),
     "Invoke a canonical tool as the owner, or gated as a role (`asRole`).",
-    async (p, d) => {
+    async (p, d, ctx) => {
       const role = p.asRole ? d.core.getRole(p.asRole) : undefined;
       if (p.asRole && !role) throw new HelmError("not_found", `unknown role ${p.asRole}`);
       return d.tools.invoke(p.name, p.arguments, {
         ...(role ? { roleId: role.id } : {}),
+        signal: p.name === "helm_request_secret" ? ctx.signal : undefined,
         requester: { type: "owner", id: "owner", name: "Owner" },
       });
     },
@@ -206,6 +207,14 @@ export const DaemonMethods = {
     };
   }),
 
+  "system.diagnostics": system(DaemonSystemMethods["system.diagnostics"], (_p, d) => d.diagnostics()),
+  "secrets.requests.list": system(DaemonSystemMethods["secrets.requests.list"], (p, d) => ({ items: d.secretRequests.list(p) })),
+  "secrets.requests.submit": system(DaemonSystemMethods["secrets.requests.submit"], (p, d) => {
+    const request = d.secretRequests.submit(p.id, p.values);
+    if (request.delivery === "secretRef") d.reloadConnectors();
+    return { request };
+  }),
+  "secrets.requests.cancel": system(DaemonSystemMethods["secrets.requests.cancel"], (p, d) => ({ request: d.secretRequests.cancel(p.id, p.reason) })),
   "secrets.set": system(DaemonSystemMethods["secrets.set"], (p, d) => {
     d.secrets.set(p.name, p.value);
     d.reloadConnectors();

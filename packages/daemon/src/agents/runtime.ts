@@ -112,7 +112,8 @@ export class AgentRuntime {
     // Restore local work from the persisted run and decision state.
     for (const run of core.listActiveRuns()) {
       if (run.podId !== core.podId) continue;
-      if (run.status === "running") core.updateRunStatus(run.id, "failed", { error: "daemon restarted during the run" });
+      if (run.status === "waiting_input") core.updateRunStatus(run.id, "failed", { error: "daemon restarted while waiting for secret input" });
+      else if (run.status === "running") core.updateRunStatus(run.id, "failed", { error: "daemon restarted during the run" });
       else if (run.status === "queued") this.defer(() => this.execute(run.id));
       else if (run.status === "waiting_decision") this.defer(() => this.reconcileDecision(run.id));
     }

@@ -511,9 +511,13 @@ export class HelmCore {
    * role, else the seeded Main agent when it is live.
    */
   getDefaultRoleId(): AgentId | undefined {
+    return this.getConfiguredDefaultRoleId() ?? this.roles.get(DEFAULT_MAIN_AGENT_ID)?.id;
+  }
+
+  /** The explicitly configured default, if it still names an existing agent. */
+  getConfiguredDefaultRoleId(): AgentId | undefined {
     const stored = this.settings.get<string | null>(DEFAULT_AGENT_SETTING_KEY, null);
-    if (stored && this.roles.get(stored)) return stored as AgentId;
-    return this.roles.get(DEFAULT_MAIN_AGENT_ID) ? DEFAULT_MAIN_AGENT_ID : undefined;
+    return stored ? this.roles.get(stored)?.id : undefined;
   }
 
   /** `agents.set_default`: persist the default (synced) and point the catch-all rule at it. */

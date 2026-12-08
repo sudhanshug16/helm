@@ -1,3 +1,7 @@
+import { registerSelfConfigTools } from "./agents/self-config-tools";
+import { AutoCorrector } from "./events/auto-correct";
+import { diagnostics } from "./events/diagnostics";
+import { SecretRequestManager } from "./secrets/secret-requests";
 import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, type RpcContext } from "@helm/core";
 import {
   type AcpAgentInfo,
@@ -114,7 +118,7 @@ type WsData =
   | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void; client?: ClientUpdateRegistration }
   | { kind: "chrome" };
 
-type Env = { Variables: Record<string, never>; Bindings: { ip?: string } };
+type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void } };
 
 const HEARTBEAT_MS = 25_000;
 
@@ -149,6 +153,8 @@ export class HelmDaemon {
   readonly playwright: PlaywrightPod;
   readonly browser: BrowserRouter;
   readonly android: AndroidCommandQueue;
+  readonly secretRequests: SecretRequestManager;
+  readonly autoCorrector: AutoCorrector;
   readonly mcpClients: McpClientManager;
   readonly cli: CliRunner;
   readonly mcpServer: McpServer;
@@ -165,7 +171,6 @@ export class HelmDaemon {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
   private readonly streamId = crypto.randomUUID();
-  private readonly androidConnectorId: string;
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
   /** `http://<tailscale-ip>:<port>` detected at startup when no advertise URL is configured. */
@@ -275,7 +280,7 @@ export class HelmDaemon {
 
     this.bus = new EventBus(this.core, this.logger);
     this.internalEvents = new InternalEvents({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor() });
-    this.androidConnectorId = this.bus.ensureConnector("android", "Android").id;
+    if (!this.core.events.hasConnectorKind("android")) this.bus.ensureConnector("android", "Android");
     this.slack = new SlackConnector({
       core: this.core,
       secrets: this.secrets,
@@ -313,6 +318,16 @@ export class HelmDaemon {
       env,
       clientVersion: HELMD_VERSION,
     });
+    this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub);
+    this.autoCorrector = new AutoCorrector({
+      core: this.core,
+      bus: this.bus,
+      secrets: this.secrets,
+      logger: this.logger,
+      isAnchor: () => this.mesh.isAnchor(),
+      slackConnector: () => this.slack.configured.socketMode ? this.slack.connector : undefined,
+      reloadSlack: () => this.slack.reload(true),
+    });
     this.tools = new ToolRegistry(this.core, this.decisionGate);
     registerCoreTools(this.tools, {
       core: this.core,
@@ -322,6 +337,13 @@ export class HelmDaemon {
       cli: this.cli,
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
+    });
+    registerSelfConfigTools(this.tools, {
+      core: this.core,
+      secretRequests: this.secretRequests,
+      mcpClients: this.mcpClients,
+      discoverAcp: (refresh) => this.discoverAcp(refresh),
+      diagnostics: () => this.diagnostics(),
     });
     this.runtime = new AgentRuntime({
       core: this.core,
@@ -648,6 +670,15 @@ export class HelmDaemon {
     });
   }
 
+  diagnostics() {
+    return diagnostics({
+      core: this.core,
+      secrets: this.secrets,
+      mcpServers: () => this.mcpClients.list(),
+      decisionCredential: () => this.decisionGate.getConfig().apiKeyEnvOrRef,
+    });
+  }
+
   reloadConnectors(): void {
     this.github.reload();
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
@@ -667,6 +698,7 @@ export class HelmDaemon {
     this.syncSharedPods();
     if (this.opts.background !== false) {
       this.mesh.start();
+      this.autoCorrector.start();
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
@@ -696,7 +728,9 @@ export class HelmDaemon {
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();
     this.internalEvents.stop();
+    this.autoCorrector.stop();
     this.runtime.stop();
+    this.secretRequests.stop();
     this.mesh.stop();
     this.cron.stop();
     this.slack.stop();
@@ -734,7 +768,7 @@ export class HelmDaemon {
       if (server.upgrade(req, { data: { kind: "chrome" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
-    return this.app.fetch(req, { ip });
+    return this.app.fetch(req, { ip, allowSecretWait: () => server.timeout(req, 0) });
   }
 
   /* ================================ websocket ============================== */
@@ -892,9 +926,11 @@ export class HelmDaemon {
       } catch {
         return c.json({ id: "", ok: false, error: { code: "bad_request", message: "invalid JSON" } }, 400);
       }
+      const call = body as { method?: unknown; params?: { name?: unknown } } | null;
+      if (call?.method === "tools.call" && call.params?.name === "helm_request_secret") c.env?.allowSecretWait?.();
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
       const response = await handleRpc(this, body, {
-        actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined,
+        actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,
       });
       return c.json(response, response.id ? 200 : 400);
     });
@@ -948,7 +984,7 @@ export class HelmDaemon {
     /* --------------------------------- MCP -------------------------------- */
     app.all("/mcp", async (c) => {
       if (!owner(c)) return unauthorized(c);
-      return this.mcpServer.handle(c.req.raw);
+      return this.mcpServer.handle(c.req.raw, c.env?.allowSecretWait);
     });
 
     /* ------------------------------ Android ------------------------------- */
@@ -967,11 +1003,13 @@ export class HelmDaemon {
         if (!known) return c.json({ ok: false, error: "unknown or expired command" }, 409);
         return c.json({ ok: true, commandId: event.commandId, record: this.android.get(event.commandId) });
       }
+      const connector = this.core.events.getConnectorByKind("android", "Android");
+      if (!connector?.enabled) return c.json({ ok: false, error: "Android event connector is disabled" }, 403);
       const r =
         event.type === "notification_received"
           ? this.bus.ingest({
               source: "android_notification",
-              connectorId: this.androidConnectorId,
+              connectorId: connector.id,
               dedupeKey: idem ?? `${event.notificationKey}@${event.postedAt}`,
               actorId: event.packageName,
               actorName: event.appName,
@@ -984,7 +1022,7 @@ export class HelmDaemon {
             })
           : this.bus.ingest({
               source: "android_sms",
-              connectorId: this.androidConnectorId,
+              connectorId: connector.id,
               dedupeKey: idem ?? `${event.from}@${event.receivedAt}`,
               actorId: event.from,
               actorName: event.from,

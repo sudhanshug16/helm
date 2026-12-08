@@ -150,7 +150,6 @@ const JOBS_SETTING = "daemon.cron.jobs";
  * event dedupe key guarantee one emission per tick.
  */
 export class CronScheduler {
-  readonly connector: ConnectorConfig;
   private timer?: ReturnType<typeof setTimeout>;
 
   constructor(
@@ -162,7 +161,11 @@ export class CronScheduler {
       clock?: () => Date;
     },
   ) {
-    this.connector = opts.bus.ensureConnector("cron", "Cron", {});
+    if (!opts.core.events.hasConnectorKind("cron")) opts.bus.ensureConnector("cron", "Cron");
+  }
+
+  get connector(): ConnectorConfig | undefined {
+    return this.opts.core.events.getConnectorByKind("cron", "Cron");
   }
 
   list(): CronJob[] {
@@ -203,7 +206,8 @@ export class CronScheduler {
   /** Fire jobs due at `at` (minute resolution). Returns names fired by this pod. */
   async tick(at: Date = (this.opts.clock ?? (() => new Date()))()): Promise<string[]> {
     const minute = Math.floor(at.getTime() / 60_000);
-    if (!this.opts.isAnchor()) return [];
+    const connector = this.connector;
+    if (!connector?.enabled || !this.opts.isAnchor()) return [];
     const fired: string[] = [];
     const minuteIso = new Date(minute * 60_000).toISOString();
     for (const job of this.list()) {
@@ -218,7 +222,7 @@ export class CronScheduler {
       if (!lease.ok) continue;
       const r = this.opts.bus.ingest({
         source: "cron",
-        connectorId: this.connector.id,
+        connectorId: connector.id,
         dedupeKey: `${job.name}@${minuteIso}`,
         actorId: "cron",
         actorName: "Scheduler",
