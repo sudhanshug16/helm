@@ -225,7 +225,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           </EmptyState>
           : list
             ? <div className="pb-10">{groups.map(({ status, tasks: visible }) => (collection !== "active" || visible.length > 0 || !filter) && <section key={status} aria-label={taskStatuses[status]}>
-              <header className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-y border-line bg-rail/95 px-5 backdrop-blur">
+              <header className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-y border-line bg-rail px-5">
                 <StatusIcon status={status} size={13} /><h2 className="text-sm font-medium text-fg">{taskStatuses[status]}</h2>
                 <span className="text-xs text-fg-3 tnum">{visible.length}</span>
               </header>

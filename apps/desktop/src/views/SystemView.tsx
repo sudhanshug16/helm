@@ -13,7 +13,7 @@ const integer = new Intl.NumberFormat();
 
 function Kpi({ label, value, detail, tone }: { label: string; value: string; detail: string; tone?: Tone }) {
   return <div className="card flex flex-col gap-1 px-4 py-3.5">
-    <span className="flex items-center gap-1.5 text-xs text-fg-3">{tone && <span className={cx("size-1.5 rounded-full", tone === "ok" ? "bg-ok animate-pulse-dot" : "bg-fg-3")} />}{label}</span>
+    <span className="flex items-center gap-1.5 text-xs text-fg-3">{tone && <span className={cx("size-1.5 rounded-full", tone === "ok" ? "bg-ok" : "bg-fg-3")} />}{label}</span>
     <span className="text-[26px] leading-8 font-semibold tracking-[-0.02em] text-fg tnum">{value}</span>
     <span className="truncate text-2xs text-fg-3 tnum">{detail}</span>
   </div>;
@@ -175,7 +175,7 @@ function PodsPanel({ browserStatus, browserLoaded }: { browserStatus?: DaemonSys
         return <div key={row.key} className="group flex items-center gap-3 border-b border-line px-4 py-3 last:border-0">
           <span className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-2">
             {pod?.tailscaleIp || (peer && !row.self) ? <Globe size={14} /> : <Laptop size={14} />}
-            <Dot tone={tone} pulse={tone === "ok"} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-surface" />
+            <Dot tone={tone} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-surface" />
           </span>
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-1.5 text-sm font-medium">

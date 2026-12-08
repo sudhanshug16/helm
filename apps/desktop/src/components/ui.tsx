@@ -290,6 +290,6 @@ export function ProgressBar({ percent, label, className }: { percent?: number; l
       ? <div className="relative h-full overflow-hidden rounded-full bg-fg-2 transition-[width] duration-300 ease-out" style={{ width: `${Math.min(100, Math.max(3, percent))}%` }}>
           <span className="absolute inset-0 animate-shimmer bg-[linear-gradient(90deg,transparent,rgb(255_255_255/0.45),transparent)]" />
         </div>
-      : <div className="absolute inset-y-0 w-[35%] animate-indeterminate rounded-full bg-fg-3" />}
+      : <div className="absolute inset-y-0 left-0 w-[35%] animate-indeterminate rounded-full bg-fg-3" />}
   </div>;
 }

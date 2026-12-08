@@ -178,7 +178,7 @@ function SettingsDialog({ close, theme, setTheme }: { close: () => void; theme: 
       <section className="flex flex-col gap-3">
         <p className="section-title">Pod</p>
         <div className="flex items-center gap-3 rounded-lg border border-line bg-field px-3 py-2.5">
-          <Dot tone={streamOnline ? "ok" : "warn"} pulse={streamOnline} />
+          <Dot tone={streamOnline ? "ok" : "warn"} />
           <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{activePodName(state)}</p>
             <p className="truncate font-mono text-2xs text-fg-3">{origin}{hasToken ? " · token" : ""}</p></div>
           <span className="text-xs text-fg-3 tnum">{streamOnline ? `Live${active && latencyOf(active) !== undefined ? ` · ${latencyText(latencyOf(active))}` : ""}` : "Reconnecting"}</span>
@@ -335,7 +335,7 @@ export function AppShell() {
         <span data-tauri-drag-region className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Helm</span>
         <button type="button" onClick={() => setSettings(true)} title={streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}
           className="ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
-          <Dot tone={streamOnline ? "ok" : "warn"} pulse={streamOnline} />{streamOnline ? "Live" : "Syncing"}
+          <Dot tone={streamOnline ? "ok" : "warn"} />{streamOnline ? "Live" : "Syncing"}
         </button>
       </div>
       <div className="px-2.5 pt-1 pb-3">

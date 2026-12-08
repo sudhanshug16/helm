@@ -121,16 +121,16 @@
 }
 
 @keyframes pulse-dot {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--c-ok) 55%, transparent); }
-  50% { box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 @keyframes fade-in { from { opacity: 0; } }
 @keyframes pop-in { from { opacity: 0; transform: translateY(6px) scale(0.985); } }
 @keyframes slide-in { from { opacity: 0.4; transform: translateX(28px); } }
 @keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
-@keyframes indeterminate { from { left: -35%; } to { left: 100%; } }
+@keyframes indeterminate { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
 @media (prefers-reduced-motion: reduce) {
-  .animate-shimmer, .animate-indeterminate { animation: none; }
+  .animate-pulse-dot, .animate-shimmer, .animate-indeterminate { animation: none; }
 }
 
 @layer base {
