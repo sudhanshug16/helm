@@ -5,6 +5,10 @@ import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   ApprovalSettingsForm, approvalModeBadge, credentialHint, formatProbability, PROVIDER_GROUPS, providerOptionLabel, switchProvider, toPatch, useApprovalStore,
 } from "../views/ApprovalSettings";
+import { ApprovalModeButton, InboxView } from "../views/InboxView";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ReactElement } from "react";
 
 const initialHelm = useHelmStore.getInitialState();
 const initialApprovals = useApprovalStore.getInitialState();
@@ -108,5 +112,36 @@ describe("approval settings view", () => {
     expect(acp).not.toContain("/path/to/acp-agent");
     const customAcp = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "acp", model: "default", acpPreset: "custom" });
     expect(customAcp).toContain("/path/to/acp-agent");
+  });
+});
+
+describe("Inbox ↔ Settings → Approvals", () => {
+  test("Inbox tabs are Decisions | Boundary proposals | Quiet Time — no Approvals tab", () => {
+    const html = renderToStaticMarkup(<InboxView quietFocus={0} />);
+    expect(html).toContain("Decisions");
+    expect(html).toContain("Boundary proposals");
+    expect(html).toContain("Quiet Time");
+    expect(html).toContain("aria-pressed");
+    expect(html).not.toContain(">Approvals<");
+    expect(html).not.toContain("Open (Automatic)");
+    const source = readFileSync(join(import.meta.dir, "..", "views/InboxView.tsx"), "utf8");
+    expect(source).not.toContain('value: "approvals"');
+    expect(source).not.toContain("<ApprovalSettings");
+  });
+
+  test("the header mode pill shows the mode and routes to Settings → Approvals", () => {
+    const html = renderToStaticMarkup(<ApprovalModeButton config={DEFAULT_APPROVAL_POLICY} openSettings={() => {}} />);
+    expect(html).toContain("Open · Auto");
+    expect(html).toContain("Settings → Approvals");
+    expect(renderToStaticMarkup(<ApprovalModeButton config={{ ...DEFAULT_APPROVAL_POLICY, mode: "manual" }} openSettings={() => {}} />)).toContain("Manual");
+
+    const opened: string[] = [];
+    const button = ApprovalModeButton({ config: DEFAULT_APPROVAL_POLICY, openSettings: (tab) => opened.push(tab) }) as ReactElement<{ onClick: () => void }>;
+    button.props.onClick();
+    expect(opened).toEqual(["approvals"]);
+
+    useHelmStore.getState().navigate("inbox");
+    ApprovalModeButton({ config: DEFAULT_APPROVAL_POLICY, openSettings: useHelmStore.getState().openSettings }).props.onClick();
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "approvals" });
   });
 });

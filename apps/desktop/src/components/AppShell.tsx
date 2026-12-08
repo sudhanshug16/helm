@@ -12,6 +12,7 @@ import { canUpdateClient } from "../lib/desktop-updates";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
+import { anyAgentWaiting, anyTaskWaiting } from "../lib/attention";
 import { useHelmStore, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
@@ -46,14 +47,15 @@ function WindowControls() {
   </div>;
 }
 
-function NavItem({ icon: Icon, label, active, count, shortcut, onClick }: {
-  icon: LucideIcon; label: string; active: boolean; count?: number; shortcut?: string; onClick: () => void;
+function NavItem({ icon: Icon, label, active, count, waiting, shortcut, onClick }: {
+  icon: LucideIcon; label: string; active: boolean; count?: number; waiting?: boolean; shortcut?: string; onClick: () => void;
 }) {
   return <button type="button" onClick={onClick} aria-current={active ? "page" : undefined} title={shortcut ? `${label}  ${shortcut}` : label}
     className={cx("group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors duration-100",
       active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-2 hover:bg-hover hover:text-fg")}>
     <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
     <span className="flex-1 text-left">{label}</span>
+    {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your approval or input" />}
     {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
   </button>;
 }
@@ -130,8 +132,11 @@ export function AppShell() {
     // Inbox badge: decisions waiting on the owner, boundary rules waiting for review, and secure-input cards.
     count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length
       + state.secretRequests.filter((request) => request.status === "pending").length,
+    // Static amber dots on Agents / Board when something there waits on an approval or secure input.
+    agentsWaiting: anyAgentWaiting(state),
+    boardWaiting: anyTaskWaiting(state, state.tasks),
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count } = shell;
+  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
   const [focus, setFocus] = useState(0);
@@ -222,7 +227,8 @@ export function AppShell() {
       </div>
       <nav aria-label="Workspace" className="flex flex-col gap-px px-2.5">
         {sections.map(({ id, label, icon }, index) => <NavItem key={id} icon={icon} label={label} active={section === id}
-          count={id === "inbox" ? count : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
+          count={id === "inbox" ? count : undefined}
+          waiting={id === "agents" ? agentsWaiting : id === "board" ? boardWaiting : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
       </nav>
       <ProjectsNav />
       <div className="mt-auto" />

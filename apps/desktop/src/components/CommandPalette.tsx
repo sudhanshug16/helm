@@ -18,7 +18,7 @@ const sectionItems: { id: Section; label: string; icon: typeof Inbox }[] = [
 
 /** Settings sub-pages, mirrored from the Settings rail (kept here so the palette stays out of the lazy Settings chunk). */
 const settingsItems: { id: SettingsTab; label: string }[] = [
-  { id: "general", label: "General" }, { id: "pods", label: "Pods & Mesh" }, { id: "integrations", label: "Integrations" },
+  { id: "general", label: "General" }, { id: "approvals", label: "Approvals" }, { id: "pods", label: "Pods & Mesh" }, { id: "integrations", label: "Integrations" },
   { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" }, { id: "updates", label: "Updates" },
 ];
 

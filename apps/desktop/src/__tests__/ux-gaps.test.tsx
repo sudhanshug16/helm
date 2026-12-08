@@ -294,11 +294,31 @@ describe("selector stability (useShallow regressions)", () => {
       "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/DecisionCard.tsx", "components/ActiveRunBar.tsx",
       "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
       "views/ApprovalSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx",
+      "views/BoardView.tsx", "components/AppShell.tsx", "components/WaitingPill.tsx",
     ];
     for (const file of files) {
       const source = readFileSync(join(import.meta.dir, "..", file), "utf8");
       expect({ file, bare: /useHelmStore\(\s*\)/.test(source) }).toEqual({ file, bare: false });
     }
+  });
+});
+
+describe("waiting-on-you indicators", () => {
+  test("Board task selectors stay shallow-equal across unrelated updates (primitive waiting counts)", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "views/BoardView.tsx"), "utf8");
+    expect(source).toContain("...waitingCounts(taskWaiting(state, task))");
+    expect(source).not.toMatch(/useHelmStore\(\(state\) => state\.(decisions|secretRequests)\.filter/);
+  });
+
+  test("sidebar dots and waiting pills are static — no idle animations", () => {
+    for (const file of ["components/AppShell.tsx", "components/WaitingPill.tsx"]) {
+      const source = readFileSync(join(import.meta.dir, "..", file), "utf8");
+      expect({ file, animated: /bg-warn[^"]*animate-|animate-[^"]*bg-warn/.test(source) }).toEqual({ file, animated: false });
+    }
+    const shell = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
+    expect(shell).toContain('size-1.5 shrink-0 rounded-full bg-warn');
+    expect(shell).toContain("agentsWaiting: anyAgentWaiting(state)");
+    expect(shell).toContain("boardWaiting: anyTaskWaiting(state, state.tasks)");
   });
 });
 

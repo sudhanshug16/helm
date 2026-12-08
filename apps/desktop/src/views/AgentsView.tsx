@@ -6,6 +6,8 @@ import { ActiveRunBar } from "../components/ActiveRunBar";
 import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
 import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader } from "../components/ui";
+import { WaitingPill } from "../components/WaitingPill";
+import { isWaiting, roleWaiting, threadWaiting, waitingThreadFor } from "../lib/attention";
 import { age } from "../lib/presentation";
 import { applyEvent, upsert, useHelmStore } from "../store/useHelmStore";
 
@@ -102,9 +104,10 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
 }
 
 export function AgentsView() {
-  const { roles, defaultRoleId, threads, threadId, openThread, openTask, call, deleteAgent, tasks, session, liveAgents } = useHelmStore(useShallow((state) => ({
+  const { roles, defaultRoleId, threads, threadId, openThread, openTask, call, deleteAgent, tasks, session, liveAgents, decisions, secretRequests } = useHelmStore(useShallow((state) => ({
     roles: state.roles, defaultRoleId: state.defaultRoleId, threads: state.threads, threadId: state.threadId, openThread: state.openThread, openTask: state.openTask, call: state.call,
     deleteAgent: state.deleteAgent, tasks: state.tasks, session: state.session,
+    decisions: state.decisions, secretRequests: state.secretRequests,
     liveAgents: [...new Set(state.runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.agentId))].sort().join(" "),
   })));
   const [roleId, setRoleId] = useState<AgentRole["id"]>();
@@ -152,18 +155,25 @@ export function AgentsView() {
   const permanent = roles.filter((item) => item.kind === "permanent");
   const ephemeral = roles.filter((item) => item.kind !== "permanent");
 
+  const pending = { decisions, secretRequests };
   const roleButton = (item: AgentRole) => {
     const unread = unreadFor(item.id);
     const active = role?.id === item.id;
-    return <div key={item.id} className={cx("group flex items-center rounded-lg transition-colors", active ? "bg-active" : "hover:bg-hover")}>
+    const waiting = roleWaiting(pending, item.id);
+    const blocked = isWaiting(waiting);
+    return <div key={item.id} data-waiting={blocked || undefined} className={cx("group flex items-center rounded-lg border transition-colors",
+      blocked ? cx("border-warn/50", active ? "bg-active" : "bg-warn/5 hover:bg-hover") : cx("border-transparent", active ? "bg-active" : "hover:bg-hover"))}>
       <button className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left" onClick={() => {
-        setRoleId(item.id); select(threads.find((thread) => thread.kind === "role_main" && thread.roleId === item.id));
+        // A waiting agent opens the thread holding its pending approval / secure-input card, not just its main thread.
+        const own = threads.filter((thread) => thread.roleId === item.id);
+        setRoleId(item.id); select((blocked ? waitingThreadFor(pending, own, item.id) : undefined) ?? own.find((thread) => thread.kind === "role_main"));
       }}>
         <RoleAvatar slug={item.slug} live={isLive(item.id)} />
         <span className="min-w-0 flex-1"><span className="flex min-w-0 items-center gap-1.5">
             <span className={cx("truncate text-[13px] font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
             {item.id === defaultRoleId && <DefaultPill />}</span>
-          <span className="block truncate text-2xs text-fg-3">{modelSummary(item.modelConfig)}</span></span>
+          {blocked ? <WaitingPill waiting={waiting} className="mt-0.5 h-4 px-1.5 text-2xs" />
+            : <span className="block truncate text-2xs text-fg-3">{modelSummary(item.modelConfig)}</span>}</span>
         {unread > 0 && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{unread}</span>}
       </button>
       <button className="icon-btn mr-1 size-6 opacity-0 group-hover:opacity-100" aria-label={`Edit ${item.name}`} title="Edit" onClick={() => setEditing(item)}><Pencil size={12} /></button>
@@ -173,11 +183,15 @@ export function AgentsView() {
   const sideItem = (thread: Thread) => {
     const task = tasks.find((item) => item.id === thread.taskId);
     const active = current?.id === thread.id;
-    return <div key={thread.id} className={cx("group rounded-lg border px-3 py-2.5 transition-colors", active ? "border-line-2 bg-active" : "border-transparent hover:bg-hover")}>
+    const waiting = threadWaiting(pending, thread);
+    const blocked = isWaiting(waiting);
+    return <div key={thread.id} data-waiting={blocked || undefined} className={cx("group rounded-lg border px-3 py-2.5 transition-colors",
+      blocked ? cx("border-warn/50", active ? "bg-active" : "bg-warn/5 hover:bg-hover") : active ? "border-line-2 bg-active" : "border-transparent hover:bg-hover")}>
       <button className="flex w-full items-start gap-2 text-left" onClick={() => select(thread)}>
         {thread.parentThreadId ? <GitBranch size={13} className="mt-0.5 shrink-0 text-fg-3" /> : <MessageSquare size={13} className="mt-0.5 shrink-0 text-fg-3" />}
         <span className="min-w-0 flex-1"><span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{thread.title || "Untitled side chat"}</span>
           <span className="mt-1 flex flex-wrap items-center gap-1 text-2xs text-fg-3">
+            <WaitingPill waiting={waiting} label={waiting.approvals ? "Approval" : "Secret"} className="h-4 px-1.5 text-2xs" />
             {task && <span className="font-mono">{task.key}</span>}
             <span className="tnum">{age(thread.updatedAt)}</span>
             {thread.status !== "archived" && thread.autoArchiveOnTaskLand && <Pill className="h-4 px-1">Auto-archives on ship</Pill>}
@@ -218,9 +232,17 @@ export function AgentsView() {
           <button className="icon-btn ml-auto" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={14} /></button>
         </header>
         <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2">
-          {main && <button onClick={() => select(main)} className={cx("flex items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] font-medium",
-            current?.id === main.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}><RoleAvatar slug={role?.slug} size="sm" />Main thread
-            {main.unreadCount > 0 && <span className="ml-auto size-1.5 rounded-full bg-info" />}</button>}
+          {main && (() => {
+            const waiting = threadWaiting(pending, main);
+            const blocked = isWaiting(waiting);
+            return <button onClick={() => select(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
+              blocked ? "border-warn/50" : "border-transparent",
+              current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
+              <span className="ml-auto flex items-center gap-1.5">
+                <WaitingPill waiting={waiting} label={waiting.approvals ? "Approval" : "Secret"} className="h-4 px-1.5 text-2xs" />
+                {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
+              </span></button>;
+          })()}
           {main && activeSide.length > 0 && <div className="my-1 h-px bg-line" />}
           {activeSide.map(sideItem)}
           {!activeSide.length && <EmptyState compact title="No side chats">Explore an idea without cluttering the main thread. Task chats archive themselves when the task ships.</EmptyState>}

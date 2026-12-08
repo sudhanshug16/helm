@@ -6,10 +6,14 @@ import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, V
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { ProjectBadge, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
+import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
+import { WaitingPill } from "../components/WaitingPill";
 import { age, isEditing, matchesProject, projectById, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
 import { activeStatuses, useHelmStore, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
+
+const waitingCounts = ({ approvals, secrets }: Waiting) => ({ waitingApprovals: approvals, waitingSecrets: secrets });
 
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => ({
@@ -17,18 +21,18 @@ function useTaskMeta(task: Task) {
     role: state.roles.find((item) => item.id === task.ownerRoleId),
     running: state.runs.some((run) => run.taskId === task.id && (run.status === "running" || run.status === "queued")),
     unread: state.threads.some((thread) => thread.taskId === task.id && thread.unreadCount > 0),
-    decision: state.decisions.filter((item) => item.taskId === task.id)
-      .sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending") || b.createdAt.localeCompare(a.createdAt))[0],
+    // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
+    ...waitingCounts(taskWaiting(state, task)),
   })));
 }
 
+
 function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
-  const { allProjects, decision } = useTaskMeta(task);
+  const { allProjects } = useTaskMeta(task);
   const pr = task.pr;
   const chips = [
     allProjects && task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
     pr && <PRPills key="pr" pr={pr} compact={compact} />,
-    decision?.status === "pending" && <Pill key="decision" tone="warn">Approval pending</Pill>,
     task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
     ...(!pr ? task.labels.slice(0, compact ? 1 : 2).map((label) => <Pill key={label}>{label}</Pill>) : []),
   ].filter(Boolean);
@@ -36,9 +40,12 @@ function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
 }
 
 function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running } = useTaskMeta(task);
-  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id}
-    className="group flex w-full flex-col gap-2 rounded-lg border border-line bg-surface p-3 text-left shadow-card transition-[border-color,background,transform] duration-100 hover:border-line-2 hover:bg-raised active:scale-[0.995]">
+  const { role, unread, running, waitingApprovals, waitingSecrets } = useTaskMeta(task);
+  const waiting: Waiting = { approvals: waitingApprovals, secrets: waitingSecrets };
+  const blocked = isWaiting(waiting);
+  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
+    className={cx("group flex w-full flex-col gap-2 rounded-lg border p-3 text-left shadow-card transition-[border-color,background,transform] duration-100 hover:bg-raised active:scale-[0.995]",
+      blocked ? "border-warn/50 bg-surface hover:border-warn/70" : "border-line bg-surface hover:border-line-2")}>
     <span className="flex items-center gap-2">
       <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
       {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
@@ -48,6 +55,7 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
       </span>
     </span>
     <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
+    {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
     <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} compact /></span>
     <span className="flex items-center gap-1.5 text-2xs text-fg-3">
       {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">{role.name}</span></> : <span className="truncate">Unassigned</span>}
@@ -57,14 +65,19 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
 }
 
 function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread } = useTaskMeta(task);
-  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id}
-    className="group flex h-10 w-full items-center gap-3 border-b border-line px-5 text-left transition-colors hover:bg-hover">
+  const { role, unread, waitingApprovals, waitingSecrets } = useTaskMeta(task);
+  const waiting: Waiting = { approvals: waitingApprovals, secrets: waitingSecrets };
+  const blocked = isWaiting(waiting);
+  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
+    className={cx("group flex h-10 w-full items-center gap-3 border-b border-line px-5 text-left transition-colors hover:bg-hover",
+      blocked && "bg-warn/5 shadow-[inset_2px_0_0_var(--c-warn)]")}>
     <PriorityIcon priority={task.priority} size={13} />
     <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
     <StatusIcon status={task.status} size={13} />
     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
     {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
+    {/* Always visible — never folded into the lg-only chip cluster. */}
+    <WaitingPill waiting={waiting} />
     <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} compact /></span>
     {role && <span title={role.name}><RoleAvatar slug={role.slug} size="sm" /></span>}
     <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{age(task.updatedAt)}</span>
