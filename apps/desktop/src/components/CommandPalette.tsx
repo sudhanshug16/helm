@@ -5,7 +5,7 @@ import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
 import { ProjectDot } from "./ProjectPicker";
-import { useHelmStore, type Section } from "../store/useHelmStore";
+import { useHelmStore, type Section, type SettingsTab } from "../store/useHelmStore";
 import { StatusIcon } from "./TaskGlyphs";
 import { cx, Kbd, Spinner, useAction } from "./ui";
 
@@ -13,16 +13,22 @@ type Item = { key: string; group: string; title: string; meta?: string; mono?: b
 
 const sectionItems: { id: Section; label: string; icon: typeof Inbox }[] = [
   { id: "board", label: "Board", icon: LayoutGrid }, { id: "inbox", label: "Inbox", icon: Inbox }, { id: "agents", label: "Agents", icon: Boxes },
-  { id: "memory", label: "Memory", icon: Brain }, { id: "system", label: "System", icon: Settings2 },
+  { id: "memory", label: "Memory", icon: Brain },
+];
+
+/** Settings sub-pages, mirrored from the Settings rail (kept here so the palette stays out of the lazy Settings chunk). */
+const settingsItems: { id: SettingsTab; label: string }[] = [
+  { id: "general", label: "General" }, { id: "pods", label: "Pods & Mesh" }, { id: "integrations", label: "Integrations" },
+  { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" }, { id: "updates", label: "Updates" },
 ];
 
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
   const {
-    call, tasks, threads, history, facts, quiet, projects, activeProjectId, setActiveProject, openProjectModal, openTask, openThread, openFact, navigate,
+    call, tasks, threads, history, facts, quiet, projects, activeProjectId, setActiveProject, openProjectModal, openTask, openThread, openFact, navigate, openSettings,
   } = useHelmStore(useShallow((state) => ({
     call: state.call, tasks: state.tasks, threads: state.threads, history: state.history, facts: state.facts, quiet: state.quiet,
     projects: state.projects, activeProjectId: state.activeProjectId, setActiveProject: state.setActiveProject, openProjectModal: state.openProjectModal,
-    openTask: state.openTask, openThread: state.openThread, openFact: state.openFact, navigate: state.navigate,
+    openTask: state.openTask, openThread: state.openThread, openFact: state.openFact, navigate: state.navigate, openSettings: state.openSettings,
   })));
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -70,6 +76,10 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       ...sectionItems.map(({ id, label, icon: Icon }, index) => ({
         key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: `${modKey}${index + 1}`, icon: <Icon size={15} />, run: () => navigate(id),
       })),
+      { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: `${modKey},`, icon: <Settings2 size={15} />, run: () => openSettings() },
+      ...settingsItems.map(({ id, label }) => ({
+        key: `settings-${id}`, group: "Navigate", title: `Settings: ${label}`, icon: <Settings2 size={15} />, run: () => openSettings(id),
+      })),
     ].filter(({ title }) => !term || title.toLowerCase().includes(term));
     if (!term) {
       const recent = [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5).map((task) => ({
@@ -94,7 +104,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       ...commands,
     ];
   }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, projects, activeProjectId, setActiveProject,
-    openProjectModal, openTask, openThread, openFact]);
+    openProjectModal, openTask, openThread, openFact, openSettings]);
   const index = Math.min(selected, items.length - 1);
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }); }, [index]);
   const activate = (item?: Item) => {

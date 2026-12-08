@@ -1,0 +1,142 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { Check, Gauge, Globe, Laptop, LogOut, Monitor, Moon, Pin, Plug, Sun, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import { Dot, Pill, Segmented, Toggle } from "../components/ui";
+import { useInputPrefs } from "../lib/input-prefs";
+import { activePodName, hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, removePodFromConfig, type PodChoice } from "../lib/pod-config";
+import { useThemePref } from "../lib/theme";
+import { useHelmStore } from "../store/useHelmStore";
+
+/** A titled group of settings rows. */
+export function SettingsGroup({ title, description, children, actions }: { title: string; description?: ReactNode; children: ReactNode; actions?: ReactNode }) {
+  return <section className="flex flex-col gap-3" aria-label={title}>
+    <header className="flex items-end gap-3">
+      <div className="min-w-0 flex-1">
+        <h2 className="text-sm font-semibold text-fg">{title}</h2>
+        {description && <p className="mt-0.5 text-xs text-fg-3">{description}</p>}
+      </div>
+      {actions && <div className="flex shrink-0 items-center gap-1.5">{actions}</div>}
+    </header>
+    {children}
+  </section>;
+}
+
+function AppearanceSettings() {
+  const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
+  return <SettingsGroup title="Appearance" description="System follows your OS light / dark setting.">
+    <div className="card flex items-center gap-3 px-4 py-3">
+      <span className="flex-1 text-sm text-fg-2">Theme</span>
+      <Segmented label="Theme" size="sm" value={theme} onChange={setTheme} options={[
+        { value: "dark", label: <><Moon size={12} /> Dark</> },
+        { value: "light", label: <><Sun size={12} /> Light</> },
+        { value: "system", label: <><Monitor size={12} /> System</> },
+      ]} />
+    </div>
+  </SettingsGroup>;
+}
+
+function TypingSettings() {
+  const { autocorrect, setAutocorrect } = useInputPrefs(useShallow((state) => ({ autocorrect: state.autocorrect, setAutocorrect: state.setAutocorrect })));
+  return <SettingsGroup title="Typing">
+    <div className="card px-4 py-3.5">
+      <Toggle checked={autocorrect} onChange={setAutocorrect} name="autocorrect" label="Enable autocorrect & spellcheck"
+        description="Disabled by default so macOS doesn't auto-correct code, handles, and commands. Code, token and URL fields always stay uncorrected." />
+    </div>
+  </SettingsGroup>;
+}
+
+function PodConnectionSettings() {
+  const state = useHelmStore(useShallow((s) => ({
+    origin: s.origin, disconnect: s.disconnect, streamOnline: s.streamOnline, pods: s.pods, hasToken: s.hasToken,
+    podMode: s.podMode, podConfig: s.podConfig, podProbes: s.podProbes, podLatencies: s.podLatencies, connectedPodId: s.connectedPodId,
+    findingPod: s.findingPod, setPodMode: s.setPodMode, pinPod: s.pinPod, probeKnownPods: s.probeKnownPods, updatePodConfig: s.updatePodConfig,
+  })));
+  const { origin, disconnect, streamOnline, pods, hasToken, podMode, podConfig, podProbes, podLatencies, connectedPodId, findingPod,
+    setPodMode, pinPod, probeKnownPods, updatePodConfig } = state;
+  const [url, setUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [error, setError] = useState("");
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  useEffect(() => { void probeKnownPods(); }, [probeKnownPods]);
+  const choices = podChoices({ config: podConfig, meshPods: pods, probes: podProbes, origin, connectedPodId, includeLocal: true });
+  const active = choices.find((item) => item.urls.includes(origin));
+  const latencyOf = (item: PodChoice) => item.urls.includes(origin) ? podLatencies[origin] ?? item.latencyMs : item.latencyMs;
+  const activeLatency = active ? latencyOf(active) : undefined;
+
+  function addPod() {
+    setError("");
+    try {
+      const target = parsePodTarget(url, token);
+      if (target.meshToken) {
+        updatePodConfig((config) => mergePodsIntoConfig({ ...config, meshToken: target.meshToken }, [{ baseUrl: target.baseUrl, ...(target.name && { name: target.name }) }]));
+      }
+      pinPod(target.baseUrl, target.token, target.name);
+      setUrl("");
+      setToken("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  return <SettingsGroup title="Pod connection" description="Which pod this window talks to." actions={confirmDisconnect
+    ? <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" autoFocus onBlur={() => setConfirmDisconnect(false)} onClick={disconnect}>Disconnect?</button>
+    : <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={() => setConfirmDisconnect(true)}><LogOut size={12} /> Disconnect</button>}>
+    <div className="card flex items-center gap-3 px-4 py-3">
+      <Dot tone={streamOnline ? "ok" : "warn"} />
+      <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{activePodName(state)}</p>
+        <p className="truncate font-mono text-2xs text-fg-3">{origin}{hasToken ? " · token" : ""}</p></div>
+      <span className="text-xs text-fg-3 tnum">{streamOnline ? `Live${activeLatency !== undefined ? ` · ${latencyText(activeLatency)}` : ""}` : "Reconnecting"}</span>
+    </div>
+    <div className="card flex flex-col gap-1.5 px-4 py-3">
+      <div className="flex items-center gap-3">
+        <span className="text-sm text-fg-2">Selection mode</span>
+        <span className="ml-auto"><Segmented label="Pod selection" size="sm" value={podMode} onChange={setPodMode} options={[
+          { value: "auto", label: <><Gauge size={11} /> Auto (fastest)</> },
+          { value: "pinned", label: <><Pin size={11} /> Pinned</> },
+        ]} /></span>
+      </div>
+      <p className="text-xs text-fg-3">{podMode === "auto"
+        ? "Connects to the fastest reachable pod and switches to another paired pod if this one stops."
+        : "Stays on the pod you chose, even if another pod is faster."}</p>
+    </div>
+    <div role="list" aria-label="Paired pods" className="card flex flex-col overflow-hidden">
+      {choices.map((item) => {
+        const current = item.urls.includes(origin);
+        const latency = latencyOf(item);
+        return <div role="listitem" key={item.key} className="group flex items-center gap-2.5 border-b border-line px-4 py-2.5 last:border-0 hover:bg-hover">
+          <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line bg-field text-fg-3">{item.isLocal ? <Laptop size={13} /> : <Globe size={13} />}</span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm text-fg">{item.name}{item.isLocal && item.name !== "Local pod" && <span className="ml-1.5 text-2xs text-fg-3">this machine</span>}</span>
+            <span className="block truncate font-mono text-2xs text-fg-3">{hostOf(item.baseUrl)}</span>
+          </span>
+          <span className="text-2xs text-fg-3 tnum">{current || item.reachable ? latencyText(latency) : item.reachable === false ? "Unreachable" : findingPod ? "…" : ""}</span>
+          {current ? <Pill tone="ok"><Check size={10} />Active</Pill>
+            : <button type="button" className="btn h-6 px-2 text-xs" onClick={() => pinPod(item.baseUrl)} title={`Pin and connect to ${item.baseUrl}`}>
+              <Pin size={11} /> Switch & pin</button>}
+          {item.custom && !current && <button type="button" className="icon-btn size-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" aria-label={`Forget ${item.baseUrl}`}
+            title="Forget this pod" onClick={() => updatePodConfig((config) => item.urls.reduce(removePodFromConfig, config))}><X size={12} /></button>}
+        </div>;
+      })}
+    </div>
+    <form className="card flex flex-col gap-3 px-4 py-3.5" aria-label="Connect to another pod" onSubmit={(event) => { event.preventDefault(); addPod(); }}>
+      <p className="text-sm font-medium text-fg">Connect to another pod</p>
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <label className="label">Pod address or join code<input className="field font-mono text-sm" value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false}
+          required placeholder="100.75.158.99:4242 or helm-mesh:…" /></label>
+        <label className="label">Pairing token<input className="field font-mono text-sm" type="password" value={token} autoComplete="off" spellCheck={false}
+          onChange={(e) => setToken(e.target.value)} placeholder="Optional · paired pods use the mesh token" /></label>
+      </div>
+      {error && <p role="alert" className="text-xs text-bad">{error}</p>}
+      <button className="btn btn-primary self-end" disabled={!url.trim()}><Plug size={13} /> Connect & pin</button>
+    </form>
+  </SettingsGroup>;
+}
+
+/** Settings → General: appearance, typing, pod connection. */
+export function GeneralSettings() {
+  return <div className="flex flex-col gap-8">
+    <AppearanceSettings />
+    <TypingSettings />
+    <PodConnectionSettings />
+  </div>;
+}

@@ -359,3 +359,12 @@ export function parsePodTarget(raw: string, explicitToken?: string): { baseUrl: 
     ...(explicitToken?.trim() && { token: explicitToken.trim() }),
   };
 }
+
+/** Active pod's display name: matched by the connected podId, never by falling back to the anchor. */
+export function activePodName(state: { pods: { id: string; name: string }[]; connectedPodId?: string; origin: string; podConfig: { pods: { baseUrl: string; podId?: string; name: string }[] } }) {
+  const { pods, connectedPodId, origin, podConfig } = state;
+  return (connectedPodId && pods.find((item) => item.id === connectedPodId)?.name)
+    || (connectedPodId && podConfig.pods.find((item) => item.podId === connectedPodId && item.name)?.name)
+    || podConfig.pods.find((item) => item.baseUrl === origin && item.name)?.name
+    || "helmd";
+}

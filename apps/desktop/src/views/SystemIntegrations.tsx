@@ -332,85 +332,94 @@ function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?
   </Modal>;
 }
 
-/** ACP harnesses · MCP servers · CLIs · connectors · routing · importer · learner. */
-export function SystemIntegrations() {
+const loading = <div className="grid h-24 place-items-center"><Spinner /></div>;
+
+/** Detected ACP harnesses (`acp.discover`) with a Rescan action. */
+export function HarnessesPanel() {
+  const { agents, error: acpError, refresh } = useAcpHarnesses();
+  const rescan = useAction();
+  const ready = agents?.filter((agent) => agent.available).length ?? 0;
+  return <Panel title="ACP harnesses" icon={Bot} actions={<>
+    {agents && <Pill tone={ready ? "ok" : "quiet"}>{ready} ready</Pill>}
+    <button className="btn h-6 px-2 text-xs" title="Rescan" aria-label="Rescan harnesses" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
+      {rescan.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Rescan</button>
+  </>}>
+    {agents ? agents.map((agent) => {
+      const status = harnessStatus(agent);
+      return <Row key={agent.preset} icon={Bot} title={agent.label} mono
+        detail={agent.available ? [agent.source === "npx" ? "npx" : agent.command.split("/").pop(), ...agent.args].join(" ") : agent.note ?? "Not found"}>
+        <Pill tone={status.tone}>{status.text}</Pill></Row>;
+    }) : acpError ? <EmptyState compact title="Discovery unavailable">{acpError}</EmptyState> : loading}
+    {agents && !agents.length && <EmptyState compact title="No harnesses found">Install <span className="font-mono">opencode</span> or Node.js for npx adapters, then rescan.</EmptyState>}
+  </Panel>;
+}
+
+/** CLIs the pod discovered on its PATH (`cli.list`). */
+export function CliPanel() {
+  const callSystem = useHelmStore((state) => state.callSystem);
+  const [clis, setClis] = useState<Cli[]>();
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    callSystem("cli.list", {}, controller.signal).then(
+      (result) => { if (!controller.signal.aborted) setClis(result.clis); },
+      (reason: unknown) => { if (!controller.signal.aborted) setError(errorText(reason)); },
+    );
+    return () => controller.abort();
+  }, [callSystem]);
+  return <Panel title="Discovered CLIs" icon={Terminal} actions={clis && <span className="text-xs text-fg-3 tnum">{clis.length}</span>} bodyClassName="max-h-[340px] overflow-y-auto">
+    {clis ? clis.length ? clis.map((cli) => <Row key={cli.name} icon={Terminal} title={cli.name} detail={cli.description || cli.path}>{cli.custom && <Pill>Custom</Pill>}</Row>)
+      : <EmptyState compact icon={Terminal} title="No CLIs discovered" />
+      : error ? <EmptyState compact title="Couldn’t load CLIs">{error}</EmptyState> : loading}
+  </Panel>;
+}
+
+/** Helm v1 workspace + Muse bundle importers. */
+export function ImportersPanel() {
+  const [importing, setImporting] = useState(false);
+  const [museImporting, setMuseImporting] = useState(false);
+  return <Panel title="Import history" icon={Database}>
+    <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Migrate tasks and threads from a Helm v1 JSON export or SQLite file, or a whole Muse pod directory with its guides and memory.</p>
+      <div className="flex flex-wrap gap-2">
+        <button className="btn" onClick={() => setImporting(true)}><ArrowDownToLine size={13} /> Import Helm v1 workspace</button>
+        <button className="btn" onClick={() => setMuseImporting(true)}><FolderInput size={13} /> Import Muse bundle</button>
+      </div></div>
+    {importing && <ImportDialog close={() => setImporting(false)} />}
+    {museImporting && <MuseImportDialog close={() => setMuseImporting(false)} />}
+  </Panel>;
+}
+
+export { BrowserControlPanel, SecretsPanel };
+
+/** Settings → Integrations: connectors · routing · pending events · MCP servers · boundary learner. */
+export function IntegrationsSettings() {
   const { callSystem, notify, connectors, rules, roles, events, mcpServers } = useHelmStore(useShallow((state) => ({
     callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
     events: state.events, mcpServers: state.mcpServers,
   })));
-  const { agents, error: acpError, refresh } = useAcpHarnesses();
   const [serversLoaded, setServersLoaded] = useState(false);
   const servers = serversLoaded || mcpServers.length ? mcpServers : undefined;
   const [removing, setRemoving] = useState<string>();
-  const [museImporting, setMuseImporting] = useState(false);
   const mcpAction = useAction();
-  const [clis, setClis] = useState<Cli[]>();
-  const [inventoryErrors, setInventoryErrors] = useState<{ mcp?: string; cli?: string }>({});
+  const [mcpError, setMcpError] = useState<string>();
   const [registering, setRegistering] = useState(false);
-  const [importing, setImporting] = useState(false);
   const [editRule, setEditRule] = useState<EventRoutingRule | { draft: RuleDraft }>();
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
-  const rescan = useAction();
   const learner = useAction();
 
   useEffect(() => {
     const controller = new AbortController();
-    const { signal } = controller;
-    void Promise.allSettled([callSystem("mcp.servers.list", {}, signal), callSystem("cli.list", {}, signal)]).then(([mcp, cli]) => {
-      if (signal.aborted) return;
-      if (mcp.status === "fulfilled") {
-        useHelmStore.setState({ mcpServers: mcp.value.servers });
-        setServersLoaded(true);
-      }
-      if (cli.status === "fulfilled") setClis(cli.value.clis);
-      setInventoryErrors({
-        mcp: mcp.status === "rejected" ? errorText(mcp.reason) : undefined,
-        cli: cli.status === "rejected" ? errorText(cli.reason) : undefined,
-      });
-    });
+    callSystem("mcp.servers.list", {}, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      useHelmStore.setState({ mcpServers: result.servers });
+      setServersLoaded(true);
+      setMcpError(undefined);
+    }, (reason: unknown) => { if (!controller.signal.aborted) setMcpError(errorText(reason)); });
     return () => controller.abort();
   }, [callSystem]);
 
-  const ready = agents?.filter((agent) => agent.available).length ?? 0;
-  const loading = <div className="grid h-24 place-items-center"><Spinner /></div>;
-  return <>
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-      <Panel title="ACP harnesses" icon={Bot} actions={<>
-        {agents && <Pill tone={ready ? "ok" : "quiet"}>{ready} ready</Pill>}
-        <button className="icon-btn size-6" title="Rescan" aria-label="Rescan harnesses" disabled={rescan.busy} onClick={() => void rescan.run(refresh)}>
-          {rescan.busy ? <Spinner size={12} /> : <RefreshCw size={12} />}</button>
-      </>}>
-        {agents ? agents.map((agent) => {
-          const status = harnessStatus(agent);
-          return <Row key={agent.preset} icon={Bot} title={agent.label} mono
-            detail={agent.available ? [agent.source === "npx" ? "npx" : agent.command.split("/").pop(), ...agent.args].join(" ") : agent.note ?? "Not found"}>
-            <Pill tone={status.tone}>{status.text}</Pill></Row>;
-        }) : acpError ? <EmptyState compact title="Discovery unavailable">{acpError}</EmptyState> : loading}
-        {agents && !agents.length && <EmptyState compact title="No harnesses found">Install <span className="font-mono">opencode</span> or Node.js for npx adapters, then rescan.</EmptyState>}
-      </Panel>
-      <Panel title="MCP servers" icon={Braces} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
-        {servers ? servers.length ? servers.map((server) => <Row key={server.id} icon={Braces} title={server.name || server.id} mono
-          detail={server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}>
-          <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}
-          {removing === server.id
-            ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
-              setRemoving(undefined);
-              const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
-              useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
-              notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
-            })}>Remove?</button>
-            : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
-        </Row>)
-          : <EmptyState compact icon={Braces} title="No MCP servers">Register one to give agents new tools.</EmptyState>
-          : inventoryErrors.mcp ? <EmptyState compact title="Couldn’t load servers">{inventoryErrors.mcp}</EmptyState> : loading}
-      </Panel>
-      <Panel title="Discovered CLIs" icon={Terminal} actions={clis && <span className="text-xs text-fg-3 tnum">{clis.length}</span>} bodyClassName="max-h-[340px] overflow-y-auto">
-        {clis ? clis.length ? clis.map((cli) => <Row key={cli.name} icon={Terminal} title={cli.name} detail={cli.description || cli.path}>{cli.custom && <Pill>Custom</Pill>}</Row>)
-          : <EmptyState compact icon={Terminal} title="No CLIs discovered" />
-          : inventoryErrors.cli ? <EmptyState compact title="Couldn’t load CLIs">{inventoryErrors.cli}</EmptyState> : loading}
-      </Panel>
-    </div>
-
+  const pending = events.filter((event) => event.status === "pending").length;
+  return <div className="flex flex-col gap-4">
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
         {connectors.length ? connectors.map((item) => {
@@ -431,47 +440,48 @@ export function SystemIntegrations() {
       </Panel>
     </div>
 
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-      <Panel title="Recent events" icon={CircleDot} className="xl:col-span-2" bodyClassName="max-h-[300px] overflow-y-auto">
-        {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
-          title={event.summary} detail={`${textLabel(event.source)} · ${event.channelOrRepo}`}>
-          {event.status === "pending" && roles.length > 0 && <button className="btn btn-ghost h-6 px-2 text-xs" title="Create a routing rule for events like this"
-            onClick={() => setEditRule({ draft: ruleDraftForEvent(event) })}>Route…</button>}
-          <Pill tone={event.status === "routed" ? "ok" : event.status === "failed" ? "bad" : "quiet"}>{textLabel(event.status)}</Pill>
-          <span className="w-14 text-right text-2xs text-fg-3 tnum">{shortTime(event.receivedAt)}</span></Row>)
-          : <EmptyState compact icon={CircleDot} title="No inbound events yet" />}
-      </Panel>
-      <div className="flex flex-col gap-4">
-        <Panel title="Importers" icon={Database}>
-          <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Migrate tasks and threads from a v1 JSON export or SQLite file, or a whole Muse pod directory with its guides and memory.</p>
-            <div className="flex flex-wrap gap-2">
-              <button className="btn" onClick={() => setImporting(true)}><ArrowDownToLine size={13} /> Import workspace</button>
-              <button className="btn" onClick={() => setMuseImporting(true)}><FolderInput size={13} /> Import Muse bundle</button>
-            </div></div>
-        </Panel>
-        <Panel title="Boundary learner" icon={Sparkles}>
-          <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Propose standing rules from how you resolve decisions.</p>
-            <button className="btn self-start" disabled={learner.busy} onClick={() => void learner.run(async () => {
-              const { proposals } = await callSystem("learner.run", {});
-              useHelmStore.setState((state) => ({ proposals: proposals.reduce(upsert, state.proposals) }));
-              notify(proposals.length ? `${proposals.length} new boundary ${proposals.length === 1 ? "proposal" : "proposals"} in Inbox` : "No new boundary proposals.");
-            })}>{learner.busy ? <Spinner size={12} /> : <Sparkles size={13} />} Run learner</button></div>
-        </Panel>
-      </div>
-    </div>
+    <Panel title="Recent events" icon={CircleDot} actions={pending > 0 && <Pill tone="warn">{pending} pending</Pill>} bodyClassName="max-h-[320px] overflow-y-auto">
+      {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
+        title={event.summary} detail={`${textLabel(event.source)} · ${event.channelOrRepo}`}>
+        {event.status === "pending" && roles.length > 0 && <button className="btn btn-ghost h-6 px-2 text-xs" title="Create a routing rule for events like this"
+          onClick={() => setEditRule({ draft: ruleDraftForEvent(event) })}>Route…</button>}
+        <Pill tone={event.status === "routed" ? "ok" : event.status === "failed" ? "bad" : "quiet"}>{textLabel(event.status)}</Pill>
+        <span className="w-14 text-right text-2xs text-fg-3 tnum">{shortTime(event.receivedAt)}</span></Row>)
+        : <EmptyState compact icon={CircleDot} title="No inbound events yet" />}
+    </Panel>
 
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-      <div className="flex min-w-0 flex-col xl:col-span-2"><SecretsPanel /></div>
-      <BrowserControlPanel />
+      <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
+        {servers ? servers.length ? servers.map((server) => <Row key={server.id} icon={Braces} title={server.name || server.id} mono
+          detail={server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}>
+          <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}
+          {removing === server.id
+            ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
+              setRemoving(undefined);
+              const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
+              useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
+              notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
+            })}>Remove?</button>
+            : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
+        </Row>)
+          : <EmptyState compact icon={Braces} title="No MCP servers">Register one to give agents new tools.</EmptyState>
+          : mcpError ? <EmptyState compact title="Couldn’t load servers">{mcpError}</EmptyState> : loading}
+      </Panel>
+      <Panel title="Boundary learner" icon={Sparkles}>
+        <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Propose standing rules from how you resolve decisions.</p>
+          <button className="btn self-start" disabled={learner.busy} onClick={() => void learner.run(async () => {
+            const { proposals } = await callSystem("learner.run", {});
+            useHelmStore.setState((state) => ({ proposals: proposals.reduce(upsert, state.proposals) }));
+            notify(proposals.length ? `${proposals.length} new boundary ${proposals.length === 1 ? "proposal" : "proposals"} in Inbox` : "No new boundary proposals.");
+          })}>{learner.busy ? <Spinner size={12} /> : <Sparkles size={13} />} Run learner</button></div>
+      </Panel>
     </div>
 
     {registering && <RegisterMcpDialog close={() => setRegistering(false)} onSaved={(server) => {
       useHelmStore.setState((state) => ({ mcpServers: upsert(state.mcpServers, server) }));
       setServersLoaded(true);
     }} />}
-    {importing && <ImportDialog close={() => setImporting(false)} />}
-    {museImporting && <MuseImportDialog close={() => setMuseImporting(false)} />}
     {editRule && <RoutingEditor {...("draft" in editRule ? { draft: editRule.draft } : { rule: editRule })} close={() => setEditRule(undefined)} />}
     {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}
-  </>;
+  </div>;
 }

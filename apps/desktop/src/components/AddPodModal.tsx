@@ -120,7 +120,7 @@ export function AddPodModal({ close, onPaired }: { close: () => void; onPaired: 
         </label>
         {preview ? <p className={preview.ok ? "flex items-center gap-1.5 text-xs text-fg-2" : "flex items-center gap-1.5 text-xs text-warn"}>
           {preview.ok ? <CircleCheck size={12} className="text-ok" /> : <CircleAlert size={12} />}<span className="truncate font-mono">{preview.text}</span></p>
-          : <p className="text-xs text-fg-3">On the other pod: System → Pods → <span className="text-fg-2">Copy join code</span>, or run <code className="font-mono text-fg-2">helmd join</code> there.</p>}
+          : <p className="text-xs text-fg-3">On the other pod: Settings → Pods &amp; Mesh → <span className="text-fg-2">Copy join code</span>, or run <code className="font-mono text-fg-2">helmd join</code> there.</p>}
       </div> : <div className="flex flex-col gap-3">
         <label className="label">Pod URL
           <input className="field font-mono text-sm" value={url} autoFocus spellCheck={false} autoComplete="off" placeholder="http://100.75.158.99:4242"

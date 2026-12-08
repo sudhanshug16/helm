@@ -18,7 +18,9 @@ type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
-export type Section = "board" | "inbox" | "agents" | "memory" | "system";
+export type Section = "board" | "inbox" | "agents" | "memory" | "settings";
+/** Settings sub-pages (left rail of the Settings view). */
+export type SettingsTab = "general" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 
 interface Snapshot {
@@ -129,9 +131,8 @@ interface HelmStore extends Snapshot {
   threadId?: ThreadId;
   messageId?: ThreadMessage["id"];
   memoryEntity?: string;
-  /** Bumped to ask System to scroll its Pods panel into view. */
-  podsFocus: number;
-  updatesFocus: number;
+  /** Active Settings sub-page. */
+  settingsTab: SettingsTab;
   updateClient?: ClientUpdateRegistration;
   clientUpdating?: string;
   clientUpdateProgress?: ClientUpdateProgress;
@@ -179,8 +180,11 @@ interface HelmStore extends Snapshot {
   openTask(id?: TaskId): void;
   openThread(id: ThreadId, messageId?: ThreadMessage["id"]): void;
   openFact(entity: string): void;
-  /** System → Pods. */
+  /** Open Settings, optionally on a sub-page (keeps the last sub-page otherwise). */
+  openSettings(tab?: SettingsTab): void;
+  /** Settings → Pods & Mesh. */
   openPods(): void;
+  /** Settings → Updates. */
   openUpdates(): void;
   notify(text: string): void;
   dismissNotice(): void;
@@ -453,7 +457,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], podsFocus: 0, updatesFocus: 0,
+    breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
     navigate: (section) => set({ section, taskId: undefined }),
     setActiveProject: (activeProjectId) => {
       saveActiveProject(activeProjectId);
@@ -478,8 +482,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
     openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
-    openPods: () => set((state) => ({ section: "system", taskId: undefined, podsFocus: state.podsFocus + 1, updatesFocus: 0 })),
-    openUpdates: () => set((state) => ({ section: "system", taskId: undefined, updatesFocus: state.updatesFocus + 1, podsFocus: 0 })),
+    openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, taskId: undefined })),
+    openPods: () => set({ section: "settings", settingsTab: "pods", taskId: undefined }),
+    openUpdates: () => set({ section: "settings", settingsTab: "updates", taskId: undefined }),
     notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {

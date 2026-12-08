@@ -317,7 +317,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
             {mcp.filter((id) => !mcpServers.some((server) => server.id === id)).map((id) => <label key={id} className="flex items-center gap-2 text-sm text-fg-3">
               <input type="checkbox" className="size-3.5" checked onChange={() => setMcp(mcp.filter((item) => item !== id))} /><span className="font-mono">{id}</span> (not registered)
             </label>)}
-          </div> : <p className="text-xs text-fg-3">No MCP servers registered on this pod. Register one in System → MCP servers.</p>}
+          </div> : <p className="text-xs text-fg-3">No MCP servers registered on this pod. Register one in Settings → Integrations → MCP servers.</p>}
         </div>
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3"><p className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck size={13} className="text-fg-3" /> Policy profile</p>

@@ -292,7 +292,7 @@ describe("selector stability (useShallow regressions)", () => {
   test("high-traffic views never subscribe to the whole store", () => {
     const files = [
       "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/DecisionCard.tsx", "components/ActiveRunBar.tsx",
-      "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SystemView.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
+      "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
       "views/ApprovalSettings.tsx",
     ];
     for (const file of files) {
