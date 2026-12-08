@@ -126,7 +126,7 @@ export class HelmCore {
 
   private readonly startedAt: number;
   private readonly autoEpisodes: boolean;
-  private readonly listeners = new Set<(e: HelmStreamEvent) => void>();
+  private readonly listeners = new Set<(e: HelmStreamEvent, remote: boolean) => void>();
   private readonly connectorListeners = new Set<() => void>();
 
   constructor(opts: HelmCoreOptions = {}) {
@@ -162,7 +162,7 @@ export class HelmCore {
     this.policy = new PolicyEngine(this.db, this.oplog, this.clock, (id) => this.roles.get(id));
     this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
     this.events = new EventRepository(ctx, {
-      createTaskForEvent: (event, rule) => this.createTaskForEvent(event, rule),
+      routeTask: (event, rule) => this.routeTask(event, rule),
       recordEpisode: (event) => {
         if (!this.autoEpisodes) return;
         this.memory.recordEpisode({
@@ -202,16 +202,16 @@ export class HelmCore {
   /* Stream                                                                   */
   /* ======================================================================== */
 
-  /** Subscribe to `HelmStreamEvent`s. Returns an unsubscribe fn. */
-  subscribe(fn: (e: HelmStreamEvent) => void): () => void {
+  /** Subscribe to stream events. The second argument marks events projected from another pod. */
+  subscribe(fn: (e: HelmStreamEvent, remote: boolean) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
 
-  private emit(e: HelmStreamEvent): void {
+  private emit(e: HelmStreamEvent, remote = false): void {
     for (const fn of this.listeners) {
       try {
-        fn(e);
+        fn(e, remote);
       } catch {
         // listener errors never affect core operations
       }
@@ -293,14 +293,14 @@ export class HelmCore {
   updateTask(idOrKey: string, patch: TaskUpdateInput, actor = "owner"): Task {
     const before = this.tasks.require(idOrKey);
     const task = this.tasks.update(before.id, patch, actor);
-    this.emit({ type: "task.updated", task, changed: Object.keys(patch) });
+    this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status) });
     return task;
   }
 
   /** Validated transition + breadcrumb; shipping / archiving auto-archives linked side chats. */
   moveTaskStatus(idOrKey: string, to: TaskStatus, actor = "owner", note?: string): MoveStatusResult {
     const result = this.tasks.moveStatus(this.tasks.require(idOrKey).id, to, actor, note);
-    this.emitTaskTransition(result);
+    if (result.breadcrumb) this.emitTaskTransition(result);
     return result;
   }
 
@@ -445,6 +445,16 @@ export class HelmCore {
 
   autoArchiveThreadsForTask(idOrKey: string): Thread["id"][] {
     return this.threads.autoArchiveForTask(this.tasks.require(idOrKey).id);
+  }
+
+  ensureTaskDispatchThread(taskId: string, roleId: AgentId): Thread {
+    const previousId = this.tasks.require(taskId).threadId;
+    const thread = this.db.tx(() => {
+      this.threads.reassignActiveTaskThreads(taskId, roleId);
+      return this.threads.ensureTaskThread(taskId, roleId);
+    });
+    if (thread.id !== previousId) this.emit({ type: "thread.created", thread });
+    return thread;
   }
 
   ensureRoleMainThread(roleId: string): Thread {
@@ -740,15 +750,42 @@ export class HelmCore {
   /* ======================================================================== */
 
   ingestEvent(input: IngestEventInput): IngestEventResult {
+    const before = this.boardTask(input);
     const r = this.events.ingest(input);
     if (!r.duplicate) {
       this.emit({ type: "event.received", event: r.event });
-      if (r.task) this.emit({ type: "task.created", task: r.task });
+      if (r.task && !before) this.emit({ type: "task.created", task: r.task });
+      if (r.task && before) {
+        const task = r.task;
+        const fields = ["ownerRoleId", "projectId", "status"] as const;
+        const changed = fields.filter((key) => before[key] !== task[key]);
+        if (changed.length) this.emit({ type: "task.updated", task, changed });
+      }
     }
     return r;
   }
 
-  private createTaskForEvent(event: InboundEvent, rule: EventRoutingRule): Task {
+  private boardTask(event: Pick<IngestEventInput, "source" | "payload">): Task | undefined {
+    const id = event.payload?.taskId;
+    return event.source === "board" && typeof id === "string" ? this.tasks.get(id) : undefined;
+  }
+
+  private routeTask(event: InboundEvent, rule?: EventRoutingRule): Task | undefined {
+    const existing = this.boardTask(event);
+    if (existing) {
+      if (!rule || rule.action === "ignore") {
+        return existing.status === "backlog" ? existing :
+          this.tasks.update(existing.id, { status: "backlog" }, "system", true);
+      }
+      return this.tasks.update(existing.id, {
+        ownerRoleId: rule.targetRoleId,
+        ...(existing.projectId ? {} : { projectId: rule.projectId }),
+        status: rule.action === "create_task" ? "backlog" : "working",
+      }, "system", true);
+    }
+    if (rule?.action !== "create_task" && rule?.action !== "create_task_and_wake") return undefined;
+    const { threadTs, thread_ts, ts, prNumber, issueNumber } = event.payload;
+    const threadRef = threadTs ?? thread_ts ?? ts ?? prNumber ?? issueNumber;
     const role = this.roles.get(rule.targetRoleId);
     const title = (event.summary || `${event.source} event from ${event.actorName || event.actorId}`).slice(0, 300);
     const description = [
@@ -763,6 +800,17 @@ export class HelmCore {
         description,
         domain: role?.defaultDomain ?? "hybrid",
         ownerRoleId: rule.targetRoleId,
+        projectId: rule.projectId,
+        status: rule.action === "create_task_and_wake" ? "working" : "backlog",
+        origin: {
+          source: event.source,
+          connectorId: event.connectorId,
+          eventId: event.id,
+          channelOrRepo: event.channelOrRepo,
+          threadRef: typeof threadRef === "string" || typeof threadRef === "number" ? String(threadRef) : undefined,
+          actorId: event.actorId,
+          actorName: event.actorName,
+        },
       },
       {
         actor: "system",
@@ -989,7 +1037,7 @@ export class HelmCore {
       const allowance = this.policy.getAllowance(id);
       if (allowance) events.push({ type: "allowance.changed", allowance });
     }
-    for (const event of events) this.emit(event);
+    for (const event of events) this.emit(event, true);
     if (result.applied > 0) this.emitDefaultChange(defaultBefore);
     if (connectorChanged) this.emitConnectorChange();
     if (bulk && result.applied > 0 && opts.reportBulkProgress !== false) {

@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
-import { AgentId, BreadcrumbId, MessageId, ProjectId, TaskId, TaskKey, ThreadId } from "./ids";
+import { EventSource } from "./events";
+import { AgentId, BreadcrumbId, ConnectorId, EventId, MessageId, ProjectId, TaskId, TaskKey, ThreadId } from "./ids";
 
-export const TaskStatus = z.enum(["backlog", "working", "needs_decision", "parked", "ready", "shipped", "archived"]);
+export const TaskStatus = z.enum(["backlog", "working", "needs_decision", "parked", "ready", "shipped", "archived", "blocked", "in_review"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
 
 export const TaskDomain = z.enum(["engineering", "ops", "hybrid"]);
@@ -16,13 +17,15 @@ export type TaskPriority = z.infer<typeof TaskPriority>;
  * restore to `backlog`. Core enforces this; UIs use it to grey out actions.
  */
 export const TASK_STATUS_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
-  backlog: ["working", "parked", "archived"],
-  working: ["needs_decision", "parked", "ready", "backlog", "archived"],
+  backlog: ["working", "blocked", "in_review", "parked", "archived"],
+  working: ["needs_decision", "blocked", "in_review", "parked", "ready", "backlog", "archived"],
   needs_decision: ["working", "parked", "archived"],
   parked: ["backlog", "working", "archived"],
   ready: ["working", "shipped", "parked", "archived"],
   shipped: ["working", "archived"],
   archived: ["backlog"],
+  blocked: ["working", "backlog", "needs_decision", "in_review", "parked", "archived"],
+  in_review: ["working", "backlog", "blocked", "ready", "shipped", "parked", "archived"],
 };
 
 export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
@@ -96,8 +99,21 @@ export const Breadcrumb = z.object({
 });
 export type Breadcrumb = z.infer<typeof Breadcrumb>;
 
+export const TaskOrigin = z.object({
+  source: EventSource,
+  connectorId: ConnectorId.optional(),
+  eventId: EventId.optional(),
+  channelOrRepo: z.string().optional(),
+  /** Reply target on the origin platform, such as a Slack thread_ts or GitHub issue number. */
+  threadRef: z.string().optional(),
+  actorId: z.string().optional(),
+  actorName: z.string().optional(),
+});
+export type TaskOrigin = z.infer<typeof TaskOrigin>;
+
 export const Task = z.object({
   id: TaskId,
+  origin: TaskOrigin.optional(),
   key: TaskKey,
   title: z.string().min(1).max(300),
   description: z.string().default(""),
@@ -139,6 +155,7 @@ export const TaskThreadMessage = z.object({
 export type TaskThreadMessage = z.infer<typeof TaskThreadMessage>;
 
 export const TaskCreateInput = z.object({
+  origin: TaskOrigin.optional(),
   title: z.string().min(1).max(300),
   description: z.string().optional(),
   domain: TaskDomain.default("engineering"),
@@ -156,6 +173,7 @@ export type TaskCreateInput = z.input<typeof TaskCreateInput>;
 
 export const TaskUpdateInput = z
   .object({
+    origin: TaskOrigin.optional(),
     title: z.string().min(1).max(300),
     description: z.string(),
     status: TaskStatus,

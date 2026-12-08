@@ -35,6 +35,7 @@ import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { EventBus } from "./events/bus";
+import { InternalEvents } from "./events/internal-events";
 import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
 import { SlackConnector } from "./events/connectors/slack";
@@ -135,6 +136,7 @@ export class HelmDaemon {
   readonly runtime: AgentRuntime;
   readonly learner: BoundaryLearner;
   readonly bus: EventBus;
+  readonly internalEvents: InternalEvents;
   readonly slack: SlackConnector;
   readonly github: GithubConnector;
   readonly cron: CronScheduler;
@@ -272,6 +274,7 @@ export class HelmDaemon {
     }));
 
     this.bus = new EventBus(this.core, this.logger);
+    this.internalEvents = new InternalEvents({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor() });
     this.androidConnectorId = this.bus.ensureConnector("android", "Android").id;
     this.slack = new SlackConnector({
       core: this.core,
@@ -656,6 +659,7 @@ export class HelmDaemon {
     this.server = this.listen(host, this.config.port);
     this.servers = [{ server: this.server, host, kind: auto ? "loopback" : "explicit" }];
     await this.seedMainAgent();
+    this.internalEvents.start(this.opts.background !== false);
     this.runtime.start();
     await Promise.all([this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
@@ -691,6 +695,7 @@ export class HelmDaemon {
     clearInterval(this.heartbeatTimer);
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();
+    this.internalEvents.stop();
     this.runtime.stop();
     this.mesh.stop();
     this.cron.stop();

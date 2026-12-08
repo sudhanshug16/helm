@@ -1,21 +1,14 @@
+import { randomUUID } from "node:crypto";
 import type { HelmCore, IngestEventInput, IngestEventResult } from "@helm/core";
-import type { ConnectorConfig, ConnectorId, ConnectorKind, RunId, ThreadId } from "@helm/protocol";
+import type { ConnectorConfig, ConnectorId, ConnectorKind, DaemonSystemOutput, RunId, TaskId, ThreadId } from "@helm/protocol";
 import type { Logger } from "../util/log";
 
 export interface BusIngestResult extends IngestEventResult {
-  /** Agent run woken by a `wake_role` rule. */
+  /** Agent run woken by routing. */
   runId?: RunId;
   threadId?: ThreadId;
 }
 
-/**
- * Push-first, zero-LLM event bus. Every connector normalizes its payload into
- * `core.ingestEvent` (deduped per source/connector/dedupeKey in SQLite, routed
- * by deterministic `EventRoutingRule`s). Only a matched rule spends tokens:
- * `wake_role` posts the event into the role's main thread and starts a run;
- * `create_task` lands on the Task Board without any model call; everything
- * else stays in the inbox (`pending`) or is `filtered`.
- */
 /**
  * Deterministic IDs for built-in default connectors so pods booted before
  * pairing converge onto one row per connector instead of duplicating on sync.
@@ -26,8 +19,18 @@ const DEFAULT_CONNECTOR_IDS: Partial<Record<string, ConnectorId>> = {
   "cron:Cron": "conn_00000000000000000000000003",
   "android:Android": "conn_00000000000000000000000004",
   "webhook:Webhook": "conn_00000000000000000000000005",
+  "board:Board": "conn_00000000000000000000000006",
+  "internal:Internal": "conn_00000000000000000000000007",
 };
 
+/**
+ * Push-first, zero-LLM event bus. Every connector normalizes its payload into
+ * `core.ingestEvent` (deduped per source/connector/dedupeKey in SQLite, routed
+ * by deterministic `EventRoutingRule`s). Only a matched rule spends tokens:
+ * `wake_role` starts a run in the role's main thread or the dispatched task's thread.
+ * `create_task_and_wake` starts a run in the resulting task thread.
+ * `create_task` queues work on the board without starting a run.
+ */
 export class EventBus {
   private readonly listeners = new Set<(r: BusIngestResult) => void>();
 
@@ -49,14 +52,36 @@ export class EventBus {
     return this.core.upsertConnector({ connector: { ...(id ? { id } : {}), kind, name, enabled: true, config } }).connector;
   }
 
+  dispatchBoardTask(taskId: TaskId, body?: string): DaemonSystemOutput<"board.dispatch"> {
+    const { task } = this.core.getTask({ id: taskId });
+    const project = task.projectId ? this.core.getProject(task.projectId) : undefined;
+    const { event, rule, threadId, runId } = this.ingest({
+      source: "board",
+      connectorId: this.ensureConnector("board", "Board").id,
+      dedupeKey: `board:${task.id}:${randomUUID()}`,
+      actorId: "owner",
+      actorName: "Owner",
+      isOwner: true,
+      channelOrRepo: project?.slug ?? "global",
+      summary: task.title,
+      payload: { taskId: task.id, ...(task.projectId ? { projectId: task.projectId } : {}) },
+    }, { body: body || task.description || task.title });
+    return { task: this.core.getTask({ id: taskId }).task, event, matchedRuleId: rule?.id, action: rule?.action, threadId, runId };
+  }
+
   ingest(input: IngestEventInput, opts: { body?: string } = {}): BusIngestResult {
     const result: BusIngestResult = this.core.ingestEvent(input);
     if (result.duplicate) return result;
     const rule = result.rule;
-    if (rule?.action === "wake_role") {
+    if (rule?.action === "wake_role" || (rule?.action === "create_task_and_wake" && result.task)) {
       try {
         const ev = result.event;
-        const thread = this.core.ensureRoleMainThread(rule.targetRoleId);
+        const task = ev.source === "board" || rule.action === "create_task_and_wake" ? result.task : undefined;
+        const thread = task
+          ? this.core.ensureTaskDispatchThread(task.id, rule.targetRoleId)
+          : this.core.ensureRoleMainThread(rule.targetRoleId);
+        result.threadId = thread.id;
+        if (task) result.task = this.core.tasks.require(task.id);
         const where = ev.channelOrRepo ? ` ${ev.channelOrRepo}` : "";
         this.core.replyToThread(thread.id, {
           authorType: ev.isOwner ? "owner" : ev.source === "cron" || ev.source === "internal" ? "system" : "team_member",
@@ -64,9 +89,8 @@ export class EventBus {
           authorName: ev.actorName || ev.actorId || ev.source,
           content: `[${ev.source}${where}] ${opts.body ?? ev.summary}`.trim(),
         });
-        const run = this.core.startRun({ agentId: rule.targetRoleId, threadId: thread.id, triggerEventId: ev.id });
+        const run = this.core.startRun({ agentId: rule.targetRoleId, threadId: thread.id, taskId: task?.id, triggerEventId: ev.id });
         result.runId = run.id;
-        result.threadId = thread.id;
       } catch (e) {
         this.logger.error("event wake failed", { eventId: result.event.id, error: (e as Error).message });
       }

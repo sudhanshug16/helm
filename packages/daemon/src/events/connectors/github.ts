@@ -145,6 +145,8 @@ export class GithubConnector {
     const repo = String(((payload.repository ?? {}) as Raw).full_name ?? "");
     const sender = (payload.sender ?? {}) as Raw;
     const summary = this.summarize(kind, payload);
+    const prNumber = (payload.pull_request as Raw | undefined)?.number;
+    const issueNumber = (payload.issue as Raw | undefined)?.number;
     const result: BusIngestResult = this.opts.bus.ingest({
       source: "github",
       connectorId: connector.id,
@@ -154,7 +156,7 @@ export class GithubConnector {
       isOwner: false,
       channelOrRepo: repo,
       summary,
-      payload: { event: kind, action: payload.action, delivery, number: (payload.pull_request as Raw | undefined)?.number ?? (payload.issue as Raw | undefined)?.number },
+      payload: { event: kind, action: payload.action, delivery, number: prNumber ?? issueNumber, prNumber, issueNumber },
     });
     if (result.duplicate) return { status: 200, body: { ok: true, duplicate: true, eventId: result.event.id } };
     const reviewer = (configString(connector, "reviewerLogin") ?? this.opts.reviewerLogin)?.trim().toLowerCase();

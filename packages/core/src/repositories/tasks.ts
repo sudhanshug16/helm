@@ -16,6 +16,7 @@ import {
   type TaskDomain,
   type Task,
   type TaskId,
+  type TaskOrigin,
   type TaskPriority,
   type TaskStatus,
   type TaskThreadMessage,
@@ -39,6 +40,7 @@ export interface TaskRow {
   project_id: string | null;
   source: string;
   source_ref: string | null;
+  origin_json: string | null;
   reporter: string;
   created_by: string;
   assigned_role_id: string | null;
@@ -69,7 +71,7 @@ interface BreadcrumbRow {
 
 export const ALL_TASK_STATUSES: readonly TaskStatus[] = TaskStatusSchema.options;
 /** What the board loads by default; `shipped` / `archived` are fetched lazily on demand. */
-export const ACTIVE_TASK_STATUSES: readonly TaskStatus[] = ["backlog", "working", "needs_decision", "parked", "ready"];
+export const ACTIVE_TASK_STATUSES: readonly TaskStatus[] = ["backlog", "working", "needs_decision", "parked", "ready", "blocked", "in_review"];
 
 export const taskFromRow = (r: TaskRow): Task =>
   compact({
@@ -80,6 +82,7 @@ export const taskFromRow = (r: TaskRow): Task =>
     status: r.status as TaskStatus,
     domain: r.domain as TaskDomain,
     priority: r.priority as TaskPriority,
+    origin: r.origin_json ? parseJson<TaskOrigin | undefined>(r.origin_json, undefined) : undefined,
     projectId: opt(r.project_id) as ProjectId | undefined,
     ownerRoleId: opt(r.assigned_role_id) as AgentId | undefined,
     assigneeRoleIds: parseJson<AgentId[]>(r.assignee_role_ids_json, []),
@@ -150,6 +153,7 @@ export interface InsertTaskRaw {
   domain: TaskDomain;
   priority: TaskPriority;
   projectId?: string;
+  origin?: TaskOrigin;
   ownerRoleId?: string;
   labels?: string[];
   pr?: TaskPRInfo;
@@ -281,6 +285,16 @@ export class TaskRepository {
     return { ...pageResult(rows.map(taskFromRow), limit, offset), counts: this.counts() };
   }
 
+  listOverdue(now: string): Task[] {
+    return this.ctx.db.all<TaskRow>(
+      `SELECT * FROM tasks
+       WHERE status IN ('backlog', 'working', 'blocked', 'needs_decision', 'in_review')
+         AND julianday(due_at) < julianday(?)
+       ORDER BY id`,
+      now,
+    ).map(taskFromRow);
+  }
+
   /**
    * Search every status (including shipped / archived) by key, title,
    * description, and task-thread message content. Exact key matches first.
@@ -351,6 +365,7 @@ export class TaskRepository {
         domain: p.domain,
         priority: p.priority,
         projectId: p.projectId,
+        origin: p.origin,
         ownerRoleId: p.ownerRoleId,
         labels: p.labels,
         createdBy: actor,
@@ -393,6 +408,7 @@ export class TaskRepository {
         project_id: raw.projectId ?? null,
         source: raw.source ?? "helm",
         source_ref: raw.sourceRef ?? null,
+        origin_json: raw.origin ? toJson(raw.origin) : null,
         reporter: raw.reporter ?? "",
         created_by: raw.createdBy,
         assigned_role_id: raw.ownerRoleId ?? null,
@@ -414,14 +430,15 @@ export class TaskRepository {
   }
 
   /** `tasks.update`. Status changes go through `moveStatus` (validated transitions + breadcrumbs). */
-  update(id: string, patch: TaskUpdateInput, actor = "owner"): Task {
+  update(id: string, patch: TaskUpdateInput, actor = "owner", routing = false): Task {
     const p = TaskUpdateInput.parse(patch);
     return this.ctx.db.tx(() => {
       const before = this.require(id);
       if (p.projectId) this.requireProject(p.projectId);
-      if (p.status && p.status !== before.status) this.moveStatus(before.id, p.status, actor);
+      if (p.status && p.status !== before.status) this.moveStatus(before.id, p.status, actor, undefined, routing);
       const now = nowOf(this.ctx);
       const fields = compact({
+        origin_json: p.origin ? toJson(p.origin) : undefined,
         title: p.title,
         description: p.description,
         domain: p.domain,
@@ -455,6 +472,9 @@ export class TaskRepository {
           actorId: actor,
           payload: { from: before.projectId ?? null, to: p.projectId },
         });
+      }
+      if (p.ownerRoleId && p.ownerRoleId !== before.ownerRoleId) {
+        this.threads.reassignActiveTaskThreads(before.id, p.ownerRoleId);
       }
       if (p.ownerRoleId !== undefined && p.ownerRoleId !== (before.ownerRoleId ?? null)) {
         this.addBreadcrumb({
@@ -529,12 +549,12 @@ export class TaskRepository {
    * `shippedAt` / `archivedAt`, and when the task lands (shipped or archived)
    * auto-archives its linked side chats.
    */
-  moveStatus(id: string, to: TaskStatus, actor = "owner", note?: string): MoveStatusResult {
+  moveStatus(id: string, to: TaskStatus, actor = "owner", note?: string, routing = false): MoveStatusResult {
     TaskStatusSchema.parse(to);
     return this.ctx.db.tx(() => {
       const before = this.require(id);
       if (before.status === to) return { task: before, archivedThreadIds: [] };
-      if (!canTransitionTask(before.status, to)) {
+      if (!canTransitionTask(before.status, to) && !(routing && (to === "backlog" || to === "working"))) {
         throw badRequest(`invalid status transition ${before.status} → ${to}`, { from: before.status, to });
       }
       const now = nowOf(this.ctx);
@@ -543,7 +563,7 @@ export class TaskRepository {
         updated_at: now,
         ...(to === "shipped" ? { shipped_at: now } : {}),
         ...(to === "archived" ? { archived_at: now } : {}),
-        ...(to === "backlog" && before.status === "archived" ? { archived_at: null } : {}),
+        ...(before.status === "archived" && (to === "backlog" || to === "working") ? { archived_at: null } : {}),
         ...(to === "needs_decision" ? { needs_attention: 1 } : {}),
       });
       const breadcrumb = this.addBreadcrumb({

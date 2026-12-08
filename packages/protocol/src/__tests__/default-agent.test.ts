@@ -48,10 +48,21 @@ describe("RoutingSource", () => {
 describe("matchRoutingRule", () => {
   const slackDm = { source: "slack" as const, channelOrRepo: "D123", summary: "hello" };
 
-  test("an 'all' rule matches events from any source", () => {
+  test("an 'all' rule matches every source except internal", () => {
     for (const source of EventSource.options) {
-      expect(matchRoutingRule([catchAll], { source, channelOrRepo: "x", summary: "y" })?.id).toBe(DEFAULT_CATCH_ALL_RULE_ID);
+      expect(matchRoutingRule([catchAll], { source, channelOrRepo: "x", summary: "y" })?.id)
+        .toBe(source === "internal" ? undefined : DEFAULT_CATCH_ALL_RULE_ID);
     }
+  });
+
+  test("internal events require an enabled, matching internal rule even against a higher-priority catch-all", () => {
+    const event = { source: "internal" as const, channelOrRepo: "run.failed", summary: "Main failed" };
+    const all = rule({ source: "all", priority: 100 });
+    const internal = rule({ source: "internal", matchPattern: "run.failed:**" });
+    expect(matchRoutingRule([all, internal], event)).toBe(internal);
+    expect(matchRoutingRule([all, { ...internal, enabled: false }], event)).toBeUndefined();
+    expect(matchRoutingRule([all, { ...internal, matchPattern: "pod.offline:**" }], event)).toBeUndefined();
+    expect(matchRoutingRule([internal], slackDm)).toBeUndefined();
   });
 
   test("a user rule at the default priority (0) beats the seeded catch-all (-100)", () => {
