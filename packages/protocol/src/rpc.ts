@@ -381,13 +381,22 @@ export const RpcMethods = {
   "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread."),
 
   /* agents & runs */
-  "agents.list": method(Empty, z.object({ roles: z.array(AgentRole) }), "List agent roles."),
+  "agents.list": method(
+    Empty,
+    z.object({ roles: z.array(AgentRole), defaultRoleId: AgentId.optional() }),
+    "List agent roles and the default agent's id.",
+  ),
   "agents.upsert": method(
     AgentRoleUpsertInput,
     z.object({ role: AgentRole }),
     "Create or update an agent role.",
   ),
   "agents.delete": method(z.object({ id: AgentId }), z.object({ deleted: z.boolean() }), "Delete an agent role and retain its history."),
+  "agents.set_default": method(
+    z.object({ id: AgentId }),
+    z.object({ defaultRoleId: AgentId, rule: EventRoutingRule.optional() }),
+    "Make an agent the default; the seeded catch-all routing rule follows it.",
+  ),
   "runs.list": method(
     Page.extend({
       agentId: AgentId.optional(),
@@ -602,6 +611,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     delta: z.string(),
   }),
   z.object({ type: z.literal("agent.deleted"), agentId: AgentId }),
+  z.object({ type: z.literal("agent.default_changed"), defaultRoleId: AgentId.nullable() }),
   z.object({ type: z.literal("project.created"), project: Project }),
   z.object({ type: z.literal("project.updated"), project: Project }),
   z.object({ type: z.literal("project.archived"), project: Project }),

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
+import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
 import { MockLlmProvider, type MockScript } from "../llm/router";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
 import { silentLogger } from "../util/log";
@@ -34,6 +34,8 @@ export async function startDaemon(
     playwrightLoader: () => Promise.reject(new Error("playwright not installed in tests")),
     learnerSettleMs: 60_000,
     ...opts,
+    // Deterministic seeded Main agent (no ACP harness detection on the test machine).
+    mainAgentModel: opts.mainAgentModel ?? DEFAULT_FLAGSHIP_MODEL,
     llmProviders: { anthropic: llm, ...opts.llmProviders },
     config: {
       host: "127.0.0.1",

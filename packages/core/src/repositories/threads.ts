@@ -267,7 +267,7 @@ export class ThreadRepository {
   /** Valid AgentId sentinel for task threads created on a pod that has no agents yet. */
   private static readonly UNASSIGNED_TASK_ROLE_ID = "agt_00000000000000000000000000" as AgentId;
 
-  private insertThread(input: CreateThreadInput, id = newId("thread")): Thread {
+  private insertThread(input: CreateThreadInput, id = newId("thread"), opts: { seed?: boolean } = {}): Thread {
     const kind = input.kind ?? "side_chat";
     const allowUnassigned = kind === "task_thread" && input.roleId === ThreadRepository.UNASSIGNED_TASK_ROLE_ID;
     const role = allowUnassigned ? undefined : this.roles.require(input.roleId);
@@ -295,7 +295,7 @@ export class ThreadRepository {
         archived_at: null,
         created_at: now,
         updated_at: now,
-      });
+      }, opts);
       if (input.parentThreadId && input.branchFromMessageId) {
         this.copyHistory(input.parentThreadId, input.branchFromMessageId, id);
       }
@@ -343,7 +343,7 @@ export class ThreadRepository {
     return this.ensureRoleMainThreadWithResult(roleId).thread;
   }
 
-  ensureRoleMainThreadWithResult(roleId: string): { thread: Thread; created: boolean } {
+  ensureRoleMainThreadWithResult(roleId: string, opts: { seed?: boolean } = {}): { thread: Thread; created: boolean } {
     return this.ctx.db.tx(() => {
       const existing = this.ctx.db.get<ThreadRow>(
         "SELECT * FROM threads WHERE role_id = ? AND kind = 'role_main' ORDER BY created_at, id LIMIT 1",
@@ -353,7 +353,7 @@ export class ThreadRepository {
       const role = this.roles.require(roleId);
       // Two pods repairing the same legacy role converge on one main thread.
       const id = ThreadIdSchema.parse(`thr_${role.id.slice("agt_".length)}`);
-      const thread = this.insertThread({ roleId, kind: "role_main", title: role.name }, id);
+      const thread = this.insertThread({ roleId, kind: "role_main", title: role.name }, id, opts);
       return { thread, created: true };
     });
   }

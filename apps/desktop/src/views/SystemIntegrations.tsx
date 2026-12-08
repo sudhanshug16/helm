@@ -5,8 +5,8 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  EventSource, McpServerConfig, RoutingAction,
-  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule,
+  EventSource, McpServerConfig, RoutingAction, RoutingSource,
+  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent,
 } from "@helm/protocol";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
@@ -267,10 +267,30 @@ function BrowserControlPanel() {
   </Panel>;
 }
 
-function RoutingEditor({ rule, close }: { rule?: EventRoutingRule; close: () => void }) {
-  const { call, roles } = useHelmStore(useShallow((state) => ({ call: state.call, roles: state.roles })));
+/** Label for a routing rule's source (`"all"` → "All sources"). */
+export const routingSourceLabel = (source: RoutingSource) => source === "all" ? "All sources" : textLabel(source);
+
+/** Routing sources for the editor: "All sources" first, then each event source. */
+const routingSources: RoutingSource[] = ["all", ...EventSource.options];
+
+type RuleDraft = Partial<Pick<EventRoutingRule, "name" | "source" | "matchPattern" | "targetRoleId">>;
+
+/** A new rule pre-filled from a Pending event: same source, everything in its channel / repo. */
+export function ruleDraftForEvent(event: Pick<InboundEvent, "source" | "channelOrRepo">): RuleDraft {
+  const where = event.channelOrRepo.trim();
+  return {
+    name: where ? `${textLabel(event.source)} ${where}` : `All ${textLabel(event.source)} events`,
+    source: event.source,
+    matchPattern: where ? `${where}:**` : "**",
+  };
+}
+
+function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?: RuleDraft; close: () => void }) {
+  const { call, roles, defaultRoleId } = useHelmStore(useShallow((state) => ({ call: state.call, roles: state.roles, defaultRoleId: state.defaultRoleId })));
   const [enabled, setEnabled] = useState(rule?.enabled ?? true);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const action = useAction();
+  const initial = rule ?? draft;
   return <Modal title={rule ? "Edit routing rule" : "New routing rule"} description="Deterministic routes run before any model sees the event." onClose={close}>
     <form className="flex flex-col gap-4" onSubmit={(event) => {
       event.preventDefault();
@@ -279,7 +299,7 @@ function RoutingEditor({ rule, close }: { rule?: EventRoutingRule; close: () => 
       if (!role) return;
       void action.run(async () => {
         const result = await call("routing.rules.upsert", { rule: {
-          id: rule?.id, name: String(data.get("name")).trim(), source: EventSource.parse(data.get("source")),
+          id: rule?.id, name: String(data.get("name")).trim(), source: RoutingSource.parse(data.get("source")),
           matchPattern: String(data.get("pattern")).trim(), targetRoleId: role.id, action: RoutingAction.parse(data.get("action")),
           priority: Number(data.get("priority")), enabled,
         } });
@@ -287,16 +307,26 @@ function RoutingEditor({ rule, close }: { rule?: EventRoutingRule; close: () => 
         close();
       });
     }}>
-      <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={rule?.name} placeholder="Support escalations" /></label>
+      <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={initial?.name} placeholder="Support escalations" /></label>
       <div className="grid grid-cols-2 gap-3">
-        <label className="label">Source<select className="field" name="source" defaultValue={rule?.source}>{EventSource.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-        <label className="label">Match glob<input className="field font-mono text-sm" name="pattern" required defaultValue={rule?.matchPattern ?? "**"} placeholder="#support:**" /></label>
+        <label className="label">Source<select className="field" name="source" defaultValue={initial?.source ?? "all"}>
+          {routingSources.map((item) => <option key={item} value={item}>{routingSourceLabel(item)}</option>)}</select></label>
+        <label className="label">Match glob<input className="field font-mono text-sm" name="pattern" required defaultValue={initial?.matchPattern ?? "**"} placeholder="#support:**" /></label>
         <label className="label">Action<select className="field" name="action" defaultValue={rule?.action}>{RoutingAction.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
-        <label className="label">Target role<select className="field" name="role" defaultValue={rule?.targetRoleId}>{roles.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
+        <label className="label">Target role<select className="field" name="role" defaultValue={initial?.targetRoleId ?? defaultRoleId}>{roles.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
         <label className="label">Priority<input className="field tnum" name="priority" type="number" step={1} defaultValue={rule?.priority ?? 0} /></label>
       </div>
       <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
-      <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
+      <div className="flex items-center justify-end gap-2 border-t border-line pt-4">
+        {rule && (confirmDelete
+          ? <button type="button" className="btn btn-danger mr-auto" autoFocus disabled={action.busy} onBlur={() => setConfirmDelete(false)} onClick={() => void action.run(async () => {
+            await call("routing.rules.delete", { id: rule.id });
+            useHelmStore.setState((state) => ({ rules: state.rules.filter((item) => item.id !== rule.id) }));
+            useHelmStore.getState().notify(`Deleted rule “${rule.name}”`);
+            close();
+          })}>Delete rule?</button>
+          : <button type="button" className="btn btn-ghost mr-auto hover:text-bad" disabled={action.busy} onClick={() => setConfirmDelete(true)}><Trash2 size={12} /> Delete</button>)}
+        <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy || !roles.length}>Save rule</button></div>
     </form>
   </Modal>;
@@ -318,7 +348,7 @@ export function SystemIntegrations() {
   const [inventoryErrors, setInventoryErrors] = useState<{ mcp?: string; cli?: string }>({});
   const [registering, setRegistering] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [editRule, setEditRule] = useState<EventRoutingRule | "new">();
+  const [editRule, setEditRule] = useState<EventRoutingRule | { draft: RuleDraft }>();
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
   const rescan = useAction();
   const learner = useAction();
@@ -391,13 +421,13 @@ export function SystemIntegrations() {
         }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>
           Slack, GitHub, webhooks, cron, and Android events flow through routing rules.</EmptyState>}
       </Panel>
-      <Panel title="Routing rules" icon={GitFork} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditRule("new")} disabled={!roles.length}><Plus size={12} /> New rule</button>}>
+      <Panel title="Routing rules" icon={GitFork} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditRule({ draft: {} })} disabled={!roles.length}><Plus size={12} /> New rule</button>}>
         {rules.length ? [...rules].sort((a, b) => b.priority - a.priority).map((rule) =>
           <Row key={rule.id} icon={GitFork} title={rule.name} mono
-            detail={`${rule.source} · ${rule.matchPattern} → ${textLabel(rule.action).toLowerCase()} ${roles.find((role) => role.id === rule.targetRoleId)?.name ?? ""}`}>
+            detail={`${routingSourceLabel(rule.source)} · ${rule.matchPattern} → ${textLabel(rule.action).toLowerCase()} ${roles.find((role) => role.id === rule.targetRoleId)?.name ?? ""}`}>
             <span className="text-2xs text-fg-3 tnum">P{rule.priority}</span>{!rule.enabled && <Pill>Off</Pill>}
             <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditRule(rule)}>Edit</button></Row>)
-          : <EmptyState compact icon={GitFork} title="No routing rules">Without rules, the Orchestrator triages inbound events.</EmptyState>}
+          : <EmptyState compact icon={GitFork} title="No routing rules">Events stay Pending until a routing rule matches. Add a catch-all rule or route specific channels and repos to an agent.</EmptyState>}
       </Panel>
     </div>
 
@@ -405,6 +435,8 @@ export function SystemIntegrations() {
       <Panel title="Recent events" icon={CircleDot} className="xl:col-span-2" bodyClassName="max-h-[300px] overflow-y-auto">
         {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
           title={event.summary} detail={`${textLabel(event.source)} · ${event.channelOrRepo}`}>
+          {event.status === "pending" && roles.length > 0 && <button className="btn btn-ghost h-6 px-2 text-xs" title="Create a routing rule for events like this"
+            onClick={() => setEditRule({ draft: ruleDraftForEvent(event) })}>Route…</button>}
           <Pill tone={event.status === "routed" ? "ok" : event.status === "failed" ? "bad" : "quiet"}>{textLabel(event.status)}</Pill>
           <span className="w-14 text-right text-2xs text-fg-3 tnum">{shortTime(event.receivedAt)}</span></Row>)
           : <EmptyState compact icon={CircleDot} title="No inbound events yet" />}
@@ -439,7 +471,7 @@ export function SystemIntegrations() {
     }} />}
     {importing && <ImportDialog close={() => setImporting(false)} />}
     {museImporting && <MuseImportDialog close={() => setMuseImporting(false)} />}
-    {editRule && <RoutingEditor rule={editRule === "new" ? undefined : editRule} close={() => setEditRule(undefined)} />}
+    {editRule && <RoutingEditor {...("draft" in editRule ? { draft: editRule.draft } : { rule: editRule })} close={() => setEditRule(undefined)} />}
     {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}
   </>;
 }

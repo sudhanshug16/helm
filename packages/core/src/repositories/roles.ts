@@ -141,6 +141,30 @@ export class RoleRepository {
     });
   }
 
+  /** Whether a role row ever existed under `id` (live or soft-deleted, or a replicated tombstone). */
+  everExisted(id: string): boolean {
+    return !!this.ctx.db.get("SELECT 1 FROM agent_roles WHERE id = ?", id) ||
+      !!this.ctx.db.get("SELECT 1 FROM sync_entity_state WHERE entity_id = ?", id);
+  }
+
+  /**
+   * Create a role under a fixed id with a seed op (minimum HLC), so pods that
+   * seed the same role independently converge on one row and any real edit
+   * or delete — local or replicated — wins over the seed.
+   */
+  seed(id: AgentId, template: AgentRoleTemplate): AgentRole {
+    const role = AgentRoleTemplate.parse(template);
+    const now = nowOf(this.ctx);
+    this.ctx.oplog.commit("agent_roles", id, "upsert", {
+      id,
+      ...roleFields(role),
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    }, { seed: true });
+    return this.require(id);
+  }
+
   /** Prepend a rule to a role's policy profile (first match wins, so new rules take precedence). */
   addPolicyRule(roleId: string, rule: PolicyRule): AgentRole {
     const role = this.require(roleId);

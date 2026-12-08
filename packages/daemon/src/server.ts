@@ -15,6 +15,7 @@ import {
   PROTOCOL_VERSION,
   type HelmServerFrame,
   type HelmStreamEvent,
+  type ModelConfig,
   type RpcHandlers,
 } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
@@ -23,6 +24,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
 import { BoundaryLearner, type BoundaryExtractor } from "./agents/boundary-learner";
+import { chooseMainAgentModel } from "./agents/default-agent";
 import { AgentRuntime } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
@@ -88,6 +90,13 @@ export interface HelmDaemonOptions {
   /** How long `mesh.add_peer` waits for the initial backfill before returning `syncing: true` (default 2000 ms). */
   addPeerWaitMs?: number;
   updateInstaller?: InstallerHooks;
+  /**
+   * Seed the Main agent + catch-all routing rule on a pod with no agents
+   * (default true; `HELM_SEED_MAIN_AGENT=0` also disables it).
+   */
+  seedMainAgent?: boolean;
+  /** Model for the seeded Main agent (default: detected ACP harness, else the Anthropic API). */
+  mainAgentModel?: ModelConfig;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -633,6 +642,7 @@ export class HelmDaemon {
     const host = auto ? "127.0.0.1" : this.config.host;
     this.server = this.listen(host, this.config.port);
     this.servers = [{ server: this.server, host, kind: auto ? "loopback" : "explicit" }];
+    await this.seedMainAgent();
     this.runtime.start();
     await Promise.all([this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
@@ -648,6 +658,20 @@ export class HelmDaemon {
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
     this.logger.info("helmd listening", { urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode });
     return this;
+  }
+
+  /** Out-of-the-box setup on a pod with no agents: Main agent + catch-all rule (see `HelmCore.ensureDefaultMainAgent`). */
+  private async seedMainAgent(): Promise<void> {
+    if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
+    if (!this.core.needsDefaultMainAgent()) return;
+    try {
+      const modelConfig = this.opts.mainAgentModel
+        ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
+      const seeded = this.core.ensureDefaultMainAgent({ modelConfig });
+      if (seeded.created) this.logger.info("seeded default Main agent", { roleId: seeded.role?.id, provider: modelConfig.provider, acpPreset: modelConfig.acpPreset });
+    } catch (e) {
+      this.logger.warn("default Main agent seeding failed", { error: errorMessage(e) });
+    }
   }
 
   async stop(): Promise<void> {

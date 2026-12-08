@@ -49,6 +49,11 @@ export const ModelConfig = z
   });
 export type ModelConfig = z.infer<typeof ModelConfig>;
 
+/** Deterministic id of the Main agent seeded on a fresh pod (identical on every pod, so the mesh never duplicates it). */
+export const DEFAULT_MAIN_AGENT_ID = "agt_00000000000000000000000001" as AgentId;
+/** Synced setting holding the default agent's id (`AgentId | null`). */
+export const DEFAULT_AGENT_SETTING_KEY = "agents.defaultRoleId";
+
 export const AgentKind = z.enum(["permanent", "ephemeral"]);
 export type AgentKind = z.infer<typeof AgentKind>;
 

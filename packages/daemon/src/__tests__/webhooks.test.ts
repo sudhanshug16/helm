@@ -10,6 +10,8 @@ let t: TestDaemon;
 
 beforeAll(async () => {
   t = await startDaemon({
+    // These tests pin the no-rule behaviour (events stay Pending, zero LLM calls): no seeded catch-all.
+    seedMainAgent: false,
     script: [{ text: "Triage: acknowledged." }],
     config: {
       github: { webhookSecret: GH_SECRET, reviewerLogin: "codex-bot" },

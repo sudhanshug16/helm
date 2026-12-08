@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Trash2 } from "lucide-react";
+import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Star, Trash2 } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
@@ -15,11 +15,33 @@ export function defaultThreadFor(roleThreads: readonly Thread[]): Thread | undef
     ?? [...roleThreads].filter((thread) => thread.status === "active").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
 }
 
+/** "Default" marker for the agent that gets Quick Add tasks and unrouted events. */
+export function DefaultPill() {
+  return <Pill tone="info" className="h-4 shrink-0 px-1.5 text-2xs" title="Gets new Quick Add tasks and events no other routing rule claims">Default</Pill>;
+}
+
+/** Make an agent the default, with a confirmation toast. */
+export function useSetDefaultAgent() {
+  const setDefaultAgent = useHelmStore((state) => state.setDefaultAgent);
+  const action = useAction();
+  return {
+    busy: action.busy,
+    run: (role: AgentRole) => action.run(async () => {
+      await setDefaultAgent(role.id);
+      useHelmStore.getState().notify(`${role.name} is now the default agent`);
+    }),
+  };
+}
+
 function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDelete, isMain, onNewChat, onStarted }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
   onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void; onStarted: (threadId: ThreadId) => void;
 }) {
-  const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({ call: state.call, callSystem: state.callSystem, messageId: state.messageId })));
+  const { call, callSystem, messageId, defaultRoleId } = useHelmStore(useShallow((state) => ({
+    call: state.call, callSystem: state.callSystem, messageId: state.messageId, defaultRoleId: state.defaultRoleId,
+  })));
+  const makeDefault = useSetDefaultAgent();
+  const isDefault = !!role && role.id === defaultRoleId;
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
@@ -34,12 +56,17 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
     <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-5">
       <RoleAvatar slug={role?.slug} live={running} />
       <div className="min-w-0 flex-1">
-        <h2 className="truncate text-sm font-semibold text-fg">{isMain || !thread ? role?.name ?? "Agent" : thread.title || "Side chat"}</h2>
+        <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-fg">
+          <span className="truncate">{isMain || !thread ? role?.name ?? "Agent" : thread.title || "Side chat"}</span>
+          {isDefault && <DefaultPill />}
+        </h2>
         <p className="truncate text-2xs text-fg-3">{!thread ? role?.description || "Agent" : isMain ? "Main thread" : thread.kind === "task_thread" ? "Task thread" : "Side chat"}{role ? ` · ${modelSummary(role.modelConfig)}` : ""}</p>
       </div>
       {running && <Pill tone="info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
       {role?.modelConfig.provider === "acp" && <Pill>ACP</Pill>}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
+      {role && !isDefault && <button className="btn btn-ghost h-7 px-2 text-xs" disabled={makeDefault.busy} onClick={() => void makeDefault.run(role)}
+        title="Send Quick Add tasks and unrouted events to this agent"><Star size={12} /> Set as default</button>}
       {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
       {role && <button className="icon-btn hover:text-bad" onClick={onDelete} title="Delete agent" aria-label="Delete agent"><Trash2 size={14} /></button>}
       <button className="icon-btn" onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
@@ -75,8 +102,8 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
 }
 
 export function AgentsView() {
-  const { roles, threads, threadId, openThread, openTask, call, deleteAgent, tasks, session, liveAgents } = useHelmStore(useShallow((state) => ({
-    roles: state.roles, threads: state.threads, threadId: state.threadId, openThread: state.openThread, openTask: state.openTask, call: state.call,
+  const { roles, defaultRoleId, threads, threadId, openThread, openTask, call, deleteAgent, tasks, session, liveAgents } = useHelmStore(useShallow((state) => ({
+    roles: state.roles, defaultRoleId: state.defaultRoleId, threads: state.threads, threadId: state.threadId, openThread: state.openThread, openTask: state.openTask, call: state.call,
     deleteAgent: state.deleteAgent, tasks: state.tasks, session: state.session,
     liveAgents: [...new Set(state.runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.agentId))].sort().join(" "),
   })));
@@ -133,7 +160,9 @@ export function AgentsView() {
         setRoleId(item.id); select(threads.find((thread) => thread.kind === "role_main" && thread.roleId === item.id));
       }}>
         <RoleAvatar slug={item.slug} live={isLive(item.id)} />
-        <span className="min-w-0 flex-1"><span className={cx("block truncate text-[13px] font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
+        <span className="min-w-0 flex-1"><span className="flex min-w-0 items-center gap-1.5">
+            <span className={cx("truncate text-[13px] font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
+            {item.id === defaultRoleId && <DefaultPill />}</span>
           <span className="block truncate text-2xs text-fg-3">{modelSummary(item.modelConfig)}</span></span>
         {unread > 0 && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{unread}</span>}
       </button>

@@ -161,7 +161,7 @@ test("GitHub uses enabled state and rotated DB credentials, and deletion survive
 });
 
 test("routing.rules.delete, scoped threads.message, and unfiltered tasks.list counts are available over RPC", async () => {
-  const daemon = await startDaemon();
+  const daemon = await startDaemon({ seedMainAgent: false });
   try {
     const core = daemon.daemon.core;
     const { role } = core.upsertRole({ role: DEFAULT_ROLE_PACKS[0] });

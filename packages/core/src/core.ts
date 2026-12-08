@@ -1,8 +1,13 @@
 import {
+  DEFAULT_AGENT_SETTING_KEY,
+  DEFAULT_CATCH_ALL_RULE_ID,
+  DEFAULT_MAIN_AGENT_ID,
   isIdOf,
   isTerminalRunStatus,
+  mainAgentTemplate,
   newId,
   PROTOCOL_VERSION,
+  type AgentId,
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
@@ -14,6 +19,7 @@ import {
   type EventRoutingRule,
   type HelmStreamEvent,
   type InboundEvent,
+  type ModelConfig,
   type OpLogEntry,
   type PeerSyncProgress,
   type PodId,
@@ -35,7 +41,7 @@ import {
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
-import { OpLogEngine, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
+import { OpLogEngine, settingEntityId, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
 import {
   DecisionInbox,
   PolicyEngine,
@@ -63,7 +69,7 @@ import {
 } from "./repositories/tasks";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
 import { systemClock, utcDay, type Clock } from "./util/clock";
-import { HelmError } from "./util/errors";
+import { HelmError, notFound } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
 
@@ -468,10 +474,94 @@ export class HelmCore {
     return { role };
   }
 
+  /**
+   * `agents.delete`. Deleting the default agent promotes the next remaining
+   * role (permanent first) — re-targeting the catch-all rule — or clears the
+   * default when no roles remain.
+   */
   deleteRole(id: string): boolean {
-    const deleted = this.roles.delete(id);
-    if (deleted) this.emit({ type: "agent.deleted", agentId: deleted.id });
-    return deleted !== undefined;
+    const before = this.getDefaultRoleId();
+    const deleted = this.db.tx(() => {
+      const deleted = this.roles.delete(id);
+      if (!deleted || deleted.id !== before) return deleted;
+      const remaining = this.roles.list();
+      const next = remaining.find((r) => r.kind === "permanent") ?? remaining[0];
+      if (next) this.applyDefaultAgent(next.id);
+      else this.settings.set(DEFAULT_AGENT_SETTING_KEY, null);
+      return deleted;
+    });
+    if (!deleted) return false;
+    this.emit({ type: "agent.deleted", agentId: deleted.id });
+    this.emitDefaultChange(before);
+    return true;
+  }
+
+  /**
+   * The default agent: the `agents.defaultRoleId` setting when it names a live
+   * role, else the seeded Main agent when it is live.
+   */
+  getDefaultRoleId(): AgentId | undefined {
+    const stored = this.settings.get<string | null>(DEFAULT_AGENT_SETTING_KEY, null);
+    if (stored && this.roles.get(stored)) return stored as AgentId;
+    return this.roles.get(DEFAULT_MAIN_AGENT_ID) ? DEFAULT_MAIN_AGENT_ID : undefined;
+  }
+
+  /** `agents.set_default`: persist the default (synced) and point the catch-all rule at it. */
+  setDefaultAgent(id: string): { defaultRoleId: AgentId; rule?: EventRoutingRule } {
+    const before = this.getDefaultRoleId();
+    const role = this.roles.get(id);
+    if (!role) throw notFound("agent role", id);
+    const rule = this.db.tx(() => this.applyDefaultAgent(role.id));
+    this.emitDefaultChange(before);
+    return rule ? { defaultRoleId: role.id, rule } : { defaultRoleId: role.id };
+  }
+
+  private applyDefaultAgent(id: AgentId): EventRoutingRule | undefined {
+    this.settings.set(DEFAULT_AGENT_SETTING_KEY, id);
+    const rule = this.events.getRule(DEFAULT_CATCH_ALL_RULE_ID);
+    if (!rule) return undefined;
+    return rule.targetRoleId === id ? rule : this.events.retargetRule(rule.id, id);
+  }
+
+  private emitDefaultChange(before: AgentId | undefined): void {
+    const after = this.getDefaultRoleId();
+    if (after !== before) this.emit({ type: "agent.default_changed", defaultRoleId: after ?? null });
+  }
+
+  /** True when `ensureDefaultMainAgent` would seed: no live roles and the Main agent never existed here. */
+  needsDefaultMainAgent(): boolean {
+    return this.roles.list().length === 0 && !this.roles.everExisted(DEFAULT_MAIN_AGENT_ID);
+  }
+
+  /**
+   * Seed the out-of-the-box setup on a pod with no agents: the Main agent
+   * (`DEFAULT_MAIN_AGENT_ID`) with its main thread, the default-agent setting,
+   * and the catch-all routing rule (`DEFAULT_CATCH_ALL_RULE_ID`) that wakes it.
+   *
+   * Idempotent, and never resurrects: once Main or the catch-all rule existed
+   * (even if since deleted), it is not seeded again. Everything is written as
+   * seed ops under fixed ids, so pods that booted independently converge on
+   * one Main agent and one rule, and any real edit or delete wins over a seed.
+   */
+  ensureDefaultMainAgent(opts: { modelConfig?: ModelConfig } = {}): { created: boolean; role?: AgentRole; rule?: EventRoutingRule } {
+    if (!this.needsDefaultMainAgent()) return { created: false };
+    const before = this.getDefaultRoleId();
+    const seeded = this.db.tx(() => {
+      if (!this.needsDefaultMainAgent()) return undefined;
+      const role = this.roles.seed(DEFAULT_MAIN_AGENT_ID, mainAgentTemplate(opts.modelConfig));
+      const main = this.threads.ensureRoleMainThreadWithResult(role.id, { seed: true });
+      this.oplog.commit("settings", settingEntityId(DEFAULT_AGENT_SETTING_KEY), "upsert", {
+        key: DEFAULT_AGENT_SETTING_KEY,
+        value_json: JSON.stringify(role.id),
+        updated_at: this.clock().toISOString(),
+      }, { seed: true });
+      const rule = this.events.ruleEverExisted(DEFAULT_CATCH_ALL_RULE_ID) ? undefined : this.events.seedCatchAllRule(role.id);
+      return { role, rule, main };
+    });
+    if (!seeded) return { created: false };
+    if (seeded.main.created) this.emit({ type: "thread.created", thread: seeded.main.thread });
+    this.emitDefaultChange(before);
+    return seeded.rule ? { created: true, role: seeded.role, rule: seeded.rule } : { created: true, role: seeded.role };
   }
 
   startRun(input: StartRunInput): AgentRun {
@@ -811,6 +901,7 @@ export class HelmCore {
 
   applyRemoteOps(ops: readonly unknown[], opts: { reportBulkProgress?: boolean } = {}): ApplyResult {
     const bulk = ops.length > REPLICATION_EVENT_LIMIT;
+    const defaultBefore = this.getDefaultRoleId();
     const changes = new Map<string, { table: SyncedTable; before?: ProjectedRow }>();
     const read = (table: SyncedTable, id: string) =>
       this.db.get<ProjectedRow>(`SELECT * FROM ${table} WHERE ${SYNCED_TABLES[table]} = ?`, id);
@@ -899,6 +990,7 @@ export class HelmCore {
       if (allowance) events.push({ type: "allowance.changed", allowance });
     }
     for (const event of events) this.emit(event);
+    if (result.applied > 0) this.emitDefaultChange(defaultBefore);
     if (connectorChanged) this.emitConnectorChange();
     if (bulk && result.applied > 0 && opts.reportBulkProgress !== false) {
       for (const progress of receivedSyncProgress(ops.length, result.applied, this.clock().toISOString())) {

@@ -75,9 +75,13 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ok: true as const };
     },
 
-    "agents.list": async () => ({ roles: core.listRoles() }),
+    "agents.list": async () => {
+      const defaultRoleId = core.getDefaultRoleId();
+      return defaultRoleId ? { roles: core.listRoles(), defaultRoleId } : { roles: core.listRoles() };
+    },
     "agents.upsert": async (p) => core.upsertRole(p),
     "agents.delete": async (p) => ({ deleted: core.deleteRole(p.id) }),
+    "agents.set_default": async (p) => core.setDefaultAgent(p.id),
     "runs.list": async (p) => core.listRuns(p),
     "runs.cancel": async (p) => ({ run: core.cancelRun(p.runId) }),
 

@@ -27,6 +27,8 @@ interface Snapshot {
   tasks: Task[];
   threads: Thread[];
   roles: AgentRole[];
+  /** The default agent (`agents.list` / `agent.default_changed`): Quick Add and the catch-all routing rule use it. */
+  defaultRoleId?: AgentId;
   runs: AgentRun[];
   decisions: DecisionRequest[];
   allowances: Allowance[];
@@ -53,7 +55,7 @@ interface Snapshot {
 }
 
 const emptySnapshot = (): Snapshot => ({
-  projects: [], tasks: [], threads: [], roles: [], runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
+  projects: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
   episodes: [], episodeTotal: 0, memoryEntities: [], factTotal: 0, pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [],
 });
@@ -147,6 +149,8 @@ interface HelmStore extends Snapshot {
   call: HelmTransport["call"];
   callSystem: HelmClient["callSystem"];
   deleteAgent(id: AgentId): Promise<boolean>;
+  /** Make an agent the default (`agents.set_default`); the catch-all routing rule follows it. */
+  setDefaultAgent(id: AgentId): Promise<void>;
   refreshLive(): Promise<void>;
   /** Connect to one pod. Without a token, a non-loopback pod gets its saved token or the shared mesh token. */
   connect(url: string, token?: string, opts?: DesktopUpdateRuntime | { notice?: string; updateRuntime?: DesktopUpdateRuntime }): void;
@@ -215,9 +219,10 @@ async function allPages<T>(
   return items;
 }
 
-async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles">> {
+/** Hydrate everything a live view needs from one pod (exported for tests). */
+export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
-  const [tasks, { roles }, projectsResult, ...extras] = await Promise.all([
+  const [tasks, { roles, defaultRoleId }, projectsResult, ...extras] = await Promise.all([
     allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
     call("agents.list", {}),
     call("projects.list", { includeArchived: true }).then(({ projects }) => projects, () => undefined),
@@ -239,7 +244,7 @@ async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Pa
   ] as const);
   const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts] = extras[0];
   return {
-    tasks, roles,
+    tasks, roles, defaultRoleId,
     ...(projectsResult && { projects: projectsResult }),
     ...(threads.status === "fulfilled" && { threads: threads.value }),
     ...(decisions.status === "fulfilled" && { decisions: decisions.value }),
@@ -321,6 +326,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         ...(selected?.roleId === event.agentId && { threadId: undefined, messageId: undefined }),
       };
     }
+    case "agent.default_changed":
+      return { defaultRoleId: event.defaultRoleId ?? undefined };
     case "run.started":
     case "run.updated":
       return { runs: upsert(state.runs, event.run) };
@@ -711,6 +718,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       accept({ type: "agent.deleted", agentId: id });
       return deleted;
     },
+    setDefaultAgent: async (id) => {
+      const { defaultRoleId, rule } = await get().call("agents.set_default", { id });
+      accept({ type: "agent.default_changed", defaultRoleId });
+      if (rule) set((state) => ({ rules: upsert(state.rules, rule) }));
+    },
     refreshLive: async () => { await refreshLive?.(); },
     loadTask: async (id) => {
       const { task, breadcrumbs } = await get().call("tasks.get", { id });
@@ -791,7 +803,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     quickAdd: async (title, opts = {}) => {
       const dispatch = opts.dispatch ?? true;
       const state = get();
-      const role = state.roles.find((item) => item.slug === "orchestrator") ?? state.roles.find((item) => item.kind === "permanent") ?? state.roles[0];
+      const role = defaultRoleOf(state);
       const projectId = opts.projectId === undefined ? state.activeProjectId : opts.projectId;
       const { task } = await state.call("tasks.create", {
         title, domain: "hybrid", ownerRoleId: role?.id, status: dispatch ? "working" : "backlog", ...(projectId && { projectId }),
@@ -813,7 +825,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const state = get();
       let threadId = task.threadId ?? state.threads.find((item) => item.taskId === task.id && item.kind === "task_thread" && item.status === "active")?.id;
       if (!threadId) {
-        const roleId = task.ownerRoleId ?? state.roles.find((item) => item.slug === "orchestrator")?.id ?? state.roles[0]?.id;
+        const roleId = task.ownerRoleId ?? defaultRoleOf(state)?.id;
         if (!roleId) throw new Error("Assign an agent role to dispatch this task.");
         const { thread } = await state.call("threads.create", { taskId: task.id, kind: "task_thread", title: task.title, roleId });
         threadId = thread.id;
@@ -825,6 +837,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
   };
 });
+
+/** The agent new work goes to: the default agent, else the Orchestrator, else the first permanent (then any) role. */
+export function defaultRoleOf(state: Pick<Snapshot, "roles" | "defaultRoleId">): AgentRole | undefined {
+  return (state.defaultRoleId && state.roles.find((item) => item.id === state.defaultRoleId))
+    ?? state.roles.find((item) => item.slug === "orchestrator")
+    ?? state.roles.find((item) => item.kind === "permanent")
+    ?? state.roles[0];
+}
 
 export function failedRunNotice(run: Pick<AgentRun, "error">) {
   const detail = run.error?.trim();

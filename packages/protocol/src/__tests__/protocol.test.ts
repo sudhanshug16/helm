@@ -308,7 +308,7 @@ describe("mesh", () => {
 describe("rpc & stream", () => {
   test("every method has input/output schemas and a description", () => {
     for (const [name, def] of Object.entries(RpcMethods)) {
-      expect(name).toMatch(/^[a-zA-Z]+(\.[a-zA-Z]+)+$/);
+      expect(name).toMatch(/^[a-zA-Z]+(\.[a-zA-Z_]+)+$/);
       expect(typeof def.input.parse).toBe("function");
       expect(typeof def.output.parse).toBe("function");
       expect(def.description.length).toBeGreaterThan(0);

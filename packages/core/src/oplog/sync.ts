@@ -148,16 +148,18 @@ export class OpLogEngine {
    * Append a local op and materialize it, atomically. `fields` are column
    * values for `table`; `undefined` values are dropped, booleans become 0/1.
    */
-  commit(table: SyncedTable, entityId: string, kind: OpKind, fields: Fields = {}): OpLogEntry {
+  commit(table: SyncedTable, entityId: string, kind: OpKind, fields: Fields = {}, opts: { seed?: boolean } = {}): OpLogEntry {
     if (!isSyncedTable(table)) throw new HelmError("internal", `not a synced table: ${String(table)}`);
     const clean = this.cleanFields(table, fields);
     return this.db.tx(() => {
-      this.hlcState = this.tick();
+      // Seed ops carry the minimum HLC: any real edit (here or on a peer) wins
+      // over them, and identical seeds from independently booted pods converge.
+      if (!opts.seed) this.hlcState = this.tick();
       const last = this.lastOf(this.podId);
       const unsigned: Omit<OpLogEntry, "hash"> = {
         seq: (last?.pod_seq ?? 0) + 1,
         podId: this.podId,
-        hlc: encodeHlc(this.hlcState),
+        hlc: opts.seed ? encodeHlc({ wallMs: 0, counter: 0, podId: this.podId }) : encodeHlc(this.hlcState),
         opId: newId("op"),
         kind,
         entityId,

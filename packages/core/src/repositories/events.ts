@@ -2,8 +2,10 @@ import {
   ConnectorConfig,
   EventRoutingRule,
   EventSource as EventSourceSchema,
+  DEFAULT_CATCH_ALL_PRIORITY,
+  DEFAULT_CATCH_ALL_RULE_ID,
+  matchRoutingRule,
   newId,
-  routeEvent,
   type AgentId,
   type ConnectorId,
   type ConnectorKind,
@@ -13,6 +15,7 @@ import {
   type InboundEvent,
   type InboundEventStatus,
   type RoutingAction,
+  type RoutingSource,
   type RuleId,
   type Task,
 } from "@helm/protocol";
@@ -84,7 +87,7 @@ const ruleFromRow = (r: RuleRow): EventRoutingRule => ({
   id: r.id as RuleId,
   name: r.name,
   enabled: r.enabled === 1,
-  source: r.source as EventSource,
+  source: r.source as RoutingSource,
   matchPattern: r.match_pattern,
   targetRoleId: r.target_role_id as AgentId,
   action: r.action as RoutingAction,
@@ -161,7 +164,7 @@ export class EventRepository {
 
   /**
    * Ingest an inbound event exactly once per `(source, connectorId, dedupeKey)`,
-   * route it with the deterministic `routeEvent`, and apply the rule's action —
+   * route it with the deterministic `matchRoutingRule`, and apply the rule's action —
    * all in one transaction.
    */
   ingest(input: IngestEventInput): IngestEventResult {
@@ -183,7 +186,9 @@ export class EventRepository {
         channelOrRepo: input.channelOrRepo ?? "",
         summary: input.summary ?? "",
       };
-      const rule = routeEvent(this.listRules().rules, draft);
+      // Rules pointing at a deleted agent can't wake anyone; skip them so the next rule (or Pending) applies.
+      const live = this.listRules().rules.filter((r) => r.action === "ignore" || this.roleIsLive(r.targetRoleId));
+      const rule = matchRoutingRule(live, draft);
       const status: InboundEventStatus = rule ? (rule.action === "ignore" ? "filtered" : "routed") : "pending";
       this.ctx.db.run(
         `INSERT INTO event_inbox (id, source, connector_id, dedupe_key, actor_id, actor_name, is_owner, channel_or_repo,
@@ -296,6 +301,39 @@ export class EventRepository {
       deleted_at: null,
     });
     return { rule: this.getRule(rule.id) as EventRoutingRule };
+  }
+
+  /** Whether a rule row ever existed under `id` (live, soft-deleted, or a replicated tombstone). */
+  ruleEverExisted(id: string): boolean {
+    return !!this.ctx.db.get("SELECT 1 FROM event_routing_rules WHERE id = ?", id) ||
+      !!this.ctx.db.get("SELECT 1 FROM sync_entity_state WHERE entity_id = ?", id);
+  }
+
+  /** Seed the catch-all rule (`DEFAULT_CATCH_ALL_RULE_ID`) with a seed op; see `RoleRepository.seed`. */
+  seedCatchAllRule(targetRoleId: AgentId): EventRoutingRule {
+    this.ctx.oplog.commit("event_routing_rules", DEFAULT_CATCH_ALL_RULE_ID, "upsert", {
+      id: DEFAULT_CATCH_ALL_RULE_ID,
+      name: "Default catch-all",
+      enabled: true,
+      source: "all",
+      match_pattern: "**",
+      target_role_id: targetRoleId,
+      action: "wake_role",
+      priority: DEFAULT_CATCH_ALL_PRIORITY,
+      deleted_at: null,
+    }, { seed: true });
+    return this.getRule(DEFAULT_CATCH_ALL_RULE_ID) as EventRoutingRule;
+  }
+
+  /** Point a live rule at another agent. */
+  retargetRule(id: string, targetRoleId: AgentId): EventRoutingRule {
+    if (!this.getRule(id)) throw notFound("routing rule", id);
+    this.ctx.oplog.commit("event_routing_rules", id, "patch", { target_role_id: targetRoleId });
+    return this.getRule(id) as EventRoutingRule;
+  }
+
+  private roleIsLive(id: string): boolean {
+    return !!this.ctx.db.get("SELECT 1 FROM agent_roles WHERE id = ? AND deleted_at IS NULL", id);
   }
 
   deleteRule(id: string): void {

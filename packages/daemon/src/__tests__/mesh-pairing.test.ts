@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUILDER_ROLE, DaemonSystemMethods, parseMeshJoinCode } from "@helm/protocol";
+import { BUILDER_ROLE, DaemonSystemMethods, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, parseMeshJoinCode } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
@@ -22,14 +22,20 @@ async function pod(name: string, extra: Record<string, unknown> = {}) {
 
 const mode = (file: string) => statSync(file).mode & 0o777;
 const taskIds = async (d: TestDaemon) => ((await d.rpc("tasks.list", {})).items as { id: string }[]).map((t) => t.id);
+const roleIds = (list: { roles: { id: string }[] }) => list.roles.map((r) => r.id);
 
 describe("live mesh pairing", () => {
   test("join code pairs two running pods both ways, adopting the mesh token", async () => {
     const a = await pod("pod-a");
     const b = await pod("pod-b");
     expect(a.daemon.config.meshToken).not.toBe(b.daemon.config.meshToken);
-    expect(await a.rpc("agents.list")).toEqual({ roles: [] });
-    expect(await b.rpc("agents.list")).toEqual({ roles: [] });
+    // Each fresh pod seeded the same deterministic Main agent + catch-all rule on its own.
+    for (const d of [a, b]) {
+      const list = await d.rpc("agents.list");
+      expect(roleIds(list)).toEqual([DEFAULT_MAIN_AGENT_ID]);
+      expect(list.defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
+      expect((await d.rpc("routing.rules.list")).rules.map((r: { id: string }) => r.id)).toEqual([DEFAULT_CATCH_ALL_RULE_ID]);
+    }
 
     const { task: onA } = await a.rpc("tasks.create", { title: "Made on A before pairing" });
     const { task: onB } = await b.rpc("tasks.create", { title: "Made on B before pairing" });
@@ -72,8 +78,16 @@ describe("live mesh pairing", () => {
     expect(sync.results[b.url]).toMatchObject({ pushed: expect.any(Number) });
     expect(await taskIds(b)).toContain(later.id);
 
-    expect(await a.rpc("agents.list")).toEqual({ roles: [role] });
-    expect(await b.rpc("agents.list")).toEqual({ roles: [role] });
+    // Converged: one Main agent, one main thread, one catch-all rule — no duplicates from the independent seeds.
+    const listA = await a.rpc("agents.list");
+    expect(await b.rpc("agents.list")).toEqual(listA);
+    expect(roleIds(listA)).toEqual([DEFAULT_MAIN_AGENT_ID, role.id]);
+    expect(listA.roles).toContainEqual(role);
+    expect(listA.defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
+    for (const d of [a, b]) {
+      expect((await d.rpc("routing.rules.list")).rules.map((r: { id: string }) => r.id)).toEqual([DEFAULT_CATCH_ALL_RULE_ID]);
+      expect((await d.rpc("threads.list", { roleId: DEFAULT_MAIN_AGENT_ID })).items.filter((t: { kind: string }) => t.kind === "role_main")).toHaveLength(1);
+    }
   });
 
   test("Desktop agent deletion reaches both pods' live streams and preserves thread history", async () => {
@@ -85,7 +99,7 @@ describe("live mesh pairing", () => {
     const { thread } = await origin.call("threads.create", { roleId: role.id, title: "Existing chat" });
     const info = await origin.callSystem("mesh.join_info", {});
     await peer.callSystem("mesh.add_peer", { joinCode: info.joinCode });
-    expect(await peer.call("agents.list", {})).toEqual({ roles: [role] });
+    expect((await peer.call("agents.list", {})).roles).toContainEqual(role);
 
     const streams = await Promise.all([openStream(a.url), openStream(b.url)]);
     try {
@@ -102,7 +116,7 @@ describe("live mesh pairing", () => {
         expect(await stream.waitEvent("agent.deleted")).toEqual({ type: "agent.deleted", agentId: role.id });
       }
       for (const client of [origin, peer]) {
-        expect(await client.call("agents.list", {})).toEqual({ roles: [] });
+        expect(roleIds(await client.call("agents.list", {}))).toEqual([DEFAULT_MAIN_AGENT_ID]);
         expect((await client.call("threads.list", { roleId: role.id })).items).toEqual([
           thread, expect.objectContaining({ kind: "role_main", roleId: role.id }),
         ]);

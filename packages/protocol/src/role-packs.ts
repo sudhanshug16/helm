@@ -1,3 +1,4 @@
+import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_POLICY_RULES } from "./acp";
 import { AgentRole, AgentRoleTemplate, type ModelConfig } from "./agents";
 import { nowIso } from "./common";
 import { newId } from "./ids";
@@ -177,6 +178,40 @@ ${SHARED_OPERATING_RULES}`,
 
 export const DEFAULT_ROLE_PACKS = [ORCHESTRATOR_ROLE, BUILDER_ROLE, SUPPORT_ROLE, BIZOPS_ROLE, GROWTH_ROLE] as const;
 export type DefaultRoleSlug = "orchestrator" | "builder" | "support" | "bizops" | "growth";
+
+/** Tools the seeded Main agent starts with (policy-name globs). */
+export const MAIN_AGENT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*", "slack.*", "github.*", "browser.*"];
+
+/**
+ * The single general-purpose agent a fresh pod starts with (seeded under
+ * `DEFAULT_MAIN_AGENT_ID`). Standard policy: reads and low-risk writes flow,
+ * anything consequential goes to the Decision Inbox. ACP models also get the
+ * harness tool kinds and their approval rules.
+ */
+export function mainAgentTemplate(modelConfig: ModelConfig = DEFAULT_FLAGSHIP_MODEL): AgentRoleTemplate {
+  const acp = modelConfig.provider === "acp";
+  return AgentRoleTemplate.parse({
+    slug: "main",
+    name: "Main",
+    description: "Your default agent. Handles anything no other agent or routing rule claims.",
+    kind: "permanent",
+    defaultDomain: "hybrid",
+    systemInstructions: `You are Main, the default agent in this Helm workspace.
+
+Your job:
+- Handle whatever arrives without a more specific owner: direct messages, mentions, tasks, and questions from the owner and teammates.
+- Answer directly when you can. When the work is bigger, create or update a task and keep it moving; hand off to a more specific agent when one exists.
+- Keep replies short and concrete. Lead with the answer or the decision you need.
+
+${SHARED_OPERATING_RULES}`,
+    modelConfig,
+    allowedTools: acp ? [...MAIN_AGENT_ALLOWED_TOOLS, ...ACP_DEFAULT_ALLOWED_TOOLS.filter((t) => !MAIN_AGENT_ALLOWED_TOOLS.includes(t))] : [...MAIN_AGENT_ALLOWED_TOOLS],
+    allowedMcpServers: [],
+    policyProfile: profile("standard", {}, acp ? [...ACP_DEFAULT_POLICY_RULES] : []),
+    autoArchiveSideChats: true,
+    isDefaultPack: false,
+  });
+}
 
 /** Materialize a template into a persisted role with a fresh id and timestamps. */
 export function instantiateRole(template: AgentRoleTemplate, now: string = nowIso()): AgentRole {
