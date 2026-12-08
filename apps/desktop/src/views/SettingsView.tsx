@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  Activity, ArrowUpRight, Bot, Check, Chrome, Copy, Cpu, Download, Globe, KeyRound, Laptop, Plug, Plus, RefreshCw, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, Bot, Check, Chrome, Copy, Cpu, Download, Globe, KeyRound, Laptop, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -8,6 +8,7 @@ import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
+import { ApprovalSettings } from "./ApprovalSettings";
 import { GeneralSettings } from "./SettingsGeneral";
 import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
@@ -367,6 +368,7 @@ function RunsOverview() {
 
 export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
+  { id: "approvals", label: "Approvals", icon: ShieldCheck, description: "How agent actions get approved: open & automatic, a decision model, or you." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Local ACP harnesses, run registry, and token spend." },
@@ -378,6 +380,7 @@ export const SETTINGS_TABS = [
 function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
     case "general": return <GeneralSettings />;
+    case "approvals": return <ApprovalSettings />;
     case "pods": return <><PodsPanel /><BrowserControlPanel /></>;
     case "integrations": return <IntegrationsSettings />;
     case "harnesses": return <><HarnessesPanel /><RunsOverview /><CliPanel /></>;

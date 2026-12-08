@@ -12,6 +12,10 @@ import {
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { askAgentToFix, diagnosticsPrompt, DiagnosticsView, HEALTHY_DIAGNOSTICS_TEXT } from "../components/DiagnosticsPanel";
 import { SecretRequestsStrip } from "../views/InboxView";
+import { AgentsView } from "../views/AgentsView";
+import { BoardView } from "../views/BoardView";
+import { anyAgentWaiting, anyTaskWaiting, roleWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
+import type { DecisionRequest, Task, TaskId } from "@helm/protocol";
 import { textLabel } from "../lib/presentation";
 
 const serverState = useHelmStore.getInitialState();
@@ -283,5 +287,110 @@ describe("DiagnosticsPanel", () => {
   test("Ask agent to fix fails clearly with no agents", async () => {
     fakeTransport({});
     await expect(askAgentToFix(issues)).rejects.toThrow("no default agent");
+  });
+});
+
+describe("waiting-on-you visibility", () => {
+  const otherRoleId = newId("agent") as AgentId;
+  const modelConfig = { provider: "anthropic", model: "claude-opus-5-5" };
+  const builder = { ...role, modelConfig } as unknown as AgentRole;
+  const otherRole = { ...role, modelConfig, id: otherRoleId, name: "Reviewer", slug: "reviewer" } as unknown as AgentRole;
+  const thread = (kind: Thread["kind"], overrides: Partial<Thread> = {}): Thread => ({
+    id: newId("thread") as ThreadId, roleId, kind, title: kind === "role_main" ? "Main" : "Fix login", status: "active", autoArchiveOnTaskLand: false,
+    unreadCount: 0, createdAt: "2026-12-08T09:00:00.000Z", updatedAt: "2026-12-08T09:00:00.000Z", ...overrides,
+  });
+  const decision = (overrides: Partial<DecisionRequest> = {}): DecisionRequest => ({
+    id: newId("decision"), roleId, requesterType: "agent", requesterName: "Builder", actionTool: "github.merge", actionTarget: "helm/helm#1",
+    actionDigest: "abcdef123456", riskClass: "code_merge", summary: "Merge PR #1", previewPayload: {}, urgentBypass: false, status: "pending",
+    createdAt: "2026-12-08T10:00:00.000Z", ...overrides,
+  });
+  const task = (overrides: Partial<Task> = {}): Task => ({
+    id: newId("task") as TaskId, key: "T-1", title: "Ship the login fix", description: "", status: "working", priority: "medium", labels: [],
+    ownerRoleId: roleId, createdAt: "2026-12-08T09:00:00.000Z", updatedAt: "2026-12-08T09:00:00.000Z", ...overrides,
+  } as unknown as Task);
+
+  test("helpers count pending items per role, thread and task, and label them", () => {
+    const main = thread("role_main");
+    const side = thread("task_thread", { taskId: newId("task") as TaskId });
+    const pending = {
+      decisions: [decision({ threadId: side.id }), decision({ status: "approved_once" }), decision({ roleId: otherRoleId })],
+      secretRequests: [secretRequest({ taskId: side.taskId }), secretRequest({ status: "submitted" })],
+    };
+    expect(roleWaiting(pending, roleId)).toEqual({ approvals: 1, secrets: 1 });
+    expect(roleWaiting(pending, otherRoleId)).toEqual({ approvals: 1, secrets: 0 });
+    expect(threadWaiting(pending, side)).toEqual({ approvals: 1, secrets: 1 });
+    expect(threadWaiting(pending, main)).toEqual({ approvals: 0, secrets: 0 });
+    expect(taskWaiting(pending, { id: side.taskId!, threadId: side.id })).toEqual({ approvals: 1, secrets: 1 });
+    expect(waitingLabel({ approvals: 1, secrets: 0 })).toBe("Approval needed");
+    expect(waitingLabel({ approvals: 0, secrets: 1 })).toBe("Needs input");
+    expect(waitingLabel({ approvals: 1, secrets: 1 })).toBe("2 waiting");
+    // Clicking a waiting agent prefers the thread holding the card over its main thread.
+    expect(waitingThreadFor(pending, [main, side], roleId)?.id).toBe(side.id);
+    expect(waitingThreadFor({ decisions: [], secretRequests: [] }, [main, side], roleId)).toBeUndefined();
+    expect(anyAgentWaiting(pending)).toBe(true);
+    expect(anyAgentWaiting({ decisions: [], secretRequests: [] })).toBe(false);
+    expect(anyTaskWaiting(pending, [{ id: side.taskId! }])).toBe(true);
+    expect(anyTaskWaiting(pending, [{ id: newId("task") as TaskId }])).toBe(false);
+  });
+
+  test("AgentsView flags waiting agents and the waiting threads in the side rail", () => {
+    const main = thread("role_main");
+    const side = thread("side_chat", { title: "Deploy notes" });
+    renderState({ roles: [builder, otherRole], threads: [main, side], decisions: [decision({ threadId: main.id })], secretRequests: [secretRequest({ roleId: otherRoleId })] });
+    const html = renderToStaticMarkup(<AgentsView />);
+    expect(html).toContain("Approval needed");
+    expect(html).toContain("Needs input");
+    expect(html).toContain("border-warn/50");
+    expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(3); // two agents + the main thread row
+    expect(html).toMatch(/Main thread.*?>Approval</);
+    expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
+    expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);
+  });
+
+  test("AgentsView marks side chats / task threads holding a secret request", () => {
+    const main = thread("role_main");
+    const linked = task();
+    const side = thread("task_thread", { taskId: linked.id, title: "T-1 thread" });
+    renderState({ roles: [builder], threads: [main, side], tasks: [linked], secretRequests: [secretRequest({ taskId: linked.id })] });
+    const html = renderToStaticMarkup(<AgentsView />);
+    expect(html).toContain("Needs input");
+    expect(html).toMatch(/T-1 thread.*?>Secret</);
+  });
+
+  test("BoardView shows Approval needed / Needs input on cards and always-visible list rows", () => {
+    const approvalTask = task({ key: "T-1", title: "Merge the release" });
+    const threadId = newId("thread") as ThreadId;
+    const inputTask = task({ key: "T-2", title: "Connect Linear", threadId });
+    const idleTask = task({ key: "T-3", title: "Idle chore" });
+    renderState({
+      roles: [role], tasks: [approvalTask, inputTask, idleTask],
+      decisions: [decision({ taskId: approvalTask.id })], secretRequests: [secretRequest({ threadId })],
+    });
+    try { localStorage.removeItem("helm.board.view"); } catch { /* no storage in tests */ }
+    const board = renderToStaticMarkup(<BoardView addFocus={0} />);
+    expect(board).toContain("Approval needed");
+    expect(board).toContain("Needs input");
+    expect(board.match(/data-waiting="true"/g)).toHaveLength(2);
+    expect(board).toContain("border-warn/50");
+    expect(board).not.toContain("Approval pending");
+
+    const storage = { getItem: () => "list", setItem: () => {}, removeItem: () => {} };
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
+    try {
+      const list = renderToStaticMarkup(<BoardView addFocus={0} />);
+      expect(list).toContain("h-10"); // list rows
+      expect(list).toContain("Approval needed");
+      expect(list).toContain("Needs input");
+      // The waiting pill sits before (never inside) the lg-only chip cluster.
+      for (const row of list.match(/<button[^>]*data-waiting="true"[^]*?<\/button>/g) ?? []) {
+        const pillAt = row.search(/Approval needed|Needs input/);
+        const hiddenAt = row.indexOf("hidden shrink-0");
+        expect(pillAt).toBeGreaterThan(-1);
+        expect(hiddenAt === -1 || pillAt < hiddenAt).toBe(true);
+      }
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "localStorage", previous); else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
   });
 });

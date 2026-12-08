@@ -111,6 +111,12 @@ describe("settings navigation", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations" });
   });
 
+  test("openSettings(\"approvals\") lands on Settings → Approvals", () => {
+    useHelmStore.getState().navigate("inbox");
+    useHelmStore.getState().openSettings("approvals");
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "approvals" });
+  });
+
   test("openPods / openUpdates land on their sub-pages", () => {
     useHelmStore.getState().openPods();
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods", taskId: undefined });
@@ -137,11 +143,19 @@ describe("SettingsView", () => {
     expect(html).toContain("Connect to another pod");
   });
 
+  test("Approvals sits right after General in the rail and renders the approval form", () => {
+    expect(SETTINGS_TABS[1]).toMatchObject({ id: "approvals", label: "Approvals" });
+    const html = renderToStaticMarkup(<SettingsLayout tab="approvals" onSelect={() => {}} />);
+    expect(html).toContain("Open (Automatic)");
+    expect(html).toContain("Decision Model");
+    expect(html).toMatch(/aria-current="page"[^>]*>.*?Approvals/);
+  });
+
   test("renders every sub-page, one at a time", () => {
     const pages: Record<string, string> = {
-      general: "Appearance", pods: "Pods &amp; browser routing", integrations: "Routing rules", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Appearance", approvals: "Manual (Inbox)", pods: "Pods &amp; browser routing", integrations: "Routing rules", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
-    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "pods", "integrations", "harnesses", "secrets", "updates"]);
+    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "approvals", "pods", "integrations", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {
       const html = renderToStaticMarkup(<SettingsLayout tab={tab.id} onSelect={() => {}} />);
       expect(html).toContain(pages[tab.id]!);
