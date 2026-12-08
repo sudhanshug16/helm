@@ -23,6 +23,8 @@ const KNOWN_KEYS: Record<ConnectorKind, readonly string[]> = {
   webhook: ["secret"],
   cron: [],
   android: [],
+  board: [],
+  internal: [],
 };
 
 export function sanitizeSecretSlug(name: string): string {

@@ -1,17 +1,17 @@
 import { useEffect, useState } from "react";
 import {
-  ArrowDownToLine, Bot, Braces, Cable, Check, Chrome, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, OctagonX, Plus, RefreshCw, Slack,
+  Activity, ArrowDownToLine, Bot, Braces, Cable, Check, Chrome, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
   Smartphone, Sparkles, Terminal, Timer, Trash2, Webhook,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
   EventSource, McpServerConfig, RoutingAction, RoutingSource,
-  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent,
+  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent, type ProjectId,
 } from "@helm/protocol";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
-import { shortTime, textLabel } from "../lib/presentation";
+import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
 import { splitArgs } from "../lib/shell-args";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
@@ -20,7 +20,9 @@ type Cli = DaemonSystemOutput<"cli.list">["clis"][number];
 type MuseSummary = DaemonSystemOutput<"importer.muse_bundle">;
 type Pairing = DaemonSystemOutput<"browser.pairing">;
 
-const connectorIcons: Record<ConnectorKind, typeof Slack> = { slack: Slack, github: Github, webhook: Webhook, cron: Timer, android: Smartphone };
+const connectorIcons: Record<ConnectorKind, typeof Slack> = {
+  slack: Slack, github: Github, webhook: Webhook, cron: Timer, android: Smartphone, board: LayoutGrid, internal: Activity,
+};
 const connectorTone = (item: ConnectorConfig): Tone => !item.enabled ? "quiet" : item.status === "connected" ? "ok" : item.status === "error" ? "bad" : item.status === "connecting" ? "warn" : "quiet";
 
 function Row({ icon: Icon, title, detail, children, mono = false }: { icon: typeof Bot; title: string; detail?: string; children?: React.ReactNode; mono?: boolean }) {
@@ -270,10 +272,13 @@ function BrowserControlPanel() {
 /** Label for a routing rule's source (`"all"` → "All sources"). */
 export const routingSourceLabel = (source: RoutingSource) => source === "all" ? "All sources" : textLabel(source);
 
+/** Label for a routing rule's action. */
+export const routingActionLabel = (action: RoutingAction) => action === "create_task_and_wake" ? "Create task & wake" : textLabel(action);
+
 /** Routing sources for the editor: "All sources" first, then each event source. */
 const routingSources: RoutingSource[] = ["all", ...EventSource.options];
 
-type RuleDraft = Partial<Pick<EventRoutingRule, "name" | "source" | "matchPattern" | "targetRoleId">>;
+type RuleDraft = Partial<Pick<EventRoutingRule, "name" | "source" | "matchPattern" | "targetRoleId" | "projectId">>;
 
 /** A new rule pre-filled from a Pending event: same source, everything in its channel / repo. */
 export function ruleDraftForEvent(event: Pick<InboundEvent, "source" | "channelOrRepo">): RuleDraft {
@@ -286,21 +291,27 @@ export function ruleDraftForEvent(event: Pick<InboundEvent, "source" | "channelO
 }
 
 function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?: RuleDraft; close: () => void }) {
-  const { call, roles, defaultRoleId } = useHelmStore(useShallow((state) => ({ call: state.call, roles: state.roles, defaultRoleId: state.defaultRoleId })));
+  const { call, roles, projects, defaultRoleId } = useHelmStore(useShallow((state) => ({
+    call: state.call, roles: state.roles, projects: state.projects, defaultRoleId: state.defaultRoleId,
+  })));
+  const initial = rule ?? draft;
+  const [source, setSource] = useState<RoutingSource>(initial?.source ?? "all");
   const [enabled, setEnabled] = useState(rule?.enabled ?? true);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const action = useAction();
-  const initial = rule ?? draft;
+  const projectList = activeProjects(projects);
   return <Modal title={rule ? "Edit routing rule" : "New routing rule"} description="Deterministic routes run before any model sees the event." onClose={close}>
     <form className="flex flex-col gap-4" onSubmit={(event) => {
       event.preventDefault();
       const data = new FormData(event.currentTarget);
       const role = roles.find((item) => item.id === data.get("role"));
       if (!role) return;
+      const projectRaw = String(data.get("projectId") ?? "").trim();
       void action.run(async () => {
         const result = await call("routing.rules.upsert", { rule: {
           id: rule?.id, name: String(data.get("name")).trim(), source: RoutingSource.parse(data.get("source")),
           matchPattern: String(data.get("pattern")).trim(), targetRoleId: role.id, action: RoutingAction.parse(data.get("action")),
+          ...(projectRaw ? { projectId: projectRaw as ProjectId } : {}),
           priority: Number(data.get("priority")), enabled,
         } });
         useHelmStore.setState((state) => ({ rules: upsert(state.rules, result.rule) }));
@@ -309,13 +320,20 @@ function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?
     }}>
       <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={initial?.name} placeholder="Support escalations" /></label>
       <div className="grid grid-cols-2 gap-3">
-        <label className="label">Source<select className="field" name="source" defaultValue={initial?.source ?? "all"}>
+        <label className="label">Source<select className="field" name="source" value={source} onChange={(e) => setSource(RoutingSource.parse(e.target.value))}>
           {routingSources.map((item) => <option key={item} value={item}>{routingSourceLabel(item)}</option>)}</select></label>
-        <label className="label">Match glob<input className="field font-mono text-sm" name="pattern" required defaultValue={initial?.matchPattern ?? "**"} placeholder="#support:**" /></label>
-        <label className="label">Action<select className="field" name="action" defaultValue={rule?.action}>{RoutingAction.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}</select></label>
+        <label className="label">Match glob<input className="field font-mono text-sm" name="pattern" required defaultValue={initial?.matchPattern ?? "**"} placeholder={source === "board" ? "global:**" : source === "internal" ? "run.failed:**" : "#support:**"} /></label>
+        <label className="label">Action<select className="field" name="action" defaultValue={rule?.action}>{RoutingAction.options.map((item) => <option key={item} value={item}>{routingActionLabel(item)}</option>)}</select></label>
         <label className="label">Target role<select className="field" name="role" defaultValue={initial?.targetRoleId ?? defaultRoleId}>{roles.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
+        <label className="label">Project (optional)<select className="field" name="projectId" defaultValue={initial?.projectId ?? ""}>
+          <option value="">None (Global)</option>
+          {projectList.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select></label>
         <label className="label">Priority<input className="field tnum" name="priority" type="number" step={1} defaultValue={rule?.priority ?? 0} /></label>
       </div>
+      {source === "all" && <p className="-mt-2 text-2xs text-fg-3">Matches external &amp; Board events. Internal lifecycle events require an explicit Internal rule to prevent wake loops.</p>}
+      {source === "board" && <p className="-mt-2 text-2xs text-fg-3">Matches <span className="font-mono">&lt;project-slug-or-global&gt;:&lt;task-title&gt;</span> (e.g. <span className="font-mono">ops:**</span> or <span className="font-mono">**</span>).</p>}
+      {source === "internal" && <p className="-mt-2 text-2xs text-fg-3">Matches <span className="font-mono">run.failed:**</span>, <span className="font-mono">task.overdue:**</span>, <span className="font-mono">task.status.*:**</span>, or <span className="font-mono">pod.offline:**</span>.</p>}
       <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
       <div className="flex items-center justify-end gap-2 border-t border-line pt-4">
         {rule && (confirmDelete
@@ -393,9 +411,9 @@ export { BrowserControlPanel, SecretsPanel };
 
 /** Settings → Integrations: connectors · routing · pending events · MCP servers · boundary learner. */
 export function IntegrationsSettings() {
-  const { callSystem, notify, connectors, rules, roles, events, mcpServers } = useHelmStore(useShallow((state) => ({
+  const { callSystem, notify, connectors, rules, roles, projects, events, mcpServers } = useHelmStore(useShallow((state) => ({
     callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
-    events: state.events, mcpServers: state.mcpServers,
+    projects: state.projects, events: state.events, mcpServers: state.mcpServers,
   })));
   const [serversLoaded, setServersLoaded] = useState(false);
   const servers = serversLoaded || mcpServers.length ? mcpServers : undefined;
@@ -431,11 +449,13 @@ export function IntegrationsSettings() {
           Slack, GitHub, webhooks, cron, and Android events flow through routing rules.</EmptyState>}
       </Panel>
       <Panel title="Routing rules" icon={GitFork} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditRule({ draft: {} })} disabled={!roles.length}><Plus size={12} /> New rule</button>}>
-        {rules.length ? [...rules].sort((a, b) => b.priority - a.priority).map((rule) =>
-          <Row key={rule.id} icon={GitFork} title={rule.name} mono
-            detail={`${routingSourceLabel(rule.source)} · ${rule.matchPattern} → ${textLabel(rule.action).toLowerCase()} ${roles.find((role) => role.id === rule.targetRoleId)?.name ?? ""}`}>
+        {rules.length ? [...rules].sort((a, b) => b.priority - a.priority).map((rule) => {
+          const project = projectById(projects, rule.projectId);
+          return <Row key={rule.id} icon={GitFork} title={rule.name} mono
+            detail={`${routingSourceLabel(rule.source)} · ${rule.matchPattern} → ${routingActionLabel(rule.action).toLowerCase()} ${roles.find((role) => role.id === rule.targetRoleId)?.name ?? ""}${project ? ` · in ${project.name}` : ""}`}>
             <span className="text-2xs text-fg-3 tnum">P{rule.priority}</span>{!rule.enabled && <Pill>Off</Pill>}
-            <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditRule(rule)}>Edit</button></Row>)
+            <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditRule(rule)}>Edit</button></Row>;
+        })
           : <EmptyState compact icon={GitFork} title="No routing rules">Events stay Pending until a routing rule matches. Add a catch-all rule or route specific channels and repos to an agent.</EmptyState>}
       </Panel>
     </div>

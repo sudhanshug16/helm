@@ -103,8 +103,52 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       return { message };
     },
   };
+  const emit = (event: HelmStreamEvent) => {
+    for (const ws of sockets) ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event }));
+  };
   const systemHandlers: Partial<Record<DaemonSystemMethod, (params: never) => unknown>> = {
     "mcp.servers.list": () => ({ servers: [] }),
+    "board.dispatch": (input: { taskId: Task["id"]; body?: string }) => {
+      const task = tasks.find((item) => item.id === input.taskId);
+      if (!task) throw new Error("task not found");
+      const role = roles.find((item) => item.slug === "orchestrator") ?? roles[0];
+      const now = nowIso();
+      if (role) {
+        task.ownerRoleId = role.id;
+        task.status = "working";
+        task.updatedAt = now;
+        const thread: Thread = {
+          id: newId("thread"), roleId: role.id, taskId: task.id, kind: "task_thread", title: task.title,
+          status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now, updatedAt: now,
+        };
+        threads.push(thread);
+        const message: ThreadMessage = {
+          id: newId("message"), threadId: thread.id, authorType: "owner", authorId: "owner", authorName: "Owner",
+          content: input.body ?? task.title, attachments: [], toolCalls: [], createdAt: now,
+        };
+        messages.push(message);
+        emit({ type: "thread.created", thread });
+        emit({ type: "message.created", message });
+        return {
+          task,
+          event: {
+            id: newId("event"), dedupeKey: `board:${task.id}`, source: "board", connectorId: "conn_00000000000000000000000006",
+            actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "routed",
+          },
+          matchedRuleId: newId("rule"),
+          action: "wake_role",
+          threadId: thread.id,
+          runId: newId("run"),
+        };
+      }
+      return {
+        task,
+        event: {
+          id: newId("event"), dedupeKey: `board:${task.id}`, source: "board", connectorId: "conn_00000000000000000000000006",
+          actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "pending",
+        },
+      };
+    },
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -170,9 +214,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       for (const ws of sockets) ws.close();
     },
     setSyncStatus(value: DaemonSystemOutput<"mesh.sync_status">) { syncStatus = value; },
-    emit(event: HelmStreamEvent) {
-      for (const ws of sockets) ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event }));
-    },
+    emit,
     stop() { server.stop(true); },
   };
 }

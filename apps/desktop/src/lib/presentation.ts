@@ -4,8 +4,8 @@ import {
 } from "@helm/protocol";
 
 export const taskStatuses: Record<TaskStatus, string> = {
-  backlog: "Backlog", working: "Working", needs_decision: "Needs decision", parked: "Parked",
-  ready: "Ready", shipped: "Shipped", archived: "Archived",
+  backlog: "Backlog", working: "Working", needs_decision: "Needs decision", blocked: "Blocked",
+  in_review: "In review", parked: "Parked", ready: "Ready", shipped: "Shipped", archived: "Archived",
 };
 export const domains: Record<TaskDomain, string> = { hybrid: "All", engineering: "Engineering", ops: "Ops" };
 export const domainTags: Record<TaskDomain, string> = { hybrid: "Hybrid", engineering: "Eng", ops: "Ops" };

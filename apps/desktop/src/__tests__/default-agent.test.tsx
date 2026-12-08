@@ -80,22 +80,35 @@ describe("Quick Add picks the default agent", () => {
     expect(defaultRoleOf({ roles: [], defaultRoleId: undefined })).toBeUndefined();
   });
 
-  test("a dispatched Quick Add task is owned by, and dispatched to, the default agent", async () => {
+  test("a dispatched Quick Add task routes through board.dispatch (and falls back on older pods)", async () => {
     useHelmStore.setState({ roles: [orchestrator, main, builder], defaultRoleId: builder.id });
-    const task: Task = {
-      id: newId("task"), key: "T-1", title: "Ship it", description: "", status: "working", domain: "hybrid", priority: "normal",
-      assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: nowIso(), updatedAt: nowIso(), ownerRoleId: builder.id,
+    const created: Task = {
+      id: newId("task"), key: "T-1", title: "Ship it", description: "", status: "backlog", domain: "hybrid", priority: "normal",
+      assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: nowIso(), updatedAt: nowIso(),
     };
+    const routedTask: Task = { ...created, status: "working", ownerRoleId: builder.id };
     const threadId = newId("thread");
     const calls = fakeTransport({
-      "tasks.create": () => ({ task }),
-      "threads.create": (p: { roleId: string }) => ({ thread: { id: threadId, roleId: p.roleId, taskId: task.id, title: task.title, kind: "task_thread", status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } }),
-      "threads.send": () => ({ message: { id: newId("message"), threadId, authorType: "owner", authorId: "owner", authorName: "", content: task.title, attachments: [], toolCalls: [], createdAt: nowIso() } }),
+      "tasks.create": () => ({ task: created }),
+      "board.dispatch": () => ({
+        task: routedTask,
+        event: {
+          id: newId("event"), dedupeKey: "board:1", source: "board", connectorId: "conn_00000000000000000000000006",
+          actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: "Ship it", payload: {}, receivedAt: nowIso(), status: "routed",
+        },
+        matchedRuleId: newId("rule"),
+        action: "wake_role",
+        threadId,
+        runId: newId("run"),
+      }),
+      "threads.list": () => ({ items: [] }),
     });
-    await useHelmStore.getState().quickAdd("Ship it");
-    expect(calls.map((c) => c.method)).toEqual(["tasks.create", "threads.create", "threads.send"]);
-    expect(calls[0]!.params).toMatchObject({ ownerRoleId: builder.id, status: "working" });
-    expect(calls[1]!.params).toMatchObject({ roleId: builder.id });
+    const result = await useHelmStore.getState().quickAdd("Ship it");
+    expect(calls.slice(0, 2).map((c) => c.method)).toEqual(["tasks.create", "board.dispatch"]);
+    expect(calls[0]!.params).toMatchObject({ status: "backlog" });
+    expect(calls[1]!.params).toMatchObject({ taskId: created.id, body: "Ship it" });
+    expect(result.ownerRoleId).toBe(builder.id);
+    expect(result.status).toBe("working");
   });
 });
 

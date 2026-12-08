@@ -8,6 +8,8 @@ const ring: Record<TaskStatus, { color: string; fill: number; dashed?: boolean; 
   backlog: { color: "var(--c-fg-3)", fill: 0, dashed: true },
   working: { color: "var(--c-info)", fill: 0.5 },
   needs_decision: { color: "var(--c-warn)", fill: 0.75 },
+  blocked: { color: "var(--c-bad)", fill: 0, solid: "pause" },
+  in_review: { color: "var(--c-info)", fill: 0.75 },
   parked: { color: "var(--c-fg-3)", fill: 0, solid: "pause" },
   ready: { color: "var(--c-ok)", fill: 1 },
   shipped: { color: "var(--c-fg-2)", fill: 1, solid: "check" },

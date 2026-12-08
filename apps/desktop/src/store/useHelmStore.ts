@@ -16,7 +16,7 @@ import {
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
 
-export const activeStatuses = ["backlog", "working", "needs_decision", "parked", "ready"] as const satisfies readonly TaskStatus[];
+export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
 export type Section = "board" | "inbox" | "agents" | "memory" | "settings";
 /** Settings sub-pages (left rail of the Settings view). */
@@ -809,23 +809,57 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     quickAdd: async (title, opts = {}) => {
       const dispatch = opts.dispatch ?? true;
       const state = get();
-      const role = defaultRoleOf(state);
       const projectId = opts.projectId === undefined ? state.activeProjectId : opts.projectId;
-      const { task } = await state.call("tasks.create", {
-        title, domain: "hybrid", ownerRoleId: role?.id, status: dispatch ? "working" : "backlog", ...(projectId && { projectId }),
-      });
-      accept({ type: "task.created", task });
       if (!dispatch) {
+        const role = defaultRoleOf(state);
+        const { task } = await state.call("tasks.create", {
+          title, domain: "hybrid", ownerRoleId: role?.id, status: "backlog", ...(projectId && { projectId }),
+        });
+        accept({ type: "task.created", task });
         get().notify(`${task.key} added to Backlog`);
         return task;
       }
+      // Route Board dispatches through the unified EventBus (`board.dispatch`) so routing rules decide the agent,
+      // falling back cleanly to direct dispatch if the connected pod is on an older daemon without `board.dispatch`.
+      const { task } = await state.call("tasks.create", {
+        title, domain: "hybrid", status: "backlog", ...(projectId && { projectId }),
+      });
+      accept({ type: "task.created", task });
       try {
-        await get().sendTaskMessage(task, task.title);
-        get().notify(`${task.key} created and dispatched`);
+        const routed = await state.callSystem("board.dispatch", { taskId: task.id, body: task.title });
+        accept({ type: "task.updated", task: routed.task, changed: ["status", "ownerRoleId", "projectId"] });
+        if (routed.threadId) {
+          void state.call("threads.list", { taskId: task.id, limit: 10 }).then(({ items }) => {
+            if (items.length) set((s) => ({ threads: items.reduce(upsert, s.threads) }));
+          }).catch(() => {});
+        }
+        if (routed.action === "ignore" || !routed.matchedRuleId) {
+          get().notify(`${routed.task.key} parked in Backlog`);
+        } else {
+          get().notify(`${routed.task.key} created and dispatched`);
+        }
+        return routed.task;
       } catch (error) {
-        get().notify(`${task.key} created. Dispatch failed: ${errorText(error)}`);
+        const msg = errorText(error);
+        const unsupported = /method_not_found|unknown method|not found/i.test(msg);
+        if (!unsupported) {
+          get().notify(`${task.key} created. Dispatch failed: ${msg}`);
+          return task;
+        }
+        const role = defaultRoleOf(get());
+        try {
+          const updated = role
+            ? (await state.call("tasks.update", { id: task.id, patch: { ownerRoleId: role.id, status: "working" } })).task
+            : task;
+          accept({ type: "task.updated", task: updated, changed: ["status", "ownerRoleId"] });
+          await get().sendTaskMessage(updated, updated.title);
+          get().notify(`${updated.key} created and dispatched`);
+          return updated;
+        } catch (fallbackError) {
+          get().notify(`${task.key} created. Dispatch failed: ${errorText(fallbackError)}`);
+          return task;
+        }
       }
-      return task;
     },
     sendTaskMessage: async (task, content) => {
       const state = get();
