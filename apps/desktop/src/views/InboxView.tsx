@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Check, CheckCheck, Inbox, KeyRound, Link2, MessageCircleQuestion, MoonStar, ShieldCheck, Sparkles, X } from "lucide-react";
-import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId, type ProjectId, type Task } from "@helm/protocol";
+import { isQuietTime, QuietTimeConfig, type BoundaryProposal, type DecisionRequest, type MessageId, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { DecisionCard, RiskPill } from "../components/DecisionCard";
 import { SecretRequestCard } from "../components/SecretRequestCard";
 import { cx, EmptyState, Kbd, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
 import { ProjectBadge, ProjectPicker } from "../components/ProjectPicker";
-import { age, dateTime, decisionProjectId, isEditing, matchesDecisionProject, matchesProject, projectById, shortTime, textLabel } from "../lib/presentation";
-import { activeStatuses, upsert, useHelmStore } from "../store/useHelmStore";
+import { tasksNeedingYou } from "../lib/attention";
+import { age, dateTime, decisionProjectId, isEditing, matchesDecisionProject, projectById, shortTime, textLabel } from "../lib/presentation";
+import { upsert, useHelmStore } from "../store/useHelmStore";
 import { approvalModeBadge, useApprovalConfig } from "./ApprovalSettings";
 
 export function EvidenceLink({ id }: { id: MessageId }) {
@@ -193,17 +194,7 @@ function QueueItem({ decision, active, onSelect }: { decision: DecisionRequest; 
   </button>;
 }
 
-/**
- * Board tasks waiting on a human, not a tool approval: product questions (`needs_decision`) and UX PRs ready for
- * review. Active tasks in the current project lens, newest activity first.
- */
-export function tasksNeedingYou(tasks: readonly Task[], activeProjectId: ProjectId | null): Task[] {
-  const active = new Set<string>(activeStatuses);
-  return tasks
-    .filter((task) => active.has(task.status) && matchesProject(task.projectId, activeProjectId)
-      && (task.status === "needs_decision" || (task.status === "ready" && !!task.pr?.hasUxChanges)))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-}
+export { tasksNeedingYou };
 
 function NeedsYouBadge({ task }: { task: Task }) {
   return task.status === "needs_decision" ? <Pill tone="warn">Needs your answer</Pill>

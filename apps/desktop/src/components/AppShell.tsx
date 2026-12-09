@@ -11,7 +11,7 @@ import { canUpdateClient } from "../lib/desktop-updates";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
-import { anyAgentWaiting, anyTaskWaiting } from "../lib/attention";
+import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
 import { currentTab, focusAddressBar } from "../lib/browser";
 import { errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
@@ -202,9 +202,9 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
-    // Inbox badge: decisions waiting on the owner, boundary rules waiting for review, and secure-input cards.
+    // Inbox badge: pending decisions, boundary proposals, secure-input requests, and tasks awaiting your answer.
     count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length
-      + state.secretRequests.filter((request) => request.status === "pending").length,
+      + state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, state.activeProjectId).length,
     // Static amber dots on Agents / Board when something there waits on an approval or secure input.
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),

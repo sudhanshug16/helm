@@ -1,4 +1,5 @@
-import type { AgentRole, DecisionRequest, SecretRequest, Task, Thread } from "@helm/protocol";
+import type { AgentRole, DecisionRequest, ProjectId, SecretRequest, Task, Thread } from "@helm/protocol";
+import { matchesProject } from "./presentation";
 
 /** What a role / thread / task is waiting on from the owner. */
 export interface Waiting {
@@ -70,4 +71,15 @@ export function anyTaskWaiting({ decisions, secretRequests }: Pending, tasks: re
   const pending = [...decisions, ...secretRequests].filter((item) => item.status === "pending" && (item.taskId || item.threadId));
   if (!pending.length) return false;
   return tasks.some((task) => pending.some((item) => item.taskId === task.id || (!!task.threadId && item.threadId === task.threadId)));
+}
+
+/**
+ * Board tasks waiting on a human, not a tool approval: product questions (`needs_decision`) and UX PRs ready for
+ * review. Scoped to the active project lens, newest activity first.
+ */
+export function tasksNeedingYou(tasks: readonly Task[], activeProjectId: ProjectId | null): Task[] {
+  return tasks
+    .filter((task) => matchesProject(task.projectId, activeProjectId)
+      && (task.status === "needs_decision" || (task.status === "ready" && !!task.pr?.hasUxChanges)))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
