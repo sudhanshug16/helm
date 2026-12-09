@@ -302,13 +302,20 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      # Compiles helmd for this target as src-tauri/binaries/helmd-<triple>[.exe]; the installers ship
+      # it beside the app (bundle.externalBin) so Desktop can start a local pod with zero setup.
+      - name: Bundle helmd sidecar
+        env:
+          HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bun run --cwd apps/desktop prepare:sidecar -- --target "${{ matrix.target }}"
+
       # MSI needs a numeric version; other bundles use the full release version. Bundlers download
       # helper tools (AppRun, linuxdeploy, WiX, NSIS), so retry transient failures; the Rust
       # build is incremental, so a retry only redoes bundling.
       - name: Build installers
         working-directory: apps/desktop
         run: |
-          config="{\"version\":\"$VERSION\",\"bundle\":{\"windows\":{\"wix\":{\"version\":\"$NUMERIC_VERSION\"}}}}"
+          config="{\"version\":\"$VERSION\",\"bundle\":{\"externalBin\":[\"binaries/helmd\"],\"windows\":{\"wix\":{\"version\":\"$NUMERIC_VERSION\"}}}}"
           for attempt in 1 2 3; do
             if bun x tauri build --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --config "$config"; then
               exit 0

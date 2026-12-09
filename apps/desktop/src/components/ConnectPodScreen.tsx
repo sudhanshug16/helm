@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, Copy, Gauge, Globe, KeyRound, Laptop, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { ArrowRight, Check, Copy, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
 import { hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
@@ -104,11 +105,18 @@ export function PairedPods() {
 
 /** Shown whenever no pod is connected: calm, centered, and one click from live. */
 export function ConnectPodScreen() {
-  const { origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, findingPod, connect, retryNow, updatePodConfig } = useHelmStore(useShallow((state) => ({
+  const {
+    origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, findingPod, connect, retryNow, updatePodConfig,
+    localPod, startingLocalPod, startLocalPod, refreshLocalPodStatus,
+  } = useHelmStore(useShallow((state) => ({
     origin: state.origin, mode: state.mode, probing: state.probing, issue: state.issue, issueCode: state.issueCode,
     nextRetryAt: state.nextRetryAt, hasToken: state.hasToken, findingPod: state.findingPod, connect: state.connect, retryNow: state.retryNow,
-    updatePodConfig: state.updatePodConfig,
+    updatePodConfig: state.updatePodConfig, localPod: state.localPod, startingLocalPod: state.startingLocalPod,
+    startLocalPod: state.startLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus,
   })));
+  // Helm Desktop ships helmd: one click runs it here. Until the first status arrives, assume the bundle has it.
+  const canStartLocal = localPod ? localPod.bundled : isTauri();
+  useEffect(() => { void refreshLocalPodStatus().catch(() => {}); }, [refreshLocalPodStatus]);
   const [url, setUrl] = useState(origin);
   const [token, setToken] = useState("");
   const [showToken, setShowToken] = useState(false);
@@ -120,7 +128,9 @@ export function ConnectPodScreen() {
   useEffect(() => { if (needsToken) setShowToken(true); }, [needsToken]);
 
   const host = (() => { try { return new URL(origin).host; } catch { return origin; } })();
-  const status = findingPod
+  const status = startingLocalPod
+    ? { icon: <Spinner size={13} />, text: "Starting Helm on this computer…" }
+    : findingPod
     ? { icon: <Spinner size={13} />, text: "Finding the fastest pod…" }
     : probing
     ? { icon: <Spinner size={13} />, text: <>Looking for a pod at <span className="font-mono text-fg-2">{host}</span>…</> }
@@ -149,17 +159,32 @@ export function ConnectPodScreen() {
         <img src={logo} alt="Helm" width={72} height={72} draggable={false}
           className="relative size-[72px] rounded-[18px] shadow-[0_0_0_1px_rgb(255_255_255/0.08),0_18px_40px_-10px_rgb(0_0_0/0.8)]" />
       </div>
-      <h1 className="text-[22px] leading-7 font-semibold tracking-[-0.02em] text-fg">Connect to your Helm pod</h1>
-      <p className="mt-1.5 text-center text-sm text-fg-3">Helm runs on <span className="font-mono text-fg-2">helmd</span>, a local-first daemon on this machine or anywhere on your tailnet.</p>
+      <h1 className="text-[22px] leading-7 font-semibold tracking-[-0.02em] text-fg">{canStartLocal ? "Start Helm" : "Connect to your Helm pod"}</h1>
+      <p className="mt-1.5 text-center text-sm text-fg-3">{canStartLocal
+        ? "Helm runs right here on this computer. Remote pods are optional and sync in the background once paired."
+        : <>Helm runs on <span className="font-mono text-fg-2">helmd</span>, a local-first daemon on this machine or anywhere on your tailnet.</>}</p>
 
       <div className="mt-7 w-full card p-4 shadow-pop">
         <div role="status" aria-live="polite" className={cx("mb-4 flex min-h-8 items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm",
           needsToken ? "bg-warn-soft text-fg-2" : "bg-field text-fg-3")}>
           <span className="grid w-4 shrink-0 place-items-center">{status.icon}</span>
           <span className="min-w-0 flex-1">{status.text}</span>
-          {!probing && mode === "offline" && !needsToken && <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={retryNow}>
+          {!probing && !startingLocalPod && mode === "offline" && !needsToken && <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={retryNow}>
             <RotateCw size={12} /> Retry</button>}
         </div>
+        {canStartLocal && <section aria-label="This computer" className="mb-4 flex flex-col gap-2">
+          <button type="button" className="btn btn-primary btn-lg w-full" disabled={startingLocalPod} onClick={() => void startLocalPod()}>
+            {startingLocalPod ? <Spinner size={14} className="text-primary-ink" /> : <Play size={14} />}
+            {startingLocalPod ? "Starting…" : "Start on this computer"}
+          </button>
+          {localPod?.error && !startingLocalPod && !localPod.running && <p role="alert" className="line-clamp-3 text-xs text-bad selectable"
+            title={localPod.error}>{localPod.error}</p>}
+          <div className="mt-2 flex items-center gap-2">
+            <span className="h-px flex-1 bg-line" />
+            <p className="text-2xs text-fg-3">Or connect to a remote pod (optional)</p>
+            <span className="h-px flex-1 bg-line" />
+          </div>
+        </section>}
         <PairedPods />
         <form className="flex flex-col gap-3" onSubmit={(event) => {
           event.preventDefault();
@@ -184,18 +209,18 @@ export function ConnectPodScreen() {
           </label> : <button type="button" onClick={() => setShowToken(true)}
             className="-mt-1 self-start text-xs text-fg-3 underline decoration-line-2 underline-offset-2 hover:text-fg-2">Remote pod? Add a pairing token</button>}
           {error && <p role="alert" className="text-xs text-bad">{error}</p>}
-          <button className="btn btn-primary btn-lg mt-1 w-full" disabled={probing && url === origin && !token}>
-            {probing ? <Spinner size={14} className="text-primary-ink" /> : null}
+          <button className={cx("btn btn-lg mt-1 w-full", !canStartLocal && "btn-primary")} disabled={probing && url === origin && !token}>
+            {probing ? <Spinner size={14} className={canStartLocal ? undefined : "text-primary-ink"} /> : null}
             {probing ? "Connecting" : "Connect"} {!probing && <ArrowRight size={14} />}
           </button>
         </form>
       </div>
 
-      <div className="mt-6 w-full">
+      {!canStartLocal && <div className="mt-6 w-full">
         <p className="section-title mb-2 px-0.5">Start a pod locally</p>
         <div className="flex flex-col gap-1.5">{snippets.map((item) => <CopySnippet key={item.command} {...item} />)}</div>
         <p className="mt-3 px-0.5 text-xs text-fg-3">Helm connects automatically once <span className="font-mono">127.0.0.1:4242</span> answers. For a remote pod, paste its <span className="font-mono">helm-mesh:</span> join code or its <span className="font-mono">100.x</span> Tailscale address.</p>
-      </div>
+      </div>}
     </main>
   </div>;
 }

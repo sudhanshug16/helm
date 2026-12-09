@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
+    "prepare:sidecar": "bun scripts/prepare-sidecar.ts",
     "test": "bun test"
   },
   "dependencies": {

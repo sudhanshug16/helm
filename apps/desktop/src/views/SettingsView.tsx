@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import {
-  Activity, ArrowUpRight, Bot, Check, Chrome, Copy, Cpu, Download, Globe, KeyRound, Laptop, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, Bot, Check, Chrome, Copy, Cpu, Download, Globe, KeyRound, Laptop, Play, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
-import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
+import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
+import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { ApprovalSettings } from "./ApprovalSettings";
 import { GeneralSettings } from "./SettingsGeneral";
@@ -264,6 +266,61 @@ export function PodsPanel() {
   </Panel>;
 }
 
+export function localEngineState(pod: LocalPodStatus | null): { label: string; tone: Tone } {
+  if (pod?.running) return pod.managed ? { label: "Running · managed by Helm", tone: "ok" } : { label: "Running externally", tone: "info" };
+  return { label: "Stopped", tone: "quiet" };
+}
+
+/** Presentational Local engine card (exported for tests). */
+export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, onStop, onAutoStart }: {
+  pod: LocalPodStatus | null; starting: boolean; stopping: boolean; autoStart: boolean;
+  onStart: () => void; onStop: () => void; onAutoStart: (enabled: boolean) => void;
+}) {
+  const state = localEngineState(pod);
+  const canStart = !pod || pod.bundled;
+  return <Panel title="Local engine (this computer)" icon={Laptop} actions={<Pill tone={state.tone}>{starting ? "Starting…" : state.label}</Pill>}>
+    <div className="flex flex-col gap-4 p-4">
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-sm text-fg-2">Helm runs <span className="font-mono">helmd</span> right here at <span className="font-mono text-fg-3">{hostOf(pod?.url ?? "http://127.0.0.1:4242")}</span> for instant, local-first work. Paired remote pods stay optional and sync in the background.</p>
+          {pod?.running && !pod.managed && <p className="mt-1 text-xs text-fg-3">Another helmd is already serving this computer, so Helm uses it and leaves it running.</p>}
+          {pod && !pod.bundled && <p className="mt-1 text-xs text-fg-3">No bundled helmd was found. Install Helm Desktop from a release, or run <span className="font-mono">helmd</span> yourself.</p>}
+          {pod?.error && !pod.running && pod.bundled && <p role="alert" className="mt-1 line-clamp-3 text-xs text-bad selectable" title={pod.error}>{pod.error}</p>}
+        </div>
+        {pod?.running && pod.managed
+          ? <button className="btn h-7 shrink-0 px-2.5 text-xs" disabled={stopping} onClick={onStop}>
+              {stopping ? <Spinner size={12} /> : <Square size={9} fill="currentColor" />} Stop</button>
+          : !pod?.running && <button className="btn btn-primary h-7 shrink-0 px-2.5 text-xs" disabled={starting || !canStart} onClick={onStart}>
+              {starting ? <Spinner size={12} /> : <Play size={11} />} Start</button>}
+      </div>
+      <Toggle checked={autoStart} onChange={onAutoStart} name="localPodAutoStart" label="Start automatically when Helm opens"
+        description="In auto mode (or when this computer's pod is pinned) Helm starts its local engine at launch. A remote pinned pod is never overridden." />
+    </div>
+  </Panel>;
+}
+
+/** Settings → Pods & Mesh: the helmd Helm Desktop manages on this computer. */
+export function LocalEnginePanel() {
+  const { localPod, startingLocalPod, localPodAutoStart, startLocalPod, stopLocalPod, refreshLocalPodStatus, setLocalPodAutoStart, notify } = useHelmStore(useShallow((state) => ({
+    localPod: state.localPod, startingLocalPod: state.startingLocalPod, localPodAutoStart: state.localPodAutoStart, startLocalPod: state.startLocalPod,
+    stopLocalPod: state.stopLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus, setLocalPodAutoStart: state.setLocalPodAutoStart, notify: state.notify,
+  })));
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    const refresh = () => void refreshLocalPodStatus().catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 10_000);
+    return () => clearInterval(timer);
+  }, [refreshLocalPodStatus]);
+  if (!localPod && !isTauri()) return null;
+  return <LocalEngineCard pod={localPod} starting={startingLocalPod} stopping={stopping} autoStart={localPodAutoStart}
+    onStart={() => void startLocalPod()} onAutoStart={setLocalPodAutoStart}
+    onStop={() => {
+      setStopping(true);
+      void stopLocalPod().catch((error) => notify(errorText(error))).finally(() => setStopping(false));
+    }} />;
+}
+
 const finishedTone: Partial<Record<AgentRun["status"], Tone>> = { completed: "ok", failed: "bad", cancelled: "quiet" };
 
 function RecentRunRow({ run, role, task, pod, openThread }: {
@@ -381,7 +438,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
     case "general": return <GeneralSettings />;
     case "approvals": return <ApprovalSettings />;
-    case "pods": return <><PodsPanel /><BrowserControlPanel /></>;
+    case "pods": return <><LocalEnginePanel /><PodsPanel /><BrowserControlPanel /></>;
     case "integrations": return <IntegrationsSettings />;
     case "harnesses": return <><HarnessesPanel /><RunsOverview /><CliPanel /></>;
     case "secrets": return <><SecretsPanel /><ImportersPanel /></>;

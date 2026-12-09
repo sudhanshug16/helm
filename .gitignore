@@ -26,6 +26,8 @@ logs/
 !.env.example
 
 # mobile / desktop toolchains
+# helmd sidecar compiled by `bun run --cwd apps/desktop prepare:sidecar`
+apps/desktop/src-tauri/binaries/
 .expo/
 .expo-shared/
 ios/Pods/

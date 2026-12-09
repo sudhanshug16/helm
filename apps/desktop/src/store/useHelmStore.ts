@@ -14,6 +14,7 @@ import {
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
 import { buildBrowserStreamUrl } from "../lib/browser";
+import { LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, tauriLocalPod, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
 import { waitingThreadFor } from "../lib/attention";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
@@ -141,6 +142,20 @@ interface HelmStore extends Snapshot {
   podProbes: Record<string, PodProbe>;
   /** Probing every known pod to pick one. */
   findingPod: boolean;
+  /** Local engine (the helmd Desktop bundles) on this computer; null until first checked or outside Tauri. */
+  localPod: LocalPodStatus | null;
+  /** Waiting for the local engine to boot. */
+  startingLocalPod: boolean;
+  /** Start the local engine when Helm opens (auto mode or a loopback pod; persisted, default on). */
+  localPodAutoStart: boolean;
+  /** Tauri bridge for the local engine (injectable for tests). */
+  localPodRuntime: LocalPodRuntime;
+  refreshLocalPodStatus(): Promise<LocalPodStatus | null>;
+  /** Start (or reuse) helmd on this computer and connect to it once it answers. */
+  startLocalPod(): Promise<LocalPodStatus | null>;
+  /** Stop the helmd this app started (an external helmd keeps running). */
+  stopLocalPod(): Promise<LocalPodStatus | null>;
+  setLocalPodAutoStart(enabled: boolean): void;
   /** idle: never tried / disconnected · connecting: first attempt · offline: retrying in the background · live: connected. */
   mode: ConnectionMode;
   probing: boolean;
@@ -533,6 +548,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   return {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
+    localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: tauriLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
     agentDrawerOpen: false,
@@ -646,6 +662,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const config = await loadPodConfig();
       if (epoch !== begin) return;
       set({ podConfig: config, podMode: config.mode });
+      // Local engine first, so a fresh install (or auto mode next to a remote pod) finds 127.0.0.1:4242 on the first probe.
+      // A pod pinned to a remote URL stays pinned: nothing local starts.
+      const { localPodRuntime, localPodAutoStart, origin } = get();
+      const target = config.mode === "pinned" ? config.pinnedUrl ?? origin : origin;
+      if (localPodRuntime.available() && localPodAutoStart && (config.mode === "auto" || isLoopbackUrl(target))) {
+        set({ startingLocalPod: true });
+        try {
+          const localPod = await localPodRuntime.ensure();
+          if (epoch === begin) set({ localPod });
+        } catch { /* fall through to the usual probe */ } finally {
+          set({ startingLocalPod: false });
+        }
+        if (epoch !== begin) return;
+      }
       if (config.mode === "pinned" && config.pinnedUrl) {
         get().connect(config.pinnedUrl);
         return;
@@ -673,6 +703,48 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       } finally {
         set({ findingPod: false });
       }
+    },
+    refreshLocalPodStatus: async () => {
+      const runtime = get().localPodRuntime;
+      if (!runtime.available()) return null;
+      const localPod = await runtime.status();
+      set({ localPod });
+      return localPod;
+    },
+    startLocalPod: async () => {
+      const runtime = get().localPodRuntime;
+      if (!runtime.available() || get().startingLocalPod) return get().localPod;
+      set({ startingLocalPod: true });
+      try {
+        const localPod = await runtime.ensure();
+        set({ localPod });
+        if (!localPod.running) {
+          get().notify(`Could not start Helm on this computer${localPod.error ? `: ${localPod.error.split("\n")[0]}` : "."}`);
+          return localPod;
+        }
+        const { mode, origin, podMode, podConfig } = get();
+        const pinnedRemote = podMode === "pinned" && !!podConfig.pinnedUrl && !isLoopbackUrl(podConfig.pinnedUrl) && mode === "live";
+        if (!pinnedRemote && !(mode === "live" && origin === LOCAL_POD_URL)) {
+          get().connect(LOCAL_POD_URL, undefined, mode === "live" ? { notice: "Connected to this computer" } : undefined);
+        }
+        return localPod;
+      } catch (error) {
+        get().notify(`Could not start Helm on this computer: ${errorText(error)}`);
+        return get().localPod;
+      } finally {
+        set({ startingLocalPod: false });
+      }
+    },
+    stopLocalPod: async () => {
+      const runtime = get().localPodRuntime;
+      if (!runtime.available()) return null;
+      const localPod = await runtime.stop();
+      set({ localPod });
+      return localPod;
+    },
+    setLocalPodAutoStart: (localPodAutoStart) => {
+      saveLocalPodAutoStart(localPodAutoStart);
+      set({ localPodAutoStart });
     },
     probeKnownPods: async () => {
       recordProbes(await probePods(candidateUrls(get().podConfig)));
