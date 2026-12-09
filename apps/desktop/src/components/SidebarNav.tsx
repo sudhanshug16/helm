@@ -149,7 +149,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={() => openWebApp(app.id, mainTab?.tabId)}
             title={`${app.name}${shortcut}\n${mainTab?.url || app.url}\nRight-click for options · Drag to reorder`}
-            className={cx(row, away ? "pr-12" : "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {unread > 0
@@ -158,12 +158,6 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                 aria-label="An agent is using this app" title="An agent is using this app" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
-            {away && mainTab && <button type="button"
-              className="icon-btn size-5 text-fg-3 hover:text-fg"
-              title={`Revert to ${app.url}`} aria-label={`Revert ${app.name} to home URL`}
-              onClick={() => void revertWebAppTab(app.id, mainTab.tabId).catch(fail)}>
-              <RotateCcw size={11} />
-            </button>}
             <button type="button"
               className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
               title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
@@ -256,7 +250,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
 export function AppsNav() {
   const {
     webApps, browserTabs, activeAppId, activeAppTabs, appUnread,
-    openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, openWebAppModal, notify,
+    openWebApp, newWebAppTab, closeBrowserTab, openWebAppModal, notify,
   } = useHelmStore(useShallow((state) => ({
     webApps: state.webApps,
     browserTabs: state.browserTabs,
@@ -265,7 +259,6 @@ export function AppsNav() {
     appUnread: state.appUnread,
     openWebApp: state.openWebApp,
     newWebAppTab: state.newWebAppTab,
-    revertWebAppTab: state.revertWebAppTab,
     closeBrowserTab: state.closeBrowserTab,
     openWebAppModal: state.openWebAppModal,
     notify: state.notify,
@@ -281,13 +274,12 @@ export function AppsNav() {
       const subTabs = appTabs.slice(1);
       const activeTabId = activeAppId === app.id ? (activeAppTabs[app.id] ?? mainTab?.tabId) : undefined;
       const mainActive = app.id === activeAppId && (!mainTab || activeTabId === mainTab.tabId);
-      const away = mainTab ? isAwayFromHome(mainTab.url, app.url) : false;
       const unread = appUnread[app.id] ?? 0;
 
       return <div key={app.id} data-app-id={app.id} className="flex flex-col">
         <div className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined} onClick={() => openWebApp(app.id, mainTab?.tabId)}
-            className={cx(row, away ? "pr-12" : "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {unread > 0
@@ -296,9 +288,6 @@ export function AppsNav() {
                 aria-label="An agent is using this app" title="An agent is using this app" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
-            {away && mainTab && <button type="button" className="icon-btn size-5 text-fg-3 hover:text-fg"
-              title={`Revert to ${app.url}`} aria-label={`Revert ${app.name} to home URL`}
-              onClick={() => void revertWebAppTab(app.id, mainTab.tabId).catch(fail)}><RotateCcw size={11} /></button>}
             <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
               title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
               onClick={() => void newWebAppTab(app.id).catch(fail)}><Plus size={11} /></button>

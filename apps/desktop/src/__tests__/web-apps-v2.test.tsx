@@ -126,8 +126,8 @@ describe("Web Notification parser (Slack + generic)", () => {
   });
 });
 
-describe("Sidebar vertical sub-tabs, revert button, and unread badges", () => {
-  test("renders app main tab, revert button when navigated away, unread badge, and indented vertical sub-tabs", () => {
+describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
+  test("renders app main tab without an inline revert icon (kept in right-click menu), unread badge, and indented vertical sub-tabs", () => {
     renderState({
       mode: "live",
       section: "app",
@@ -142,12 +142,15 @@ describe("Sidebar vertical sub-tabs, revert button, and unread badges", () => {
       ],
     });
     const html = renderToStaticMarkup(<AppsNav />);
-    expect(html).toContain('aria-label="Revert Slack to home URL"');
+    expect(html).not.toContain('aria-label="Revert Slack to home URL"');
     expect(html).not.toContain('aria-label="Revert NoScrubs Admin to home URL"');
     expect(html).toContain('data-app-subtab="2"');
     expect(html).toContain("Slack | #ops");
     expect(html).toContain('aria-label="Close Slack | #ops"');
     expect(html).toContain('aria-label="3 unread notifications"');
+
+    const navSource = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
+    expect(navSource).toContain("Revert to home URL");
 
     // currentTab follows the selected sub-tab in app mode
     const active = currentTab({
