@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { T3CodeConfig, T3CodeConfigPatch, type Project, type T3CodeDetection } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
-  loadT3Code, mappingIssue, saveT3Code, setT3Enabled, t3DetectionSummary, t3Draft, t3FullPatch, t3SavePatch, t3StatusBadge, testT3Code,
+  hasCustomT3Overrides, loadT3Code, mappingIssue, saveT3Code, setT3Enabled, t3DetectionSummary, t3Draft, t3FullPatch, t3SavePatch, t3StatusBadge, testT3Code,
   T3CodeIntegrationPanel, T3TestResultBanner, type T3CodeDraft, type T3CodeSnapshot,
 } from "../components/T3CodeIntegrationPanel";
 import { IntegrationsSettings } from "../views/SystemIntegrations";
@@ -25,6 +25,13 @@ function renderState(patch: Partial<HelmState>) {
 
 const detected: T3CodeDetection = {
   available: true, binaryPath: "/home/me/.local/bin/t3", cliVersion: "0.1.16", serviceInstalled: true, connectEnabled: true,
+};
+const discovered: T3CodeDetection = {
+  ...detected,
+  projects: [
+    { id: "t3p_noscrubs", title: "noscrubs", workspaceRoot: "/home/me/code/noscrubs" },
+    { id: "t3p_helm", title: "helm", workspaceRoot: "/home/me/code/helm" },
+  ],
 };
 const missing: T3CodeDetection = { available: false, error: "spawn t3 ENOENT" };
 const defaults = T3CodeConfig.parse({});
@@ -75,15 +82,60 @@ describe("T3 Code integration card", () => {
     expect(t3DetectionSummary({ available: true, cliVersion: "v0.2.0" })).toEqual(["t3 v0.2.0", "CLI only"]);
   });
 
-  test("enabling saves { enabled: true } immediately and the card expands", async () => {
+  test("detection summary counts discovered projects", () => {
+    expect(t3DetectionSummary(discovered)).toEqual(["t3 v0.1.16", "Service installed", "T3 Connect on", "2 projects"]);
+    expect(t3DetectionSummary({ ...detected, projects: [discovered.projects![0]!] })).toContain("1 project");
+    expect(t3DetectionSummary({ ...detected, projects: [] })).toEqual(["t3 v0.1.16", "Service installed", "T3 Connect on"]);
+    expect(t3DetectionSummary({ available: false, projects: discovered.projects })).toEqual(["t3 CLI not detected on this pod"]);
+  });
+
+  test("hasCustomT3Overrides flags any optional override", () => {
+    expect(hasCustomT3Overrides(defaults)).toBe(false);
+    expect(hasCustomT3Overrides({ ...defaults, enabled: true })).toBe(false);
+    const overrides: Partial<T3CodeConfig>[] = [
+      { defaultProject: "/srv/helm" }, { projectMappings: { core: "/srv/core" } }, { defaultProvider: "codex" }, { defaultModel: "gpt-6.2-sol" },
+      { defaultWorktree: "origin/main" }, { waitByDefault: true }, { delegationGuidance: "Delegate repo work." }, { binaryPath: "/usr/bin/t3" },
+      { baseDir: "/srv/t3" }, { waitTimeoutMs: 60_000 },
+    ];
+    for (const patch of overrides) expect(hasCustomT3Overrides({ ...defaults, ...patch })).toBe(true);
+  });
+
+  test("enabling saves { enabled: true } immediately: zero-config ready strip, overrides collapsed", async () => {
     const enabled = { ...defaults, enabled: true };
-    const { calls, callSystem } = fakeCallSystem(() => ({ config: enabled, detection: detected }));
+    const { calls, callSystem } = fakeCallSystem(() => ({ config: enabled, detection: discovered }));
     const result = await setT3Enabled(callSystem, true);
     expect(calls).toEqual([{ method: "integrations.t3_code.set", input: { config: { enabled: true } } }]);
 
     renderState({ projects: [project] });
     const html = render(result);
     expect(html).toContain("Connected");
+    expect(html).toContain("2 projects");
+    expect(html).toMatch(/title="\/home\/me\/code\/noscrubs"[^>]*>noscrubs</);
+    expect(html).toMatch(/title="\/home\/me\/code\/helm"[^>]*>helm</);
+    expect(html).toContain("Agents see these projects automatically — no setup needed.");
+    expect(html).toContain("Test connection");
+    expect(html).toMatch(/aria-expanded="false"[^>]*>.*Customize \(optional\)/);
+    expect(html).toContain("Using defaults");
+    for (const field of ["Default T3 project", "Project mappings", "Default provider", "Default model", "Default worktree base",
+      "Wait for completion by default", "Delegation guidance", "Advanced", "Save changes", "t3-detected-projects", "Unsaved changes"]) {
+      expect(html).not.toContain(field);
+    }
+  });
+
+  test("enabled with a CLI but no discovered projects: any repository path works", () => {
+    const html = render({ config: { ...defaults, enabled: true }, detection: detected });
+    expect(html).toContain("Ready — agents can pass any repository path on this pod.");
+    expect(html).not.toContain("Agents see these projects automatically");
+    expect(html).toContain("Test connection");
+    expect(html).toContain("Customize (optional)");
+    expect(html).not.toContain("Default T3 project");
+  });
+
+  test("existing overrides auto-expand Customize with the full form and detected-project suggestions", () => {
+    renderState({ projects: [project] });
+    const html = render({ config: { ...defaults, enabled: true, defaultProject: "/home/me/code/helm" }, detection: discovered });
+    expect(html).toMatch(/aria-expanded="true"[^>]*>.*Customize \(optional\)/);
+    expect(html).toContain("Custom overrides active");
     expect(html).toContain("Default T3 project");
     expect(html).toContain("/path/to/repo or T3 project id");
     expect(html).toContain("Used when a task or Helm project isn’t mapped below.");
@@ -96,7 +148,9 @@ describe("T3 Code integration card", () => {
     expect(html).toContain("Delegation guidance");
     expect(html).toContain("Advanced");
     expect(html).not.toContain("CLI binary path"); // advanced is closed by default
-    expect(html).toContain("Test connection");
+    expect(html).toContain('<datalist id="t3-detected-projects">');
+    expect(html).toContain('<option value="/home/me/code/noscrubs">noscrubs</option>');
+    expect(html).toMatch(/list="t3-detected-projects"[^>]*value="\/home\/me\/code\/helm"|value="\/home\/me\/code\/helm"[^>]*list="t3-detected-projects"/);
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*Save changes/); // nothing dirty yet
     expect(html).not.toContain("Unsaved changes");
   });
@@ -107,9 +161,12 @@ describe("T3 Code integration card", () => {
     expect(html).toContain("spawn t3 ENOENT");
   });
 
-  test("project mappings render with a Helm project picker and a custom key input", () => {
+  test("project mappings render with a Helm project picker, a custom key input and detected-project suggestions", () => {
     renderState({ projects: [project] });
-    const html = render({ config: { ...defaults, enabled: true, projectMappings: { core: "/srv/core", "acme/web": "prj_t3_web" } }, detection: detected });
+    const html = render({ config: { ...defaults, enabled: true, projectMappings: { core: "/srv/core", "acme/web": "prj_t3_web" } }, detection: discovered });
+    expect(html).toContain("Custom overrides active");
+    expect(html).toContain('<option value="/home/me/code/helm">helm</option>');
+    expect(html).toMatch(/aria-label="Mapping 1 T3 project" list="t3-detected-projects"/);
     expect(html).toMatch(/<option value="core" selected="">Core<\/option>/);
     expect(html).toContain('value="acme/web"');
     expect(html).toContain('value="/srv/core"');

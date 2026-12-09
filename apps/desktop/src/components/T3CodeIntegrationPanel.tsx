@@ -14,6 +14,7 @@ type CallSystem = HelmState["callSystem"];
 
 export const T3_WAIT_MIN_S = 5;
 export const T3_WAIT_MAX_S = 600;
+export const T3_DEFAULT_WAIT_TIMEOUT_MS = 180_000;
 const OPTIONAL_KEYS = ["defaultProject", "defaultProvider", "defaultModel", "defaultWorktree", "delegationGuidance", "binaryPath", "baseDir"] as const;
 type OptionalKey = (typeof OPTIONAL_KEYS)[number];
 
@@ -38,7 +39,7 @@ export function t3Draft(config: T3CodeConfig): T3CodeDraft {
   };
 }
 
-export function waitTimeoutMs(seconds: string, fallbackMs = 180_000): number {
+export function waitTimeoutMs(seconds: string, fallbackMs = T3_DEFAULT_WAIT_TIMEOUT_MS): number {
   const value = Number(seconds);
   if (!seconds.trim() || !Number.isFinite(value)) return fallbackMs;
   return Math.round(Math.min(T3_WAIT_MAX_S, Math.max(T3_WAIT_MIN_S, value))) * 1000;
@@ -113,7 +114,16 @@ export function t3DetectionSummary(detection: T3CodeDetection): string[] {
     detection.cliVersion ? `t3 v${detection.cliVersion.replace(/^v/, "")}` : "t3 CLI",
     detection.serviceInstalled ? `Service installed${detection.serviceVersion ? ` (v${detection.serviceVersion.replace(/^v/, "")})` : ""}` : "CLI only",
     ...(detection.connectEnabled ? ["T3 Connect on"] : []),
+    ...(detection.projects?.length ? [`${detection.projects.length} ${detection.projects.length === 1 ? "project" : "projects"}`] : []),
   ];
+}
+
+/** True when any optional override is set — i.e. the user has customized beyond the zero-config defaults. */
+export function hasCustomT3Overrides(config: T3CodeConfig): boolean {
+  return OPTIONAL_KEYS.some((key) => !!config[key]?.trim())
+    || Object.keys(config.projectMappings ?? {}).length > 0
+    || config.waitByDefault
+    || config.waitTimeoutMs !== T3_DEFAULT_WAIT_TIMEOUT_MS;
 }
 
 /** Value the mapping dropdown stores for a Helm project: its slug, else its id. */
@@ -133,12 +143,16 @@ export const testT3Code = (callSystem: CallSystem, patch: T3CodeConfigPatch) =>
 /* ----------------------------------- view ---------------------------------- */
 
 const CUSTOM = "__custom__";
+const DATALIST_ID = "t3-detected-projects";
 const inputClass = "field font-mono text-sm";
 
 /**
  * Settings → Integrations card for the optional T3 Code delegation integration.
- * Off by default and compact (status, one-liner, detection, toggle); the full
- * configuration only appears once enabled. `initial` seeds the snapshot (tests).
+ * Off by default and compact (status, one-liner, detection, toggle). Turning it
+ * on is one click with zero required fields: the card shows auto-discovered T3
+ * projects and a Test connection button, while every override lives behind a
+ * collapsed `Customize (optional)` disclosure (auto-expanded only when overrides
+ * are already saved). `initial` seeds the snapshot (tests).
  */
 export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3CodeSnapshot; initialError?: string }) {
   const { callSystem, notify, projects } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify, projects: state.projects })));
@@ -147,6 +161,8 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   const [draft, setDraft] = useState<T3CodeDraft | undefined>(initial && t3Draft(initial.config));
   const [testResult, setTestResult] = useState<T3CodeTestResult>();
   const [advanced, setAdvanced] = useState(false);
+  // Zero-config by default: the overrides form stays collapsed unless this pod already has custom overrides.
+  const [customize, setCustomize] = useState(() => !!initial && hasCustomT3Overrides(initial.config));
   const toggle = useAction();
   const rescan = useAction();
   const save = useAction();
@@ -158,6 +174,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
       if (controller.signal.aborted) return;
       setSnapshot(result);
       setDraft(t3Draft(result.config));
+      setCustomize((open) => open || hasCustomT3Overrides(result.config));
       setLoadError(undefined);
     }, (reason: unknown) => { if (!controller.signal.aborted) setLoadError(errorText(reason)); });
     return () => controller.abort();
@@ -210,6 +227,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   }
 
   const { detection } = snapshot;
+  const t3Projects = detection.projects ?? [];
   return <Panel title="T3 Code" icon={SquareTerminal} actions={actions}>
     <div className="flex flex-col gap-3 p-4">
       <Toggle name="t3-enabled" checked={draft.enabled} onChange={onToggle} label="Enable T3 Code delegation"
@@ -225,103 +243,124 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
       </p>
     </div>
 
-    {draft.enabled && <div className="flex flex-col gap-5 border-t border-line p-4 animate-fade-in">
-      <label className="label">Default T3 project
-        <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProject} placeholder="/path/to/repo or T3 project id"
-          onChange={(e) => update({ defaultProject: e.target.value })} />
-        <span className="text-2xs font-normal text-fg-3">Used when a task or Helm project isn’t mapped below.</span>
-      </label>
-
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-fg-2">Project mappings</span>
-          <span className="text-2xs text-fg-3">Helm project or <span className="font-mono">owner/repo</span> → T3 project path or id</span>
-          <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs" onClick={() => update({ mappings: [...draft.mappings, { key: "", value: "" }] })}>
-            <Plus size={12} /> Add mapping</button>
-        </div>
-        {draft.mappings.length ? <ul className="flex flex-col gap-2">
-          {draft.mappings.map((row, index) => {
-            const custom = !!row.custom || (!!row.key && !projectKeys.has(row.key));
-            const selectValue = custom ? CUSTOM : row.key;
-            return <li key={index} className="flex flex-wrap items-center gap-2">
-              <select className="field w-[180px]" aria-label={`Mapping ${index + 1} Helm project`} value={selectValue}
-                onChange={(e) => setRow(index, e.target.value === CUSTOM ? { custom: true, key: custom ? row.key : "" } : { custom: false, key: e.target.value })}>
-                <option value="" disabled>Choose project…</option>
-                {projectList.map((project) => <option key={project.id} value={projectMappingKey(project)}>{project.name}</option>)}
-                <option value={CUSTOM}>Custom key…</option>
-              </select>
-              {custom && <input className={cx(inputClass, "w-[160px]")} spellCheck={false} autoComplete="off" aria-label={`Mapping ${index + 1} key`}
-                placeholder="owner/repo" value={row.key} onChange={(e) => setRow(index, { key: e.target.value })} />}
-              <span aria-hidden className="text-fg-3">→</span>
-              <input className={cx(inputClass, "min-w-[160px] flex-1")} spellCheck={false} autoComplete="off" aria-label={`Mapping ${index + 1} T3 project`}
-                placeholder="/path/to/repo or project id" value={row.value} onChange={(e) => setRow(index, { value: e.target.value })} />
-              <button type="button" className="icon-btn size-7 hover:text-bad" aria-label={`Remove mapping ${index + 1}`} title="Remove mapping"
-                onClick={() => update({ mappings: draft.mappings.filter((_, i) => i !== index) })}><Trash2 size={12} /></button>
-            </li>;
-          })}
-        </ul> : <p className="text-2xs text-fg-3">No mappings — everything goes to the default project.</p>}
-        {issue && <p className="text-2xs text-warn">{issue}</p>}
-      </div>
-
-      <div className="grid gap-3 md:grid-cols-2">
-        <label className="label">Default provider <span className="text-2xs font-normal text-fg-3">optional</span>
-          <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProvider} placeholder="claudeAgent, codex, antigravity"
-            onChange={(e) => update({ defaultProvider: e.target.value })} /></label>
-        <label className="label">Default model <span className="text-2xs font-normal text-fg-3">optional</span>
-          <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultModel} placeholder="claude-opus-5-5, gpt-6.2-sol"
-            onChange={(e) => update({ defaultModel: e.target.value })} /></label>
-        <label className="label">Default worktree base <span className="text-2xs font-normal text-fg-3">optional</span>
-          <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultWorktree} placeholder="origin/main"
-            onChange={(e) => update({ defaultWorktree: e.target.value })} />
-          <span className="text-2xs font-normal text-fg-3">Leave blank to work in the project directory.</span></label>
-      </div>
-
-      <Toggle name="t3-wait" checked={draft.waitByDefault} onChange={(waitByDefault) => update({ waitByDefault })} label="Wait for completion by default"
-        description={<>Block the Helm turn until T3 Code finishes (<span className="font-mono">--wait</span>). Turn off for async fire-and-link delegation.</>} />
-
-      <label className="label">Delegation guidance <span className="text-2xs font-normal text-fg-3">optional</span>
-        <textarea className="field text-sm" rows={3} maxLength={2000} value={draft.delegationGuidance}
-          placeholder="e.g. Delegate anything that touches the monorepo; keep customer replies in Helm."
-          onChange={(e) => update({ delegationGuidance: e.target.value })} />
-        <span className="text-2xs font-normal text-fg-3">Optional instructions appended to agents when deciding what to delegate to T3 Code.</span></label>
-
-      <div className="rounded-lg border border-line bg-field/40">
-        <button type="button" className="flex w-full items-center gap-1.5 px-3 py-2 text-xs font-medium text-fg-2" aria-expanded={advanced}
-          onClick={() => setAdvanced((open) => !open)}>
-          <ChevronDown size={12} className={cx("transition-transform", !advanced && "-rotate-90")} /> Advanced
-          <span className="font-normal text-fg-3">CLI path, data dir, wait timeout</span>
-        </button>
-        {advanced && <div className="grid gap-3 border-t border-line p-3 md:grid-cols-3">
-          <label className="label">CLI binary path
-            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.binaryPath} placeholder={detection.binaryPath ?? "auto-detect"}
-              onChange={(e) => update({ binaryPath: e.target.value })} /></label>
-          <label className="label">T3 Code data dir
-            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.baseDir} placeholder="default (--base-dir)"
-              onChange={(e) => update({ baseDir: e.target.value })} /></label>
-          <label className="label">Wait timeout (seconds)
-            <input className="field tnum" type="number" min={T3_WAIT_MIN_S} max={T3_WAIT_MAX_S} step={1} value={draft.waitTimeoutSeconds}
-              onChange={(e) => update({ waitTimeoutSeconds: e.target.value })} /></label>
-        </div>}
-      </div>
-
-      {testResult && <T3TestResultBanner result={testResult} project={draft.defaultProject} />}
-
-      <div className="flex flex-wrap items-center gap-2 border-t border-line pt-4">
-        <button type="button" className="btn" disabled={test.busy} onClick={() => void test.run(async () => {
+    {draft.enabled && <div className="flex flex-col gap-2.5 border-t border-line px-4 py-3 animate-fade-in" aria-label="T3 Code ready">
+      {t3Projects.length ? <>
+        <ul className="flex flex-wrap gap-1.5" aria-label="Discovered T3 projects">
+          {t3Projects.map((project) => <li key={project.id}>
+            <Pill title={project.workspaceRoot} className="font-mono">{project.title || project.workspaceRoot}</Pill></li>)}
+        </ul>
+        <p className="text-2xs text-fg-3">Agents see these projects automatically — no setup needed.</p>
+      </> : detection.available && <p className="text-2xs text-fg-3">Ready — agents can pass any repository path on this pod.</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className="btn h-7 px-2.5 text-xs" disabled={test.busy} onClick={() => void test.run(async () => {
           setTestResult(undefined);
           setTestResult(await testT3Code(callSystem, t3FullPatch(draft, config.waitTimeoutMs)));
         })}>{test.busy ? <Spinner size={12} /> : <FlaskConical size={12} />} Test connection</button>
-        <span className="ml-auto" />
-        {dirty && <span className="text-xs text-warn">Unsaved changes</span>}
-        {dirty && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setDraft(t3Draft({ ...config, enabled: draft.enabled }))}>
-          <RotateCcw size={12} /> Reset</button>}
-        <button type="button" className="btn btn-primary" disabled={!dirty || busy || !!issue} onClick={() => void save.run(async () => {
-          const result = await saveT3Code(callSystem, patch);
-          setSnapshot(result);
-          setDraft(t3Draft(result.config));
-          notify("T3 Code settings saved");
-        })}>{save.busy && <Spinner size={12} className="text-primary-ink" />} Save changes</button>
+        {testResult && <div className="min-w-0 flex-1"><T3TestResultBanner result={testResult} project={draft.defaultProject} /></div>}
       </div>
+    </div>}
+
+    {draft.enabled && <div className="border-t border-line">
+      <button type="button" className="flex w-full items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-fg-2" aria-expanded={customize}
+        onClick={() => setCustomize((open) => !open)}>
+        <ChevronDown size={12} className={cx("transition-transform", !customize && "-rotate-90")} /> Customize (optional)
+        <span className="font-normal text-fg-3">{hasCustomT3Overrides(config) ? "Custom overrides active" : "Using defaults"}</span>
+        {dirty && !customize && <span className="ml-auto font-normal text-warn">Unsaved changes</span>}
+      </button>
+      {customize && <div className="flex flex-col gap-5 border-t border-line p-4 animate-fade-in">
+        {t3Projects.length > 0 && <datalist id={DATALIST_ID}>
+          {t3Projects.map((project) => <option key={project.id} value={project.workspaceRoot}>{project.title}</option>)}
+        </datalist>}
+        <label className="label">Default T3 project
+          <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProject} placeholder="/path/to/repo or T3 project id"
+            list={t3Projects.length ? DATALIST_ID : undefined} onChange={(e) => update({ defaultProject: e.target.value })} />
+          <span className="text-2xs font-normal text-fg-3">Used when a task or Helm project isn’t mapped below.</span>
+        </label>
+
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-fg-2">Project mappings</span>
+            <span className="text-2xs text-fg-3">Helm project or <span className="font-mono">owner/repo</span> → T3 project path or id</span>
+            <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs" onClick={() => update({ mappings: [...draft.mappings, { key: "", value: "" }] })}>
+              <Plus size={12} /> Add mapping</button>
+          </div>
+          {draft.mappings.length ? <ul className="flex flex-col gap-2">
+            {draft.mappings.map((row, index) => {
+              const custom = !!row.custom || (!!row.key && !projectKeys.has(row.key));
+              const selectValue = custom ? CUSTOM : row.key;
+              return <li key={index} className="flex flex-wrap items-center gap-2">
+                <select className="field w-[180px]" aria-label={`Mapping ${index + 1} Helm project`} value={selectValue}
+                  onChange={(e) => setRow(index, e.target.value === CUSTOM ? { custom: true, key: custom ? row.key : "" } : { custom: false, key: e.target.value })}>
+                  <option value="" disabled>Choose project…</option>
+                  {projectList.map((project) => <option key={project.id} value={projectMappingKey(project)}>{project.name}</option>)}
+                  <option value={CUSTOM}>Custom key…</option>
+                </select>
+                {custom && <input className={cx(inputClass, "w-[160px]")} spellCheck={false} autoComplete="off" aria-label={`Mapping ${index + 1} key`}
+                  placeholder="owner/repo" value={row.key} onChange={(e) => setRow(index, { key: e.target.value })} />}
+                <span aria-hidden className="text-fg-3">→</span>
+                <input className={cx(inputClass, "min-w-[160px] flex-1")} spellCheck={false} autoComplete="off" aria-label={`Mapping ${index + 1} T3 project`}
+                  list={t3Projects.length ? DATALIST_ID : undefined} placeholder="/path/to/repo or project id" value={row.value} onChange={(e) => setRow(index, { value: e.target.value })} />
+                <button type="button" className="icon-btn size-7 hover:text-bad" aria-label={`Remove mapping ${index + 1}`} title="Remove mapping"
+                  onClick={() => update({ mappings: draft.mappings.filter((_, i) => i !== index) })}><Trash2 size={12} /></button>
+              </li>;
+            })}
+          </ul> : <p className="text-2xs text-fg-3">No mappings — everything goes to the default project.</p>}
+          {issue && <p className="text-2xs text-warn">{issue}</p>}
+        </div>
+
+        <div className="grid gap-3 md:grid-cols-2">
+          <label className="label">Default provider <span className="text-2xs font-normal text-fg-3">optional</span>
+            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProvider} placeholder="claudeAgent, codex, antigravity"
+              onChange={(e) => update({ defaultProvider: e.target.value })} /></label>
+          <label className="label">Default model <span className="text-2xs font-normal text-fg-3">optional</span>
+            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultModel} placeholder="claude-opus-5-5, gpt-6.2-sol"
+              onChange={(e) => update({ defaultModel: e.target.value })} /></label>
+          <label className="label">Default worktree base <span className="text-2xs font-normal text-fg-3">optional</span>
+            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultWorktree} placeholder="origin/main"
+              onChange={(e) => update({ defaultWorktree: e.target.value })} />
+            <span className="text-2xs font-normal text-fg-3">Leave blank to work in the project directory.</span></label>
+        </div>
+
+        <Toggle name="t3-wait" checked={draft.waitByDefault} onChange={(waitByDefault) => update({ waitByDefault })} label="Wait for completion by default"
+          description={<>Block the Helm turn until T3 Code finishes (<span className="font-mono">--wait</span>). Turn off for async fire-and-link delegation.</>} />
+
+        <label className="label">Delegation guidance <span className="text-2xs font-normal text-fg-3">optional</span>
+          <textarea className="field text-sm" rows={3} maxLength={2000} value={draft.delegationGuidance}
+            placeholder="e.g. Delegate anything that touches the monorepo; keep customer replies in Helm."
+            onChange={(e) => update({ delegationGuidance: e.target.value })} />
+          <span className="text-2xs font-normal text-fg-3">Optional instructions appended to agents when deciding what to delegate to T3 Code.</span></label>
+
+        <div className="rounded-lg border border-line bg-field/40">
+          <button type="button" className="flex w-full items-center gap-1.5 px-3 py-2 text-xs font-medium text-fg-2" aria-expanded={advanced}
+            onClick={() => setAdvanced((open) => !open)}>
+            <ChevronDown size={12} className={cx("transition-transform", !advanced && "-rotate-90")} /> Advanced
+            <span className="font-normal text-fg-3">CLI path, data dir, wait timeout</span>
+          </button>
+          {advanced && <div className="grid gap-3 border-t border-line p-3 md:grid-cols-3">
+            <label className="label">CLI binary path
+              <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.binaryPath} placeholder={detection.binaryPath ?? "auto-detect"}
+                onChange={(e) => update({ binaryPath: e.target.value })} /></label>
+            <label className="label">T3 Code data dir
+              <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.baseDir} placeholder="default (--base-dir)"
+                onChange={(e) => update({ baseDir: e.target.value })} /></label>
+            <label className="label">Wait timeout (seconds)
+              <input className="field tnum" type="number" min={T3_WAIT_MIN_S} max={T3_WAIT_MAX_S} step={1} value={draft.waitTimeoutSeconds}
+                onChange={(e) => update({ waitTimeoutSeconds: e.target.value })} /></label>
+          </div>}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
+          {dirty && <span className="text-xs text-warn">Unsaved changes</span>}
+          {dirty && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setDraft(t3Draft({ ...config, enabled: draft.enabled }))}>
+            <RotateCcw size={12} /> Reset</button>}
+          <button type="button" className="btn btn-primary" disabled={!dirty || busy || !!issue} onClick={() => void save.run(async () => {
+            const result = await saveT3Code(callSystem, patch);
+            setSnapshot(result);
+            setDraft(t3Draft(result.config));
+            notify("T3 Code settings saved");
+          })}>{save.busy && <Spinner size={12} className="text-primary-ink" />} Save changes</button>
+        </div>
+      </div>}
     </div>}
   </Panel>;
 }
