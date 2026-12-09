@@ -234,3 +234,30 @@ export function sizeLabel(chars?: number) {
   if (chars < 1000) return `${chars} chars`;
   return chars < 1_000_000 ? `${Math.round(chars / 1000)} KB` : `${(chars / 1_000_000).toFixed(1)} MB`;
 }
+
+/* ---------------------------- prompt quick add ---------------------------- */
+
+const TITLE_MAX = 96;
+
+/**
+ * Board Quick Add takes a prompt, not a title. Derive a crisp provisional title (≤ 96 chars) and keep the full
+ * prompt in the description so nothing is lost before the agent refines the card via `helm_task_update`.
+ */
+export function draftTaskFromPrompt(rawPrompt: string): { title: string; description: string; prompt: string } {
+  const prompt = rawPrompt.trim();
+  const line = prompt.split(/\r?\n/)
+    .map((item) => item.trim().replace(/^(?:#{1,6}\s*|[-*+]\s+)+/, "").trim())
+    .find(Boolean) ?? prompt;
+  let title: string;
+  const boundary = /[.?!](?=\s+\S)/.exec(line);
+  if (boundary && boundary.index + 1 >= 18 && boundary.index + 1 <= TITLE_MAX) title = line.slice(0, boundary.index + 1);
+  else if (line.length <= TITLE_MAX) title = line;
+  else {
+    let cut = line.slice(0, TITLE_MAX - 1);
+    const space = cut.lastIndexOf(" ");
+    if (space >= 40) cut = cut.slice(0, space);
+    title = `${cut.replace(/[\s,;:.\-–—]+$/, "")}…`;
+  }
+  if (!title && prompt) title = prompt.slice(0, TITLE_MAX);
+  return { title, description: prompt !== title ? prompt : "", prompt };
+}

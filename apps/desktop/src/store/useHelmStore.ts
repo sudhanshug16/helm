@@ -17,6 +17,7 @@ import { buildBrowserStreamUrl } from "../lib/browser";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
 import { getDesktopBridge, type DesktopBrowserApi } from "../lib/desktop-bridge";
 import { waitingThreadFor } from "../lib/attention";
+import { draftTaskFromPrompt } from "../lib/presentation";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -246,7 +247,8 @@ interface HelmStore extends Snapshot {
   loadHistory(status: HistoryStatus): Promise<void>;
   getCounts(): Promise<void>;
   /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to the active project; pass `null` for Global. */
-  quickAdd(title: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
+  /** Board Quick Add: an unlimited prompt becomes a task (provisional title + full prompt as description) and, when dispatching, the agent's brief. */
+  quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
@@ -1058,14 +1060,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const [shipped, archived] = await Promise.all([count("shipped"), count("archived")]);
       if (generation === countsGeneration && session === get().session) set({ counts: { shipped, archived } });
     },
-    quickAdd: async (title, opts = {}) => {
+    quickAdd: async (rawPrompt, opts = {}) => {
+      const draft = draftTaskFromPrompt(rawPrompt);
+      const content = { title: draft.title, ...(draft.description ? { description: draft.description } : {}) };
       const dispatch = opts.dispatch ?? true;
       const state = get();
       const projectId = opts.projectId === undefined ? state.activeProjectId : opts.projectId;
       if (!dispatch) {
         const role = defaultRoleOf(state);
         const { task } = await state.call("tasks.create", {
-          title, domain: "hybrid", ownerRoleId: role?.id, status: "backlog", ...(projectId && { projectId }),
+          ...content, domain: "hybrid", ownerRoleId: role?.id, status: "backlog", ...(projectId && { projectId }),
         });
         accept({ type: "task.created", task });
         get().notify(`${task.key} added to Backlog`);
@@ -1074,11 +1078,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       // Route Board dispatches through the unified EventBus (`board.dispatch`) so routing rules decide the agent,
       // falling back cleanly to direct dispatch if the connected pod is on an older daemon without `board.dispatch`.
       const { task } = await state.call("tasks.create", {
-        title, domain: "hybrid", status: "backlog", ...(projectId && { projectId }),
+        ...content, domain: "hybrid", status: "backlog", ...(projectId && { projectId }),
       });
       accept({ type: "task.created", task });
       try {
-        const routed = await state.callSystem("board.dispatch", { taskId: task.id, body: task.title });
+        const routed = await state.callSystem("board.dispatch", { taskId: task.id, body: draft.prompt });
         accept({ type: "task.updated", task: routed.task, changed: ["status", "ownerRoleId", "projectId"] });
         if (routed.threadId) {
           void state.call("threads.list", { taskId: task.id, limit: 10 }).then(({ items }) => {
@@ -1104,7 +1108,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             ? (await state.call("tasks.update", { id: task.id, patch: { ownerRoleId: role.id, status: "working" } })).task
             : task;
           accept({ type: "task.updated", task: updated, changed: ["status", "ownerRoleId"] });
-          await get().sendTaskMessage(updated, updated.title);
+          await get().sendTaskMessage(updated, draft.prompt);
           get().notify(`${updated.key} created and dispatched`);
           return updated;
         } catch (fallbackError) {

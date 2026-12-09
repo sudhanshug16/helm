@@ -100,6 +100,12 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
   </button>;
 }
 
+/** Auto-grow the Quick Add prompt with its content; `max-h-40` caps it and scrolls beyond that. */
+function growQuick(field: HTMLTextAreaElement) {
+  field.style.height = "auto";
+  field.style.height = `${field.scrollHeight}px`;
+}
+
 export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
     activeProjectId: store.activeProjectId, projects: store.projects, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
@@ -125,7 +131,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const waitingIds = useMemo(() => new Set(waitingIdList ? waitingIdList.split(" ") : []), [waitingIdList]);
   const waitingCount = waitingIds.size;
   const [historyError, setHistoryError] = useState("");
-  const quick = useRef<HTMLInputElement>(null);
+  const quick = useRef<HTMLTextAreaElement>(null);
+  const quickForm = useRef<HTMLFormElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const positions = useRef<Partial<Record<string, { x: number; y: number }>>>({});
   const action = useAction();
@@ -214,26 +221,30 @@ export function BoardView({ addFocus }: { addFocus: number }) {
 
     <div className="flex shrink-0 flex-col gap-3 px-5 pt-4 pb-3">
       <div className="flex items-center gap-3">
-        <form className="group flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg border border-line bg-surface px-3 shadow-card transition-[border-color,box-shadow] focus-within:border-line-2 focus-within:shadow-[0_0_0_3px_var(--c-line)]"
+        <form ref={quickForm} className="group flex min-h-9 min-w-0 flex-1 items-start gap-2.5 rounded-lg border border-line bg-surface px-3 py-[5px] shadow-card transition-[border-color,box-shadow] focus-within:border-line-2 focus-within:shadow-[0_0_0_3px_var(--c-line)]"
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
-            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch" }); setTitle(""); switchCollection("active"); });
+            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch" }); setTitle(""); if (quick.current) quick.current.style.height = ""; switchCollection("active"); });
           }}>
-          {action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}
-          <input ref={quick} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} aria-label="New task"
-            onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }}
-            placeholder="New task — bug, feature, ops issue…" disabled={action.busy}
-            className="min-w-0 flex-1 bg-transparent text-base text-fg outline-none placeholder:text-fg-3" />
-          <span className={cx("hidden items-center gap-1.5 text-2xs text-fg-3 transition-opacity sm:flex", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
+          <span className="grid h-6 shrink-0 place-items-center">{action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}</span>
+          <textarea ref={quick} rows={1} value={title} aria-label="New task"
+            onChange={(e) => { setTitle(e.target.value); growQuick(e.currentTarget); }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") { event.currentTarget.blur(); return; }
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); quickForm.current?.requestSubmit(); }
+            }}
+            placeholder="Describe what you want done — Helm titles it, writes the brief, and starts working…" disabled={action.busy}
+            className="max-h-40 min-h-6 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent py-[2px] text-base leading-5 text-fg outline-none placeholder:text-fg-3" />
+          <span className={cx("hidden h-6 shrink-0 items-center gap-1.5 text-2xs text-fg-3 transition-opacity sm:flex", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
             <Kbd><CornerDownLeft size={10} /></Kbd> {addMode === "dispatch" ? `create & dispatch${!roles.length ? " (no agents yet)" : ""}` : "add to backlog"}
           </span>
           {projects.length > 0 && <ProjectSelect label="New task project" value={quickProject} onChange={setQuickProject} disabled={action.busy}
-            className="h-6 max-w-[150px] border-transparent bg-transparent text-xs text-fg-3 hover:border-line hover:text-fg-2" />}
-          <Segmented label="When created" size="sm" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
+            className="h-6 max-w-[150px] shrink-0 border-transparent bg-transparent text-xs text-fg-3 hover:border-line hover:text-fg-2" />}
+          <div className="flex h-6 shrink-0 items-center"><Segmented label="When created" size="sm" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
             { value: "dispatch", label: "Dispatch", title: "Create in Working and wake the owner agent" },
             { value: "backlog", label: "Backlog", title: "File in Backlog without waking an agent" },
-          ]} />
+          ]} /></div>
         </form>
         {collection === "active" && (waitingCount > 0 || waitingOnly) && <button type="button" aria-pressed={waitingOnly} onClick={() => setWaitingOnly(!waitingOnly)}
           title={waitingOnly ? "Show all tasks" : "Only tasks waiting on your approval or input"}
