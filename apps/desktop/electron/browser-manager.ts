@@ -64,12 +64,45 @@ export class BrowserManager {
   private webApps: WebApp[] = [];
   private nextId = 1;
   private visibleId?: number;
+  private tabHadFocus = false;
+  private lastWinTransitionAt = 0;
+  private restoreFocusTimer?: ReturnType<typeof setTimeout>;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
   private readonly dock: DockManager;
   readonly bridge: PodBridge;
+
+  private readonly onWinBlur = () => {
+    this.lastWinTransitionAt = Date.now();
+  };
+
+  private readonly onWinFocus = () => {
+    this.lastWinTransitionAt = Date.now();
+    if (!this.tabHadFocus || this.visibleId === undefined) return;
+    this.restoreVisibleTabFocus();
+  };
+
+  private readonly onShellFocus = () => {
+    // Only treat shell focus as an intentional user click into Helm UI (e.g. Agent Drawer / Search)
+    // when Helm was already focused — never during OS app-switch activation/blur transitions.
+    if (!this.win.isDestroyed() && this.win.isFocused() && Date.now() - this.lastWinTransitionAt > 250) {
+      this.tabHadFocus = false;
+    }
+  };
+
+  private restoreVisibleTabFocus(): void {
+    clearTimeout(this.restoreFocusTimer);
+    const focusNow = () => {
+      if (this.disposed || this.win.isDestroyed() || !this.win.isFocused() || !this.tabHadFocus || this.visibleId === undefined) return;
+      const tab = this.tabs.get(this.visibleId);
+      if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
+    };
+    focusNow();
+    // Re-apply after Chromium's post-activation responder pass so focus stays inside the embedded browser.
+    this.restoreFocusTimer = setTimeout(focusNow, 16);
+  }
 
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
     this.ses = session.fromPartition(BROWSER_PARTITION);
@@ -96,6 +129,9 @@ export class BrowserManager {
         message: `${host} wants to use your ${permission === "media" ? "camera / microphone" : "location"}.`,
       }).then(({ response }) => callback(response === 0), () => callback(false));
     });
+    this.win.on("blur", this.onWinBlur);
+    this.win.on("focus", this.onWinFocus);
+    this.win.webContents.on("focus", this.onShellFocus);
     this.bridge = new PodBridge({
       version: opts.version,
       host: {
@@ -158,6 +194,7 @@ export class BrowserManager {
       if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
       return;
     }
+    this.tabHadFocus = true;
     if (!this.win.isDestroyed()) {
       if (this.win.isMinimized()) this.win.restore();
       this.win.show();
@@ -167,6 +204,7 @@ export class BrowserManager {
     const tabId = existing ? existing.info.tabId : this.openTab({ appId, activate: true }).tab.tabId;
     this.activate(tabId);
     this.emitAppRoute(appId, tabId);
+    if (this.visibleId === tabId) this.restoreVisibleTabFocus();
   }
 
   /** Move a Web App's live WebContentsView into a standalone OS window (keeping login & scroll state). */
@@ -376,6 +414,7 @@ export class BrowserManager {
     if (input.active) {
       this.activate(input.tabId);
       if (tab.info.appId && this.visibleId === input.tabId && !this.win.isDestroyed() && this.win.isFocused() && !tab.view.webContents.isDestroyed()) {
+        this.tabHadFocus = true;
         tab.view.webContents.focus();
       }
     }
@@ -429,8 +468,11 @@ export class BrowserManager {
         this.activate(next);
         const shown = this.tabs.get(next);
         if (shown?.info.appId && !this.win.isDestroyed() && this.win.isFocused() && !shown.view.webContents.isDestroyed()) {
+          this.tabHadFocus = true;
           shown.view.webContents.focus();
         }
+      } else {
+        this.tabHadFocus = false;
       }
     }
   }
@@ -458,6 +500,14 @@ export class BrowserManager {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.emitTimer);
+    clearTimeout(this.restoreFocusTimer);
+    if (!this.win.isDestroyed()) {
+      this.win.removeListener("blur", this.onWinBlur);
+      this.win.removeListener("focus", this.onWinFocus);
+      if (!this.win.webContents.isDestroyed()) {
+        this.win.webContents.removeListener("focus", this.onShellFocus);
+      }
+    }
     for (const timer of this.preloadTimers) clearTimeout(timer);
     this.preloadTimers.clear();
     this.dock.dispose();
@@ -560,6 +610,9 @@ export class BrowserManager {
   private wire(tab: Tab): void {
     const contents = tab.view.webContents;
     const refresh = () => this.refresh(tab);
+    contents.on("focus", () => {
+      if (this.visibleId === tab.info.tabId) this.tabHadFocus = true;
+    });
     contents.on("did-start-loading", refresh);
     contents.on("did-stop-loading", refresh);
     contents.on("did-navigate", () => { delete tab.info.favIconUrl; refresh(); });

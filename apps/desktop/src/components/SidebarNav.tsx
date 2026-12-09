@@ -168,7 +168,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "app", app, mainTab }); }}
           className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined}
-            onClick={() => openWebApp(app.id, mainTab?.tabId)}
+            onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
             title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}\nRight-click for options · Drag to reorder`}
             className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
@@ -238,7 +238,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                 onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); void closeBrowserTab(subTab.tabId).catch(fail); } }}
                 className={cx("group/sub relative flex items-center rounded-md", subActive ? "bg-active" : "hover:bg-hover")}>
                 <button type="button" aria-current={subActive ? "page" : undefined}
-                  onClick={() => openWebApp(app.id, subTab.tabId)}
+                  onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, subTab.tabId); }}
                   title={`${subLabel}\n${subTab.url}`}
                   className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-6 pl-1.5 text-left text-xs transition-colors",
                     subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>

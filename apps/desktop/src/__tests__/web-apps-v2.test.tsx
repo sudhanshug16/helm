@@ -321,6 +321,12 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(manager).toContain("popOutApp(");
     expect(manager).toContain("dockApp(");
     expect(manager).toContain("handleTabBadge(");
+    expect(manager).toContain("restoreVisibleTabFocus");
+    expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
+    expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
+
+    const nav = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
+    expect(nav).toContain("event.currentTarget.blur()");
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
     expect(main).toContain("app.setBadgeCount(");
