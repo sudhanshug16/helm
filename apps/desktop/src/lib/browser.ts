@@ -62,6 +62,43 @@ export function formatMessageWithTabContext(text: string, tab?: Pick<PodBrowserT
   return `[Browser Tab #${tab.tabId}${app ? ` (${app.name})` : ""}: ${tab.title || tab.url} — ${tab.url}]\n\n${text}`;
 }
 
+export interface MessageTabRef { tabId: number; label: string; url: string; appName?: string }
+
+const TAB_CONTEXT = /^\[Browser Tab #(\d+)(?: \(([^()\n]*)\))?: ([^\n]*) — (\S+)\]\n\n/;
+
+/** Inverse of {@link formatMessageWithTabContext}: split the leading tab reference from the message body. */
+export function parseMessageTabContext(content: string): { tabRef?: MessageTabRef; body: string } {
+  const match = TAB_CONTEXT.exec(content);
+  if (!match) return { body: content };
+  const [whole, id, appName, title, url] = match as unknown as [string, string, string | undefined, string, string];
+  return {
+    tabRef: { tabId: Number(id), label: appName || title || urlHost(url), url, ...(appName && { appName }) },
+    body: content.slice(whole.length),
+  };
+}
+
+/** The tab the shell is showing: the Web App's tab in `app`, else the Browser's active (or first) non-app tab. */
+export function currentTab(state: {
+  section: string; browserTabs: readonly PodBrowserTab[]; activeBrowserTabId?: number; activeAppId?: string;
+}): PodBrowserTab | undefined {
+  if (state.section === "app") return state.activeAppId ? state.browserTabs.find((tab) => tab.appId === state.activeAppId) : undefined;
+  if (state.section !== "browser") return undefined;
+  const tabs = state.browserTabs.filter((tab) => !tab.appId);
+  return tabs.find((tab) => tab.tabId === state.activeBrowserTabId) ?? sortTabs(tabs)[0];
+}
+
+/** Focus and select the Browser address bar once it is on screen (it may mount a frame or two later). */
+export function focusAddressBar(attempts = 10): void {
+  if (typeof document === "undefined") return;
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Address"]');
+  if (input) {
+    input.focus();
+    input.select();
+  } else if (attempts > 0) {
+    requestAnimationFrame(() => focusAddressBar(attempts - 1));
+  }
+}
+
 /** Short chip label: `Tab: Slack · app.slack.com`. */
 export function tabContextLabel(tab: Pick<PodBrowserTab, "title" | "url">, app?: Pick<WebApp, "name">): string {
   return `Tab: ${app?.name ?? (tab.title || urlHost(tab.url))} · ${urlHost(tab.url)}`;
@@ -73,9 +110,11 @@ export function modifierMask(event: { altKey: boolean; ctrlKey: boolean; metaKey
 }
 
 /** Helm shortcuts that must reach the shell even while the remote browser has keyboard focus. */
-export function isShellShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean }): boolean {
+export function isShellShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
-  return /^[kj,1-9]$/i.test(event.key);
+  if (/^[kj,1-9]$/i.test(event.key)) return true;
+  // ⌘T new tab / ⌘W close tab / ⌘L address bar, like Chrome.
+  return /^[twl]$/i.test(event.key) && !event.shiftKey;
 }
 
 /** Map a pointer position (CSS px within the element) to logical viewport coordinates. */

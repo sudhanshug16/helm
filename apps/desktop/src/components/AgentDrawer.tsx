@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowUpRight, Globe, Link2, MessageSquare, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentId, type PodBrowserTab, type ThreadId, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -8,6 +8,73 @@ import { ActiveRunBar } from "./ActiveRunBar";
 import { ThreadMessages, useThreadRead } from "./ThreadMessages";
 import { Composer, cx, EmptyState, Kbd, RoleAvatar } from "./ui";
 import { modKey } from "../lib/presentation";
+import { isWaiting, roleWaiting } from "../lib/attention";
+
+export const DRAWER_MIN_WIDTH = 320;
+export const DRAWER_MAX_WIDTH = 720;
+export const DRAWER_DEFAULT_WIDTH = 420;
+const DRAWER_WIDTH_KEY = "helm.agentDrawerWidth";
+
+export const clampDrawerWidth = (value: number) =>
+  Number.isFinite(value) ? Math.round(Math.min(DRAWER_MAX_WIDTH, Math.max(DRAWER_MIN_WIDTH, value))) : DRAWER_DEFAULT_WIDTH;
+
+function readDrawerWidth(): number {
+  try {
+    const raw = localStorage.getItem(DRAWER_WIDTH_KEY);
+    return raw ? clampDrawerWidth(Number(raw)) : DRAWER_DEFAULT_WIDTH;
+  } catch {
+    return DRAWER_DEFAULT_WIDTH;
+  }
+}
+
+function saveDrawerWidth(width: number) {
+  try { localStorage.setItem(DRAWER_WIDTH_KEY, String(width)); } catch { /* storage unavailable: width lasts this session */ }
+}
+
+/**
+ * Drawer width, dragged from its left edge. While dragging, the native tab is hidden (as for a modal):
+ * a `WebContentsView` would otherwise swallow the pointer once it crosses into the page.
+ */
+function useDrawerWidth() {
+  const [width, setWidth] = useState(readDrawerWidth);
+  const drag = useRef<{ startX: number; startWidth: number } | null>(null);
+  const latest = useRef(width);
+  latest.current = width;
+  const end = () => {
+    if (!drag.current) return;
+    drag.current = null;
+    useHelmStore.getState().popOverlayModal();
+    saveDrawerWidth(latest.current);
+  };
+  useEffect(() => () => { if (drag.current) { drag.current = null; useHelmStore.getState().popOverlayModal(); } }, []);
+  return {
+    width,
+    handle: {
+      onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { startX: event.clientX, startWidth: latest.current };
+        useHelmStore.getState().pushOverlayModal();
+      },
+      onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => {
+        if (drag.current) setWidth(clampDrawerWidth(drag.current.startWidth + drag.current.startX - event.clientX));
+      },
+      onPointerUp: end,
+      onPointerCancel: end,
+      onLostPointerCapture: end,
+      onDoubleClick: () => { setWidth(DRAWER_DEFAULT_WIDTH); saveDrawerWidth(DRAWER_DEFAULT_WIDTH); },
+      onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+        const step = event.key === "ArrowLeft" ? 16 : event.key === "ArrowRight" ? -16 : 0;
+        if (!step) return;
+        event.preventDefault();
+        const next = clampDrawerWidth(latest.current + step);
+        setWidth(next);
+        saveDrawerWidth(next);
+      },
+    },
+  };
+}
 
 /**
  * Which tab a message references: `undefined` follows the tab on screen, `null` is detached, a number pins a picked tab.
@@ -83,7 +150,7 @@ export async function sendToAgent(roleId: AgentId, threadId: ThreadId | undefine
 
 /** Collapsible right-hand chat with any agent, docked beside a Web App or Browser tab. */
 export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
-  const { roles, role, thread, running, setAgentDrawerRole, toggleAgentDrawer, openAgent, browserTabs, webApps } = useHelmStore(useShallow((state) => {
+  const { roles, role, thread, running, setAgentDrawerRole, toggleAgentDrawer, openAgent, browserTabs, webApps, waitingIds } = useHelmStore(useShallow((state) => {
     const role = (state.agentDrawerRoleId && state.roles.find((item) => item.id === state.agentDrawerRoleId)) || defaultRoleOf(state);
     const own = role ? state.threads.filter((item) => item.roleId === role.id) : [];
     const thread = own.find((item) => item.kind === "role_main")
@@ -93,26 +160,35 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
       running: !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)),
       setAgentDrawerRole: state.setAgentDrawerRole, toggleAgentDrawer: state.toggleAgentDrawer, openAgent: state.openAgent,
       browserTabs: state.browserTabs, webApps: state.webApps,
+      // Agents with a pending approval / secure input (joined, so the selector stays shallow-stable).
+      waitingIds: state.roles.filter((item) => isWaiting(roleWaiting(state, item.id))).map((item) => item.id).join("\n"),
     };
   }));
+  const waiting = waitingIds ? new Set(waitingIds.split("\n")) : undefined;
+  const { width, handle } = useDrawerWidth();
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
   // A new on-screen tab re-attaches by default.
   useEffect(() => { setChoice(undefined); }, [contextTabId]);
   useThreadRead(thread?.id);
 
-  return <aside aria-label="Agent drawer" className="flex w-[380px] shrink-0 flex-col border-l border-line bg-rail">
+  return <aside aria-label="Agent drawer" className="relative flex shrink-0 flex-col border-l border-line bg-rail" style={{ width }}>
+    <div role="separator" aria-orientation="vertical" aria-label="Resize agent drawer" aria-valuemin={DRAWER_MIN_WIDTH}
+      aria-valuemax={DRAWER_MAX_WIDTH} aria-valuenow={width} tabIndex={0} title="Drag to resize · double-click to reset" data-drawer-resize {...handle}
+      className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none outline-none after:absolute after:inset-y-0 after:left-[3px] after:w-px after:bg-transparent after:transition-colors hover:after:bg-line-2 focus-visible:after:bg-info" />
     <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
       <RoleAvatar slug={role?.slug} size="sm" live={running} />
+      {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" data-drawer-waiting
+        aria-label="An agent needs your approval or input" title="An agent needs your approval or input — pick it below" />}
       <select aria-label="Agent" className="field h-7 min-w-0 flex-1 text-sm" value={role?.id ?? ""} disabled={!roles.length}
         onChange={(event) => setAgentDrawerRole(event.target.value as AgentId)}>
         {!roles.length && <option value="">No agents</option>}
-        {roles.map((item) => <option key={item.id} value={item.id}>{item.name}{item.kind !== "permanent" ? " (temp)" : ""}</option>)}
+        {roles.map((item) => <option key={item.id} value={item.id}>{item.name}{item.kind !== "permanent" ? " (temp)" : ""}{waiting?.has(item.id) ? " • needs approval" : ""}</option>)}
       </select>
       {role && <button type="button" className="icon-btn" title="Open full view" aria-label="Open full view" onClick={() => openAgent(role.id)}>
         <ArrowUpRight size={14} /></button>}
       <button type="button" className="icon-btn" title={`Close (${modKey}J)`} aria-label="Close agent drawer" onClick={() => toggleAgentDrawer(false)}><X size={14} /></button>
     </header>
-    {thread ? <ThreadMessages key={thread.id} threadId={thread.id} />
+    {thread ? <ThreadMessages key={thread.id} threadId={thread.id} variant="drawer" />
       : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
         <EmptyState compact icon={MessageSquare} title={role ? `Ask ${role.name}` : "No agents yet"}>
           {role ? "Ask about this page, or hand off work that needs it. Your first message opens the agent’s main thread." : "Create an agent from the sidebar."}

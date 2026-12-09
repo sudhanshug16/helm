@@ -244,11 +244,16 @@ export function Composer({ placeholder, send, disabled = false, hint, autoFocus 
       disabled && "opacity-60")}>
     <textarea ref={area} aria-label={placeholder} placeholder={placeholder} rows={1} value={value} autoFocus={autoFocus}
       onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
-      onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e); }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        // Enter sends (Shift+Enter is a newline); ⌘↵ / Ctrl+↵ always sends; Escape leaves the field.
+        if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) submit(e);
+        else if (e.key === "Escape") e.currentTarget.blur();
+      }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-base text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex items-center gap-2 px-2.5 pb-2">
       <span className="flex items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
-      <button type="submit" aria-label="Send" title="Send (Enter)" disabled={disabled || !value.trim() || action.busy}
+      <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={disabled || !value.trim() || action.busy}
         className="ml-auto grid size-7 place-items-center rounded-lg bg-primary text-primary-ink transition-opacity disabled:opacity-25">
         {action.busy ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
       </button>

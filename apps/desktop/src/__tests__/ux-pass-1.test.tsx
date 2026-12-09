@@ -1,0 +1,205 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  BUILDER_ROLE, newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type DecisionRequest,
+  type Thread, type ThreadId, type ThreadMessage, type WebApp,
+} from "@helm/protocol";
+import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
+import type { DesktopBrowserApi } from "../lib/desktop-bridge";
+import { Toast, toastPlacement } from "../components/AppShell";
+import { AgentDrawer, clampDrawerWidth, DRAWER_DEFAULT_WIDTH } from "../components/AgentDrawer";
+import { MessageRow } from "../components/ThreadMessages";
+import { BrowserView, LoadingStrip, TabStrip } from "../views/BrowserView";
+
+const serverState = useHelmStore.getInitialState();
+const initial: HelmState = { ...serverState };
+afterEach(() => {
+  Object.assign(serverState, initial);
+  useHelmStore.setState(initial, true);
+});
+
+/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
+function renderState(patch: Partial<HelmState>) {
+  Object.assign(serverState, patch);
+  useHelmStore.setState(patch);
+}
+
+const roleOf = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() });
+const orchestrator = roleOf(ORCHESTRATOR_ROLE);
+const builder = roleOf(BUILDER_ROLE);
+const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab => PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
+const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://noscrubsgroup.slack.com/", order: 0, createdAt: nowIso() };
+const fakeNative = { setBounds() {}, openDevTools: async () => {} } as unknown as DesktopBrowserApi;
+
+describe("message tab context", () => {
+  test("parseMessageTabContext round-trips formatMessageWithTabContext with an app name", () => {
+    const slack = tab({ tabId: 7, title: "Slack | #ops — weekly", url: "https://app.slack.com/client/T1/C2", appId: "app_1" });
+    const parsed = parseMessageTabContext(formatMessageWithTabContext("Summarize this channel\n\nand list owners", slack, { name: "Slack" }));
+    expect(parsed).toEqual({
+      tabRef: { tabId: 7, label: "Slack", url: "https://app.slack.com/client/T1/C2", appName: "Slack" },
+      body: "Summarize this channel\n\nand list owners",
+    });
+  });
+
+  test("parseMessageTabContext round-trips without an app name, labelling with the title", () => {
+    const parsed = parseMessageTabContext(formatMessageWithTabContext("Check it", tab({ tabId: 3, title: "Admin — Users", url: "https://admin.example.com/u" })));
+    expect(parsed).toEqual({ tabRef: { tabId: 3, label: "Admin — Users", url: "https://admin.example.com/u" }, body: "Check it" });
+  });
+
+  test("plain messages (and look-alikes not at the start) are untouched", () => {
+    expect(parseMessageTabContext("hello")).toEqual({ body: "hello" });
+    const quoted = "See [Browser Tab #3: x — https://a.com/]\n\nbody";
+    expect(parseMessageTabContext(quoted)).toEqual({ body: quoted });
+    expect(parseMessageTabContext("[Browser Tab #3: x — https://a.com/] no blank line")).toEqual({ body: "[Browser Tab #3: x — https://a.com/] no blank line" });
+  });
+
+  test("MessageRow renders a tab pill and the clean body, never the raw bracketed prefix", () => {
+    renderState({ browserTabs: [tab({ tabId: 7, url: "https://app.slack.com/client", appId: "app_slack" })], webApps: [slackApp] });
+    const content = formatMessageWithTabContext("Summarize **this** channel", tab({ tabId: 7, title: "Slack", url: "https://app.slack.com/client" }), { name: "Slack" });
+    const message: ThreadMessage = {
+      id: newId("message") as ThreadMessage["id"], threadId: newId("thread") as ThreadId, authorType: "owner", authorId: "owner", authorName: "Sam",
+      content, attachments: [], toolCalls: [], createdAt: nowIso(),
+    };
+    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} chat />);
+    expect(html).not.toContain("[Browser Tab #");
+    expect(html).toContain('data-tab-ref="7"');
+    expect(html).toContain(">Slack</span>");
+    expect(html).toContain("app.slack.com");
+    expect(html).toContain("<strong>this</strong>");
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-tab-ref="7"/); // the tab is open, so the chip is clickable
+  });
+});
+
+describe("browser shortcuts and tab helpers", () => {
+  test("⌘T / ⌘W / ⌘L reach the shell from the page, but not with Shift", () => {
+    for (const key of ["t", "w", "l", "T"]) expect(isShellShortcut({ key, metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
+    expect(isShellShortcut({ key: "t", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true })).toBe(false);
+    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(manager).toContain("const TAB_SHORTCUT = /^[twl]$/i;");
+    expect(manager).toContain("(TAB_SHORTCUT.test(input.key) && !input.shift)");
+  });
+
+  test("macOS close hides the window, Dock reopens it, and no menu accelerator owns ⌘W", () => {
+    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
+    expect(main).not.toContain('{ role: "windowMenu" }');
+    expect(main).not.toMatch(/role: "close"/);
+    expect(main).toContain('app.on("activate"');
+    expect(main).toMatch(/process\.platform === "darwin" && !quitting\) \{\s*event\.preventDefault\(\);\s*win\.hide\(\);/);
+  });
+
+  test("currentTab follows the Web App in app mode and the active non-app tab in Browser", () => {
+    const browserTabs = [tab({ tabId: 1 }), tab({ tabId: 2, pinned: true }), tab({ tabId: 3, appId: "app_slack" })];
+    expect(currentTab({ section: "browser", browserTabs, activeBrowserTabId: 1 })?.tabId).toBe(1);
+    expect(currentTab({ section: "browser", browserTabs, activeBrowserTabId: 3 })?.tabId).toBe(2); // app tabs never lead the Browser
+    expect(currentTab({ section: "app", browserTabs, activeAppId: "app_slack" })?.tabId).toBe(3);
+    expect(currentTab({ section: "board", browserTabs, activeBrowserTabId: 1 })).toBeUndefined();
+  });
+});
+
+describe("browser chrome polish", () => {
+  test("native tabs show the takeover banner above the viewport, not over it", () => {
+    renderState({ mode: "live", section: "browser", nativeBrowser: fakeNative, browserTabs: [tab({ tabId: 1, paused: true })] });
+    const html = renderToStaticMarkup(<BrowserView />);
+    expect(html).toContain("Human takeover active — agent actions are paused on this tab.");
+    expect(html).toContain("Resume agent");
+    expect(html.indexOf('data-tab-status="paused"')).toBeLessThan(html.indexOf('data-native-tab="1"'));
+    expect(html).toContain('aria-label="Open in external browser"');
+  });
+
+  test("agent-active banner offers Take over; the loading strip only renders while loading", () => {
+    renderState({ mode: "live", section: "browser", nativeBrowser: fakeNative, browserTabs: [tab({ tabId: 1, agentActive: true, loading: true })] });
+    const html = renderToStaticMarkup(<BrowserView />);
+    expect(html).toContain("Agent is acting on this tab…");
+    expect(html.indexOf('data-tab-status="agent"')).toBeLessThan(html.indexOf('data-native-tab="1"'));
+    expect(html).toContain("data-loading-strip");
+    expect(renderToStaticMarkup(<LoadingStrip loading={false} />)).toBe("");
+  });
+
+  test("Web App mode: domain pill copies the URL and an external-link button sits beside Inspect", () => {
+    renderState({
+      mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp], nativeBrowser: fakeNative,
+      browserTabs: [tab({ tabId: 8, url: "https://noscrubsgroup.slack.com/client", appId: "app_slack", loading: false })],
+    });
+    const html = renderToStaticMarkup(<BrowserView />);
+    expect(html).toMatch(/<button[^>]*aria-label="Copy URL"[^>]*>.*noscrubsgroup\.slack\.com/);
+    expect(html.indexOf('aria-label="Inspect (DevTools)"')).toBeLessThan(html.indexOf('aria-label="Open in external browser"'));
+    expect(html).not.toContain("data-loading-strip");
+    expect(html).not.toContain("data-tab-status");
+  });
+
+  test("pinned tabs explain how to unpin", () => {
+    const html = renderToStaticMarkup(<TabStrip tabs={[tab({ tabId: 2, title: "Mail", pinned: true })]} activeId={2}
+      onSelect={() => {}} onNew={() => {}} onClose={() => {}} onTogglePin={() => {}} />);
+    expect(html).toContain("Right-click to unpin");
+  });
+});
+
+describe("agent drawer", () => {
+  test("renders a resize handle at the default width and a compact drawer transcript", () => {
+    const main = { id: newId("thread"), roleId: orchestrator.id, title: "Main", kind: "role_main", status: "active", unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as unknown as Thread;
+    renderState({ mode: "live", roles: [orchestrator], defaultRoleId: orchestrator.id, threads: [main] });
+    const html = renderToStaticMarkup(<AgentDrawer />);
+    expect(html).toContain('aria-label="Resize agent drawer"');
+    expect(html).toContain("cursor-col-resize");
+    expect(html).toContain(`width:${DRAWER_DEFAULT_WIDTH}px`);
+    expect(html).toContain('data-transcript="drawer"');
+    expect(html).toContain("gap-4 px-4 py-4");
+    expect(html).not.toContain("px-8 py-8");
+    expect(clampDrawerWidth(100)).toBe(320);
+    expect(clampDrawerWidth(5000)).toBe(720);
+    expect(clampDrawerWidth(Number.NaN)).toBe(DRAWER_DEFAULT_WIDTH);
+  });
+
+  test("flags agents waiting on an approval with a static dot and a labelled option", () => {
+    const decision = {
+      id: newId("decision"), roleId: builder.id, requesterType: "agent", requesterName: "Builder", actionTool: "github.merge", actionTarget: "x",
+      actionDigest: "abc", riskClass: "code_merge", summary: "Merge", previewPayload: {}, urgentBypass: false, status: "pending", createdAt: nowIso(),
+    } as unknown as DecisionRequest;
+    renderState({ mode: "live", roles: [orchestrator, builder], defaultRoleId: orchestrator.id, decisions: [decision] });
+    const html = renderToStaticMarkup(<AgentDrawer />);
+    expect(html).toContain("data-drawer-waiting");
+    expect(html).toContain(`${builder.name} • needs approval`);
+    expect(html).not.toContain(`${orchestrator.name} • needs approval`);
+    const source = readFileSync(join(import.meta.dir, "..", "components/AgentDrawer.tsx"), "utf8");
+    expect(source).not.toMatch(/bg-warn[^"]*animate-/);
+    expect(source).toContain('"helm.agentDrawerWidth"');
+  });
+});
+
+describe("toast placement", () => {
+  test("docks in the sidebar while a native tab is on screen, else bottom-center", () => {
+    const base = { native: true, section: "browser" as const, overlayModalCount: 0, dialogOpen: false };
+    expect(toastPlacement(base)).toBe("sidebar");
+    expect(toastPlacement({ ...base, section: "app" })).toBe("sidebar");
+    expect(toastPlacement({ ...base, section: "board" })).toBe("center");
+    expect(toastPlacement({ ...base, native: false })).toBe("center");
+    expect(toastPlacement({ ...base, overlayModalCount: 1 })).toBe("center");
+    expect(toastPlacement({ ...base, dialogOpen: true })).toBe("center");
+  });
+
+  test("the docked toast sits inside the 228px sidebar rail", () => {
+    const docked = renderToStaticMarkup(<Toast text="Copied URL" placement="sidebar" onDismiss={() => {}} />);
+    expect(docked).toContain('data-toast-dock="sidebar"');
+    expect(docked).toContain("bottom-[76px] left-2.5 w-[208px]");
+    expect(docked).not.toContain("left-1/2");
+    const centered = renderToStaticMarkup(<Toast text="Saved" placement="center" onDismiss={() => {}} />);
+    expect(centered).toContain("bottom-5 left-1/2");
+  });
+});
+
+describe("composer", () => {
+  test("Enter, ⌘↵ / Ctrl+↵ send and Escape blurs", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "components/ui.tsx"), "utf8");
+    expect(source).toContain('e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)');
+    expect(source).toContain('e.key === "Escape") e.currentTarget.blur()');
+  });
+
+  test("tool chips can shrink inside narrow drawers", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "components/ThreadMessages.tsx"), "utf8");
+    expect(source).toContain('"flex min-w-0 max-w-full flex-col"');
+    expect(source).toContain("Jump to latest");
+  });
+});

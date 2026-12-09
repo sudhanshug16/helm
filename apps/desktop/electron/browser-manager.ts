@@ -20,7 +20,10 @@ import {
 import { EVENTS } from "./channels";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
+/** Helm shortcuts a focused page hands back to the shell: palette, drawer, settings, sections. */
 const SHELL_SHORTCUT = /^[kj,1-9]$/i;
+/** Chrome-style tab shortcuts (⌘T new tab, ⌘W close tab, ⌘L address bar), forwarded only without Shift. */
+const TAB_SHORTCUT = /^[twl]$/i;
 const ALLOWED_PERMISSIONS = new Set(["clipboard-sanitized-write", "fullscreen", "notifications", "pointerLock"]);
 const PROMPT_PERMISSIONS = new Set(["media", "geolocation"]);
 
@@ -358,9 +361,10 @@ export class BrowserManager {
     } else if (key === "]" && contents.navigationHistory.canGoForward()) {
       event.preventDefault();
       contents.navigationHistory.goForward();
-    } else if (SHELL_SHORTCUT.test(input.key)) {
+    } else if (SHELL_SHORTCUT.test(input.key) || (TAB_SHORTCUT.test(input.key) && !input.shift)) {
       event.preventDefault();
-      // Return focus to the shell so the palette / drawer receive typing.
+      // Return focus to the shell so the palette / drawer / address bar receive typing.
+      // preventDefault also keeps ⌘W away from any menu accelerator: the shell decides what it closes.
       this.win.webContents.focus();
       this.win.webContents.send(EVENTS.shortcut, { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
     }

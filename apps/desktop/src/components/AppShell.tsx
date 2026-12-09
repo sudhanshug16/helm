@@ -12,7 +12,8 @@ import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting } from "../lib/attention";
-import { useHelmStore, type Section } from "../store/useHelmStore";
+import { currentTab, focusAddressBar } from "../lib/browser";
+import { errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
@@ -128,6 +129,74 @@ function UpdatePill() {
   </div>;
 }
 
+/**
+ * Where the toast goes. Native `WebContentsView` tabs paint above the page, so while one is on screen (Browser / Web App,
+ * no modal hiding it) the toast docks in the sidebar rail instead of the bottom-center, where the tab would bury it.
+ */
+export function toastPlacement(input: { native: boolean; section: Section; overlayModalCount: number; dialogOpen: boolean }): "sidebar" | "center" {
+  return input.native && (input.section === "browser" || input.section === "app") && input.overlayModalCount === 0 && !input.dialogOpen
+    ? "sidebar" : "center";
+}
+
+export function Toast({ text, placement, onDismiss }: { text: string; placement: "sidebar" | "center"; onDismiss: () => void }) {
+  return <div role="status" data-toast-dock={placement}
+    className={cx("fixed z-[100] flex items-center gap-3 rounded-lg border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-fg shadow-pop animate-pop-in",
+      placement === "sidebar" ? "bottom-[76px] left-2.5 w-[208px] items-start gap-2 pl-3 text-xs"
+        : "bottom-5 left-1/2 max-w-[min(520px,calc(100vw-32px))] -translate-x-1/2 text-sm")}>
+    <span className={cx("min-w-0 flex-1", placement === "sidebar" && "pt-0.5 break-words")}>{text}</span>
+    <button className="icon-btn size-6 shrink-0" aria-label="Dismiss notification" onClick={onDismiss}><X size={13} /></button>
+  </div>;
+}
+
+async function copyUrl(url: string) {
+  const { notify } = useHelmStore.getState();
+  try {
+    await navigator.clipboard.writeText(url);
+    notify("Copied URL");
+  } catch (error) {
+    notify(errorText(error));
+  }
+}
+
+/**
+ * Chrome-style tab shortcuts (also replayed from a focused native page): ⌘T new tab, ⌘W close the Browser tab
+ * (else hide the window on macOS), ⌘L address bar / copy the Web App URL, ⌘R reload, ⌘[ / ⌘] back / forward.
+ * Returns true when the key was handled.
+ */
+export function handleBrowserShortcut(key: string, state: HelmState, shift = false): boolean {
+  if (state.mode !== "live" || document.querySelector("dialog[open]") || state.overlayModalCount > 0) return false;
+  const tab = currentTab(state);
+  const fail = (error: unknown) => state.notify(errorText(error));
+  if (key === "t" && !shift) {
+    void state.openBrowserTab({ activate: true }).then((opened) => {
+      useHelmStore.getState().openBrowser(opened.tabId);
+      requestAnimationFrame(() => focusAddressBar());
+    }, fail);
+    return true;
+  }
+  if (key === "w" && !shift) {
+    if (state.section === "browser" && tab && !tab.appId) {
+      void state.closeBrowserTab(tab.tabId).catch(fail);
+      return true;
+    }
+    if (platform === "mac") {
+      void getDesktopBridge()?.window.close().catch(fail);
+      return true;
+    }
+    return false;
+  }
+  if (!tab) return false;
+  if (key === "l" && !shift) {
+    if (state.section === "browser") focusAddressBar();
+    else void copyUrl(tab.url);
+    return true;
+  }
+  const action = key === "r" ? "reload" : key === "[" ? "back" : key === "]" ? "forward" : undefined;
+  if (!action) return false;
+  void state.navigateBrowserTab({ tabId: tab.tabId, action }).catch(fail);
+  return true;
+}
+
 export function AppShell() {
   const shell = useHelmStore(useShallow((state) => ({
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
@@ -139,8 +208,10 @@ export function AppShell() {
     // Static amber dots on Agents / Board when something there waits on an approval or secure input.
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),
+    // A native tab is on screen: dock the toast in the sidebar so the WebContentsView can't cover it.
+    nativeVisible: !!state.nativeBrowser && (state.section === "browser" || state.section === "app") && state.overlayModalCount === 0,
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting } = shell;
+  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
   const [newAgent, setNewAgent] = useState(false);
@@ -191,6 +262,10 @@ export function AppShell() {
         useHelmStore.getState().openSettings();
         return;
       }
+      if (handleBrowserShortcut(key, useHelmStore.getState(), event.shiftKey)) {
+        event.preventDefault();
+        return;
+      }
       const index = Number(key) - 1;
       if (index >= 0 && index < sections.length && !document.querySelector("dialog[open]")) {
         event.preventDefault();
@@ -213,12 +288,11 @@ export function AppShell() {
   }, [notices, dismissNotice]);
   const newTask = useCallback(() => { navigate("board"); setFocus((value) => value + 1); }, [navigate]);
 
+  const dialog = notices.length > 0 ? [...document.querySelectorAll("dialog[open]")].at(-1) : undefined;
+  const placement = toastPlacement({ native: nativeVisible, section, overlayModalCount: 0, dialogOpen: !!dialog });
   const toast = notices.length > 0 && createPortal(
-    <div role="status" className="fixed bottom-5 left-1/2 z-[100] flex max-w-[min(520px,calc(100vw-32px))] -translate-x-1/2 items-center gap-3 rounded-lg border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-sm text-fg shadow-pop animate-pop-in">
-      <span className="min-w-0 flex-1">{notices[0]}</span>
-      <button className="icon-btn size-6" aria-label="Dismiss notification" onClick={dismissNotice}><X size={13} /></button>
-    </div>,
-    [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body,
+    <Toast text={notices[0]!} placement={mode === "live" ? placement : "center"} onDismiss={dismissNotice} />,
+    dialog ?? document.body,
   );
 
   if (mode !== "live") return <>

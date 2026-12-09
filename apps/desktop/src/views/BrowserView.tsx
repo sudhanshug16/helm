@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Globe, Hand, Pencil, Pin, PinOff, Play, Plus, RotateCw, Sparkles, SquareTerminal, X,
+  ArrowLeft, ArrowRight, Bot, Check, ExternalLink, Globe, Hand, Pencil, Pin, PinOff, Play, Plus, RotateCw, Sparkles, SquareTerminal, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AgentDrawer } from "../components/AgentDrawer";
 import { BrowserCanvas } from "../components/BrowserCanvas";
 import { WebAppIcon } from "../components/WebAppIcon";
-import { cx, EmptyState, Spinner, useAction } from "../components/ui";
-import { normalizeAddress, sortTabs, urlHost } from "../lib/browser";
+import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
+import { currentTab, normalizeAddress, sortTabs, urlHost } from "../lib/browser";
 import { activePodName } from "../lib/pod-config";
 import { modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -66,6 +66,46 @@ function InspectButton({ tab }: { tab?: PodBrowserTab }) {
   return <ChromeButton label="Inspect (DevTools)" onClick={() => void action.run(() => native.openDevTools(tab.tabId))}><SquareTerminal size={13} /></ChromeButton>;
 }
 
+/** Open the tab's page in the system browser. */
+function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
+  const action = useAction();
+  if (!tab) return null;
+  const web = /^https?:/i.test(tab.url);
+  return <ChromeButton label="Open in external browser" disabled={!web} onClick={() => void action.run(() => openExternal(tab.url))}>
+    <ExternalLink size={13} /></ChromeButton>;
+}
+
+/** Thin indeterminate strip along a header's bottom edge while the page loads (nothing — and no animation — otherwise). */
+export function LoadingStrip({ loading }: { loading?: boolean }) {
+  if (!loading) return null;
+  return <div role="progressbar" aria-label="Loading page" data-loading-strip
+    className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden">
+    <div className="absolute inset-y-0 left-0 w-[35%] animate-indeterminate bg-info" />
+  </div>;
+}
+
+/**
+ * Agent / takeover status, laid out above the native viewport (never over it: a `WebContentsView` would paint on top).
+ * The remote-stream canvas renders its own banner.
+ */
+export function TabStatusBanner({ tab }: { tab: PodBrowserTab }) {
+  const updateBrowserTab = useHelmStore((state) => state.updateBrowserTab);
+  const action = useAction();
+  if (!tab.paused && !tab.agentActive) return null;
+  const paused = tab.paused;
+  return <div role="status" data-tab-status={paused ? "paused" : "agent"}
+    className={cx("flex h-9 shrink-0 items-center gap-2.5 border-b px-3 text-xs",
+      paused ? "border-[color-mix(in_srgb,var(--c-warn)_30%,transparent)] bg-warn-soft text-fg" : "border-line bg-info-soft text-fg")}>
+    {paused ? <Hand size={13} className="shrink-0 text-warn" /> : <Bot size={13} className="shrink-0 text-info" />}
+    <span className="min-w-0 flex-1 truncate">
+      {paused ? "Human takeover active — agent actions are paused on this tab." : "Agent is acting on this tab…"}</span>
+    <button type="button" className="btn btn-ghost h-6 shrink-0 px-2 text-xs" disabled={action.busy}
+      onClick={() => void action.run(() => updateBrowserTab({ tabId: tab.tabId, paused: !paused }))}>
+      {paused ? <><Play size={12} /> Resume agent</> : <><Hand size={12} /> Take over</>}
+    </button>
+  </div>;
+}
+
 const hiddenBounds = (tabId: number) => ({ tabId, x: 0, y: 0, width: 0, height: 0, visible: false });
 
 /**
@@ -109,7 +149,9 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
 /** Main stage + optional docked Agent Drawer. */
 function Stage({ tab, empty }: { tab?: PodBrowserTab; empty: ReactNode }) {
   const { drawerOpen, native } = useHelmStore(useShallow((state) => ({ drawerOpen: state.agentDrawerOpen, native: !!state.nativeBrowser })));
-  const view = tab && (native ? <NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /> : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
+  const view = tab && (native
+    ? <><TabStatusBanner tab={tab} /><NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /></>
+    : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="flex min-h-0 flex-1">
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">{view ?? empty}</div>
     {drawerOpen && <AgentDrawer contextTabId={tab?.tabId} />}
@@ -118,10 +160,12 @@ function Stage({ tab, empty }: { tab?: PodBrowserTab; empty: ReactNode }) {
 
 function AddressBar({ tab }: { tab: PodBrowserTab }) {
   const navigateBrowserTab = useHelmStore((state) => state.navigateBrowserTab);
-  const [value, setValue] = useState(tab.url);
+  // A fresh tab shows an empty, focused field rather than `about:blank`.
+  const shown = tab.url === "about:blank" ? "" : tab.url;
+  const [value, setValue] = useState(shown);
   const [editing, setEditing] = useState(false);
   const action = useAction();
-  useEffect(() => { if (!editing) setValue(tab.url); }, [tab.url, editing]);
+  useEffect(() => { if (!editing) setValue(shown); }, [shown, editing]);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const url = normalizeAddress(value);
@@ -131,10 +175,10 @@ function AddressBar({ tab }: { tab: PodBrowserTab }) {
     void action.run(() => navigateBrowserTab({ tabId: tab.tabId, url }));
   };
   return <form onSubmit={submit} className="flex min-w-0 flex-1">
-    <input aria-label="Address" spellCheck={false} value={value} placeholder="Search or enter address"
+    <input aria-label="Address" spellCheck={false} value={value} placeholder="Search or enter address" autoFocus={!shown}
       onFocus={(event) => { setEditing(true); event.currentTarget.select(); }} onBlur={() => setEditing(false)}
       onChange={(event) => setValue(event.target.value)}
-      onKeyDown={(event) => { if (event.key === "Escape") { setValue(tab.url); event.currentTarget.blur(); } }}
+      onKeyDown={(event) => { if (event.key === "Escape") { setValue(shown); event.currentTarget.blur(); } }}
       className="field h-7 min-w-0 flex-1 font-mono text-xs" />
   </form>;
 }
@@ -151,10 +195,14 @@ export function TabStrip({ tabs, activeId, onSelect, onNew, onClose, onTogglePin
     const active = tab.tabId === activeId;
     return <div key={tab.tabId} role="tab" aria-selected={active} data-tab-id={tab.tabId} data-pinned={tab.pinned || undefined}
       onContextMenu={(event) => { event.preventDefault(); onTogglePin(tab); }}
+      // Middle-click closes a regular tab, like Chrome (mousedown is swallowed so it doesn't start autoscroll).
+      onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+      onAuxClick={(event) => { if (event.button === 1 && !tab.pinned) { event.preventDefault(); onClose(tab.tabId); } }}
       className={cx("group relative flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors",
         tab.pinned ? "max-w-[44px]" : "w-[180px]",
         active ? "border-line-2 bg-surface text-fg" : "border-transparent text-fg-2 hover:bg-hover hover:text-fg")}>
-      <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={() => onSelect(tab.tabId)} title={`${tab.title || tab.url}\n${tab.url}`}>
+      <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={() => onSelect(tab.tabId)}
+        title={`${tab.title || tab.url}\n${tab.url}${tab.pinned ? "\nRight-click to unpin" : ""}`}>
         <TabFavicon tab={tab} />
         {tab.pinned ? <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" /> : <span className="min-w-0 flex-1 truncate">{tab.title || urlHost(tab.url) || "New tab"}</span>}
         {tab.agentActive && <Bot size={11} className="shrink-0 text-info" aria-label="Agent active" />}
@@ -218,8 +266,7 @@ function BrowserMode() {
   const action = useAction();
   // Web App tabs live behind their sidebar entries; the strip holds everything else.
   const tabs = allTabs.filter((tab) => !tab.appId);
-  const ordered = sortTabs(tabs);
-  const active = tabs.find((tab) => tab.tabId === activeBrowserTabId) ?? ordered[0];
+  const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string) => openBrowserTab({ ...(url && { url }), activate: true });
 
@@ -228,29 +275,37 @@ function BrowserMode() {
       <TabStrip tabs={tabs} activeId={active?.tabId} onSelect={(tabId) => { openBrowser(tabId); void updateBrowserTab({ tabId, active: true }).catch(() => {}); }}
         onNew={() => void action.run(() => open())} onClose={(tabId) => void action.run(() => closeBrowserTab(tabId))} onTogglePin={pin} />
     </header>
-    {active && <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+    {active && <div className="relative flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
       <NavButtons tab={active} />
       <AddressBar key={active.tabId} tab={active} />
       <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
         {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
       <InspectButton tab={active} />
+      <ExternalButton tab={active} />
       <TakeoverButton tab={active} />
       <AskAgentButton />
+      <LoadingStrip loading={active.loading} />
     </div>}
     <Stage tab={active} empty={<StartPage podName={podName} apps={webApps} onOpen={(url) => open(url)} />} />
   </div>;
 }
 
 function WebAppMode() {
-  const { app, tab, session, openBrowserTab, openWebAppModal } = useHelmStore(useShallow((state) => {
+  const { app, tab, session, openBrowserTab, openWebAppModal, notify } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
     return {
       app, tab: app ? state.browserTabs.find((item) => item.appId === app.id) : undefined, session: state.session,
-      openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
+      openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal, notify: state.notify,
     };
   }));
   const [error, setError] = useState<string>();
+  const [copied, setCopied] = useState(false);
   const appId = app?.id;
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
   // Open (or focus) the app's persistent pod tab, so leaving and coming back keeps you signed in.
   useEffect(() => {
     if (!appId) return;
@@ -267,17 +322,25 @@ function WebAppMode() {
   </div>;
 
   return <div className="flex min-h-0 flex-1 flex-col">
-    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-4">
+    <header data-drag-region className="relative flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-4">
       <WebAppIcon app={app} favIconUrl={tab?.favIconUrl} size={18} />
       <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{app.name}</h1>
       <NavButtons tab={tab} />
-      <span className="pill min-w-0 max-w-[280px] font-mono text-2xs" title={tab?.url ?? app.url}>
-        <span className="truncate">{urlHost(tab?.url || app.url)}</span></span>
+      <button type="button" className="pill min-w-0 max-w-[280px] font-mono text-2xs transition-colors hover:border-line-2 hover:text-fg"
+        title={`${tab?.url || app.url}\nClick to copy URL`} aria-label="Copy URL"
+        onClick={() => {
+          const url = tab?.url || app.url;
+          void navigator.clipboard.writeText(url).then(() => { setCopied(true); notify("Copied URL"); }, (reason: unknown) => notify(errorText(reason)));
+        }}>
+        {copied && <Check size={10} className="shrink-0 text-ok" />}
+        <span className="truncate">{urlHost(tab?.url || app.url)}</span></button>
       <span data-drag-region className="flex-1" />
       <InspectButton tab={tab} />
+      <ExternalButton tab={tab} />
       <TakeoverButton tab={tab} />
       <button type="button" className="icon-btn size-7" title="Edit web app" aria-label="Edit web app" onClick={() => openWebAppModal({ id: app.id })}><Pencil size={13} /></button>
       <AskAgentButton />
+      <LoadingStrip loading={tab?.loading} />
     </header>
     <Stage tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>

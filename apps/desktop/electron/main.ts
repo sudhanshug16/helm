@@ -112,7 +112,16 @@ function buildMenu(): void {
         { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" },
       ],
     },
-    { role: "windowMenu" },
+    // No `Close` (⌘W) accelerator: the shell owns ⌘W (close the active Browser tab, else hide the window on macOS).
+    {
+      label: "Window",
+      submenu: [
+        { role: "minimize" },
+        ...(process.platform === "darwin"
+          ? [{ role: "zoom" as const }, { type: "separator" as const }, { role: "front" as const }]
+          : []),
+      ],
+    },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -197,7 +206,14 @@ if (!app.requestSingleInstanceLock()) {
   app.on("second-instance", () => {
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
     mainWindow.focus();
+  });
+
+  // macOS: clicking the Dock icon brings the hidden window back with its tabs and helmd intact.
+  app.on("activate", () => {
+    mainWindow?.show();
+    mainWindow?.focus();
   });
 
   app.on("before-quit", (event) => {
@@ -215,7 +231,14 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow = createWindow();
     rewriteShellOrigin(mainWindow);
     browserManager = new BrowserManager(mainWindow, { version: app.getVersion(), loopbackToken: () => readOwnerToken() });
-    mainWindow.on("close", () => {
+    const win = mainWindow;
+    win.on("close", (event) => {
+      // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.
+      if (process.platform === "darwin" && !quitting) {
+        event.preventDefault();
+        win.hide();
+        return;
+      }
       browserManager?.dispose();
       browserManager = undefined;
     });

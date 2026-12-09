@@ -1,7 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, GitBranch, History, MessageSquare, Paperclip, RotateCcw, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowDown, ChevronDown, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw, Wrench } from "lucide-react";
 import type { AgentRun, ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, latestRun, shortTime } from "../lib/presentation";
 import { markThreadRead, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { cx, EmptyState, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction, type Tone } from "./ui";
@@ -42,7 +43,7 @@ function pretty(value: unknown) {
 function ToolCallChip({ call }: { call: ToolCall }) {
   const [open, setOpen] = useState(false);
   const preview = toolArgsPreview(call.input);
-  return <div className={cx("flex flex-col", open && "w-full")}>
+  return <div className={cx("flex min-w-0 max-w-full flex-col", open && "w-full")}>
     <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} title={call.error ?? `${call.tool} · ${call.status}`}
       className={cx("pill max-w-full gap-1.5 text-left transition-colors hover:border-line-2", toneClassFor(call.status))}>
       {call.status === "running" ? <Spinner size={10} className="text-current" /> : <Wrench size={10} />}
@@ -69,13 +70,36 @@ function ToolCalls({ calls }: { calls: ToolCall[] }) {
   return <div className="mt-2 flex flex-wrap gap-1">{calls.map((call) => <ToolCallChip key={call.id} call={call} />)}</div>;
 }
 
-const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, onFork }: {
+/** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that jumps to the tab when it is still open. */
+export function TabRefChip({ tabRef }: { tabRef: MessageTabRef }) {
+  const { appId, open } = useHelmStore(useShallow((state) => {
+    const tab = state.browserTabs.find((item) => item.tabId === tabRef.tabId);
+    return { open: !!tab, appId: tab?.appId };
+  }));
+  const go = () => {
+    const state = useHelmStore.getState();
+    if (appId) return state.openWebApp(appId);
+    state.openBrowser(tabRef.tabId);
+    void state.updateBrowserTab({ tabId: tabRef.tabId, active: true }).catch(() => {});
+  };
+  return <button type="button" disabled={!open} onClick={go} data-tab-ref={tabRef.tabId}
+    title={`${tabRef.url}${open ? "\nOpen this tab" : "\nThis tab is no longer open"}`}
+    className="mb-1.5 inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-surface px-1.5 text-2xs text-fg-2 transition-colors enabled:hover:border-line-2 enabled:hover:text-fg disabled:opacity-60">
+    <Globe size={11} className="shrink-0 text-fg-3" />
+    <span className="min-w-0 truncate font-medium">{tabRef.label}</span>
+    <span className="max-w-[140px] shrink-0 truncate text-fg-3">{urlHost(tabRef.url)}</span>
+  </button>;
+}
+
+export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, onFork }: {
   message: ThreadMessage; fallbackSlug?: string; focused: boolean; chat: boolean; onFork?: (message: ThreadMessage) => Promise<unknown>;
 }) {
   const isAgent = message.authorType === "agent";
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
+  const { tabRef, body } = useMemo(() => owner ? parseMessageTabContext(message.content) : { tabRef: undefined, body: message.content },
+    [owner, message.content]);
   return <article id={message.id}
     className={cx("group relative flex gap-3", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
     {isAgent ? <RoleAvatar slug={slug} /> : <Initial name={message.authorName || "System"} />}
@@ -87,8 +111,9 @@ const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, ch
         {onFork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover:opacity-100" type="button" title="Branch a side chat from here"
           aria-label="Branch from this message" disabled={action.busy} onClick={() => void action.run(() => onFork(message))}><GitBranch size={12} /></button>}
       </header>
-      <div className={cx(owner && chat && "mt-1 rounded-lg border border-line bg-surface px-3.5 py-2.5")}>
-        <Markdown content={message.content} />
+      <div className={cx("min-w-0", owner && chat && "mt-1 rounded-lg border border-line bg-surface px-3.5 py-2.5")}>
+        {tabRef && <TabRefChip tabRef={tabRef} />}
+        <Markdown content={body} />
       </div>
       <ToolCalls calls={message.toolCalls} />
       {message.attachments.length > 0 && <div className="mt-2 flex flex-wrap gap-1">{message.attachments.map((item) =>
@@ -160,7 +185,9 @@ export function selectStreamSignal(threadId?: ThreadId) {
  * inline form used inside the task inspector. Neither uses chat bubbles for agents.
  */
 export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "chat" }: {
-  threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>; variant?: "chat" | "document";
+  threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
+  /** `drawer` is the chat transcript with compact padding, for the narrow Agent Drawer. */
+  variant?: "chat" | "drawer" | "document";
 }) {
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
@@ -169,7 +196,9 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
   const timeline = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
   const older = useAction();
-  const chat = variant === "chat";
+  const [atBottom, setAtBottom] = useState(true);
+  const chat = variant !== "document";
+  const compact = variant === "drawer";
   useEffect(() => {
     if (chat && nearBottom.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [chat, threadId, messagesForThread, streamed, failedRun]);
@@ -193,7 +222,14 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
     });
   };
 
-  const list = <div className={cx("flex flex-col", chat ? "mx-auto w-full max-w-[760px] gap-6 px-8 py-8" : "gap-5")}>
+  const jumpToLatest = () => {
+    const node = timeline.current;
+    nearBottom.current = true;
+    setAtBottom(true);
+    node?.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+  };
+
+  const list = <div className={cx("flex flex-col", compact ? "w-full gap-4 px-4 py-4" : chat ? "mx-auto w-full max-w-[760px] gap-6 px-8 py-8" : "gap-5")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
@@ -208,9 +244,15 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
   </div>;
 
   if (!chat) return list;
-  return <div ref={timeline} className="min-h-0 flex-1 overflow-y-auto"
-    onScroll={(event) => {
-      const node = event.currentTarget;
-      nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
-    }}>{list}</div>;
+  return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript={variant}>
+    <div ref={timeline} className="min-h-0 flex-1 overflow-y-auto"
+      onScroll={(event) => {
+        const node = event.currentTarget;
+        nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+        if (nearBottom.current !== atBottom) setAtBottom(nearBottom.current);
+      }}>{list}</div>
+    {!atBottom && <button type="button" onClick={jumpToLatest} aria-label="Jump to latest message"
+      className="absolute bottom-3 left-1/2 z-10 flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised px-3 text-xs text-fg-2 shadow-pop transition-colors animate-fade-in hover:text-fg">
+      <ArrowDown size={12} /> Jump to latest</button>}
+  </div>;
 }
