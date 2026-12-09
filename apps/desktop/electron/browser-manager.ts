@@ -606,6 +606,11 @@ export class BrowserManager {
     }, 16);
   }
 
+  /** Currently visible native tab webContents (for direct dictation paste inside Web Apps / Browser). */
+  visibleContents(): WebContents | undefined {
+    return this.visibleId !== undefined ? this.tabs.get(this.visibleId)?.view.webContents : undefined;
+  }
+
   /** For tests / diagnostics. */
   get contents(): WebContents[] {
     return [...this.tabs.values()].map((tab) => tab.view.webContents);

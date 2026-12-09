@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
+import { cancelDictation, syncDictationShortcut, toggleDictation } from "../lib/dictation-recorder";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
@@ -318,6 +319,19 @@ export function AppShell() {
       window.dispatchEvent(new KeyboardEvent("keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
   }, []);
+  useEffect(() => {
+    // System-wide Helm Dictation hotkey listener + shortcut sync (stays active even when window is hidden).
+    const dictation = getDesktopBridge()?.dictation;
+    if (!dictation || mode !== "live") return;
+    void syncDictationShortcut();
+    const unsubToggle = dictation.onToggle(({ appName }) => {
+      void toggleDictation({ appName });
+    });
+    const unsubCancel = dictation.onCancel(() => {
+      void cancelDictation();
+    });
+    return () => { unsubToggle(); unsubCancel(); };
+  }, [mode, session]);
   useEffect(() => {
     if (!notices.length) return;
     const timer = setTimeout(dismissNotice, 4800);

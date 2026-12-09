@@ -1,0 +1,744 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import type { HelmCore } from "@helm/core";
+import {
+  DICTATION_HISTORY_SETTING_KEY,
+  DICTATION_SETTING_KEY,
+  DictationConfig,
+  DictationHistoryEntry,
+  DictationProvider,
+  DictationTranscribeInput,
+  mergeDictationConfig,
+  ulid,
+  type DictationConfigPatch,
+  type DictationEngine,
+  type DictationPolishProvider,
+  type DictationProviderStatus,
+  type DictationSnippet,
+  type DictationStatus,
+  type DictationTranscribeResult,
+} from "@helm/protocol";
+import type { ToolRegistry } from "../agents/tool-registry";
+import type { SecretStore } from "../secrets";
+import { findExecutable } from "../acp/presets";
+import type { Logger } from "../util/log";
+
+type Env = Record<string, string | undefined>;
+export type LocalCliRunner = (binary: string, args: string[], timeoutMs: number) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+
+const MAX_HISTORY = 50;
+const MAX_SPOOLED_FILES = 30;
+const LOCAL_CLI_CANDIDATES = ["whisper-cli", "whisper-cpp", "mlx_whisper", "whisper"] as const;
+
+const DEFAULT_STT_MODEL: Record<"groq" | "openai" | "gemini" | "local-http", string> = {
+  groq: "whisper-large-v3-turbo",
+  openai: "gpt-4o-mini-transcribe",
+  gemini: "gemini-2.5-flash",
+  "local-http": "whisper-1",
+};
+
+const DEFAULT_POLISH_MODEL: Record<Exclude<DictationPolishProvider, "auto">, string> = {
+  groq: "llama-3.3-70b-versatile",
+  openai: "gpt-4o-mini",
+  gemini: "gemini-2.5-flash",
+  anthropic: "claude-haiku-4-5",
+};
+
+const MIME_EXT: Record<string, string> = {
+  "audio/webm": "webm",
+  "audio/ogg": "ogg",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/flac": "flac",
+};
+
+function defaultCliRunner(binary: string, args: string[], timeoutMs: number): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(binary, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error && (error as NodeJS.ErrnoException).code === "ENOENT") return reject(error);
+      const exitCode = error && typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : error ? 1 : 0;
+      resolve({ exitCode, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    });
+  });
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Apply configured voice snippets (case-insensitive whole-phrase match). */
+export function applyDictationSnippets(text: string, snippets: readonly DictationSnippet[]): string {
+  let out = text;
+  for (const snippet of snippets) {
+    const trigger = snippet.trigger.trim();
+    if (!trigger) continue;
+    const pattern = new RegExp(`(?<!\\w)${escapeRegex(trigger)}(?!\\w)`, "gi");
+    out = out.replace(pattern, snippet.replacement);
+  }
+  return out;
+}
+
+/** Build the Wispr-Flow-style polish instructions, preserving dictionary terms and adapting lightly to the active app. */
+export function buildPolishPrompt(config: Pick<DictationConfig, "dictionary">, appName?: string): string {
+  const lines = [
+    "You are a fast, faithful dictation post-processor (like Wispr Flow).",
+    "Transform raw spoken dictation into clean, ready-to-paste text:",
+    "- Remove filler words (um, uh, er, like, you know) and false starts.",
+    "- Resolve spoken self-corrections (e.g. 'meet at 3, actually make it 4' -> 'Meet at 4.').",
+    "- Add natural punctuation, capitalization, and paragraphs or bullet points when clearly intended.",
+    "- Keep the speaker's exact meaning, wording, and voice. Do NOT expand, summarize, answer questions, or add commentary.",
+    "- Return ONLY the cleaned text with no surrounding quotes or preamble.",
+  ];
+  if (appName) {
+    lines.push(`Target app: ${appName} (match its natural register — crisp and casual for chat like Slack, clean prose for email/docs, preserve exact code/CLI tokens for editors/terminals).`);
+  }
+  if (config.dictionary.length > 0) {
+    lines.push(`Personal dictionary — always spell these terms exactly as written when spoken: ${config.dictionary.join(", ")}.`);
+  }
+  return lines.join("\n");
+}
+
+function mimeToExt(mimeType: string): string {
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "audio/webm";
+  return MIME_EXT[base] ?? "webm";
+}
+
+function cleanMime(mimeType: string): string {
+  return mimeType.split(";")[0]?.trim().toLowerCase() || "audio/webm";
+}
+
+function isRetryableError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /\((429|500|502|503|504)\)|fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|network|socket/i.test(msg);
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export class DictationService {
+  private readonly env: Env;
+  private readonly fetchImpl: typeof fetch;
+  private readonly cliRunner: LocalCliRunner;
+  private readonly spoolDir?: string;
+  private readonly retryDelayMs: number;
+
+  constructor(private readonly deps: {
+    core: Pick<HelmCore, "settings" | "clock">;
+    secrets: SecretStore;
+    /** Pod data directory: when set, incoming audio is spooled to `<dataDir>/dictation/` before calling any remote API. */
+    dataDir?: string;
+    env?: Env;
+    fetch?: typeof fetch;
+    cliRunner?: LocalCliRunner;
+    retryDelayMs?: number;
+    logger?: Logger;
+  }) {
+    this.env = deps.env ?? process.env;
+    this.fetchImpl = deps.fetch ?? fetch;
+    this.cliRunner = deps.cliRunner ?? defaultCliRunner;
+    this.spoolDir = deps.dataDir ? join(deps.dataDir, "dictation") : undefined;
+    this.retryDelayMs = deps.retryDelayMs ?? 1200;
+  }
+
+  getConfig(): DictationConfig {
+    const stored = DictationConfig.safeParse(this.deps.core.settings.get<unknown>(DICTATION_SETTING_KEY, undefined));
+    return stored.success ? stored.data : DictationConfig.parse({});
+  }
+
+  setConfig(patch: DictationConfigPatch): { config: DictationConfig; status: DictationStatus } {
+    const next = mergeDictationConfig(this.getConfig(), patch);
+    this.deps.core.settings.set(DICTATION_SETTING_KEY, next);
+    return { config: next, status: this.getStatus(next) };
+  }
+
+  getHistory(): DictationHistoryEntry[] {
+    const raw = this.deps.core.settings.get<unknown[]>(DICTATION_HISTORY_SETTING_KEY, []);
+    if (!Array.isArray(raw)) return [];
+    const parsed: DictationHistoryEntry[] = [];
+    for (const item of raw) {
+      const result = DictationHistoryEntry.safeParse(item);
+      if (result.success) parsed.push(result.data);
+    }
+    return parsed;
+  }
+
+  getEntry(id: string): DictationHistoryEntry | undefined {
+    return this.getHistory().find((item) => item.id === id);
+  }
+
+  clearHistory(): { ok: true } {
+    this.deps.core.settings.set(DICTATION_HISTORY_SETTING_KEY, []);
+    return { ok: true };
+  }
+
+  private recordHistory(entry: DictationHistoryEntry): void {
+    const next = [entry, ...this.getHistory().filter((item) => item.id !== entry.id)].slice(0, MAX_HISTORY);
+    this.deps.core.settings.set(DICTATION_HISTORY_SETTING_KEY, next);
+  }
+
+  /** Spool raw audio to disk BEFORE calling any remote API so long recordings can never be lost on disconnect. */
+  private spoolAudio(id: string, audioBase64: string, mimeType: string): string | undefined {
+    if (!this.spoolDir) return undefined;
+    try {
+      mkdirSync(this.spoolDir, { recursive: true });
+      const ext = mimeToExt(mimeType);
+      const filePath = join(this.spoolDir, `${id}.${ext}`);
+      writeFileSync(filePath, Buffer.from(audioBase64, "base64"));
+      this.pruneSpool();
+      return filePath;
+    } catch (error) {
+      this.deps.logger?.warn("failed to spool dictation audio", { id, error: error instanceof Error ? error.message : String(error) });
+      return undefined;
+    }
+  }
+
+  private pruneSpool(): void {
+    if (!this.spoolDir || !existsSync(this.spoolDir)) return;
+    try {
+      const files = readdirSync(this.spoolDir)
+        .map((name) => {
+          const full = join(this.spoolDir!, name);
+          return { full, mtime: statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+      for (const stale of files.slice(MAX_SPOOLED_FILES)) {
+        try { rmSync(stale.full, { force: true }); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+
+  private resolveKey(secretName: string, envNames: readonly string[]): { value: string; source: string } | undefined {
+    const fromVault = this.deps.secrets.resolveRef(`secret:${secretName}`);
+    if (fromVault) return { value: fromVault, source: `secret:${secretName}` };
+    for (const envName of envNames) {
+      const val = this.env[envName]?.trim();
+      if (val) return { value: val, source: `env:${envName}` };
+    }
+    return undefined;
+  }
+
+  private findLocalCli(config: DictationConfig): string | undefined {
+    if (config.localCliPath) return findExecutable(config.localCliPath, this.env)?.path;
+    for (const candidate of LOCAL_CLI_CANDIDATES) {
+      const found = findExecutable(candidate, this.env);
+      if (found) return found.path;
+    }
+    return undefined;
+  }
+
+  getStatus(configOverride?: DictationConfig): DictationStatus {
+    const config = configOverride ?? this.getConfig();
+    const groqKey = this.resolveKey("groq_api_key", ["GROQ_API_KEY"]);
+    const openaiKey = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]);
+    const geminiKey = this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+    const anthropicKey = this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
+    const localCli = this.findLocalCli(config);
+
+    const providers: DictationProviderStatus[] = [
+      {
+        id: "groq",
+        label: "Groq Whisper",
+        available: !!groqKey,
+        detail: groqKey ? `Ready via ${groqKey.source} (${config.provider === "groq" && config.model ? config.model : DEFAULT_STT_MODEL.groq})` : "Add secret:groq_api_key or GROQ_API_KEY (~200ms latency)",
+      },
+      {
+        id: "openai",
+        label: "OpenAI Transcribe",
+        available: !!openaiKey,
+        detail: openaiKey ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai})` : "Add secret:openai_api_key or OPENAI_API_KEY",
+      },
+      {
+        id: "gemini",
+        label: "Gemini Audio",
+        available: !!geminiKey,
+        detail: geminiKey ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini})` : "Add secret:gemini_api_key or GEMINI_API_KEY (single-shot transcribe + polish)",
+      },
+      {
+        id: "local-http",
+        label: "Local Whisper Server",
+        available: !!config.baseUrl,
+        detail: config.baseUrl ? `Configured at ${config.baseUrl}` : "Point to a local OpenAI-compatible server (whisper.cpp, faster-whisper, MLX)",
+      },
+      {
+        id: "local-cli",
+        label: "Local Whisper CLI",
+        available: !!localCli,
+        detail: localCli ? `Detected ${localCli}` : "Install whisper-cli or mlx_whisper for offline $0 transcription",
+      },
+    ];
+
+    const availableById = new Map(providers.map((item) => [item.id, item]));
+    let activeProvider: DictationEngine | undefined;
+    if (config.provider === "auto") {
+      // Auto preference: local HTTP (zero cost if user configured it) -> Groq (fastest) -> OpenAI -> Gemini -> local CLI.
+      const order: DictationEngine[] = ["local-http", "groq", "openai", "gemini", "local-cli"];
+      activeProvider = order.find((id) => availableById.get(id)?.available);
+    } else if (availableById.get(config.provider)?.available) {
+      activeProvider = config.provider;
+    }
+
+    const polishKeyMap: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined> = {
+      groq: groqKey,
+      openai: openaiKey,
+      gemini: geminiKey,
+      anthropic: anthropicKey,
+    };
+    const chosenPolish = this.resolvePolishEngine(config, activeProvider, polishKeyMap);
+
+    return {
+      ready: !!activeProvider,
+      activeProvider,
+      providers,
+      polishAvailable: !!chosenPolish,
+      polishDetail: !config.polish
+        ? "Disabled (raw transcript)"
+        : chosenPolish
+          ? `${chosenPolish.provider} · ${chosenPolish.model}`
+          : "No LLM key configured — will return raw transcript",
+    };
+  }
+
+  private resolvePolishEngine(
+    config: DictationConfig,
+    sttProvider: DictationEngine | undefined,
+    keys: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined>,
+  ): { provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string } | undefined {
+    if (!config.polish) return undefined;
+    if (config.polishProvider !== "auto") {
+      const k = keys[config.polishProvider];
+      if (!k) return undefined;
+      return { provider: config.polishProvider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[config.polishProvider], apiKey: k.value };
+    }
+    const order: Exclude<DictationPolishProvider, "auto">[] = [];
+    if (sttProvider === "groq" || sttProvider === "openai" || sttProvider === "gemini") order.push(sttProvider);
+    for (const fallback of ["groq", "openai", "gemini", "anthropic"] as const) {
+      if (!order.includes(fallback)) order.push(fallback);
+    }
+    for (const provider of order) {
+      const k = keys[provider];
+      if (k) return { provider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[provider], apiKey: k.value };
+    }
+    return undefined;
+  }
+
+  /** Re-transcribe a saved or failed dictation from its spooled audio file on disk. */
+  async retry(id: string, opts: { rawOnly?: boolean; provider?: DictationProvider } = {}): Promise<DictationTranscribeResult> {
+    const existing = this.getEntry(id);
+    if (!existing) throw new Error(`Dictation ${id} not found in history.`);
+    if (!existing.audioPath || !existsSync(existing.audioPath)) {
+      throw new Error(`Audio file for dictation ${id} is no longer on this pod${existing.audioPath ? ` (${existing.audioPath})` : ""}.`);
+    }
+    const audioBase64 = readFileSync(existing.audioPath).toString("base64");
+    return this.transcribe({
+      entryId: existing.id,
+      audioBase64,
+      mimeType: existing.mimeType ?? "audio/webm",
+      durationMs: existing.durationMs,
+      appName: existing.appName,
+      audioPath: existing.audioPath,
+      rawOnly: opts.rawOnly,
+      provider: opts.provider,
+    });
+  }
+
+  async transcribe(rawInput: unknown): Promise<DictationTranscribeResult> {
+    const started = Date.now();
+    const input = DictationTranscribeInput.parse(rawInput);
+    const savedConfig = this.getConfig();
+    const config = input.provider ? { ...savedConfig, provider: input.provider } : savedConfig;
+    const id = input.entryId ?? `dct_${ulid()}`;
+    const spooledPath = this.spoolAudio(id, input.audioBase64, input.mimeType) ?? input.audioPath;
+    const status = this.getStatus(config);
+    const engine = status.activeProvider;
+
+    const recordFailure = (error: unknown, providerLabel: string) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.recordHistory({
+        id,
+        status: "failed",
+        rawText: "",
+        text: "",
+        provider: providerLabel,
+        polished: false,
+        durationMs: input.durationMs,
+        ...(input.appName && { appName: input.appName }),
+        ...(spooledPath && { audioPath: spooledPath }),
+        mimeType: cleanMime(input.mimeType),
+        error: message.slice(0, 500),
+        createdAt: this.deps.core.clock().toISOString(),
+      });
+    };
+
+    if (!engine) {
+      const err = new Error(
+        config.provider === "auto"
+          ? "No dictation engine is configured. Add a Groq, OpenAI, or Gemini API key in Settings → Secrets, or configure a local Whisper server/CLI in Settings → Dictation."
+          : `Dictation engine "${config.provider}" is not ready. Check Settings → Dictation.`,
+      );
+      if (spooledPath) recordFailure(err, config.provider);
+      throw err;
+    }
+
+    const wantPolish = config.polish && !input.rawOnly;
+    let rawText = "";
+    let finalText = "";
+    let polished = false;
+
+    const runSttWithRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (firstError) {
+        if (!isRetryableError(firstError)) throw firstError;
+        this.deps.logger?.warn("dictation transcription transient failure; retrying once", {
+          id, engine, error: firstError instanceof Error ? firstError.message : String(firstError),
+        });
+        await sleep(this.retryDelayMs);
+        return fn();
+      }
+    };
+
+    try {
+      if (engine === "gemini") {
+        const key = this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"])!;
+        const model = config.model ?? DEFAULT_STT_MODEL.gemini;
+        const text = await runSttWithRetry(() => this.transcribeWithGemini(input, config, key.value, model, wantPolish));
+        rawText = text;
+        finalText = applyDictationSnippets(text, config.snippets);
+        polished = wantPolish;
+      } else {
+        if (engine === "groq") {
+          const key = this.resolveKey("groq_api_key", ["GROQ_API_KEY"])!;
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, "https://api.groq.com/openai/v1", config.model ?? DEFAULT_STT_MODEL.groq, key.value));
+        } else if (engine === "openai") {
+          const key = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"])!;
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, "https://api.openai.com/v1", config.model ?? DEFAULT_STT_MODEL.openai, key.value));
+        } else if (engine === "local-http") {
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, config.baseUrl!, config.model ?? DEFAULT_STT_MODEL["local-http"], undefined));
+        } else {
+          const binary = this.findLocalCli(config)!;
+          rawText = await this.transcribeLocalCli(input, config, binary);
+        }
+        rawText = rawText.trim();
+        const withSnippets = applyDictationSnippets(rawText, config.snippets);
+        finalText = withSnippets;
+
+        if (wantPolish && withSnippets) {
+          const keys = {
+            groq: this.resolveKey("groq_api_key", ["GROQ_API_KEY"]),
+            openai: this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]),
+            gemini: this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+            anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
+          };
+          const polishEngine = this.resolvePolishEngine(config, engine, keys);
+          if (polishEngine) {
+            try {
+              const cleaned = await this.polishText(withSnippets, config, polishEngine, input.appName);
+              if (cleaned) {
+                finalText = applyDictationSnippets(cleaned, config.snippets);
+                polished = true;
+              }
+            } catch (error) {
+              this.deps.logger?.warn("dictation polish failed; returning raw transcript", { error: error instanceof Error ? error.message : String(error) });
+            }
+          }
+        }
+      }
+    } catch (error) {
+      recordFailure(error, engine);
+      throw error;
+    }
+
+    const entry: DictationHistoryEntry = {
+      id,
+      status: "completed",
+      rawText,
+      text: finalText,
+      provider: engine,
+      polished,
+      durationMs: input.durationMs,
+      ...(input.appName && { appName: input.appName }),
+      ...(spooledPath && { audioPath: spooledPath }),
+      mimeType: cleanMime(input.mimeType),
+      createdAt: this.deps.core.clock().toISOString(),
+    };
+    if (finalText || spooledPath) this.recordHistory(entry);
+
+    return {
+      entry,
+      text: finalText,
+      rawText,
+      provider: engine,
+      polished,
+      latencyMs: Math.max(0, Date.now() - started),
+    };
+  }
+
+  private async transcribeOpenAiCompatible(
+    input: DictationTranscribeInput,
+    config: DictationConfig,
+    baseUrl: string,
+    model: string,
+    apiKey: string | undefined,
+  ): Promise<string> {
+    const bytes = Buffer.from(input.audioBase64, "base64");
+    const mime = cleanMime(input.mimeType);
+    const ext = mimeToExt(mime);
+    const form = new FormData();
+    form.append("file", new Blob([bytes], { type: mime }), `dictation.${ext}`);
+    form.append("model", model);
+    if (config.language) form.append("language", config.language);
+    if (config.dictionary.length > 0) {
+      form.append("prompt", `Vocabulary: ${config.dictionary.join(", ")}`);
+    }
+
+    const url = `${baseUrl.replace(/\/+$/, "")}/audio/transcriptions`;
+    const headers: Record<string, string> = {};
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const res = await this.fetchImpl(url, { method: "POST", headers, body: form });
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Transcription failed (${res.status}): ${detail || res.statusText}`);
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const payload = (await res.json()) as { text?: string };
+      return (payload.text ?? "").trim();
+    }
+    return (await res.text()).trim();
+  }
+
+  private async transcribeWithGemini(
+    input: DictationTranscribeInput,
+    config: DictationConfig,
+    apiKey: string,
+    model: string,
+    polish: boolean,
+  ): Promise<string> {
+    const instruction = polish
+      ? buildPolishPrompt(config, input.appName)
+      : [
+          "Transcribe the spoken audio accurately word for word.",
+          config.language ? `Language hint: ${config.language}.` : "",
+          config.dictionary.length ? `Spell these terms accurately: ${config.dictionary.join(", ")}.` : "",
+          "Output ONLY the transcription with no commentary.",
+        ].filter(Boolean).join("\n");
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        contents: [{
+          role: "user",
+          parts: [
+            { text: instruction },
+            { inlineData: { mimeType: cleanMime(input.mimeType), data: input.audioBase64 } },
+          ],
+        }],
+        generationConfig: { temperature: 0.1 },
+      }),
+    });
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Gemini transcription failed (${res.status}): ${detail || res.statusText}`);
+    }
+    const payload = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+    return (payload.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+  }
+
+  private async transcribeLocalCli(input: DictationTranscribeInput, config: DictationConfig, binary: string): Promise<string> {
+    const dir = mkdtempSync(join(tmpdir(), "helm-dictate-"));
+    try {
+      const ext = mimeToExt(input.mimeType);
+      const audioPath = join(dir, `input.${ext}`);
+      writeFileSync(audioPath, Buffer.from(input.audioBase64, "base64"));
+
+      const lower = binary.toLowerCase();
+      let args: string[];
+      const outTxt = join(dir, "input.txt");
+      if (lower.includes("mlx_whisper")) {
+        args = [audioPath, "--output-dir", dir, "--output-format", "txt"];
+        if (config.model) args.push("--model", config.model);
+        if (config.language) args.push("--language", config.language);
+      } else if (lower.includes("whisper-cli") || lower.includes("whisper-cpp")) {
+        args = ["-f", audioPath, "--no-timestamps", "-otxt", "-of", join(dir, "input")];
+        if (config.model) args.push("-m", config.model);
+        if (config.language) args.push("-l", config.language);
+        if (config.dictionary.length) args.push("--prompt", config.dictionary.join(", "));
+      } else {
+        args = [audioPath, "--output_dir", dir, "--output_format", "txt"];
+        if (config.model) args.push("--model", config.model);
+        if (config.language) args.push("--language", config.language);
+      }
+
+      const result = await this.cliRunner(binary, args, 120_000);
+      if (result.exitCode !== 0) {
+        throw new Error(`Local whisper CLI exited ${result.exitCode}: ${(result.stderr || result.stdout).trim().slice(0, 400)}`);
+      }
+      try {
+        return readFileSync(outTxt, "utf8").trim();
+      } catch {
+        return result.stdout.trim();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  private async polishText(
+    rawText: string,
+    config: DictationConfig,
+    engine: { provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string },
+    appName?: string,
+  ): Promise<string> {
+    const system = buildPolishPrompt(config, appName);
+    if (engine.provider === "groq" || engine.provider === "openai") {
+      const base = engine.provider === "groq" ? "https://api.groq.com/openai/v1" : "https://api.openai.com/v1";
+      const res = await this.fetchImpl(`${base}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${engine.apiKey}` },
+        body: JSON.stringify({
+          model: engine.model,
+          temperature: 0.1,
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: rawText },
+          ],
+        }),
+      });
+      if (!res.ok) throw new Error(`Polish failed (${res.status})`);
+      const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+      return (data.choices?.[0]?.message?.content ?? "").trim();
+    }
+    if (engine.provider === "anthropic") {
+      const res = await this.fetchImpl("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": engine.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: engine.model,
+          max_tokens: 2048,
+          system,
+          messages: [{ role: "user", content: rawText }],
+        }),
+      });
+      if (!res.ok) throw new Error(`Polish failed (${res.status})`);
+      const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
+      return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("").trim();
+    }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(engine.model)}:generateContent?key=${encodeURIComponent(engine.apiKey)}`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: "user", parts: [{ text: rawText }] }],
+        generationConfig: { temperature: 0.1 },
+      }),
+    });
+    if (!res.ok) throw new Error(`Polish failed (${res.status})`);
+    const data = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+    return (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+  }
+}
+
+/**
+ * Register internal agent tools so Helm agents can inspect recent voice dictations,
+ * retrieve a lost/unpasted transcript, retry a failed spooled recording, or update the dictionary.
+ */
+export function registerDictationTools(tools: ToolRegistry, dictation: DictationService): void {
+  tools.register({
+    name: "helm_dictation_list",
+    policyName: "helm.dictation.list",
+    title: "List recent dictations",
+    description: "List recent Helm voice-to-text dictations (including failed recordings that still have saved audio on disk). Use this to recover a lost or unpasted dictation.",
+    input: z.object({
+      query: z.string().optional(),
+      status: z.enum(["completed", "failed", "pending"]).optional(),
+      limit: z.number().int().min(1).max(50).default(15),
+    }),
+    readOnly: true,
+    riskClass: "read",
+    target: (i) => i.query ?? i.status ?? "recent",
+    run: async (input) => {
+      let items = dictation.getHistory();
+      if (input.status) items = items.filter((item) => item.status === input.status);
+      if (input.query?.trim()) {
+        const q = input.query.trim().toLowerCase();
+        items = items.filter((item) =>
+          item.text.toLowerCase().includes(q)
+          || item.rawText.toLowerCase().includes(q)
+          || (item.appName?.toLowerCase().includes(q) ?? false));
+      }
+      return {
+        status: dictation.getStatus(),
+        items: items.slice(0, input.limit),
+      };
+    },
+  });
+
+  tools.register({
+    name: "helm_dictation_get",
+    policyName: "helm.dictation.get",
+    title: "Get a dictation transcript",
+    description: "Retrieve the full polished and raw transcript (plus saved audio file path, if any) for a dictation by id, or omit id to get the most recent dictation.",
+    input: z.object({
+      id: z.string().optional(),
+    }),
+    readOnly: true,
+    riskClass: "read",
+    target: (i) => i.id ?? "latest",
+    run: async (input) => {
+      const entry = input.id ? dictation.getEntry(input.id) : dictation.getHistory()[0];
+      if (!entry) throw new Error(input.id ? `Dictation ${input.id} not found.` : "No dictations recorded yet.");
+      return { entry, audioAvailable: !!(entry.audioPath && existsSync(entry.audioPath)) };
+    },
+  });
+
+  tools.register({
+    name: "helm_dictation_retry",
+    policyName: "helm.dictation.retry",
+    title: "Retry a failed or saved dictation",
+    description: "Re-transcribe a saved dictation from its spooled audio file on disk (e.g. after an internet outage or API timeout) and return the recovered text.",
+    input: z.object({
+      id: z.string().min(1),
+      rawOnly: z.boolean().optional(),
+      provider: DictationProvider.optional(),
+    }),
+    readOnly: false,
+    riskClass: "low_write",
+    target: (i) => i.id,
+    run: async (input) => dictation.retry(input.id, { rawOnly: input.rawOnly, provider: input.provider }),
+  });
+
+  tools.register({
+    name: "helm_dictation_dictionary_add",
+    policyName: "helm.dictation.dictionary_add",
+    title: "Add words to dictation dictionary",
+    description: "Add custom terms, names, or technical vocabulary to Helm Dictation's Personal Dictionary so future voice-to-text spells them accurately.",
+    input: z.object({
+      terms: z.array(z.string().trim().min(1).max(80)).min(1).max(50),
+    }),
+    readOnly: false,
+    riskClass: "low_write",
+    target: (i) => i.terms.join(", "),
+    run: async (input) => {
+      const current = dictation.getConfig();
+      const existing = new Set(current.dictionary.map((t) => t.toLowerCase()));
+      const added = input.terms.filter((term) => !existing.has(term.toLowerCase()));
+      const next = [...current.dictionary, ...added].slice(0, 200);
+      const { config } = dictation.setConfig({ dictionary: next });
+      return { added, dictionary: config.dictionary };
+    },
+  });
+}

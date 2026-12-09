@@ -1,8 +1,9 @@
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, Code2, Headphones, ImageIcon, Layers3, LoaderCircle, Orbit, TrendingUp, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, Code2, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
+import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { roleIcons } from "../lib/presentation";
 
@@ -226,8 +227,14 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
 }) {
   const [value, setValue] = useState("");
+  const [dictatingHere, setDictatingHere] = useState(false);
+  const [dictationPhase, setDictationPhase] = useState(() => getDictationState().phase);
   const action = useAction();
   const area = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => subscribeDictationState((next) => {
+    setDictationPhase(next.phase);
+    if (next.phase === "idle" || next.phase === "done" || next.phase === "error") setDictatingHere(false);
+  }), []);
   useEffect(() => {
     const node = area.current;
     if (!node) return;
@@ -239,6 +246,20 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     const text = value.trim();
     if (text && !disabled) void action.run(async () => { await send(text); setValue(""); });
   };
+  const onMicClick = () => {
+    if (disabled) return;
+    const starting = dictationPhase !== "listening";
+    if (starting) setDictatingHere(true);
+    void toggleDictation({
+      appName: "Helm",
+      onText: (text) => {
+        setValue((prev) => prev.trim() ? `${prev.trimEnd()} ${text}` : text);
+        requestAnimationFrame(() => area.current?.focus());
+      },
+    });
+  };
+  const listeningHere = dictatingHere && dictationPhase === "listening";
+  const transcribingHere = dictatingHere && (dictationPhase === "transcribing" || dictationPhase === "polishing");
   return <form onSubmit={submit}
     className={cx("rounded-xl border border-line-2 bg-raised shadow-card transition-[border-color,box-shadow] focus-within:border-[color-mix(in_srgb,var(--c-fg)_22%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]",
       disabled && "opacity-60")}>
@@ -255,6 +276,14 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
       <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
         {actions}
+        <button type="button" aria-label={listeningHere ? "Stop dictation" : "Dictate message"}
+          aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere}
+          title={listeningHere ? "Stop dictating" : "Dictate with voice"}
+          onClick={onMicClick}
+          className={cx("icon-btn size-7", listeningHere && "bg-bad-soft text-bad")}>
+          {transcribingHere ? <LoaderCircle size={13} className="animate-spin" />
+            : listeningHere ? <Square size={11} className="fill-current" /> : <Mic size={13} />}
+        </button>
         <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={disabled || !value.trim() || action.busy}
           className="grid size-7 place-items-center rounded-lg bg-primary text-primary-ink transition-opacity disabled:opacity-25">
           {action.busy ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}

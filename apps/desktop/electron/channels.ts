@@ -22,6 +22,18 @@ export const IPC = {
   browserConnect: "helm:browser:connect",
   browserDisconnect: "helm:browser:disconnect",
   tabNotification: "helm:tab:notification",
+  dictationConfigureShortcut: "helm:dictation:configure-shortcut",
+  dictationUpdateHud: "helm:dictation:update-hud",
+  dictationStartSpool: "helm:dictation:start-spool",
+  dictationAppendChunk: "helm:dictation:append-chunk",
+  dictationFinishSpool: "helm:dictation:finish-spool",
+  dictationMarkSpool: "helm:dictation:mark-spool",
+  dictationListSpools: "helm:dictation:list-spools",
+  dictationReadSpool: "helm:dictation:read-spool",
+  dictationDeleteSpool: "helm:dictation:delete-spool",
+  dictationInsertText: "helm:dictation:insert-text",
+  dictationPermissions: "helm:dictation:permissions",
+  dictationRequestPermission: "helm:dictation:request-permission",
 } as const;
 
 /** Main → renderer events. */
@@ -30,6 +42,8 @@ export const EVENTS = {
   appRoute: "helm-browser-app-route",
   notification: "helm-browser-notification",
   tabNotificationClick: "helm-tab-notification-click",
+  dictationToggle: "helm-dictation-toggle",
+  dictationCancel: "helm-dictation-cancel",
   updateProgress: "helm-client-update-progress",
   shortcut: "helm-shell-shortcut",
 } as const;

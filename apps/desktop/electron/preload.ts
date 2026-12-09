@@ -52,6 +52,22 @@ const bridge: HelmDesktopBridge = {
     onAppRoute: (listener) => subscribe(EVENTS.appRoute, listener),
     onNotification: (listener) => subscribe(EVENTS.notification, listener),
   },
+  dictation: {
+    configureShortcut: (input) => invoke(IPC.dictationConfigureShortcut, input),
+    updateHud: (state) => ipcRenderer.send(IPC.dictationUpdateHud, state),
+    startSpool: (input) => invoke(IPC.dictationStartSpool, input),
+    appendSpoolChunk: (input) => invoke(IPC.dictationAppendChunk, input),
+    finishSpool: (input) => invoke(IPC.dictationFinishSpool, input),
+    markSpool: (input) => invoke(IPC.dictationMarkSpool, input),
+    listSpools: () => invoke(IPC.dictationListSpools),
+    readSpoolAudio: (id) => invoke(IPC.dictationReadSpool, id),
+    deleteSpool: (id) => invoke(IPC.dictationDeleteSpool, id),
+    insertText: (input) => invoke(IPC.dictationInsertText, input),
+    getPermissions: () => invoke(IPC.dictationPermissions),
+    requestPermission: (kind) => invoke(IPC.dictationRequestPermission, kind),
+    onToggle: (listener) => subscribe(EVENTS.dictationToggle, listener),
+    onCancel: (listener) => subscribe(EVENTS.dictationCancel, listener),
+  },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
 };
 

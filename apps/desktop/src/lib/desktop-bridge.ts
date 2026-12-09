@@ -42,6 +42,51 @@ export type DesktopBridgeStatus = {
 
 export interface DesktopShortcut { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean }
 
+export interface DesktopDictationHudState {
+  phase: "idle" | "listening" | "transcribing" | "polishing" | "done" | "error";
+  level?: number;
+  durationMs?: number;
+  detail?: string;
+}
+
+export interface DesktopDictationSpool {
+  id: string;
+  status: "recording" | "pending" | "completed" | "failed";
+  audioPath: string;
+  mimeType: string;
+  bytes: number;
+  durationMs: number;
+  appName?: string;
+  text?: string;
+  rawText?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DesktopDictationPermissions {
+  platform: string;
+  microphone: string;
+  accessibility: boolean;
+}
+
+export interface DesktopDictationApi {
+  configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<{ registered: boolean; shortcut: string; error?: string }>;
+  updateHud(state: DesktopDictationHudState): void;
+  startSpool(input: { id: string; mimeType: string; appName?: string }): Promise<DesktopDictationSpool>;
+  appendSpoolChunk(input: { id: string; chunkBase64: string; durationMs: number }): Promise<{ bytes: number }>;
+  finishSpool(input: { id: string; durationMs: number }): Promise<{ spool: DesktopDictationSpool; audioBase64: string }>;
+  markSpool(input: { id: string; status: DesktopDictationSpool["status"]; text?: string; rawText?: string; error?: string }): Promise<DesktopDictationSpool | undefined>;
+  listSpools(): Promise<DesktopDictationSpool[]>;
+  readSpoolAudio(id: string): Promise<{ spool: DesktopDictationSpool; audioBase64: string }>;
+  deleteSpool(id: string): Promise<{ ok: true }>;
+  insertText(input: { text: string; autoPaste: boolean; restoreClipboard: boolean }): Promise<{ mode: "pasted" | "copied"; needsAccessibility?: boolean }>;
+  getPermissions(): Promise<DesktopDictationPermissions>;
+  requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions>;
+  onToggle(listener: (payload: { appName?: string; helmFocused: boolean }) => void): () => void;
+  onCancel(listener: () => void): () => void;
+}
+
 export interface DesktopBrowserApi {
   listTabs(): Promise<PodBrowserTab[]>;
   openTab(input: DesktopTabOpenInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
@@ -75,7 +120,9 @@ export interface HelmDesktopBridge {
     onProgress(listener: (progress: DesktopUpdateProgress) => void): () => void;
   };
   browser: DesktopBrowserApi;
-  /** Helm shortcuts (⌘K, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
+  /** System-wide voice-to-text dictation (global hotkey, floating HUD, crash-safe audio spool, OS paste). */
+  dictation?: DesktopDictationApi;
+  /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
 }
 

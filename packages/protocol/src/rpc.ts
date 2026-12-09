@@ -1,4 +1,13 @@
 import { z } from "zod";
+import {
+  DictationConfig,
+  DictationConfigPatch,
+  DictationHistoryEntry,
+  DictationProvider,
+  DictationStatus,
+  DictationTranscribeInput,
+  DictationTranscribeResult,
+} from "./dictation";
 import { DiagnosticsResult } from "./diagnostics";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
 import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
@@ -401,6 +410,39 @@ export const DaemonSystemMethods = {
       error: z.string().optional(),
     }),
     "Verify the T3 Code CLI connection (and optional project thread listing) without modifying saved settings.",
+  ),
+  "dictation.get": method(
+    z.object({}).default({}),
+    z.object({
+      config: DictationConfig,
+      status: DictationStatus,
+      history: z.array(DictationHistoryEntry),
+    }),
+    "Read Helm Dictation (voice-to-text) settings, detected provider availability, and recent history.",
+  ),
+  "dictation.set": method(
+    z.object({ config: DictationConfigPatch }),
+    z.object({ config: DictationConfig, status: DictationStatus }),
+    "Update Helm Dictation settings.",
+  ),
+  "dictation.transcribe": method(
+    DictationTranscribeInput,
+    DictationTranscribeResult,
+    "Transcribe recorded audio and optionally apply Wispr-Flow-style cleanup, dictionary terms, and snippets.",
+  ),
+  "dictation.retry": method(
+    z.object({
+      id: z.string().min(1),
+      rawOnly: z.boolean().optional(),
+      provider: DictationProvider.optional(),
+    }),
+    DictationTranscribeResult,
+    "Retry transcribing a previously saved or failed dictation from its spooled audio file on disk.",
+  ),
+  "dictation.history.clear": method(
+    z.object({}).default({}),
+    z.object({ ok: z.literal(true) }),
+    "Clear saved dictation history.",
   ),
 };
 export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;

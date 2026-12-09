@@ -27,7 +27,7 @@ export const activeStatuses = ["backlog", "working", "needs_decision", "blocked"
 export type HistoryStatus = "shipped" | "archived";
 export type Section = "browser" | "app" | "board" | "inbox" | "agents" | "memory" | "settings";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "approvals" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "approvals" | "dictation" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 
 interface Snapshot {

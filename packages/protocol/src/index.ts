@@ -26,3 +26,4 @@ export * from "./secret-requests";
 export * from "./diagnostics";
 export * from "./t3-code";
 export * from "./browser-workspace";
+export * from "./dictation";

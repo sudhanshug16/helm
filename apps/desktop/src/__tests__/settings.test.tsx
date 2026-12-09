@@ -153,9 +153,9 @@ describe("SettingsView", () => {
 
   test("renders every sub-page, one at a time", () => {
     const pages: Record<string, string> = {
-      general: "Appearance", approvals: "Manual (Inbox)", pods: "Pods &amp; browser routing", integrations: "Routing rules", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Appearance", approvals: "Manual (Inbox)", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", integrations: "Routing rules", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
-    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "approvals", "pods", "integrations", "harnesses", "secrets", "updates"]);
+    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "approvals", "dictation", "pods", "integrations", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {
       const html = renderToStaticMarkup(<SettingsLayout tab={tab.id} onSelect={() => {}} />);
       expect(html).toContain(pages[tab.id]!);

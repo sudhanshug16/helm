@@ -72,6 +72,7 @@ import { McpClientManager } from "./tools/mcp-client";
 import { CliRunner } from "./tools/cli-runner";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
+import { DictationService, registerDictationTools } from "./dictation/service";
 import { sseFrame } from "./util/sse";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
@@ -145,6 +146,7 @@ export class HelmDaemon {
   readonly llm: LlmRouter;
   readonly tools: ToolRegistry;
   readonly t3Code: T3CodeIntegration;
+  readonly dictation: DictationService;
   /** Pod approval mode: open (default) / decision model / manual Inbox. */
   readonly decisionGate: DecisionModelGate;
   readonly runtime: AgentRuntime;
@@ -355,6 +357,15 @@ export class HelmDaemon {
     });
     this.tools = new ToolRegistry(this.core, this.decisionGate);
     this.t3Code = new T3CodeIntegration({ core: this.core, env, logger: this.logger, runner: opts.t3CodeRunner });
+    this.dictation = new DictationService({
+      core: this.core,
+      secrets: this.secrets,
+      dataDir: this.config.dataDir,
+      env,
+      fetch: opts.fetch,
+      logger: this.logger,
+    });
+    registerDictationTools(this.tools, this.dictation);
     registerT3CodeTools(this.tools, this.t3Code);
     registerCoreTools(this.tools, {
       core: this.core,

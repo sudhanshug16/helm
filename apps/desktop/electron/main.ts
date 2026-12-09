@@ -7,6 +7,7 @@ import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEv
 import { join } from "node:path";
 import { BrowserManager } from "./browser-manager";
 import { EVENTS, IPC } from "./channels";
+import { DictationManager } from "./dictation";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { Sidecar, findHelmdBinary } from "./sidecar";
 import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
@@ -17,6 +18,7 @@ const SHELL_ORIGIN = "http://localhost";
 
 let mainWindow: BrowserWindow | undefined;
 let browserManager: BrowserManager | undefined;
+let dictationManager: DictationManager | undefined;
 /**
  * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
  * (Never `__dirname`: the bundler inlines it at build time.)
@@ -143,6 +145,11 @@ const browser = () => {
   return browserManager;
 };
 
+const dictation = () => {
+  if (!dictationManager) throw new Error("Dictation is not ready yet.");
+  return dictationManager;
+};
+
 function registerIpc(): void {
   handle(IPC.windowMinimize, () => mainWindow?.minimize());
   handle(IPC.windowToggleMaximize, () => {
@@ -191,6 +198,21 @@ function registerIpc(): void {
   ipcMain.on(IPC.tabNotification, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabNotification(event.sender, payload);
   });
+
+  handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
+  ipcMain.on(IPC.dictationUpdateHud, (event, state) => {
+    if (fromShell(event) && state && typeof state === "object") dictationManager?.updateHud(state);
+  });
+  handle(IPC.dictationStartSpool, (input: Parameters<DictationManager["startSpool"]>[0]) => dictation().startSpool(input));
+  handle(IPC.dictationAppendChunk, (input: Parameters<DictationManager["appendSpoolChunk"]>[0]) => dictation().appendSpoolChunk(input));
+  handle(IPC.dictationFinishSpool, (input: Parameters<DictationManager["finishSpool"]>[0]) => dictation().finishSpool(input));
+  handle(IPC.dictationMarkSpool, (input: Parameters<DictationManager["markSpool"]>[0]) => dictation().markSpool(input));
+  handle(IPC.dictationListSpools, () => dictation().listSpools());
+  handle(IPC.dictationReadSpool, (id: string) => dictation().readSpoolAudio(String(id)));
+  handle(IPC.dictationDeleteSpool, (id: string) => dictation().deleteSpool(String(id)));
+  handle(IPC.dictationInsertText, (input: Parameters<DictationManager["insertText"]>[0]) => dictation().insertText(input));
+  handle(IPC.dictationPermissions, () => dictation().getPermissions());
+  handle(IPC.dictationRequestPermission, (kind: "microphone" | "accessibility") => dictation().requestPermission(kind));
 }
 
 let quitting = false;
@@ -199,6 +221,8 @@ let shutdownPromise: Promise<void> | undefined;
 /** Stop the app-managed helmd (never an external one) and close every tab. */
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
+    dictationManager?.dispose();
+    dictationManager = undefined;
     browserManager?.dispose();
     browserManager = undefined;
     await sidecar.shutdownManaged().catch(() => {});
@@ -252,6 +276,9 @@ if (!app.requestSingleInstanceLock()) {
       loopbackToken: () => readOwnerToken(),
       tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
     });
+    dictationManager = new DictationManager(mainWindow, {
+      activeBrowserContents: () => browserManager?.visibleContents(),
+    });
     const win = mainWindow;
     win.on("close", (event) => {
       // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.
@@ -260,6 +287,8 @@ if (!app.requestSingleInstanceLock()) {
         win.hide();
         return;
       }
+      dictationManager?.dispose();
+      dictationManager = undefined;
       browserManager?.dispose();
       browserManager = undefined;
     });

@@ -229,6 +229,15 @@ export const DaemonMethods = {
     return { config, detection: await d.t3Code.detect(true) };
   }),
   "integrations.t3_code.test": system(DaemonSystemMethods["integrations.t3_code.test"], (p, d) => d.t3Code.test(p.config, p.project)),
+  "dictation.get": system(DaemonSystemMethods["dictation.get"], (_p, d) => ({
+    config: d.dictation.getConfig(),
+    status: d.dictation.getStatus(),
+    history: d.dictation.getHistory(),
+  })),
+  "dictation.set": system(DaemonSystemMethods["dictation.set"], (p, d) => d.dictation.setConfig(p.config)),
+  "dictation.transcribe": system(DaemonSystemMethods["dictation.transcribe"], (p, d) => d.dictation.transcribe(p)),
+  "dictation.retry": system(DaemonSystemMethods["dictation.retry"], (p, d) => d.dictation.retry(p.id, { rawOnly: p.rawOnly, provider: p.provider })),
+  "dictation.history.clear": system(DaemonSystemMethods["dictation.history.clear"], (_p, d) => d.dictation.clearHistory()),
   "system.diagnostics": system(DaemonSystemMethods["system.diagnostics"], (_p, d) => d.diagnostics()),
   "secrets.requests.list": system(DaemonSystemMethods["secrets.requests.list"], (p, d) => ({ items: d.secretRequests.list(p) })),
   "secrets.requests.submit": system(DaemonSystemMethods["secrets.requests.submit"], (p, d) => {

@@ -194,7 +194,7 @@ const firstLine = (s: string): string => (s.split("\n")[0] ?? "").replace(/[*_`]
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
 
-const INTERNAL_HELM_TOOL_RE = /^(helm\.(task|tasks|thread|threads|project|projects|breadcrumb|breadcrumbs|t3)\.|memory\.|helm\.secret\.request$|helm\.(agent|role)\.list$|helm\.browser\.tabs$)/i;
+const INTERNAL_HELM_TOOL_RE = /^(helm\.(task|tasks|thread|threads|project|projects|breadcrumb|breadcrumbs|t3|dictation)\.|memory\.|helm\.secret\.request$|helm\.(agent|role)\.list$|helm\.browser\.tabs$)/i;
 
 /**
  * Internal Helm workspace bookkeeping and local orchestration tools that never
