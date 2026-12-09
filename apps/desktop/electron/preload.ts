@@ -1,0 +1,55 @@
+/**
+ * Exposes the typed `window.helmDesktop` bridge (`src/lib/desktop-bridge.ts`)
+ * to the renderer. Only these narrow calls cross the context boundary; the
+ * renderer never sees `ipcRenderer` itself.
+ */
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import type { HelmDesktopBridge } from "../src/lib/desktop-bridge";
+import { EVENTS, IPC } from "./channels";
+
+function subscribe<T>(channel: string, listener: (payload: T) => void): () => void {
+  const handler = (_event: IpcRendererEvent, payload: T) => listener(payload);
+  ipcRenderer.on(channel, handler);
+  return () => { ipcRenderer.removeListener(channel, handler); };
+}
+
+const invoke = <T>(channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args) as Promise<T>;
+
+const bridge: HelmDesktopBridge = {
+  platform: process.platform,
+  window: {
+    minimize: () => invoke(IPC.windowMinimize),
+    toggleMaximize: () => invoke(IPC.windowToggleMaximize),
+    close: () => invoke(IPC.windowClose),
+  },
+  externalUrl: (url, open) => invoke(IPC.externalUrl, url, open),
+  pods: {
+    read: () => invoke(IPC.podsRead),
+    write: (configJson) => invoke(IPC.podsWrite, configJson),
+  },
+  localPod: {
+    status: () => invoke(IPC.localPodStatus),
+    ensure: () => invoke(IPC.localPodEnsure),
+    stop: () => invoke(IPC.localPodStop),
+  },
+  updates: {
+    clientInfo: () => invoke(IPC.clientInfo),
+    apply: (input) => invoke(IPC.applyUpdate, input),
+    onProgress: (listener) => subscribe(EVENTS.updateProgress, listener),
+  },
+  browser: {
+    listTabs: () => invoke(IPC.browserList),
+    openTab: (input) => invoke(IPC.browserOpen, input),
+    closeTab: (tabId) => invoke(IPC.browserClose, tabId),
+    updateTab: (input) => invoke(IPC.browserUpdate, input),
+    navigateTab: (input) => invoke(IPC.browserNavigate, input),
+    setBounds: (bounds) => ipcRenderer.send(IPC.browserBounds, bounds),
+    openDevTools: (tabId) => invoke(IPC.browserDevTools, tabId),
+    connectPodBridge: (input) => invoke(IPC.browserConnect, input),
+    disconnectPodBridge: () => invoke(IPC.browserDisconnect),
+    onTabsChanged: (listener) => subscribe(EVENTS.tabsChanged, listener),
+  },
+  onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
+};
+
+contextBridge.exposeInMainWorld("helmDesktop", bridge);

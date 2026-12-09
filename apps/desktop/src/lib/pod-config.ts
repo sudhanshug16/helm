@@ -1,13 +1,13 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
 import { MESH_JOIN_PREFIX, parseMeshJoinCode } from "@helm/protocol";
+import { getDesktopBridge } from "./desktop-bridge";
 import { DEFAULT_DAEMON, normalizeDaemonUrl, readPodBookmarks } from "./helm-client";
 
 /**
  * Shared pod config: `~/.helm/pods.json`, written by helmd (itself, paired
  * peers, the mesh token) and by Desktop (selection mode, hand-entered pods).
- * In Tauri it is read / written through `read_shared_pod_config` /
- * `write_shared_pod_config`; in a browser or tests it falls back to
- * localStorage, which never stores tokens.
+ * In Helm Desktop it is read / written by the Electron main process
+ * (`electron/pods.ts`); in a browser or tests it falls back to localStorage,
+ * which never stores tokens.
  */
 export type PodMode = "auto" | "pinned";
 
@@ -99,9 +99,10 @@ export function readCachedPodConfig(): SharedPodConfig {
 
 export async function loadPodConfig(): Promise<SharedPodConfig> {
   const local = readLocal();
-  if (!isTauri()) return local;
+  const bridge = getDesktopBridge();
+  if (!bridge) return local;
   try {
-    const file = parsePodConfig(await invoke<unknown>("read_shared_pod_config"));
+    const file = parsePodConfig(await bridge.pods.read());
     // The file decides mode and tokens; localStorage only adds pods it never saw.
     return overlay(file, { ...local, pods: local.pods.map(({ token: _token, ...pod }) => pod) });
   } catch {
@@ -114,7 +115,7 @@ export async function savePodConfig(config: SharedPodConfig): Promise<void> {
     const { meshToken: _mesh, ...rest } = config;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...rest, pods: rest.pods.map(({ token: _token, ...pod }) => pod) }));
   } catch { /* storage may be disabled */ }
-  if (isTauri()) await invoke("write_shared_pod_config", { configJson: JSON.stringify(config) });
+  await getDesktopBridge()?.pods.write(JSON.stringify(config));
 }
 
 export function isLoopbackUrl(url: string): boolean {

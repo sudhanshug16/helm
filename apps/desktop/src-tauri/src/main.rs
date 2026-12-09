@@ -1,5 +1,0 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-fn main() {
-    helm_desktop::run();
-}

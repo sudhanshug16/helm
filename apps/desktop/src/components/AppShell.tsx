@@ -5,9 +5,8 @@ import {
   ArrowDownToLine, ArrowUpFromLine, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Square, Sun, X,
   type LucideIcon,
 } from "lucide-react";
-import { isTauri } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
+import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
@@ -22,7 +21,7 @@ import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
 import { cx, Dot, Kbd, ProgressBar, Spinner, useAction } from "./ui";
-import logo from "../../src-tauri/icons/128x128.png";
+import logo from "../../assets/icons/128x128.png";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
 const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));
@@ -38,12 +37,13 @@ export const sections = [
   { id: "inbox", label: "Inbox", icon: Inbox },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
-const platform = isTauri() ? (/Mac/.test(navigator.userAgent) ? "mac" : "desktop") : "web";
+const platform = desktopPlatform();
 
 function WindowControls() {
   const action = useAction();
-  if (platform !== "desktop") return null;
-  const win = () => getCurrentWindow();
+  const bridge = getDesktopBridge();
+  if (platform !== "desktop" || !bridge) return null;
+  const win = () => bridge.window;
   return <div className="fixed top-0 right-0 z-40 flex h-[52px] items-center gap-0.5 pr-2">
     <button className="icon-btn" title="Minimize" aria-label="Minimize window" onClick={() => void action.run(() => win().minimize())}><Minus size={14} /></button>
     <button className="icon-btn" title="Maximize" aria-label="Maximize or restore window" onClick={() => void action.run(() => win().toggleMaximize())}><Square size={11} /></button>
@@ -201,6 +201,12 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", keydown);
   }, []);
   useEffect(() => {
+    // ⌘K / ⌘J / ⌘1… pressed while a native browser tab had focus: replay them to the shell's handlers.
+    return getDesktopBridge()?.onShortcut((shortcut) => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { ...shortcut, bubbles: true, cancelable: true }));
+    });
+  }, []);
+  useEffect(() => {
     if (!notices.length) return;
     const timer = setTimeout(dismissNotice, 4800);
     return () => clearTimeout(timer);
@@ -223,9 +229,9 @@ export function AppShell() {
 
   return <div className="grid h-full grid-cols-[228px_minmax(0,1fr)] bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
     <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
-      <div data-tauri-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[84px]" : "pl-4")}>
+      <div data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[84px]" : "pl-4")}>
         <img src={logo} alt="" draggable={false} className="size-[22px] rounded-[6px] shadow-[0_0_0_1px_rgb(255_255_255/0.08)]" />
-        <span data-tauri-drag-region className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Helm</span>
+        <span data-drag-region className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Helm</span>
         <button type="button" onClick={() => openSettings("pods")} title={`${streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}\nOpen Settings → Pods & Mesh`}
           className="ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
           <Dot tone={streamOnline ? "ok" : "warn"} />{streamOnline ? "Live" : "Syncing"}

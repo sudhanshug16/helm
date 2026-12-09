@@ -1,9 +1,9 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getDesktopBridge, isDesktop } from "./desktop-bridge";
 import { DEFAULT_DAEMON } from "./helm-client";
 
 /**
  * Local engine: the `helmd` Helm Desktop bundles and manages on this computer.
- * Mirrors `LocalPodStatus` in `src-tauri/src/sidecar.rs`.
+ * Mirrors `LocalPodStatus` in `electron/sidecar.ts`.
  */
 export interface LocalPodStatus {
   /** A helmd binary is available to start (bundled beside the app, or a dev fallback). */
@@ -18,9 +18,9 @@ export interface LocalPodStatus {
   error?: string;
 }
 
-/** The Tauri bridge (injectable so tests can drive the store without Tauri). */
+/** The Electron bridge (injectable so tests can drive the store without Helm Desktop). */
 export interface LocalPodRuntime {
-  /** False outside Tauri (browser, tests): nothing to start. */
+  /** False outside Helm Desktop (browser, tests): nothing to start. */
   available(): boolean;
   status(): Promise<LocalPodStatus>;
   ensure(): Promise<LocalPodStatus>;
@@ -47,21 +47,22 @@ function parseStatus(raw: unknown): LocalPodStatus {
   };
 }
 
-async function call(command: "local_pod_status" | "ensure_local_pod" | "stop_local_pod"): Promise<LocalPodStatus> {
-  if (!isTauri()) return unavailableLocalPod();
+async function call(command: "status" | "ensure" | "stop"): Promise<LocalPodStatus> {
+  const bridge = getDesktopBridge();
+  if (!bridge) return unavailableLocalPod();
   try {
-    return parseStatus(await invoke<unknown>(command));
+    return parseStatus(await bridge.localPod[command]());
   } catch (error) {
     return unavailableLocalPod(error instanceof Error ? error.message : String(error));
   }
 }
 
-export const localPodStatus = () => call("local_pod_status");
-export const ensureLocalPod = () => call("ensure_local_pod");
-export const stopLocalPod = () => call("stop_local_pod");
+export const localPodStatus = () => call("status");
+export const ensureLocalPod = () => call("ensure");
+export const stopLocalPod = () => call("stop");
 
-export const tauriLocalPod: LocalPodRuntime = {
-  available: () => isTauri(),
+export const desktopLocalPod: LocalPodRuntime = {
+  available: () => isDesktop(),
   status: localPodStatus,
   ensure: ensureLocalPod,
   stop: stopLocalPod,

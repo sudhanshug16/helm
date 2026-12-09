@@ -65,7 +65,7 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
     onStarted(threadId as ThreadId);
   };
   return <section className="flex min-w-0 flex-1 flex-col">
-    <header data-tauri-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-3 border-b border-line pl-5", showSide ? "pr-5" : "pr-[calc(1.25rem+var(--wc-pad,0px))]")}>
+    <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-3 border-b border-line pl-5", showSide ? "pr-5" : "pr-[calc(1.25rem+var(--wc-pad,0px))]")}>
       <RoleAvatar slug={role?.slug} live={running} />
       <div className="min-w-0 flex-1">
         <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-fg">
@@ -205,7 +205,7 @@ export function AgentsView() {
         onFork={fork} onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)}
         onStarted={(id) => { setSelectedId(id); openThread(id); }} />
       {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
-        <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
+        <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
           <h2 className="text-sm font-semibold">Side chats</h2><span className="text-xs text-fg-3 tnum">{activeSide.length}</span>
           <button className="icon-btn ml-auto" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={14} /></button>
         </header>

@@ -1,0 +1,68 @@
+# Helm Desktop installers. Artifact names must match `desktopAssets` in
+# packages/daemon/src/updates/release-client.ts so installed apps self-update:
+#   Helm_<version>_aarch64.dmg · Helm_<version>_amd64.AppImage · Helm_<version>_amd64.deb · Helm_<version>_x64-setup.exe
+# The release workflow sets the version with `-c.extraMetadata.version=$VERSION`.
+appId: dev.helm.desktop
+productName: Helm
+copyright: Copyright © Helm
+directories:
+  output: release
+  buildResources: assets
+# Everything is bundled by Vite (renderer) and `bun build` (main / preload): no node_modules ship.
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - assets/icons/icon.png
+  - package.json
+  - "!node_modules{,/**/*}"
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter: ["**/*"]
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
+electronLanguages: [en-US]
+
+mac:
+  category: public.app-category.productivity
+  icon: assets/icons/icon.icns
+  target:
+    - target: dmg
+      arch: [arm64]
+  artifactName: Helm_${version}_aarch64.${ext}
+  # Not notarized: keep the runtime unhardened so the ad-hoc signed app runs without extra entitlements.
+  hardenedRuntime: false
+  extendInfo:
+    NSMicrophoneUsageDescription: Web apps in Helm's browser can ask to use your microphone.
+    NSCameraUsageDescription: Web apps in Helm's browser can ask to use your camera.
+dmg:
+  artifactName: Helm_${version}_aarch64.${ext}
+
+linux:
+  category: Utility
+  icon: assets/icons/icon.png
+  executableName: helm
+  synopsis: Helm Desktop
+  maintainer: Helm Desktop
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+appImage:
+  artifactName: Helm_${version}_amd64.${ext}
+deb:
+  artifactName: Helm_${version}_amd64.${ext}
+
+win:
+  icon: assets/icons/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+nsis:
+  artifactName: Helm_${version}_x64-setup.${ext}
+  oneClick: true
+  perMachine: false
+  deleteAppDataOnUninstall: false

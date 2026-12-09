@@ -1,18 +1,32 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+
+/** Production CSP for the packaged shell (`file://`); the dev server needs inline HMR scripts, so it only applies to builds. */
+const CSP = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: http: https:", "font-src 'self' data:",
+  "connect-src 'self' http: https: ws: wss:", "object-src 'none'", "form-action 'none'", "base-uri 'none'",
+].join("; ");
+
+const contentSecurityPolicy = (): Plugin => ({
+  name: "helm-csp",
+  apply: "build",
+  transformIndexHtml: () => [{ tag: "meta", attrs: { "http-equiv": "Content-Security-Policy", content: CSP }, injectTo: "head-prepend" }],
+});
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  // Relative asset URLs so the packaged Electron app loads `dist/index.html` from `file://`.
+  base: "./",
+  plugins: [react(), tailwindcss(), contentSecurityPolicy()],
   clearScreen: false,
   server: {
     host: "127.0.0.1",
     port: 1420,
     strictPort: true,
-    watch: { ignored: ["**/src-tauri/target/**", "**/src-tauri/gen/**"] },
+    watch: { ignored: ["**/dist-electron/**", "**/release/**", "**/resources/bin/**"] },
   },
   build: {
-    target: ["es2022", "chrome105", "safari16"],
+    target: ["es2022", "chrome120"],
     rollupOptions: {
       output: {
         manualChunks(id) {

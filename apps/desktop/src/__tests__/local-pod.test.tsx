@@ -17,7 +17,7 @@ if (!globalThis.localStorage) {
   });
 }
 
-const { ensureLocalPod, localPodStatus, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, stopLocalPod, tauriLocalPod } = await import("../lib/local-pod");
+const { ensureLocalPod, localPodStatus, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, stopLocalPod, desktopLocalPod } = await import("../lib/local-pod");
 type LocalPodRuntime = import("../lib/local-pod").LocalPodRuntime;
 type LocalPodStatus = import("../lib/local-pod").LocalPodStatus;
 const { useHelmStore } = await import("../store/useHelmStore");
@@ -94,8 +94,8 @@ describe("local-pod bridge", () => {
     expect(readLocalPodAutoStart()).toBe(true);
   });
 
-  test("outside Tauri every call falls back safely", async () => {
-    expect(tauriLocalPod.available()).toBe(false);
+  test("outside Helm Desktop every call falls back safely", async () => {
+    expect(desktopLocalPod.available()).toBe(false);
     for (const status of [await localPodStatus(), await ensureLocalPod(), await stopLocalPod()]) {
       expect(status).toMatchObject({ bundled: false, running: false, managed: false, url: "http://127.0.0.1:4242" });
       expect(status.error).toBeString();
@@ -157,7 +157,7 @@ describe("store: local engine", () => {
     expect(connected).toEqual([DEFAULT_DAEMON]);
   });
 
-  test("outside Tauri boot never touches the local engine", async () => {
+  test("outside Helm Desktop boot never touches the local engine", async () => {
     const fake = fakeRuntime();
     routeFetch(fake);
     useHelmStore.setState({ localPodRuntime: { ...fake.runtime, available: () => false } });
@@ -250,7 +250,7 @@ describe("Settings: Local engine panel", () => {
     expect(html).toContain("Pods &amp; browser routing");
   });
 
-  test("outside Tauri with no local status the panel stays hidden", () => {
+  test("outside Helm Desktop with no local status the panel stays hidden", () => {
     renderState({ localPod: null });
     expect(renderToStaticMarkup(<SettingsLayout tab="pods" onSelect={noop} />)).not.toContain("Local engine (this computer)");
   });

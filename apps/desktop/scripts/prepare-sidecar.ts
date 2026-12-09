@@ -1,23 +1,34 @@
 /**
- * Compiles `helmd` as the Tauri sidecar Helm Desktop bundles (`bundle.externalBin: ["binaries/helmd"]`).
+ * Compiles the `helmd` sidecar Helm Desktop bundles.
  *
- *   bun scripts/prepare-sidecar.ts [--target <rust-triple>]
+ *   bun scripts/prepare-sidecar.ts [--target darwin-arm64|darwin-x64|linux-x64|windows-x64]
  *
- * Tauri expects `src-tauri/binaries/helmd-<rust-triple>[.exe]` and installs it beside the app as
- * `helmd[.exe]`. Without `--target` the host triple is used (local `tauri build`). The release
- * version is forwarded through HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
+ * Writes `resources/bin/helmd` (`helmd.exe` on Windows); electron-builder ships that directory as
+ * `<app resources>/bin` (`extraResources` in electron-builder.yml), where `electron/sidecar.ts`
+ * finds it. Without `--target` the host platform is used. Older Rust-triple targets
+ * (`aarch64-apple-darwin`, …) are still accepted. The release version is forwarded through
+ * HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
  */
-import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 export const SIDECAR_TARGETS = {
-  "aarch64-apple-darwin": "bun-darwin-arm64",
-  "x86_64-apple-darwin": "bun-darwin-x64",
-  "x86_64-unknown-linux-gnu": "bun-linux-x64",
-  "x86_64-pc-windows-msvc": "bun-windows-x64",
+  "darwin-arm64": "bun-darwin-arm64",
+  "darwin-x64": "bun-darwin-x64",
+  "linux-x64": "bun-linux-x64",
+  "windows-x64": "bun-windows-x64",
 } as const;
 
 export type SidecarTarget = keyof typeof SIDECAR_TARGETS;
+
+/** Rust triples used by the former Tauri build, mapped to the new target names. */
+const TARGET_ALIASES: Record<string, SidecarTarget> = {
+  "aarch64-apple-darwin": "darwin-arm64",
+  "x86_64-apple-darwin": "darwin-x64",
+  "x86_64-unknown-linux-gnu": "linux-x64",
+  "x86_64-pc-windows-msvc": "windows-x64",
+  "win32-x64": "windows-x64",
+};
 
 const DESKTOP_DIR = resolve(import.meta.dir, "..");
 const DAEMON_BUILD = resolve(DESKTOP_DIR, "../../packages/daemon/scripts/build-binary.ts");
@@ -26,17 +37,16 @@ export function isSidecarTarget(value: string): value is SidecarTarget {
   return Object.hasOwn(SIDECAR_TARGETS, value);
 }
 
-/** Rust triple for the machine running this script. */
+/** Canonical target for a name or alias; undefined when unsupported. */
+export function resolveTarget(value: string): SidecarTarget | undefined {
+  return isSidecarTarget(value) ? value : TARGET_ALIASES[value];
+}
+
+/** Target for the machine running this script. */
 export function hostTarget(platform: string = process.platform, arch: string = process.arch): SidecarTarget {
-  const key = `${platform}/${arch}`;
-  const triple = ({
-    "darwin/arm64": "aarch64-apple-darwin",
-    "darwin/x64": "x86_64-apple-darwin",
-    "linux/x64": "x86_64-unknown-linux-gnu",
-    "win32/x64": "x86_64-pc-windows-msvc",
-  } as Record<string, SidecarTarget>)[key];
-  if (!triple) throw new Error(`No helmd sidecar target for host ${key}. Supported: ${Object.keys(SIDECAR_TARGETS).join(", ")}`);
-  return triple;
+  const target = resolveTarget(`${platform === "win32" ? "windows" : platform}-${arch}`);
+  if (!target) throw new Error(`No helmd sidecar target for host ${platform}/${arch}. Supported: ${Object.keys(SIDECAR_TARGETS).join(", ")}`);
+  return target;
 }
 
 /** `--target X` / `--target=X`; undefined when absent. */
@@ -45,7 +55,7 @@ export function parseTargetArg(argv: string[]): string | undefined {
     const arg = argv[i]!;
     if (arg === "--target") {
       const value = argv[i + 1];
-      if (!value || value.startsWith("--")) throw new Error("--target needs a Rust target triple");
+      if (!value || value.startsWith("--")) throw new Error("--target needs a value (darwin-arm64, linux-x64, windows-x64, …)");
       return value;
     }
     if (arg.startsWith("--target=")) return arg.slice("--target=".length);
@@ -54,21 +64,24 @@ export function parseTargetArg(argv: string[]): string | undefined {
 }
 
 export function sidecarPlan(target: SidecarTarget, desktopDir = DESKTOP_DIR) {
-  const exe = target.includes("windows") ? ".exe" : "";
+  const exe = target.startsWith("windows") ? ".exe" : "";
   return {
     target,
     bunTarget: SIDECAR_TARGETS[target],
-    outfile: join(desktopDir, "src-tauri", "binaries", `helmd-${target}${exe}`),
+    outfile: join(desktopDir, "resources", "bin", `helmd${exe}`),
   };
 }
 
 if (import.meta.main) {
   const requested = parseTargetArg(process.argv.slice(2));
-  if (requested && !isSidecarTarget(requested)) {
+  const target = requested ? resolveTarget(requested) : hostTarget();
+  if (!target) {
     console.error(`Unsupported target '${requested}'. Supported: ${Object.keys(SIDECAR_TARGETS).join(", ")}`);
     process.exit(1);
   }
-  const plan = sidecarPlan(requested ?? hostTarget());
+  const plan = sidecarPlan(target);
+  // One binary per build: drop a stale binary for another platform.
+  rmSync(dirname(plan.outfile), { recursive: true, force: true });
   mkdirSync(dirname(plan.outfile), { recursive: true });
   console.log(`helmd sidecar ${plan.target} (${plan.bunTarget}) -> ${plan.outfile}`);
   const result = Bun.spawnSync([process.execPath, DAEMON_BUILD, `--target=${plan.bunTarget}`, `--outfile=${plan.outfile}`], {

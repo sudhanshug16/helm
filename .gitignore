@@ -26,8 +26,11 @@ logs/
 !.env.example
 
 # mobile / desktop toolchains
-# helmd sidecar compiled by `bun run --cwd apps/desktop prepare:sidecar`
-apps/desktop/src-tauri/binaries/
+# Helm Desktop (Electron): main/preload bundles, installers, and the helmd sidecar
+# compiled by `bun run --cwd apps/desktop prepare:sidecar`
+apps/desktop/dist-electron/
+apps/desktop/release/
+apps/desktop/resources/bin/
 .expo/
 .expo-shared/
 ios/Pods/

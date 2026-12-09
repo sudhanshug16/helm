@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { isTauri } from "@tauri-apps/api/core";
 import {
   Activity, ArrowUpRight, Bot, Check, Chrome, Copy, Cpu, Download, Globe, KeyRound, Laptop, Play, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
   type LucideIcon,
@@ -8,6 +7,7 @@ import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutp
 import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
+import { isDesktop } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { ApprovalSettings } from "./ApprovalSettings";
@@ -312,7 +312,7 @@ export function LocalEnginePanel() {
     const timer = setInterval(refresh, 10_000);
     return () => clearInterval(timer);
   }, [refreshLocalPodStatus]);
-  if (!localPod && !isTauri()) return null;
+  if (!localPod && !isDesktop()) return null;
   return <LocalEngineCard pod={localPod} starting={startingLocalPod} stopping={stopping} autoStart={localPodAutoStart}
     onStart={() => void startLocalPod()} onAutoStart={setLocalPodAutoStart}
     onStop={() => {

@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } fro
 import { ArrowUp, Code2, Headphones, ImageIcon, Layers3, LoaderCircle, Orbit, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { roleIcons } from "../lib/presentation";
 
@@ -64,13 +64,13 @@ export function EmptyState({ icon: Icon, title, children, action, compact = fals
 
 /** 52px view header; doubles as the window drag region. */
 export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
-  return <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
-    <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+  return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
+    <div data-drag-region className="flex min-w-0 items-center gap-2">
       {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
-      <h1 data-tauri-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
+      <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
       {meta}
     </div>
-    <div data-tauri-drag-region className="ml-auto flex items-center gap-2">{children}</div>
+    <div data-drag-region className="ml-auto flex items-center gap-2">{children}</div>
   </header>;
 }
 
@@ -92,11 +92,24 @@ export function Segmented<T extends string>({ label, value, options, onChange, s
   </div>;
 }
 
+/**
+ * While mounted, hide native browser tab views (Helm Desktop's `WebContentsView`s
+ * always paint above the page, so a dialog would otherwise sit underneath them).
+ */
+export function useOverlayModal(active = true) {
+  useEffect(() => {
+    if (!active) return;
+    useHelmStore.getState().pushOverlayModal();
+    return () => useHelmStore.getState().popOverlayModal();
+  }, [active]);
+}
+
 export function Modal({ title, description, children, onClose, width = 520, bare = false }: {
   title: string; description?: ReactNode; children: ReactNode; onClose: () => void; width?: number; bare?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const previous = useRef<HTMLElement | null>(null);
+  useOverlayModal();
   useEffect(() => {
     previous.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     ref.current?.showModal();
@@ -122,7 +135,7 @@ export function Modal({ title, description, children, onClose, width = 520, bare
 
 function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
   return <a href={url} target="_blank" rel="noreferrer" className={className} title={title} onClick={(e) => {
-    if (isTauri()) {
+    if (isDesktop()) {
       e.preventDefault();
       void openExternal(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
     }
@@ -184,7 +197,8 @@ export function validWebUrl(value: string) {
 export async function openExternal(value: string) {
   const url = validWebUrl(value);
   if (!url) throw new Error("This link is not an HTTP or HTTPS URL.");
-  if (isTauri()) await invoke("external_url", { url, open: true });
+  const bridge = getDesktopBridge();
+  if (bridge) await bridge.externalUrl(url, true);
   else window.open(url, "_blank", "noopener,noreferrer");
 }
 

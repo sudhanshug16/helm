@@ -39,6 +39,8 @@ permissions:
 env:
   BUN_VERSION: "1.4.3"
   EXPO_NO_TELEMETRY: "1"
+  # electron-builder fetches its own Electron build; the npm postinstall download is never needed here.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   prepare:
@@ -259,41 +261,25 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            target: aarch64-apple-darwin
-            bundles: app,dmg
+            target: darwin-arm64
+            builder: --mac dmg --arm64
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
+            target: linux-x64
+            builder: --linux AppImage deb --x64
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bundles: msi,nsis
+            target: windows-x64
+            builder: --win nsis --x64
     defaults:
       run:
         shell: bash
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
+      # Unsigned builds: never pick up a signing identity from the runner keychain.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-
-      - name: Install Tauri system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev patchelf pkg-config xdg-utils
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
-          key: ${{ matrix.target }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -302,25 +288,27 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Compiles helmd for this target as src-tauri/binaries/helmd-<triple>[.exe]; the installers ship
-      # it beside the app (bundle.externalBin) so Desktop can start a local pod with zero setup.
+      # Compiles helmd for this target as apps/desktop/resources/bin/helmd[.exe]; electron-builder ships it
+      # as <app resources>/bin (extraResources) so Desktop can start a local pod with zero setup.
       - name: Bundle helmd sidecar
         env:
           HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: bun run --cwd apps/desktop prepare:sidecar -- --target "${{ matrix.target }}"
 
-      # MSI needs a numeric version; other bundles use the full release version. Bundlers download
-      # helper tools (AppRun, linuxdeploy, WiX, NSIS), so retry transient failures; the Rust
-      # build is incremental, so a retry only redoes bundling.
+      - name: Build renderer and Electron bundles
+        run: bun run --cwd apps/desktop build
+
+      # Artifact names come from electron-builder.yml and match release-client.ts (Helm_<version>_*.dmg/AppImage/deb/exe).
+      # electron-builder downloads Electron and packaging helpers, so retry transient failures.
       - name: Build installers
         working-directory: apps/desktop
         run: |
-          config="{\"version\":\"$VERSION\",\"bundle\":{\"externalBin\":[\"binaries/helmd\"],\"windows\":{\"wix\":{\"version\":\"$NUMERIC_VERSION\"}}}}"
           for attempt in 1 2 3; do
-            if bun x tauri build --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --config "$config"; then
+            # shellcheck disable=SC2086 # matrix.builder holds several CLI arguments
+            if bun x electron-builder --publish never ${{ matrix.builder }} -c.extraMetadata.version="$VERSION"; then
               exit 0
             fi
-            echo "::warning::tauri build attempt $attempt failed"
+            echo "::warning::electron-builder attempt $attempt failed"
             sleep 20
           done
           exit 1
@@ -328,11 +316,11 @@ jobs:
       - name: Collect installers
         run: |
           mkdir -p release-assets
-          bundle="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          out=apps/desktop/release
           case "${{ runner.os }}" in
-            macOS)   cp "$bundle"/dmg/*.dmg release-assets/ ;;
-            Linux)   cp "$bundle"/appimage/*.AppImage "$bundle"/deb/*.deb release-assets/ ;;
-            Windows) cp "$bundle"/msi/*.msi "$bundle"/nsis/*.exe release-assets/ ;;
+            macOS)   cp "$out/Helm_${VERSION}_aarch64.dmg" release-assets/ ;;
+            Linux)   cp "$out/Helm_${VERSION}_amd64.AppImage" "$out/Helm_${VERSION}_amd64.deb" release-assets/ ;;
+            Windows) cp "$out/Helm_${VERSION}_x64-setup.exe" release-assets/ ;;
           esac
           ls -la release-assets
 

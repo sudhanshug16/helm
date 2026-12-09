@@ -14,7 +14,8 @@ import {
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
 import { buildBrowserStreamUrl } from "../lib/browser";
-import { LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, tauriLocalPod, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
+import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
+import { getDesktopBridge, type DesktopBrowserApi } from "../lib/desktop-bridge";
 import { waitingThreadFor } from "../lib/attention";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
@@ -62,7 +63,7 @@ interface Snapshot {
   secretRequests: SecretRequest[];
   /** Sidebar Web Apps (`browser.apps.list`); empty on pods that predate the browser workspace. */
   webApps: WebApp[];
-  /** Live tabs in the pod-hosted Chromium (`browser.tabs.list`). */
+  /** Live tabs: Helm Desktop's native tabs, else the pod-hosted Chromium (`browser.tabs.list`). */
   browserTabs: PodBrowserTab[];
   browserAvailable: boolean;
   browserEngine?: string;
@@ -114,6 +115,10 @@ const browserFields = (result: BrowserTabsList) => ({
   browserTabs: result.tabs, browserAvailable: result.available, browserEngine: result.engine, browserError: result.error,
 });
 
+const nativeTabsList = (native: DesktopBrowserApi): Promise<BrowserTabsList> =>
+  native.listTabs().then((tabs) => ({ tabs, available: true, engine: "electron" }), (error: unknown): BrowserTabsList =>
+    ({ tabs: [], available: false, error: errorText(error) }));
+
 /** WebSocket URL for the connected pod's live browser stream (token appended when the pod needs one). */
 export function browserStreamUrl(state: Pick<HelmState, "origin" | "podConfig">): string {
   return buildBrowserStreamUrl(state.origin, tokenForPod(state.podConfig, state.origin));
@@ -132,7 +137,7 @@ interface HelmStore extends Snapshot {
   origin: string;
   /** auto: connect to the fastest reachable pod and fail over · pinned: stay on the chosen pod. */
   podMode: PodMode;
-  /** Shared pod config (`~/.helm/pods.json` in Tauri, localStorage otherwise). */
+  /** Shared pod config (`~/.helm/pods.json` in Helm Desktop, localStorage otherwise). */
   podConfig: SharedPodConfig;
   /** podId of the connected pod (from its health check). */
   connectedPodId?: string;
@@ -142,13 +147,13 @@ interface HelmStore extends Snapshot {
   podProbes: Record<string, PodProbe>;
   /** Probing every known pod to pick one. */
   findingPod: boolean;
-  /** Local engine (the helmd Desktop bundles) on this computer; null until first checked or outside Tauri. */
+  /** Local engine (the helmd Desktop bundles) on this computer; null until first checked or outside Helm Desktop. */
   localPod: LocalPodStatus | null;
   /** Waiting for the local engine to boot. */
   startingLocalPod: boolean;
   /** Start the local engine when Helm opens (auto mode or a loopback pod; persisted, default on). */
   localPodAutoStart: boolean;
-  /** Tauri bridge for the local engine (injectable for tests). */
+  /** Electron bridge for the local engine (injectable for tests). */
   localPodRuntime: LocalPodRuntime;
   refreshLocalPodStatus(): Promise<LocalPodStatus | null>;
   /** Start (or reuse) helmd on this computer and connect to it once it answers. */
@@ -272,9 +277,21 @@ interface HelmStore extends Snapshot {
   dropBrowserTab(tabId: number): void;
   toggleAgentDrawer(open?: boolean): void;
   setAgentDrawerRole(roleId: AgentId): void;
+  /**
+   * Helm Desktop's native browser (Electron `WebContentsView` tabs). When set, tab CRUD goes
+   * straight to it, while Web Apps still sync through the pod. Undefined in a plain browser.
+   */
+  nativeBrowser?: DesktopBrowserApi;
+  /** Use a native browser runtime (Electron at startup; fakes in tests) and mirror its tab events. */
+  bindNativeBrowser(api: DesktopBrowserApi | undefined): void;
+  /** Open modals / palettes. While > 0, native tab views hide so they never cover the overlay. */
+  overlayModalCount: number;
+  pushOverlayModal(): void;
+  popOverlayModal(): void;
 }
 
 let client: HelmClient | undefined;
+let unbindNativeBrowser: (() => void) | undefined;
 let probeTimer: ReturnType<typeof setTimeout> | undefined;
 let connection: AbortController | undefined;
 let epoch = 0;
@@ -297,7 +314,7 @@ async function allPages<T>(
 }
 
 /** Hydrate everything a live view needs from one pod (exported for tests). */
-export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
+export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
   const [tasks, { roles, defaultRoleId }, projectsResult, ...extras] = await Promise.all([
     allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
@@ -321,7 +338,9 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal): Pro
       rpc.callSystem ? rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal) : Promise.reject(new Error("no system transport")),
       // Older pods lack the browser workspace: fall back to empty lists so they still connect cleanly.
       rpc.callSystem ? rpc.callSystem("browser.apps.list", {}, signal).catch(() => ({ apps: [] as WebApp[] })) : Promise.reject(new Error("no system transport")),
-      rpc.callSystem
+      // Helm Desktop: tabs are native WebContentsViews; Web Apps still sync through the pod.
+      native ? nativeTabsList(native)
+        : rpc.callSystem
         ? rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false }))
         : Promise.reject(new Error("no system transport")),
     ] as const),
@@ -502,7 +521,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     return result;
   };
 
-  /** Persist the shared pod config (Tauri file + localStorage); never throws. */
+  /** Persist the shared pod config (Helm Desktop file + localStorage); never throws. */
   const persistPods = (config: SharedPodConfig) => {
     const before = get().podConfig;
     set({ podConfig: config, podMode: config.mode });
@@ -548,10 +567,18 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   return {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
-    localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: tauriLocalPod,
+    localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
-    agentDrawerOpen: false,
+    agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
+    pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
+    popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
+    bindNativeBrowser: (api) => {
+      unbindNativeBrowser?.();
+      unbindNativeBrowser = api?.onTabsChanged((browserTabs) => set({ browserTabs, browserAvailable: true, browserEngine: "electron", browserError: undefined }));
+      set({ nativeBrowser: api });
+      if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set(browserFields(result)); });
+    },
     navigate: (section) => set({ section, taskId: undefined }),
     openBrowser: (tabId) => set((state) => ({ section: "browser", taskId: undefined, activeBrowserTabId: tabId ?? state.activeBrowserTabId })),
     openWebApp: (activeAppId) => set({ section: "app", activeAppId, taskId: undefined }),
@@ -564,9 +591,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openWebAppModal: (webAppModal) => set({ webAppModal }),
     refreshBrowserState: async () => {
       const session = get().session;
+      const native = get().nativeBrowser;
       const [apps, tabs] = await Promise.all([
         get().callSystem("browser.apps.list", {}).catch(() => ({ apps: [] as WebApp[] })),
-        get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
+        native ? nativeTabsList(native) : get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
       ]);
       if (session === get().session) set({ webApps: apps.apps, ...browserFields(tabs) });
     },
@@ -577,18 +605,26 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     deleteWebApp: async (id) => {
       const { apps } = await get().callSystem("browser.apps.delete", { id });
+      const native = get().nativeBrowser;
+      const appTab = native && get().browserTabs.find((tab) => tab.appId === id);
+      if (native && appTab) void native.closeTab(appTab.tabId).then(({ tabs }) => set({ browserTabs: tabs }), () => {});
       set((state) => ({
         webApps: apps,
         ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
       }));
     },
     openBrowserTab: async (input = { activate: true }) => {
-      const { tab, tabs } = await get().callSystem("browser.tabs.open", input);
+      const native = get().nativeBrowser;
+      const appUrl = input.appId && !input.url ? get().webApps.find((app) => app.id === input.appId)?.url : undefined;
+      const { tab, tabs } = native
+        ? await native.openTab({ ...input, ...(appUrl && { url: appUrl }) })
+        : await get().callSystem("browser.tabs.open", input);
       set({ browserTabs: tabs, browserAvailable: true, ...(!input.appId && { activeBrowserTabId: tab.tabId }) });
       return tab;
     },
     closeBrowserTab: async (tabId) => {
-      const { tabs } = await get().callSystem("browser.tabs.close", { tabId });
+      const native = get().nativeBrowser;
+      const { tabs } = native ? await native.closeTab(tabId) : await get().callSystem("browser.tabs.close", { tabId });
       set((state) => {
         if (state.activeBrowserTabId !== tabId) return { browserTabs: tabs };
         const browsing = tabs.filter((tab) => !tab.appId);
@@ -597,12 +633,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       });
     },
     updateBrowserTab: async (input) => {
-      const { tab, tabs } = await get().callSystem("browser.tabs.update", input);
+      const native = get().nativeBrowser;
+      const { tab, tabs } = native ? await native.updateTab(input) : await get().callSystem("browser.tabs.update", input);
       set({ browserTabs: tabs });
       return tab;
     },
     navigateBrowserTab: async (input) => {
-      const { tab } = await get().callSystem("browser.tabs.navigate", input);
+      const native = get().nativeBrowser;
+      const { tab } = native ? await native.navigateTab(input) : await get().callSystem("browser.tabs.navigate", input);
       get().receiveBrowserTab(tab);
       return tab;
     },
@@ -653,6 +691,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     disconnect: () => {
       get().stop();
+      void get().nativeBrowser?.disconnectPodBridge().catch(() => {});
       set({ ...emptySnapshot(), mode: "idle", probing: false, findingPod: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
         issueCode: undefined, hasToken: false, connectedPodId: undefined, updateClient: undefined, session: get().session + 1, ...clearedView() });
     },
@@ -840,7 +879,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const refresh = async () => {
         pendingEvents = [];
         try {
-          const data = await snapshot(live, signal);
+          const data = await snapshot(live, signal, get().nativeBrowser);
           if (epoch !== current) return;
           set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
@@ -891,7 +930,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             },
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
-          const data = await snapshot(live, signal);
+          const data = await snapshot(live, signal, get().nativeBrowser);
           if (epoch !== current) return;
           refreshLive = async () => {
             await refreshing;
@@ -902,6 +941,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, get().activeProjectId) }) });
           retryProbe = undefined;
           rememberPods(health.podId, data.pods);
+          // Hand Helm Desktop's native tabs to this pod's agents (loopback pods pair via helmd's owner token).
+          void get().nativeBrowser?.connectPodBridge({ origin, ...(token && { token }) }).catch(() => {});
           if (opts.notice) get().notify(opts.notice);
           const events = pendingEvents;
           pendingEvents = undefined;
@@ -1115,4 +1156,10 @@ export async function markThreadRead(threadId: ThreadId) {
     const latest = current.threads.find((item) => item.id === threadId);
     return latest === thread ? { threads: upsert(current.threads, { ...thread, unreadCount: 0, lastReadAt: nowIso() }) } : {};
   });
+}
+
+// Helm Desktop: tabs live in Electron's native browser.
+{
+  const native = getDesktopBridge()?.browser;
+  if (native) useHelmStore.getState().bindNativeBrowser(native);
 }

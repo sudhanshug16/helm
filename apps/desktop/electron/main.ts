@@ -1,0 +1,224 @@
+/**
+ * Helm Desktop (Electron main process): one window hosting the React shell,
+ * native `WebContentsView` browser tabs, the managed `helmd` sidecar, shared
+ * pod config, and the native self-updater.
+ */
+import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEvent } from "electron";
+import { join } from "node:path";
+import { BrowserManager } from "./browser-manager";
+import { EVENTS, IPC } from "./channels";
+import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
+import { Sidecar, findHelmdBinary } from "./sidecar";
+import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
+
+const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
+/** Origin presented to helmd for the packaged `file://` shell (helmd allows loopback origins). */
+const SHELL_ORIGIN = "http://localhost";
+
+let mainWindow: BrowserWindow | undefined;
+let browserManager: BrowserManager | undefined;
+/**
+ * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
+ * (Never `__dirname`: the bundler inlines it at build time.)
+ */
+const appRoot = () => app.getAppPath();
+const sidecar = new Sidecar({ findBinary: () => findHelmdBinary(appRoot()) });
+
+/** `http:` / `https:` URL with a host and no embedded credentials. */
+export function validExternalUrl(raw: unknown): string {
+  try {
+    const url = new URL(String(raw));
+    if ((url.protocol === "http:" || url.protocol === "https:") && url.hostname && !url.username && !url.password) return url.toString();
+  } catch { /* fall through */ }
+  throw new Error("Enter an HTTP or HTTPS URL without credentials.");
+}
+
+function createWindow(): BrowserWindow {
+  const mac = process.platform === "darwin";
+  const win = new BrowserWindow({
+    title: "Helm",
+    width: 1440, height: 900, minWidth: 960, minHeight: 620,
+    backgroundColor: "#090a0d",
+    show: false,
+    autoHideMenuBar: true,
+    ...(mac ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 18 } } : { frame: false }),
+    ...(process.platform === "linux" && { icon: join(appRoot(), "assets/icons/icon.png") }),
+    webPreferences: {
+      preload: join(appRoot(), "dist-electron/preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: true,
+    },
+  });
+  win.once("ready-to-show", () => win.show());
+  // The shell never navigates away or opens windows itself: links go to the system browser.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try { void shell.openExternal(validExternalUrl(url)); } catch { /* not a web URL */ }
+    return { action: "deny" };
+  });
+  win.webContents.on("will-navigate", (event, url) => {
+    const allowed = DEV_SERVER_URL ? url.startsWith(DEV_SERVER_URL) : url.startsWith("file://");
+    if (!allowed) event.preventDefault();
+  });
+  if (DEV_SERVER_URL) void win.loadURL(DEV_SERVER_URL);
+  else void win.loadFile(join(appRoot(), "dist/index.html"));
+  return win;
+}
+
+/**
+ * The packaged shell loads from `file://`, which Chromium reports to helmd as
+ * `Origin: null` (fetch) or `file://` (WebSocket). helmd only trusts loopback
+ * origins, so present the shell as `http://localhost` and let the response
+ * through CORS. Scoped to the shell's own webContents; browser tabs live in a
+ * separate session and are never touched.
+ */
+function rewriteShellOrigin(win: BrowserWindow): void {
+  if (DEV_SERVER_URL) return;
+  const shellId = win.webContents.id;
+  const rewritten = new Set<number>();
+  const filter = { urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] };
+  const ses = session.defaultSession;
+  ses.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+    const headers = details.requestHeaders;
+    const key = Object.keys(headers).find((name) => name.toLowerCase() === "origin");
+    const origin = key ? headers[key] : undefined;
+    if (details.webContentsId === shellId && key && (origin === "null" || origin?.startsWith("file://"))) {
+      headers[key] = SHELL_ORIGIN;
+      rewritten.add(details.id);
+    }
+    callback({ requestHeaders: headers });
+  });
+  ses.webRequest.onHeadersReceived(filter, (details, callback) => {
+    if (!rewritten.delete(details.id) || !details.responseHeaders) return callback({});
+    const headers = details.responseHeaders;
+    const key = Object.keys(headers).find((name) => name.toLowerCase() === "access-control-allow-origin");
+    if (key && headers[key]?.[0] === SHELL_ORIGIN) headers[key] = ["*"];
+    callback({ responseHeaders: headers });
+  });
+  const forget = (details: { id: number }) => { rewritten.delete(details.id); };
+  ses.webRequest.onCompleted(filter, forget);
+  ses.webRequest.onErrorOccurred(filter, forget);
+}
+
+function buildMenu(): void {
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
+    { role: "editMenu" },
+    {
+      label: "View",
+      submenu: [
+        ...(DEV_SERVER_URL || !app.isPackaged ? [{ role: "toggleDevTools" as const }, { type: "separator" as const }] : []),
+        { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" },
+      ],
+    },
+    { role: "windowMenu" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** Only the shell's own frame may call the bridge. */
+function fromShell(event: IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
+  return !!mainWindow && event.sender === mainWindow.webContents;
+}
+
+function handle<A extends unknown[], R>(channel: string, fn: (...args: A) => R | Promise<R>) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
+    return fn(...(args as A));
+  });
+}
+
+const browser = () => {
+  if (!browserManager) throw new Error("The browser is not ready yet.");
+  return browserManager;
+};
+
+function registerIpc(): void {
+  handle(IPC.windowMinimize, () => mainWindow?.minimize());
+  handle(IPC.windowToggleMaximize, () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  handle(IPC.windowClose, () => mainWindow?.close());
+  handle(IPC.externalUrl, async (url: unknown, open: unknown) => {
+    const valid = validExternalUrl(url);
+    if (open === true) await shell.openExternal(valid);
+  });
+
+  handle(IPC.podsRead, () => readSharedPodConfig());
+  handle(IPC.podsWrite, (configJson: unknown) => {
+    if (typeof configJson !== "string") throw new Error("Invalid pod config.");
+    writeSharedPodConfig(configJson);
+  });
+
+  handle(IPC.localPodStatus, () => sidecar.status());
+  handle(IPC.localPodEnsure, () => sidecar.ensure());
+  handle(IPC.localPodStop, () => sidecar.stop());
+
+  const updaterHost = () => ({
+    version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,
+    emit: (progress: unknown) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(EVENTS.updateProgress, progress); },
+    exit: () => { quitting = true; void shutdown().finally(() => app.exit(0)); },
+  });
+  handle(IPC.clientInfo, () => getClientInfo(updaterHost()));
+  handle(IPC.applyUpdate, (input: ApplyInput) => applySelfUpdate(updaterHost(), input));
+
+  handle(IPC.browserList, () => browser().list());
+  handle(IPC.browserOpen, (input: Parameters<BrowserManager["openTab"]>[0]) => browser().openTab(input ?? {}));
+  handle(IPC.browserClose, (tabId: number) => browser().closeTab(Number(tabId)));
+  handle(IPC.browserUpdate, (input: Parameters<BrowserManager["updateTab"]>[0]) => browser().updateTab(input));
+  handle(IPC.browserNavigate, (input: Parameters<BrowserManager["navigateTab"]>[0]) => browser().navigateTab(input));
+  handle(IPC.browserDevTools, (tabId: number) => browser().openDevTools(Number(tabId)));
+  handle(IPC.browserConnect, (input: { origin: string; token?: string }) => browser().connectPodBridge(input));
+  handle(IPC.browserDisconnect, () => browser().disconnectPodBridge());
+  ipcMain.on(IPC.browserBounds, (event, bounds) => {
+    if (fromShell(event) && bounds && typeof bounds === "object") browserManager?.setBounds(bounds);
+  });
+}
+
+let quitting = false;
+let shutdownPromise: Promise<void> | undefined;
+
+/** Stop the app-managed helmd (never an external one) and close every tab. */
+function shutdown(): Promise<void> {
+  shutdownPromise ??= (async () => {
+    browserManager?.dispose();
+    browserManager = undefined;
+    await sidecar.shutdownManaged().catch(() => {});
+  })();
+  return shutdownPromise;
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  });
+
+  app.on("before-quit", (event) => {
+    if (quitting) return;
+    event.preventDefault();
+    quitting = true;
+    void shutdown().finally(() => app.quit());
+  });
+
+  app.on("window-all-closed", () => app.quit());
+
+  void app.whenReady().then(() => {
+    buildMenu();
+    registerIpc();
+    mainWindow = createWindow();
+    rewriteShellOrigin(mainWindow);
+    browserManager = new BrowserManager(mainWindow, { version: app.getVersion(), loopbackToken: () => readOwnerToken() });
+    mainWindow.on("close", () => {
+      browserManager?.dispose();
+      browserManager = undefined;
+    });
+    mainWindow.on("closed", () => { mainWindow = undefined; });
+  });
+}

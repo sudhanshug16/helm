@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
-import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Check, Copy, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { isDesktop } from "../lib/desktop-bridge";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
 import { hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 import { cx, Dot, Spinner } from "./ui";
-import logo from "../../src-tauri/icons/icon.png";
+import logo from "../../assets/icons/icon.png";
 
 const snippets = [
   { label: "Installed", command: "helmd" },
@@ -115,7 +115,7 @@ export function ConnectPodScreen() {
     startLocalPod: state.startLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus,
   })));
   // Helm Desktop ships helmd: one click runs it here. Until the first status arrives, assume the bundle has it.
-  const canStartLocal = localPod ? localPod.bundled : isTauri();
+  const canStartLocal = localPod ? localPod.bundled : isDesktop();
   useEffect(() => { void refreshLocalPodStatus().catch(() => {}); }, [refreshLocalPodStatus]);
   const [url, setUrl] = useState(origin);
   const [token, setToken] = useState("");
@@ -144,7 +144,7 @@ export function ConnectPodScreen() {
             {seconds !== undefined && <span className="tnum"> · retry in {seconds}s</span>}</> };
 
   return <div className="relative flex h-full flex-col overflow-hidden bg-canvas">
-    <div data-tauri-drag-region className="absolute inset-x-0 top-0 z-10 h-10" />
+    <div data-drag-region className="absolute inset-x-0 top-0 z-10 h-10" />
     {/* Titanium spotlight */}
     <div aria-hidden className="pointer-events-none absolute inset-0"
       style={{ background: "radial-gradient(640px 420px at 50% 18%, color-mix(in srgb, var(--c-fg) 7%, transparent), transparent 70%)" }} />

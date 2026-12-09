@@ -2,19 +2,21 @@
   "name": "@helm/desktop",
   "version": "0.1.0",
   "private": true,
+  "description": "Helm Desktop: the Electron shell for Helm pods.",
   "type": "module",
+  "main": "dist-electron/main.cjs",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsc --noEmit",
-    "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build",
+    "build": "vite build && bun run build:electron",
+    "build:electron": "bun build electron/main.ts --target=node --external=electron --outfile=dist-electron/main.cjs --format=cjs && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs",
+    "electron:dev": "bun scripts/electron-dev.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json",
     "prepare:sidecar": "bun scripts/prepare-sidecar.ts",
+    "package": "electron-builder",
     "test": "bun test"
   },
   "dependencies": {
     "@helm/protocol": "workspace:*",
-    "@tauri-apps/api": "^2",
     "lucide-react": "^0.468.0",
     "react": "^19",
     "react-dom": "^19",
@@ -24,10 +26,11 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4",
-    "@tauri-apps/cli": "^2",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5",
+    "electron": "^45.6.2",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4",
     "vite": "^7"
   }

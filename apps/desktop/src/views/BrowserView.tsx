@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Globe, Hand, Pencil, Pin, PinOff, Play, Plus, RotateCw, Sparkles, X,
+  ArrowLeft, ArrowRight, Bot, Globe, Hand, Pencil, Pin, PinOff, Play, Plus, RotateCw, Sparkles, SquareTerminal, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -58,11 +58,60 @@ function AskAgentButton() {
   </button>;
 }
 
+/** Open Chromium DevTools for a native tab (Helm Desktop only). */
+function InspectButton({ tab }: { tab?: PodBrowserTab }) {
+  const native = useHelmStore((state) => state.nativeBrowser);
+  const action = useAction();
+  if (!native || !tab) return null;
+  return <ChromeButton label="Inspect (DevTools)" onClick={() => void action.run(() => native.openDevTools(tab.tabId))}><SquareTerminal size={13} /></ChromeButton>;
+}
+
+const hiddenBounds = (tabId: number) => ({ tabId, x: 0, y: 0, width: 0, height: 0, visible: false });
+
+/**
+ * Placeholder that Helm Desktop's native `WebContentsView` tab is laid over, pixel-aligned via
+ * `ResizeObserver` + window resize. Native views always paint above the page, so the tab hides
+ * whenever a modal / palette is open or the shell shows another view.
+ */
+export function NativeBrowserViewport({ tabId }: { tabId: number }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const { native, hidden } = useHelmStore(useShallow((state) => ({
+    native: state.nativeBrowser,
+    hidden: state.overlayModalCount > 0 || (state.section !== "browser" && state.section !== "app") || state.mode !== "live",
+  })));
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!native || !element) return;
+    if (hidden) {
+      native.setBounds(hiddenBounds(tabId));
+      return;
+    }
+    let frame = 0;
+    const place = () => {
+      const rect = element.getBoundingClientRect();
+      native.setBounds({ tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible: rect.width > 0 && rect.height > 0 });
+    };
+    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
+    place();
+    const observer = new ResizeObserver(schedule);
+    observer.observe(element);
+    window.addEventListener("resize", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("resize", schedule);
+      native.setBounds(hiddenBounds(tabId));
+    };
+  }, [native, tabId, hidden]);
+  return <div ref={ref} data-native-tab={tabId} className="min-h-0 min-w-0 flex-1 bg-canvas" />;
+}
+
 /** Main stage + optional docked Agent Drawer. */
 function Stage({ tab, empty }: { tab?: PodBrowserTab; empty: ReactNode }) {
-  const drawerOpen = useHelmStore((state) => state.agentDrawerOpen);
+  const { drawerOpen, native } = useHelmStore(useShallow((state) => ({ drawerOpen: state.agentDrawerOpen, native: !!state.nativeBrowser })));
+  const view = tab && (native ? <NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /> : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="flex min-h-0 flex-1">
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">{tab ? <BrowserCanvas key={tab.tabId} tabId={tab.tabId} /> : empty}</div>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">{view ?? empty}</div>
     {drawerOpen && <AgentDrawer contextTabId={tab?.tabId} />}
   </div>;
 }
@@ -126,8 +175,8 @@ export function TabStrip({ tabs, activeId, onSelect, onNew, onClose, onTogglePin
 }
 
 function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly WebApp[]; onOpen: (url: string) => Promise<unknown> }) {
-  const { openWebApp, openWebAppModal, browserError } = useHelmStore(useShallow((state) => ({
-    openWebApp: state.openWebApp, openWebAppModal: state.openWebAppModal, browserError: state.browserError,
+  const { openWebApp, openWebAppModal, browserError, native } = useHelmStore(useShallow((state) => ({
+    openWebApp: state.openWebApp, openWebAppModal: state.openWebAppModal, browserError: state.browserError, native: !!state.nativeBrowser,
   })));
   const [value, setValue] = useState("");
   const action = useAction();
@@ -135,8 +184,10 @@ function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly 
     <div className="flex w-full max-w-[520px] flex-col items-center gap-5 text-center">
       <span className="grid size-10 place-items-center rounded-xl border border-line bg-surface text-fg-2 shadow-card"><Globe size={18} strokeWidth={1.6} /></span>
       <div className="flex flex-col gap-1">
-        <p className="text-base font-medium text-fg">Open a tab on {podName}</p>
-        <p className="text-sm text-fg-3">Pages run in your pod’s browser, stay signed in, and agents can work in them with you.</p>
+        <p className="text-base font-medium text-fg">{native ? "Open a tab" : `Open a tab on ${podName}`}</p>
+        <p className="text-sm text-fg-3">{native
+          ? `Pages run in Helm’s built-in browser, stay signed in, and ${podName}’s agents can work in them with you.`
+          : "Pages run in your pod’s browser, stay signed in, and agents can work in them with you."}</p>
         {browserError && <p className="text-xs text-bad">{browserError}</p>}
       </div>
       <form className="flex w-full gap-2" onSubmit={(event) => {
@@ -173,7 +224,7 @@ function BrowserMode() {
   const open = (url?: string) => openBrowserTab({ ...(url && { url }), activate: true });
 
   return <div className="flex min-h-0 flex-1 flex-col">
-    <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
+    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
       <TabStrip tabs={tabs} activeId={active?.tabId} onSelect={(tabId) => { openBrowser(tabId); void updateBrowserTab({ tabId, active: true }).catch(() => {}); }}
         onNew={() => void action.run(() => open())} onClose={(tabId) => void action.run(() => closeBrowserTab(tabId))} onTogglePin={pin} />
     </header>
@@ -182,6 +233,7 @@ function BrowserMode() {
       <AddressBar key={active.tabId} tab={active} />
       <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
         {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
+      <InspectButton tab={active} />
       <TakeoverButton tab={active} />
       <AskAgentButton />
     </div>}
@@ -215,13 +267,14 @@ function WebAppMode() {
   </div>;
 
   return <div className="flex min-h-0 flex-1 flex-col">
-    <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-4">
+    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-4">
       <WebAppIcon app={app} size={18} />
-      <h1 data-tauri-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{app.name}</h1>
+      <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{app.name}</h1>
       <NavButtons tab={tab} />
       <span className="pill min-w-0 max-w-[280px] font-mono text-2xs" title={tab?.url ?? app.url}>
         <span className="truncate">{urlHost(tab?.url || app.url)}</span></span>
-      <span data-tauri-drag-region className="flex-1" />
+      <span data-drag-region className="flex-1" />
+      <InspectButton tab={tab} />
       <TakeoverButton tab={tab} />
       <button type="button" className="icon-btn size-7" title="Edit web app" aria-label="Edit web app" onClick={() => openWebAppModal({ id: app.id })}><Pencil size={13} /></button>
       <AskAgentButton />

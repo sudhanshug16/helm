@@ -1,9 +1,8 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { isNewerVersion, newId, type ClientUpdateRegistration, type MeshUpdateStatus, type PodUpdateState, type UpdateClientCommand, type UpdatePhase } from "@helm/protocol";
 import pkg from "../../package.json";
+import { getDesktopBridge, type DesktopClientInfo } from "./desktop-bridge";
 
-type DesktopInfo = { version: string; os: string; arch: string; canSelfUpdate: boolean };
+type DesktopInfo = DesktopClientInfo;
 
 export interface ClientUpdateProgress {
   phase: UpdatePhase;
@@ -29,7 +28,8 @@ function clientId(): string {
   return id;
 }
 
-function platform(info: DesktopInfo): string {
+/** `darwin-arm64`, `linux-x64`, `win32-x64` (Node names; Rust-style names from older builds map too). */
+export function platform(info: Pick<DesktopInfo, "os" | "arch">): string {
   const os = info.os === "macos" ? "darwin" : info.os === "windows" ? "win32" : info.os;
   const arch = info.arch === "aarch64" ? "arm64" : info.arch === "x86_64" ? "x64" : info.arch;
   return `${os}-${arch}`;
@@ -38,9 +38,10 @@ function platform(info: DesktopInfo): string {
 export const desktopUpdates: DesktopUpdateRuntime = {
   async describe() {
     const common = { clientId: clientId(), version: pkg.version, platform: "web", canSelfUpdate: false };
-    if (!isTauri()) return { ...common, clientKind: "web" };
+    const bridge = getDesktopBridge();
+    if (!bridge) return { ...common, clientKind: "web" };
     try {
-      const native = await invoke<DesktopInfo>("get_desktop_client_info");
+      const native = await bridge.updates.clientInfo();
       return { ...common, clientKind: "desktop", version: native.version, platform: platform(native), canSelfUpdate: native.canSelfUpdate };
     } catch {
       return { ...common, clientKind: "desktop", platform: "unknown" };
@@ -49,16 +50,12 @@ export const desktopUpdates: DesktopUpdateRuntime = {
   async install(command, client, onProgress) {
     const asset = command.assets.find((item) => item.platform === client.platform);
     if (!asset) throw new Error("The release has no installer for this Desktop platform.");
-    let unlisten: (() => void) | undefined;
-    if (isTauri() && onProgress) {
-      try {
-        unlisten = await listen<ClientUpdateProgress>("helm-client-update-progress", (event) => onProgress(event.payload));
-      } catch {
-        // Progress events are best-effort; the update command still runs cleanly without them.
-      }
-    }
+    const bridge = getDesktopBridge();
+    if (!bridge) throw new Error("Desktop updates are only available in Helm Desktop.");
+    // Progress events are best-effort; the update still runs cleanly without them.
+    const unlisten = onProgress ? bridge.updates.onProgress(onProgress) : undefined;
     try {
-      await invoke("apply_desktop_self_update", {
+      await bridge.updates.apply({
         version: command.targetVersion, assetUrl: asset.url, sha256SumsUrl: command.sha256SumsUrl, assetName: asset.name,
       });
     } finally {

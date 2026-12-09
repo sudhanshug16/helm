@@ -16,6 +16,8 @@ permissions:
 env:
   BUN_VERSION: "1.4.3"
   EXPO_NO_TELEMETRY: "1"
+  # Electron's types ship with the package; CI never launches it, so skip the Chromium download.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   verify:
@@ -64,25 +66,12 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  tauri-check:
-    name: Desktop (Tauri) cargo check
+  desktop-electron-check:
+    name: Desktop (Electron) typecheck, build, test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev patchelf pkg-config
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -98,12 +87,14 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # tauri::generate_context! embeds `frontendDist` (../dist), so build it before checking.
-      - name: Build desktop frontend
+      - name: Typecheck (renderer + Electron main / preload)
+        run: bun run --cwd apps/desktop typecheck
+
+      - name: Build (Vite renderer + Electron bundles)
         run: bun run --cwd apps/desktop build
 
-      - name: Cargo check
-        run: cargo check --locked --all-targets --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Test
+        run: bun test apps/desktop
 
   android-check:
     name: Android flavors (play, sideload)

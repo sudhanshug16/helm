@@ -9,7 +9,7 @@ import { defaultRoleOf, useHelmStore, type Section, type SettingsTab } from "../
 import { sidebarAgents } from "./SidebarNav";
 import { WebAppIcon } from "./WebAppIcon";
 import { StatusIcon } from "./TaskGlyphs";
-import { cx, Kbd, Spinner, useAction } from "./ui";
+import { cx, Kbd, Spinner, useAction, useOverlayModal } from "./ui";
 
 type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
 
@@ -36,6 +36,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
     projects: state.projects, activeProjectId: state.activeProjectId, setActiveProject: state.setActiveProject, openProjectModal: state.openProjectModal,
     openTask: state.openTask, openThread: state.openThread, openFact: state.openFact, navigate: state.navigate, openSettings: state.openSettings,
   })));
+  useOverlayModal();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const [remoteTasks, setRemoteTasks] = useState<Task[]>([]);
