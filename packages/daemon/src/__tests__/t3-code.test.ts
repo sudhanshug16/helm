@@ -243,7 +243,7 @@ describe("optional T3 Code integration", () => {
       db.close();
 
       const { t3Code, core } = t.daemon;
-      t3Code.setConfig({ enabled: true, baseDir: dir });
+      t3Code.setConfig({ enabled: true, binaryPath: process.execPath, baseDir: dir });
       const detected = await t3Code.detect(true);
       expect(detected.projects).toEqual([{ id: "p1", title: "noscrubs", workspaceRoot: "/srv/noscrubs" }]);
       expect(discoverLocalT3Projects(t3Code.getConfig(), process.env)).toEqual([{ id: "p1", title: "noscrubs", workspaceRoot: "/srv/noscrubs" }]);
