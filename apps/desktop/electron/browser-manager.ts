@@ -180,7 +180,12 @@ export class BrowserManager {
   updateTab(input: DesktopTabUpdateInput): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
     const tab = this.require(input.tabId);
     if (input.pinned !== undefined) tab.info.pinned = input.pinned;
-    if (input.active) this.activate(input.tabId);
+    if (input.active) {
+      this.activate(input.tabId);
+      if (tab.info.appId && this.visibleId === input.tabId && !this.win.isDestroyed() && this.win.isFocused() && !tab.view.webContents.isDestroyed()) {
+        tab.view.webContents.focus();
+      }
+    }
     if (input.paused !== undefined && input.paused !== tab.info.paused) {
       tab.info.paused = input.paused;
       if (input.paused) tab.generation++;
@@ -224,7 +229,13 @@ export class BrowserManager {
     const next = show ? bounds.tabId : undefined;
     if (next !== this.visibleId) {
       this.visibleId = next;
-      if (next !== undefined) this.activate(next);
+      if (next !== undefined) {
+        this.activate(next);
+        const shown = this.tabs.get(next);
+        if (shown?.info.appId && !this.win.isDestroyed() && this.win.isFocused() && !shown.view.webContents.isDestroyed()) {
+          shown.view.webContents.focus();
+        }
+      }
     }
   }
 

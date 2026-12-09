@@ -13,12 +13,13 @@ import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
-import { buildBrowserStreamUrl } from "../lib/browser";
+import { buildBrowserStreamUrl, buildDictationStreamUrl } from "../lib/browser";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
 import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabOpenInput } from "../lib/desktop-bridge";
 import type { DesktopWebNotification } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
+import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -124,6 +125,11 @@ const nativeTabsList = (native: DesktopBrowserApi): Promise<BrowserTabsList> =>
 /** WebSocket URL for the connected pod's live browser stream (token appended when the pod needs one). */
 export function browserStreamUrl(state: Pick<HelmState, "origin" | "podConfig">): string {
   return buildBrowserStreamUrl(state.origin, tokenForPod(state.podConfig, state.origin));
+}
+
+/** WebSocket URL for the connected pod's live dictation stream (token appended when the pod needs one). */
+export function dictationStreamUrl(state: Pick<HelmState, "origin" | "podConfig">): string {
+  return buildDictationStreamUrl(state.origin, tokenForPod(state.podConfig, state.origin));
 }
 
 /** Page size for `threads.messages` (newest first). */
@@ -251,6 +257,9 @@ interface HelmStore extends Snapshot {
   /** Board Quick Add: an unlimited prompt becomes a task (provisional title + full prompt as description) and, when dispatching, the agent's brief. */
   quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
+  /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
+  sidebarOrder: SidebarItemKey[];
+  setSidebarOrder(order: SidebarItemKey[]): void;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
   /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
@@ -585,6 +594,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
+    sidebarOrder: readSidebarOrder(),
+    setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
     activeAppTabs: {}, appNotifications: [], appUnread: {},
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),

@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Globe, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
+import { Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
 import { sortWebApps, urlHost } from "../lib/browser";
 import { modKey } from "../lib/presentation";
+import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { isAwayFromHome } from "../lib/web-app-routing";
 import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
 import { WebAppIcon } from "./WebAppIcon";
-import { cx, RoleAvatar } from "./ui";
+import { cx, RoleAvatar, Spinner } from "./ui";
 
 const row = "group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] transition-colors duration-100";
 
@@ -23,37 +24,51 @@ type AppContextMenuState =
   | { kind: "app"; app: WebApp; mainTab?: PodBrowserTab }
   | { kind: "tab"; app: WebApp; tab: PodBrowserTab };
 
-function SubTabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl"> }) {
+function SubTabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading"> }) {
+  if (tab.loading) return <Spinner size={11} className="shrink-0" />;
   if (tab.favIconUrl && /^(https?:|data:image\/(png|x-icon|vnd\.microsoft\.icon|jpeg|gif|webp);)/.test(tab.favIconUrl)) {
     return <img src={tab.favIconUrl} alt="" width={12} height={12} draggable={false} className="shrink-0 rounded-[3px]" />;
   }
   return <Globe size={12} strokeWidth={1.75} className="shrink-0 text-fg-3" />;
 }
 
+const SECTION_META = {
+  browser: { label: "Browser", icon: Globe },
+  board: { label: "Board", icon: LayoutGrid },
+  inbox: { label: "Inbox", icon: Inbox },
+} as const;
+
 /**
- * Sidebar Web Apps (Slack, Admin, Gmail…):
- * - The app row itself is its main tab (with inline revert-to-home when navigated away, + for new sub-tab, and right-click menu).
- * - Additional tabs opened inside an app appear as vertical sub-tabs directly beneath the app.
+ * Unified, drag-and-drop reorderable top sidebar navigation (Web Apps + Browser / Board / Inbox).
+ * Defaults to Web Apps first at the top, followed by Browser, Board, Inbox — drag any row to customize
+ * your order, and ⌘1…⌘9 automatically follows your exact order top-to-bottom.
  */
-export function AppsNav() {
+export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaiting: boolean }) {
   const {
-    webApps, browserTabs, activeAppId, activeAppTabs, appUnread,
-    openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab, openWebAppModal, notify,
+    section, webApps, browserTabs, activeAppId, activeAppTabs, appUnread, sidebarOrder,
+    navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
+    openWebAppModal, setSidebarOrder, notify,
   } = useHelmStore(useShallow((state) => ({
+    section: state.section,
     webApps: state.webApps,
     browserTabs: state.browserTabs,
     activeAppId: state.section === "app" ? state.activeAppId : undefined,
     activeAppTabs: state.activeAppTabs,
     appUnread: state.appUnread,
+    sidebarOrder: state.sidebarOrder,
+    navigate: state.navigate,
     openWebApp: state.openWebApp,
     newWebAppTab: state.newWebAppTab,
     revertWebAppTab: state.revertWebAppTab,
     closeBrowserTab: state.closeBrowserTab,
     navigateBrowserTab: state.navigateBrowserTab,
     openWebAppModal: state.openWebAppModal,
+    setSidebarOrder: state.setSidebarOrder,
     notify: state.notify,
   })));
   const [menu, setMenu] = useState<AppContextMenuState>();
+  const [draggingKey, setDraggingKey] = useState<SidebarItemKey>();
+  const [dragOverKey, setDragOverKey] = useState<SidebarItemKey>();
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -72,12 +87,47 @@ export function AppsNav() {
     };
   }, [menu]);
 
-  const apps = sortWebApps(webApps);
+  const items = resolveSidebarItems(webApps, sidebarOrder);
+  const currentKeys = items.map((item) => item.key);
   const fail = (error: unknown) => notify(errorText(error));
 
-  return <nav aria-label="Apps" className="relative mt-4 flex flex-col gap-px px-2.5">
-    <SectionHeader title="Apps" addLabel="Add web app" onAdd={() => openWebAppModal({})} />
-    {apps.map((app, index) => {
+  const onDropOn = (targetKey: SidebarItemKey) => {
+    if (draggingKey && draggingKey !== targetKey) {
+      setSidebarOrder(reorderSidebarKeys(currentKeys, draggingKey, targetKey));
+    }
+    setDraggingKey(undefined);
+    setDragOverKey(undefined);
+  };
+
+  return <nav aria-label="Workspace" className="relative flex flex-col gap-px px-2.5">
+    <SectionHeader title="Apps & Workspace" addLabel="Add web app" onAdd={() => openWebAppModal({})} />
+    {items.map((entry, index) => {
+      const shortcut = index < 9 ? `  ${modKey}${index + 1}` : "";
+      const isOver = dragOverKey === entry.key && draggingKey && draggingKey !== entry.key;
+
+      if (entry.kind === "section") {
+        const meta = SECTION_META[entry.sectionId];
+        const Icon = meta.icon;
+        const active = section === entry.sectionId;
+        return <div key={entry.key} data-sidebar-key={entry.key} draggable
+          onDragStart={(event) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); }}
+          onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dragOverKey !== entry.key) setDragOverKey(entry.key); }}
+          onDragLeave={() => { if (dragOverKey === entry.key) setDragOverKey(undefined); }}
+          onDrop={(event) => { event.preventDefault(); onDropOn(entry.key); }}
+          onDragEnd={() => { setDraggingKey(undefined); setDragOverKey(undefined); }}
+          className={cx("rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
+          <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
+            title={`${meta.label}${shortcut}\nDrag to reorder`}
+            className={cx(row, "font-medium", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+            <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
+            <span className="flex-1 text-left">{meta.label}</span>
+            {entry.sectionId === "inbox" && count > 0 && <span className="tnum rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
+            {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
+          </button>
+        </div>;
+      }
+
+      const app = entry.app;
       const appTabs = browserTabs.filter((item) => item.appId === app.id);
       const mainTab = appTabs[0];
       const subTabs = appTabs.slice(1);
@@ -85,17 +135,22 @@ export function AppsNav() {
       const mainActive = app.id === activeAppId && (!mainTab || activeTabId === mainTab.tabId);
       const away = mainTab ? isAwayFromHome(mainTab.url, app.url) : false;
       const unread = appUnread[app.id] ?? 0;
-      const shortcut = index + 4 <= 9 ? `  ${modKey}${index + 4}` : "";
 
-      return <div key={app.id} data-app-id={app.id} className="flex flex-col">
+      return <div key={entry.key} data-app-id={app.id} data-sidebar-key={entry.key} draggable
+        onDragStart={(event) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); }}
+        onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dragOverKey !== entry.key) setDragOverKey(entry.key); }}
+        onDragLeave={() => { if (dragOverKey === entry.key) setDragOverKey(undefined); }}
+        onDrop={(event) => { event.preventDefault(); onDropOn(entry.key); }}
+        onDragEnd={() => { setDraggingKey(undefined); setDragOverKey(undefined); }}
+        className={cx("flex flex-col rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
         <div
           onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "app", app, mainTab }); }}
           className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={() => openWebApp(app.id, mainTab?.tabId)}
-            title={`${app.name}${shortcut}\n${mainTab?.url || app.url}\nRight-click for options`}
+            title={`${app.name}${shortcut}\n${mainTab?.url || app.url}\nRight-click for options · Drag to reorder`}
             className={cx(row, away ? "pr-12" : "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
-            <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />
+            {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {unread > 0
               ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{unread}</span>
@@ -187,6 +242,84 @@ export function AppsNav() {
                   <X size={12} /> Close tab
                 </button>
               </div>}
+            </div>;
+          })}
+        </div>}
+      </div>;
+    })}
+    {!webApps.length && <button type="button" onClick={() => openWebAppModal({})} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
+      <Plus size={13} /><span className="truncate">Add web app (Slack, Admin, Gmail…)</span></button>}
+  </nav>;
+}
+
+/** Standalone Apps list (used in tests and focused views). */
+export function AppsNav() {
+  const {
+    webApps, browserTabs, activeAppId, activeAppTabs, appUnread,
+    openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, openWebAppModal, notify,
+  } = useHelmStore(useShallow((state) => ({
+    webApps: state.webApps,
+    browserTabs: state.browserTabs,
+    activeAppId: state.section === "app" ? state.activeAppId : undefined,
+    activeAppTabs: state.activeAppTabs,
+    appUnread: state.appUnread,
+    openWebApp: state.openWebApp,
+    newWebAppTab: state.newWebAppTab,
+    revertWebAppTab: state.revertWebAppTab,
+    closeBrowserTab: state.closeBrowserTab,
+    openWebAppModal: state.openWebAppModal,
+    notify: state.notify,
+  })));
+  const apps = sortWebApps(webApps);
+  const fail = (error: unknown) => notify(errorText(error));
+
+  return <nav aria-label="Apps" className="mt-4 flex flex-col gap-px px-2.5">
+    <SectionHeader title="Apps" addLabel="Add web app" onAdd={() => openWebAppModal({})} />
+    {apps.map((app) => {
+      const appTabs = browserTabs.filter((item) => item.appId === app.id);
+      const mainTab = appTabs[0];
+      const subTabs = appTabs.slice(1);
+      const activeTabId = activeAppId === app.id ? (activeAppTabs[app.id] ?? mainTab?.tabId) : undefined;
+      const mainActive = app.id === activeAppId && (!mainTab || activeTabId === mainTab.tabId);
+      const away = mainTab ? isAwayFromHome(mainTab.url, app.url) : false;
+      const unread = appUnread[app.id] ?? 0;
+
+      return <div key={app.id} data-app-id={app.id} className="flex flex-col">
+        <div className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
+          <button type="button" aria-current={mainActive ? "page" : undefined} onClick={() => openWebApp(app.id, mainTab?.tabId)}
+            className={cx(row, away ? "pr-12" : "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
+            <span className="min-w-0 flex-1 truncate">{app.name}</span>
+            {unread > 0
+              ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{unread}</span>
+              : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
+                aria-label="An agent is using this app" title="An agent is using this app" />}
+          </button>
+          <div className="absolute right-1 flex items-center gap-0.5">
+            {away && mainTab && <button type="button" className="icon-btn size-5 text-fg-3 hover:text-fg"
+              title={`Revert to ${app.url}`} aria-label={`Revert ${app.name} to home URL`}
+              onClick={() => void revertWebAppTab(app.id, mainTab.tabId).catch(fail)}><RotateCcw size={11} /></button>}
+            <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
+              onClick={() => void newWebAppTab(app.id).catch(fail)}><Plus size={11} /></button>
+          </div>
+        </div>
+        {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
+          className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
+          {subTabs.map((subTab) => {
+            const subActive = app.id === activeAppId && activeTabId === subTab.tabId;
+            const subLabel = subTab.title || urlHost(subTab.url) || app.name;
+            return <div key={subTab.tabId} data-app-subtab={subTab.tabId}
+              className={cx("group/sub relative flex items-center rounded-md", subActive ? "bg-active" : "hover:bg-hover")}>
+              <button type="button" aria-current={subActive ? "page" : undefined} onClick={() => openWebApp(app.id, subTab.tabId)}
+                className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-6 pl-1.5 text-left text-xs transition-colors",
+                  subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
+                <SubTabFavicon tab={subTab} />
+                <span className="min-w-0 flex-1 truncate">{subLabel}</span>
+              </button>
+              <button type="button" className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+                title={`Close ${subLabel}`} aria-label={`Close ${subLabel}`}
+                onClick={() => void closeBrowserTab(subTab.tabId).catch(fail)}><X size={10} /></button>
             </div>;
           })}
         </div>}

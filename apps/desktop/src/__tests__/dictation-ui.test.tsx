@@ -3,12 +3,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/ui";
+import { buildDictationStreamUrl } from "../lib/browser";
+import { downsampleToPcm16 } from "../lib/dictation-recorder";
 import { DictationSettings } from "../views/DictationSettings";
 
 describe("Helm Dictation UI & crash-safe Electron guards", () => {
-  test("DictationSettings renders hotkey presets, polish toggle, dictionary, snippets, and recovery section", () => {
+  test("DictationSettings renders Sarvam AI, streaming toggle, hotkey presets, inline key vault setup, and recovery section", () => {
     const html = renderToStaticMarkup(<DictationSettings />);
     expect(html).toContain("Voice Dictation (System-Wide)");
+    expect(html).toContain("Sarvam AI (Indian English · live streaming)");
+    expect(html).toContain("Live audio streaming");
     expect(html).toContain("Option / Alt + Space");
     expect(html).toContain("Smart polish (Wispr Flow style)");
     expect(html).toContain("Auto-paste at cursor");
@@ -17,6 +21,23 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(html).toContain("Voice Snippets");
     expect(html).toContain("Recent Dictations &amp; Recovery");
     expect(html).toContain("helm_dictation_dictionary_add");
+
+    const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
+    expect(source).toContain('callSystem("secrets.set"');
+    expect(source).toContain('role="alert" data-dictation-error');
+    expect(source).toContain("data-provider-key-input");
+  });
+
+  test("downsampleToPcm16 converts 48kHz Float32 mic samples to 16kHz signed 16-bit PCM and buildDictationStreamUrl preserves token", () => {
+    const input = new Float32Array(480); // 10ms @ 48kHz → 160 samples @ 16kHz
+    input.fill(0.5);
+    const pcm = downsampleToPcm16(input, 48_000, 16_000);
+    expect(pcm.length).toBe(160);
+    expect(pcm[0]).toBeGreaterThan(16_000);
+    expect(pcm[0]).toBeLessThan(16_500);
+
+    expect(buildDictationStreamUrl("https://pod.tail.ts.net:4242", "tok+1")).toBe("wss://pod.tail.ts.net:4242/api/dictation/stream?token=tok%2B1");
+    expect(buildDictationStreamUrl("http://127.0.0.1:4242")).toBe("ws://127.0.0.1:4242/api/dictation/stream");
   });
 
   test("Composer includes an inline voice dictation mic button", () => {

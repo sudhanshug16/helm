@@ -2,9 +2,18 @@ import type { PodBrowserTab, WebApp } from "@helm/protocol";
 
 /** `http(s)://pod:port` → `ws(s)://pod:port/api/browser/stream[?token=…]`. */
 export function buildBrowserStreamUrl(origin: string, token?: string): string {
+  return buildPodWsUrl(origin, "/api/browser/stream", token);
+}
+
+/** `http(s)://pod:port` → `ws(s)://pod:port/api/dictation/stream[?token=…]`. */
+export function buildDictationStreamUrl(origin: string, token?: string): string {
+  return buildPodWsUrl(origin, "/api/dictation/stream", token);
+}
+
+function buildPodWsUrl(origin: string, path: string, token?: string): string {
   const url = new URL(origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/api/browser/stream`;
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}${path}`;
   url.search = "";
   url.hash = "";
   const base = url.toString();

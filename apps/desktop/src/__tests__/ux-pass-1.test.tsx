@@ -118,18 +118,25 @@ describe("browser chrome polish", () => {
     expect(renderToStaticMarkup(<LoadingStrip loading={false} />)).toBe("");
   });
 
-  test("Web App mode: frameless viewport with right-edge Ask Agent trigger and no top bar", () => {
+  test("Web App mode: full-width frameless viewport with no right gutter and an in-flow loading bar above the native tab", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp], nativeBrowser: fakeNative,
       browserTabs: [tab({ tabId: 8, url: "https://noscrubsgroup.slack.com/client", appId: "app_slack", loading: false })],
     });
-    const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain('data-webapp-frameless="app_slack"');
-    expect(html).toContain("data-ask-agent-edge");
-    expect(html).toContain('aria-label="Ask Agent"');
-    expect(html).not.toContain("<header");
-    expect(html).not.toContain("data-loading-strip");
-    expect(html).not.toContain("data-tab-status");
+    const idleHtml = renderToStaticMarkup(<BrowserView />);
+    expect(idleHtml).toContain('data-webapp-frameless="app_slack"');
+    expect(idleHtml).not.toContain("data-ask-agent-edge");
+    expect(idleHtml).not.toContain("<header");
+    expect(idleHtml).not.toContain("data-loading-strip");
+    expect(idleHtml).not.toContain("data-tab-status");
+
+    renderState({
+      browserTabs: [tab({ tabId: 8, url: "https://noscrubsgroup.slack.com/client", appId: "app_slack", loading: true })],
+    });
+    const loadingHtml = renderToStaticMarkup(<BrowserView />);
+    expect(loadingHtml).toContain('data-loading-strip="true"');
+    expect(loadingHtml).toContain("h-[3px]");
+    expect(loadingHtml.indexOf('data-loading-strip="true"')).toBeLessThan(loadingHtml.indexOf('data-native-tab="8"'));
   });
 
   test("pinned tabs explain how to unpin", () => {

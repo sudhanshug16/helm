@@ -6,10 +6,10 @@ export const DICTATION_SETTING_KEY = "workspace.dictation";
 /** Setting key storing recent dictation transcripts so a recording is never lost. */
 export const DICTATION_HISTORY_SETTING_KEY = "workspace.dictation.history";
 
-export const DictationProvider = z.enum(["auto", "groq", "openai", "gemini", "local-http", "local-cli"]);
+export const DictationProvider = z.enum(["auto", "sarvam", "groq", "openai", "gemini", "local-http", "local-cli"]);
 export type DictationProvider = z.infer<typeof DictationProvider>;
 
-export const DictationEngine = z.enum(["groq", "openai", "gemini", "local-http", "local-cli"]);
+export const DictationEngine = z.enum(["sarvam", "groq", "openai", "gemini", "local-http", "local-cli"]);
 export type DictationEngine = z.infer<typeof DictationEngine>;
 
 export const DictationPolishProvider = z.enum(["auto", "groq", "openai", "gemini", "anthropic"]);
@@ -32,8 +32,10 @@ export const DictationConfig = z.object({
   baseUrl: z.url().optional(),
   /** Optional explicit path to local `whisper-cli`, `whisper-cpp`, or `mlx_whisper`. */
   localCliPath: z.string().trim().min(1).max(300).optional(),
-  /** Optional ISO-639-1 language hint (e.g. `en`); omit to auto-detect. */
+  /** Optional ISO-639-1 or BCP-47 language hint (e.g. `en-IN`, `en`, `hi-IN`); omit to auto-detect (Sarvam defaults to `en-IN`). */
   language: z.string().trim().min(2).max(16).optional(),
+  /** Stream live audio while speaking on providers that support real-time WebSocket STT (e.g. Sarvam AI). */
+  streaming: z.boolean().default(true),
   /** Clean filler words, resolve self-corrections, and format punctuation/casing like Wispr Flow. */
   polish: z.boolean().default(true),
   polishProvider: DictationPolishProvider.default("auto"),
@@ -57,6 +59,7 @@ export const DictationConfigPatch = z.object({
   baseUrl: z.url().nullish(),
   localCliPath: z.string().trim().min(1).max(300).nullish(),
   language: z.string().trim().min(2).max(16).nullish(),
+  streaming: z.boolean().optional(),
   polish: z.boolean().optional(),
   polishProvider: DictationPolishProvider.optional(),
   polishModel: z.string().trim().min(1).max(120).nullish(),
@@ -72,6 +75,10 @@ export const DictationProviderStatus = z.object({
   label: z.string(),
   available: z.boolean(),
   detail: z.string(),
+  /** Write-only secret key name in Helm's Secrets Vault (for 1-click inline setup on the Dictation page). */
+  secretName: z.string().optional(),
+  /** True when this engine supports live WebSocket audio streaming for low-latency dictation. */
+  supportsStreaming: z.boolean().optional(),
 });
 export type DictationProviderStatus = z.infer<typeof DictationProviderStatus>;
 
@@ -140,6 +147,7 @@ export function mergeDictationConfig(current: DictationConfig, patch: DictationC
     baseUrl: clearable(patch.baseUrl, current.baseUrl),
     localCliPath: clearable(patch.localCliPath, current.localCliPath),
     language: clearable(patch.language, current.language),
+    ...(patch.streaming !== undefined && { streaming: patch.streaming }),
     ...(patch.polish !== undefined && { polish: patch.polish }),
     ...(patch.polishProvider !== undefined && { polishProvider: patch.polishProvider }),
     polishModel: clearable(patch.polishModel, current.polishModel),

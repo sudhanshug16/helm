@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Square, Sun, X,
+  ArrowDownToLine, ArrowUpFromLine, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, X,
   type LucideIcon,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
@@ -13,12 +13,13 @@ import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
-import { currentTab, focusAddressBar, sortWebApps } from "../lib/browser";
+import { currentTab, focusAddressBar } from "../lib/browser";
+import { resolveSidebarItems } from "../lib/sidebar-order";
 import { defaultRoleOf, errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
-import { AgentsNav, AppsNav, sidebarAgents } from "./SidebarNav";
+import { AgentsNav, PrimaryNav, sidebarAgents } from "./SidebarNav";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
@@ -160,26 +161,22 @@ async function copyUrl(url: string) {
 }
 
 /**
- * Hierarchical ⌘1…⌘9 sidebar navigation:
- * ⌘1 Browser, ⌘2 Board, ⌘3 Inbox, then Web Apps in sidebar order, then Agents in sidebar order.
- * Returns true when a matching target was activated.
+ * Hierarchical ⌘1…⌘9 sidebar navigation matching the user's exact top-to-bottom sidebar order
+ * (Web Apps + Browser / Board / Inbox in their custom order, followed by Agents).
  */
 export function handleSectionNumberShortcut(key: string, state: HelmState): boolean {
   if (state.mode !== "live" || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return false;
   const index = Number(key) - 1;
   if (!Number.isInteger(index) || index < 0 || index > 8) return false;
-  if (index < sections.length) {
-    state.navigate(sections[index]!.id);
-    return true;
-  }
-  const apps = sortWebApps(state.webApps);
-  const appIndex = index - sections.length;
-  if (appIndex < apps.length) {
-    state.openWebApp(apps[appIndex]!.id);
+  const primary = resolveSidebarItems(state.webApps, state.sidebarOrder);
+  if (index < primary.length) {
+    const target = primary[index]!;
+    if (target.kind === "app") state.openWebApp(target.app.id);
+    else state.navigate(target.sectionId);
     return true;
   }
   const agents = sidebarAgents(state.roles, defaultRoleOf(state)?.id);
-  const agentIndex = appIndex - apps.length;
+  const agentIndex = index - primary.length;
   if (agentIndex < agents.length) {
     state.openAgent(agents[agentIndex]!.id);
     return true;
@@ -242,6 +239,7 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
+    agentDrawerOpen: state.agentDrawerOpen, toggleAgentDrawer: state.toggleAgentDrawer,
     // Inbox badge: pending decisions, boundary proposals, secure-input requests, and tasks awaiting your answer.
     count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length
       + state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, state.activeProjectId).length,
@@ -251,7 +249,7 @@ export function AppShell() {
     // A native tab is on screen: dock the toast in the sidebar so the WebContentsView can't cover it.
     nativeVisible: !!state.nativeBrowser && (state.section === "browser" || state.section === "app") && state.overlayModalCount === 0,
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible } = shell;
+  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, agentDrawerOpen, toggleAgentDrawer, count, agentsWaiting, boardWaiting, nativeVisible } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
   const [newAgent, setNewAgent] = useState(false);
@@ -368,18 +366,21 @@ export function AppShell() {
           <Search size={14} /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
         </button>
       </div>
-      <nav aria-label="Workspace" className="flex flex-col gap-px px-2.5">
-        {sections.map(({ id, label, icon }, index) => <NavItem key={id} icon={icon} label={label} active={section === id}
-          count={id === "inbox" ? count : undefined}
-          waiting={id === "board" ? boardWaiting : undefined} shortcut={`${mod}${index + 1}`} onClick={() => navigate(id)} />)}
-      </nav>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
-        <AppsNav />
+        <PrimaryNav count={count} boardWaiting={boardWaiting} />
         <AgentsNav onCreate={() => setNewAgent(true)} />
       </div>
       <UpdatePill />
       <SyncProgressPill />
       <div className="flex flex-col gap-1 border-t border-line p-2.5">
+        {(section === "app" || section === "browser") && <button type="button" onClick={() => toggleAgentDrawer()}
+          aria-pressed={agentDrawerOpen} data-ask-agent-sidebar title={`Ask Agent  ${mod}J`}
+          className={cx("flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors",
+            agentDrawerOpen ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+          <Sparkles size={15} strokeWidth={1.75} className={agentDrawerOpen ? "text-fg" : "text-fg-3"} />
+          <span className="flex-1 text-left">Ask Agent</span>
+          <Kbd>{mod}</Kbd><Kbd>J</Kbd>
+        </button>}
         <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}
           className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover hover:text-fg">
           <MoonStar size={15} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1 text-left">Quiet Time</span>

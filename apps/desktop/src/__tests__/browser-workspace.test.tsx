@@ -237,15 +237,15 @@ describe("store actions", () => {
 describe("sidebar layout", () => {
   const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
 
-  test("Browser leads, then Board and Inbox, Apps, Agents; Memory sits beside Settings; no Projects section", () => {
-    live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })] });
+  test("Web Apps lead by default, then Browser, Board and Inbox, Agents; Memory sits beside Settings; no Projects section", () => {
+    live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
     const html = renderToStaticMarkup(<AppShell />);
     const at = (needle: string) => {
       const index = html.indexOf(needle);
       expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
       return index;
     };
-    const order = [">Browser<", ">Board<", ">Inbox<", 'aria-label="Apps"', ">Slack<", ">Admin<", 'aria-label="Agents"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
+    const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Inbox<", 'aria-label="Agents"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(html).not.toContain('aria-label="Projects"');
     expect(html).toContain('title="Browser  ');

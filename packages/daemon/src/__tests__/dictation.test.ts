@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { HelmCore } from "@helm/core";
 import { ToolRegistry } from "../agents/tool-registry";
 import { SecretStore } from "../secrets";
-import { applyDictationSnippets, buildPolishPrompt, DictationService, registerDictationTools } from "../dictation/service";
+import {
+  applyDictationSnippets, buildPolishPrompt, DictationService, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools,
+} from "../dictation/service";
+import { DictationStreamSession, type UpstreamSocket } from "../dictation/stream";
 import { isInternalHelmTool } from "../policy/decision-model";
 
 const SAMPLE_AUDIO = Buffer.from("fake-webm-audio").toString("base64");
@@ -198,6 +201,85 @@ describe("Helm Dictation service", () => {
     } finally {
       core.close();
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Sarvam AI REST & live WebSocket streaming work with en-IN default, WAV PCM framing, and polish", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      expect(normalizeSarvamLanguage(undefined)).toBe("en-IN");
+      expect(normalizeSarvamLanguage("en")).toBe("en-IN");
+      expect(normalizeSarvamLanguage("hi")).toBe("hi-IN");
+      expect(normalizeSarvamLanguage("auto")).toBe("unknown");
+
+      const wav = pcm16ToWav(new Uint8Array([0, 0, 1, 0]), 16000);
+      expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+      expect(wav.subarray(8, 12).toString("ascii")).toBe("WAVE");
+      expect(wav.byteLength).toBe(48);
+
+      let sarvamHeader = "";
+      const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "https://api.sarvam.ai/speech-to-text") {
+          sarvamHeader = (init?.headers as Record<string, string>)["api-subscription-key"] ?? "";
+          return new Response(JSON.stringify({ request_id: "req_1", transcript: "deploy noscrubs now", language_code: "en-IN" }), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      }) as typeof fetch;
+
+      const svc = new DictationService({
+        core, secrets: new SecretStore(undefined, {}), env: { SARVAM_API_KEY: "sarvam_test_key" }, fetch: mockFetch,
+      });
+      const status = svc.getStatus();
+      expect(status.ready).toBe(true);
+      expect(status.activeProvider).toBe("sarvam");
+      expect(status.providers.find((p) => p.id === "sarvam")).toMatchObject({ secretName: "sarvam_api_key", supportsStreaming: true, available: true });
+
+      const restRes = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1800, rawOnly: true });
+      expect(sarvamHeader).toBe("sarvam_test_key");
+      expect(restRes.provider).toBe("sarvam");
+      expect(restRes.text).toBe("deploy noscrubs now");
+
+      // Test live WebSocket streaming session (PCM -> WAV -> Sarvam WS -> flush -> done)
+      const clientFrames: Record<string, unknown>[] = [];
+      const upstreamSent: string[] = [];
+      const handlers: Record<string, Array<(ev: { data?: unknown; message?: string }) => void>> = {};
+      const fakeUpstream: UpstreamSocket = {
+        readyState: 1,
+        send: (data: string) => {
+          upstreamSent.push(data);
+          const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === "flush") {
+            for (const fn of handlers.message ?? []) {
+              fn({ data: JSON.stringify({ type: "data", data: { transcript: "streamed Indian English works fast" } }) });
+            }
+          }
+        },
+        close: () => {},
+        addEventListener: (ev, fn) => { (handlers[ev] ??= []).push(fn); },
+      };
+
+      const streamSession = new DictationStreamSession(
+        { send: (s) => clientFrames.push(JSON.parse(s) as Record<string, unknown>), close: () => {} },
+        svc,
+        undefined,
+        () => fakeUpstream,
+      );
+      await streamSession.handleMessage(JSON.stringify({ type: "start", entryId: "dct_stream_1", appName: "Slack" }));
+      for (const fn of handlers.open ?? []) fn({});
+      await streamSession.handleMessage(new Uint8Array(640));
+      await streamSession.handleMessage(JSON.stringify({ type: "stop", durationMs: 2500 }));
+
+      expect(upstreamSent.some((s) => s.includes('"encoding":"audio/wav"'))).toBe(true);
+      expect(upstreamSent.some((s) => s.includes('"type":"flush"'))).toBe(true);
+      expect(clientFrames.some((f) => f.type === "ready" && f.provider === "sarvam")).toBe(true);
+      expect(clientFrames.some((f) => f.type === "partial" && f.text === "streamed Indian English works fast")).toBe(true);
+      const done = clientFrames.find((f) => f.type === "done") as { result?: { text: string; provider: string } } | undefined;
+      expect(done?.result).toMatchObject({ text: "streamed Indian English works fast", provider: "sarvam" });
+    } finally {
+      core.close();
     }
   });
 });

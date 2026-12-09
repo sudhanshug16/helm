@@ -5,9 +5,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   BUILDER_ROLE, newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp,
 } from "@helm/protocol";
-import { handleSectionNumberShortcut } from "../components/AppShell";
-import { AppsNav } from "../components/SidebarNav";
+import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
+import { AppsNav, PrimaryNav } from "../components/SidebarNav";
 import { currentTab, isShellShortcut } from "../lib/browser";
+import { reorderSidebarKeys, resolveSidebarItems } from "../lib/sidebar-order";
 import { convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseWebNotification } from "../lib/web-app-routing";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
@@ -165,18 +166,29 @@ describe("Sidebar vertical sub-tabs, revert button, and unread badges", () => {
     expect(useHelmStore.getState().section).toBe("app");
   });
 
-  test("frameless Web App shows right-edge Ask Agent when drawer is closed and hides it when drawer opens", () => {
+  test("frameless Web App reclaims full width (no right-edge gutter); Ask Agent moves to sidebar and native views focus on activate", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp],
-      browserTabs: [tab({ tabId: 1, appId: "app_slack" })], agentDrawerOpen: false,
+      browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
     });
-    expect(renderToStaticMarkup(<BrowserView />)).toContain("data-ask-agent-edge");
-    renderState({ agentDrawerOpen: true });
-    expect(renderToStaticMarkup(<BrowserView />)).not.toContain("data-ask-agent-edge");
+    const viewHtml = renderToStaticMarkup(<BrowserView />);
+    expect(viewHtml).not.toContain("data-ask-agent-edge");
+    expect(viewHtml).toContain('data-loading-strip="true"');
+    expect(viewHtml).toContain("h-[3px]");
+    const shellHtml = renderToStaticMarkup(<AppShell />);
+    expect(shellHtml).toContain("data-ask-agent-sidebar");
+    expect(shellHtml).toContain("Ask Agent");
+
+    const navHtml = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    expect(navHtml).toContain("lucide-loader-circle animate-spin");
+    expect(navHtml).toContain('draggable="true"');
+
+    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(manager).toContain("tab.view.webContents.focus()");
   });
 });
 
-describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9", () => {
+describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom sidebar order", () => {
   test("⌘P reaches Helm shell while ⌘K stays free for Slack and other Web Apps", () => {
     expect(isShellShortcut({ key: "p", metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
     expect(isShellShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false })).toBe(false);
@@ -187,10 +199,11 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9", () => {
     expect(preload).toContain("ServiceWorkerRegistration.prototype.showNotification");
   });
 
-  test("⌘1–⌘3 navigate Browser/Board/Inbox, ⌘4+ open Web Apps in order, then Agents in order", () => {
+  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox, then Agents, and respect custom drag order", () => {
     renderState({
       mode: "live",
-      webApps: [adminApp, slackApp], // order 1, order 0 → sorted: Slack (⌘4), NoScrubs Admin (⌘5)
+      sidebarOrder: [],
+      webApps: [adminApp, slackApp], // order 1, order 0 → default: Slack (⌘1), Admin (⌘2), Browser (⌘3), Board (⌘4), Inbox (⌘5)
       roles: [builder, orchestrator], // default orchestrator (⌘6), builder (⌘7)
       defaultRoleId: orchestrator.id,
       threads: [],
@@ -198,19 +211,29 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9", () => {
     const run = (key: string) => handleSectionNumberShortcut(key, useHelmStore.getState());
 
     expect(run("1")).toBe(true);
-    expect(useHelmStore.getState().section).toBe("browser");
-    expect(run("2")).toBe(true);
-    expect(useHelmStore.getState().section).toBe("board");
-    expect(run("3")).toBe(true);
-    expect(useHelmStore.getState().section).toBe("inbox");
-    expect(run("4")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack" });
-    expect(run("5")).toBe(true);
+    expect(run("2")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
+    expect(run("3")).toBe(true);
+    expect(useHelmStore.getState().section).toBe("browser");
+    expect(run("4")).toBe(true);
+    expect(useHelmStore.getState().section).toBe("board");
+    expect(run("5")).toBe(true);
+    expect(useHelmStore.getState().section).toBe("inbox");
     expect(run("6")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
     expect(run("7")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: builder.id });
     expect(run("8")).toBe(false);
+
+    // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox)
+    const keys = resolveSidebarItems([adminApp, slackApp], []).map((item) => item.key);
+    const reordered = reorderSidebarKeys(keys, "section:board", "app:app_admin");
+    expect(reordered).toEqual(["app:app_slack", "section:board", "app:app_admin", "section:browser", "section:inbox"]);
+    renderState({ sidebarOrder: reordered });
+    expect(run("2")).toBe(true);
+    expect(useHelmStore.getState().section).toBe("board");
+    expect(run("3")).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
   });
 });

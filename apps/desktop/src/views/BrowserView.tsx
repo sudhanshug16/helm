@@ -75,27 +75,13 @@ function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
     <ExternalLink size={13} /></ChromeButton>;
 }
 
-/** Thin indeterminate strip along a header's bottom edge (or top edge in frameless Web Apps) while loading. */
-export function LoadingStrip({ loading, position = "bottom" }: { loading?: boolean; position?: "top" | "bottom" }) {
+/** Thin indeterminate loading bar: overlaid on a header's bottom edge, or laid out in-flow above a frameless native viewport so WebContentsView never paints over it. */
+export function LoadingStrip({ loading, inline = false }: { loading?: boolean; inline?: boolean }) {
   if (!loading) return null;
   return <div role="progressbar" aria-label="Loading page" data-loading-strip
-    className={cx("pointer-events-none absolute inset-x-0 z-10 h-[2px] overflow-hidden", position === "top" ? "top-0" : "bottom-0")}>
+    className={cx("pointer-events-none overflow-hidden",
+      inline ? "relative h-[3px] w-full shrink-0 bg-line/60" : "absolute inset-x-0 bottom-0 z-10 h-[2px]")}>
     <div className="absolute inset-y-0 left-0 w-[35%] animate-indeterminate bg-info" />
-  </div>;
-}
-
-/**
- * Floating-style Ask Agent trigger tucked along the right edge of frameless Web Apps.
- * Laid out beside `<NativeBrowserViewport>` (not over it) so native `WebContentsView` never paints on top.
- */
-export function AskAgentEdgeButton() {
-  const toggle = useHelmStore((state) => state.toggleAgentDrawer);
-  return <div className="flex w-9 shrink-0 items-center justify-center border-l border-line bg-rail/80" data-ask-agent-edge>
-    <button type="button" onClick={() => toggle(true)} aria-label="Ask Agent" title={`Ask Agent (${modKey}J)`}
-      className="flex flex-col items-center gap-1.5 rounded-full border border-line-2 bg-raised px-1.5 py-2.5 text-fg-2 shadow-card transition-colors hover:border-[color-mix(in_srgb,var(--c-fg)_22%,transparent)] hover:text-fg">
-      <Sparkles size={13} className="shrink-0" />
-      <span className="text-[10px] font-medium tracking-wide [writing-mode:vertical-rl]">Ask</span>
-    </button>
   </div>;
 }
 
@@ -161,16 +147,17 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
   return <div ref={ref} data-native-tab={tabId} className="min-h-0 min-w-0 flex-1 bg-canvas" />;
 }
 
-/** Main stage + optional docked Agent Drawer (and subtle right-edge Ask Agent trigger in frameless Web Apps). */
+/** Main stage + optional docked Agent Drawer. In frameless Web Apps, the loading bar sits in-flow above the native viewport so it stays visible and zero horizontal pixels are wasted. */
 function Stage({ tab, empty, frameless = false }: { tab?: PodBrowserTab; empty: ReactNode; frameless?: boolean }) {
   const { drawerOpen, native } = useHelmStore(useShallow((state) => ({ drawerOpen: state.agentDrawerOpen, native: !!state.nativeBrowser })));
   const view = tab && (native
     ? <><TabStatusBanner tab={tab} /><NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /></>
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="relative flex min-h-0 flex-1">
-    {frameless && <LoadingStrip loading={tab?.loading} position="top" />}
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">{view ?? empty}</div>
-    {frameless && !drawerOpen && <AskAgentEdgeButton />}
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {frameless && <LoadingStrip loading={tab?.loading} inline />}
+      {view ?? empty}
+    </div>
     {drawerOpen && <AgentDrawer contextTabId={tab?.tabId} />}
   </div>;
 }

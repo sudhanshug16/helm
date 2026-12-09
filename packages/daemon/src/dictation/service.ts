@@ -33,12 +33,53 @@ const MAX_HISTORY = 50;
 const MAX_SPOOLED_FILES = 30;
 const LOCAL_CLI_CANDIDATES = ["whisper-cli", "whisper-cpp", "mlx_whisper", "whisper"] as const;
 
-const DEFAULT_STT_MODEL: Record<"groq" | "openai" | "gemini" | "local-http", string> = {
+const DEFAULT_STT_MODEL: Record<"sarvam" | "groq" | "openai" | "gemini" | "local-http", string> = {
+  sarvam: "saaras:v4",
   groq: "whisper-large-v3-turbo",
   openai: "gpt-4o-mini-transcribe",
   gemini: "gemini-2.5-flash",
   "local-http": "whisper-1",
 };
+
+/** Normalize short language codes to Sarvam's BCP-47 format (defaults to Indian English `en-IN`). */
+export function normalizeSarvamLanguage(language?: string): string {
+  const raw = language?.trim();
+  if (!raw) return "en-IN";
+  const lower = raw.toLowerCase();
+  if (lower === "auto" || lower === "unknown") return "unknown";
+  if (lower === "en") return "en-IN";
+  if (lower === "hi") return "hi-IN";
+  if (lower === "ta") return "ta-IN";
+  if (lower === "te") return "te-IN";
+  if (lower === "kn") return "kn-IN";
+  if (lower === "ml") return "ml-IN";
+  if (lower === "bn") return "bn-IN";
+  if (lower === "gu") return "gu-IN";
+  if (lower === "mr") return "mr-IN";
+  if (lower === "pa") return "pa-IN";
+  if (lower === "od" || lower === "or") return "od-IN";
+  return raw;
+}
+
+/** Wrap raw 16kHz mono signed-16-bit little-endian PCM bytes in a standard 44-byte RIFF/WAV header. */
+export function pcm16ToWav(pcm: Uint8Array, sampleRate = 16000): Buffer {
+  const header = Buffer.alloc(44);
+  const dataSize = pcm.byteLength;
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
+  header.writeUInt16LE(2, 32); // block align
+  header.writeUInt16LE(16, 34); // bits per sample
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)]);
+}
 
 const DEFAULT_POLISH_MODEL: Record<Exclude<DictationPolishProvider, "auto">, string> = {
   groq: "llama-3.3-70b-versatile",
@@ -234,6 +275,7 @@ export class DictationService {
 
   getStatus(configOverride?: DictationConfig): DictationStatus {
     const config = configOverride ?? this.getConfig();
+    const sarvamKey = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
     const groqKey = this.resolveKey("groq_api_key", ["GROQ_API_KEY"]);
     const openaiKey = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]);
     const geminiKey = this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
@@ -242,42 +284,60 @@ export class DictationService {
 
     const providers: DictationProviderStatus[] = [
       {
+        id: "sarvam",
+        label: "Sarvam AI",
+        available: !!sarvamKey,
+        secretName: "sarvam_api_key",
+        supportsStreaming: true,
+        detail: sarvamKey
+          ? `Ready via ${sarvamKey.source} (${config.provider === "sarvam" && config.model ? config.model : DEFAULT_STT_MODEL.sarvam} · ${normalizeSarvamLanguage(config.language)})`
+          : "Indian English & Indic languages · live WebSocket streaming",
+      },
+      {
         id: "groq",
         label: "Groq Whisper",
         available: !!groqKey,
-        detail: groqKey ? `Ready via ${groqKey.source} (${config.provider === "groq" && config.model ? config.model : DEFAULT_STT_MODEL.groq})` : "Add secret:groq_api_key or GROQ_API_KEY (~200ms latency)",
+        secretName: "groq_api_key",
+        supportsStreaming: false,
+        detail: groqKey ? `Ready via ${groqKey.source} (${config.provider === "groq" && config.model ? config.model : DEFAULT_STT_MODEL.groq})` : "Ultra-fast Whisper (~200ms latency)",
       },
       {
         id: "openai",
         label: "OpenAI Transcribe",
         available: !!openaiKey,
-        detail: openaiKey ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai})` : "Add secret:openai_api_key or OPENAI_API_KEY",
+        secretName: "openai_api_key",
+        supportsStreaming: false,
+        detail: openaiKey ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai})` : "GPT-4o Mini Transcribe / Whisper",
       },
       {
         id: "gemini",
         label: "Gemini Audio",
         available: !!geminiKey,
-        detail: geminiKey ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini})` : "Add secret:gemini_api_key or GEMINI_API_KEY (single-shot transcribe + polish)",
+        secretName: "gemini_api_key",
+        supportsStreaming: false,
+        detail: geminiKey ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini})` : "Single-shot audio transcribe + polish",
       },
       {
         id: "local-http",
         label: "Local Whisper Server",
         available: !!config.baseUrl,
-        detail: config.baseUrl ? `Configured at ${config.baseUrl}` : "Point to a local OpenAI-compatible server (whisper.cpp, faster-whisper, MLX)",
+        supportsStreaming: false,
+        detail: config.baseUrl ? `Configured at ${config.baseUrl}` : "Local OpenAI-compatible server (whisper.cpp, faster-whisper, MLX)",
       },
       {
         id: "local-cli",
         label: "Local Whisper CLI",
         available: !!localCli,
-        detail: localCli ? `Detected ${localCli}` : "Install whisper-cli or mlx_whisper for offline $0 transcription",
+        supportsStreaming: false,
+        detail: localCli ? `Detected ${localCli}` : "Offline $0 transcription via whisper-cli or mlx_whisper",
       },
     ];
 
     const availableById = new Map(providers.map((item) => [item.id, item]));
     let activeProvider: DictationEngine | undefined;
     if (config.provider === "auto") {
-      // Auto preference: local HTTP (zero cost if user configured it) -> Groq (fastest) -> OpenAI -> Gemini -> local CLI.
-      const order: DictationEngine[] = ["local-http", "groq", "openai", "gemini", "local-cli"];
+      // Auto preference: local HTTP -> Sarvam AI -> Groq -> OpenAI -> Gemini -> local CLI.
+      const order: DictationEngine[] = ["local-http", "sarvam", "groq", "openai", "gemini", "local-cli"];
       activeProvider = order.find((id) => availableById.get(id)?.available);
     } else if (availableById.get(config.provider)?.available) {
       activeProvider = config.provider;
@@ -378,8 +438,8 @@ export class DictationService {
     if (!engine) {
       const err = new Error(
         config.provider === "auto"
-          ? "No dictation engine is configured. Add a Groq, OpenAI, or Gemini API key in Settings → Secrets, or configure a local Whisper server/CLI in Settings → Dictation."
-          : `Dictation engine "${config.provider}" is not ready. Check Settings → Dictation.`,
+          ? "No dictation engine is configured. Paste a Sarvam AI, Groq, OpenAI, or Gemini API key right in Settings → Dictation, or configure a local Whisper server/CLI."
+          : `Dictation engine "${config.provider}" is not ready. Paste its API key in Settings → Dictation.`,
       );
       if (spooledPath) recordFailure(err, config.provider);
       throw err;
@@ -412,7 +472,10 @@ export class DictationService {
         finalText = applyDictationSnippets(text, config.snippets);
         polished = wantPolish;
       } else {
-        if (engine === "groq") {
+        if (engine === "sarvam") {
+          const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"])!;
+          rawText = await runSttWithRetry(() => this.transcribeWithSarvam(input, config, key.value, config.model ?? DEFAULT_STT_MODEL.sarvam));
+        } else if (engine === "groq") {
           const key = this.resolveKey("groq_api_key", ["GROQ_API_KEY"])!;
           rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, "https://api.groq.com/openai/v1", config.model ?? DEFAULT_STT_MODEL.groq, key.value));
         } else if (engine === "openai") {
@@ -477,6 +540,127 @@ export class DictationService {
       polished,
       latencyMs: Math.max(0, Date.now() - started),
     };
+  }
+
+  /** Resolve active live-streaming target (currently Sarvam AI WebSocket STT when enabled & key is present). */
+  getStreamingTarget(): { provider: "sarvam"; wsUrl: string; apiKey: string; model: string; languageCode: string } | undefined {
+    const config = this.getConfig();
+    if (!config.streaming) return undefined;
+    const status = this.getStatus(config);
+    if (status.activeProvider !== "sarvam") return undefined;
+    const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
+    if (!key) return undefined;
+    const model = config.model ?? DEFAULT_STT_MODEL.sarvam;
+    const languageCode = normalizeSarvamLanguage(config.language);
+    const params = new URLSearchParams({
+      model,
+      "language-code": languageCode,
+      sample_rate: "16000",
+      input_audio_codec: "wav",
+      flush_signal: "true",
+    });
+    return {
+      provider: "sarvam",
+      wsUrl: `wss://api.sarvam.ai/speech-to-text/ws?${params.toString()}`,
+      apiKey: key.value,
+      model,
+      languageCode,
+    };
+  }
+
+  /** Run snippets + Smart Polish + history recording on a transcript produced via live streaming. */
+  async finalizeStreamedTranscript(input: {
+    entryId?: string;
+    rawText: string;
+    provider: DictationEngine;
+    durationMs: number;
+    appName?: string;
+    audioPath?: string;
+    mimeType?: string;
+    rawOnly?: boolean;
+  }): Promise<DictationTranscribeResult> {
+    const started = Date.now();
+    const config = this.getConfig();
+    const id = input.entryId ?? `dct_${ulid()}`;
+    const rawText = input.rawText.trim();
+    const withSnippets = applyDictationSnippets(rawText, config.snippets);
+    let finalText = withSnippets;
+    let polished = false;
+
+    if (config.polish && !input.rawOnly && withSnippets) {
+      const keys = {
+        groq: this.resolveKey("groq_api_key", ["GROQ_API_KEY"]),
+        openai: this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]),
+        gemini: this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+        anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
+      };
+      const polishEngine = this.resolvePolishEngine(config, input.provider, keys);
+      if (polishEngine) {
+        try {
+          const cleaned = await this.polishText(withSnippets, config, polishEngine, input.appName);
+          if (cleaned) {
+            finalText = applyDictationSnippets(cleaned, config.snippets);
+            polished = true;
+          }
+        } catch (error) {
+          this.deps.logger?.warn("dictation polish failed on streamed transcript; returning raw", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
+    const entry: DictationHistoryEntry = {
+      id,
+      status: "completed",
+      rawText,
+      text: finalText,
+      provider: input.provider,
+      polished,
+      durationMs: input.durationMs,
+      ...(input.appName && { appName: input.appName }),
+      ...(input.audioPath && { audioPath: input.audioPath }),
+      ...(input.mimeType && { mimeType: cleanMime(input.mimeType) }),
+      createdAt: this.deps.core.clock().toISOString(),
+    };
+    if (finalText) this.recordHistory(entry);
+
+    return {
+      entry,
+      text: finalText,
+      rawText,
+      provider: input.provider,
+      polished,
+      latencyMs: Math.max(0, Date.now() - started),
+    };
+  }
+
+  private async transcribeWithSarvam(
+    input: DictationTranscribeInput,
+    config: DictationConfig,
+    apiKey: string,
+    model: string,
+  ): Promise<string> {
+    const bytes = Buffer.from(input.audioBase64, "base64");
+    const mime = cleanMime(input.mimeType);
+    const ext = mimeToExt(mime);
+    const form = new FormData();
+    form.append("file", new Blob([bytes], { type: mime }), `dictation.${ext}`);
+    form.append("model", model);
+    form.append("language_code", normalizeSarvamLanguage(config.language));
+    form.append("mode", "transcribe");
+
+    const res = await this.fetchImpl("https://api.sarvam.ai/speech-to-text", {
+      method: "POST",
+      headers: { "api-subscription-key": apiKey },
+      body: form,
+    });
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Sarvam AI transcription failed (${res.status}): ${detail || res.statusText}`);
+    }
+    const payload = (await res.json()) as { transcript?: string; text?: string };
+    return (payload.transcript ?? payload.text ?? "").trim();
   }
 
   private async transcribeOpenAiCompatible(
