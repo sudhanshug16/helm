@@ -1,11 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, ChevronDown, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw } from "lucide-react";
 import type { AgentRun, ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, latestRun, shortTime } from "../lib/presentation";
 import { markThreadRead, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { cx, EmptyState, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction, type Tone } from "./ui";
+import { cx, EmptyState, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
   const unreadCount = useHelmStore((state) => id ? state.threads.find((item) => item.id === id)?.unreadCount ?? 0 : 0);
@@ -18,8 +18,6 @@ export function useThreadRead(id?: ThreadId) {
     if (id && unreadCount) void markThreadRead(id).catch((error: Error) => notify(error.message));
   }, [id, unreadCount, notify]);
 }
-
-const toolTone: Record<ToolCall["status"], Tone> = { pending: "quiet", running: "info", succeeded: "ok", failed: "bad", blocked: "warn" };
 
 /** One-line preview of a tool call's arguments: `{"path":"src/a.ts"}` → `path: src/a.ts`. */
 export function toolArgsPreview(input: unknown, max = 60): string {
@@ -40,20 +38,45 @@ function pretty(value: unknown) {
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
-function ToolCallChip({ call }: { call: ToolCall }) {
-  const [open, setOpen] = useState(false);
+/** Quiet single-line label for a collapsed group of tool calls between messages. */
+export function toolCallsSummary(calls: readonly ToolCall[]): string {
+  const count = calls.length;
+  const base = count === 1 ? "1 tool call" : `${count} tool calls`;
+  const running = calls.filter((call) => call.status === "running").length;
+  const blocked = calls.filter((call) => call.status === "blocked").length;
+  const failed = calls.filter((call) => call.status === "failed").length;
+  const notes: string[] = [];
+  if (running) notes.push(count === 1 ? "running" : `${running} running`);
+  if (blocked) notes.push(count === 1 ? "needs decision" : `${blocked} needs decision`);
+  if (failed) notes.push(count === 1 ? "failed" : `${failed} failed`);
+  return notes.length ? `${base} · ${notes.join(" · ")}` : base;
+}
+
+const toolDotClass: Record<ToolCall["status"], string> = {
+  pending: "bg-fg-3/50",
+  running: "bg-info",
+  succeeded: "bg-fg-3/50",
+  blocked: "bg-warn",
+  failed: "bg-bad/80",
+};
+
+function ToolCallRow({ call, defaultOpen = false }: { call: ToolCall; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
   const preview = toolArgsPreview(call.input);
-  return <div className={cx("flex min-w-0 max-w-full flex-col", open && "w-full")}>
-    <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} title={call.error ?? `${call.tool} · ${call.status}`}
-      className={cx("pill max-w-full gap-1.5 text-left transition-colors hover:border-line-2", toneClassFor(call.status))}>
-      {call.status === "running" ? <Spinner size={10} className="text-current" /> : <Wrench size={10} />}
-      <span className="shrink-0 font-mono">{call.tool}</span>
-      {preview && <span className="min-w-0 truncate font-mono opacity-70">{preview}</span>}
-      {call.status === "blocked" && <span className="shrink-0">· needs decision</span>}
-      {call.status === "failed" && <span className="shrink-0">· failed</span>}
-      <ChevronDown size={10} className={cx("shrink-0 transition-transform", open && "rotate-180")} />
+  return <div className="flex min-w-0 max-w-full flex-col">
+    <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
+      title={call.error ?? `${call.tool} · ${call.status}`}
+      className="group flex min-w-0 max-w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs transition-colors hover:bg-hover">
+      {call.status === "running"
+        ? <Spinner size={10} className="shrink-0 text-fg-3" />
+        : <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", toolDotClass[call.status])} />}
+      <span className="shrink-0 font-mono text-fg-2 group-hover:text-fg">{call.tool}</span>
+      {preview && <span className="min-w-0 truncate font-mono text-2xs text-fg-3">{preview}</span>}
+      {call.status === "blocked" && <span className="shrink-0 text-2xs text-warn">· needs decision</span>}
+      {call.status === "failed" && <span className="shrink-0 text-2xs text-bad">· failed</span>}
+      <ChevronDown size={10} className={cx("ml-auto shrink-0 text-fg-3 opacity-60 transition-transform", open && "rotate-180")} />
     </button>
-    {open && <div className="mt-1.5 flex flex-col gap-1.5 rounded-lg border border-line bg-canvas p-2.5 font-mono text-2xs leading-4 animate-fade-in">
+    {open && <div className="mt-1 mb-1 flex flex-col gap-1.5 rounded-lg border border-line bg-canvas p-2.5 font-mono text-2xs leading-4 animate-fade-in">
       <p className="text-fg-3">{call.status}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
       {call.input !== undefined && <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.input)}</pre>}
       {call.output !== undefined && <><p className="text-fg-3">output</p>
@@ -63,11 +86,68 @@ function ToolCallChip({ call }: { call: ToolCall }) {
   </div>;
 }
 
-const toneClassFor = (status: ToolCall["status"]) => ({ ok: "pill-ok", warn: "pill-warn", bad: "pill-bad", info: "pill-info", quiet: "" })[toolTone[status]];
-
-function ToolCalls({ calls }: { calls: ToolCall[] }) {
+/**
+ * Grouped, collapsed-by-default link text for tool calls so transcripts stay focused on conversation.
+ * Clicking expands the quiet list of individual calls; clicking a call reveals its input/output.
+ */
+export function ToolCallsGroup({ calls, between = false, compact = false, defaultExpanded = false, anchorIds }: {
+  calls: readonly ToolCall[];
+  /** Align with the message text column (`pl-9`) when rendered between messages in the timeline. */
+  between?: boolean;
+  compact?: boolean;
+  defaultExpanded?: boolean;
+  anchorIds?: readonly string[];
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
   if (!calls.length) return null;
-  return <div className="mt-2 flex flex-wrap gap-1">{calls.map((call) => <ToolCallChip key={call.id} call={call} />)}</div>;
+  const running = calls.some((call) => call.status === "running");
+  const summary = toolCallsSummary(calls);
+  return <div data-tool-calls-group={calls.length}
+    className={cx("flex min-w-0 max-w-full flex-col", between ? (compact ? "-my-2 pl-9" : "-my-3 pl-9") : "mt-2")}>
+    {anchorIds?.map((id) => <span key={id} id={id} aria-hidden className="sr-only" />)}
+    <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}
+      className="inline-flex max-w-full items-center gap-1 self-start text-left text-xs text-fg-3 transition-colors hover:text-fg-2 hover:underline underline-offset-2 focus-visible:text-fg-2 focus-visible:underline">
+      {running && <Spinner size={10} className="shrink-0 text-fg-3" />}
+      <span className="truncate">{summary}</span>
+      <ChevronRight size={11} className={cx("shrink-0 opacity-60 transition-transform", expanded && "rotate-90")} />
+    </button>
+    {expanded && <div className="mt-1.5 flex min-w-0 max-w-full flex-col gap-0.5 border-l border-line pl-2.5 animate-fade-in">
+      {calls.map((call) => <ToolCallRow key={call.id} call={call} defaultOpen={calls.length === 1} />)}
+    </div>}
+  </div>;
+}
+
+export type TranscriptItem =
+  | { kind: "message"; message: ThreadMessage }
+  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[] };
+
+/**
+ * Split a sorted message list into conversational messages and grouped tool-call links between them.
+ * Consecutive tool-only messages (and a message's own tool calls followed by tool-only turns) merge
+ * into one quiet collapsed link so tool traffic never breaks up the conversation.
+ */
+export function groupTranscriptItems(messages: readonly ThreadMessage[]): TranscriptItem[] {
+  const out: TranscriptItem[] = [];
+  const pushTools = (key: string, calls: ToolCall[], anchorId?: string) => {
+    if (!calls.length) return;
+    const prev = out.at(-1);
+    if (prev?.kind === "tools") {
+      prev.calls.push(...calls);
+      if (anchorId) prev.anchorIds.push(anchorId);
+      return;
+    }
+    out.push({ kind: "tools", key, anchorIds: anchorId ? [anchorId] : [], calls: [...calls] });
+  };
+  for (const message of messages) {
+    const toolOnly = !message.content.trim() && message.attachments.length === 0 && message.toolCalls.length > 0;
+    if (toolOnly) {
+      pushTools(message.id, message.toolCalls, message.id);
+      continue;
+    }
+    out.push({ kind: "message", message });
+    if (message.toolCalls.length > 0) pushTools(`${message.id}:tools`, message.toolCalls);
+  }
+  return out;
 }
 
 /** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that jumps to the tab when it is still open. */
@@ -91,8 +171,9 @@ export function TabRefChip({ tabRef }: { tabRef: MessageTabRef }) {
   </button>;
 }
 
-export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, onFork }: {
+export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, onFork, hideToolCalls = false }: {
   message: ThreadMessage; fallbackSlug?: string; focused: boolean; chat: boolean; onFork?: (message: ThreadMessage) => Promise<unknown>;
+  hideToolCalls?: boolean;
 }) {
   const isAgent = message.authorType === "agent";
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
@@ -115,7 +196,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
         {tabRef && <TabRefChip tabRef={tabRef} />}
         <Markdown content={body} />
       </div>
-      <ToolCalls calls={message.toolCalls} />
+      {!hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />}
       {message.attachments.length > 0 && <div className="mt-2 flex flex-wrap gap-1">{message.attachments.map((item) =>
         <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>}
     </div>
@@ -208,6 +289,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
     }
   }, [focusMessageId, messagesForThread]);
   const items = useMemo(() => [...(messagesForThread ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)), [messagesForThread]);
+  const timelineItems = useMemo(() => groupTranscriptItems(items), [items]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 
@@ -237,8 +319,10 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
       ? <EmptyState icon={MessageSquare} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
         Ask a question, hand off work, or paste context. Replies stream in live.</EmptyState>
       : <p className="text-sm text-fg-3">{threadId ? "No messages yet. Reply below to brief the agent." : "No thread yet. Your first reply creates one and dispatches the owner role."}</p>)}
-    {items.map((message) => <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
-      chat={chat} onFork={onFork} />)}
+    {timelineItems.map((entry) => entry.kind === "tools"
+      ? <ToolCallsGroup key={entry.key} calls={entry.calls} between compact={compact || !chat} anchorIds={entry.anchorIds} />
+      : <MessageRow key={entry.message.id} message={entry.message} fallbackSlug={agentSlug} focused={entry.message.id === focusMessageId}
+        chat={chat} onFork={onFork} hideToolCalls />)}
     {pending.map((id) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} />)}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;
