@@ -25,10 +25,10 @@ const SHORTCUT_PRESETS = [
 
 const PROVIDER_LABELS: Record<DictationProvider, string> = {
   auto: "Auto (fastest available)",
-  sarvam: "Sarvam AI (Indian English · live streaming)",
-  groq: "Groq Whisper (~200ms)",
-  openai: "OpenAI Transcribe",
-  gemini: "Gemini Audio (1-shot)",
+  sarvam: "Sarvam AI (saaras:v4 · live streaming)",
+  groq: "Groq Whisper (whisper-large-v3-turbo)",
+  openai: "OpenAI Transcribe (gpt-transcribe · live streaming)",
+  gemini: "Gemini 3.5 Transcribe (1-shot)",
   "local-http": "Local Whisper Server",
   "local-cli": "Local Whisper CLI (offline)",
 };
@@ -244,7 +244,7 @@ export function DictationSettings() {
           <span className="text-xs font-medium text-fg-2">Behavior</span>
           <Toggle checked={config.streaming} onChange={(streaming) => void action.run(() => patchConfig({ streaming }))}
             label="Live audio streaming"
-            description="Streams speech in real time over WebSocket on supported engines (Sarvam AI) while keeping 2-second disk spooling as automatic fallback." />
+            description="Streams speech in real time over WebSocket on supported engines (Sarvam AI, OpenAI) while keeping 2-second disk spooling as automatic fallback." />
           <Toggle checked={config.polish} onChange={(polish) => void action.run(() => patchConfig({ polish }))}
             label="Smart polish (Wispr Flow style)"
             description={`Removes fillers, resolves self-corrections, and formats punctuation. ${status?.polishDetail ?? ""}`} />
@@ -290,8 +290,8 @@ export function DictationSettings() {
             onChange={(e) => void action.run(() => patchConfig({ polishProvider: DictationPolishProvider.parse(e.target.value) }))}>
             <option value="auto">Auto (match engine)</option>
             <option value="groq">Groq (Llama 3.3 70B)</option>
-            <option value="openai">OpenAI (GPT-4o mini)</option>
-            <option value="gemini">Gemini (2.5 Flash)</option>
+            <option value="openai">OpenAI (GPT-6 Luna)</option>
+            <option value="gemini">Gemini (3.5 Flash)</option>
             <option value="anthropic">Anthropic (Claude Haiku)</option>
           </select>
         </label>

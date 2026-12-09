@@ -6,7 +6,7 @@ import { HelmCore } from "@helm/core";
 import { ToolRegistry } from "../agents/tool-registry";
 import { SecretStore } from "../secrets";
 import {
-  applyDictationSnippets, buildPolishPrompt, DictationService, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools,
+  applyDictationSnippets, buildPolishPrompt, DictationService, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools, resamplePcm16,
 } from "../dictation/service";
 import { DictationStreamSession, type UpstreamSocket } from "../dictation/stream";
 import { isInternalHelmTool } from "../policy/decision-model";
@@ -80,11 +80,15 @@ describe("Helm Dictation service", () => {
     }
   });
 
-  test("Gemini Audio transcribes and polishes in a single multimodal call", async () => {
+  test("Gemini 3.5 Transcribe transcribes and polishes in a single call with x-goog-api-key header", async () => {
     const core = new HelmCore({ path: ":memory:" });
     try {
+      let reqUrl = "";
+      let reqKeyHeader = "";
       let reqBody = "";
-      const mockFetch: typeof fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        reqUrl = String(input);
+        reqKeyHeader = (init?.headers as Record<string, string>)["x-goog-api-key"] ?? "";
         reqBody = String(init?.body ?? "");
         return new Response(JSON.stringify({
           candidates: [{ content: { parts: [{ text: "Shipped the Helm dictation feature." }] } }],
@@ -98,6 +102,8 @@ describe("Helm Dictation service", () => {
       expect(res.provider).toBe("gemini");
       expect(res.polished).toBe(true);
       expect(res.text).toBe("Shipped the Helm dictation feature.");
+      expect(reqUrl).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent");
+      expect(reqKeyHeader).toBe("gem_test");
       expect(reqBody).toContain(SAMPLE_AUDIO);
     } finally {
       core.close();
@@ -242,7 +248,9 @@ describe("Helm Dictation service", () => {
       expect(restRes.provider).toBe("sarvam");
       expect(restRes.text).toBe("deploy noscrubs now");
 
-      // Test live WebSocket streaming session (PCM -> WAV -> Sarvam WS -> flush -> done)
+      // Test live Sarvam Realtime WS streaming (16kHz linear16 -> audio_input -> flush -> transcript.partial/final -> done)
+      svc.setConfig({ dictionary: ["NoScrubs", "helmd"] });
+      let connectedUrl = "";
       const clientFrames: Record<string, unknown>[] = [];
       const upstreamSent: string[] = [];
       const handlers: Record<string, Array<(ev: { data?: unknown; message?: string }) => void>> = {};
@@ -250,10 +258,15 @@ describe("Helm Dictation service", () => {
         readyState: 1,
         send: (data: string) => {
           upstreamSent.push(data);
-          const parsed = JSON.parse(data) as { type?: string };
-          if (parsed.type === "flush") {
+          const parsed = JSON.parse(data) as { event?: string };
+          if (parsed.event === "audio_input") {
             for (const fn of handlers.message ?? []) {
-              fn({ data: JSON.stringify({ type: "data", data: { transcript: "streamed Indian English works fast" } }) });
+              fn({ data: JSON.stringify({ event: "transcript.partial", transcript: "streamed Indian" }) });
+            }
+          }
+          if (parsed.event === "flush") {
+            for (const fn of handlers.message ?? []) {
+              fn({ data: JSON.stringify({ event: "transcript.final", transcript: "streamed Indian English works fast" }) });
             }
           }
         },
@@ -265,19 +278,113 @@ describe("Helm Dictation service", () => {
         { send: (s) => clientFrames.push(JSON.parse(s) as Record<string, unknown>), close: () => {} },
         svc,
         undefined,
-        () => fakeUpstream,
+        (url) => { connectedUrl = url; return fakeUpstream; },
       );
       await streamSession.handleMessage(JSON.stringify({ type: "start", entryId: "dct_stream_1", appName: "Slack" }));
       for (const fn of handlers.open ?? []) fn({});
       await streamSession.handleMessage(new Uint8Array(640));
       await streamSession.handleMessage(JSON.stringify({ type: "stop", durationMs: 2500 }));
 
-      expect(upstreamSent.some((s) => s.includes('"encoding":"audio/wav"'))).toBe(true);
-      expect(upstreamSent.some((s) => s.includes('"type":"flush"'))).toBe(true);
+      expect(connectedUrl).toContain("wss://api.sarvam.ai/speech-to-text-realtime/ws?");
+      expect(connectedUrl).toContain("encoding=linear16");
+      expect(connectedUrl).toContain("keyterms=");
+      expect(upstreamSent.some((s) => s.includes('"event":"audio_input"'))).toBe(true);
+      expect(upstreamSent.some((s) => s.includes('"event":"flush"'))).toBe(true);
       expect(clientFrames.some((f) => f.type === "ready" && f.provider === "sarvam")).toBe(true);
-      expect(clientFrames.some((f) => f.type === "partial" && f.text === "streamed Indian English works fast")).toBe(true);
+      expect(clientFrames.some((f) => f.type === "partial" && f.text === "streamed Indian")).toBe(true);
       const done = clientFrames.find((f) => f.type === "done") as { result?: { text: string; provider: string } } | undefined;
       expect(done?.result).toMatchObject({ text: "streamed Indian English works fast", provider: "sarvam" });
+    } finally {
+      core.close();
+    }
+  });
+
+  test("OpenAI uses gpt-transcribe for REST, gpt-6-luna for polish, and gpt-live-transcribe (24kHz PCM) for Realtime WS streaming", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      const pcm24 = resamplePcm16(new Uint8Array(320), 16_000, 24_000); // 160 samples @ 16kHz -> 240 samples @ 24kHz = 480 bytes
+      expect(pcm24.byteLength).toBe(480);
+
+      let restModel = "";
+      let polishModel = "";
+      const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "https://api.openai.com/v1/audio/transcriptions") {
+          restModel = String((init?.body as FormData).get("model") ?? "");
+          return new Response(JSON.stringify({ text: "ship the release" }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url === "https://api.openai.com/v1/chat/completions") {
+          polishModel = (JSON.parse(String(init?.body)) as { model: string }).model;
+          return new Response(JSON.stringify({ choices: [{ message: { content: "Ship the release." } }] }), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      }) as typeof fetch;
+
+      const svc = new DictationService({
+        core, secrets: new SecretStore(undefined, {}), env: { OPENAI_API_KEY: "sk_test" }, fetch: mockFetch,
+      });
+      const status = svc.getStatus();
+      expect(status.activeProvider).toBe("openai");
+      expect(status.providers.find((p) => p.id === "openai")?.supportsStreaming).toBe(true);
+
+      const restRes = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1400 });
+      expect(restModel).toBe("gpt-transcribe");
+      expect(polishModel).toBe("gpt-6-luna");
+      expect(restRes.text).toBe("Ship the release.");
+
+      // Test OpenAI Realtime live transcription session (`wss://api.openai.com/v1/realtime?intent=transcription`)
+      let wsUrl = "";
+      let authHeader = "";
+      const clientFrames: Record<string, unknown>[] = [];
+      const upstreamSent: Record<string, unknown>[] = [];
+      const handlers: Record<string, Array<(ev: { data?: unknown; message?: string }) => void>> = {};
+      const fakeUpstream: UpstreamSocket = {
+        readyState: 1,
+        send: (data: string) => {
+          const parsed = JSON.parse(data) as Record<string, unknown>;
+          upstreamSent.push(parsed);
+          if (parsed.type === "input_audio_buffer.append") {
+            for (const fn of handlers.message ?? []) {
+              fn({ data: JSON.stringify({ type: "conversation.item.input_audio_transcription.delta", delta: "hello " }) });
+            }
+          }
+          if (parsed.type === "input_audio_buffer.commit") {
+            for (const fn of handlers.message ?? []) {
+              fn({ data: JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", transcript: "hello realtime" }) });
+            }
+          }
+        },
+        close: () => {},
+        addEventListener: (ev, fn) => { (handlers[ev] ??= []).push(fn); },
+      };
+
+      const streamSession = new DictationStreamSession(
+        { send: (s) => clientFrames.push(JSON.parse(s) as Record<string, unknown>), close: () => {} },
+        svc,
+        undefined,
+        (url, headers) => { wsUrl = url; authHeader = headers.Authorization ?? ""; return fakeUpstream; },
+      );
+      await streamSession.handleMessage(JSON.stringify({ type: "start", entryId: "dct_oai_1", appName: "Slack" }));
+      for (const fn of handlers.open ?? []) fn({});
+      await streamSession.handleMessage(new Uint8Array(320));
+      await streamSession.handleMessage(JSON.stringify({ type: "stop", durationMs: 1800 }));
+
+      expect(wsUrl).toBe("wss://api.openai.com/v1/realtime?intent=transcription");
+      expect(authHeader).toBe("Bearer sk_test");
+      expect(upstreamSent[0]).toMatchObject({
+        type: "session.update",
+        session: {
+          type: "transcription",
+          audio: { input: { format: { type: "audio/pcm", rate: 24000 }, transcription: { model: "gpt-live-transcribe" }, turn_detection: null } },
+        },
+      });
+      expect(upstreamSent.some((m) => m.type === "input_audio_buffer.append")).toBe(true);
+      expect(upstreamSent.some((m) => m.type === "input_audio_buffer.commit")).toBe(true);
+      expect(clientFrames.some((f) => f.type === "partial" && f.text === "hello")).toBe(true);
+      const done = clientFrames.find((f) => f.type === "done") as { result?: { text: string; provider: string } } | undefined;
+      expect(done?.result).toMatchObject({ provider: "openai" });
     } finally {
       core.close();
     }

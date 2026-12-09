@@ -1,5 +1,6 @@
+import type { DictationEngine } from "@helm/protocol";
 import type { DictationService } from "./service";
-import { pcm16ToWav } from "./service";
+import { resamplePcm16 } from "./service";
 import type { Logger } from "../util/log";
 
 export interface DictationClientSocket {
@@ -21,16 +22,22 @@ const defaultUpstreamFactory: UpstreamSocketFactory = (url, headers) =>
   new (WebSocket as unknown as new (u: string, init: { headers: Record<string, string> }) => UpstreamSocket)(url, { headers });
 
 const WS_OPEN = 1;
+/** Sarvam Realtime caps each `audio_input` frame at 500ms (16,000 bytes @ 16kHz mono s16le). */
+const SARVAM_MAX_FRAME_BYTES = 16_000;
 
 /**
  * Per-connection live streaming dictation session on `WS /api/dictation/stream`.
- * Proxies 16kHz PCM audio from Helm Desktop to Sarvam AI's WebSocket STT in real time,
- * forwards partial transcripts to the floating HUD, and runs snippets + Smart Polish on stop.
+ * Proxies 16kHz mono s16le PCM audio from Helm Desktop to:
+ *  - Sarvam AI Realtime (`wss://api.sarvam.ai/speech-to-text-realtime/ws`, `saaras:v4`, 16kHz `linear16`), or
+ *  - OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`, `gpt-live-transcribe`, 24kHz `audio/pcm`),
+ * forwards live interim partial transcripts to the floating HUD, and runs snippets + Smart Polish on stop.
  */
 export class DictationStreamSession {
   private upstream?: UpstreamSocket;
+  private provider: DictationEngine = "sarvam";
   private pendingFrames: string[] = [];
-  private segments: string[] = [];
+  private finalizedSegments: string[] = [];
+  private currentPartial = "";
   private entryId?: string;
   private appName?: string;
   private audioPath?: string;
@@ -51,6 +58,15 @@ export class DictationStreamSession {
   private sendClient(frame: Record<string, unknown>): void {
     if (this.closed) return;
     try { this.client.send(JSON.stringify(frame)); } catch { /* closing */ }
+  }
+
+  private sendUpstream(frame: string): void {
+    if (!this.upstream) return;
+    if (this.upstream.readyState === WS_OPEN) {
+      try { this.upstream.send(frame); } catch { /* ignore */ }
+    } else if (this.pendingFrames.length < 80) {
+      this.pendingFrames.push(frame);
+    }
   }
 
   async handleMessage(raw: string | Buffer | Uint8Array): Promise<void> {
@@ -91,30 +107,58 @@ export class DictationStreamSession {
       this.sendClient({ type: "unsupported" });
       return;
     }
+    this.provider = target.provider;
+
+    const headers: Record<string, string> = target.provider === "openai"
+      ? { Authorization: `Bearer ${target.apiKey}` }
+      : { "Api-Subscription-Key": target.apiKey, "api-subscription-key": target.apiKey };
 
     try {
-      const upstream = this.makeSocket(target.wsUrl, {
-        "Api-Subscription-Key": target.apiKey,
-        "api-subscription-key": target.apiKey,
-      });
+      const upstream = this.makeSocket(target.wsUrl, headers);
       this.upstream = upstream;
 
       upstream.addEventListener("open", () => {
         if (this.closed) { upstream.close(); return; }
+        if (target.provider === "openai") {
+          const sessionUpdate = JSON.stringify({
+            type: "session.update",
+            session: {
+              type: "transcription",
+              audio: {
+                input: {
+                  format: { type: "audio/pcm", rate: 24000 },
+                  transcription: {
+                    model: target.model,
+                    ...(target.language && { language: target.language }),
+                    ...(target.prompt && { prompt: target.prompt }),
+                  },
+                  turn_detection: null,
+                },
+              },
+            },
+          });
+          try { upstream.send(sessionUpdate); } catch { /* ignore */ }
+        }
         for (const frame of this.pendingFrames) {
           try { upstream.send(frame); } catch { /* ignore */ }
         }
         this.pendingFrames = [];
-        this.sendClient({ type: "ready", provider: target.provider, model: target.model, languageCode: target.languageCode });
+        this.sendClient({
+          type: "ready",
+          provider: target.provider,
+          model: target.model,
+          ...(target.provider === "sarvam" && { languageCode: target.languageCode }),
+        });
       });
 
       upstream.addEventListener("message", (ev) => {
         if (this.closed || typeof ev.data !== "string") return;
-        this.handleUpstreamMessage(ev.data);
+        if (target.provider === "openai") this.handleOpenAiMessage(ev.data);
+        else this.handleSarvamMessage(ev.data);
       });
 
       upstream.addEventListener("error", (ev) => {
-        this.logger?.warn("dictation upstream stream error", { message: ev.message });
+        this.logger?.warn("dictation upstream stream error", { provider: target.provider, message: ev.message });
         this.sendClient({ type: "error", message: ev.message || "Streaming connection failed" });
         this.finishFlushWait();
       });
@@ -127,28 +171,38 @@ export class DictationStreamSession {
     }
   }
 
-  private pushPcm(pcmBytes: Uint8Array): void {
+  private pushPcm(pcm16kBytes: Uint8Array): void {
     if (!this.upstream || this.stopping) return;
-    const wavBase64 = pcm16ToWav(pcmBytes, 16000).toString("base64");
-    const frame = JSON.stringify({
-      audio: {
-        data: wavBase64,
-        sample_rate: "16000",
-        encoding: "audio/wav",
-      },
-    });
-    if (this.upstream.readyState === WS_OPEN) {
-      try { this.upstream.send(frame); } catch { /* ignore */ }
-    } else if (this.pendingFrames.length < 60) {
-      this.pendingFrames.push(frame);
+    if (this.provider === "openai") {
+      // OpenAI Realtime `gpt-live-transcribe` expects 24kHz mono PCM16 little-endian base64 in `input_audio_buffer.append`.
+      const pcm24k = resamplePcm16(pcm16kBytes, 16_000, 24_000);
+      this.sendUpstream(JSON.stringify({
+        type: "input_audio_buffer.append",
+        audio: Buffer.from(pcm24k.buffer, pcm24k.byteOffset, pcm24k.byteLength).toString("base64"),
+      }));
+      return;
+    }
+
+    // Sarvam Realtime expects raw 16kHz mono `linear16` base64 in `{ event: "audio_input", audio }`, max 500ms (16,000 bytes) per frame.
+    for (let offset = 0; offset < pcm16kBytes.byteLength; offset += SARVAM_MAX_FRAME_BYTES) {
+      const slice = pcm16kBytes.subarray(offset, Math.min(pcm16kBytes.byteLength, offset + SARVAM_MAX_FRAME_BYTES));
+      this.sendUpstream(JSON.stringify({
+        event: "audio_input",
+        audio: Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString("base64"),
+      }));
     }
   }
 
-  private handleUpstreamMessage(raw: string): void {
+  private combinedTranscript(): string {
+    return [...this.finalizedSegments, this.currentPartial].filter(Boolean).join(" ").trim();
+  }
+
+  private handleSarvamMessage(raw: string): void {
     let payload: Record<string, unknown>;
     try { payload = JSON.parse(raw) as Record<string, unknown>; } catch { return; }
 
-    if (payload.type === "error") {
+    const event = typeof payload.event === "string" ? payload.event : typeof payload.type === "string" ? payload.type : "";
+    if (event === "error") {
       const errData = payload.data as Record<string, unknown> | undefined;
       const msg = String(errData?.error ?? errData?.message ?? payload.message ?? "Sarvam AI streaming error");
       this.sendClient({ type: "error", message: msg });
@@ -157,27 +211,64 @@ export class DictationStreamSession {
     }
 
     const data = payload.data as Record<string, unknown> | undefined;
-    const transcript = typeof data?.transcript === "string"
-      ? data.transcript.trim()
-      : typeof payload.transcript === "string"
-        ? payload.transcript.trim()
-        : "";
-    if (!transcript) return;
+    const text = (
+      typeof payload.transcript === "string" ? payload.transcript
+        : typeof data?.transcript === "string" ? data.transcript
+          : typeof payload.text === "string" ? payload.text
+            : ""
+    ).trim();
+    if (!text) return;
 
-    const last = this.segments.at(-1);
-    if (last && transcript.startsWith(last)) {
-      // Replace incremental expansion of the same utterance.
-      this.segments[this.segments.length - 1] = transcript;
-    } else if (last !== transcript) {
-      this.segments.push(transcript);
+    if (event === "transcript.partial") {
+      this.currentPartial = text;
+      this.sendClient({ type: "partial", text: this.combinedTranscript() });
+      return;
     }
 
-    const combined = this.segments.join(" ").trim();
-    this.sendClient({ type: "partial", text: combined });
+    if (event === "transcript.final" || event === "data") {
+      const last = this.finalizedSegments.at(-1);
+      if (last && text.startsWith(last)) {
+        this.finalizedSegments[this.finalizedSegments.length - 1] = text;
+      } else if (last !== text) {
+        this.finalizedSegments.push(text);
+      }
+      this.currentPartial = "";
+      this.sendClient({ type: "partial", text: this.combinedTranscript() });
+      if (this.stopping) {
+        clearTimeout(this.settleTimer);
+        this.settleTimer = setTimeout(() => this.finishFlushWait(), 350);
+      }
+    }
+  }
 
-    if (this.stopping) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = setTimeout(() => this.finishFlushWait(), 450);
+  private handleOpenAiMessage(raw: string): void {
+    let payload: Record<string, unknown>;
+    try { payload = JSON.parse(raw) as Record<string, unknown>; } catch { return; }
+
+    const type = typeof payload.type === "string" ? payload.type : "";
+    if (type === "error" || type === "conversation.item.input_audio_transcription.failed") {
+      const err = payload.error as Record<string, unknown> | undefined;
+      const msg = String(err?.message ?? payload.message ?? "OpenAI live transcription error");
+      this.sendClient({ type: "error", message: msg });
+      this.finishFlushWait();
+      return;
+    }
+
+    if (type === "conversation.item.input_audio_transcription.delta") {
+      const delta = typeof payload.delta === "string" ? payload.delta : "";
+      if (!delta) return;
+      this.currentPartial += delta;
+      this.sendClient({ type: "partial", text: this.combinedTranscript() });
+      return;
+    }
+
+    if (type === "conversation.item.input_audio_transcription.completed") {
+      const transcript = (typeof payload.transcript === "string" ? payload.transcript : this.currentPartial).trim();
+      if (transcript) this.finalizedSegments.push(transcript);
+      this.currentPartial = "";
+      const combined = this.combinedTranscript();
+      if (combined) this.sendClient({ type: "partial", text: combined });
+      if (this.stopping) this.finishFlushWait();
     }
   }
 
@@ -193,16 +284,19 @@ export class DictationStreamSession {
     if (this.stopping) return;
     this.stopping = true;
     if (this.upstream && this.upstream.readyState === WS_OPEN) {
-      try { this.upstream.send(JSON.stringify({ type: "flush" })); } catch { /* ignore */ }
+      const endFrame = this.provider === "openai"
+        ? JSON.stringify({ type: "input_audio_buffer.commit" })
+        : JSON.stringify({ event: "flush" });
       await new Promise<void>((resolve) => {
         this.flushResolve = resolve;
-        this.flushDeadline = setTimeout(() => this.finishFlushWait(), 2600);
+        this.flushDeadline = setTimeout(() => this.finishFlushWait(), 3000);
+        try { this.upstream!.send(endFrame); } catch { this.finishFlushWait(); }
       });
     }
     try { this.upstream?.close(); } catch { /* ignore */ }
     this.upstream = undefined;
 
-    const rawText = this.segments.join(" ").trim();
+    const rawText = this.combinedTranscript();
     if (!rawText) {
       this.sendClient({ type: "empty" });
       return;
@@ -211,7 +305,7 @@ export class DictationStreamSession {
       const result = await this.dictation.finalizeStreamedTranscript({
         entryId: this.entryId,
         rawText,
-        provider: "sarvam",
+        provider: this.provider,
         durationMs,
         appName: this.appName,
         audioPath: this.audioPath,

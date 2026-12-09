@@ -36,10 +36,34 @@ const LOCAL_CLI_CANDIDATES = ["whisper-cli", "whisper-cpp", "mlx_whisper", "whis
 const DEFAULT_STT_MODEL: Record<"sarvam" | "groq" | "openai" | "gemini" | "local-http", string> = {
   sarvam: "saaras:v4",
   groq: "whisper-large-v3-turbo",
-  openai: "gpt-4o-mini-transcribe",
-  gemini: "gemini-2.5-flash",
+  openai: "gpt-transcribe",
+  gemini: "gemini-3.5-transcribe",
   "local-http": "whisper-1",
 };
+
+const OPENAI_STREAM_MODEL = "gpt-live-transcribe";
+
+/** Linearly resample mono signed-16-bit little-endian PCM bytes (e.g. 16kHz -> 24kHz for OpenAI Realtime). */
+export function resamplePcm16(pcmBytes: Uint8Array, fromRate: number, toRate: number): Uint8Array {
+  if (fromRate === toRate || pcmBytes.byteLength < 2) return pcmBytes;
+  const inSamples = Math.floor(pcmBytes.byteLength / 2);
+  if (inSamples === 0) return new Uint8Array(0);
+  const inView = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, inSamples * 2);
+  const outSamples = Math.max(1, Math.round((inSamples * toRate) / fromRate));
+  const out = new Uint8Array(outSamples * 2);
+  const outView = new DataView(out.buffer);
+  const ratio = (inSamples - 1) / Math.max(1, outSamples - 1);
+  for (let i = 0; i < outSamples; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = inView.getInt16(idx * 2, true);
+    const s1 = idx + 1 < inSamples ? inView.getInt16((idx + 1) * 2, true) : s0;
+    const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
+    outView.setInt16(i * 2, sample, true);
+  }
+  return out;
+}
 
 /** Normalize short language codes to Sarvam's BCP-47 format (defaults to Indian English `en-IN`). */
 export function normalizeSarvamLanguage(language?: string): string {
@@ -83,8 +107,8 @@ export function pcm16ToWav(pcm: Uint8Array, sampleRate = 16000): Buffer {
 
 const DEFAULT_POLISH_MODEL: Record<Exclude<DictationPolishProvider, "auto">, string> = {
   groq: "llama-3.3-70b-versatile",
-  openai: "gpt-4o-mini",
-  gemini: "gemini-2.5-flash",
+  openai: "gpt-6-luna",
+  gemini: "gemini-3.5-flash",
   anthropic: "claude-haiku-4-5",
 };
 
@@ -306,16 +330,18 @@ export class DictationService {
         label: "OpenAI Transcribe",
         available: !!openaiKey,
         secretName: "openai_api_key",
-        supportsStreaming: false,
-        detail: openaiKey ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai})` : "GPT-4o Mini Transcribe / Whisper",
+        supportsStreaming: true,
+        detail: openaiKey
+          ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai} · live ${OPENAI_STREAM_MODEL})`
+          : "gpt-transcribe + live WebSocket streaming (gpt-live-transcribe)",
       },
       {
         id: "gemini",
-        label: "Gemini Audio",
+        label: "Gemini 3.5 Transcribe",
         available: !!geminiKey,
         secretName: "gemini_api_key",
         supportsStreaming: false,
-        detail: geminiKey ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini})` : "Single-shot audio transcribe + polish",
+        detail: geminiKey ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini})` : "Dedicated Gemini speech-to-text (85+ languages)",
       },
       {
         id: "local-http",
@@ -542,30 +568,58 @@ export class DictationService {
     };
   }
 
-  /** Resolve active live-streaming target (currently Sarvam AI WebSocket STT when enabled & key is present). */
-  getStreamingTarget(): { provider: "sarvam"; wsUrl: string; apiKey: string; model: string; languageCode: string } | undefined {
+  /** Resolve active live-streaming target (Sarvam AI Realtime WS or OpenAI Realtime Transcription WS). */
+  getStreamingTarget():
+    | { provider: "sarvam"; wsUrl: string; apiKey: string; model: string; languageCode: string }
+    | { provider: "openai"; wsUrl: string; apiKey: string; model: string; language?: string; prompt?: string }
+    | undefined {
     const config = this.getConfig();
     if (!config.streaming) return undefined;
     const status = this.getStatus(config);
-    if (status.activeProvider !== "sarvam") return undefined;
-    const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
-    if (!key) return undefined;
-    const model = config.model ?? DEFAULT_STT_MODEL.sarvam;
-    const languageCode = normalizeSarvamLanguage(config.language);
-    const params = new URLSearchParams({
-      model,
-      "language-code": languageCode,
-      sample_rate: "16000",
-      input_audio_codec: "wav",
-      flush_signal: "true",
-    });
-    return {
-      provider: "sarvam",
-      wsUrl: `wss://api.sarvam.ai/speech-to-text/ws?${params.toString()}`,
-      apiKey: key.value,
-      model,
-      languageCode,
-    };
+
+    if (status.activeProvider === "sarvam") {
+      const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
+      if (!key) return undefined;
+      const model = config.model ?? DEFAULT_STT_MODEL.sarvam;
+      const rawLang = config.language?.trim().toLowerCase();
+      const languageCode = rawLang === "auto" || rawLang === "unknown" ? "auto" : normalizeSarvamLanguage(config.language);
+      const params = new URLSearchParams({
+        model,
+        language_code: languageCode,
+        encoding: "linear16",
+        sample_rate: "16000",
+        stream_type: "fast",
+        mode: "transcribe",
+        endpointing: "manual",
+      });
+      const keyterms = config.dictionary.map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 64).slice(0, 50);
+      if (keyterms.length > 0) params.set("keyterms", JSON.stringify(keyterms));
+      return {
+        provider: "sarvam",
+        wsUrl: `wss://api.sarvam.ai/speech-to-text-realtime/ws?${params.toString()}`,
+        apiKey: key.value,
+        model,
+        languageCode,
+      };
+    }
+
+    if (status.activeProvider === "openai") {
+      const key = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]);
+      if (!key) return undefined;
+      // File-only overrides like "gpt-transcribe" still use gpt-live-transcribe for live streaming unless user picks a live/realtime model.
+      const model = config.model && /live|realtime/i.test(config.model) ? config.model : OPENAI_STREAM_MODEL;
+      const prompt = config.dictionary.length > 0 ? `Vocabulary: ${config.dictionary.join(", ")}` : undefined;
+      return {
+        provider: "openai",
+        wsUrl: "wss://api.openai.com/v1/realtime?intent=transcription",
+        apiKey: key.value,
+        model,
+        ...(config.language?.trim() && { language: config.language.trim() }),
+        ...(prompt && { prompt }),
+      };
+    }
+
+    return undefined;
   }
 
   /** Run snippets + Smart Polish + history recording on a transcript produced via live streaming. */
@@ -714,10 +768,10 @@ export class DictationService {
           "Output ONLY the transcription with no commentary.",
         ].filter(Boolean).join("\n");
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const res = await this.fetchImpl(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
         contents: [{
           role: "user",
@@ -820,10 +874,10 @@ export class DictationService {
       const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
       return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("").trim();
     }
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(engine.model)}:generateContent?key=${encodeURIComponent(engine.apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(engine.model)}:generateContent`;
     const res = await this.fetchImpl(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-goog-api-key": engine.apiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: "user", parts: [{ text: rawText }] }],
