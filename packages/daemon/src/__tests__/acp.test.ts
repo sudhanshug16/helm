@@ -476,3 +476,25 @@ test("sets advertised ACP modes on new sessions according to Helm approval mode"
     await t.rpc("policy.approval.set", { config: { mode: "manual" } });
   }
 });
+
+test("switching an agent's model mid-thread updates the live ACP session in-place without resetting it", async () => {
+  const { role: switchRole } = t.daemon.core.upsertRole({ role: roleTemplate("model-switch") });
+  const thread = t.daemon.core.createThread({ roleId: switchRole.id, kind: "side_chat", title: "Model switch" });
+
+  expect((await t.daemon.runtime.waitForRun(await send(thread.id, "Turn one"))).status).toBe("completed");
+  const firstSession = t.daemon.runtime.acp?.sessionInfo(thread.id);
+  expect(firstSession).toBeDefined();
+
+  // Switch model on the same harness; session should stay alive and call session/set_config_option in-place.
+  const beforeSwitch = frames().length;
+  const { id: _id, createdAt: _c, updatedAt: _u, ...template } = switchRole;
+  t.daemon.core.upsertRole({ id: switchRole.id, role: { ...template, modelConfig: { ...template.modelConfig, model: "mock-small" } } });
+
+  expect((await t.daemon.runtime.waitForRun(await send(thread.id, "Turn two"))).status).toBe("completed");
+  const afterSession = t.daemon.runtime.acp?.sessionInfo(thread.id);
+  expect(afterSession?.sessionId).toBe(firstSession?.sessionId);
+
+  const switchFrames = frames().slice(beforeSwitch);
+  expect(switchFrames.some(({ dir, m }) => dir === "in" && m.method === "session/new")).toBe(false);
+  expect(switchFrames.some(({ dir, m }) => dir === "in" && m.method === "session/set_config_option" && m.params?.configId === "model" && m.params?.value === "mock-small")).toBe(true);
+});

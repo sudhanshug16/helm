@@ -4,6 +4,7 @@ import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type T
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { AgentForm, modelSummary } from "../components/AgentForm";
+import { ModelSwitcher } from "../components/ModelSwitcher";
 import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
 import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
@@ -97,7 +98,9 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
       <div className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
         <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
         <Composer key={thread.id} autoFocus placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
-          disabled={thread.status === "archived"} hint={tabHint} send={async (content) => {
+          disabled={thread.status === "archived"} hint={tabHint}
+          actions={role && <ModelSwitcher role={role} disabled={thread.status === "archived"} />}
+          send={async (content) => {
             const { message } = await call("threads.send", { threadId: thread.id, content: withTab(content), wake: true });
             useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
           }} />
@@ -114,7 +117,8 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
         </EmptyState>
       </div>
       {role && <div data-start-chat className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
-        <Composer key={role.id} autoFocus placeholder={`Message ${role.name}…`} hint={tabHint} send={startChat} />
+        <Composer key={role.id} autoFocus placeholder={`Message ${role.name}…`} hint={tabHint}
+          actions={<ModelSwitcher role={role} />} send={startChat} />
       </div></div>}
     </>}
   </section>;

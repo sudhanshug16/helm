@@ -10,6 +10,7 @@ import {
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
+import { ModelSwitcher } from "./ModelSwitcher";
 import { DecisionCard } from "./DecisionCard";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
@@ -272,7 +273,9 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
             <div className="mx-auto max-w-[720px]">
               <ActiveRunBar threadId={threadId} taskId={id} />
               <Composer placeholder={thread?.status === "archived" ? "Thread archived" : `Reply to ${owner?.name ?? "the agent"} — Enter wakes it…`}
-                disabled={thread?.status === "archived"} send={async (text) => {
+                disabled={thread?.status === "archived"}
+                actions={owner && <ModelSwitcher role={owner} disabled={thread?.status === "archived"} />}
+                send={async (text) => {
                   // Replies land in the thread: show it and follow the streaming answer.
                   setPane("thread");
                   follow.current = true;

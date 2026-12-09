@@ -222,8 +222,8 @@ export function Initial({ name }: { name: string }) {
 }
 
 /** Rounded floating composer: Enter sends, Shift+Enter inserts a newline. */
-export function Composer({ placeholder, send, disabled = false, hint, autoFocus = false }: {
-  placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; autoFocus?: boolean;
+export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false }: {
+  placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
 }) {
   const [value, setValue] = useState("");
   const action = useAction();
@@ -252,11 +252,14 @@ export function Composer({ placeholder, send, disabled = false, hint, autoFocus 
       }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-base text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex items-center gap-2 px-2.5 pb-2">
-      <span className="flex items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
-      <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={disabled || !value.trim() || action.busy}
-        className="ml-auto grid size-7 place-items-center rounded-lg bg-primary text-primary-ink transition-opacity disabled:opacity-25">
-        {action.busy ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
-      </button>
+      <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {actions}
+        <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={disabled || !value.trim() || action.busy}
+          className="grid size-7 place-items-center rounded-lg bg-primary text-primary-ink transition-opacity disabled:opacity-25">
+          {action.busy ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
+        </button>
+      </div>
     </footer>
   </form>;
 }

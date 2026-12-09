@@ -115,7 +115,7 @@ function ToolPatterns({ value, onChange }: { value: string[]; onChange: (value: 
 }
 
 /** Harnesses detected on the connected pod (`acp.discover`). */
-export function useAcpHarnesses() {
+export function useAcpHarnesses(enabled = true) {
   const { mode, callSystem } = useHelmStore(useShallow((state) => ({ mode: state.mode, callSystem: state.callSystem })));
   const [agents, setAgents] = useState<AcpAgentInfo[]>();
   const [error, setError] = useState<string>();
@@ -128,11 +128,11 @@ export function useAcpHarnesses() {
     }
   }, [callSystem]);
   useEffect(() => {
-    if (mode !== "live") return;
+    if (!enabled || mode !== "live") return;
     const controller = new AbortController();
     void load(false, controller.signal);
     return () => controller.abort();
-  }, [mode, load]);
+  }, [enabled, mode, load]);
   return { agents, error, refresh: () => load(true) };
 }
 

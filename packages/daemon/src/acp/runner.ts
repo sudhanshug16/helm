@@ -88,6 +88,9 @@ interface Session {
   key: string;
   conn: Conn;
   sessionId: string;
+  caps: Pick<AcpNewSessionResult, "configOptions" | "models" | "modes">;
+  model: string;
+  effort?: AgentRole["modelConfig"]["effort"];
   /** Last thread message already sent to the agent. */
   lastMessageId?: string;
   lastCostUsd: number;
@@ -380,9 +383,20 @@ export class AcpRunner {
   private async ensureSession(input: AcpTurnInput): Promise<Session> {
     const env = this.env();
     const launch = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, env);
-    const key = JSON.stringify([launch.command, launch.args, launch.cwd, input.role.id, input.role.updatedAt]);
+    const key = JSON.stringify([
+      launch.command,
+      launch.args,
+      launch.cwd,
+      input.role.id,
+      input.role.systemInstructions,
+      input.role.allowedTools,
+      input.role.allowedMcpServers,
+    ]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key === key && existing.conn.proc.alive) return existing;
+    if (existing && existing.key === key && existing.conn.proc.alive) {
+      if (existing.model === input.role.modelConfig.model && existing.effort === input.role.modelConfig.effort) return existing;
+      if (await this.trySwitchSessionModel(existing, input.role)) return existing;
+    }
     if (existing) this.dropSession(input.thread.id);
 
     const conn = await this.connection(launch, env);
@@ -397,11 +411,54 @@ export class AcpRunner {
       throw e;
     }
     if (!res?.sessionId) throw new Error(`${launch.label}: session/new returned no sessionId`);
-    const session: Session = { threadId: input.thread.id, key, conn, sessionId: res.sessionId, lastCostUsd: 0, lastUsed: Date.now() };
+    const session: Session = {
+      threadId: input.thread.id,
+      key,
+      conn,
+      sessionId: res.sessionId,
+      caps: { configOptions: res.configOptions, models: res.models, modes: res.modes },
+      model: input.role.modelConfig.model,
+      effort: input.role.modelConfig.effort,
+      lastCostUsd: 0,
+      lastUsed: Date.now(),
+    };
     conn.sessions.add(res.sessionId);
     this.sessions.set(input.thread.id, session);
     await this.applyModelConfig(session, res, input.role);
     return session;
+  }
+
+  /** Switch model or reasoning effort on a live ACP session in-place; returns false if a fresh session is needed. */
+  private async trySwitchSessionModel(session: Session, role: AgentRole): Promise<boolean> {
+    const { proc } = session.conn;
+    const values = (o: AcpConfigOption): string[] =>
+      (o.options ?? []).flatMap((x) => ("value" in x ? [x.value] : (x.options ?? []).map((y) => y.value)));
+    const desiredModel = role.modelConfig.model;
+    const desiredEffort = role.modelConfig.effort;
+    try {
+      if (desiredModel !== session.model) {
+        const modelOpt = session.caps.configOptions?.find((o) => o.category === "model");
+        const fallback = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : session.caps.models?.currentModelId;
+        const target = desiredModel === ACP_DEFAULT_MODEL ? fallback : desiredModel;
+        if (!target) return false;
+        if (modelOpt) await acp.setConfigOption(proc, session.sessionId, modelOpt.id, target);
+        else if (session.caps.models) await acp.setModel(proc, session.sessionId, target);
+        else return false;
+      }
+      if (desiredEffort !== session.effort) {
+        const effortOpt = session.caps.configOptions?.find((o) => o.category === "thought_level");
+        const fallback = typeof effortOpt?.currentValue === "string" ? effortOpt.currentValue : undefined;
+        const target = desiredEffort ?? fallback;
+        if (!effortOpt || !target || !values(effortOpt).includes(target)) return false;
+        await acp.setConfigOption(proc, session.sessionId, effortOpt.id, target);
+      }
+      session.model = desiredModel;
+      session.effort = desiredEffort;
+      return true;
+    } catch (e) {
+      this.opts.logger.warn("in-place acp model switch failed; starting a fresh session", { role: role.slug, error: errorMessage(e) });
+      return false;
+    }
   }
 
   private async applyModelConfig(session: Session, res: AcpNewSessionResult, role: AgentRole): Promise<void> {

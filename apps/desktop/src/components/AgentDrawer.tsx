@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { defaultRoleOf, upsert, applyEvent, useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
+import { ModelSwitcher } from "./ModelSwitcher";
 import { ThreadMessages, useThreadRead } from "./ThreadMessages";
 import { Composer, cx, EmptyState, Kbd, RoleAvatar } from "./ui";
 import { modKey } from "../lib/presentation";
@@ -201,6 +202,7 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
       <Composer key={role.id} placeholder={`Ask ${role.name}…`} disabled={thread?.status === "archived"}
         hint={browserTabs.length ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={contextTabId} />
           : <><Kbd>↵</Kbd> send</>}
+        actions={<ModelSwitcher role={role} compact disabled={thread?.status === "archived"} />}
         send={async (text) => {
           const { tab, app } = resolveTabContext(choice, contextTabId, browserTabs, webApps);
           await sendToAgent(role.id, thread?.id, formatMessageWithTabContext(text, tab, app));
