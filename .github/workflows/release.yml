@@ -4,7 +4,7 @@ name: Release
 #   - push a v* tag                 → build + publish that exact tag (manual / out-of-band releases)
 #   - workflow_dispatch             → build any version; publish only when asked
 #   - CI succeeds on a master push  → auto-version (scripts/release/next-version.sh), build the tested
-#                                     commit and publish v<next> on it.
+#                                     commit and publish v<next> on it (skipping CI/docs-only diffs).
 # The auto path never loops: the release (and its tag) is created with GITHUB_TOKEN, and events made
 # with GITHUB_TOKEN never trigger workflows, so neither `push: tags` nor CI fires again. A commit that
 # already carries a v* tag (e.g. you pushed one manually) is skipped instead of released twice.
@@ -60,7 +60,7 @@ jobs:
       publish: ${{ steps.meta.outputs.publish }}
     steps:
       # Full history + tags so the auto path can find the previous release and the commits since it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
@@ -88,6 +88,19 @@ jobs:
                 } >> "$GITHUB_OUTPUT"
                 echo "No release for ${SHA:0:12}: $(field reason)" >> "$GITHUB_STEP_SUMMARY"
                 exit 0
+              fi
+              # Skip cutting a new release if every file changed since the latest tag is CI/docs only.
+              latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+              if [ -n "$latest" ]; then
+                shipping="$(git diff --name-only "$latest..$SHA" | grep -vE '^(\.github/|docs/|[^/]*\.md$)' || true)"
+                if [ -z "$shipping" ]; then
+                  {
+                    echo "should_release=false"
+                    echo "publish=false"
+                  } >> "$GITHUB_OUTPUT"
+                  echo "No release for ${SHA:0:12}: only CI/docs changed since $latest" >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                fi
               fi
               raw="$(field version)"; publish=true
               ;;
@@ -122,7 +135,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - platform: linux-x64
@@ -145,13 +158,20 @@ jobs:
       # Baked into the binary by scripts/build-binary.ts so `helmd --version` reports the release.
       HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -193,7 +213,7 @@ jobs:
             cat "$f.sha256"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-daemon-${{ matrix.platform }}
           path: release-assets/*
@@ -209,13 +229,20 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -244,7 +271,7 @@ jobs:
           unzip -l "$zip_path"
           (cd release-assets && sha256sum "helm-chrome-extension-$VERSION.zip" > "helm-chrome-extension-$VERSION.zip.sha256" && cat ./*.sha256)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-chrome-extension
           path: release-assets/*
@@ -263,12 +290,21 @@ jobs:
           - os: macos-latest
             target: darwin-arm64
             builder: --mac dmg --arm64
+            electron_cache: |
+              ~/Library/Caches/electron
+              ~/Library/Caches/electron-builder
           - os: ubuntu-22.04
             target: linux-x64
             builder: --linux AppImage deb --x64
+            electron_cache: |
+              ~/.cache/electron
+              ~/.cache/electron-builder
           - os: windows-latest
             target: windows-x64
             builder: --win nsis --x64
+            electron_cache: |
+              ~/AppData/Local/electron/Cache
+              ~/AppData/Local/electron-builder/Cache
     defaults:
       run:
         shell: bash
@@ -277,13 +313,27 @@ jobs:
       # Unsigned builds: never pick up a signing identity from the runner keychain.
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Cache Electron & electron-builder downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.electron_cache }}
+          key: electron-${{ matrix.target }}-${{ hashFiles('bun.lock', 'apps/desktop/electron-builder.yml') }}
+          restore-keys: electron-${{ matrix.target }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -334,7 +384,7 @@ jobs:
             cat "$f.sha256"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-${{ matrix.target }}
           path: release-assets/*
@@ -354,7 +404,7 @@ jobs:
       # installs over the previous release.
       HELM_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
@@ -362,10 +412,17 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -374,16 +431,31 @@ jobs:
         run: bun run --cwd apps/mobile check:android
 
       - name: Prebuild Android project
+        id: prebuild
         working-directory: apps/mobile
         env:
           CI: "1"
         run: |
           bunx expo prebuild --platform android --no-install --clean
           grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
+          ndk_version="$(sed -n 's/.*ndkVersion.*"\([0-9][0-9.]*\)".*/\1/p' android/build.gradle | head -n1)"
+          ndk_version="${ndk_version:-27.1.12297006}"
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ndk_version=$ndk_version" >> "$GITHUB_OUTPUT"
+          echo "ndk_path=$sdk_root/ndk/$ndk_version" >> "$GITHUB_OUTPUT"
 
-      - uses: gradle/actions/setup-gradle@v4
+      # Cache the exact NDK version Expo requests so Gradle skips re-downloading ~600MB on every release.
+      - name: Cache Android NDK
+        uses: actions/cache@v6
         with:
-          cache-read-only: true
+          path: ${{ steps.prebuild.outputs.ndk_path }}
+          key: android-ndk-${{ runner.os }}-${{ steps.prebuild.outputs.ndk_version }}
+
+      # Allow cache writes on releases so Maven dependencies stay warm instead of hitting Maven Central cold (429s).
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+          gradle-home-cache-cleanup: true
 
       # With all signing secrets set the APK is release-signed; otherwise it keeps the Expo
       # template's debug signature, which still installs as a sideload build.
@@ -410,8 +482,15 @@ jobs:
           else
             echo "::warning::Android signing secrets are not configured; the APK is signed with the debug key."
           fi
-          ./gradlew "${args[@]}"
-          echo "APK_SUFFIX=$suffix" >> "$GITHUB_ENV"
+          for attempt in 1 2 3; do
+            if ./gradlew "${args[@]}"; then
+              echo "APK_SUFFIX=$suffix" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::warning::Gradle assembleRelease attempt $attempt failed"
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Package
         run: |
@@ -423,7 +502,7 @@ jobs:
           head -3 "$RUNNER_TEMP/apk-certs.txt"
           (cd release-assets && sha256sum "$apk" > "$apk.sha256" && cat "$apk.sha256")
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: release-assets/*
@@ -438,7 +517,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-assets
