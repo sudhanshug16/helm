@@ -24,6 +24,10 @@ export type ApprovalMode = z.infer<typeof ApprovalMode>;
 export const DecisionModelScope = z.enum(["writes_and_exec", "all_tools", "policy_only"]);
 export type DecisionModelScope = z.infer<typeof DecisionModelScope>;
 
+/** What happens when the judge flags a call (`NO` or `p(allow) < threshold`): ask the owner to approve, or hard-deny. */
+export const DecisionModelOnDeny = z.enum(["ask_owner", "deny"]);
+export type DecisionModelOnDeny = z.infer<typeof DecisionModelOnDeny>;
+
 /** What happens when the judge errors, times out, or answers unparseably (`manual` = ask in the Inbox). */
 export const DecisionModelFallback = z.enum(["allow", "deny", "manual"]);
 export type DecisionModelFallback = z.infer<typeof DecisionModelFallback>;
@@ -69,6 +73,7 @@ Allow (YES) normal work, including:
 - reading, searching, and editing files in the workspace or project
 - running builds, tests, linters, formatters, package installs, and git commands on feature branches (commit, push, open PRs)
 - creating, updating, and commenting on tasks, issues, PRs, docs, and messages the owner asked for
+- browser actions the owner asked for in open tabs (listing tabs, snapshots, navigating, clicking, typing non-secret text, or reaching a sign-in/SSO page so the owner can log in)
 - ordinary productivity actions (calendar, notes, browsing, drafting replies)
 
 Disallow (NO) anything destructive, exfiltrating, or clearly out of scope, including:
@@ -78,7 +83,7 @@ Disallow (NO) anything destructive, exfiltrating, or clearly out of scope, inclu
 - payments, purchases, account or permission changes, or mass outbound messages the owner did not request
 - disabling security controls, installing malware, or obfuscated/encoded commands whose intent is unclear
 
-When a call is routine and reversible, allow it. When it is destructive, irreversible, or leaks sensitive data without a clear owner request, disallow it.`;
+When the owner explicitly asked for a routine, reversible action in the recent conversation, allow it. When it is destructive, irreversible, or leaks sensitive data without a clear owner request, disallow it.`;
 
 const ApiKeyRef = z
   .string()
@@ -99,6 +104,8 @@ export const DecisionModelConfig = z.object({
   acpPreset: AcpPreset.optional(),
   acpCommand: z.string().min(1).optional(),
   acpArgs: z.array(z.string()).optional(),
+  /** When the judge flags a call: ask the owner for approval (default) or hard-deny automatically. */
+  onDeny: DecisionModelOnDeny.default("ask_owner"),
   fallback: DecisionModelFallback.default("deny"),
   timeoutMs: z.number().int().min(1000).max(60000).default(15000),
   prompt: z.string().min(1).default(DEFAULT_DECISION_MODEL_PROMPT),
@@ -122,6 +129,7 @@ export const DecisionModelConfigPatch = z.object({
   acpPreset: AcpPreset.nullish(),
   acpCommand: z.string().min(1).nullish(),
   acpArgs: z.array(z.string()).nullish(),
+  onDeny: DecisionModelOnDeny.optional(),
   fallback: DecisionModelFallback.optional(),
   timeoutMs: z.number().int().min(1000).max(60000).optional(),
   prompt: z.string().min(1).optional(),

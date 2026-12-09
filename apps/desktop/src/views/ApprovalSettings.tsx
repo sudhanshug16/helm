@@ -3,7 +3,7 @@ import { Bot, Check, Cpu, FlaskConical, Inbox, KeyRound, RefreshCw, RotateCcw, S
 import {
   ACP_PRESETS, AcpPreset, DEFAULT_APPROVAL_POLICY, DEFAULT_DECISION_MODEL_PROMPT, DECISION_MODEL_DEFAULT_MODELS, isDecisionApiProvider,
   ACP_DEFAULT_MODEL, type ApprovalMode, type DecisionModelConfig, type DecisionModelConfigPatch, type DecisionModelFallback,
-  type DecisionModelProvider, type DecisionModelScope, type DecisionModelVerdictRecord, type ReasoningEffort as Effort,
+  type DecisionModelOnDeny, type DecisionModelProvider, type DecisionModelScope, type DecisionModelVerdictRecord, type ReasoningEffort as Effort,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
@@ -110,6 +110,11 @@ const SCOPES: { value: DecisionModelScope; label: string }[] = [
   { value: "writes_and_exec", label: "Writes & commands (skip reads)" },
   { value: "all_tools", label: "Every tool call" },
   { value: "policy_only", label: "Policy-gated only" },
+];
+
+const ON_DENY: { value: DecisionModelOnDeny; label: string }[] = [
+  { value: "ask_owner", label: "Ask me for approval" },
+  { value: "deny", label: "Deny automatically" },
 ];
 
 const FALLBACKS: { value: DecisionModelFallback; label: string }[] = [
@@ -293,9 +298,11 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
         <p className="text-2xs leading-4 text-fg-3">Keys are stored on this pod only and referenced as <span className="font-mono text-fg-2">secret:{cred.secret}</span>; they never leave it or show here again.</p>
       </div>}
 
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="grid gap-3 md:grid-cols-3">
         <label className="label">Scope<select className="field" value={draft.scope} onChange={(e) => update({ scope: e.target.value as DecisionModelScope })}>
           {SCOPES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}</select></label>
+        <label className="label">When flagged<select className="field" value={draft.onDeny} onChange={(e) => update({ onDeny: e.target.value as DecisionModelOnDeny })}>
+          {ON_DENY.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select></label>
         <label className="label">On error<select className="field" value={draft.fallback} onChange={(e) => update({ fallback: e.target.value as DecisionModelFallback })}>
           {FALLBACKS.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}</select></label>
       </div>

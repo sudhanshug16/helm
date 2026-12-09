@@ -649,6 +649,19 @@ export class AcpRunner {
     const kind = String(tc.kind ?? known?.kind ?? "other");
     const title = String(tc.title ?? known?.title ?? kind);
     const rawInput = tc.rawInput !== undefined ? tc.rawInput : known?.rawInput;
+    const pick = (...kinds: string[]) => {
+      for (const k of kinds) {
+        const o = (p.options ?? []).find((x) => x.kind === k);
+        if (o) return o.optionId;
+      }
+      return undefined;
+    };
+    // Helm's own MCP server gates every call inside ToolRegistry with its real tool name and riskClass.
+    // Approving here avoids misclassifying read-only Helm tools as `acp.execute` and double-judging them.
+    if (isHelmMcpCall(title, rawInput)) {
+      const optionId = pick("allow_once", "allow_always");
+      return optionId ? { outcome: { outcome: "selected", optionId } } : cancelled;
+    }
     const target = targetOf(tc.locations ?? known?.locations, rawInput, title);
     const input = rawInput && typeof rawInput === "object" ? rawInput as Record<string, unknown> : undefined;
     const gate = await this.gate(turn, {
@@ -679,13 +692,6 @@ export class AcpRunner {
         ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
       });
     }
-    const pick = (...kinds: string[]) => {
-      for (const k of kinds) {
-        const o = (p.options ?? []).find((x) => x.kind === k);
-        if (o) return o.optionId;
-      }
-      return undefined;
-    };
     let optionId: string | undefined;
     if (gate.verdict === "allow") optionId = pick("allow_once", "allow_always");
     else if (gate.verdict === "allow_always") optionId = pick("allow_always", "allow_once");
@@ -840,6 +846,16 @@ function preview(v: unknown): unknown {
   } catch {
     return String(v);
   }
+}
+
+/** True when an ACP permission prompt targets Helm's own MCP server (which enforces policy & decision-model gating itself). */
+export function isHelmMcpCall(title: string, rawInput: unknown): boolean {
+  if (rawInput && typeof rawInput === "object") {
+    const r = rawInput as Record<string, unknown>;
+    const server = r.ServerName ?? r.serverName ?? r.server;
+    if (typeof server === "string" && server.trim().toLowerCase() === "helm") return true;
+  }
+  return /^(?:Run\s+)?mcp__helm__|^Run\s+mcp_helm_/i.test(title.trim());
 }
 
 /** The action's target for policy matching: first location, else command / path / url in the raw input, else the title. */

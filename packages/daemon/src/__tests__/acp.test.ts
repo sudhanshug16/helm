@@ -15,7 +15,7 @@ import { AcpProcess, acp } from "../acp/client";
 import { discoverAcpAgents } from "../acp/discover";
 import { resolveAcpLaunch } from "../acp/presets";
 import { MCP_STDIO_PROXY_COMMAND, isCompiledBinary, mcpStdioProxyLaunch } from "../acp/proxy-launch";
-import { riskFor, targetOf } from "../acp/runner";
+import { isHelmMcpCall, riskFor, targetOf } from "../acp/runner";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
 
 const MOCK_AGENT = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
@@ -322,6 +322,14 @@ describe("ACP agent runs inside Helm", () => {
     await until(() => !t.daemon.runtime.acp?.hasSession(thread.id));
   });
 
+  test("isHelmMcpCall identifies Helm's own MCP calls without matching external servers or shell commands", () => {
+    expect(isHelmMcpCall("MCP Tool helm_browser_tabs", { ServerName: "helm", ToolName: "helm_browser_tabs", Arguments: {} })).toBe(true);
+    expect(isHelmMcpCall("Run mcp_helm_helm_task_list", {})).toBe(true);
+    expect(isHelmMcpCall("mcp__helm__helm_browser_action", undefined)).toBe(true);
+    expect(isHelmMcpCall("MCP Tool linear_create_issue", { ServerName: "linear", ToolName: "linear_create_issue" })).toBe(false);
+    expect(isHelmMcpCall("rm -rf build", { command: "rm -rf build" })).toBe(false);
+  });
+
   test("approval modes: open answers allow_always without a decision; the decision model answers allow_once / reject_once", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "modes" });
     try {
@@ -332,7 +340,7 @@ describe("ACP agent runs inside Helm", () => {
       expect((await t.rpc("decisions.list", {})).items.filter((d: any) => d.runId === r1)).toEqual([]);
 
       // The mock LLM is registered as `anthropic`: use it as a thinking-disabled YES/NO judge.
-      await t.rpc("policy.approval.set", { config: { mode: "decision_model", provider: "anthropic", model: "claude-haiku-5-5", effort: "none" } });
+      await t.rpc("policy.approval.set", { config: { mode: "decision_model", provider: "anthropic", model: "claude-haiku-5-5", effort: "none", onDeny: "deny" } });
       t.llm.setScript([{ text: "YES" }]);
       // (acp.execute on this target has a standing allowance from an earlier test, so it would not be re-judged.)
       const r2 = await send(thread.id, "PERMISSION:edit");

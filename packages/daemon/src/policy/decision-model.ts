@@ -276,9 +276,15 @@ export class DecisionModelGate {
     let fallbackUsed = false;
     try {
       const j = await this.judge(config, this.enrichContext(req));
+      const action = j.verdict === "allow" ? "allow" : config.onDeny === "deny" ? "deny" : "ask_owner";
       result = {
-        action: j.verdict,
-        reason: `decision model ${j.verdict === "allow" ? "allowed" : "denied"}: ${j.reason}`,
+        action,
+        reason:
+          action === "allow"
+            ? `decision model allowed: ${j.reason}`
+            : action === "deny"
+              ? `decision model denied: ${j.reason}`
+              : `decision model flagged (asking owner): ${j.reason}`,
         mode,
         judged: true,
         ...(j.probability !== undefined ? { probability: j.probability } : {}),

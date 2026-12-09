@@ -196,19 +196,24 @@ describe("decision APIs", () => {
     expect(call!.body.input).toContain("Allowed by judge");
 
     probability = 0.4;
+    const flagged = await create(gated, "Flagged by judge");
+    expect(flagged.status).toBe("needs_approval");
+    expect(flagged.reason).toContain("p(allow)=0.40 < threshold 0.60");
+    expect((await t.rpc("decisions.list", { status: ["pending"] })).items.length).toBe(1);
+
+    const { recent } = await t.rpc("policy.approval.get");
+    expect(recent[0]).toMatchObject({ verdict: "ask_owner", tool: "helm.task.create", provider: "openai-decisions", model: "gpt-6-luna", probability: 0.4, roleName: "Gated", fallbackUsed: false });
+    expect(recent[1]).toMatchObject({ verdict: "allow", probability: 0.82 });
+    expect(typeof recent[0].latencyMs).toBe("number");
+
+    await setConfig({ onDeny: "deny" });
     const denied = await create(gated, "Denied by judge");
     expect(denied.status).toBe("denied");
     expect(denied.reason).toContain("p(allow)=0.40 < threshold 0.60");
-    expect((await t.rpc("decisions.list", { status: ["pending"] })).items).toEqual([]);
-
-    const { recent } = await t.rpc("policy.approval.get");
-    expect(recent[0]).toMatchObject({ verdict: "deny", tool: "helm.task.create", provider: "openai-decisions", model: "gpt-6-luna", probability: 0.4, roleName: "Gated", fallbackUsed: false });
-    expect(recent[1]).toMatchObject({ verdict: "allow", probability: 0.82 });
-    expect(typeof recent[0].latencyMs).toBe("number");
   });
 
   test("gemini-decisions: POST /v1beta/decisions noul, probability vs threshold", async () => {
-    await setConfig({ mode: "decision_model", provider: "gemini-decisions", model: "gemini-decision-1", threshold: 0.5 });
+    await setConfig({ mode: "decision_model", provider: "gemini-decisions", model: "gemini-decision-1", threshold: 0.5, onDeny: "deny" });
     probability = 0.71;
     expect((await create(gated)).status).toBe("ok");
     const [call] = decisionCalls();
@@ -224,7 +229,7 @@ describe("decision APIs", () => {
 
   test("typesafe-jev: POST /v1/systemone with state, secret credential preferred over env", async () => {
     await t.rpc("secrets.set", { name: "typesafe_api_key", value: "ts-secret" });
-    await setConfig({ mode: "decision_model", provider: "typesafe-jev", model: "jev-latest" });
+    await setConfig({ mode: "decision_model", provider: "typesafe-jev", model: "jev-latest", onDeny: "deny" });
     probability = 0.5;
     expect((await create(gated)).status).toBe("ok");
     const [call] = decisionCalls();
@@ -248,7 +253,7 @@ describe("decision APIs", () => {
 
 describe("standard LLM judge", () => {
   test("openai gpt-6-luna with thinking disabled answers YES / NO", async () => {
-    await setConfig({ mode: "decision_model", provider: "openai", model: "gpt-6-luna", effort: "none" });
+    await setConfig({ mode: "decision_model", provider: "openai", model: "gpt-6-luna", effort: "none", onDeny: "deny" });
     llmAnswer = "YES";
     expect((await create(gated)).status).toBe("ok");
     const call = seen.find((s) => s.url === "https://api.openai.com/v1/responses")!;
