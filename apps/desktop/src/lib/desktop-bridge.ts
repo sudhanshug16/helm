@@ -114,8 +114,10 @@ export interface DesktopBrowserApi {
   onAppBadge?(listener: (badge: DesktopAppBadgeEvent) => void): () => void;
   /** Emitted when Web Apps are popped out into standalone windows or docked back. */
   onPopoutChanged?(listener: (appIds: string[]) => void): () => void;
-  /** Emitted when the user chooses "Hide from status bar" from an OS tray icon's right-click menu. */
+  /** Emitted when the user chooses "Hide from Dock" from an OS Dock icon's right-click menu. */
   onTrayDisabled?(listener: (appId: string) => void): () => void;
+  /** Emitted when the user clicks Helm's own Dock icon while already on a Dock-pinned Web App. */
+  onReturnMain?(listener: () => void): () => void;
 }
 
 export interface HelmDesktopBridge {

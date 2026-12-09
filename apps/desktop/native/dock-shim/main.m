@@ -7,7 +7,8 @@
  *   stdin  <- {"badge":"3"|"99+"|"•"|""} | {"icon":"/path/to.png"} | {"poppedOut":true|false} | {"name":"Slack"} | {"quit":true}
  *   stdout -> {"action":"focus"|"popout"|"dock"|"reload"|"disable"}
  *
- * Uses ~5 MB RAM (no Chromium/Electron) and terminates immediately when Helm closes stdin.
+ * Uses ~5 MB RAM (no Chromium/Electron), auto-hides itself once Helm takes focus so
+ * Cmd+Tab never ping-pongs between Helm and the shim, and exits when Helm closes stdin.
  */
 #import <Cocoa/Cocoa.h>
 #include <stdio.h>
@@ -22,15 +23,17 @@ static void emitAction(NSString *action) {
 static NSImage *renderSquircleDockIcon(NSImage *source) {
   if (!source) return nil;
   const CGFloat canvas = 256.0;
-  const CGFloat pad = 20.0;
-  const CGFloat radius = 46.0;
+  const CGFloat pad = 22.0;
+  const CGFloat radius = 48.0;
   return [NSImage imageWithSize:NSMakeSize(canvas, canvas)
                         flipped:NO
                  drawingHandler:^BOOL(NSRect dstRect) {
                    (void)dstRect;
                    NSRect card = NSMakeRect(pad, pad, canvas - pad * 2.0, canvas - pad * 2.0);
                    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:card xRadius:radius yRadius:radius];
-                   [[NSColor colorWithCalibratedRed:0.11 green:0.12 blue:0.15 alpha:1.0] setFill];
+                   // Crisp light squircle backing (matching macOS Slack/native app tiles) so both
+                   // transparent logos and full-bleed apple-touch-icons look native in the Dock.
+                   [[NSColor colorWithCalibratedRed:0.98 green:0.98 blue:0.99 alpha:1.0] setFill];
                    [clip fill];
                    [NSGraphicsContext saveGraphicsState];
                    [clip addClip];
@@ -82,6 +85,10 @@ static NSImage *renderSquircleDockIcon(NSImage *source) {
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
   if (self.initialIconPath.length > 0) [self applyIconPath:self.initialIconPath];
   if (self.initialBadge.length > 0) [self applyBadge:self.initialBadge];
+
+  // Start hidden so the shim stays in the bottom Dock (with live badge) without sitting in
+  // Cmd+Tab slot #2 behind Helm and causing an infinite Cmd+Tab ping-pong loop.
+  [NSApp hide:nil];
 
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     self.readyForClicks = YES;
@@ -142,6 +149,13 @@ static NSImage *renderSquircleDockIcon(NSImage *source) {
   if (self.readyForClicks) [self triggerFocus];
 }
 
+- (void)applicationDidResignActive:(NSNotification *)notification {
+  (void)notification;
+  // Once Helm (or another app) takes foreground focus, hide this shim so macOS moves it to
+  // the back of the Cmd+Tab MRU list while keeping its Dock icon and live badge intact.
+  if (![NSApp isHidden]) [NSApp hide:nil];
+}
+
 - (NSMenu *)applicationDockMenu:(NSApplication *)sender {
   (void)sender;
   NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
@@ -197,7 +211,7 @@ int main(int argc, const char *argv[]) {
       } else if (strcmp(argv[i], "--badge") == 0 && i + 1 < argc) {
         delegate.initialBadge = [NSString stringWithUTF8String:argv[++i]];
       } else if (strcmp(argv[i], "--popped-out") == 0 && i + 1 < argc) {
-        delegate.poppedOut = strcmp(argv[++i], "1") == 0;
+        delegate.poppedOut = strcmp(argv[i], "1") == 0;
       }
     }
 

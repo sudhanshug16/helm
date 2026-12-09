@@ -300,20 +300,60 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(html).toContain("Dock back into Helm");
   });
 
-  test("Electron preload, dock manager, native macOS shim, browser manager, and main wire Badging API, bottom Dock icons, pop-outs, and Helm Dock badge", () => {
+  test("returnFromDockApp drops from a Dock-pinned Web App back to lastNonDockView (or first non-dock sidebar item)", () => {
+    const pinnedSlack: WebApp = { ...slackApp, showInDock: true };
+    renderState({
+      mode: "live",
+      sidebarOrder: [],
+      webApps: [pinnedSlack, adminApp],
+      roles: [orchestrator],
+      defaultRoleId: orchestrator.id,
+      threads: [],
+    });
+
+    // Visit Inbox, then switch to Dock-pinned Slack -> returnFromDockApp returns to Inbox.
+    useHelmStore.getState().navigate("inbox");
+    useHelmStore.getState().openWebApp("app_slack");
+    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack" });
+    useHelmStore.getState().returnFromDockApp();
+    expect(useHelmStore.getState().section).toBe("inbox");
+
+    // Visit non-dock Web App (Admin), then switch to Slack -> returns to Admin.
+    useHelmStore.getState().openWebApp("app_admin");
+    useHelmStore.getState().openWebApp("app_slack");
+    useHelmStore.getState().returnFromDockApp();
+    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
+
+    // No-op when viewing a non-dock Web App.
+    useHelmStore.getState().returnFromDockApp();
+    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
+
+    // Fallback when lastNonDockView is absent: picks first non-dock sidebar item (Admin).
+    renderState({ section: "app", activeAppId: "app_slack", lastNonDockView: undefined });
+    useHelmStore.getState().returnFromDockApp();
+    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
+  });
+
+  test("Electron preload, dock manager, native macOS shim, browser manager, and main wire Badging API, advertised app icons, bottom Dock icons, and Cmd+Tab loop prevention", () => {
     const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
     expect(preload).toContain("setAppBadge");
     expect(preload).toContain("clearAppBadge");
+    expect(preload).toContain("apple-touch-icon");
+    expect(preload).toContain("IPC.tabIcon");
 
     const dock = readFileSync(join(import.meta.dir, "..", "..", "electron/dock-manager.ts"), "utf8");
     expect(dock).toContain("helm-dock-shim");
     expect(dock).toContain("setAppDetails");
     expect(dock).toContain("setOverlayIcon");
+    expect(dock).toContain("setIconCandidates");
+    expect(dock).toContain("rasterizeDataUrl");
     expect(dock).not.toContain("new Tray(");
 
     const shim = readFileSync(join(import.meta.dir, "..", "..", "native/dock-shim/main.m"), "utf8");
     expect(shim).toContain("setBadgeLabel");
     expect(shim).toContain("applicationDockMenu");
+    expect(shim).toContain("applicationDidResignActive");
+    expect(shim).toContain("[NSApp hide:nil]");
     expect(shim).toContain("Hide from Dock");
     expect(shim).toContain("Pop out into window");
 
@@ -321,6 +361,8 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(manager).toContain("popOutApp(");
     expect(manager).toContain("dockApp(");
     expect(manager).toContain("handleTabBadge(");
+    expect(manager).toContain("handleTabIcons(");
+    expect(manager).toContain("rasterizeIconInTab(");
     expect(manager).toContain("restoreVisibleTabFocus");
     expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
     expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
@@ -330,5 +372,6 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
     expect(main).toContain("app.setBadgeCount(");
+    expect(main).toContain("EVENTS.appReturnMain");
   });
 });

@@ -149,6 +149,118 @@ const PAGE_BRIDGE_SCRIPT = `(function() {
     } catch (e) {}
   }
 
+  // Discover the app's advertised high-resolution app icons (Web App Manifest icons + apple-touch-icon)
+  // and live favicons, forwarding ordered absolute URLs to Helm's DockManager.
+  var lastIconSig = "";
+  var iconTimer = null;
+  function parseIconSize(sizes) {
+    if (!sizes) return 0;
+    var best = 0;
+    var parts = String(sizes).toLowerCase().split(/\\s+/);
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === "any") return 512;
+      var m = parts[i].match(/^(\\d+)x(\\d+)$/);
+      if (m) best = Math.max(best, Number(m[1]) || 0, Number(m[2]) || 0);
+    }
+    return best;
+  }
+  function absUrl(href, base) {
+    try { return new URL(href, base || window.location.href).href; } catch (e) { return null; }
+  }
+  function collectAppIcons() {
+    var touch = [];
+    var favs = [];
+    var manifestHref = null;
+    var links = document.querySelectorAll ? document.querySelectorAll("link[rel]") : [];
+    for (var i = 0; i < links.length; i++) {
+      var el = links[i];
+      var rel = String(el.getAttribute("rel") || "").toLowerCase();
+      var href = el.getAttribute("href");
+      if (!href) continue;
+      var resolved = absUrl(href, window.location.href);
+      if (!resolved) continue;
+      if (rel.indexOf("manifest") !== -1 && !manifestHref) {
+        manifestHref = resolved;
+      } else if (rel.indexOf("apple-touch-icon") !== -1) {
+        touch.push({ url: resolved, size: parseIconSize(el.getAttribute("sizes")) || 180 });
+      } else if (rel.indexOf("icon") !== -1) {
+        favs.push({ url: resolved, size: parseIconSize(el.getAttribute("sizes")) });
+      }
+    }
+    touch.sort(function(a, b) { return b.size - a.size; });
+    favs.sort(function(a, b) { return b.size - a.size; });
+
+    function publish(manifestIcons) {
+      var appIcons = [];
+      var seen = {};
+      function pushUnique(list, url) {
+        if (!url || seen[url]) return;
+        seen[url] = true;
+        list.push(url);
+      }
+      for (var j = 0; j < manifestIcons.length; j++) pushUnique(appIcons, manifestIcons[j]);
+      for (var k = 0; k < touch.length; k++) pushUnique(appIcons, touch[k].url);
+      var favUrls = [];
+      var seenFav = {};
+      for (var m = 0; m < favs.length; m++) {
+        if (!seenFav[favs[m].url]) { seenFav[favs[m].url] = true; favUrls.push(favs[m].url); }
+      }
+      var sig = JSON.stringify({ appIcons: appIcons, favicons: favUrls });
+      if (sig === lastIconSig) return;
+      lastIconSig = sig;
+      window.postMessage({ __helmIcon: NONCE, payload: { appIcons: appIcons, favicons: favUrls } }, "*");
+    }
+
+    if (manifestHref && typeof fetch === "function") {
+      fetch(manifestHref, { credentials: "include" })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(manifest) {
+          var icons = [];
+          if (manifest && Array.isArray(manifest.icons)) {
+            var ranked = manifest.icons
+              .filter(function(item) { return item && typeof item.src === "string" && String(item.purpose || "").indexOf("monochrome") === -1; })
+              .map(function(item) {
+                var s = parseIconSize(item.sizes);
+                var isPng = /\\.png(\\?|$)/i.test(item.src) || String(item.type || "").indexOf("png") !== -1;
+                return { url: absUrl(item.src, manifestHref), score: s + (isPng ? 50 : 0) };
+              })
+              .filter(function(item) { return !!item.url; });
+            ranked.sort(function(a, b) { return b.score - a.score; });
+            for (var n = 0; n < ranked.length; n++) icons.push(ranked[n].url);
+          }
+          publish(icons);
+        })
+        .catch(function() { publish([]); });
+    } else {
+      publish([]);
+    }
+  }
+  function scheduleIcons() {
+    if (iconTimer) clearTimeout(iconTimer);
+    iconTimer = setTimeout(collectAppIcons, 250);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scheduleIcons, { once: true });
+  } else {
+    scheduleIcons();
+  }
+  window.addEventListener("load", scheduleIcons, { once: true });
+  if (typeof MutationObserver !== "undefined") {
+    var startObs = function() {
+      if (!document.head) return;
+      try {
+        new MutationObserver(scheduleIcons).observe(document.head, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["href", "rel", "sizes"],
+        });
+      } catch (e) {}
+    };
+    if (document.head) startObs();
+    else document.addEventListener("DOMContentLoaded", startObs, { once: true });
+  }
+
   window.addEventListener(CLICK_EVENT, function(ev) {
     var id = ev && ev.detail && ev.detail.id;
     var inst = id ? instances.get(id) : undefined;
@@ -164,12 +276,14 @@ const PAGE_BRIDGE_SCRIPT = `(function() {
 
 window.addEventListener("message", (event) => {
   if (event.source !== window) return;
-  const msg = event.data as { __helmNotif?: string; __helmBadge?: string; payload?: unknown } | null;
+  const msg = event.data as { __helmNotif?: string; __helmBadge?: string; __helmIcon?: string; payload?: unknown } | null;
   if (!msg || !msg.payload) return;
   if (msg.__helmNotif === NONCE) {
     ipcRenderer.send(IPC.tabNotification, msg.payload);
   } else if (msg.__helmBadge === NONCE) {
     ipcRenderer.send(IPC.tabBadge, msg.payload);
+  } else if (msg.__helmIcon === NONCE) {
+    ipcRenderer.send(IPC.tabIcon, msg.payload);
   }
 });
 

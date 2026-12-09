@@ -66,6 +66,7 @@ export class BrowserManager {
   private visibleId?: number;
   private tabHadFocus = false;
   private lastWinTransitionAt = 0;
+  private lastDockShimFocusAt = 0;
   private restoreFocusTimer?: ReturnType<typeof setTimeout>;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
@@ -114,6 +115,8 @@ export class BrowserManager {
       reloadApp: (appId) => this.reloadApp(appId),
       disableDock: (appId) => this.disableAppDock(appId),
       isPoppedOut: (appId) => this.popouts.has(appId),
+      fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
+      rasterizeDataUrl: (appId, dataUrl) => this.rasterizeIconInTab(appId, dataUrl),
     }, opts.appRoot);
     this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
     // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
@@ -185,6 +188,7 @@ export class BrowserManager {
 
   /** Focus a Web App in its pop-out window, or bring Helm to the foreground and switch to it. */
   focusApp(appId: string): void {
+    this.lastDockShimFocusAt = Date.now();
     const popped = this.popouts.get(appId);
     if (popped && !popped.window.isDestroyed()) {
       if (popped.window.isMinimized()) popped.window.restore();
@@ -306,6 +310,57 @@ export class BrowserManager {
   private emitPopoutChanged(): void {
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appPopoutChanged, [...this.popouts.keys()]);
+    }
+  }
+
+  /** True when the visible embedded tab belongs to a Web App that has its own OS Dock icon. */
+  isViewingDockPinnedApp(): boolean {
+    if (this.visibleId === undefined) return false;
+    const tab = this.tabs.get(this.visibleId);
+    if (!tab?.info.appId) return false;
+    const app = this.webApps.find((item) => item.id === tab.info.appId);
+    return !!app && isWebAppPinnedToDock(app);
+  }
+
+  /** True right after a per-app Dock shim brought Helm to the front (prevents `activate` from bouncing away). */
+  wasJustFocusedByDockShim(): boolean {
+    return Date.now() - this.lastDockShimFocusAt < 500;
+  }
+
+  /** Handle advertised app icon candidates (`manifest.icons`, `apple-touch-icon`, favicons) from a tab. */
+  handleTabIcons(sender: WebContents, raw: { appIcons?: unknown; favicons?: unknown }): void {
+    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const appId = tab?.info.appId;
+    if (!appId) return;
+    const toUrls = (v: unknown) => (Array.isArray(v) ? v.filter((u): u is string => typeof u === "string" && /^(https?:|data:image\/)/i.test(u)) : []);
+    this.dock.setIconCandidates(appId, { appIcons: toUrls(raw.appIcons), favicons: toUrls(raw.favicons) });
+  }
+
+  /** Rasterize an SVG/ICO/WebP `data:` image into a 256x256 PNG using the tab's Chromium `<canvas>`. */
+  private async rasterizeIconInTab(appId: string, dataUrl: string): Promise<string | undefined> {
+    const tab = [...this.tabs.values()].find((item) => item.info.appId === appId && !item.view.webContents.isDestroyed());
+    const target = tab?.view.webContents ?? (!this.win.isDestroyed() && !this.win.webContents.isDestroyed() ? this.win.webContents : undefined);
+    if (!target) return undefined;
+    try {
+      const script = `new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const c = document.createElement("canvas");
+            c.width = 256; c.height = 256;
+            const ctx = c.getContext("2d");
+            if (!ctx) return resolve(null);
+            ctx.drawImage(img, 0, 0, 256, 256);
+            resolve(c.toDataURL("image/png"));
+          } catch { resolve(null); }
+        };
+        img.onerror = () => resolve(null);
+        img.src = ${JSON.stringify(dataUrl)};
+      })`;
+      const result = await target.executeJavaScript(script, false);
+      return typeof result === "string" ? result : undefined;
+    } catch {
+      return undefined;
     }
   }
 

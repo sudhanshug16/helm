@@ -27,6 +27,10 @@ export interface DockManagerHost {
   reloadApp(appId: string): void;
   disableDock(appId: string): void;
   isPoppedOut(appId: string): boolean;
+  /** Session-aware fetch (uses browser cookies and bypasses CORS for CDN app icons). */
+  fetchUrl?(url: string, signal: AbortSignal): Promise<Response>;
+  /** Rasterize an SVG/ICO/WebP data URL into a crisp 256x256 PNG data URL inside Chromium. */
+  rasterizeDataUrl?(appId: string, dataUrl: string): Promise<string | undefined>;
 }
 
 interface MacDockEntry {
@@ -35,7 +39,8 @@ interface MacDockEntry {
   child: ChildProcessByStdio<Writable, Readable, null>;
   bundleDir: string;
   iconPath: string;
-  faviconUrl?: string;
+  iconSeq: number;
+  iconUrl?: string;
   badge: WebAppBadge;
   stdoutBuf: string;
   stopping: boolean;
@@ -47,7 +52,7 @@ interface WindowDockEntry {
   anchor?: BrowserWindow;
   popout?: BrowserWindow;
   iconPath: string;
-  faviconUrl?: string;
+  iconUrl?: string;
   baseImage?: NativeImage;
   badge: WebAppBadge;
   closing: boolean;
@@ -228,10 +233,12 @@ export function isWebAppPinnedToDock(app: Pick<WebApp, "showInDock" | "showInTra
 
 export class DockManager {
   private readonly entries = new Map<string, DockEntry>();
-  private readonly faviconCache = new Map<string, NativeImage>();
-  private readonly pendingFetches = new Set<string>();
+  private readonly imageCache = new Map<string, NativeImage>();
   private readonly badges = new Map<string, WebAppBadge>();
-  private readonly favicons = new Map<string, string>();
+  private readonly appIconCandidates = new Map<string, string[]>();
+  private readonly faviconCandidates = new Map<string, string[]>();
+  private readonly resolvedHighRes = new Set<string>();
+  private readonly fetchSeq = new Map<string, number>();
   private readonly popoutWindows = new Map<string, BrowserWindow>();
   private readonly dockDir: string;
   private readonly shimBinary?: string;
@@ -264,25 +271,32 @@ export class DockManager {
         existing.badge = badge;
         this.refreshEntry(existing);
       }
-
-      const iconUrl = this.favicons.get(appId) ?? (app.icon && /^https?:\/\//i.test(app.icon) ? app.icon : undefined);
-      const entry = this.entries.get(appId);
-      if (entry && iconUrl && iconUrl !== entry.faviconUrl) {
-        entry.faviconUrl = iconUrl;
-        void this.loadFavicon(appId, iconUrl);
-      }
+      void this.resolveIconForApp(appId);
     }
   }
 
-  /** Update a Web App's live favicon (from Electron's `page-favicon-updated`). */
+  /** Receive advertised high-res app icons (`manifest.icons`, `apple-touch-icon`) and live favicons from a tab. */
+  setIconCandidates(appId: string, input: { appIcons?: readonly string[]; favicons?: readonly string[] }): void {
+    if (this.disposed) return;
+    if (input.appIcons && input.appIcons.length > 0) {
+      this.appIconCandidates.set(appId, [...input.appIcons]);
+      this.resolvedHighRes.delete(appId);
+    }
+    if (input.favicons && input.favicons.length > 0) {
+      this.faviconCandidates.set(appId, [...input.favicons]);
+    }
+    if (this.entries.has(appId)) void this.resolveIconForApp(appId);
+  }
+
+  /** Update a Web App's live favicon (from Electron's `page-favicon-updated`). Used when no advertised app icon exists. */
   setFavicon(appId: string, favIconUrl: string | undefined): void {
-    if (this.disposed || !favIconUrl || !/^https?:\/\//i.test(favIconUrl)) return;
-    if (this.favicons.get(appId) === favIconUrl) return;
-    this.favicons.set(appId, favIconUrl);
-    const entry = this.entries.get(appId);
-    if (!entry) return;
-    entry.faviconUrl = favIconUrl;
-    void this.loadFavicon(appId, favIconUrl);
+    if (this.disposed || !favIconUrl || !/^(https?:|data:image\/)/i.test(favIconUrl)) return;
+    const prev = this.faviconCandidates.get(appId) ?? [];
+    if (prev[0] === favIconUrl) return;
+    this.faviconCandidates.set(appId, [favIconUrl, ...prev.filter((u) => u !== favIconUrl)].slice(0, 6));
+    if (this.entries.has(appId) && !this.resolvedHighRes.has(appId)) {
+      void this.resolveIconForApp(appId);
+    }
   }
 
   /** Update a Web App's live unread count / dot badge in the OS Dock / Taskbar. */
@@ -390,6 +404,7 @@ export class DockManager {
       child,
       bundleDir,
       iconPath,
+      iconSeq: 0,
       badge,
       stdoutBuf: "",
       stopping: false,
@@ -567,51 +582,126 @@ export class DockManager {
     }
   }
 
-  private async loadFavicon(appId: string, url: string): Promise<void> {
-    const apply = (img: NativeImage) => {
-      if (this.disposed) return;
-      for (const [id, entry] of this.entries) {
-        if (entry.faviconUrl !== url && id !== appId) continue;
-        if (entry.faviconUrl !== url) continue;
-        try {
-          writeFileSync(entry.iconPath, img.resize({ width: 128, height: 128, quality: "best" }).toPNG());
-        } catch { /* ignore */ }
-        if (entry.kind === "mac") {
-          this.sendMacCommand(entry, { icon: entry.iconPath });
-        } else {
-          entry.baseImage = img;
-          const target = entry.popout && !entry.popout.isDestroyed() ? entry.popout : entry.anchor;
-          if (target && !target.isDestroyed()) {
-            try { target.setIcon(img); } catch { /* ignore */ }
-            this.applyBadgeToWindow(target, entry.app.name, img, entry.badge);
-          }
-        }
+  private async resolveIconForApp(appId: string): Promise<void> {
+    const entry = this.entries.get(appId);
+    if (!entry || this.disposed) return;
+
+    const customUrl = entry.app.icon && /^https?:\/\//i.test(entry.app.icon) ? [entry.app.icon] : [];
+    const appIcons = this.appIconCandidates.get(appId) ?? [];
+    const favicons = this.faviconCandidates.get(appId) ?? [];
+    const ordered: Array<{ url: string; highRes: boolean }> = [];
+    const seen = new Set<string>();
+    const add = (urls: readonly string[], highRes: boolean) => {
+      for (const u of urls) {
+        if (!u || seen.has(u)) continue;
+        seen.add(u);
+        ordered.push({ url: u, highRes });
       }
     };
+    add(customUrl, true);
+    add(appIcons, true);
+    if (!this.resolvedHighRes.has(appId)) add(favicons, false);
+    if (ordered.length === 0) return;
 
-    const cached = this.faviconCache.get(url);
-    if (cached) { apply(cached); return; }
-    if (this.pendingFetches.has(url)) return;
-    this.pendingFetches.add(url);
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
+    // Skip work if we already applied the top candidate.
+    if (entry.iconUrl && entry.iconUrl === ordered[0]!.url) return;
+
+    const seq = (this.fetchSeq.get(appId) ?? 0) + 1;
+    this.fetchSeq.set(appId, seq);
+
+    for (const candidate of ordered) {
+      if (this.disposed || this.fetchSeq.get(appId) !== seq) return;
+      const img = await this.fetchAndDecodeIcon(appId, candidate.url);
+      if (!img || img.isEmpty()) continue;
+      if (this.disposed || this.fetchSeq.get(appId) !== seq) return;
+      const current = this.entries.get(appId);
+      if (!current) return;
+      current.iconUrl = candidate.url;
+      if (candidate.highRes) this.resolvedHighRes.add(appId);
+      this.applyResolvedImage(current, img);
+      return;
+    }
+  }
+
+  private applyResolvedImage(entry: DockEntry, img: NativeImage): void {
+    const png = img.resize({ width: 256, height: 256, quality: "best" }).toPNG();
+    if (entry.kind === "mac") {
+      entry.iconSeq++;
+      const nextPath = join(entry.bundleDir, "Contents", "Resources", `icon-${entry.iconSeq}.png`);
+      const prevPath = entry.iconPath;
       try {
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) return;
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.byteLength === 0 || buf.byteLength > 256 * 1024) return;
-        const img = nativeImage.createFromBuffer(buf);
-        if (img.isEmpty()) return;
-        this.faviconCache.set(url, img);
-        apply(img);
-      } finally {
-        clearTimeout(timer);
+        writeFileSync(nextPath, png);
+        entry.iconPath = nextPath;
+        this.sendMacCommand(entry, { icon: nextPath });
+        if (prevPath !== nextPath && prevPath.includes("icon-")) {
+          try { rmSync(prevPath, { force: true }); } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
+    } else {
+      try { writeFileSync(entry.iconPath, png); } catch { /* ignore */ }
+      entry.baseImage = img;
+      const target = entry.popout && !entry.popout.isDestroyed() ? entry.popout : entry.anchor;
+      if (target && !target.isDestroyed()) {
+        try { target.setIcon(img); } catch { /* ignore */ }
+        this.applyBadgeToWindow(target, entry.app.name, img, entry.badge);
       }
+    }
+  }
+
+  private async fetchAndDecodeIcon(appId: string, url: string): Promise<NativeImage | undefined> {
+    const cached = this.imageCache.get(url);
+    if (cached && !cached.isEmpty()) return cached;
+
+    try {
+      let buf: Buffer;
+      let mime = "";
+      if (url.startsWith("data:image/")) {
+        const comma = url.indexOf(",");
+        if (comma < 0) return undefined;
+        const meta = url.slice(5, comma);
+        mime = meta.split(";")[0] || "image/png";
+        const body = url.slice(comma + 1);
+        buf = meta.includes(";base64") ? Buffer.from(body, "base64") : Buffer.from(decodeURIComponent(body), "utf8");
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        try {
+          const res = this.host.fetchUrl
+            ? await this.host.fetchUrl(url, controller.signal)
+            : await fetch(url, { signal: controller.signal });
+          if (!res.ok) return undefined;
+          mime = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+          buf = Buffer.from(await res.arrayBuffer());
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (buf.byteLength === 0 || buf.byteLength > 1024 * 1024) return undefined;
+
+      // PNG / JPEG decode natively in Electron without needing Chromium rasterization.
+      let img = nativeImage.createFromBuffer(buf);
+
+      // SVG / ICO / WebP return empty from nativeImage.createFromBuffer on macOS: rasterize via Chromium <canvas>.
+      if (img.isEmpty() && this.host.rasterizeDataUrl) {
+        if (!mime) {
+          if (/\.svg(\?|$)/i.test(url)) mime = "image/svg+xml";
+          else if (/\.ico(\?|$)/i.test(url)) mime = "image/x-icon";
+          else if (/\.webp(\?|$)/i.test(url)) mime = "image/webp";
+          else mime = "image/png";
+        }
+        const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
+        const pngDataUrl = await this.host.rasterizeDataUrl(appId, dataUrl);
+        if (pngDataUrl?.startsWith("data:image/png;base64,")) {
+          img = nativeImage.createFromBuffer(Buffer.from(pngDataUrl.slice("data:image/png;base64,".length), "base64"));
+        }
+      }
+
+      if (img.isEmpty()) return undefined;
+      this.imageCache.set(url, img);
+      return img;
     } catch {
-      /* keep monogram fallback */
-    } finally {
-      this.pendingFetches.delete(url);
+      return undefined;
     }
   }
 
