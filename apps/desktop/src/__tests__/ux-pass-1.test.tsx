@@ -118,14 +118,16 @@ describe("browser chrome polish", () => {
     expect(renderToStaticMarkup(<LoadingStrip loading={false} />)).toBe("");
   });
 
-  test("Web App mode: domain pill copies the URL and an external-link button sits beside Inspect", () => {
+  test("Web App mode: frameless viewport with right-edge Ask Agent trigger and no top bar", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp], nativeBrowser: fakeNative,
       browserTabs: [tab({ tabId: 8, url: "https://noscrubsgroup.slack.com/client", appId: "app_slack", loading: false })],
     });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toMatch(/<button[^>]*aria-label="Copy URL"[^>]*>.*noscrubsgroup\.slack\.com/);
-    expect(html.indexOf('aria-label="Inspect (DevTools)"')).toBeLessThan(html.indexOf('aria-label="Open in external browser"'));
+    expect(html).toContain('data-webapp-frameless="app_slack"');
+    expect(html).toContain("data-ask-agent-edge");
+    expect(html).toContain('aria-label="Ask Agent"');
+    expect(html).not.toContain("<header");
     expect(html).not.toContain("data-loading-strip");
     expect(html).not.toContain("data-tab-status");
   });

@@ -15,7 +15,15 @@ export function WebAppModal() {
   return <WebAppForm key={editing?.id ?? "new"} appId={editing?.id} initial={editing} close={() => openWebAppModal(undefined)} />;
 }
 
-function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { name: string; url: string; icon?: string }; close: () => void }) {
+function parsePatternLines(raw: string): { patterns: string[]; error?: string } {
+  const patterns = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const pattern of patterns) {
+    try { new RegExp(pattern, "i"); } catch { return { patterns: [], error: `Invalid regex: ${pattern}` }; }
+  }
+  return { patterns };
+}
+
+function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { name: string; url: string; icon?: string; urlPatterns?: string[] }; close: () => void }) {
   const { upsertWebApp, deleteWebApp, openWebApp, notify } = useHelmStore(useShallow((state) => ({
     upsertWebApp: state.upsertWebApp, deleteWebApp: state.deleteWebApp, openWebApp: state.openWebApp, notify: state.notify,
   })));
@@ -23,16 +31,25 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
   const [url, setUrl] = useState(initial?.url ?? "");
   const [icon, setIcon] = useState(initial?.icon ?? "");
   const [showCustomIcon, setShowCustomIcon] = useState(!!initial?.icon);
+  const [patternsText, setPatternsText] = useState((initial?.urlPatterns ?? []).join("\n"));
+  const [showPatterns, setShowPatterns] = useState(!!initial?.urlPatterns?.length);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const action = useAction();
   const normalized = normalizeWebAppUrl(url);
   const invalid = !!url.trim() && !normalized;
+  const parsedPatterns = parsePatternLines(patternsText);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!name.trim() || !normalized) return;
+    if (!name.trim() || !normalized || parsedPatterns.error) return;
     void action.run(async () => {
-      const app = await upsertWebApp({ ...(appId && { id: appId }), name: name.trim(), url: normalized, icon: icon.trim() || null });
+      const app = await upsertWebApp({
+        ...(appId && { id: appId }),
+        name: name.trim(),
+        url: normalized,
+        icon: icon.trim() || null,
+        urlPatterns: parsedPatterns.patterns.length ? parsedPatterns.patterns : null,
+      });
       notify(`${app.name} ${appId ? "updated" : "added"}`);
       close();
       if (!appId) openWebApp(app.id);
@@ -59,6 +76,21 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
         {invalid ? <span className="text-2xs font-normal text-bad">Enter an http or https address.</span>
           : normalized && normalized.replace(/\/$/, "") !== url.trim().replace(/\/$/, "") && <span className="text-2xs font-normal text-fg-3">Opens {normalized}</span>}
       </label>
+      {showPatterns ? (
+        <label className="label"><span>Link patterns <span className="font-normal text-fg-3">· optional regex, one per line</span></span>
+          <textarea rows={3} spellCheck={false} aria-label="Link patterns"
+            className={cx("field min-h-[72px] py-2 font-mono text-xs", parsedPatterns.error && "border-bad")}
+            placeholder={"^https://admin\\.noscrubs\\.com/\n^slack://"}
+            value={patternsText} onChange={(event) => setPatternsText(event.target.value)} />
+          {parsedPatterns.error
+            ? <span className="text-2xs font-normal text-bad">{parsedPatterns.error}</span>
+            : <span className="text-2xs font-normal text-fg-3">Links on this app’s domain already switch here automatically. Add regex patterns to catch other URLs or schemes.</span>}
+        </label>
+      ) : (
+        <button type="button" className="self-start text-xs text-fg-3 hover:text-fg-2" onClick={() => setShowPatterns(true)}>
+          + Link patterns (auto-open matching links in this app)
+        </button>
+      )}
       {showCustomIcon ? (
         <label className="label"><span>Custom icon <span className="font-normal text-fg-3">· optional emoji or image URL (uses site favicon if blank)</span></span>
           <input className="field" maxLength={300} placeholder="💬 or https://…" value={icon} onChange={(event) => setIcon(event.target.value)} />
@@ -78,7 +110,7 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
           : <button type="button" className="btn btn-ghost hover:text-bad" onClick={() => setConfirmDelete(true)}><Trash2 size={13} /> Remove</button>)}
         <span className="flex-1" />
         <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy || !name.trim() || !normalized}>{appId ? "Save" : "Add web app"}</button>
+        <button className="btn btn-primary" disabled={action.busy || !name.trim() || !normalized || !!parsedPatterns.error}>{appId ? "Save" : "Add web app"}</button>
       </div>
     </form>
   </Modal>;

@@ -104,9 +104,10 @@ describe("browser helpers", () => {
   test("input mapping: modifier bitmask, shell shortcuts pass through, pointer → viewport", () => {
     expect(modifierMask({ altKey: true, ctrlKey: true, metaKey: true, shiftKey: true })).toBe(15);
     expect(modifierMask({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: true })).toBe(12);
-    for (const key of ["k", "j", ",", "1"]) expect(isShellShortcut({ key, metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
+    for (const key of ["p", "j", ",", "1"]) expect(isShellShortcut({ key, metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
+    expect(isShellShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false })).toBe(false);
     expect(isShellShortcut({ key: "a", metaKey: true, ctrlKey: false, altKey: false })).toBe(false);
-    expect(isShellShortcut({ key: "k", metaKey: false, ctrlKey: false, altKey: false })).toBe(false);
+    expect(isShellShortcut({ key: "p", metaKey: false, ctrlKey: false, altKey: false })).toBe(false);
     const rect = { left: 100, top: 50, width: 640, height: 400 };
     expect(toViewport(420, 250, rect, { width: 1280, height: 800 })).toEqual({ x: 640, y: 400 });
     expect(toViewport(0, 0, rect, { width: 1280, height: 800 })).toEqual({ x: 0, y: 0 });
@@ -265,17 +266,20 @@ describe("sidebar layout", () => {
     expect(sidebarAgents([temp, builder, orchestrator], orchestrator.id).map((role) => role.id)).toEqual([orchestrator.id, builder.id, temp.id]);
   });
 
-  test("Apps section shows apps with an open-tab dot, or a one-line add action when empty", () => {
+  test("Apps section shows apps (blue dot only when an agent is active), or a one-line add action when empty", () => {
     live();
     expect(renderToStaticMarkup(<AppsNav />)).toContain("Add web app (Slack, Admin, Gmail…)");
     const slack = app({ id: "app_slack" });
     live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack" })], section: "app", activeAppId: "app_slack" });
-    const html = renderToStaticMarkup(<AppsNav />);
-    expect(html).toContain(">Slack<");
-    expect(html).toContain('aria-current="page"');
-    expect(html).toContain('aria-label="Open in the pod browser"');
-    expect(html).toContain('aria-label="Edit Slack"');
-    expect(html).not.toContain("Add web app (Slack");
+    const idleHtml = renderToStaticMarkup(<AppsNav />);
+    expect(idleHtml).toContain(">Slack<");
+    expect(idleHtml).toContain('aria-current="page"');
+    expect(idleHtml).not.toContain("bg-ok");
+    expect(idleHtml).toContain('aria-label="New tab in Slack"');
+    expect(idleHtml).not.toContain("Add web app (Slack");
+
+    live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack", agentActive: true })], section: "app", activeAppId: "app_slack" });
+    expect(renderToStaticMarkup(<AppsNav />)).toContain('aria-label="An agent is using this app"');
   });
 });
 
@@ -319,7 +323,7 @@ describe("BrowserView", () => {
     expect(html).toContain('aria-label="Open URL"');
   });
 
-  test("Web App chrome: app header with domain pill and edit, no tab strip; the drawer docks when open", () => {
+  test("Web App mode is frameless (no top bar); the drawer docks when open", () => {
     const slack = app({ id: "app_slack" });
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slack], roles: [orchestrator], defaultRoleId: orchestrator.id,
@@ -327,9 +331,9 @@ describe("BrowserView", () => {
       agentDrawerOpen: true,
     });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain(">Slack</h1>");
-    expect(html).toContain("app.slack.com");
-    expect(html).toContain('aria-label="Edit web app"');
+    expect(html).toContain('data-webapp-frameless="app_slack"');
+    expect(html).not.toContain(">Slack</h1>");
+    expect(html).not.toContain('aria-label="Edit web app"');
     expect(html).not.toContain('role="tablist"');
     expect(html).toContain("Agent is controlling this tab");
     expect(html).toContain('aria-label="Agent drawer"');

@@ -18,13 +18,18 @@ export const IPC = {
   browserNavigate: "helm:browser:navigate",
   browserBounds: "helm:browser:bounds",
   browserDevTools: "helm:browser:devtools",
+  browserSetApps: "helm:browser:set-apps",
   browserConnect: "helm:browser:connect",
   browserDisconnect: "helm:browser:disconnect",
+  tabNotification: "helm:tab:notification",
 } as const;
 
 /** Main → renderer events. */
 export const EVENTS = {
   tabsChanged: "helm-browser-tabs-changed",
+  appRoute: "helm-browser-app-route",
+  notification: "helm-browser-notification",
+  tabNotificationClick: "helm-tab-notification-click",
   updateProgress: "helm-client-update-progress",
   shortcut: "helm-shell-shortcut",
 } as const;

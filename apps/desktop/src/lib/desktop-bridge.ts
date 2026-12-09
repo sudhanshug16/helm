@@ -1,4 +1,5 @@
-import type { PodBrowserTab } from "@helm/protocol";
+import type { PodBrowserTab, WebApp } from "@helm/protocol";
+import type { DesktopWebNotification } from "./web-app-routing";
 
 /**
  * The typed API Helm Desktop's Electron preload exposes as `window.helmDesktop`
@@ -26,11 +27,12 @@ export interface DesktopUpdateProgress {
 
 export interface DesktopApplyUpdateInput { version: string; assetUrl: string; sha256SumsUrl: string; assetName: string }
 
-export interface DesktopTabOpenInput { url?: string; appId?: string; pinned?: boolean; activate?: boolean }
+export interface DesktopTabOpenInput { url?: string; appId?: string; homeUrl?: string; newTab?: boolean; pinned?: boolean; activate?: boolean }
 export interface DesktopTabUpdateInput { tabId: number; pinned?: boolean; active?: boolean; paused?: boolean }
 export interface DesktopTabNavigateInput { tabId: number; url?: string; action?: "back" | "forward" | "reload" }
 /** Window-relative CSS px rect for the native tab view; `visible: false` hides every tab view. */
 export interface DesktopTabBounds { tabId?: number; x: number; y: number; width: number; height: number; visible: boolean }
+export interface DesktopAppRouteEvent { appId: string; tabId?: number }
 
 export type DesktopBridgeStatus = {
   state: "idle" | "connecting" | "connected" | "auth_failed" | "disconnected";
@@ -48,10 +50,16 @@ export interface DesktopBrowserApi {
   navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;
   setBounds(bounds: DesktopTabBounds): void;
   openDevTools(tabId: number): Promise<void>;
+  /** Sync the user's configured Web Apps so link clicks & deep links can switch directly to matching apps. */
+  setWebApps?(apps: readonly WebApp[]): void;
   /** Hand every native tab to the pod's agents (`/ws/chrome-ext`). Without a token, a loopback pod uses its owner token. */
   connectPodBridge(input: { origin: string; token?: string }): Promise<DesktopBridgeStatus>;
   disconnectPodBridge(): Promise<void>;
   onTabsChanged(listener: (tabs: PodBrowserTab[]) => void): () => void;
+  /** Emitted when a clicked link, deep link, or OS notification switches to a Web App tab. */
+  onAppRoute?(listener: (route: DesktopAppRouteEvent) => void): () => void;
+  /** Emitted when an embedded Web App fires a notification parsed by Helm. */
+  onNotification?(listener: (notification: DesktopWebNotification) => void): () => void;
 }
 
 export interface HelmDesktopBridge {

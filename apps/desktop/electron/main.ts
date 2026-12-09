@@ -185,6 +185,12 @@ function registerIpc(): void {
   ipcMain.on(IPC.browserBounds, (event, bounds) => {
     if (fromShell(event) && bounds && typeof bounds === "object") browserManager?.setBounds(bounds);
   });
+  ipcMain.on(IPC.browserSetApps, (event, apps) => {
+    if (fromShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);
+  });
+  ipcMain.on(IPC.tabNotification, (event, payload) => {
+    if (payload && typeof payload === "object") browserManager?.handleTabNotification(event.sender, payload);
+  });
 }
 
 let quitting = false;
@@ -210,6 +216,17 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus();
   });
 
+  app.on("open-url", (event, url) => {
+    if (!/^slack:\/\//i.test(url)) return;
+    event.preventDefault();
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    browserManager?.routeUrl(url, { background: false });
+  });
+
   // macOS: clicking the Dock icon brings the hidden window back with its tabs and helmd intact.
   app.on("activate", () => {
     mainWindow?.show();
@@ -230,7 +247,11 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     mainWindow = createWindow();
     rewriteShellOrigin(mainWindow);
-    browserManager = new BrowserManager(mainWindow, { version: app.getVersion(), loopbackToken: () => readOwnerToken() });
+    browserManager = new BrowserManager(mainWindow, {
+      version: app.getVersion(),
+      loopbackToken: () => readOwnerToken(),
+      tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
+    });
     const win = mainWindow;
     win.on("close", (event) => {
       // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.

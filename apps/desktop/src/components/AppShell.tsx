@@ -12,12 +12,12 @@ import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
-import { currentTab, focusAddressBar } from "../lib/browser";
-import { errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
+import { currentTab, focusAddressBar, sortWebApps } from "../lib/browser";
+import { defaultRoleOf, errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
-import { AgentsNav, AppsNav } from "./SidebarNav";
+import { AgentsNav, AppsNav, sidebarAgents } from "./SidebarNav";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
@@ -159,15 +159,47 @@ async function copyUrl(url: string) {
 }
 
 /**
- * Chrome-style tab shortcuts (also replayed from a focused native page): ⌘T new tab, ⌘W close the Browser tab
- * (else hide the window on macOS), ⌘L address bar / copy the Web App URL, ⌘R reload, ⌘[ / ⌘] back / forward.
- * Returns true when the key was handled.
+ * Hierarchical ⌘1…⌘9 sidebar navigation:
+ * ⌘1 Browser, ⌘2 Board, ⌘3 Inbox, then Web Apps in sidebar order, then Agents in sidebar order.
+ * Returns true when a matching target was activated.
+ */
+export function handleSectionNumberShortcut(key: string, state: HelmState): boolean {
+  if (state.mode !== "live" || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return false;
+  const index = Number(key) - 1;
+  if (!Number.isInteger(index) || index < 0 || index > 8) return false;
+  if (index < sections.length) {
+    state.navigate(sections[index]!.id);
+    return true;
+  }
+  const apps = sortWebApps(state.webApps);
+  const appIndex = index - sections.length;
+  if (appIndex < apps.length) {
+    state.openWebApp(apps[appIndex]!.id);
+    return true;
+  }
+  const agents = sidebarAgents(state.roles, defaultRoleOf(state)?.id);
+  const agentIndex = appIndex - apps.length;
+  if (agentIndex < agents.length) {
+    state.openAgent(agents[agentIndex]!.id);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Chrome-style tab shortcuts (also replayed from a focused native page): ⌘T new tab (or new sub-tab in a Web App),
+ * ⌘W close Browser tab or Web App sub-tab (else hide window on macOS), ⌘L address bar / copy Web App URL,
+ * ⌘R reload, ⌘[ / ⌘] back / forward. Returns true when the key was handled.
  */
 export function handleBrowserShortcut(key: string, state: HelmState, shift = false): boolean {
   if (state.mode !== "live" || document.querySelector("dialog[open]") || state.overlayModalCount > 0) return false;
   const tab = currentTab(state);
   const fail = (error: unknown) => state.notify(errorText(error));
   if (key === "t" && !shift) {
+    if (state.section === "app" && state.activeAppId) {
+      void state.newWebAppTab(state.activeAppId).catch(fail);
+      return true;
+    }
     void state.openBrowserTab({ activate: true }).then((opened) => {
       useHelmStore.getState().openBrowser(opened.tabId);
       requestAnimationFrame(() => focusAddressBar());
@@ -178,6 +210,13 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     if (state.section === "browser" && tab && !tab.appId) {
       void state.closeBrowserTab(tab.tabId).catch(fail);
       return true;
+    }
+    if (state.section === "app" && state.activeAppId && tab) {
+      const appTabs = state.browserTabs.filter((item) => item.appId === state.activeAppId);
+      if (appTabs.length > 1) {
+        void state.closeBrowserTab(tab.tabId).catch(fail);
+        return true;
+      }
     }
     if (platform === "mac") {
       void getDesktopBridge()?.window.close().catch(fail);
@@ -244,7 +283,7 @@ export function AppShell() {
     const keydown = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const key = event.key.toLowerCase();
-      if (key === "k") {
+      if (key === "p" && !event.shiftKey) {
         event.preventDefault();
         if (useHelmStore.getState().mode === "live") setPalette((value) => !value);
         return;
@@ -266,17 +305,15 @@ export function AppShell() {
         event.preventDefault();
         return;
       }
-      const index = Number(key) - 1;
-      if (index >= 0 && index < sections.length && !document.querySelector("dialog[open]")) {
+      if (handleSectionNumberShortcut(key, useHelmStore.getState())) {
         event.preventDefault();
-        useHelmStore.getState().navigate(sections[index]!.id);
       }
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
   }, []);
   useEffect(() => {
-    // ⌘K / ⌘J / ⌘1… pressed while a native browser tab had focus: replay them to the shell's handlers.
+    // ⌘P / ⌘J / ⌘1… pressed while a native browser tab had focus: replay them to the shell's handlers.
     return getDesktopBridge()?.onShortcut((shortcut) => {
       window.dispatchEvent(new KeyboardEvent("keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
@@ -314,7 +351,7 @@ export function AppShell() {
       <div className="px-2.5 pt-1 pb-3">
         <button type="button" onClick={() => setPalette(true)}
           className="flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-field px-2.5 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
-          <Search size={14} /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>K</Kbd>
+          <Search size={14} /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
         </button>
       </div>
       <nav aria-label="Workspace" className="flex flex-col gap-px px-2.5">

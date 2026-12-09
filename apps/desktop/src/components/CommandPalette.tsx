@@ -179,7 +179,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
     <footer className="flex h-10 items-center gap-4 border-t border-line px-4 text-2xs text-fg-3">
       <span className="flex items-center gap-1.5"><Kbd>↑</Kbd><Kbd>↓</Kbd> navigate</span>
       <span className="flex items-center gap-1.5"><Kbd>↵</Kbd> open</span>
-      <span className="ml-auto flex items-center gap-1.5">Helm<Kbd>{modKey}</Kbd><Kbd>K</Kbd></span>
+      <span className="ml-auto flex items-center gap-1.5">Helm<Kbd>{modKey}</Kbd><Kbd>P</Kbd></span>
     </footer>
   </dialog>, document.body);
 }

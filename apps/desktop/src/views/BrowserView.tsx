@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Check, ExternalLink, Globe, Hand, Pencil, Pin, PinOff, Play, Plus, RotateCw, Sparkles, SquareTerminal, X,
+  ArrowLeft, ArrowRight, Bot, ExternalLink, Globe, Hand, Pin, PinOff, Play, Plus, RotateCw, Sparkles, SquareTerminal, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -75,12 +75,27 @@ function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
     <ExternalLink size={13} /></ChromeButton>;
 }
 
-/** Thin indeterminate strip along a header's bottom edge while the page loads (nothing — and no animation — otherwise). */
-export function LoadingStrip({ loading }: { loading?: boolean }) {
+/** Thin indeterminate strip along a header's bottom edge (or top edge in frameless Web Apps) while loading. */
+export function LoadingStrip({ loading, position = "bottom" }: { loading?: boolean; position?: "top" | "bottom" }) {
   if (!loading) return null;
   return <div role="progressbar" aria-label="Loading page" data-loading-strip
-    className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden">
+    className={cx("pointer-events-none absolute inset-x-0 z-10 h-[2px] overflow-hidden", position === "top" ? "top-0" : "bottom-0")}>
     <div className="absolute inset-y-0 left-0 w-[35%] animate-indeterminate bg-info" />
+  </div>;
+}
+
+/**
+ * Floating-style Ask Agent trigger tucked along the right edge of frameless Web Apps.
+ * Laid out beside `<NativeBrowserViewport>` (not over it) so native `WebContentsView` never paints on top.
+ */
+export function AskAgentEdgeButton() {
+  const toggle = useHelmStore((state) => state.toggleAgentDrawer);
+  return <div className="flex w-9 shrink-0 items-center justify-center border-l border-line bg-rail/80" data-ask-agent-edge>
+    <button type="button" onClick={() => toggle(true)} aria-label="Ask Agent" title={`Ask Agent (${modKey}J)`}
+      className="flex flex-col items-center gap-1.5 rounded-full border border-line-2 bg-raised px-1.5 py-2.5 text-fg-2 shadow-card transition-colors hover:border-[color-mix(in_srgb,var(--c-fg)_22%,transparent)] hover:text-fg">
+      <Sparkles size={13} className="shrink-0" />
+      <span className="text-[10px] font-medium tracking-wide [writing-mode:vertical-rl]">Ask</span>
+    </button>
   </div>;
 }
 
@@ -146,14 +161,16 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
   return <div ref={ref} data-native-tab={tabId} className="min-h-0 min-w-0 flex-1 bg-canvas" />;
 }
 
-/** Main stage + optional docked Agent Drawer. */
-function Stage({ tab, empty }: { tab?: PodBrowserTab; empty: ReactNode }) {
+/** Main stage + optional docked Agent Drawer (and subtle right-edge Ask Agent trigger in frameless Web Apps). */
+function Stage({ tab, empty, frameless = false }: { tab?: PodBrowserTab; empty: ReactNode; frameless?: boolean }) {
   const { drawerOpen, native } = useHelmStore(useShallow((state) => ({ drawerOpen: state.agentDrawerOpen, native: !!state.nativeBrowser })));
   const view = tab && (native
     ? <><TabStatusBanner tab={tab} /><NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /></>
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
-  return <div className="flex min-h-0 flex-1">
+  return <div className="relative flex min-h-0 flex-1">
+    {frameless && <LoadingStrip loading={tab?.loading} position="top" />}
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">{view ?? empty}</div>
+    {frameless && !drawerOpen && <AskAgentEdgeButton />}
     {drawerOpen && <AgentDrawer contextTabId={tab?.tabId} />}
   </div>;
 }
@@ -291,21 +308,16 @@ function BrowserMode() {
 }
 
 function WebAppMode() {
-  const { app, tab, session, openBrowserTab, openWebAppModal, notify } = useHelmStore(useShallow((state) => {
+  const { app, tab, session, openBrowserTab, openWebAppModal } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
+    const tab = app ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: app.id, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
-      app, tab: app ? state.browserTabs.find((item) => item.appId === app.id) : undefined, session: state.session,
-      openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal, notify: state.notify,
+      app, tab, session: state.session,
+      openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
     };
   }));
   const [error, setError] = useState<string>();
-  const [copied, setCopied] = useState(false);
   const appId = app?.id;
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(timer);
-  }, [copied]);
   // Open (or focus) the app's persistent pod tab, so leaving and coming back keeps you signed in.
   useEffect(() => {
     if (!appId) return;
@@ -321,28 +333,8 @@ function WebAppMode() {
     </EmptyState>
   </div>;
 
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <header data-drag-region className="relative flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-4">
-      <WebAppIcon app={app} favIconUrl={tab?.favIconUrl} size={18} />
-      <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{app.name}</h1>
-      <NavButtons tab={tab} />
-      <button type="button" className="pill min-w-0 max-w-[280px] font-mono text-2xs transition-colors hover:border-line-2 hover:text-fg"
-        title={`${tab?.url || app.url}\nClick to copy URL`} aria-label="Copy URL"
-        onClick={() => {
-          const url = tab?.url || app.url;
-          void navigator.clipboard.writeText(url).then(() => { setCopied(true); notify("Copied URL"); }, (reason: unknown) => notify(errorText(reason)));
-        }}>
-        {copied && <Check size={10} className="shrink-0 text-ok" />}
-        <span className="truncate">{urlHost(tab?.url || app.url)}</span></button>
-      <span data-drag-region className="flex-1" />
-      <InspectButton tab={tab} />
-      <ExternalButton tab={tab} />
-      <TakeoverButton tab={tab} />
-      <button type="button" className="icon-btn size-7" title="Edit web app" aria-label="Edit web app" onClick={() => openWebAppModal({ id: app.id })}><Pencil size={13} /></button>
-      <AskAgentButton />
-      <LoadingStrip loading={tab?.loading} />
-    </header>
-    <Stage tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
+  return <div className="flex min-h-0 flex-1 flex-col" data-webapp-frameless={app.id}>
+    <Stage frameless tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>
         : <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Opening {app.name}…</div>}
     </div>} />

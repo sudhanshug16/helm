@@ -45,9 +45,12 @@ const bridge: HelmDesktopBridge = {
     navigateTab: (input) => invoke(IPC.browserNavigate, input),
     setBounds: (bounds) => ipcRenderer.send(IPC.browserBounds, bounds),
     openDevTools: (tabId) => invoke(IPC.browserDevTools, tabId),
+    setWebApps: (apps) => ipcRenderer.send(IPC.browserSetApps, apps),
     connectPodBridge: (input) => invoke(IPC.browserConnect, input),
     disconnectPodBridge: () => invoke(IPC.browserDisconnect),
     onTabsChanged: (listener) => subscribe(EVENTS.tabsChanged, listener),
+    onAppRoute: (listener) => subscribe(EVENTS.appRoute, listener),
+    onNotification: (listener) => subscribe(EVENTS.notification, listener),
   },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
 };

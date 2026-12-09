@@ -15,15 +15,26 @@ export class WebAppsStore {
     if (!["http:", "https:"].includes(new URL(input.url).protocol)) {
       throw new Error("Web Apps require an HTTP or HTTPS URL");
     }
+    if (input.urlPatterns) {
+      for (const pattern of input.urlPatterns) {
+        try { new RegExp(pattern, "i"); } catch { throw new Error(`Invalid URL pattern regex: ${pattern}`); }
+      }
+    }
     const apps = this.listApps();
     const slug = input.name.normalize("NFKD").replace(/\p{Mark}/gu, "").toLowerCase()
       .replace(/[^a-z0-9]+/g, "-").slice(0, 64).replace(/^-|-$/g, "");
     const id = input.id ?? (slug && !apps.some((app) => app.id === slug) ? slug : `app_${ulid()}`);
     const previous = apps.find((app) => app.id === id);
+    const urlPatterns = input.urlPatterns === null
+      ? undefined
+      : input.urlPatterns !== undefined
+        ? (input.urlPatterns.length ? input.urlPatterns : undefined)
+        : previous?.urlPatterns;
     const app = WebApp.parse({
       ...input,
       id,
       icon: input.icon === null ? undefined : input.icon ?? previous?.icon,
+      urlPatterns,
       order: input.order ?? previous?.order ?? 0,
       createdAt: previous?.createdAt ?? this.core.clock().toISOString(),
     });

@@ -120,9 +120,11 @@ test("Web Apps validate, sort, persist, and converge through synced settings", (
     now = new Date("2026-12-02T00:00:00Z");
     expect(store.upsertApp({ name: "!!!", url: "http://localhost", order: 1 }).app.id).toMatch(/^app_/);
     store.upsertApp({ id: "other", name: "Other", url: "https://example.com", order: 2 });
-    const updated = store.upsertApp({ id: app.id, name: "Slack", url: "https://example.com/new", icon: null }).app;
-    expect(updated).toMatchObject({ order: 2, createdAt: app.createdAt });
+    const updated = store.upsertApp({ id: app.id, name: "Slack", url: "https://example.com/new", icon: null, urlPatterns: ["^https://ops\\.example\\.com/"] }).app;
+    expect(updated).toMatchObject({ order: 2, createdAt: app.createdAt, urlPatterns: ["^https://ops\\.example\\.com/"] });
     expect(updated.icon).toBeUndefined();
+    expect(() => store.upsertApp({ name: "BadRegex", url: "https://example.com", urlPatterns: ["[unclosed"] })).toThrow("Invalid URL pattern regex");
+    expect(store.upsertApp({ id: app.id, name: "Slack", url: "https://example.com/new", urlPatterns: null }).app.urlPatterns).toBeUndefined();
     expect(store.listApps().map(({ name }) => name)).toEqual(["!!!", "Slack", "Other"]);
     expect(() => store.upsertApp({ name: "Bad", url: "file:///tmp/no" })).toThrow("HTTP or HTTPS");
     expect(core.settings.get<WebApp[]>(WEB_APPS_SETTING_KEY, [])).toEqual(store.listApps());

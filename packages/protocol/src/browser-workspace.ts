@@ -10,6 +10,8 @@ export const WebApp = z.object({
   url: z.url(),
   /** Optional emoji, icon key, or favicon URL. */
   icon: z.string().trim().min(1).max(300).optional(),
+  /** Optional regex patterns (matched against clicked URLs) that should route straight into this app. */
+  urlPatterns: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
   order: z.number().int().default(0),
   createdAt: Timestamp,
 });
@@ -20,6 +22,7 @@ export const WebAppUpsertInput = z.object({
   name: z.string().trim().min(1).max(60),
   url: z.url(),
   icon: z.string().trim().min(1).max(300).nullish(),
+  urlPatterns: z.array(z.string().trim().min(1).max(300)).max(20).nullish(),
   order: z.number().int().optional(),
 });
 export type WebAppUpsertInput = z.infer<typeof WebAppUpsertInput>;

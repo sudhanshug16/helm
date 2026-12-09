@@ -15,7 +15,8 @@ import {
 } from "../lib/pod-config";
 import { buildBrowserStreamUrl } from "../lib/browser";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
-import { getDesktopBridge, type DesktopBrowserApi } from "../lib/desktop-bridge";
+import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabOpenInput } from "../lib/desktop-bridge";
+import type { DesktopWebNotification } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
 
@@ -252,6 +253,12 @@ interface HelmStore extends Snapshot {
   sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
+  /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
+  activeAppTabs: Record<string, number>;
+  /** Recent parsed Web App notifications (Slack, etc.) captured from embedded tabs. */
+  appNotifications: DesktopWebNotification[];
+  /** Unread notification count per Web App while it is in the background. */
+  appUnread: Record<string, number>;
   /** Tab shown when `section === "browser"`. */
   activeBrowserTabId?: number;
   /** Agent picked from the sidebar (its thread is `threadId` once it has one). */
@@ -262,14 +269,18 @@ interface HelmStore extends Snapshot {
   agentDrawerRoleId?: AgentId;
   webAppModal?: WebAppModalState;
   openBrowser(tabId?: number): void;
-  openWebApp(appId: string): void;
+  openWebApp(appId: string, tabId?: number): void;
+  /** Open a new vertical sub-tab under a Web App and switch to it. */
+  newWebAppTab(appId: string, url?: string): Promise<PodBrowserTab>;
+  /** Navigate an app's tab (defaults to its active/main tab) back to its configured home URL. */
+  revertWebAppTab(appId: string, tabId?: number): Promise<void>;
   /** Select an agent (its waiting thread, else main thread) and show its chat. */
   openAgent(roleId: AgentId): void;
   openWebAppModal(state?: WebAppModalState): void;
   refreshBrowserState(): Promise<void>;
   upsertWebApp(input: WebAppUpsertInput): Promise<WebApp>;
   deleteWebApp(id: string): Promise<void>;
-  openBrowserTab(input?: BrowserTabOpenInput): Promise<PodBrowserTab>;
+  openBrowserTab(input?: BrowserTabOpenInput & Pick<DesktopTabOpenInput, "newTab" | "homeUrl">): Promise<PodBrowserTab>;
   closeBrowserTab(tabId: number): Promise<void>;
   updateBrowserTab(input: BrowserTabUpdateInput): Promise<PodBrowserTab>;
   navigateBrowserTab(input: BrowserTabNavigateInput): Promise<PodBrowserTab>;
@@ -348,6 +359,7 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal, nati
     ] as const),
   ] as const);
   const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts, secretRequests, webApps, browser] = extras[0];
+  if (webApps.status === "fulfilled") native?.setWebApps?.(webApps.value.apps);
   return {
     tasks, roles, defaultRoleId,
     ...(projectsResult && { projects: projectsResult }),
@@ -573,17 +585,75 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
+    activeAppTabs: {}, appNotifications: [], appUnread: {},
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
     bindNativeBrowser: (api) => {
       unbindNativeBrowser?.();
-      unbindNativeBrowser = api?.onTabsChanged((browserTabs) => set({ browserTabs, browserAvailable: true, browserEngine: "electron", browserError: undefined }));
+      if (api) {
+        const unsubTabs = api.onTabsChanged((browserTabs) => set({ browserTabs, browserAvailable: true, browserEngine: "electron", browserError: undefined }));
+        const unsubRoute = api.onAppRoute?.((route) => { get().openWebApp(route.appId, route.tabId); });
+        const unsubNotif = api.onNotification?.((notification) => set((state) => {
+          const viewingApp = state.section === "app" && state.activeAppId === notification.appId;
+          const appUnread = notification.appId && !viewingApp
+            ? { ...state.appUnread, [notification.appId]: (state.appUnread[notification.appId] ?? 0) + 1 }
+            : state.appUnread;
+          return {
+            appNotifications: [notification, ...state.appNotifications].slice(0, 50),
+            appUnread,
+          };
+        }));
+        unbindNativeBrowser = () => { unsubTabs(); unsubRoute?.(); unsubNotif?.(); };
+        api.setWebApps?.(get().webApps);
+      } else {
+        unbindNativeBrowser = undefined;
+      }
       set({ nativeBrowser: api });
       if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set(browserFields(result)); });
     },
     navigate: (section) => set({ section, taskId: undefined }),
     openBrowser: (tabId) => set((state) => ({ section: "browser", taskId: undefined, activeBrowserTabId: tabId ?? state.activeBrowserTabId })),
-    openWebApp: (activeAppId) => set({ section: "app", activeAppId, taskId: undefined }),
+    openWebApp: (activeAppId, tabId) => {
+      const state = get();
+      const appTabs = state.browserTabs.filter((tab) => tab.appId === activeAppId);
+      const targetTabId = tabId ?? appTabs[0]?.tabId;
+      const nextUnread = { ...state.appUnread };
+      delete nextUnread[activeAppId];
+      set({
+        section: "app",
+        activeAppId,
+        taskId: undefined,
+        appUnread: nextUnread,
+        ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
+      });
+      if (targetTabId !== undefined && state.nativeBrowser) {
+        void state.nativeBrowser.updateTab({ tabId: targetTabId, active: true }).catch(() => {});
+      }
+    },
+    newWebAppTab: async (appId, url) => {
+      const app = get().webApps.find((item) => item.id === appId);
+      const targetUrl = url ?? app?.url;
+      const tab = await get().openBrowserTab({ appId, ...(targetUrl && { url: targetUrl }), ...(app && { homeUrl: app.url }), newTab: true, activate: true });
+      const nextUnread = { ...get().appUnread };
+      delete nextUnread[appId];
+      set((state) => ({
+        section: "app",
+        activeAppId: appId,
+        taskId: undefined,
+        appUnread: nextUnread,
+        activeAppTabs: { ...state.activeAppTabs, [appId]: tab.tabId },
+      }));
+      return tab;
+    },
+    revertWebAppTab: async (appId, tabId) => {
+      const state = get();
+      const app = state.webApps.find((item) => item.id === appId);
+      if (!app) return;
+      const appTabs = state.browserTabs.filter((tab) => tab.appId === appId);
+      const targetId = tabId ?? state.activeAppTabs[appId] ?? appTabs[0]?.tabId;
+      if (targetId === undefined) return;
+      await state.navigateBrowserTab({ tabId: targetId, url: app.url });
+    },
     openAgent: (roleId) => {
       const state = get();
       const own = state.threads.filter((thread) => thread.roleId === roleId);
@@ -598,40 +668,76 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         get().callSystem("browser.apps.list", {}).catch(() => ({ apps: [] as WebApp[] })),
         native ? nativeTabsList(native) : get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
       ]);
-      if (session === get().session) set({ webApps: apps.apps, ...browserFields(tabs) });
+      if (session === get().session) {
+        native?.setWebApps?.(apps.apps);
+        set({ webApps: apps.apps, ...browserFields(tabs) });
+      }
     },
     upsertWebApp: async (input) => {
       const { app, apps } = await get().callSystem("browser.apps.upsert", { app: input });
+      get().nativeBrowser?.setWebApps?.(apps);
       set({ webApps: apps });
       return app;
     },
     deleteWebApp: async (id) => {
       const { apps } = await get().callSystem("browser.apps.delete", { id });
       const native = get().nativeBrowser;
-      const appTab = native && get().browserTabs.find((tab) => tab.appId === id);
-      if (native && appTab) void native.closeTab(appTab.tabId).then(({ tabs }) => set({ browserTabs: tabs }), () => {});
-      set((state) => ({
-        webApps: apps,
-        ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
-      }));
+      native?.setWebApps?.(apps);
+      const appTabs = native ? get().browserTabs.filter((tab) => tab.appId === id) : [];
+      for (const appTab of appTabs) {
+        void native!.closeTab(appTab.tabId).then(({ tabs }) => set({ browserTabs: tabs }), () => {});
+      }
+      set((state) => {
+        const activeAppTabs = { ...state.activeAppTabs };
+        delete activeAppTabs[id];
+        const appUnread = { ...state.appUnread };
+        delete appUnread[id];
+        return {
+          webApps: apps,
+          activeAppTabs,
+          appUnread,
+          ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
+        };
+      });
     },
     openBrowserTab: async (input = { activate: true }) => {
       const native = get().nativeBrowser;
-      const appUrl = input.appId && !input.url ? get().webApps.find((app) => app.id === input.appId)?.url : undefined;
+      const app = input.appId ? get().webApps.find((item) => item.id === input.appId) : undefined;
+      const appUrl = app && !input.url ? app.url : undefined;
+      const { newTab, homeUrl, ...rpcInput } = input;
       const { tab, tabs } = native
-        ? await native.openTab({ ...input, ...(appUrl && { url: appUrl }) })
-        : await get().callSystem("browser.tabs.open", input);
-      set({ browserTabs: tabs, browserAvailable: true, ...(!input.appId && { activeBrowserTabId: tab.tabId }) });
+        ? await native.openTab({ ...input, ...(appUrl && { url: appUrl }), ...(app && !homeUrl && { homeUrl: app.url }) })
+        : await get().callSystem("browser.tabs.open", rpcInput);
+      set((state) => ({
+        browserTabs: tabs,
+        browserAvailable: true,
+        ...(!input.appId && { activeBrowserTabId: tab.tabId }),
+        ...(input.appId && input.activate !== false && { activeAppTabs: { ...state.activeAppTabs, [input.appId]: tab.tabId } }),
+      }));
       return tab;
     },
     closeBrowserTab: async (tabId) => {
       const native = get().nativeBrowser;
+      const closed = get().browserTabs.find((tab) => tab.tabId === tabId);
       const { tabs } = native ? await native.closeTab(tabId) : await get().callSystem("browser.tabs.close", { tabId });
       set((state) => {
-        if (state.activeBrowserTabId !== tabId) return { browserTabs: tabs };
-        const browsing = tabs.filter((tab) => !tab.appId);
-        const index = state.browserTabs.filter((tab) => !tab.appId).findIndex((tab) => tab.tabId === tabId);
-        return { browserTabs: tabs, activeBrowserTabId: (browsing[Math.min(Math.max(index, 0), browsing.length - 1)] ?? browsing[0])?.tabId };
+        const next: Partial<HelmState> = { browserTabs: tabs };
+        if (closed?.appId && state.activeAppTabs[closed.appId] === tabId) {
+          const prevAppTabs = state.browserTabs.filter((tab) => tab.appId === closed.appId);
+          const remaining = tabs.filter((tab) => tab.appId === closed.appId);
+          const idx = prevAppTabs.findIndex((tab) => tab.tabId === tabId);
+          const fallback = remaining[Math.min(Math.max(idx - 1, 0), remaining.length - 1)] ?? remaining[0];
+          const activeAppTabs = { ...state.activeAppTabs };
+          if (fallback) activeAppTabs[closed.appId] = fallback.tabId;
+          else delete activeAppTabs[closed.appId];
+          next.activeAppTabs = activeAppTabs;
+        }
+        if (state.activeBrowserTabId === tabId) {
+          const browsing = tabs.filter((tab) => !tab.appId);
+          const index = state.browserTabs.filter((tab) => !tab.appId).findIndex((tab) => tab.tabId === tabId);
+          next.activeBrowserTabId = (browsing[Math.min(Math.max(index, 0), browsing.length - 1)] ?? browsing[0])?.tabId;
+        }
+        return next;
       });
     },
     updateBrowserTab: async (input) => {

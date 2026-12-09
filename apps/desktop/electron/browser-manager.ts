@@ -6,13 +6,17 @@
  * agent actions over `webContents.debugger` (CDP 1.3).
  */
 import {
-  BrowserWindow, Menu, WebContentsView, clipboard, dialog, session, shell,
+  BrowserWindow, Menu, Notification, WebContentsView, clipboard, dialog, session, shell,
   type Session, type WebContents,
 } from "electron";
-import type { BrowserActionRequest, BrowserActionResult, PodBrowserTab } from "@helm/protocol";
+import { existsSync } from "node:fs";
+import type { BrowserActionRequest, BrowserActionResult, PodBrowserTab, WebApp } from "@helm/protocol";
 import type {
   DesktopBridgeStatus, DesktopTabBounds, DesktopTabNavigateInput, DesktopTabOpenInput, DesktopTabUpdateInput,
 } from "../src/lib/desktop-bridge";
+import {
+  convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseWebNotification, type RawWebNotification,
+} from "../src/lib/web-app-routing";
 import {
   PodBridge, TakeoverError, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
@@ -20,8 +24,8 @@ import {
 import { EVENTS } from "./channels";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
-/** Helm shortcuts a focused page hands back to the shell: palette, drawer, settings, sections. */
-const SHELL_SHORTCUT = /^[kj,1-9]$/i;
+/** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
+const SHELL_SHORTCUT = /^[pj,1-9]$/i;
 /** Chrome-style tab shortcuts (⌘T new tab, ⌘W close tab, ⌘L address bar), forwarded only without Shift. */
 const TAB_SHORTCUT = /^[twl]$/i;
 const ALLOWED_PERMISSIONS = new Set(["clipboard-sanitized-write", "fullscreen", "notifications", "pointerLock"]);
@@ -30,6 +34,8 @@ const PROMPT_PERMISSIONS = new Set(["media", "geolocation"]);
 interface Tab {
   info: PodBrowserTab;
   view: WebContentsView;
+  /** Configured home URL for Web App tabs, so Revert can return here anytime. */
+  homeUrl?: string;
   /** Bumped on takeover / stop-all so an in-flight agent action aborts. */
   generation: number;
 }
@@ -38,22 +44,29 @@ export interface BrowserManagerOptions {
   version: string;
   /** helmd owner token for loopback pods (read from `~/.helm/credentials.json`). */
   loopbackToken(): string | undefined;
+  /** Sandboxed preload script attached to embedded tabs (notification capture + click routing). */
+  tabPreloadPath?: string;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class BrowserManager {
   private readonly tabs = new Map<number, Tab>();
+  private webApps: WebApp[] = [];
   private nextId = 1;
   private visibleId?: number;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
   private readonly ses: Session;
+  private readonly tabPreloadPath?: string;
   readonly bridge: PodBridge;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
     this.ses = session.fromPartition(BROWSER_PARTITION);
+    this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
     this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
+    // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
+    this.ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
     this.ses.setPermissionRequestHandler((contents, permission, callback, details) => {
       if (ALLOWED_PERMISSIONS.has(permission)) return callback(true);
       if (!PROMPT_PERMISSIONS.has(permission)) return callback(false);
@@ -83,6 +96,16 @@ export class BrowserManager {
     return [...this.tabs.values()].map((tab) => ({ ...tab.info }));
   }
 
+  /** Sync configured sidebar Web Apps from the shell for URL→App routing, deep links, and home revert. */
+  setWebApps(apps: readonly WebApp[]): void {
+    this.webApps = [...apps];
+    for (const tab of this.tabs.values()) {
+      if (!tab.info.appId) continue;
+      const app = this.webApps.find((item) => item.id === tab.info.appId);
+      if (app) tab.homeUrl = app.url;
+    }
+  }
+
   private require(tabId: number): Tab {
     const tab = this.tabs.get(tabId);
     if (!tab) throw new Error(`Tab ${tabId} is not open`);
@@ -92,23 +115,34 @@ export class BrowserManager {
   /* ------------------------------ lifecycle ------------------------------- */
 
   openTab(input: DesktopTabOpenInput = {}): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
-    if (input.appId) {
+    if (input.appId && !input.newTab) {
       const existing = [...this.tabs.values()].find((tab) => tab.info.appId === input.appId);
       if (existing) {
         if (input.activate !== false) this.activate(existing.info.tabId);
         return { tab: { ...existing.info }, tabs: this.list() };
       }
     }
-    const url = input.url ? normalizeTabUrl(input.url) : "about:blank";
+    const app = input.appId ? this.webApps.find((item) => item.id === input.appId) : undefined;
+    const rawUrl = input.url ?? app?.url;
+    const url = rawUrl ? normalizeTabUrl(rawUrl) : "about:blank";
     if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
     const view = new WebContentsView({
-      webPreferences: { session: this.ses, contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true },
+      webPreferences: {
+        session: this.ses,
+        ...(this.tabPreloadPath ? { preload: this.tabPreloadPath } : {}),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: true,
+      },
     });
     view.setBackgroundColor("#ffffff");
     view.setVisible(false);
     const tabId = this.nextId++;
     const tab: Tab = {
-      view, generation: 0,
+      view,
+      generation: 0,
+      homeUrl: input.homeUrl ?? app?.url ?? (input.appId && url !== "about:blank" ? url : undefined),
       info: {
         tabId, url, title: "", pinned: !!input.pinned, active: false, loading: true, canGoBack: false, canGoForward: false,
         paused: false, agentActive: false, ...(input.appId && { appId: input.appId }),
@@ -134,7 +168,9 @@ export class BrowserManager {
     if (!contents.isDestroyed()) contents.close();
     if (this.visibleId === tabId) this.visibleId = undefined;
     if (tab.info.active) {
-      const next = [...this.tabs.values()].filter((item) => !item.info.appId).at(-1);
+      const next = tab.info.appId
+        ? [...this.tabs.values()].filter((item) => item.info.appId === tab.info.appId).at(-1)
+        : [...this.tabs.values()].filter((item) => !item.info.appId).at(-1);
       if (next) next.info.active = true;
     }
     this.changed();
@@ -312,17 +348,149 @@ export class BrowserManager {
       this.changed();
     });
     contents.on("will-navigate", (event, url) => {
-      if (!/^(https?:|about:blank)/.test(url)) event.preventDefault();
+      if (/^slack:\/\//i.test(url)) {
+        event.preventDefault();
+        this.routeUrl(url, { sourceTab: tab, background: false, allowSameAppNewTab: false });
+        return;
+      }
+      if (!/^(https?:|about:blank)/.test(url)) {
+        event.preventDefault();
+        return;
+      }
+      // If a Web App navigates to a URL owned by a DIFFERENT Helm Web App, switch straight to that app.
+      if (tab.info.appId) {
+        const matched = matchWebAppForUrl(url, this.webApps);
+        if (matched && matched.appId !== tab.info.appId) {
+          event.preventDefault();
+          this.routeUrl(url, { sourceTab: tab, background: false, allowSameAppNewTab: false });
+        }
+      }
     });
-    contents.setWindowOpenHandler((details) => this.handleWindowOpen(details));
+    contents.setWindowOpenHandler((details) => this.handleWindowOpen(details, tab));
     contents.on("did-create-window", (child) => {
-      child.webContents.setWindowOpenHandler((details) => this.handleWindowOpen(details));
+      child.webContents.setWindowOpenHandler((details) => this.handleWindowOpen(details, tab));
     });
     contents.on("before-input-event", (event, input) => this.handleInput(tab, event, input));
     contents.on("context-menu", (_event, params) => this.contextMenu(tab, params));
   }
 
-  private handleWindowOpen(details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse {
+  /** Route a clicked URL or deep link into a matching Helm Web App (returns true when handled). */
+  routeUrl(rawUrl: string, options: { sourceTab?: Tab; background?: boolean; allowSameAppNewTab?: boolean } = {}): boolean {
+    const matched = matchWebAppForUrl(rawUrl, this.webApps);
+    if (!matched) {
+      const convertedSlack = convertSlackDeepLink(rawUrl);
+      if (convertedSlack) {
+        try { this.openTab({ url: convertedSlack, activate: !options.background }); } catch { /* ignore */ }
+        return true;
+      }
+      return false;
+    }
+
+    const targetApp = this.webApps.find((item) => item.id === matched.appId);
+    const sameApp = options.sourceTab?.info.appId === matched.appId;
+
+    if (sameApp) {
+      if (options.allowSameAppNewTab) {
+        const opened = this.openTab({
+          appId: matched.appId,
+          url: matched.url,
+          homeUrl: targetApp?.url,
+          newTab: true,
+          activate: !options.background,
+        });
+        if (!options.background) this.emitAppRoute(matched.appId, opened.tab.tabId);
+        return true;
+      }
+      if (options.sourceTab) {
+        void this.navigateTab({ tabId: options.sourceTab.info.tabId, url: matched.url }).catch(() => {});
+        return true;
+      }
+    }
+
+    if (options.background) {
+      this.openTab({
+        appId: matched.appId,
+        url: matched.url,
+        homeUrl: targetApp?.url,
+        newTab: true,
+        activate: false,
+      });
+      return true;
+    }
+
+    const existingForApp = [...this.tabs.values()].filter((item) => item.info.appId === matched.appId);
+    const targetTab = existingForApp.find((item) => item.info.active) ?? existingForApp[0];
+    if (!targetTab) {
+      const opened = this.openTab({ appId: matched.appId, url: matched.url, homeUrl: targetApp?.url, activate: true });
+      this.emitAppRoute(matched.appId, opened.tab.tabId);
+      return true;
+    }
+
+    if (targetTab.info.url !== matched.url) {
+      void this.navigateTab({ tabId: targetTab.info.tabId, url: matched.url }).catch(() => {});
+    }
+    this.activate(targetTab.info.tabId);
+    this.emitAppRoute(matched.appId, targetTab.info.tabId);
+    return true;
+  }
+
+  private emitAppRoute(appId: string, tabId?: number): void {
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.appRoute, { appId, ...(tabId !== undefined && { tabId }) });
+    }
+  }
+
+  /** Parse and resurface a Web Notification captured from an embedded tab (e.g. Slack). */
+  handleTabNotification(sender: WebContents, raw: RawWebNotification): void {
+    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    if (!tab || !raw || typeof raw.title !== "string") return;
+    const app = tab.info.appId ? this.webApps.find((item) => item.id === tab.info.appId) : undefined;
+    const parsed = parseWebNotification(raw, {
+      tabId: tab.info.tabId,
+      appId: tab.info.appId,
+      appName: app?.name,
+    });
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.notification, parsed);
+    }
+    if (!Notification.isSupported()) return;
+    const osNotif = new Notification({
+      title: parsed.title,
+      ...(parsed.subtitle ? { subtitle: parsed.subtitle } : {}),
+      body: parsed.body,
+      silent: !!raw.silent,
+    });
+    osNotif.on("click", () => {
+      if (!this.win.isDestroyed()) {
+        if (this.win.isMinimized()) this.win.restore();
+        this.win.show();
+        this.win.focus();
+      }
+      if (this.tabs.has(tab.info.tabId)) {
+        this.activate(tab.info.tabId);
+        if (tab.info.appId) this.emitAppRoute(tab.info.appId, tab.info.tabId);
+        if (!sender.isDestroyed()) sender.send(EVENTS.tabNotificationClick, parsed.id);
+        if (parsed.deepLink && tab.info.url !== parsed.deepLink) {
+          // Give the page's own SPA onclick handler a brief beat before falling back to deep-link navigation.
+          const beforeUrl = tab.info.url;
+          setTimeout(() => {
+            if (this.tabs.has(tab.info.tabId) && tab.info.url === beforeUrl && parsed.deepLink) {
+              void this.navigateTab({ tabId: tab.info.tabId, url: parsed.deepLink }).catch(() => {});
+            }
+          }, 350);
+        }
+      } else if (parsed.deepLink) {
+        this.routeUrl(parsed.deepLink, { background: false });
+      }
+    });
+    osNotif.show();
+  }
+
+  private handleWindowOpen(details: Electron.HandlerDetails, sourceTab?: Tab): Electron.WindowOpenHandlerResponse {
+    if (/^slack:\/\//i.test(details.url)) {
+      this.routeUrl(details.url, { sourceTab, background: details.disposition === "background-tab", allowSameAppNewTab: false });
+      return { action: "deny" };
+    }
     const kind = windowOpenKind(details);
     if (kind === "popup") {
       return {
@@ -334,7 +502,10 @@ export class BrowserManager {
       };
     }
     if (kind === "tab") {
-      try { this.openTab({ url: details.url, activate: details.disposition !== "background-tab" }); } catch { /* unsupported URL */ }
+      const background = details.disposition === "background-tab";
+      if (!this.routeUrl(details.url, { sourceTab, background, allowSameAppNewTab: true })) {
+        try { this.openTab({ url: details.url, activate: !background }); } catch { /* unsupported URL */ }
+      }
     } else if (/^mailto:/i.test(details.url)) {
       void shell.openExternal(details.url);
     }
@@ -373,10 +544,17 @@ export class BrowserManager {
   private contextMenu(tab: Tab, params: Electron.ContextMenuParams): void {
     const contents = tab.view.webContents;
     const items: Electron.MenuItemConstructorOptions[] = [];
-    const link = normalizeTabUrl(params.linkURL);
+    const link = normalizeTabUrl(params.linkURL) ?? convertSlackDeepLink(params.linkURL);
     if (link) {
       items.push(
-        { label: "Open Link in New Tab", click: () => { try { this.openTab({ url: link, activate: false }); } catch { /* ignore */ } } },
+        {
+          label: tab.info.appId ? "Open Link in New Tab" : "Open Link in New Tab",
+          click: () => {
+            if (!this.routeUrl(params.linkURL || link, { sourceTab: tab, background: true, allowSameAppNewTab: true })) {
+              try { this.openTab({ url: link, activate: false }); } catch { /* ignore */ }
+            }
+          },
+        },
         { label: "Open Link in Browser", click: () => void shell.openExternal(link) },
         { label: "Copy Link Address", click: () => clipboard.writeText(link) },
         { type: "separator" },
@@ -389,6 +567,27 @@ export class BrowserManager {
       { label: "Back", enabled: contents.navigationHistory.canGoBack(), click: () => contents.navigationHistory.goBack() },
       { label: "Forward", enabled: contents.navigationHistory.canGoForward(), click: () => contents.navigationHistory.goForward() },
       { label: "Reload", click: () => contents.reload() },
+    );
+    if (tab.info.appId && tab.homeUrl) {
+      const homeUrl = tab.homeUrl;
+      const appId = tab.info.appId;
+      items.push(
+        { type: "separator" },
+        {
+          label: "Revert to Home URL",
+          enabled: isAwayFromHome(tab.info.url, homeUrl),
+          click: () => { void this.navigateTab({ tabId: tab.info.tabId, url: homeUrl }).catch(() => {}); },
+        },
+        {
+          label: "New Tab in App",
+          click: () => {
+            const opened = this.openTab({ appId, url: homeUrl, homeUrl, newTab: true, activate: true });
+            this.emitAppRoute(appId, opened.tab.tabId);
+          },
+        },
+      );
+    }
+    items.push(
       { type: "separator" },
       { label: "Inspect", click: () => { contents.inspectElement(params.x, params.y); } },
     );

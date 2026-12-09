@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && bun run build:electron",
-    "build:electron": "bun build electron/main.ts --target=node --external=electron --outfile=dist-electron/main.cjs --format=cjs && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs",
+    "build:electron": "bun build electron/main.ts --target=node --external=electron --outfile=dist-electron/main.cjs --format=cjs && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs && bun build electron/tab-preload.ts --target=node --external=electron --outfile=dist-electron/tab-preload.cjs --format=cjs",
     "electron:dev": "bun scripts/electron-dev.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json",
     "prepare:sidecar": "bun scripts/prepare-sidecar.ts",

@@ -77,11 +77,22 @@ export function parseMessageTabContext(content: string): { tabRef?: MessageTabRe
   };
 }
 
-/** The tab the shell is showing: the Web App's tab in `app`, else the Browser's active (or first) non-app tab. */
+/** Stable sidebar order for Web Apps. */
+export function sortWebApps(apps: readonly WebApp[]): WebApp[] {
+  return [...apps].sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
+}
+
+/** The tab the shell is showing: the Web App's active (or main) tab in `app`, else the Browser's active (or first) non-app tab. */
 export function currentTab(state: {
   section: string; browserTabs: readonly PodBrowserTab[]; activeBrowserTabId?: number; activeAppId?: string;
+  activeAppTabs?: Readonly<Record<string, number>>;
 }): PodBrowserTab | undefined {
-  if (state.section === "app") return state.activeAppId ? state.browserTabs.find((tab) => tab.appId === state.activeAppId) : undefined;
+  if (state.section === "app") {
+    if (!state.activeAppId) return undefined;
+    const appTabs = state.browserTabs.filter((tab) => tab.appId === state.activeAppId);
+    const preferredId = state.activeAppTabs?.[state.activeAppId];
+    return (preferredId !== undefined ? appTabs.find((tab) => tab.tabId === preferredId) : undefined) ?? appTabs[0];
+  }
   if (state.section !== "browser") return undefined;
   const tabs = state.browserTabs.filter((tab) => !tab.appId);
   return tabs.find((tab) => tab.tabId === state.activeBrowserTabId) ?? sortTabs(tabs)[0];
@@ -112,7 +123,7 @@ export function modifierMask(event: { altKey: boolean; ctrlKey: boolean; metaKey
 /** Helm shortcuts that must reach the shell even while the remote browser has keyboard focus. */
 export function isShellShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
-  if (/^[kj,1-9]$/i.test(event.key)) return true;
+  if (/^[pj,1-9]$/i.test(event.key)) return true;
   // ⌘T new tab / ⌘W close tab / ⌘L address bar, like Chrome.
   return /^[twl]$/i.test(event.key) && !event.shiftKey;
 }
