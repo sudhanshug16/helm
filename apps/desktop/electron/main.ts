@@ -285,6 +285,7 @@ if (!app.requestSingleInstanceLock()) {
       version: app.getVersion(),
       loopbackToken: () => readOwnerToken(),
       tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
+      appRoot: appRoot(),
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),

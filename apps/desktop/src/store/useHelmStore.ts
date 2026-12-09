@@ -635,10 +635,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             url: app.url,
             icon: app.icon ?? null,
             urlPatterns: app.urlPatterns ?? null,
+            showInDock: false,
             showInTray: false,
             preloadOnStart: app.preloadOnStart,
             order: app.order,
-          }).then(() => get().notify(`${app.name} hidden from status bar`), () => {});
+          }).then(() => get().notify(`${app.name} hidden from Dock / Taskbar`), () => {});
         });
         unbindNativeBrowser = () => {
           unsubTabs();

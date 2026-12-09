@@ -144,16 +144,18 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
       const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
       const hasDot = unread === 0 && !!liveBadge?.hasDot;
       const poppedOut = poppedOutApps.includes(app.id);
-      const toggleTray = () => void upsertWebApp({
+      const inDock = !!(app.showInDock ?? app.showInTray);
+      const toggleDock = () => void upsertWebApp({
         id: app.id,
         name: app.name,
         url: app.url,
         icon: app.icon ?? null,
         urlPatterns: app.urlPatterns ?? null,
-        showInTray: !app.showInTray,
-        preloadOnStart: !app.showInTray ? true : app.preloadOnStart,
+        showInDock: !inDock,
+        showInTray: !inDock,
+        preloadOnStart: !inDock ? true : app.preloadOnStart,
         order: app.order,
-      }).then(() => notify(app.showInTray ? `${app.name} hidden from status bar` : `${app.name} pinned to status bar`), fail);
+      }).then(() => notify(inDock ? `${app.name} hidden from Dock / Taskbar` : `${app.name} pinned to Dock / Taskbar`), fail);
 
       return <div key={entry.key} data-app-id={app.id} data-sidebar-key={entry.key} draggable
         onDragStart={(event) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); }}
@@ -212,9 +214,9 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             <AppWindow size={12} /> {poppedOut ? "Dock back into Helm" : "Pop out window"}
           </button>}
           <button type="button" role="menuitem"
-            onClick={() => { setMenu(undefined); toggleTray(); }}
+            onClick={() => { setMenu(undefined); toggleDock(); }}
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
-            {app.showInTray ? <><BellOff size={12} /> Hide from status bar</> : <><Bell size={12} /> Show in status bar</>}
+            {inDock ? <><BellOff size={12} /> Hide from Dock / Taskbar</> : <><Bell size={12} /> Show in Dock / Taskbar</>}
           </button>
           <div className="my-0.5 h-px bg-line" />
           <button type="button" role="menuitem"

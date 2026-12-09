@@ -30,12 +30,13 @@ export class WebAppsStore {
       : input.urlPatterns !== undefined
         ? (input.urlPatterns.length ? input.urlPatterns : undefined)
         : previous?.urlPatterns;
+    const showInDock = input.showInDock ?? input.showInTray ?? previous?.showInDock ?? previous?.showInTray;
     const app = WebApp.parse({
       ...input,
       id,
       icon: input.icon === null ? undefined : input.icon ?? previous?.icon,
       urlPatterns,
-      showInTray: input.showInTray ?? previous?.showInTray,
+      ...(showInDock !== undefined && { showInDock, showInTray: showInDock }),
       preloadOnStart: input.preloadOnStart ?? previous?.preloadOnStart,
       order: input.order ?? previous?.order ?? 0,
       createdAt: previous?.createdAt ?? this.core.clock().toISOString(),

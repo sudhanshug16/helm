@@ -23,7 +23,7 @@ import {
   type BridgeSocket,
 } from "./browser-core";
 import { EVENTS } from "./channels";
-import { TrayManager } from "./tray-manager";
+import { DockManager, isWebAppPinnedToDock } from "./dock-manager";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
@@ -48,6 +48,8 @@ export interface BrowserManagerOptions {
   loopbackToken(): string | undefined;
   /** Sandboxed preload script attached to embedded tabs (notification capture + click routing). */
   tabPreloadPath?: string;
+  /** App root directory (used to locate the bundled macOS `helm-dock-shim` binary). */
+  appRoot?: string;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -66,20 +68,20 @@ export class BrowserManager {
   private disposed = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
-  private readonly trays: TrayManager;
+  private readonly dock: DockManager;
   readonly bridge: PodBridge;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
     this.ses = session.fromPartition(BROWSER_PARTITION);
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
-    this.trays = new TrayManager({
+    this.dock = new DockManager({
       focusApp: (appId) => this.focusApp(appId),
       popOutApp: (appId) => { this.popOutApp(appId); },
       dockApp: (appId) => { this.dockApp(appId); },
       reloadApp: (appId) => this.reloadApp(appId),
-      disableTray: (appId) => this.disableAppTray(appId),
+      disableDock: (appId) => this.disableAppDock(appId),
       isPoppedOut: (appId) => this.popouts.has(appId),
-    });
+    }, opts.appRoot);
     this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
     // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
     this.ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
@@ -112,7 +114,7 @@ export class BrowserManager {
     return [...this.tabs.values()].map((tab) => ({ ...tab.info }));
   }
 
-  /** Sync configured sidebar Web Apps from the shell for URL→App routing, OS tray icons, preloading, and home revert. */
+  /** Sync configured sidebar Web Apps from the shell for URL→App routing, OS Dock/Taskbar icons, preloading, and home revert. */
   setWebApps(apps: readonly WebApp[]): void {
     this.webApps = [...apps];
     for (const tab of this.tabs.values()) {
@@ -120,12 +122,12 @@ export class BrowserManager {
       const app = this.webApps.find((item) => item.id === tab.info.appId);
       if (app) tab.homeUrl = app.url;
     }
-    this.trays.syncApps(this.webApps);
+    this.dock.syncApps(this.webApps);
 
     // Preload configured Web Apps silently in the background (staggered) so Slack / Gmail notifications & badges stay live right from launch.
     let delay = 250;
     for (const app of this.webApps) {
-      if (app.preloadOnStart === false && !app.showInTray) continue;
+      if (app.preloadOnStart === false && !isWebAppPinnedToDock(app)) continue;
       if (this.preloadedApps.has(app.id)) continue;
       this.preloadedApps.add(app.id);
       const hasTab = [...this.tabs.values()].some((tab) => tab.info.appId === app.id);
@@ -222,12 +224,12 @@ export class BrowserManager {
         this.win.contentView.addChildView(tab!.view);
       }
       this.emitPopoutChanged();
-      this.trays.refreshAppMenu(appId);
+      this.dock.setPopoutWindow(appId, undefined);
     });
 
     this.popouts.set(appId, { window: popWin, tabId });
     this.emitPopoutChanged();
-    this.trays.refreshAppMenu(appId);
+    this.dock.setPopoutWindow(appId, popWin);
     if (!tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
     return { poppedOut: [...this.popouts.keys()] };
   }
@@ -256,8 +258,8 @@ export class BrowserManager {
     if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
   }
 
-  private disableAppTray(appId: string): void {
-    this.webApps = this.webApps.map((app) => (app.id === appId ? { ...app, showInTray: false } : app));
+  private disableAppDock(appId: string): void {
+    this.webApps = this.webApps.map((app) => (app.id === appId ? { ...app, showInDock: false, showInTray: false } : app));
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appTrayDisabled, appId);
     }
@@ -284,7 +286,7 @@ export class BrowserManager {
     const prev = this.appBadges.get(appId);
     if (prev && prev.count === badge.count && prev.hasDot === badge.hasDot) return;
     this.appBadges.set(appId, badge);
-    this.trays.setBadge(appId, badge);
+    this.dock.setBadge(appId, badge);
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appBadgeChanged, { appId, ...badge });
     }
@@ -351,7 +353,7 @@ export class BrowserManager {
       this.popouts.delete(appId);
       try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
       this.emitPopoutChanged();
-      this.trays.refreshAppMenu(appId);
+      this.dock.setPopoutWindow(appId, undefined);
     }
     try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     const contents = tab.view.webContents;
@@ -458,7 +460,7 @@ export class BrowserManager {
     clearTimeout(this.emitTimer);
     for (const timer of this.preloadTimers) clearTimeout(timer);
     this.preloadTimers.clear();
-    this.trays.dispose();
+    this.dock.dispose();
     for (const popped of this.popouts.values()) {
       try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
     }
@@ -567,7 +569,7 @@ export class BrowserManager {
       const icon = favicons.find((value) => /^(https?:|data:image\/)/.test(value));
       if (icon) {
         tab.info.favIconUrl = icon;
-        if (tab.info.appId) this.trays.setFavicon(tab.info.appId, icon);
+        if (tab.info.appId) this.dock.setFavicon(tab.info.appId, icon);
       } else {
         delete tab.info.favIconUrl;
       }

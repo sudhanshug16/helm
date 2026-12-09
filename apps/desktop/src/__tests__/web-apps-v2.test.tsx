@@ -278,10 +278,10 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(html).toContain('aria-label="Open in separate window"');
   });
 
-  test("WebAppModal exposes Show in OS status bar and Load on startup toggles", () => {
+  test("WebAppModal exposes Show in Dock / Taskbar and Load on startup toggles", () => {
     renderState({ mode: "live", webAppModal: {}, webApps: [slackApp] });
     const html = renderToStaticMarkup(<WebAppModal />);
-    expect(html).toContain("Show in OS status bar");
+    expect(html).toContain("Show in Dock / Taskbar");
     expect(html).toContain("Load on startup (keep live in background)");
   });
 
@@ -300,16 +300,22 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(html).toContain("Dock back into Helm");
   });
 
-  test("Electron preload, tray manager, browser manager, and main wire Badging API, per-app Tray, pop-outs, and Dock badge", () => {
+  test("Electron preload, dock manager, native macOS shim, browser manager, and main wire Badging API, bottom Dock icons, pop-outs, and Helm Dock badge", () => {
     const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
     expect(preload).toContain("setAppBadge");
     expect(preload).toContain("clearAppBadge");
 
-    const tray = readFileSync(join(import.meta.dir, "..", "..", "electron/tray-manager.ts"), "utf8");
-    expect(tray).toContain("new Tray(");
-    expect(tray).toContain("Hide from status bar");
-    expect(tray).toContain("Pop out into window");
-    expect(tray).toContain("Dock back into Helm");
+    const dock = readFileSync(join(import.meta.dir, "..", "..", "electron/dock-manager.ts"), "utf8");
+    expect(dock).toContain("helm-dock-shim");
+    expect(dock).toContain("setAppDetails");
+    expect(dock).toContain("setOverlayIcon");
+    expect(dock).not.toContain("new Tray(");
+
+    const shim = readFileSync(join(import.meta.dir, "..", "..", "native/dock-shim/main.m"), "utf8");
+    expect(shim).toContain("setBadgeLabel");
+    expect(shim).toContain("applicationDockMenu");
+    expect(shim).toContain("Hide from Dock");
+    expect(shim).toContain("Pop out into window");
 
     const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
     expect(manager).toContain("popOutApp(");

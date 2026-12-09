@@ -12,7 +12,9 @@ export const WebApp = z.object({
   icon: z.string().trim().min(1).max(300).optional(),
   /** Optional regex patterns (matched against clicked URLs) that should route straight into this app. */
   urlPatterns: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
-  /** Pin this Web App to the OS status bar / system tray with its own live unread badge (default false). */
+  /** Pin this Web App to the OS Dock / Taskbar (bottom bar) with its own live unread badge (default false). */
+  showInDock: z.boolean().optional(),
+  /** @deprecated Alias for `showInDock` from earlier versions. */
   showInTray: z.boolean().optional(),
   /** Load this Web App in the background when Helm launches so notifications & counts stay live (default true). */
   preloadOnStart: z.boolean().optional(),
@@ -27,6 +29,7 @@ export const WebAppUpsertInput = z.object({
   url: z.url(),
   icon: z.string().trim().min(1).max(300).nullish(),
   urlPatterns: z.array(z.string().trim().min(1).max(300)).max(20).nullish(),
+  showInDock: z.boolean().optional(),
   showInTray: z.boolean().optional(),
   preloadOnStart: z.boolean().optional(),
   order: z.number().int().optional(),
