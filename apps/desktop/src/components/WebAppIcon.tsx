@@ -1,13 +1,49 @@
+import { useEffect, useState } from "react";
 import { Globe } from "lucide-react";
 import type { WebApp } from "@helm/protocol";
 import { cx } from "./ui";
 
-/** Sidebar / header glyph for a Web App: image URL, emoji / short text, else its initial. */
-export function WebAppIcon({ app, size = 15, className }: { app: Pick<WebApp, "name" | "icon">; size?: number; className?: string }) {
+/** Derive a site's `/favicon.ico` URL from an http(s) URL, if valid. */
+export function faviconForUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return `${parsed.origin}/favicon.ico`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sidebar / header glyph for a Web App:
+ * custom image URL or emoji → live tab favicon → site `/favicon.ico` → initial fallback.
+ */
+export function WebAppIcon({
+  app,
+  favIconUrl,
+  size = 15,
+  className,
+}: {
+  app: Pick<WebApp, "name" | "icon"> & { url?: string };
+  favIconUrl?: string;
+  size?: number;
+  className?: string;
+}) {
   const icon = app.icon?.trim();
   const box = { width: size, height: size };
-  if (icon && /^https?:\/\//i.test(icon)) {
-    return <img src={icon} alt="" style={box} draggable={false} className={cx("shrink-0 rounded-[4px] object-contain", className)} />;
+  const imageSrc =
+    icon && /^https?:\/\//i.test(icon)
+      ? icon
+      : !icon
+        ? (favIconUrl && /^(?:https?:|data:image\/)/i.test(favIconUrl) ? favIconUrl : faviconForUrl(app.url))
+        : undefined;
+  const [failedSrc, setFailedSrc] = useState<string>();
+  useEffect(() => { setFailedSrc(undefined); }, [imageSrc]);
+
+  if (imageSrc && failedSrc !== imageSrc) {
+    return <img src={imageSrc} alt="" style={box} draggable={false} onError={() => setFailedSrc(imageSrc)}
+      className={cx("shrink-0 rounded-[4px] object-contain", className)} />;
   }
   if (icon && [...icon].length <= 2) {
     return <span aria-hidden style={{ ...box, fontSize: size - 2 }} className={cx("grid shrink-0 place-items-center leading-none", className)}>{icon}</span>;

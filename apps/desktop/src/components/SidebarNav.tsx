@@ -30,7 +30,7 @@ export function AppsNav() {
       return <div key={app.id} data-app-id={app.id} className={cx("group relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
         <button type="button" aria-current={active ? "page" : undefined} onClick={() => openWebApp(app.id)} title={`${app.name}\n${app.url}`}
           className={cx(row, "pr-7", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
-          <WebAppIcon app={app} />
+          <WebAppIcon app={app} favIconUrl={tab?.favIconUrl} />
           <span className="min-w-0 flex-1 truncate">{app.name}</span>
           {tab && <span className={cx("size-1.5 shrink-0 rounded-full", tab.agentActive ? "bg-info" : "bg-ok")} role="img"
             aria-label={tab.agentActive ? "An agent is using this app" : "Open in the pod browser"} />}

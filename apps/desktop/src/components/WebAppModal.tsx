@@ -22,6 +22,7 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
   const [name, setName] = useState(initial?.name ?? "");
   const [url, setUrl] = useState(initial?.url ?? "");
   const [icon, setIcon] = useState(initial?.icon ?? "");
+  const [showCustomIcon, setShowCustomIcon] = useState(!!initial?.icon);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const action = useAction();
   const normalized = normalizeWebAppUrl(url);
@@ -58,9 +59,15 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
         {invalid ? <span className="text-2xs font-normal text-bad">Enter an http or https address.</span>
           : normalized && normalized.replace(/\/$/, "") !== url.trim().replace(/\/$/, "") && <span className="text-2xs font-normal text-fg-3">Opens {normalized}</span>}
       </label>
-      <label className="label"><span>Icon <span className="font-normal text-fg-3">· optional emoji or image URL</span></span>
-        <input className="field" maxLength={300} placeholder="💬" value={icon} onChange={(event) => setIcon(event.target.value)} />
-      </label>
+      {showCustomIcon ? (
+        <label className="label"><span>Custom icon <span className="font-normal text-fg-3">· optional emoji or image URL (uses site favicon if blank)</span></span>
+          <input className="field" maxLength={300} placeholder="💬 or https://…" value={icon} onChange={(event) => setIcon(event.target.value)} />
+        </label>
+      ) : (
+        <button type="button" className="self-start text-xs text-fg-3 hover:text-fg-2" onClick={() => setShowCustomIcon(true)}>
+          + Custom icon (uses site favicon automatically)
+        </button>
+      )}
       <div className="flex items-center gap-2 border-t border-line pt-4">
         {appId && (confirmDelete
           ? <button type="button" className="btn btn-danger" disabled={action.busy} onClick={() => void action.run(async () => {

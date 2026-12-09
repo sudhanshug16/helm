@@ -268,7 +268,7 @@ function WebAppMode() {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-4">
-      <WebAppIcon app={app} size={18} />
+      <WebAppIcon app={app} favIconUrl={tab?.favIconUrl} size={18} />
       <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{app.name}</h1>
       <NavButtons tab={tab} />
       <span className="pill min-w-0 max-w-[280px] font-mono text-2xs" title={tab?.url ?? app.url}>
