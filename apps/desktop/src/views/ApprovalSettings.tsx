@@ -242,7 +242,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
           acp={acp ? acpModels : undefined} placeholder={acp ? undefined : DECISION_MODEL_DEFAULT_MODELS[draft.provider]}
           onChange={(model) => update({ model: acp ? model.trim() || ACP_DEFAULT_MODEL : model })} />
         {decisionApi
-          ? <label className="label">Allow threshold <span className="font-mono text-2xs text-fg-3 tnum">allow when p(allow) ≥ {draft.threshold.toFixed(2)}</span>
+          ? <label className="label"><span className="flex items-center justify-between gap-2">Allow threshold <span className="font-mono text-2xs font-normal text-fg-3 tnum">allow when p(allow) ≥ {draft.threshold.toFixed(2)}</span></span>
             <input className="field tnum" type="number" min={0.05} max={0.99} step={0.01} value={draft.threshold}
               onChange={(e) => update({ threshold: Math.min(0.99, Math.max(0.05, Number(e.target.value) || 0.5)) })} /></label>
           : <label className="label">Thinking / effort<select className="field" value={draft.effort} onChange={(e) => update({ effort: e.target.value as Effort })}>
