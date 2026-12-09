@@ -84,9 +84,9 @@ export function ProjectPicker() {
         <button role="menuitemradio" aria-checked={activeProjectId === project.id} type="button" onClick={() => pick(project.id)}
           className={cx(row, "pr-16", activeProjectId === project.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
           <ProjectDot color={project.color} /><span className="min-w-0 flex-1 truncate">{project.name}</span>
-          {activeProjectId === project.id && <Check size={13} className="group-hover:hidden" />}
+          {activeProjectId === project.id && <Check size={13} className="group-hover:hidden group-focus-within:hidden" />}
         </button>
-        <span className="absolute top-1/2 right-1 hidden -translate-y-1/2 items-center gap-0.5 group-hover:flex">
+        <span className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
           <button type="button" className="icon-btn size-6" title={`Edit ${project.name}`} aria-label={`Edit ${project.name}`}
             onClick={() => { setOpen(false); openProjectModal({ mode: "edit", id: project.id }); }}><Pencil size={12} /></button>
           <button type="button" className="icon-btn size-6" title={`Archive ${project.name}`} aria-label={`Archive ${project.name}`} disabled={action.busy}

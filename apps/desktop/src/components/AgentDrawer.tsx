@@ -100,8 +100,10 @@ export function TabContextChip({ choice, onChange, fallbackTabId }: {
   useEffect(() => {
     if (!open) return;
     const away = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } };
     document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
+    window.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
   }, [open]);
   if (!browserTabs.length) return null;
   const appFor = (item: PodBrowserTab) => item.appId ? webApps.find((candidate) => candidate.id === item.appId) : undefined;

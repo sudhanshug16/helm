@@ -208,7 +208,7 @@ export function TabStrip({ tabs, activeId, onSelect, onNew, onClose, onTogglePin
         {tab.agentActive && <Bot size={11} className="shrink-0 text-info" aria-label="Agent active" />}
       </button>
       {!tab.pinned && <>
-        <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100" title="Pin tab" aria-label={`Pin ${tab.title || "tab"}`}
+        <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title="Pin tab" aria-label={`Pin ${tab.title || "tab"}`}
           onClick={() => onTogglePin(tab)}><Pin size={10} /></button>
         <button type="button" className="icon-btn size-5" title="Close tab" aria-label={`Close ${tab.title || "tab"}`} onClick={() => onClose(tab.tabId)}><X size={11} /></button>
       </>}

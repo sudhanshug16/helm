@@ -148,6 +148,23 @@ function withAcpDefaults(role: Pick<AgentRoleTemplate, "allowedTools" | "policyP
   };
 }
 
+/** Safe wrapper around `splitArgs` so unclosed quotes show an inline error instead of crashing render. */
+export function trySplitArgs(raw: string | undefined): { args?: string[]; error?: string } {
+  const trimmed = raw?.trim();
+  if (!trimmed) return { args: undefined };
+  try {
+    return { args: splitArgs(trimmed) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Derive a valid lowercase agent handle (`[a-z][a-z0-9-]{1,31}`) from a display name. */
+export function slugifyAgentHandle(name: string): string {
+  const cleaned = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").replace(/^[^a-z]+/, "");
+  return cleaned.slice(0, 32).replace(/-+$/, "");
+}
+
 /** Create or edit an agent role. ACP roles pick a local harness and need no credential. */
 export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: () => void; onSaved?: (role: AgentRole) => void }) {
   const [pack, setPack] = useState<AgentRoleTemplate>();
@@ -192,10 +209,17 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
 
   // Harness launch used to list models: what's typed in Command / Arguments (on blur), else the saved launch for this preset.
   const [launchDraft, setLaunchDraft] = useState<{ preset: AcpPreset; command?: string; args?: string }>();
+  const [slugState, setSlugState] = useState<{ key: string; value: string; manual: boolean }>({
+    key: starterKey, value: starter?.slug ?? "", manual: !!starter?.slug,
+  });
+  const slugValue = slugState.key === starterKey ? slugState.value : (starter?.slug ?? "");
+  const slugManual = slugState.key === starterKey ? slugState.manual : !!starter?.slug;
   const savedLaunch = current?.provider === "acp" && current.acpPreset === preset ? current : undefined;
   const draftLaunch = launchDraft?.preset === preset ? launchDraft : undefined;
   const probeCommand = draftLaunch ? draftLaunch.command : savedLaunch?.acpCommand;
-  const probeArgs = draftLaunch ? (draftLaunch.args ? splitArgs(draftLaunch.args) : undefined) : savedLaunch?.acpArgs;
+  const parsedDraftArgs = draftLaunch ? trySplitArgs(draftLaunch.args) : undefined;
+  const probeArgs = draftLaunch ? parsedDraftArgs?.args : savedLaunch?.acpArgs;
+  const acpArgsError = acp ? parsedDraftArgs?.error : undefined;
   const acpModels = useAcpModels(preset, probeCommand, probeArgs, acp);
 
   // Model choice, reset whenever the runtime / provider / harness / starter changes.
@@ -212,30 +236,30 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
       e.preventDefault();
       const form = new FormData(e.currentTarget);
       const get = (field: string) => String(form.get(field) ?? "").trim();
-      const effort = get("effort") ? ReasoningEffort.parse(get("effort")) : undefined;
-      const args = get("acpArgs");
-      const modelConfig: ModelConfig = acp
-        ? {
-          provider: "acp", model: get("model") || ACP_DEFAULT_MODEL, effort, acpPreset: preset,
-          acpCommand: get("acpCommand") || undefined, acpArgs: args ? splitArgs(args) : undefined, acpCwd: get("acpCwd") || undefined,
-        }
-        : {
-          provider, model: get("model"), baseUrl: get("baseUrl") || undefined, effort, apiKeyEnvOrRef: get("credential") || undefined,
-          temperature: apiConfig?.temperature, maxTokens: apiConfig?.maxTokens,
-        };
-      const defaults = policy === "custom" ? { ...(starter?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS) } : { ...POLICY_PRESETS[policy].defaults };
-      const base: Pick<AgentRoleTemplate, "allowedTools" | "policyProfile"> = {
-        allowedTools: tools,
-        policyProfile: { name: starter?.policyProfile.name ?? get("slug"), defaults, rules: starter?.policyProfile.rules ?? [] },
-      };
-      const template: AgentRoleTemplate = {
-        name: get("name"), slug: get("slug"), description: get("description"),
-        kind: AgentKind.parse(get("kind")), defaultDomain: starter?.defaultDomain ?? "hybrid", systemInstructions: get("instructions"),
-        modelConfig,
-        ...(acp ? withAcpDefaults(base) : base),
-        allowedMcpServers: mcp, autoArchiveSideChats: starter?.autoArchiveSideChats ?? true, isDefaultPack: starter?.isDefaultPack ?? false,
-      };
       void action.run(async () => {
+        const effort = get("effort") ? ReasoningEffort.parse(get("effort")) : undefined;
+        const args = get("acpArgs");
+        const modelConfig: ModelConfig = acp
+          ? {
+            provider: "acp", model: get("model") || ACP_DEFAULT_MODEL, effort, acpPreset: preset,
+            acpCommand: get("acpCommand") || undefined, acpArgs: args ? splitArgs(args) : undefined, acpCwd: get("acpCwd") || undefined,
+          }
+          : {
+            provider, model: get("model"), baseUrl: get("baseUrl") || undefined, effort, apiKeyEnvOrRef: get("credential") || undefined,
+            temperature: apiConfig?.temperature, maxTokens: apiConfig?.maxTokens,
+          };
+        const defaults = policy === "custom" ? { ...(starter?.policyProfile.defaults ?? DEFAULT_RISK_VERDICTS) } : { ...POLICY_PRESETS[policy].defaults };
+        const base: Pick<AgentRoleTemplate, "allowedTools" | "policyProfile"> = {
+          allowedTools: tools,
+          policyProfile: { name: starter?.policyProfile.name ?? get("slug"), defaults, rules: starter?.policyProfile.rules ?? [] },
+        };
+        const template: AgentRoleTemplate = {
+          name: get("name"), slug: get("slug"), description: get("description"),
+          kind: AgentKind.parse(get("kind")), defaultDomain: starter?.defaultDomain ?? "hybrid", systemInstructions: get("instructions"),
+          modelConfig,
+          ...(acp ? withAcpDefaults(base) : base),
+          allowedMcpServers: mcp, autoArchiveSideChats: starter?.autoArchiveSideChats ?? true, isDefaultPack: starter?.isDefaultPack ?? false,
+        };
         const result = await call("agents.upsert", { id: role?.id, role: template });
         useHelmStore.setState((state) => {
           if (role && !state.roles.some((item) => item.id === role.id)) return {};
@@ -259,9 +283,13 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         {pack && <p className="text-xs text-fg-3">{pack.policyProfile.rules.length} starter policy rules included</p>}
       </div>}
       <div key={starterKey} className="grid grid-cols-3 gap-3">
-        <label className="label">Name<input className="field" name="name" autoFocus={!pack} required defaultValue={starter?.name} placeholder="Research" /></label>
+        <label className="label">Name<input className="field" name="name" autoFocus={!pack} required defaultValue={starter?.name} placeholder="Research"
+          onChange={(e) => {
+            if (!role && !slugManual) setSlugState({ key: starterKey, value: slugifyAgentHandle(e.target.value), manual: false });
+          }} /></label>
         <label className="label">Handle<div className="relative"><span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3">@</span>
-          <input className="field pl-6 font-mono text-sm" name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" defaultValue={starter?.slug} placeholder="research" /></div></label>
+          <input className="field pl-6 font-mono text-sm" name="slug" required pattern="[a-z][a-z0-9\-]{1,31}" value={slugValue}
+            onChange={(e) => setSlugState({ key: starterKey, value: e.target.value.toLowerCase(), manual: true })} placeholder="research" /></div></label>
         <label className="label">Lifecycle<select className="field" name="kind" defaultValue={starter?.kind ?? "permanent"}>{AgentKind.options.map((value) => <option key={value} value={value}>{textLabel(value)}</option>)}</select></label>
       </div>
 
@@ -303,10 +331,12 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
             <label className="label">Command<input className="field font-mono text-sm" key={`cmd-${preset}`} name="acpCommand" required={preset === "custom"}
               onBlur={(e) => setLaunchDraft((d) => ({ preset, command: e.target.value.trim() || undefined, args: d?.preset === preset ? d.args : savedLaunch?.acpArgs && joinArgs(savedLaunch.acpArgs) }))}
               defaultValue={current?.acpPreset === preset ? current?.acpCommand : undefined} placeholder={detected?.path ?? spec?.command ?? "/path/to/acp-agent"} /></label>
-            <label className="label">Arguments<input className="field font-mono text-sm" key={`args-${preset}`} name="acpArgs"
+            <label className="label">Arguments<input className={cx("field font-mono text-sm", acpArgsError && "border-bad")} key={`args-${preset}`} name="acpArgs"
+              aria-invalid={!!acpArgsError}
               onBlur={(e) => setLaunchDraft((d) => ({ preset, command: d?.preset === preset ? d.command : savedLaunch?.acpCommand, args: e.target.value.trim() || undefined }))}
               defaultValue={current?.acpPreset === preset && current?.acpArgs ? joinArgs(current.acpArgs) : undefined} placeholder={spec?.args.length ? joinArgs(spec.args) : "none"}
-              title={'Quote arguments with spaces, e.g. --cwd "/Users/me/My Project"'} /></label>
+              title={'Quote arguments with spaces, e.g. --cwd "/Users/me/My Project"'} />
+              {acpArgsError && <span role="alert" className="text-2xs font-normal text-bad">{acpArgsError}</span>}</label>
             <label className="label">Working directory<input className="field font-mono text-sm" name="acpCwd" defaultValue={current?.acpCwd} placeholder="Daemon working directory" /></label>
             <ModelPicker key={modelKey} provider="acp" name="model" label="Model" value={model} acp={acpModels}
               onChange={(value) => setModelDraft({ key: modelKey, value })} />
@@ -356,7 +386,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
       <label key={`instructions-${starterKey}`} className="label">Instructions<textarea className="field" name="instructions" rows={4} required defaultValue={starter?.systemInstructions} placeholder="Describe the agent’s role, standards, and boundaries." /></label>
       <div className="flex justify-end gap-2 border-t border-line pt-4">
         <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy}>{action.busy && <Spinner size={12} className="text-primary-ink" />}{role ? "Save agent" : "Create agent"}</button>
+        <button className="btn btn-primary" disabled={action.busy || !!acpArgsError}>{action.busy && <Spinner size={12} className="text-primary-ink" />}{role ? "Save agent" : "Create agent"}</button>
       </div>
     </form>
   </Modal>;

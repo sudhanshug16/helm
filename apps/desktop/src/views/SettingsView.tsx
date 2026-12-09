@@ -231,7 +231,7 @@ export function PodsPanel() {
             {confirming === row.key
               ? <button className="btn btn-danger h-7 px-2 text-xs" autoFocus disabled={!!busyRow} onBlur={() => setConfirming(undefined)}
                   title="Stops syncing with this pod until you add it again" onClick={() => void removeRow(row)}>Remove?</button>
-              : <button className="icon-btn size-7 opacity-50 group-hover:opacity-100 hover:text-bad" title="Remove pod" aria-label={`Remove ${pod?.name ?? peer?.baseUrl}`}
+              : <button className="icon-btn size-7 opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-bad" title="Remove pod" aria-label={`Remove ${pod?.name ?? peer?.baseUrl}`}
                   disabled={!!busyRow} onClick={() => setConfirming(row.key)}><X size={13} /></button>}
           </span>}
         </div>;
@@ -397,7 +397,7 @@ function RunsOverview() {
               <td className="px-4 py-2.5"><Pill tone={run.status === "running" ? "info" : run.status === "waiting_decision" ? "warn" : "quiet"}>{textLabel(run.status)}</Pill>
                 {run.startedAt && <span className="ml-2 text-2xs text-fg-3 tnum">{age(run.startedAt)}</span>}</td>
               <td className="px-4 py-2.5 text-right text-fg-2 tnum">{compact.format(run.inputTokens + run.outputTokens)}</td>
-              <td className="px-4 py-2.5 text-right"><button className="btn btn-danger h-6 px-2 text-xs opacity-60 group-hover:opacity-100" disabled={action.busy} onClick={() => void action.run(async () => {
+              <td className="px-4 py-2.5 text-right"><button className="btn btn-danger h-6 px-2 text-xs opacity-60 group-hover:opacity-100 focus-visible:opacity-100" disabled={action.busy} onClick={() => void action.run(async () => {
                 const result = await call("runs.cancel", { runId: run.id });
                 useHelmStore.setState((state) => ({ runs: upsert(state.runs, result.run) }));
               })}><Square size={9} fill="currentColor" /> Stop</button></td>

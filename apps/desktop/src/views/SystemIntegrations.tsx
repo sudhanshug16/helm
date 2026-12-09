@@ -202,11 +202,12 @@ function SecretsPanel() {
         notify(`Saved · reference it as ${ref}`);
       });
     }}>
-      <label className="label min-w-[140px] flex-1">Name<input className="field font-mono text-sm" value={name} onChange={(e) => setName(e.target.value)}
-        required pattern="[\w./\-]+" placeholder="linear_token" spellCheck={false} autoComplete="off" /></label>
+      <label className="label min-w-[140px] flex-1">Name<input className={cx("field font-mono text-sm", name.trim() && !validName && "border-bad")} value={name} onChange={(e) => setName(e.target.value)}
+        required pattern="[\w./\-]+" aria-invalid={!!name.trim() && !validName} placeholder="linear_token" spellCheck={false} autoComplete="off" /></label>
       <label className="label min-w-[180px] flex-[2]">Value<input className="field font-mono text-sm" type="password" value={value} onChange={(e) => setValue(e.target.value)}
         required placeholder="Write-only · never shown again" autoComplete="new-password" spellCheck={false} /></label>
       <button className="btn btn-primary h-8" disabled={action.busy || !validName || !value}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Save</button>
+      {name.trim() && !validName && <p role="alert" className="basis-full text-2xs text-bad">Secret names can use letters, numbers, _, ., /, and - (no spaces).</p>}
     </form>
     {names ? names.length ? names.map((secret) => <Row key={secret} icon={KeyRound} title={secret} detail={`secret:${secret}`} mono>
       <span className="font-mono text-2xs text-fg-3" aria-label="Value hidden">••••••••</span>

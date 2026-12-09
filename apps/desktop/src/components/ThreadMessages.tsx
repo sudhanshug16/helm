@@ -108,7 +108,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
         <strong className="text-sm font-semibold text-fg">{message.authorName || (message.authorType === "system" ? "Helm" : "Unknown")}</strong>
         {message.authorType === "system" && <Pill>system</Pill>}
         <time className="text-2xs text-fg-3 tnum" title={dateTime(message.createdAt)}>{shortTime(message.createdAt)}</time>
-        {onFork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover:opacity-100" type="button" title="Branch a side chat from here"
+        {onFork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" type="button" title="Branch a side chat from here"
           aria-label="Branch from this message" disabled={action.busy} onClick={() => void action.run(() => onFork(message))}><GitBranch size={12} /></button>}
       </header>
       <div className={cx("min-w-0", owner && chat && "mt-1 rounded-lg border border-line bg-surface px-3.5 py-2.5")}>

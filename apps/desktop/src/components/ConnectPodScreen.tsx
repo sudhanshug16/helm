@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, Copy, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
+import { ArrowRight, Check, Copy, Eye, EyeOff, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { isDesktop } from "../lib/desktop-bridge";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
@@ -120,6 +120,7 @@ export function ConnectPodScreen() {
   const [url, setUrl] = useState(origin);
   const [token, setToken] = useState("");
   const [showToken, setShowToken] = useState(false);
+  const [revealToken, setRevealToken] = useState(false);
   const [error, setError] = useState("");
   const seconds = useCountdown(nextRetryAt);
   const needsToken = issueCode === "unauthorized";
@@ -204,8 +205,13 @@ export function ConnectPodScreen() {
               autoComplete="off" placeholder={`${DEFAULT_DAEMON} or helm-mesh:…`} aria-invalid={!!error} />
           </label>
           {tokenVisible ? <label className="label animate-fade-in">Pairing token
-            <input className="field h-9 font-mono text-sm" type="password" value={token} onChange={(e) => setToken(e.target.value)}
-              autoComplete="off" placeholder="HELM_TOKEN from the pod" autoFocus={needsToken} />
+            <div className="relative">
+              <input className="field h-9 pr-9 font-mono text-sm" type={revealToken ? "text" : "password"} value={token} onChange={(e) => setToken(e.target.value)}
+                autoComplete="off" placeholder="HELM_TOKEN from the pod" autoFocus={needsToken} />
+              <button type="button" className="icon-btn absolute top-1/2 right-1 size-7 -translate-y-1/2" tabIndex={-1}
+                aria-label={revealToken ? "Hide pairing token" : "Show pairing token"} title={revealToken ? "Hide" : "Show"}
+                onClick={() => setRevealToken((v) => !v)}>{revealToken ? <EyeOff size={13} /> : <Eye size={13} />}</button>
+            </div>
           </label> : <button type="button" onClick={() => setShowToken(true)}
             className="-mt-1 self-start text-xs text-fg-3 underline decoration-line-2 underline-offset-2 hover:text-fg-2">Remote pod? Add a pairing token</button>}
           {error && <p role="alert" className="text-xs text-bad">{error}</p>}

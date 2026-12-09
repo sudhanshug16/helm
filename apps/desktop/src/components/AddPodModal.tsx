@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CircleAlert, CircleCheck, KeyRound, Link2 } from "lucide-react";
+import { CircleAlert, CircleCheck, Eye, EyeOff, KeyRound, Link2 } from "lucide-react";
 import { normalizePodUrl, parseMeshJoinCode, type DaemonSystemOutput, type PeerSyncProgress } from "@helm/protocol";
 import { syncPeerName, syncStatsText } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -38,6 +38,7 @@ export function AddPodModal({ close, onPaired }: { close: () => void; onPaired: 
   const [code, setCode] = useState("");
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
+  const [revealToken, setRevealToken] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   /** The target's progress entry when this attempt started (`null` = not started). */
@@ -128,8 +129,13 @@ export function AddPodModal({ close, onPaired }: { close: () => void; onPaired: 
         </label>
         {urlError && <p className="-mt-1.5 text-xs text-warn">{urlError}</p>}
         <label className="label">Mesh token
-          <input className="field font-mono text-sm" type="password" value={token} spellCheck={false} autoComplete="off" disabled={busy}
-            placeholder="From the other pod's credentials.json" onChange={(e) => { setToken(e.target.value); setError(""); }} />
+          <div className="relative">
+            <input className="field pr-9 font-mono text-sm" type={revealToken ? "text" : "password"} value={token} spellCheck={false} autoComplete="off" disabled={busy}
+              placeholder="From the other pod's credentials.json" onChange={(e) => { setToken(e.target.value); setError(""); }} />
+            <button type="button" className="icon-btn absolute top-1/2 right-1 size-7 -translate-y-1/2" tabIndex={-1}
+              aria-label={revealToken ? "Hide mesh token" : "Show mesh token"} title={revealToken ? "Hide" : "Show"}
+              onClick={() => setRevealToken((v) => !v)}>{revealToken ? <EyeOff size={13} /> : <Eye size={13} />}</button>
+          </div>
         </label>
         <p className="-mt-1.5 text-xs text-fg-3">This pod switches to that mesh token. Leave it empty if both pods already share one.</p>
       </div>}

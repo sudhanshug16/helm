@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, KeyRound, Trash2 } from "lucide-react";
+import { ChevronDown, Eye, EyeOff, KeyRound, Trash2 } from "lucide-react";
 import { ConnectorKind, type ConnectorConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { textLabel } from "../lib/presentation";
@@ -84,6 +84,7 @@ function SecretRefInput({
   defaultSecretName: string;
 }) {
   const [mode, setMode] = useState<"paste" | "ref">(value.ref ? "ref" : "paste");
+  const [shown, setShown] = useState(false);
   const isStored = value.ref.startsWith("secret:") || value.ref.startsWith("env:");
   return <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-field/50 p-3">
     <div className="flex items-center gap-2">
@@ -105,15 +106,21 @@ function SecretRefInput({
       </div>
     </div>
     {mode === "paste" ? (
-      <input
-        className="field font-mono text-sm"
-        type="password"
-        autoComplete="new-password"
-        spellCheck={false}
-        value={value.raw}
-        onChange={(e) => onChange({ ...value, raw: e.target.value })}
-        placeholder={isStored ? `Leave blank to keep ${value.ref}, or paste new token…` : placeholder}
-      />
+      <div className="relative">
+        <input
+          className="field pr-9 font-mono text-sm"
+          type={shown ? "text" : "password"}
+          autoComplete="new-password"
+          spellCheck={false}
+          value={value.raw}
+          onChange={(e) => onChange({ ...value, raw: e.target.value })}
+          placeholder={isStored ? `Leave blank to keep ${value.ref}, or paste new token…` : placeholder}
+        />
+        <button type="button" className="icon-btn absolute top-1/2 right-1 size-7 -translate-y-1/2" tabIndex={-1}
+          aria-label={shown ? `Hide ${label}` : `Show ${label}`} title={shown ? "Hide" : "Show"} onClick={() => setShown((v) => !v)}>
+          {shown ? <EyeOff size={13} /> : <Eye size={13} />}
+        </button>
+      </div>
     ) : (
       <div className="flex gap-2">
         <input
@@ -170,6 +177,17 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
 
   // Generic webhook fields
   const [webhookSecret, setWebhookSecret] = useState<SecretFieldValue>(() => emptySecret(str(initial.secret)));
+
+  const rawJsonError = (() => {
+    if (!showRaw) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(rawJson || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "Connector settings must be a JSON object.";
+      return undefined;
+    } catch (error) {
+      return error instanceof Error ? error.message : "Invalid JSON";
+    }
+  })();
 
   const action = useAction();
 
@@ -380,9 +398,12 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
       {showRaw && (
         <div className="flex flex-col gap-1.5">
           <label className="label">Raw settings (JSON)
-            <textarea className="field font-mono text-sm" rows={7} value={rawJson} onChange={(e) => setRawJson(e.target.value)} spellCheck={false} />
+            <textarea className={cx("field font-mono text-sm", rawJsonError && "border-bad")} rows={7} value={rawJson}
+              aria-invalid={!!rawJsonError} onChange={(e) => setRawJson(e.target.value)} spellCheck={false} />
           </label>
-          <p className="text-2xs text-fg-3">Reference credentials with <span className="font-mono">secret:name</span> or <span className="font-mono">env:VAR</span> — raw secrets are rejected.</p>
+          {rawJsonError
+            ? <p role="alert" className="text-2xs text-bad">{rawJsonError}</p>
+            : <p className="text-2xs text-fg-3">Reference credentials with <span className="font-mono">secret:name</span> or <span className="font-mono">env:VAR</span> — raw secrets are rejected.</p>}
         </div>
       )}
 
@@ -413,7 +434,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
           })}><Trash2 size={13} /> Confirm delete</button>
           : <button type="button" className="btn btn-ghost text-fg-3 hover:text-bad" onClick={() => setConfirmDelete(true)}><Trash2 size={13} /> Delete</button>)}
         <button type="button" className="btn btn-ghost ml-auto" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy}>
+        <button className="btn btn-primary" disabled={action.busy || !!rawJsonError}>
           {action.busy && <Spinner size={12} className="text-primary-ink" />} Save connector
         </button>
       </div>
