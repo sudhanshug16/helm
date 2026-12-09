@@ -331,6 +331,10 @@ export function AppShell() {
     return () => { unsubToggle(); unsubCancel(); };
   }, [mode, session]);
   useEffect(() => {
+    // Keep Helm's OS Dock/app badge strictly for Helm's Inbox (Web Apps show their own OS status bar badges).
+    getDesktopBridge()?.setAppBadge?.(mode === "live" ? count : 0);
+  }, [mode, count]);
+  useEffect(() => {
     if (!notices.length) return;
     const timer = setTimeout(dismissNotice, 4800);
     return () => clearTimeout(timer);

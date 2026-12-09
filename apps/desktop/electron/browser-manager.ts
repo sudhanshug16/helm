@@ -15,13 +15,15 @@ import type {
   DesktopBridgeStatus, DesktopTabBounds, DesktopTabNavigateInput, DesktopTabOpenInput, DesktopTabUpdateInput,
 } from "../src/lib/desktop-bridge";
 import {
-  convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseWebNotification, type RawWebNotification,
+  convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
+  type RawWebNotification, type WebAppBadge,
 } from "../src/lib/web-app-routing";
 import {
   PodBridge, TakeoverError, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
 } from "./browser-core";
 import { EVENTS } from "./channels";
+import { TrayManager } from "./tray-manager";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
@@ -52,6 +54,11 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 export class BrowserManager {
   private readonly tabs = new Map<number, Tab>();
+  private readonly popouts = new Map<string, { window: BrowserWindow; tabId: number }>();
+  private readonly appBadges = new Map<string, WebAppBadge>();
+  private readonly apiBadgeApps = new Set<string>();
+  private readonly preloadedApps = new Set<string>();
+  private readonly preloadTimers = new Set<ReturnType<typeof setTimeout>>();
   private webApps: WebApp[] = [];
   private nextId = 1;
   private visibleId?: number;
@@ -59,11 +66,20 @@ export class BrowserManager {
   private disposed = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
+  private readonly trays: TrayManager;
   readonly bridge: PodBridge;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
     this.ses = session.fromPartition(BROWSER_PARTITION);
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
+    this.trays = new TrayManager({
+      focusApp: (appId) => this.focusApp(appId),
+      popOutApp: (appId) => { this.popOutApp(appId); },
+      dockApp: (appId) => { this.dockApp(appId); },
+      reloadApp: (appId) => this.reloadApp(appId),
+      disableTray: (appId) => this.disableAppTray(appId),
+      isPoppedOut: (appId) => this.popouts.has(appId),
+    });
     this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
     // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
     this.ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
@@ -96,13 +112,181 @@ export class BrowserManager {
     return [...this.tabs.values()].map((tab) => ({ ...tab.info }));
   }
 
-  /** Sync configured sidebar Web Apps from the shell for URL→App routing, deep links, and home revert. */
+  /** Sync configured sidebar Web Apps from the shell for URL→App routing, OS tray icons, preloading, and home revert. */
   setWebApps(apps: readonly WebApp[]): void {
     this.webApps = [...apps];
     for (const tab of this.tabs.values()) {
       if (!tab.info.appId) continue;
       const app = this.webApps.find((item) => item.id === tab.info.appId);
       if (app) tab.homeUrl = app.url;
+    }
+    this.trays.syncApps(this.webApps);
+
+    // Preload configured Web Apps silently in the background (staggered) so Slack / Gmail notifications & badges stay live right from launch.
+    let delay = 250;
+    for (const app of this.webApps) {
+      if (app.preloadOnStart === false && !app.showInTray) continue;
+      if (this.preloadedApps.has(app.id)) continue;
+      this.preloadedApps.add(app.id);
+      const hasTab = [...this.tabs.values()].some((tab) => tab.info.appId === app.id);
+      if (hasTab) continue;
+      const appId = app.id;
+      const timer = setTimeout(() => {
+        this.preloadTimers.delete(timer);
+        if (this.disposed) return;
+        const stillExists = this.webApps.some((item) => item.id === appId);
+        const alreadyOpen = [...this.tabs.values()].some((tab) => tab.info.appId === appId);
+        if (stillExists && !alreadyOpen) {
+          try { this.openTab({ appId, activate: false }); } catch { /* ignore */ }
+        }
+      }, delay);
+      this.preloadTimers.add(timer);
+      delay += 400;
+    }
+  }
+
+  /** Focus a Web App in its pop-out window, or bring Helm to the foreground and switch to it. */
+  focusApp(appId: string): void {
+    const popped = this.popouts.get(appId);
+    if (popped && !popped.window.isDestroyed()) {
+      if (popped.window.isMinimized()) popped.window.restore();
+      popped.window.show();
+      popped.window.focus();
+      const tab = this.tabs.get(popped.tabId);
+      if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
+      return;
+    }
+    if (!this.win.isDestroyed()) {
+      if (this.win.isMinimized()) this.win.restore();
+      this.win.show();
+      this.win.focus();
+    }
+    const existing = [...this.tabs.values()].find((tab) => tab.info.appId === appId);
+    const tabId = existing ? existing.info.tabId : this.openTab({ appId, activate: true }).tab.tabId;
+    this.activate(tabId);
+    this.emitAppRoute(appId, tabId);
+  }
+
+  /** Move a Web App's live WebContentsView into a standalone OS window (keeping login & scroll state). */
+  popOutApp(appId: string): { poppedOut: string[] } {
+    const existingPop = this.popouts.get(appId);
+    if (existingPop && !existingPop.window.isDestroyed()) {
+      if (existingPop.window.isMinimized()) existingPop.window.restore();
+      existingPop.window.show();
+      existingPop.window.focus();
+      return { poppedOut: [...this.popouts.keys()] };
+    }
+
+    const app = this.webApps.find((item) => item.id === appId);
+    let tab = [...this.tabs.values()].find((item) => item.info.appId === appId);
+    if (!tab) {
+      const opened = this.openTab({ appId, activate: false });
+      tab = this.tabs.get(opened.tab.tabId);
+    }
+    if (!tab) return { poppedOut: [...this.popouts.keys()] };
+
+    const tabId = tab.info.tabId;
+    if (this.visibleId === tabId) this.visibleId = undefined;
+    try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
+
+    const popWin = new BrowserWindow({
+      title: app?.name || tab.info.title || "Helm Web App",
+      width: 1200,
+      height: 820,
+      minWidth: 520,
+      minHeight: 420,
+      backgroundColor: "#090a0d",
+      autoHideMenuBar: true,
+    });
+    popWin.contentView.addChildView(tab.view);
+    tab.view.setVisible(true);
+
+    const syncPopBounds = () => {
+      if (popWin.isDestroyed() || !this.tabs.has(tabId)) return;
+      const { width, height } = popWin.getContentBounds();
+      tab!.view.setBounds({ x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) });
+    };
+    syncPopBounds();
+    popWin.on("resize", syncPopBounds);
+    popWin.on("focus", () => {
+      if (this.tabs.has(tabId) && !tab!.view.webContents.isDestroyed()) {
+        tab!.view.webContents.focus();
+      }
+    });
+    popWin.on("close", () => {
+      if (!this.popouts.has(appId)) return;
+      this.popouts.delete(appId);
+      try { popWin.contentView.removeChildView(tab!.view); } catch { /* ignore */ }
+      if (!this.disposed && !this.win.isDestroyed() && this.tabs.has(tabId)) {
+        tab!.view.setVisible(false);
+        this.win.contentView.addChildView(tab!.view);
+      }
+      this.emitPopoutChanged();
+      this.trays.refreshAppMenu(appId);
+    });
+
+    this.popouts.set(appId, { window: popWin, tabId });
+    this.emitPopoutChanged();
+    this.trays.refreshAppMenu(appId);
+    if (!tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
+    return { poppedOut: [...this.popouts.keys()] };
+  }
+
+  /** Dock a popped-out Web App window back into Helm's main window. */
+  dockApp(appId: string): { poppedOut: string[] } {
+    const popped = this.popouts.get(appId);
+    if (!popped) return { poppedOut: [...this.popouts.keys()] };
+    const { window: popWin, tabId } = popped;
+    if (!popWin.isDestroyed()) popWin.close();
+    else this.popouts.delete(appId);
+    if (!this.win.isDestroyed()) {
+      if (this.win.isMinimized()) this.win.restore();
+      this.win.show();
+      this.win.focus();
+    }
+    if (this.tabs.has(tabId)) {
+      this.activate(tabId);
+      this.emitAppRoute(appId, tabId);
+    }
+    return { poppedOut: [...this.popouts.keys()] };
+  }
+
+  private reloadApp(appId: string): void {
+    const tab = [...this.tabs.values()].find((item) => item.info.appId === appId);
+    if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
+  }
+
+  private disableAppTray(appId: string): void {
+    this.webApps = this.webApps.map((app) => (app.id === appId ? { ...app, showInTray: false } : app));
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.appTrayDisabled, appId);
+    }
+  }
+
+  private emitPopoutChanged(): void {
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.appPopoutChanged, [...this.popouts.keys()]);
+    }
+  }
+
+  /** Handle `navigator.setAppBadge` / `clearAppBadge` forwarded from an embedded tab. */
+  handleTabBadge(sender: WebContents, raw: { count?: unknown; hasDot?: unknown }): void {
+    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const appId = tab?.info.appId;
+    if (!appId) return;
+    const count = Math.max(0, Math.floor(Number(raw.count) || 0));
+    const hasDot = !!raw.hasDot && count === 0;
+    this.apiBadgeApps.add(appId);
+    this.updateAppBadge(appId, { count, hasDot });
+  }
+
+  private updateAppBadge(appId: string, badge: WebAppBadge): void {
+    const prev = this.appBadges.get(appId);
+    if (prev && prev.count === badge.count && prev.hasDot === badge.hasDot) return;
+    this.appBadges.set(appId, badge);
+    this.trays.setBadge(appId, badge);
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.appBadgeChanged, { appId, ...badge });
     }
   }
 
@@ -162,7 +346,14 @@ export class BrowserManager {
     if (!tab) return { tabs: this.list() };
     this.tabs.delete(tabId);
     tab.generation++;
-    if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view);
+    for (const [appId, popped] of this.popouts) {
+      if (popped.tabId !== tabId) continue;
+      this.popouts.delete(appId);
+      try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
+      this.emitPopoutChanged();
+      this.trays.refreshAppMenu(appId);
+    }
+    try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     const contents = tab.view.webContents;
     try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
     if (!contents.isDestroyed()) contents.close();
@@ -216,8 +407,11 @@ export class BrowserManager {
 
   /** Position the visible tab inside the renderer's stage, or hide every tab view. */
   setBounds(bounds: DesktopTabBounds): void {
-    const show = bounds.visible && bounds.tabId !== undefined && this.tabs.has(bounds.tabId) && bounds.width > 0 && bounds.height > 0;
+    const poppedTabIds = new Set([...this.popouts.values()].map((item) => item.tabId));
+    const show = bounds.visible && bounds.tabId !== undefined && !poppedTabIds.has(bounds.tabId)
+      && this.tabs.has(bounds.tabId) && bounds.width > 0 && bounds.height > 0;
     for (const [tabId, tab] of this.tabs) {
+      if (poppedTabIds.has(tabId)) continue;
       const visible = show && tabId === bounds.tabId;
       if (visible) {
         tab.view.setBounds({
@@ -262,6 +456,13 @@ export class BrowserManager {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.emitTimer);
+    for (const timer of this.preloadTimers) clearTimeout(timer);
+    this.preloadTimers.clear();
+    this.trays.dispose();
+    for (const popped of this.popouts.values()) {
+      try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
+    }
+    this.popouts.clear();
     this.bridge.disconnect();
     for (const tabId of [...this.tabs.keys()]) {
       try { this.closeTab(tabId); } catch { /* window already closing */ }
@@ -341,6 +542,16 @@ export class BrowserManager {
     tab.info.loading = contents.isLoading();
     tab.info.canGoBack = contents.navigationHistory.canGoBack();
     tab.info.canGoForward = contents.navigationHistory.canGoForward();
+    if (tab.info.appId) {
+      const popped = this.popouts.get(tab.info.appId);
+      if (popped && popped.tabId === tab.info.tabId && !popped.window.isDestroyed() && tab.info.title) {
+        popped.window.setTitle(tab.info.title);
+      }
+      const parsed = parseBadgeFromTitle(tab.info.title);
+      if (!this.apiBadgeApps.has(tab.info.appId) || parsed.count > 0) {
+        this.updateAppBadge(tab.info.appId, parsed);
+      }
+    }
     this.changed();
   }
 
@@ -354,8 +565,12 @@ export class BrowserManager {
     contents.on("page-title-updated", refresh);
     contents.on("page-favicon-updated", (_event, favicons) => {
       const icon = favicons.find((value) => /^(https?:|data:image\/)/.test(value));
-      if (icon) tab.info.favIconUrl = icon;
-      else delete tab.info.favIconUrl;
+      if (icon) {
+        tab.info.favIconUrl = icon;
+        if (tab.info.appId) this.trays.setFavicon(tab.info.appId, icon);
+      } else {
+        delete tab.info.favIconUrl;
+      }
       this.changed();
     });
     contents.on("will-navigate", (event, url) => {
@@ -463,6 +678,18 @@ export class BrowserManager {
     });
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.notification, parsed);
+    }
+    // If a Web App doesn't report unread counts via Badging API or title, bump its tray badge on background notifications.
+    if (tab.info.appId && !this.apiBadgeApps.has(tab.info.appId)) {
+      const isVisible = this.visibleId === tab.info.tabId && !this.win.isDestroyed() && this.win.isFocused();
+      const popped = this.popouts.get(tab.info.appId);
+      const popFocused = !!popped && !popped.window.isDestroyed() && popped.window.isFocused();
+      if (!isVisible && !popFocused) {
+        const cur = this.appBadges.get(tab.info.appId);
+        if (!cur || (cur.count === 0 && !cur.hasDot)) {
+          this.updateAppBadge(tab.info.appId, { count: (cur?.count ?? 0) + 1, hasDot: false });
+        }
+      }
     }
     if (!Notification.isSupported()) return;
     const osNotif = new Notification({

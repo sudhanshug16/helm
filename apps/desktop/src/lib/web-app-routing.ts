@@ -258,3 +258,55 @@ export function parseWebNotification(
     receivedAt,
   };
 }
+
+export interface WebAppBadge {
+  count: number;
+  hasDot: boolean;
+}
+
+const VALID_BADGE_COUNT = (n: number): boolean => Number.isFinite(n) && n > 0 && n <= 9999 && !(n >= 1900 && n <= 2100);
+
+/**
+ * Extract live unread count or unread-dot indicator from a Web App's document title.
+ * Handles Slack (`* Slack`, `! Slack`, `(3) Slack | ...`, `Slack | 5 new items`),
+ * Gmail (`Inbox (42) - you@gmail.com - Gmail`), Linear/WhatsApp (`(12) WhatsApp`), and `[7] App`.
+ */
+export function parseBadgeFromTitle(title: string): WebAppBadge {
+  const trimmed = title.trim();
+  if (!trimmed) return { count: 0, hasDot: false };
+
+  // 1. Leading counter: "(3) Slack", "[12] Linear", "(99+) WhatsApp"
+  const leading = trimmed.match(/^\s*[([（]\s*(\d+)\+?\s*[)\]）]/);
+  if (leading) {
+    const n = Number(leading[1]);
+    if (VALID_BADGE_COUNT(n)) return { count: n, hasDot: false };
+  }
+
+  // 2. Gmail / Slack / web counter inside title: "Inbox (42) - Gmail", "Slack (5)", "3 new items"
+  const inboxOrParen = trimmed.match(/\b(?:inbox|unread|messages?|notifications?)\s*\(\s*(\d+)\+?\s*\)/i)
+    ?? trimmed.match(/\(\s*(\d+)\+?\s*\)\s*$/);
+  if (inboxOrParen) {
+    const n = Number(inboxOrParen[1]);
+    if (VALID_BADGE_COUNT(n)) return { count: n, hasDot: false };
+  }
+
+  const newItems = trimmed.match(/[|—–-]\s*(\d+)\+?\s+new\s+(?:item|message|notification)s?\b/i);
+  if (newItems) {
+    const n = Number(newItems[1]);
+    if (VALID_BADGE_COUNT(n)) return { count: n, hasDot: false };
+  }
+
+  // 3. Unread dot / asterisk / bang prefix used by Slack & web apps: "* Slack", "• Slack", "! Slack", "🔴 Slack"
+  if (/^(?:[*•●◦!🔴🔵🟠]\s+|\[!\])/.test(trimmed)) {
+    return { count: 0, hasDot: true };
+  }
+
+  return { count: 0, hasDot: false };
+}
+
+/** Compact label for OS status bar (macOS menu bar title) and sidebar pills. */
+export function formatBadgeCount(count: number, hasDot: boolean): string {
+  if (count > 99) return "99+";
+  if (count > 0) return String(Math.floor(count));
+  return hasDot ? "•" : "";
+}

@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
+import { AppWindow, Bell, BellOff, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
 import { sortWebApps, urlHost } from "../lib/browser";
 import { modKey } from "../lib/presentation";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
-import { isAwayFromHome } from "../lib/web-app-routing";
+import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
 import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, RoleAvatar, Spinner } from "./ui";
@@ -45,9 +45,9 @@ const SECTION_META = {
  */
 export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaiting: boolean }) {
   const {
-    section, webApps, browserTabs, activeAppId, activeAppTabs, appUnread, sidebarOrder,
+    section, webApps, browserTabs, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
-    openWebAppModal, setSidebarOrder, notify,
+    popOutWebApp, dockWebApp, upsertWebApp, openWebAppModal, setSidebarOrder, notify,
   } = useHelmStore(useShallow((state) => ({
     section: state.section,
     webApps: state.webApps,
@@ -55,13 +55,19 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     activeAppId: state.section === "app" ? state.activeAppId : undefined,
     activeAppTabs: state.activeAppTabs,
     appUnread: state.appUnread,
+    appBadges: state.appBadges,
+    poppedOutApps: state.poppedOutApps,
     sidebarOrder: state.sidebarOrder,
+    hasNative: !!state.nativeBrowser,
     navigate: state.navigate,
     openWebApp: state.openWebApp,
     newWebAppTab: state.newWebAppTab,
     revertWebAppTab: state.revertWebAppTab,
     closeBrowserTab: state.closeBrowserTab,
     navigateBrowserTab: state.navigateBrowserTab,
+    popOutWebApp: state.popOutWebApp,
+    dockWebApp: state.dockWebApp,
+    upsertWebApp: state.upsertWebApp,
     openWebAppModal: state.openWebAppModal,
     setSidebarOrder: state.setSidebarOrder,
     notify: state.notify,
@@ -134,7 +140,20 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
       const activeTabId = activeAppId === app.id ? (activeAppTabs[app.id] ?? mainTab?.tabId) : undefined;
       const mainActive = app.id === activeAppId && (!mainTab || activeTabId === mainTab.tabId);
       const away = mainTab ? isAwayFromHome(mainTab.url, app.url) : false;
-      const unread = appUnread[app.id] ?? 0;
+      const liveBadge = appBadges[app.id];
+      const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
+      const hasDot = unread === 0 && !!liveBadge?.hasDot;
+      const poppedOut = poppedOutApps.includes(app.id);
+      const toggleTray = () => void upsertWebApp({
+        id: app.id,
+        name: app.name,
+        url: app.url,
+        icon: app.icon ?? null,
+        urlPatterns: app.urlPatterns ?? null,
+        showInTray: !app.showInTray,
+        preloadOnStart: !app.showInTray ? true : app.preloadOnStart,
+        order: app.order,
+      }).then(() => notify(app.showInTray ? `${app.name} hidden from status bar` : `${app.name} pinned to status bar`), fail);
 
       return <div key={entry.key} data-app-id={app.id} data-sidebar-key={entry.key} draggable
         onDragStart={(event) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); }}
@@ -148,14 +167,17 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={() => openWebApp(app.id, mainTab?.tabId)}
-            title={`${app.name}${shortcut}\n${mainTab?.url || app.url}\nRight-click for options · Drag to reorder`}
+            title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}\nRight-click for options · Drag to reorder`}
             className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
+            {poppedOut && <ExternalLink size={11} className="shrink-0 text-fg-3 group-hover:opacity-0" aria-label="Open in separate window" />}
             {unread > 0
-              ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{unread}</span>
-              : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
-                aria-label="An agent is using this app" title="An agent is using this app" />}
+              ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
+              : hasDot
+                ? <span className="size-1.5 shrink-0 rounded-full bg-info group-hover:opacity-0" role="img" aria-label="Unread activity" title="Unread activity" />
+                : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
+                  aria-label="An agent is using this app" title="An agent is using this app" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
             <button type="button"
@@ -183,6 +205,16 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             onClick={() => { setMenu(undefined); if (mainTab) void navigateBrowserTab({ tabId: mainTab.tabId, action: "reload" }).catch(fail); }}
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40">
             <RotateCw size={12} /> Reload
+          </button>
+          {hasNative && <button type="button" role="menuitem"
+            onClick={() => { setMenu(undefined); void (poppedOut ? dockWebApp(app.id) : popOutWebApp(app.id)).catch(fail); }}
+            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
+            <AppWindow size={12} /> {poppedOut ? "Dock back into Helm" : "Pop out window"}
+          </button>}
+          <button type="button" role="menuitem"
+            onClick={() => { setMenu(undefined); toggleTray(); }}
+            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
+            {app.showInTray ? <><BellOff size={12} /> Hide from status bar</> : <><Bell size={12} /> Show in status bar</>}
           </button>
           <div className="my-0.5 h-px bg-line" />
           <button type="button" role="menuitem"

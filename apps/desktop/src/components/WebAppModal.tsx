@@ -3,7 +3,7 @@ import { Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { normalizeWebAppUrl, WEB_APP_PRESETS } from "../lib/browser";
 import { useHelmStore } from "../store/useHelmStore";
-import { cx, Modal, useAction } from "./ui";
+import { cx, Modal, Toggle, useAction } from "./ui";
 
 /** Create / edit / delete a sidebar Web App. Rendered once by the shell from `webAppModal` in the store. */
 export function WebAppModal() {
@@ -23,7 +23,11 @@ function parsePatternLines(raw: string): { patterns: string[]; error?: string } 
   return { patterns };
 }
 
-function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { name: string; url: string; icon?: string; urlPatterns?: string[] }; close: () => void }) {
+function WebAppForm({ appId, initial, close }: {
+  appId?: string;
+  initial?: { name: string; url: string; icon?: string; urlPatterns?: string[]; showInTray?: boolean; preloadOnStart?: boolean };
+  close: () => void;
+}) {
   const { upsertWebApp, deleteWebApp, openWebApp, notify } = useHelmStore(useShallow((state) => ({
     upsertWebApp: state.upsertWebApp, deleteWebApp: state.deleteWebApp, openWebApp: state.openWebApp, notify: state.notify,
   })));
@@ -33,6 +37,8 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
   const [showCustomIcon, setShowCustomIcon] = useState(!!initial?.icon);
   const [patternsText, setPatternsText] = useState((initial?.urlPatterns ?? []).join("\n"));
   const [showPatterns, setShowPatterns] = useState(!!initial?.urlPatterns?.length);
+  const [showInTray, setShowInTray] = useState(!!initial?.showInTray);
+  const [preloadOnStart, setPreloadOnStart] = useState(initial?.preloadOnStart !== false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const action = useAction();
   const normalized = normalizeWebAppUrl(url);
@@ -49,6 +55,8 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
         url: normalized,
         icon: icon.trim() || null,
         urlPatterns: parsedPatterns.patterns.length ? parsedPatterns.patterns : null,
+        showInTray,
+        preloadOnStart,
       });
       notify(`${app.name} ${appId ? "updated" : "added"}`);
       close();
@@ -100,6 +108,20 @@ function WebAppForm({ appId, initial, close }: { appId?: string; initial?: { nam
           + Custom icon (uses site favicon automatically)
         </button>
       )}
+      <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-3.5 py-3">
+        <Toggle
+          checked={showInTray}
+          onChange={(next) => { setShowInTray(next); if (next) setPreloadOnStart(true); }}
+          label="Show in OS status bar"
+          description="Pin this app's icon and live unread count to your macOS menu bar or system tray. Right-click it anytime to pop out or hide."
+        />
+        <Toggle
+          checked={preloadOnStart}
+          onChange={setPreloadOnStart}
+          label="Load on startup (keep live in background)"
+          description="Starts automatically when Helm opens so notifications and unread counts stay live right away."
+        />
+      </div>
       <div className="flex items-center gap-2 border-t border-line pt-4">
         {appId && (confirmDelete
           ? <button type="button" className="btn btn-danger" disabled={action.busy} onClick={() => void action.run(async () => {

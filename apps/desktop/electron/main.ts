@@ -158,6 +158,11 @@ function registerIpc(): void {
     else mainWindow.maximize();
   });
   handle(IPC.windowClose, () => mainWindow?.close());
+  ipcMain.on(IPC.appBadge, (event, count) => {
+    if (!fromShell(event)) return;
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    try { app.setBadgeCount(n); } catch { /* unsupported platform */ }
+  });
   handle(IPC.externalUrl, async (url: unknown, open: unknown) => {
     const valid = validExternalUrl(url);
     if (open === true) await shell.openExternal(valid);
@@ -195,8 +200,13 @@ function registerIpc(): void {
   ipcMain.on(IPC.browserSetApps, (event, apps) => {
     if (fromShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);
   });
+  handle(IPC.browserPopOut, (appId: string) => browser().popOutApp(String(appId)));
+  handle(IPC.browserDockBack, (appId: string) => browser().dockApp(String(appId)));
   ipcMain.on(IPC.tabNotification, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabNotification(event.sender, payload);
+  });
+  ipcMain.on(IPC.tabBadge, (event, payload) => {
+    if (payload && typeof payload === "object") browserManager?.handleTabBadge(event.sender, payload);
   });
 
   handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));

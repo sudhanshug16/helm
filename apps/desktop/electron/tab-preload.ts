@@ -114,6 +114,41 @@ const PAGE_BRIDGE_SCRIPT = `(function() {
     ServiceWorkerRegistration.prototype.__helmOrigShowNotification = origShow;
   }
 
+  // Hook Badging API (used by Slack Web, Gmail, Linear, and modern PWAs for live unread counts).
+  if (typeof navigator !== "undefined") {
+    var emitBadge = function(count, hasDot) {
+      window.postMessage({
+        __helmBadge: NONCE,
+        payload: { count: count, hasDot: !!hasDot },
+      }, "*");
+    };
+    try {
+      var origSetBadge = typeof navigator.setAppBadge === "function" ? navigator.setAppBadge.bind(navigator) : null;
+      var origClearBadge = typeof navigator.clearAppBadge === "function" ? navigator.clearAppBadge.bind(navigator) : null;
+      Object.defineProperty(navigator, "setAppBadge", {
+        value: function(contents) {
+          if (contents === undefined || contents === null) {
+            emitBadge(0, true);
+          } else {
+            var num = Math.max(0, Math.floor(Number(contents) || 0));
+            emitBadge(num, false);
+          }
+          return origSetBadge ? origSetBadge(contents).catch(function() {}) : Promise.resolve();
+        },
+        writable: true,
+        configurable: true,
+      });
+      Object.defineProperty(navigator, "clearAppBadge", {
+        value: function() {
+          emitBadge(0, false);
+          return origClearBadge ? origClearBadge().catch(function() {}) : Promise.resolve();
+        },
+        writable: true,
+        configurable: true,
+      });
+    } catch (e) {}
+  }
+
   window.addEventListener(CLICK_EVENT, function(ev) {
     var id = ev && ev.detail && ev.detail.id;
     var inst = id ? instances.get(id) : undefined;
@@ -129,9 +164,13 @@ const PAGE_BRIDGE_SCRIPT = `(function() {
 
 window.addEventListener("message", (event) => {
   if (event.source !== window) return;
-  const msg = event.data as { __helmNotif?: string; payload?: unknown } | null;
-  if (!msg || msg.__helmNotif !== NONCE || !msg.payload) return;
-  ipcRenderer.send(IPC.tabNotification, msg.payload);
+  const msg = event.data as { __helmNotif?: string; __helmBadge?: string; payload?: unknown } | null;
+  if (!msg || !msg.payload) return;
+  if (msg.__helmNotif === NONCE) {
+    ipcRenderer.send(IPC.tabNotification, msg.payload);
+  } else if (msg.__helmBadge === NONCE) {
+    ipcRenderer.send(IPC.tabBadge, msg.payload);
+  }
 });
 
 ipcRenderer.on(EVENTS.tabNotificationClick, (_event, id: unknown) => {

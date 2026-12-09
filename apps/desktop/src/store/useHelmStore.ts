@@ -16,7 +16,7 @@ import {
 import { buildBrowserStreamUrl, buildDictationStreamUrl } from "../lib/browser";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
 import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabOpenInput } from "../lib/desktop-bridge";
-import type { DesktopWebNotification } from "../lib/web-app-routing";
+import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
@@ -268,6 +268,14 @@ interface HelmStore extends Snapshot {
   appNotifications: DesktopWebNotification[];
   /** Unread notification count per Web App while it is in the background. */
   appUnread: Record<string, number>;
+  /** Live unread badge state per Web App (from navigator.setAppBadge / document.title). */
+  appBadges: Record<string, WebAppBadge>;
+  /** Web App IDs currently popped out into standalone Electron windows. */
+  poppedOutApps: string[];
+  /** Pop a Web App out into its own standalone OS window (or focus it if already popped out). */
+  popOutWebApp(appId: string): Promise<void>;
+  /** Dock a popped-out Web App back into Helm's main window. */
+  dockWebApp(appId: string): Promise<void>;
   /** Tab shown when `section === "browser"`. */
   activeBrowserTabId?: number;
   /** Agent picked from the sidebar (its thread is `threadId` once it has one). */
@@ -596,7 +604,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
-    activeAppTabs: {}, appNotifications: [], appUnread: {},
+    activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
     bindNativeBrowser: (api) => {
@@ -614,13 +622,50 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             appUnread,
           };
         }));
-        unbindNativeBrowser = () => { unsubTabs(); unsubRoute?.(); unsubNotif?.(); };
+        const unsubBadge = api.onAppBadge?.((badge) => set((state) => ({
+          appBadges: { ...state.appBadges, [badge.appId]: { count: badge.count, hasDot: badge.hasDot } },
+        })));
+        const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set({ poppedOutApps }));
+        const unsubTrayDisabled = api.onTrayDisabled?.((appId) => {
+          const app = get().webApps.find((item) => item.id === appId);
+          if (!app) return;
+          void get().upsertWebApp({
+            id: app.id,
+            name: app.name,
+            url: app.url,
+            icon: app.icon ?? null,
+            urlPatterns: app.urlPatterns ?? null,
+            showInTray: false,
+            preloadOnStart: app.preloadOnStart,
+            order: app.order,
+          }).then(() => get().notify(`${app.name} hidden from status bar`), () => {});
+        });
+        unbindNativeBrowser = () => {
+          unsubTabs();
+          unsubRoute?.();
+          unsubNotif?.();
+          unsubBadge?.();
+          unsubPopout?.();
+          unsubTrayDisabled?.();
+        };
         api.setWebApps?.(get().webApps);
       } else {
         unbindNativeBrowser = undefined;
       }
       set({ nativeBrowser: api });
       if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set(browserFields(result)); });
+    },
+    popOutWebApp: async (appId) => {
+      const native = get().nativeBrowser;
+      if (!native?.popOutApp) return;
+      const { poppedOut } = await native.popOutApp(appId);
+      set({ poppedOutApps: poppedOut });
+    },
+    dockWebApp: async (appId) => {
+      const native = get().nativeBrowser;
+      if (!native?.dockApp) return;
+      const { poppedOut } = await native.dockApp(appId);
+      set({ poppedOutApps: poppedOut });
     },
     navigate: (section) => set({ section, taskId: undefined }),
     openBrowser: (tabId) => set((state) => ({ section: "browser", taskId: undefined, activeBrowserTabId: tabId ?? state.activeBrowserTabId })),
@@ -703,10 +748,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         delete activeAppTabs[id];
         const appUnread = { ...state.appUnread };
         delete appUnread[id];
+        const appBadges = { ...state.appBadges };
+        delete appBadges[id];
         return {
           webApps: apps,
           activeAppTabs,
           appUnread,
+          appBadges,
+          poppedOutApps: state.poppedOutApps.filter((item) => item !== id),
           ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
         };
       });

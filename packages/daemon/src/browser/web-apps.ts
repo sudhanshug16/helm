@@ -35,6 +35,8 @@ export class WebAppsStore {
       id,
       icon: input.icon === null ? undefined : input.icon ?? previous?.icon,
       urlPatterns,
+      showInTray: input.showInTray ?? previous?.showInTray,
+      preloadOnStart: input.preloadOnStart ?? previous?.preloadOnStart,
       order: input.order ?? previous?.order ?? 0,
       createdAt: previous?.createdAt ?? this.core.clock().toISOString(),
     });

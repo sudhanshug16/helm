@@ -7,9 +7,12 @@ import {
 } from "@helm/protocol";
 import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
 import { AppsNav, PrimaryNav } from "../components/SidebarNav";
+import { WebAppModal } from "../components/WebAppModal";
 import { currentTab, isShellShortcut } from "../lib/browser";
 import { reorderSidebarKeys, resolveSidebarItems } from "../lib/sidebar-order";
-import { convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseWebNotification } from "../lib/web-app-routing";
+import {
+  convertSlackDeepLink, formatBadgeCount, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
+} from "../lib/web-app-routing";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
 
@@ -238,5 +241,82 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(useHelmStore.getState().section).toBe("board");
     expect(run("3")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
+  });
+});
+
+describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () => {
+  test("parseBadgeFromTitle and formatBadgeCount handle Slack, Gmail, large counts, dots, and ignore non-badges", () => {
+    expect(parseBadgeFromTitle("(3) Slack | #ops")).toEqual({ count: 3, hasDot: false });
+    expect(parseBadgeFromTitle("(142) Slack")).toEqual({ count: 142, hasDot: false });
+    expect(parseBadgeFromTitle("Inbox (42) - you@gmail.com - Gmail")).toEqual({ count: 42, hasDot: false });
+    expect(parseBadgeFromTitle("[7] Linear")).toEqual({ count: 7, hasDot: false });
+    expect(parseBadgeFromTitle("#ops - Slack | 5 new items")).toEqual({ count: 5, hasDot: false });
+    expect(parseBadgeFromTitle("* Slack | #general")).toEqual({ count: 0, hasDot: true });
+    expect(parseBadgeFromTitle("! Slack")).toEqual({ count: 0, hasDot: true });
+    expect(parseBadgeFromTitle("Slack | #general")).toEqual({ count: 0, hasDot: false });
+    expect(parseBadgeFromTitle("Annual Report (2026)")).toEqual({ count: 0, hasDot: false });
+    expect(parseBadgeFromTitle("Order #4221 - Admin")).toEqual({ count: 0, hasDot: false });
+
+    expect(formatBadgeCount(0, false)).toBe("");
+    expect(formatBadgeCount(0, true)).toBe("•");
+    expect(formatBadgeCount(7, false)).toBe("7");
+    expect(formatBadgeCount(142, false)).toBe("99+");
+  });
+
+  test("PrimaryNav renders live badge counts (capped at 99+), unread dots, and pop-out indicator", () => {
+    renderState({
+      mode: "live",
+      sidebarOrder: [],
+      webApps: [slackApp, adminApp],
+      appBadges: { app_slack: { count: 142, hasDot: false }, app_admin: { count: 0, hasDot: true } },
+      poppedOutApps: ["app_slack"],
+    });
+    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    expect(html).toContain(">99+<");
+    expect(html).toContain('aria-label="142 unread notifications"');
+    expect(html).toContain('aria-label="Unread activity"');
+    expect(html).toContain('aria-label="Open in separate window"');
+  });
+
+  test("WebAppModal exposes Show in OS status bar and Load on startup toggles", () => {
+    renderState({ mode: "live", webAppModal: {}, webApps: [slackApp] });
+    const html = renderToStaticMarkup(<WebAppModal />);
+    expect(html).toContain("Show in OS status bar");
+    expect(html).toContain("Load on startup (keep live in background)");
+  });
+
+  test("BrowserView shows a Focus / Dock placeholder while a Web App is popped out into a separate window", () => {
+    renderState({
+      mode: "live",
+      section: "app",
+      activeAppId: "app_slack",
+      webApps: [slackApp],
+      poppedOutApps: ["app_slack"],
+    });
+    const html = renderToStaticMarkup(<BrowserView />);
+    expect(html).toContain('data-webapp-popped-out="app_slack"');
+    expect(html).toContain("Slack is open in a separate window");
+    expect(html).toContain("Focus window");
+    expect(html).toContain("Dock back into Helm");
+  });
+
+  test("Electron preload, tray manager, browser manager, and main wire Badging API, per-app Tray, pop-outs, and Dock badge", () => {
+    const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
+    expect(preload).toContain("setAppBadge");
+    expect(preload).toContain("clearAppBadge");
+
+    const tray = readFileSync(join(import.meta.dir, "..", "..", "electron/tray-manager.ts"), "utf8");
+    expect(tray).toContain("new Tray(");
+    expect(tray).toContain("Hide from status bar");
+    expect(tray).toContain("Pop out into window");
+    expect(tray).toContain("Dock back into Helm");
+
+    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(manager).toContain("popOutApp(");
+    expect(manager).toContain("dockApp(");
+    expect(manager).toContain("handleTabBadge(");
+
+    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
+    expect(main).toContain("app.setBadgeCount(");
   });
 });

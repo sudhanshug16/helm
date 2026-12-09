@@ -1,5 +1,5 @@
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
-import type { DesktopWebNotification } from "./web-app-routing";
+import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
 
 /**
  * The typed API Helm Desktop's Electron preload exposes as `window.helmDesktop`
@@ -33,6 +33,7 @@ export interface DesktopTabNavigateInput { tabId: number; url?: string; action?:
 /** Window-relative CSS px rect for the native tab view; `visible: false` hides every tab view. */
 export interface DesktopTabBounds { tabId?: number; x: number; y: number; width: number; height: number; visible: boolean }
 export interface DesktopAppRouteEvent { appId: string; tabId?: number }
+export interface DesktopAppBadgeEvent extends WebAppBadge { appId: string }
 
 export type DesktopBridgeStatus = {
   state: "idle" | "connecting" | "connected" | "auth_failed" | "disconnected";
@@ -95,8 +96,12 @@ export interface DesktopBrowserApi {
   navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;
   setBounds(bounds: DesktopTabBounds): void;
   openDevTools(tabId: number): Promise<void>;
-  /** Sync the user's configured Web Apps so link clicks & deep links can switch directly to matching apps. */
+  /** Sync the user's configured Web Apps so link clicks, preloading & OS tray icons stay up to date. */
   setWebApps?(apps: readonly WebApp[]): void;
+  /** Pop a Web App out into its own standalone OS window (or focus it if already popped out). */
+  popOutApp?(appId: string): Promise<{ poppedOut: string[] }>;
+  /** Dock a popped-out Web App window back inside Helm's main window. */
+  dockApp?(appId: string): Promise<{ poppedOut: string[] }>;
   /** Hand every native tab to the pod's agents (`/ws/chrome-ext`). Without a token, a loopback pod uses its owner token. */
   connectPodBridge(input: { origin: string; token?: string }): Promise<DesktopBridgeStatus>;
   disconnectPodBridge(): Promise<void>;
@@ -105,11 +110,19 @@ export interface DesktopBrowserApi {
   onAppRoute?(listener: (route: DesktopAppRouteEvent) => void): () => void;
   /** Emitted when an embedded Web App fires a notification parsed by Helm. */
   onNotification?(listener: (notification: DesktopWebNotification) => void): () => void;
+  /** Emitted when a Web App's live unread badge (from Badging API or title) changes. */
+  onAppBadge?(listener: (badge: DesktopAppBadgeEvent) => void): () => void;
+  /** Emitted when Web Apps are popped out into standalone windows or docked back. */
+  onPopoutChanged?(listener: (appIds: string[]) => void): () => void;
+  /** Emitted when the user chooses "Hide from status bar" from an OS tray icon's right-click menu. */
+  onTrayDisabled?(listener: (appId: string) => void): () => void;
 }
 
 export interface HelmDesktopBridge {
   platform: string;
   window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
+  /** Set Helm's own OS Dock / app badge count (kept strictly for Helm's Inbox, never mixed with Web Apps). */
+  setAppBadge?(count: number): void;
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
   externalUrl(url: string, open: boolean): Promise<void>;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };

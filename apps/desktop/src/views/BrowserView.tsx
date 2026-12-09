@@ -295,28 +295,39 @@ function BrowserMode() {
 }
 
 function WebAppMode() {
-  const { app, tab, session, openBrowserTab, openWebAppModal } = useHelmStore(useShallow((state) => {
+  const { app, tab, session, poppedOut, openBrowserTab, openWebAppModal, popOutWebApp, dockWebApp } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
     const tab = app ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: app.id, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
       app, tab, session: state.session,
+      poppedOut: !!app && state.poppedOutApps.includes(app.id),
       openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
+      popOutWebApp: state.popOutWebApp, dockWebApp: state.dockWebApp,
     };
   }));
   const [error, setError] = useState<string>();
   const appId = app?.id;
   // Open (or focus) the app's persistent pod tab, so leaving and coming back keeps you signed in.
   useEffect(() => {
-    if (!appId) return;
+    if (!appId || poppedOut) return;
     let cancelled = false;
     setError(undefined);
     openBrowserTab({ appId, activate: true }).catch((reason: unknown) => { if (!cancelled) setError(errorText(reason)); });
     return () => { cancelled = true; };
-  }, [appId, session, openBrowserTab]);
+  }, [appId, poppedOut, session, openBrowserTab]);
 
   if (!app) return <div className="grid min-h-0 flex-1 place-items-center">
     <EmptyState icon={Globe} title="Web app not found" action={<button className="btn btn-primary" onClick={() => openWebAppModal({})}><Plus size={13} /> Add web app</button>}>
       It may have been removed on another device.
+    </EmptyState>
+  </div>;
+
+  if (poppedOut) return <div className="grid min-h-0 flex-1 place-items-center px-6" data-webapp-popped-out={app.id}>
+    <EmptyState icon={ExternalLink} title={`${app.name} is open in a separate window`} action={<div className="flex items-center gap-2">
+      <button type="button" className="btn btn-primary" onClick={() => void popOutWebApp(app.id)}>Focus window</button>
+      <button type="button" className="btn" onClick={() => void dockWebApp(app.id)}>Dock back into Helm</button>
+    </div>}>
+      Closing the pop-out window automatically brings {app.name} back here without losing your session.
     </EmptyState>
   </div>;
 
