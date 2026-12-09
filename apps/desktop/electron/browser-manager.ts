@@ -6,7 +6,7 @@
  * agent actions over `webContents.debugger` (CDP 1.3).
  */
 import {
-  BrowserWindow, Menu, Notification, WebContentsView, clipboard, dialog, session, shell,
+  BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, dialog, session, shell,
   type Session, type WebContents,
 } from "electron";
 import { existsSync } from "node:fs";
@@ -191,6 +191,7 @@ export class BrowserManager {
     this.lastDockShimFocusAt = Date.now();
     const popped = this.popouts.get(appId);
     if (popped && !popped.window.isDestroyed()) {
+      electronApp.focus({ steal: true });
       if (popped.window.isMinimized()) popped.window.restore();
       popped.window.show();
       popped.window.focus();
@@ -200,6 +201,7 @@ export class BrowserManager {
     }
     this.tabHadFocus = true;
     if (!this.win.isDestroyed()) {
+      electronApp.focus({ steal: true });
       if (this.win.isMinimized()) this.win.restore();
       this.win.show();
       this.win.focus();
@@ -284,6 +286,7 @@ export class BrowserManager {
     if (!popWin.isDestroyed()) popWin.close();
     else this.popouts.delete(appId);
     if (!this.win.isDestroyed()) {
+      electronApp.focus({ steal: true });
       if (this.win.isMinimized()) this.win.restore();
       this.win.show();
       this.win.focus();
@@ -810,6 +813,7 @@ export class BrowserManager {
     });
     osNotif.on("click", () => {
       if (!this.win.isDestroyed()) {
+        electronApp.focus({ steal: true });
         if (this.win.isMinimized()) this.win.restore();
         this.win.show();
         this.win.focus();

@@ -377,6 +377,8 @@ export class DockManager {
       mkdirSync(macOsDir, { recursive: true });
       mkdirSync(resDir, { recursive: true });
       writeFileSync(join(bundleDir, "Contents", "Info.plist"), buildInfoPlist(app.name, safeId), "utf8");
+      // Always unlink before copying on Apple Silicon so macOS never SIGKILLs over a stale vnode code-signature cache.
+      rmSync(binPath, { force: true });
       copyFileSync(this.shimBinary, binPath);
       chmodSync(binPath, 0o755);
       if (!existsSync(iconPath)) {
@@ -393,6 +395,7 @@ export class DockManager {
         "--name", app.name,
         "--icon", iconPath,
         "--badge", badgeLabel,
+        "--parent-pid", String(process.pid),
         "--popped-out", this.host.isPoppedOut(app.id) ? "1" : "0",
       ],
       { stdio: ["pipe", "pipe", "ignore"] },

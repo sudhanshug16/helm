@@ -343,6 +343,8 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
 
     const dock = readFileSync(join(import.meta.dir, "..", "..", "electron/dock-manager.ts"), "utf8");
     expect(dock).toContain("helm-dock-shim");
+    expect(dock).toContain("--parent-pid");
+    expect(dock).toContain("rmSync(binPath, { force: true })");
     expect(dock).toContain("setAppDetails");
     expect(dock).toContain("setOverlayIcon");
     expect(dock).toContain("setIconCandidates");
@@ -353,11 +355,13 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(shim).toContain("setBadgeLabel");
     expect(shim).toContain("applicationDockMenu");
     expect(shim).toContain("applicationDidResignActive");
+    expect(shim).toContain("yieldActivationToApplication");
     expect(shim).toContain("[NSApp hide:nil]");
     expect(shim).toContain("Hide from Dock");
     expect(shim).toContain("Pop out into window");
 
     const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(manager).toContain("electronApp.focus({ steal: true })");
     expect(manager).toContain("popOutApp(");
     expect(manager).toContain("dockApp(");
     expect(manager).toContain("handleTabBadge(");

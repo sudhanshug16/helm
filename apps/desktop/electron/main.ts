@@ -269,13 +269,16 @@ if (!app.requestSingleInstanceLock()) {
   // the user's last non-dock Helm view (Board / Inbox / Agents / Browser) instead of looping on Slack.
   app.on("activate", () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    const shouldReturnMain = !browserManager?.wasJustFocusedByDockShim() && !!browserManager?.isViewingDockPinnedApp();
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
-    if (shouldReturnMain && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send(EVENTS.appReturnMain);
-    }
+    const win = mainWindow;
+    setTimeout(() => {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+      if (!browserManager?.wasJustFocusedByDockShim() && browserManager?.isViewingDockPinnedApp()) {
+        win.webContents.send(EVENTS.appReturnMain);
+      }
+    }, 45);
   });
 
   app.on("before-quit", (event) => {
