@@ -214,7 +214,7 @@ export class HelmDaemon {
 
     this.extHub = new ExtensionHub({
       podId: this.core.podId,
-      tokens: () => [this.config.chromeToken, this.config.ownerToken],
+      tokens: () => [this.config.chromeToken, this.config.ownerToken, ...(this.config.meshToken ? [this.config.meshToken] : [])],
       logger: this.logger,
     });
     this.playwright = new PlaywrightPod({
