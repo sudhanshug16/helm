@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "description": "Helm Desktop: the Electron shell for Helm pods.",
+  "homepage": "https://github.com/sudhanshug16/helm",
+  "author": "Helm <hello@helm.dev>",
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
