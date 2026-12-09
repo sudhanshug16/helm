@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Brain, CornerDownLeft, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, Plus, Search, Settings2 } from "lucide-react";
+import { Boxes, Brain, CornerDownLeft, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Search, Settings2 } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
@@ -10,6 +10,13 @@ import { sidebarAgents } from "./SidebarNav";
 import { WebAppIcon } from "./WebAppIcon";
 import { StatusIcon } from "./TaskGlyphs";
 import { cx, Kbd, Spinner, useAction, useOverlayModal } from "./ui";
+
+/** Palette meta for a section: Inbox leads with what's waiting (e.g. `3 waiting · ⌘3`). */
+export function sectionMeta(id: Section, shortcut: number | undefined, waiting: number, mod = modKey): string | undefined {
+  const keys = shortcut ? `${mod}${shortcut}` : undefined;
+  if (id !== "inbox" || waiting <= 0) return keys;
+  return keys ? `${waiting} waiting · ${keys}` : `${waiting} waiting`;
+}
 
 type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
 
@@ -28,8 +35,10 @@ const settingsItems: { id: SettingsTab; label: string }[] = [
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
   const {
     call, tasks, threads, history, facts, quiet, projects, activeProjectId, setActiveProject, openProjectModal, openTask, openThread, openFact, navigate, openSettings,
-    webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal,
+    webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal, toggleAgentDrawer, inboxWaiting,
   } = useHelmStore(useShallow((state) => ({
+    toggleAgentDrawer: state.toggleAgentDrawer,
+    inboxWaiting: state.decisions.filter((item) => item.status === "pending").length + state.secretRequests.filter((item) => item.status === "pending").length,
     webApps: state.webApps, roles: state.roles, defaultId: defaultRoleOf(state)?.id, openWebApp: state.openWebApp, openAgent: state.openAgent,
     openBrowserTab: state.openBrowserTab, openBrowser: state.openBrowser, openWebAppModal: state.openWebAppModal,
     call: state.call, tasks: state.tasks, threads: state.threads, history: state.history, facts: state.facts, quiet: state.quiet,
@@ -74,6 +83,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       { key: "new-project", group: "Commands", title: "New project", icon: <FolderPlus size={15} />, run: () => openProjectModal({ mode: "create" }) },
       { key: "new-tab", group: "Commands", title: "New browser tab", icon: <Globe size={15} />, run: async () => { const tab = await openBrowserTab({ activate: true }); openBrowser(tab.tabId); } },
       { key: "new-web-app", group: "Commands", title: "Add web app", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
+      { key: "agent-drawer", group: "Commands", title: "Toggle Agent drawer", meta: `${modKey}J`, icon: <PanelRight size={15} />, run: () => toggleAgentDrawer() },
       ...(activeProjectId ? [{
         key: "project-all", group: "Commands", title: "Filter project: All projects", meta: "Global + all", icon: <Globe2 size={15} />,
         run: () => setActiveProject(null),
@@ -92,7 +102,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         icon: <MessageSquare size={15} />, run: () => openAgent(role.id),
       })),
       ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
-        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: shortcut ? `${modKey}${shortcut}` : undefined, icon: <Icon size={15} />, run: () => navigate(id),
+        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: sectionMeta(id, shortcut, inboxWaiting), icon: <Icon size={15} />, run: () => navigate(id),
       })),
       { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: `${modKey},`, icon: <Settings2 size={15} />, run: () => openSettings() },
       ...settingsItems.map(({ id, label }) => ({
@@ -123,7 +133,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       ...commands,
     ];
   }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, projects, activeProjectId, setActiveProject,
-    openProjectModal, openTask, openThread, openFact, openSettings, webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal]);
+    openProjectModal, openTask, openThread, openFact, openSettings, webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal, toggleAgentDrawer, inboxWaiting]);
   const index = Math.min(selected, items.length - 1);
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }); }, [index]);
   const activate = (item?: Item) => {
@@ -155,7 +165,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         return <div key={item.key}>
           {header && <p className={cx("section-title px-2.5 pb-1.5", i === 0 ? "pt-1" : "pt-3")}>{item.group}</p>}
           <button ref={i === index ? active : undefined} role="option" aria-selected={i === index}
-            onMouseMove={() => setSelected(i)} disabled={action.busy} onClick={() => activate(item)}
+            onMouseEnter={() => setSelected(i)} disabled={action.busy} onClick={() => activate(item)}
             className={cx("flex h-10 w-full items-center gap-3 rounded-lg px-2.5 text-left transition-colors duration-75", i === index ? "bg-active text-fg" : "text-fg-2")}>
             <span className={cx("grid w-4 place-items-center", i === index ? "text-fg" : "text-fg-3")}>{item.icon}</span>
             <span className="min-w-0 flex-1 truncate text-[13.5px]">{item.title}</span>

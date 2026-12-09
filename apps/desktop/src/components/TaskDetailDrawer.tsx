@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest,
-  MessageSquare, Pencil, Plus, Rocket, ShieldCheck, X,
+  Copy, MessageSquare, Pencil, Plus, Rocket, ShieldCheck, X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -14,7 +14,7 @@ import { DecisionCard } from "./DecisionCard";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { selectStreamSignal, ThreadMessages, useThreadRead } from "./ThreadMessages";
-import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, RoleAvatar, Segmented, Spinner, useAction, type Tone } from "./ui";
+import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, RoleAvatar, Segmented, Spinner, useAction, useOverlayModal, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
@@ -41,6 +41,26 @@ export function toLocalInput(iso?: string) {
   if (Number.isNaN(date.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Keys that open the title editor from the focused title button. */
+export const isTitleEditKey = (key: string) => key === "Enter" || key === "F2";
+
+/** Task key in the drawer header: click copies it, with a brief check. */
+function CopyKey({ taskKey }: { taskKey?: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  if (!taskKey) return <span className="font-mono text-sm text-fg-2">Task</span>;
+  return <button type="button" title={`Copy ${taskKey}`} aria-label={`Copy ${taskKey}`}
+    className="group/key -mx-1 flex items-center gap-1 rounded px-1 font-mono text-sm text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+    onClick={() => void navigator.clipboard.writeText(taskKey).then(() => setCopied(true), () => useHelmStore.getState().notify("Couldn’t copy to the clipboard"))}>
+    {taskKey}
+    {copied ? <Check size={12} className="text-ok" /> : <Copy size={11} className="text-fg-3 opacity-0 transition-opacity group-hover/key:opacity-100 group-focus-visible/key:opacity-100" />}
+  </button>;
 }
 
 /** Editable label chips: × removes, Enter in the field adds. */
@@ -88,6 +108,10 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   actions.current = { onNavigate, canPrev, canNext };
   const dialog = useRef<HTMLDialogElement>(null);
   const focus = useRef<HTMLElement | null>(null);
+  /** Set when Escape cancels the title edit, so the textarea's blur doesn't save it. */
+  const skipBlurSave = useRef(false);
+  // The native browser view paints above the page; hide it while the drawer is open.
+  useOverlayModal();
   const threadId = task?.threadId ?? thread?.id;
   useThreadRead(threadId);
   const messageCount = useHelmStore((state) => threadId ? state.messages[threadId]?.length ?? 0 : 0);
@@ -140,7 +164,12 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     void loadTask(id).catch(() => {});
     if (patch.status) void getCounts().catch(() => {});
   };
-  const startEdit = (field: "title" | "description") => { if (task) { setDraft(field === "title" ? task.title : task.description); setEditing(field); } };
+  const startEdit = (field: "title" | "description") => {
+    if (!task) return;
+    skipBlurSave.current = false;
+    setDraft(field === "title" ? task.title : task.description);
+    setEditing(field);
+  };
   const saveEdit = () => void action.run(async () => {
     if (!editing) return;
     const value = editing === "title" ? draft.trim() : draft;
@@ -161,7 +190,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
       <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
       {task && <StatusIcon status={task.status} size={13} />}
-      <span className="font-mono text-sm text-fg-2">{task?.key ?? "Task"}</span>
+      <CopyKey taskKey={task?.key} />
       <div className="ml-auto flex items-center gap-0.5">
         <button className="icon-btn" aria-label="Previous task" title="Previous task  [" disabled={!canPrev} onClick={() => onNavigate(-1)}><ChevronUp size={15} /></button>
         <button className="icon-btn" aria-label="Next task" title="Next task  ]" disabled={!canNext} onClick={() => onNavigate(1)}><ChevronDown size={15} /></button>
@@ -179,11 +208,20 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
             <div className="mx-auto flex max-w-[720px] flex-col gap-7 px-8 pt-7 pb-8">
               <div>
                 {editing === "title"
-                  ? <textarea autoFocus value={draft} rows={1} maxLength={300} aria-label="Task title" onChange={(e) => setDraft(e.target.value)} onBlur={saveEdit}
-                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveEdit(); } }}
+                  ? <textarea autoFocus value={draft} rows={1} maxLength={300} aria-label="Task title" onChange={(e) => setDraft(e.target.value)}
+                    onBlur={() => { if (skipBlurSave.current) { skipBlurSave.current = false; return; } saveEdit(); }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") { e.preventDefault(); saveEdit(); }
+                      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); skipBlurSave.current = true; setEditing(undefined); }
+                    }}
                     className="block w-full resize-none rounded-md bg-field px-1.5 py-0.5 -mx-1.5 text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-fg outline-none" />
-                  : <h1 onClick={() => startEdit("title")} title="Click to edit"
-                    className="-mx-1.5 cursor-text rounded-md px-1.5 py-0.5 text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-fg transition-colors hover:bg-hover">{task.title}</h1>}
+                  : <h1 className="-mx-1.5 text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-fg">
+                    <button type="button" onClick={() => startEdit("title")} title="Edit title (Enter / F2)"
+                      onKeyDown={(e) => { if (isTitleEditKey(e.key)) { e.preventDefault(); startEdit("title"); } }}
+                      className="group/title flex w-full cursor-text items-start gap-2 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-hover">
+                      <span className="min-w-0 flex-1">{task.title}</span>
+                      <Pencil size={14} aria-hidden className="mt-2 shrink-0 text-fg-3 opacity-0 transition-opacity group-hover/title:opacity-100 group-focus-visible/title:opacity-100" />
+                    </button></h1>}
                 <p className="mt-1.5 text-sm text-fg-3">Opened by {task.createdBy} · {dateTime(task.createdAt)}</p>
               </div>
 
@@ -197,7 +235,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                     <button className="btn btn-primary" disabled={action.busy} onClick={saveEdit}>Save</button></div>
                 </div> : task.description
                   ? <div className="relative"><Markdown content={task.description} />
-                    <button className="btn btn-ghost absolute -top-1 right-0 h-6 px-1.5 opacity-0 transition-opacity group-hover/desc:opacity-100" onClick={() => startEdit("description")}><Pencil size={12} /> Edit</button></div>
+                    <button className="btn btn-ghost absolute -top-1 right-0 h-6 px-1.5 opacity-0 transition-opacity group-hover/desc:opacity-100 focus-visible:opacity-100" onClick={() => startEdit("description")}><Pencil size={12} /> Edit</button></div>
                   : <button onClick={() => startEdit("description")} className="text-sm text-fg-3 hover:text-fg-2">Add a description…</button>}
               </section>
 

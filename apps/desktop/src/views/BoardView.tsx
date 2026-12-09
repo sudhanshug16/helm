@@ -9,11 +9,26 @@ import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
 import { age, isEditing, matchesProject, projectById, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
-import { activeStatuses, useHelmStore, type HistoryStatus } from "../store/useHelmStore";
+import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
 
 const waitingCounts = ({ approvals, secrets }: Waiting) => ({ waitingApprovals: approvals, waitingSecrets: secrets });
+
+/**
+ * Active tasks in the current project lens waiting on an approval or secret request,
+ * as a sorted space-joined id string (a primitive, so unrelated store updates don't re-render).
+ */
+export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "decisions" | "secretRequests" | "activeProjectId">): string {
+  if (!state.decisions.some((item) => item.status === "pending") && !state.secretRequests.some((item) => item.status === "pending")) return "";
+  return state.tasks.filter((task) => matchesProject(task.projectId, state.activeProjectId) && isWaiting(taskWaiting(state, task)))
+    .map((task) => task.id).sort().join(" ");
+}
+
+/** Calm "Running" marker shared by board cards and list rows. */
+function RunningBadge() {
+  return <span className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Running</span>;
+}
 
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => ({
@@ -50,7 +65,7 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
       <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
       {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
       <span className="ml-auto flex items-center gap-1.5">
-        {running && <span className="flex items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Running</span>}
+        {running && <RunningBadge />}
         <PriorityIcon priority={task.priority} size={13} />
       </span>
     </span>
@@ -65,7 +80,7 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
 }
 
 function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, waitingApprovals, waitingSecrets } = useTaskMeta(task);
+  const { role, unread, running, waitingApprovals, waitingSecrets } = useTaskMeta(task);
   const waiting: Waiting = { approvals: waitingApprovals, secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
@@ -76,6 +91,7 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
     <StatusIcon status={task.status} size={13} />
     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
     {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
+    {running && <RunningBadge />}
     {/* Always visible — never folded into the lg-only chip cluster. */}
     <WaitingPill waiting={waiting} />
     <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} compact /></span>
@@ -103,6 +119,11 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   /** Quick add either dispatches to an agent right away or files the task in Backlog without waking anyone. */
   const [addMode, setAddMode] = useState<"dispatch" | "backlog">("dispatch");
   const [filter, setFilter] = useState("");
+  /** Quick filter: only active tasks waiting on an approval or secret request. */
+  const [waitingOnly, setWaitingOnly] = useState(false);
+  const waitingIdList = useHelmStore(selectWaitingTaskIds);
+  const waitingIds = useMemo(() => new Set(waitingIdList ? waitingIdList.split(" ") : []), [waitingIdList]);
+  const waitingCount = waitingIds.size;
   const [historyError, setHistoryError] = useState("");
   const quick = useRef<HTMLInputElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -140,11 +161,13 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const groups = useMemo(() => {
     const statuses = collection === "active" ? activeStatuses : [collection];
     const visible = collection === "active" ? tasks : history[collection] ?? [];
+    const onlyWaiting = waitingOnly && collection === "active";
     return statuses.map((status) => ({
       status,
-      tasks: visible.filter((task) => task.status === status && matchesProject(task.projectId, activeProjectId) && (!filter.trim() || taskSearch(task, filter))).sort(sortTasks),
+      tasks: visible.filter((task) => task.status === status && matchesProject(task.projectId, activeProjectId) && (!filter.trim() || taskSearch(task, filter))
+        && (!onlyWaiting || waitingIds.has(task.id))).sort(sortTasks),
     }));
-  }, [collection, activeProjectId, history, tasks, filter]);
+  }, [collection, activeProjectId, history, tasks, filter, waitingOnly, waitingIds]);
   const ordered = groups.flatMap((group) => group.tasks);
   const lensTotal = tasks.filter((task) => matchesProject(task.projectId, activeProjectId)).length;
   const attention = threads.filter((item) => item.kind === "task_thread" && item.taskId && item.unreadCount > 0)
@@ -159,6 +182,11 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     if (current >= 0 && other) openTask(other.id);
   };
   const list = view === "list" || collection !== "active";
+  const waitingFilter = waitingOnly && collection === "active";
+  const filtering = !!filter.trim() || waitingFilter;
+  const collectionTotal = collection === "active" ? lensTotal : (history[collection] ?? []).filter((task) => matchesProject(task.projectId, activeProjectId)).length;
+  const noMatches = filtering && collectionTotal > 0 && ordered.length === 0;
+  const clearFilters = () => { setFilter(""); setWaitingOnly(false); };
   const loadingHistory = collection !== "active" && !history[collection];
 
   return <div className="flex min-h-0 flex-1 flex-col">
@@ -207,6 +235,11 @@ export function BoardView({ addFocus }: { addFocus: number }) {
             { value: "backlog", label: "Backlog", title: "File in Backlog without waking an agent" },
           ]} />
         </form>
+        {collection === "active" && (waitingCount > 0 || waitingOnly) && <button type="button" aria-pressed={waitingOnly} onClick={() => setWaitingOnly(!waitingOnly)}
+          title={waitingOnly ? "Show all tasks" : "Only tasks waiting on your approval or input"}
+          className={cx("btn h-7 shrink-0 px-2.5 text-xs", waitingOnly ? "border-warn/50 bg-warn/10 text-warn hover:bg-warn/15" : "btn-ghost text-fg-2")}>
+          <span className={cx("size-1.5 rounded-full", waitingCount ? "bg-warn" : "bg-fg-3")} />Waiting<span className="tnum">· {waitingCount}</span>
+        </button>}
         <Segmented label="Collection" value={collection} onChange={switchCollection} options={[
           { value: "active", label: "Active", count: lensTotal },
           { value: "shipped", label: "Shipped", count: counts.shipped },
@@ -242,14 +275,24 @@ export function BoardView({ addFocus }: { addFocus: number }) {
             action={<button className="btn btn-primary" onClick={() => quick.current?.focus()}><Plus size={13} /> Create a task</button>}>
             Describe a bug, feature, or ops issue above. Helm files it and dispatches it to the right agent right away.
           </EmptyState>
+          : noMatches
+            ? waitingFilter && waitingCount === 0 && !filter.trim()
+              ? <EmptyState icon={LayoutGrid} title="No tasks waiting on you"
+                action={<button className="btn" onClick={() => setWaitingOnly(false)}>Show all tasks</button>}>
+                Every approval and secret request in this lens has been handled.
+              </EmptyState>
+              : <EmptyState icon={Search} title={filter.trim() ? `No tasks match “${filter.trim()}”` : "No tasks match these filters"}
+                action={<button className="btn" onClick={clearFilters}><X size={13} /> Clear filters</button>}>
+                {waitingFilter ? "Only tasks waiting on you are shown. " : ""}Try a different word, a task key like T-42, or a label.
+              </EmptyState>
           : list
-            ? <div className="pb-10">{groups.map(({ status, tasks: visible }) => (collection !== "active" || visible.length > 0 || !filter) && <section key={status} aria-label={taskStatuses[status]}>
+            ? <div className="pb-10">{groups.map(({ status, tasks: visible }) => (collection !== "active" || visible.length > 0 || !filtering) && <section key={status} aria-label={taskStatuses[status]}>
               <header className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-y border-line bg-rail px-5">
                 <StatusIcon status={status} size={13} /><h2 className="text-sm font-medium text-fg">{taskStatuses[status]}</h2>
                 <span className="text-xs text-fg-3 tnum">{visible.length}</span>
               </header>
               {visible.map((task) => <TaskRow key={task.id} task={task} onOpen={open} />)}
-              {!visible.length && <p className="px-5 py-3 text-sm text-fg-3">{filter ? "No matches" : collection === "active" ? "Nothing here" : `No ${taskStatuses[status].toLowerCase()} tasks`}</p>}
+              {!visible.length && <p className="px-5 py-3 text-sm text-fg-3">{filtering ? "No matches" : collection === "active" ? "Nothing here" : `No ${taskStatuses[status].toLowerCase()} tasks`}</p>}
             </section>)}</div>
             : <div className="flex h-full min-w-max gap-3 px-5 pb-5">
               {groups.map(({ status, tasks: visible }) => <section key={status} aria-label={taskStatuses[status]}
@@ -261,7 +304,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
                 </header>
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
                   {visible.map((task) => <TaskCard key={task.id} task={task} onOpen={open} />)}
-                  {!visible.length && <div className="grid h-20 place-items-center rounded-lg border border-dashed border-line text-xs text-fg-3">{filter ? "No matches" : "No tasks"}</div>}
+                  {!visible.length && <div className="grid h-20 place-items-center rounded-lg border border-dashed border-line text-xs text-fg-3">{filtering ? "No matches" : "No tasks"}</div>}
                 </div>
               </section>)}
             </div>}

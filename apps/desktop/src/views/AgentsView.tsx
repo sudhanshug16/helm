@@ -37,8 +37,10 @@ export function useSetDefaultAgent() {
   };
 }
 
-function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDelete, isMain, onNewChat, onStarted }: {
+function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, onEdit, onDelete, isMain, onNewChat, onStarted }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
+  /** Fork the whole (archived) thread into a fresh active side chat. */
+  onForkThread: (thread: Thread) => Promise<unknown>;
   onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void; onStarted: (threadId: ThreadId) => void;
 }) {
   const { call, callSystem, messageId, defaultRoleId, hasTabs } = useHelmStore(useShallow((state) => ({
@@ -46,6 +48,9 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
   })));
   // Full-page chats reference a tab only when the owner attaches one.
   const [tabChoice, setTabChoice] = useState<TabContextChoice>(null);
+  // An attached tab belongs to one conversation; drop it when switching agent or thread.
+  useEffect(() => { setTabChoice(null); }, [thread?.id, role?.id]);
+  const forking = useAction();
   const withTab = (content: string) => {
     const { browserTabs, webApps } = useHelmStore.getState();
     const { tab, app } = resolveTabContext(tabChoice, undefined, browserTabs, webApps);
@@ -77,6 +82,8 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onEdit, onDele
       {running && <Pill tone="info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
       {role?.modelConfig.provider === "acp" && <Pill>ACP</Pill>}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
+      {thread?.status === "archived" && <button type="button" className="btn h-7 px-2 text-xs" disabled={forking.busy}
+        title="Continue in a new side chat branched from this one" onClick={() => void forking.run(() => onForkThread(thread))}><GitBranch size={12} /> Fork to new chat</button>}
       {role && !isDefault && <button className="btn btn-ghost h-7 px-2 text-xs" disabled={makeDefault.busy} onClick={() => void makeDefault.run(role)}
         title="Send Quick Add tasks and unrouted events to this agent"><Star size={12} /> Set as default</button>}
       {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
@@ -181,7 +188,7 @@ export function AgentsView() {
           </span></span>
         {thread.unreadCount > 0 && <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread" />}
       </button>
-      <div className="mt-1.5 flex gap-0.5 pl-5 opacity-0 transition-opacity group-hover:opacity-100 data-[active=true]:opacity-100" data-active={active}>
+      <div className="mt-1.5 flex gap-0.5 pl-5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-[active=true]:opacity-100" data-active={active}>
         <button className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${thread.title}`, thread))}><GitBranch size={11} /> Fork</button>
         {thread.status !== "archived" && <button className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy} onClick={() => void action.run(async () => {
           await call("threads.archive", { threadId: thread.id });
@@ -202,7 +209,7 @@ export function AgentsView() {
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1">
       <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
-        onFork={fork} onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)}
+        onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)}
         onStarted={(id) => { setSelectedId(id); openThread(id); }} />
       {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
         <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">

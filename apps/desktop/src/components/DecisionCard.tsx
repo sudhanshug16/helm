@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ChevronDown, MessageSquare, ShieldCheck, StickyNote, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { DecisionRequest, DecisionResolution, RiskClass } from "@helm/protocol";
@@ -43,18 +43,21 @@ export function DecisionCard({ decision, compact = false, shortcuts = false }: {
     setNote("");
     useHelmStore.getState().notify(`Decision ${textLabel(result.decision.status).toLowerCase()}`);
   });
+  // Latest `resolve` (it closes over the note) for the window listener, which binds once per card state.
+  const resolveRef = useRef(resolve);
+  resolveRef.current = resolve;
   useEffect(() => {
     if (!shortcuts || !pending) return;
     const keydown = (event: KeyboardEvent) => {
       if (isEditing(event.target) || event.metaKey || event.ctrlKey || event.altKey || document.querySelector("dialog[open]")) return;
       const key = event.key.toLowerCase();
-      if (key === "a") { event.preventDefault(); resolve({ kind: "approve_once" }); }
+      if (key === "a") { event.preventDefault(); resolveRef.current({ kind: "approve_once" }); }
       if (key === "l") { event.preventDefault(); setAllowance((value) => !value); }
-      if (key === "d") { event.preventDefault(); resolve({ kind: "deny" }); }
+      if (key === "d") { event.preventDefault(); resolveRef.current({ kind: "deny" }); }
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  });
+  }, [shortcuts, pending]);
 
   return <article className={cx("overflow-hidden rounded-xl border bg-surface shadow-card",
     decision.urgentBypass && pending ? "border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)]" : "border-line")}>
@@ -104,7 +107,8 @@ export function DecisionCard({ decision, compact = false, shortcuts = false }: {
             <X size={14} /> Deny {shortcuts && <Kbd>D</Kbd>}</button>
           {!noting && <button type="button" className="btn btn-ghost h-7 px-2 text-xs text-fg-3" onClick={() => setNoting(true)}><StickyNote size={12} /> Note</button>}
         </div>
-        {allowance && <form className="flex flex-col gap-3 rounded-xl border border-line-2 bg-raised p-4 shadow-pop animate-pop-in" onSubmit={(event) => {
+        {allowance && <form className="flex flex-col gap-3 rounded-xl border border-line-2 bg-raised p-4 shadow-pop animate-pop-in"
+          onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setAllowance(false); } }} onSubmit={(event) => {
           event.preventDefault();
           const form = new FormData(event.currentTarget);
           const expiry = String(form.get("expiry") ?? "");

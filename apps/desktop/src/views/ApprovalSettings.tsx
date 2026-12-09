@@ -86,6 +86,20 @@ export function approvalModeBadge(config: Pick<DecisionModelConfig, "mode" | "mo
   return { label: `Decision Model · ${config.provider === "acp" && config.model === "default" ? "ACP" : config.model}`, tone: "info" };
 }
 
+/**
+ * Parse the free-typed custom ACP arguments field. Never throws: an unclosed
+ * quote (common mid-typing) comes back as `error`; blank text means no args.
+ */
+export function parseAcpArgsDraft(text: string): { args?: string[]; error?: string } {
+  if (!text.trim()) return {};
+  try {
+    const args = splitArgs(text);
+    return args.length ? { args } : {};
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export const formatProbability = (p?: number): string | undefined => (p === undefined ? undefined : `${Math.round(p * 100)}%`);
 
 /** Patch sent to `policy.approval.set`: blank optional fields are cleared (`null`). */
@@ -177,6 +191,9 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
   const refresh = useAction();
   useEffect(() => { void refresh.run(() => useApprovalStore.getState().load()); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (config) setDraft(config); }, [config]);
+  // Raw text for the custom-args field, so partial input (an open quote, a trailing space) survives typing.
+  const [acpArgsText, setAcpArgsText] = useState(() => (config?.acpArgs ? joinArgs(config.acpArgs) : ""));
+  useEffect(() => { if (config) setAcpArgsText(config.acpArgs ? joinArgs(config.acpArgs) : ""); }, [config]);
 
   const update = (patch: Partial<DecisionModelConfig>) => setDraft((d) => ({ ...d, ...patch }));
   const dirty = !!config && JSON.stringify(toPatch(draft)) !== JSON.stringify(toPatch(config));
@@ -186,6 +203,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
   const acpPreset = draft.acpPreset ?? "codex-acp";
   const detectedAcp = acpPreset === "custom" ? undefined : acpAgents?.find((agent) => agent.preset === acpPreset);
   const acpModels = useAcpModels(acpPreset, draft.acpCommand, draft.acpArgs, acp && draft.mode === "decision_model");
+  const acpArgsError = acp && acpPreset === "custom" ? parseAcpArgsDraft(acpArgsText).error : undefined;
   const efforts = effortsForModel(draft.provider, acp ? acpModels.result : undefined, draft.effort, draft.model);
 
   const persist = () => void save.run(async () => {
@@ -216,7 +234,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
     {draft.mode === "decision_model" && <section className="card flex flex-col gap-5 p-6">
       <div className="grid gap-3 md:grid-cols-2">
         <label className="label">Backend<select className="field" value={draft.provider}
-          onChange={(e) => setDraft((d) => switchProvider(d, e.target.value as DecisionModelProvider))}>
+          onChange={(e) => { setAcpArgsText(""); setDraft((d) => switchProvider(d, e.target.value as DecisionModelProvider)); }}>
           {PROVIDER_GROUPS.map((group) => <optgroup key={group.label} label={group.label}>
             {group.providers.map((p) => <option key={p} value={p}>{providerOptionLabel(p)}</option>)}</optgroup>)}
         </select></label>
@@ -247,7 +265,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
             const status = harnessStatus(found);
             const selected = acpPreset === id;
             return <button key={id} type="button" role="radio" aria-checked={selected}
-              onClick={() => update({ acpPreset: id, acpCommand: undefined, acpArgs: undefined })}
+              onClick={() => { setAcpArgsText(""); update({ acpPreset: id, acpCommand: undefined, acpArgs: undefined }); }}
               className={cx("flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
                 selected ? "border-line-2 bg-active" : "border-line bg-surface hover:border-line-2")}>
               <Cpu size={14} className={selected ? "text-fg" : "text-fg-3"} />
@@ -272,8 +290,14 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
         {acpPreset === "custom" && <div className="grid gap-3 md:grid-cols-2">
           <label className="label">Command<input className="field font-mono text-sm" value={draft.acpCommand ?? ""} required
             onChange={(e) => update({ acpCommand: e.target.value || undefined })} placeholder="/path/to/acp-agent" /></label>
-          <label className="label">Arguments<input className="field font-mono text-sm" value={draft.acpArgs ? joinArgs(draft.acpArgs) : ""}
-            onChange={(e) => update({ acpArgs: e.target.value.trim() ? splitArgs(e.target.value) : undefined })} placeholder="--acp" /></label>
+          <label className="label">Arguments<input className={cx("field font-mono text-sm", acpArgsError && "border-bad")} value={acpArgsText} spellCheck={false}
+            aria-invalid={!!acpArgsError} onChange={(e) => {
+              const text = e.target.value;
+              setAcpArgsText(text);
+              const parsed = parseAcpArgsDraft(text);
+              if (!parsed.error) update({ acpArgs: parsed.args });
+            }} placeholder="--acp" />
+            {acpArgsError && <span className="text-xs font-normal text-bad">{acpArgsError}</span>}</label>
         </div>}
         <p className="text-2xs leading-4 text-fg-3">
           One warm session with no MCP servers and no workspace context — only your prompt and the tool call. Recycled every 25 decisions. Uses the harness’s own login; no API key.
@@ -319,7 +343,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
 
     <div className="flex items-center justify-end gap-3">
       {dirty && <span className="text-xs text-warn">Unsaved changes</span>}
-      <button className="btn btn-primary" disabled={save.busy || !draft.prompt.trim() || !draft.model.trim()} onClick={persist}>{save.busy && <Spinner size={12} />} Save</button>
+      <button className="btn btn-primary" disabled={save.busy || !draft.prompt.trim() || !draft.model.trim() || !!acpArgsError} onClick={persist}>{save.busy && <Spinner size={12} />} Save</button>
     </div>
 
     {draft.mode === "decision_model" && <section className="card flex flex-col gap-3 p-6">
@@ -328,7 +352,7 @@ export function ApprovalSettingsForm({ config, recent }: { config?: DecisionMode
       <div className="flex flex-wrap gap-2">
         <input className="field w-[160px] font-mono text-sm" aria-label="Sample tool" value={sample.tool} onChange={(e) => setSample({ ...sample, tool: e.target.value })} />
         <input className="field min-w-0 flex-1 font-mono text-sm" aria-label="Sample target or command" value={sample.target} onChange={(e) => setSample({ ...sample, target: e.target.value })} />
-        <button type="button" className="btn" disabled={test.busy || !sample.tool.trim()} onClick={() => void test.run(async () => {
+        <button type="button" className="btn" disabled={test.busy || !sample.tool.trim() || !!acpArgsError} onClick={() => void test.run(async () => {
           setResult(undefined);
           const r = await callSystem("policy.approval.test", { tool: sample.tool.trim(), target: sample.target, args: { command: sample.target }, config: toPatch(draft) });
           setResult(r);

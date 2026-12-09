@@ -1,17 +1,28 @@
-import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, BookOpen, Brain, FileText, History, Network, Plus, Search, ShieldCheck } from "lucide-react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { ArrowRight, BookOpen, Brain, FileText, History, Network, Plus, Search, ShieldCheck, X } from "lucide-react";
 import { isFactCurrent, type MemoryEpisode, type MemoryFact, type MemorySearchHit, type ProjectId, type WorkingMemoryBlock } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { EvidenceLink } from "./InboxView";
 import { ProjectBadge, ProjectDot, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
 import { cx, EmptyState, Markdown, Modal, Pill, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
 import {
-  dateLabel, dateTime, episodeKind, episodeKindLabel, episodePreview, episodeTitle, matchesBlockProject, matchesFactProject, projectById,
+  dateLabel, dateTime, episodeKind, episodeKindLabel, episodePreview, episodeTitle, matchesBlockProject, matchesFactProject, modKey, projectById,
   shortTime, sizeLabel, textLabel,
 } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
 type Tab = "episodic" | "graph" | "working";
+
+/** Escape in a search / filter field: clear it and drop focus. */
+function clearOnEscape(clear: () => void) {
+  return (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    clear();
+    event.currentTarget.blur();
+  };
+}
 
 function FactTypePill({ fact }: { fact: MemoryFact }) {
   return fact.factType === "source_of_record" ? <Pill tone="info"><ShieldCheck size={10} />Source of record</Pill> : <Pill>{textLabel(fact.factType)}</Pill>;
@@ -24,7 +35,7 @@ function useBlockScope(block: WorkingMemoryBlock) {
 }
 
 function NewBlockModal({ close, onCreated }: { close: () => void; onCreated: (block: WorkingMemoryBlock) => void }) {
-  const { call, activeProjectId, notify } = useHelmStore();
+  const { call, activeProjectId, notify } = useHelmStore(useShallow((state) => ({ call: state.call, activeProjectId: state.activeProjectId, notify: state.notify })));
   const [label, setLabel] = useState("");
   const [projectId, setProjectId] = useState<ProjectId | null>(activeProjectId);
   const action = useAction();
@@ -63,7 +74,7 @@ function BlockListItem({ block, active, onSelect }: { block: WorkingMemoryBlock;
 }
 
 function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
-  const { call, notify } = useHelmStore();
+  const { call, notify } = useHelmStore(useShallow((state) => ({ call: state.call, notify: state.notify })));
   const scope = useBlockScope(block);
   const [value, setValue] = useState(block.content);
   const [version, setVersion] = useState(block.version);
@@ -77,6 +88,7 @@ function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
       const { block: updated } = await call("memory.blocks.update", { id: block.id, content: value, expectedVersion: version });
       useHelmStore.setState((state) => ({ blocks: upsert(state.blocks, updated) }));
       setVersion(updated.version);
+      setValue(updated.content);
       notify("Working memory saved");
     });
   }}>
@@ -84,7 +96,8 @@ function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
       <div className="min-w-0 flex-1"><h2 className="truncate text-sm font-semibold">{block.label}</h2>
         <p className="text-2xs text-fg-3 tnum">{scope.label} · v{block.version} · {dateTime(block.updatedAt)}</p></div>
       <Segmented label="Editor mode" size="sm" value={mode} onChange={setMode} options={[{ value: "edit", label: "Edit" }, { value: "preview", label: "Preview" }]} />
-      <button className="btn btn-primary" disabled={action.busy || outOfDate || !dirty}>Save</button>
+      {dirty && <Pill tone="warn">Unsaved</Pill>}
+      <button className="btn btn-primary" title={`Save (${modKey}S)`} disabled={action.busy || outOfDate || !dirty}>Save</button>
     </header>
     {outOfDate && <div className="flex items-center gap-3 border-b border-line bg-warn-soft px-5 py-2 text-sm text-warn">
       Changed on the pod since you started editing.
@@ -97,7 +110,9 @@ function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
 }
 
 function WorkingMemory() {
-  const { blocks: allBlocks, allowances, roles, call, activeProjectId } = useHelmStore();
+  const { blocks: allBlocks, allowances, roles, call, activeProjectId } = useHelmStore(useShallow((state) => ({
+    blocks: state.blocks, allowances: state.allowances, roles: state.roles, call: state.call, activeProjectId: state.activeProjectId,
+  })));
   const [selected, setSelected] = useState<WorkingMemoryBlock["id"]>();
   const [creating, setCreating] = useState(false);
   const action = useAction();
@@ -181,7 +196,7 @@ function FactTimeline({ facts, filter }: { facts: MemoryFact[]; filter: "current
 const READER_STEP = 60_000;
 
 function EpisodeReader({ episode, close }: { episode: MemoryEpisode; close: () => void }) {
-  const { call } = useHelmStore();
+  const call = useHelmStore((state) => state.call);
   const [full, setFull] = useState<MemoryEpisode | undefined>(episode.truncated ? undefined : episode);
   const [shown, setShown] = useState(READER_STEP);
   const [raw, setRaw] = useState(false);
@@ -246,7 +261,7 @@ function FactCard({ fact, matchedBy, trace }: { fact: MemoryFact; matchedBy?: st
     <p className="text-[14px] text-fg">{fact.object}</p>
     <div className="flex items-center gap-2 text-2xs text-fg-3 tnum"><span>{shortTime(fact.ingestedAt)}</span>
       {!isFactCurrent(fact) && <Pill className="h-4">Superseded</Pill>}
-      <button className="btn btn-ghost ml-auto h-6 px-1.5 text-xs opacity-0 group-hover:opacity-100" onClick={() => trace(fact.entity)}>Trace history <ArrowRight size={11} /></button></div>
+      <button className="btn btn-ghost ml-auto h-6 px-1.5 text-xs opacity-0 group-hover:opacity-100 focus-visible:opacity-100" onClick={() => trace(fact.entity)}>Trace history <ArrowRight size={11} /></button></div>
   </article>;
 }
 
@@ -303,9 +318,10 @@ function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
     <div className="mx-auto flex max-w-[780px] flex-col gap-5 px-6 py-8">
       <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card transition-shadow focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]">
         <Search size={16} className="text-fg-3" />
-        <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)}
+        <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={clearOnEscape(() => setQuery(""))}
           placeholder="Search what Helm remembers — guides, decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
         {searching && <Spinner size={14} />}
+        {query && <button type="button" className="icon-btn size-6" aria-label="Clear search" title="Clear  Esc" onClick={() => setQuery("")}><X size={13} /></button>}
       </label>
       {activeProject && <div className="-mt-2 flex items-center gap-2 text-xs text-fg-3">
         <Segmented label="Search reach" size="sm" value={reach} onChange={setReach} options={[
@@ -367,8 +383,12 @@ function KnowledgeGraph({ entity, setEntity, history, tracing, trace, clear }: {
     <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
       <div className="flex flex-col gap-2 border-b border-line p-3">
         <p className="section-title tnum">Entities · {entities.length}</p>
-        <input aria-label="Filter entities" value={find} onChange={(event) => setFind(event.target.value)} placeholder="Filter…"
-          className="field h-8 text-sm" />
+        <div className="relative">
+          <input aria-label="Filter entities" value={find} onChange={(event) => setFind(event.target.value)} onKeyDown={clearOnEscape(() => setFind(""))} placeholder="Filter…"
+            className={cx("field h-8 w-full text-sm", find && "pr-7")} />
+          {find && <button type="button" aria-label="Clear entity filter" title="Clear  Esc" onClick={() => setFind("")}
+            className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>}
+        </div>
       </div>
       <div role="list" aria-label="Entities" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-2">
         {shownEntities.map((item) => <button type="button" role="listitem" key={item.name} onClick={() => trace(item.name)}

@@ -11,7 +11,7 @@ const row = "group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 tex
 function SectionHeader({ title, addLabel, onAdd }: { title: string; addLabel: string; onAdd: () => void }) {
   return <div className="group/header flex h-6 items-center px-2">
     <h2 className="section-title flex-1">{title}</h2>
-    <button type="button" className="icon-btn size-5 opacity-60 group-hover/header:opacity-100" title={addLabel} aria-label={addLabel} onClick={onAdd}><Plus size={12} /></button>
+    <button type="button" className="icon-btn size-5 opacity-60 group-hover/header:opacity-100 focus-visible:opacity-100" title={addLabel} aria-label={addLabel} onClick={onAdd}><Plus size={12} /></button>
   </div>;
 }
 
@@ -32,10 +32,10 @@ export function AppsNav() {
           className={cx(row, "pr-7", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
           <WebAppIcon app={app} favIconUrl={tab?.favIconUrl} />
           <span className="min-w-0 flex-1 truncate">{app.name}</span>
-          {tab && <span className={cx("size-1.5 shrink-0 rounded-full", tab.agentActive ? "bg-info" : "bg-ok")} role="img"
-            aria-label={tab.agentActive ? "An agent is using this app" : "Open in the pod browser"} />}
+          {tab && <span className={cx("size-1.5 shrink-0 rounded-full transition-opacity group-hover:opacity-0 group-focus-within:opacity-0", tab.agentActive ? "bg-info" : "bg-ok")} role="img"
+            aria-label={tab.agentActive ? "An agent is using this app" : "Open in the pod browser"} title={tab.agentActive ? "An agent is using this app" : "Open in the pod browser"} />}
         </button>
-        <button type="button" className="icon-btn absolute right-1 size-5 opacity-0 group-hover:opacity-100" title={`Edit ${app.name}`} aria-label={`Edit ${app.name}`}
+        <button type="button" className="icon-btn absolute right-1 size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title={`Edit ${app.name}`} aria-label={`Edit ${app.name}`}
           onClick={() => openWebAppModal({ id: app.id })}><Pencil size={11} /></button>
       </div>;
     })}
@@ -79,7 +79,7 @@ export function AgentsNav({ onCreate }: { onCreate: () => void }) {
         <span className={cx("min-w-0 flex-1 truncate", temp && "text-fg-3 group-hover:text-fg-2")}>{role.name}</span>
         {role.id === defaultId && <Star size={10} className="shrink-0 fill-current text-fg-3" aria-label="Default agent" />}
         {temp && <span className="pill h-4 shrink-0 px-1 text-2xs" title="Temporary agent">temp</span>}
-        {live && <span className="size-1.5 shrink-0 rounded-full bg-ok" role="img" aria-label="Running" />}
+        {live && <span className="size-1.5 shrink-0 rounded-full bg-ok" role="img" aria-label="Running" title="Running" />}
         {blocked && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)} />}
         {count > 0 && !blocked && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
       </button>;

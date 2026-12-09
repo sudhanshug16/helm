@@ -53,10 +53,21 @@ export async function cancelSecretRequest(request: Pick<SecretRequest, "id">) {
   dropRequest(request.id);
 }
 
-function SecretField({ field, value, onChange, disabled }: { field: SecretRequestField; value: string; onChange: (value: string) => void; disabled: boolean }) {
+/** DOM id for a field, scoped by request so several pending cards never collide. */
+export const secretFieldId = (requestId: SecretRequest["id"], fieldName: string) => `secret-field-${requestId}-${fieldName}`;
+
+/**
+ * Submit, then clear the typed values only once the pod accepted them — a transient
+ * failure keeps what the user typed so they can retry. Rejects with the submit error.
+ */
+export async function submitSecretValues(request: Pick<SecretRequest, "id" | "fields">, values: Record<string, string>, clear: () => void) {
+  await submitSecretRequest(request, values);
+  clear();
+}
+
+function SecretField({ id, field, value, onChange, disabled }: { id: string; field: SecretRequestField; value: string; onChange: (value: string) => void; disabled: boolean }) {
   const [shown, setShown] = useState(false);
   const secret = isSecret(field);
-  const id = `secret-field-${field.name}`;
   return <div className="flex flex-col gap-1.5">
     <label htmlFor={id} className="flex items-center gap-1.5 text-xs font-medium text-fg-2">
       {field.label}{!isRequired(field) && <span className="font-normal text-fg-3">optional</span>}
@@ -74,20 +85,19 @@ function SecretField({ field, value, onChange, disabled }: { field: SecretReques
 
 /**
  * Private input card for credentials an agent asked for. Values stay in this component's
- * local state only (cleared on submit, cancel and unmount) and go straight to the pod.
+ * local state only (cleared once a submit succeeds, on cancel and on unmount) and go straight to the pod.
  */
 export function SecretRequestCard({ request, compact = false, showThreadLink = false }: { request: SecretRequest; compact?: boolean; showThreadLink?: boolean }) {
   const { role, openThread } = useHelmStore(useShallow((state) => ({
     role: state.roles.find((item) => item.id === request.roleId), openThread: state.openThread,
   })));
-  // Ephemeral: dies with the component, and is cleared the moment the user submits or cancels.
+  // Ephemeral: dies with the component; cleared on cancel or once the pod accepts a submit.
   const [values, setValues] = useState<Record<string, string>>({});
   const action = useAction();
   const missing = missingSecretFields(request, values);
   const submit = () => {
     const snapshot = values;
-    setValues({});
-    void action.run(() => submitSecretRequest(request, snapshot));
+    void action.run(() => submitSecretValues(request, snapshot, () => setValues({})));
   };
   const cancel = () => {
     setValues({});
@@ -115,7 +125,7 @@ export function SecretRequestCard({ request, compact = false, showThreadLink = f
           <MessageSquare size={12} /> Open thread</button>}
       </div>}
       <div className="flex flex-col gap-3">
-        {request.fields.map((field) => <SecretField key={field.name} field={field} value={values[field.name] ?? ""} disabled={action.busy}
+        {request.fields.map((field) => <SecretField key={field.name} id={secretFieldId(request.id, field.name)} field={field} value={values[field.name] ?? ""} disabled={action.busy}
           onChange={(value) => setValues((current) => ({ ...current, [field.name]: value }))} />)}
       </div>
       <p className="flex items-start gap-1.5 text-xs leading-relaxed text-fg-3"><Lock size={12} className="mt-0.5 shrink-0" />{secretDeliveryCaption(request.delivery)}</p>
