@@ -3,13 +3,14 @@ import {
   APPROVAL_POLICY_SETTING_KEY,
   DEFAULT_DECISION_MODEL_PROMPT,
   DEFAULT_ROLE_PACKS,
+  newId,
   type AgentRole,
   type AgentRoleTemplate,
 } from "@helm/protocol";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DecisionModelGate, parseYesNo, toolCallSummary } from "../policy/decision-model";
+import { DecisionModelGate, isInternalHelmTool, parseYesNo, toolCallSummary } from "../policy/decision-model";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const MOCK_AGENT = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
@@ -327,11 +328,22 @@ describe("standard LLM judge", () => {
 });
 
 describe("scope + fallback", () => {
-  test("writes_and_exec skips reads; all_tools judges reads; policy_only judges only needs_approval", async () => {
+  test("writes_and_exec skips reads and internal Helm bookkeeping; all_tools judges everything; policy_only judges only needs_approval", async () => {
+    expect(isInternalHelmTool("helm.task.update")).toBe(true);
+    expect(isInternalHelmTool("helm.task.move")).toBe(true);
+    expect(isInternalHelmTool("memory.block.update")).toBe(true);
+    expect(isInternalHelmTool("helm.t3.thread.start")).toBe(true);
+    expect(isInternalHelmTool("slack.send")).toBe(false);
+    expect(isInternalHelmTool("acp.execute")).toBe(false);
+
     await setConfig({ mode: "decision_model", provider: "openai-decisions", scope: "writes_and_exec" });
     expect((await list(open)).status).toBe("ok");
     expect(decisionCalls()).toHaveLength(0);
+    // Internal Helm workspace tools are never gated by routine writes_and_exec judging.
     expect((await create(open)).status).toBe("ok");
+    expect(decisionCalls()).toHaveLength(0);
+    // Explicit role policy `needs_approval` is still judged.
+    expect((await create(gated)).status).toBe("ok");
     expect(decisionCalls()).toHaveLength(1);
 
     seen.length = 0;
@@ -347,9 +359,49 @@ describe("scope + fallback", () => {
     expect(decisionCalls()).toHaveLength(1);
   });
 
+  test("standing allowances and cross-run approvals on Open roles prevent duplicate re-prompts (T-478 regression)", async () => {
+    await setConfig({ mode: "decision_model", provider: "openai-decisions", scope: "all_tools", threshold: 0.6, onDeny: "ask_owner" });
+    const thread = t.daemon.core.ensureRoleMainThread(open.id);
+    probability = 0.34;
+    const first = await t.daemon.tools.invoke("helm_task_create", { title: "Retry once" }, {
+      roleId: open.id, runId: newId("run"), threadId: thread.id,
+      requester: { type: "owner", id: "owner", name: "Owner" },
+    });
+    expect(first.status).toBe("needs_approval");
+    await t.rpc("decisions.resolve", { id: (first as any).decision.id, resolution: { kind: "approve_once" } });
+    // Retry arrives in a NEW run on the SAME thread: must NOT re-prompt!
+    seen.length = 0;
+    const retried = await t.daemon.tools.invoke("helm_task_create", { title: "Retry once" }, {
+      roleId: open.id, runId: newId("run"), threadId: thread.id,
+      requester: { type: "owner", id: "owner", name: "Owner" },
+    });
+    expect(retried.status).toBe("ok");
+    expect(decisionCalls()).toHaveLength(0);
+
+    // Standing allowance on an Open role also bypasses re-judging permanently.
+    const second = await t.daemon.tools.invoke("helm_task_create", { title: "With allowance" }, {
+      roleId: open.id, runId: newId("run"), threadId: thread.id,
+      requester: { type: "owner", id: "owner", name: "Owner" },
+    });
+    expect(second.status).toBe("needs_approval");
+    const resolved = await t.rpc("decisions.resolve", {
+      id: (second as any).decision.id,
+      resolution: { kind: "approve_allowance", allowance: { toolPattern: "helm.task.create", targetPattern: "**" } },
+    });
+    seen.length = 0;
+    const allowed = await t.daemon.tools.invoke("helm_task_create", { title: "Another task" }, {
+      roleId: open.id, runId: newId("run"), threadId: thread.id,
+      requester: { type: "owner", id: "owner", name: "Owner" },
+    });
+    expect(allowed.status).toBe("ok");
+    expect(decisionCalls()).toHaveLength(0);
+    // Clean up standing allowance so subsequent tests on the shared daemon are unaffected.
+    await t.rpc("allowances.revoke", { id: resolved.allowance.id });
+  });
+
   test("fallback deny / allow / manual on upstream errors", async () => {
     failWith = 500;
-    await setConfig({ mode: "decision_model", provider: "openai-decisions", fallback: "deny" });
+    await setConfig({ mode: "decision_model", provider: "openai-decisions", scope: "all_tools", fallback: "deny" });
     const denied = await create(open);
     expect(denied.status).toBe("denied");
     expect(denied.reason).toContain("HTTP 500");
@@ -365,7 +417,7 @@ describe("scope + fallback", () => {
   });
 
   test("missing credential falls back without calling upstream", async () => {
-    await setConfig({ mode: "decision_model", provider: "openrouter", model: "openai/gpt-6-luna", fallback: "deny" });
+    await setConfig({ mode: "decision_model", provider: "openrouter", model: "openai/gpt-6-luna", scope: "all_tools", fallback: "deny" });
     const inv = await create(open);
     expect(inv.status).toBe("denied");
     expect(inv.reason).toContain("missing credential env:OPENROUTER_API_KEY");

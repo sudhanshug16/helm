@@ -154,6 +154,7 @@ export class ToolRegistry {
       const evaluation = this.core.evaluateToolCall({
         roleId: ctx.roleId,
         runId: ctx.runId,
+        threadId: ctx.threadId,
         requesterType: ctx.requester.type,
         requesterId: ctx.requester.id,
         tool: policyName,

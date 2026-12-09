@@ -74,6 +74,13 @@ export function mergeT3CodeConfig(current: T3CodeConfig, patch: T3CodeConfigPatc
   return T3CodeConfig.parse(next);
 }
 
+export const T3CodeProject = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  workspaceRoot: z.string(),
+});
+export type T3CodeProject = z.infer<typeof T3CodeProject>;
+
 /** Local detection snapshot of the `t3` CLI and background service on the connected pod. */
 export const T3CodeDetection = z.object({
   available: z.boolean(),
@@ -84,6 +91,7 @@ export const T3CodeDetection = z.object({
   serviceVersion: z.string().optional(),
   connectEnabled: z.boolean().optional(),
   lanEnabled: z.boolean().optional(),
+  projects: z.array(T3CodeProject).optional(),
   error: z.string().optional(),
 });
 export type T3CodeDetection = z.infer<typeof T3CodeDetection>;

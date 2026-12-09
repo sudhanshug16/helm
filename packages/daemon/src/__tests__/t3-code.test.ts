@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BUILDER_ROLE, ORCHESTRATOR_ROLE, T3_CODE_SETTING_KEY } from "@helm/protocol";
 import type { ToolContext } from "../agents/tool-registry";
-import type { T3CodeCommandRunner } from "../integrations/t3-code";
+import { discoverLocalT3Projects, type T3CodeCommandRunner } from "../integrations/t3-code";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const names = ["status", "thread_list", "thread_show", "thread_start", "thread_send"].map((name) => `helm_t3_${name}`);
@@ -42,7 +46,7 @@ describe("optional T3 Code integration", () => {
     waitExit = 0;
     listExit = 0;
     showMessage = "Done.";
-    t = await startDaemon({ t3CodeRunner: runner });
+    t = await startDaemon({ t3CodeRunner: runner, env: { ...process.env, T3CODE_HOME: "/tmp/helm-nonexistent-t3-home" } });
   });
 
   afterEach(async () => {
@@ -225,5 +229,32 @@ describe("optional T3 Code integration", () => {
     expect(await t3Issues()).toEqual([]);
     t.daemon.t3Code.setConfig({ enabled: false, binaryPath });
     expect(await t3Issues()).toEqual([]);
+  });
+
+  test("auto-discovers local T3 Code projects from statev2.sqlite and injects them into prompts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-t3-projects-"));
+    try {
+      mkdirSync(join(dir, "userdata"), { recursive: true });
+      const db = new Database(join(dir, "userdata", "statev2.sqlite"));
+      db.run("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT)");
+      db.run("INSERT INTO projection_projects VALUES ('p1', 'noscrubs', '/srv/noscrubs', NULL)");
+      db.run("INSERT INTO projection_projects VALUES ('p2', 'No project', '/tmp/scratch', NULL)");
+      db.run("INSERT INTO projection_projects VALUES ('p3', 'deleted', '/srv/old', '2026-01-01')");
+      db.close();
+
+      const { t3Code, core } = t.daemon;
+      t3Code.setConfig({ enabled: true, baseDir: dir });
+      const detected = await t3Code.detect(true);
+      expect(detected.projects).toEqual([{ id: "p1", title: "noscrubs", workspaceRoot: "/srv/noscrubs" }]);
+      expect(discoverLocalT3Projects(t3Code.getConfig(), process.env)).toEqual([{ id: "p1", title: "noscrubs", workspaceRoot: "/srv/noscrubs" }]);
+      expect(t3Code.resolveProject("noscrubs")).toBe("/srv/noscrubs");
+      expect(t3Code.resolveProject(undefined)).toBe("/srv/noscrubs");
+
+      const role = core.getRole(core.getDefaultRoleId()!)!;
+      const thread = core.ensureRoleMainThread(role.id);
+      expect(t3Code.promptSection(role, thread)).toContain("Available T3 Code projects on this pod: noscrubs (/srv/noscrubs)");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,9 +1,12 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
   globMatch, mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeThreadSummary,
-  type AgentRole, type T3CodeConfigPatch, type T3CodeDetection, type Thread,
+  type AgentRole, type T3CodeConfigPatch, type T3CodeDetection, type T3CodeProject, type Thread,
 } from "@helm/protocol";
-import { resolve } from "node:path";
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { findExecutable, type Env } from "../acp/presets";
 import type { ToolContext, ToolRegistry } from "../agents/tool-registry";
@@ -88,20 +91,57 @@ const threadOutput = z.looseObject({ threadId: z.string().min(1).optional(), lin
 
 const baseDirArgs = (config: T3CodeConfig) => config.baseDir ? ["--base-dir", config.baseDir] : [];
 
+export type T3CodeProjectDiscovery = (config: T3CodeConfig, env: Env) => T3CodeProject[];
+
+const SCRATCH_TITLES = new Set(["no project"]);
+
+/** Read T3 Code's local project catalog (`<baseDir || ~/.t3>/userdata/statev2.sqlite`) read-only. */
+export function discoverLocalT3Projects(config: T3CodeConfig, env: Env): T3CodeProject[] {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  const baseDir = config.baseDir || env.T3CODE_HOME || (home ? join(home, ".t3") : "");
+  if (!baseDir) return [];
+  const dbPath = join(baseDir, "userdata", "statev2.sqlite");
+  if (!existsSync(dbPath)) return [];
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const rows = db
+      .query<{ project_id: string; title: string | null; workspace_root: string | null }, []>(
+        "SELECT project_id, title, workspace_root FROM projection_projects WHERE deleted_at IS NULL AND workspace_root IS NOT NULL ORDER BY title COLLATE NOCASE",
+      )
+      .all();
+    return rows
+      .filter((row) => row.project_id && row.workspace_root && !SCRATCH_TITLES.has((row.title ?? "").trim().toLowerCase()))
+      .map((row) => ({
+        id: row.project_id,
+        title: (row.title ?? "").trim() || row.workspace_root!.split("/").filter(Boolean).at(-1) || row.project_id,
+        workspaceRoot: row.workspace_root!,
+      }));
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 export class T3CodeIntegration {
   private readonly env: Env;
   private readonly runner: T3CodeCommandRunner;
+  private readonly projectDiscovery: T3CodeProjectDiscovery;
   private cache?: { binaryPath?: string; baseDir?: string; expiresAt: number; detection: Promise<T3CodeDetection> };
+  private knownProjects: T3CodeProject[] = [];
 
   constructor(private readonly deps: {
     core: HelmCore;
     env?: Env;
     logger?: Logger;
     runner?: T3CodeCommandRunner;
+    discoverProjects?: T3CodeProjectDiscovery;
     cacheTtlMs?: number;
   }) {
     this.env = deps.env ?? process.env;
     this.runner = deps.runner ?? runCommand;
+    this.projectDiscovery = deps.discoverProjects ?? discoverLocalT3Projects;
   }
 
   getConfig(): T3CodeConfig {
@@ -178,10 +218,12 @@ export class T3CodeIntegration {
       const result = await this.execute(binaryPath, ["status", ...baseDirArgs(config), "--json"], options);
       this.checkExit("status", result);
       const { service, connect, lan } = statusOutput.parse(JSON.parse(result.stdout));
+      const projects = this.readDiscoveredProjects(config);
       return {
         available: true, binaryPath, cliVersion,
         serviceSupported: service.supported, serviceInstalled: service.installed, serviceVersion: service.installedVersion ?? undefined,
         connectEnabled: connect.enabled, lanEnabled: lan.enabled,
+        ...(projects.length ? { projects } : {}),
       };
     } catch (error) {
       return { available: false, binaryPath, cliVersion, error: errorMessage(error) };
@@ -213,23 +255,59 @@ export class T3CodeIntegration {
     return this.detect(refresh);
   }
 
+  private readDiscoveredProjects(config: T3CodeConfig): T3CodeProject[] {
+    try {
+      const projects = this.projectDiscovery(config, this.env);
+      this.knownProjects = projects;
+      return projects;
+    } catch {
+      return this.knownProjects;
+    }
+  }
+
+  private matchDiscoveredProject(key: string, projects: readonly T3CodeProject[]): T3CodeProject | undefined {
+    const trimmed = key.trim();
+    if (!trimmed) return undefined;
+    const lower = trimmed.toLowerCase();
+    const repoLeaf = lower.includes("/") ? lower.split("/").filter(Boolean).at(-1) : undefined;
+    return projects.find((p) => p.id === trimmed || p.workspaceRoot === trimmed)
+      ?? projects.find((p) => p.title.toLowerCase() === lower)
+      ?? (repoLeaf ? projects.find((p) => p.title.toLowerCase() === repoLeaf || p.workspaceRoot.toLowerCase().endsWith(`/${repoLeaf}`)) : undefined);
+  }
+
   private mappedProject(config: T3CodeConfig, taskId?: ToolContext["taskId"]): string | undefined {
     const task = taskId ? this.deps.core.tasks.get(taskId) : undefined;
+    const helmProject = task?.projectId ? this.deps.core.getProject(task.projectId) : undefined;
     if (task) {
-      const slug = task.projectId ? this.deps.core.getProject(task.projectId)?.slug : undefined;
       const mappings = Object.entries(config.projectMappings);
-      for (const key of [task.projectId, slug, task.origin?.channelOrRepo]) {
+      for (const key of [task.projectId, helmProject?.slug, task.origin?.channelOrRepo]) {
         if (!key) continue;
         const match = mappings.find(([name]) => name === key) ??
           mappings.find(([name]) => name.toLowerCase() === key.toLowerCase());
         if (match) return match[1];
       }
     }
-    return config.defaultProject;
+    if (config.defaultProject) return config.defaultProject;
+    const discovered = this.readDiscoveredProjects(config);
+    if (task) {
+      for (const key of [helmProject?.slug, helmProject?.name, task.origin?.channelOrRepo]) {
+        if (!key) continue;
+        const auto = this.matchDiscoveredProject(key, discovered);
+        if (auto) return auto.workspaceRoot;
+      }
+    }
+    if (discovered.length === 1) return discovered[0]!.workspaceRoot;
+    return undefined;
   }
 
   resolveProject(explicitProject?: string, ctx?: ToolContext): string {
-    const project = explicitProject ?? this.mappedProject(this.getConfig(), ctx?.taskId);
+    const config = this.getConfig();
+    if (explicitProject) {
+      const discovered = this.readDiscoveredProjects(config);
+      const matched = this.matchDiscoveredProject(explicitProject, discovered);
+      return matched ? matched.workspaceRoot : explicitProject;
+    }
+    const project = this.mappedProject(config, ctx?.taskId);
     if (project) return project;
     throw new HelmError("bad_request", `Pass project or configure a default project or project mapping in ${SETTINGS}.`);
   }
@@ -353,12 +431,17 @@ export class T3CodeIntegration {
     const config = this.getConfig();
     if (!config.enabled || !role.allowedTools.some((pattern) => globMatch(pattern, "helm.t3.thread.start"))) return undefined;
     const project = this.mappedProject(config, thread.taskId);
+    const discovered = this.readDiscoveredProjects(config);
+    const projectList = discovered.length
+      ? `Available T3 Code projects on this pod: ${discovered.slice(0, 12).map((p) => `${p.title} (${p.workspaceRoot})`).join(", ")}`
+      : undefined;
     return [
       "## T3 Code delegation",
       "T3 Code is enabled on this pod for coding, PR, merge, debugging, and repository tasks.",
       "Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start. Follow up with helm_t3_thread_send, helm_t3_thread_show, or helm_t3_thread_list.",
       "Use wait: true for short, bounded tasks such as merging main or inspecting a repo. Use wait: false for longer builds and features, and share the returned T3 Code thread link with the user.",
       project && `T3 Code project for this thread: ${project}`,
+      projectList,
       config.defaultWorktree && `Default worktree: ${config.defaultWorktree}`,
       config.defaultProvider && `Default provider: ${config.defaultProvider}`,
       config.defaultModel && `Default model: ${config.defaultModel}`,

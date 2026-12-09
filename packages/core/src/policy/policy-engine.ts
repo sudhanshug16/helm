@@ -215,6 +215,7 @@ export function decisionFromRow(r: DecisionRow): DecisionRequest {
 export interface ToolCallInput {
   roleId: string;
   runId?: string;
+  threadId?: string;
   requesterType: RequesterType;
   /** Requester identity matched against allowance `requesterPattern` (e.g. Slack user id). */
   requesterId: string;
@@ -360,16 +361,22 @@ export class PolicyEngine {
       );
     }
     const notification = input.notification && this.shouldNotify(input.notification);
+    const grantInput = notification?.notify === false ? { ...input, consume: false } : input;
     let result: ToolCallEvaluation;
     if (policy.verdict === "allow") {
-      result = compact({
-        ...base,
-        verdict: "allow" as const,
-        reason: policy.matchedRuleId ? `allowed by rule ${policy.matchedRuleId}` : `${riskClass} is allowed by default`,
-        matchedRuleId: policy.matchedRuleId,
-      });
+      // Honor explicit owner grants (standing allowances or unconsumed one-time approvals)
+      // even when the role policy already allows the call, so downstream gates (e.g. a
+      // decision model) never re-judge or re-prompt an action the owner explicitly approved.
+      const granted = this.tryGrant(grantInput, role, target, actionDigest, base, policy.matchedRuleId);
+      result = granted.verdict === "allow"
+        ? granted
+        : compact({
+          ...base,
+          verdict: "allow" as const,
+          reason: policy.matchedRuleId ? `allowed by rule ${policy.matchedRuleId}` : `${riskClass} is allowed by default`,
+          matchedRuleId: policy.matchedRuleId,
+        });
     } else {
-      const grantInput = notification?.notify === false ? { ...input, consume: false } : input;
       result = this.tryGrant(grantInput, role, target, actionDigest, base, policy.matchedRuleId);
     }
 
@@ -395,7 +402,7 @@ export class PolicyEngine {
       const once = this.db.get<DecisionRow>(
         `SELECT * FROM decisions d WHERE action_digest = ? AND role_id = ? AND requester_type = ?
            AND risk_class = ? AND status = 'approved_once'
-           AND (run_id IS NULL OR run_id = ?)
+           AND (run_id IS NULL OR run_id = ? OR (thread_id IS NOT NULL AND thread_id = ?))
            AND EXISTS (SELECT 1 FROM op_log WHERE entity_id = d.id AND kind = 'upsert' AND pod_id = ?)
            AND consumed_at IS NULL ORDER BY resolved_at LIMIT 1`,
         actionDigest,
@@ -403,6 +410,7 @@ export class PolicyEngine {
         input.requesterType,
         base.riskClass,
         input.runId ?? null,
+        input.threadId ?? null,
         this.oplog.podId,
       );
       if (once) {

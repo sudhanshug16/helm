@@ -194,11 +194,23 @@ const firstLine = (s: string): string => (s.split("\n")[0] ?? "").replace(/[*_`]
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
 
+const INTERNAL_HELM_TOOL_RE = /^(helm\.(task|tasks|thread|threads|project|projects|breadcrumb|breadcrumbs|t3)\.|memory\.|helm\.secret\.request$|helm\.(agent|role)\.list$|helm\.browser\.tabs$)/i;
+
+/**
+ * Internal Helm workspace bookkeeping and local orchestration tools that never
+ * leave the pod to a third party, move money, delete external user data, or widen
+ * permissions. Exempt from routine decision-model gating so agents can update
+ * task titles/descriptions, track status, write memory, and delegate to T3 cleanly.
+ */
+export function isInternalHelmTool(tool: string): boolean {
+  return INTERNAL_HELM_TOOL_RE.test(tool);
+}
+
 /** Should the decision model judge this call under `scope`? */
-export function inScope(scope: DecisionModelConfig["scope"], req: Pick<DecisionGateRequest, "baseVerdict" | "riskClass">): boolean {
+export function inScope(scope: DecisionModelConfig["scope"], req: Pick<DecisionGateRequest, "baseVerdict" | "riskClass"> & { tool?: string }): boolean {
   if (req.baseVerdict === "needs_approval") return true;
   if (scope === "all_tools") return true;
-  if (scope === "writes_and_exec") return req.riskClass !== "read";
+  if (scope === "writes_and_exec") return req.riskClass !== "read" && !(req.tool && isInternalHelmTool(req.tool));
   return false;
 }
 

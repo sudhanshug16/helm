@@ -361,6 +361,10 @@ export class AgentRuntime {
           ctx.push(`Task origin: ${[source, channelOrRepo, threadRef, actorName || actorId].filter(Boolean).join(" / ")}`);
         }
         if (task.description) ctx.push(`Task description: ${task.description.slice(0, 2000)}`);
+        ctx.push(
+          "Task hygiene: if the task title is a raw/truncated prompt or the description is raw/empty, silently call helm_task_update to set a crisp short title (<= 80 chars) and a clean structured Markdown description capturing every requirement from the prompt.",
+          "Decision discipline: work autonomously on reversible steps and hold at the PR/merge boundary for UX or risky changes rather than asking before building. When you genuinely need the owner's input, post one short, concrete question with named options directly in this task thread and move status to needs_decision.",
+        );
       } catch {
         // task removed
       }
