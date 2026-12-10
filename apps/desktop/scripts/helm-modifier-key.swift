@@ -38,86 +38,121 @@ let deviceBits: [Int64: (own: UInt64, family: UInt64)] = [
   59: (0x01, 0x2001), 62: (0x2000, 0x2001), 56: (0x02, 0x06), 60: (0x04, 0x06),
   55: (0x08, 0x18), 54: (0x10, 0x18), 58: (0x20, 0x60), 61: (0x40, 0x60),
 ]
-let modifierMasks: CGEventFlags = [.maskAlternate, .maskCommand, .maskShift, .maskControl, .maskSecondaryFn]
 
 guard let targetMask = familyMasks[targetKeyCode] else {
   emit(["event": "error", "code": "bad_key", "message": "Usage: helm-modifier-key <keyCode 54-63> [--hold-ms <ms>]"])
   exit(2)
 }
 
-var eventTap: CFMachPort?
-var isTargetDown = false
-var downAt = DispatchTime.now()
-var otherKeyPressed = false
-var holdActive = false
-var holdTimer: DispatchWorkItem?
+final class ModifierMonitor {
+  static let modifierMasks: CGEventFlags = [.maskAlternate, .maskCommand, .maskShift, .maskControl, .maskSecondaryFn]
 
-func targetDown() {
-  isTargetDown = true
-  downAt = .now()
-  otherKeyPressed = false
-  holdActive = false
-  holdTimer?.cancel()
-  let item = DispatchWorkItem {
-    guard isTargetDown, !otherKeyPressed, !holdActive else { return }
-    holdActive = true
-    emit(["event": "hold_start"])
+  let targetKeyCode: Int64
+  let targetMask: CGEventFlags
+  let deviceBit: (own: UInt64, family: UInt64)?
+  let holdMs: Int
+
+  var eventTap: CFMachPort?
+  var isTargetDown = false
+  var downAt = DispatchTime.now()
+  var otherKeyPressed = false
+  var holdActive = false
+  var holdTimer: DispatchWorkItem?
+
+  init(targetKeyCode: Int64, targetMask: CGEventFlags, deviceBit: (own: UInt64, family: UInt64)?, holdMs: Int) {
+    self.targetKeyCode = targetKeyCode
+    self.targetMask = targetMask
+    self.deviceBit = deviceBit
+    self.holdMs = holdMs
   }
-  holdTimer = item
-  DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(holdMs), execute: item)
-}
 
-func targetUp() {
-  holdTimer?.cancel()
-  holdTimer = nil
-  guard isTargetDown else { return }
-  isTargetDown = false
-  if holdActive {
+  func targetDown() {
+    isTargetDown = true
+    downAt = .now()
+    otherKeyPressed = false
     holdActive = false
-    emit(["event": "hold_end"])
-    return
+    holdTimer?.cancel()
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, self.isTargetDown, !self.otherKeyPressed, !self.holdActive else { return }
+      self.holdActive = true
+      emit(["event": "hold_start"])
+    }
+    holdTimer = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(holdMs), execute: item)
   }
-  let elapsedMs = (DispatchTime.now().uptimeNanoseconds - downAt.uptimeNanoseconds) / 1_000_000
-  if !otherKeyPressed && elapsedMs < 1500 { emit(["event": "toggle"]) }
-}
 
-/// Any other key, modifier, or click while the target is held means it is a combo (⌥E, ⌥←, ⌥-click…).
-func markOtherInput() {
-  guard isTargetDown else { return }
-  otherKeyPressed = true
-  if !holdActive {
+  func targetUp() {
     holdTimer?.cancel()
     holdTimer = nil
+    guard isTargetDown else { return }
+    isTargetDown = false
+    if holdActive {
+      holdActive = false
+      emit(["event": "hold_end"])
+      return
+    }
+    let elapsedMs = (DispatchTime.now().uptimeNanoseconds - downAt.uptimeNanoseconds) / 1_000_000
+    if !otherKeyPressed && elapsedMs < 1500 { emit(["event": "toggle"]) }
+  }
+
+  /// Any other key, modifier, or click while the target is held means it is a combo (⌥E, ⌥←, ⌥-click…).
+  func markOtherInput() {
+    guard isTargetDown else { return }
+    otherKeyPressed = true
+    if !holdActive {
+      holdTimer?.cancel()
+      holdTimer = nil
+    }
+  }
+
+  func handleFlagsChanged(_ event: CGEvent) {
+    let code = event.getIntegerValueField(.keyboardEventKeycode)
+    guard code == targetKeyCode else { markOtherInput(); return }
+    let flags = event.flags
+    var down = flags.contains(targetMask)
+    var siblingHeld = false
+    if down, let bits = deviceBit {
+      // Prefer the left/right device bit; keyboards that omit device bits fall back to toggling state.
+      if flags.rawValue & bits.family != 0 {
+        down = flags.rawValue & bits.own != 0
+        siblingHeld = (flags.rawValue & (bits.family & ~bits.own)) != 0
+      } else {
+        down = !isTargetDown
+      }
+    }
+    if down && !isTargetDown {
+      let others = flags.intersection(Self.modifierMasks).subtracting(targetMask)
+      if others.isEmpty && !siblingHeld { targetDown() }
+    } else if !down && isTargetDown {
+      targetUp()
+    }
+  }
+
+  func handleEvent(type: CGEventType, event: CGEvent) {
+    switch type {
+    case .tapDisabledByTimeout, .tapDisabledByUserInput:
+      if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+    case .flagsChanged:
+      handleFlagsChanged(event)
+    case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown:
+      markOtherInput()
+    default:
+      break
+    }
   }
 }
 
-func handleFlagsChanged(_ event: CGEvent) {
-  let code = event.getIntegerValueField(.keyboardEventKeycode)
-  guard code == targetKeyCode else { markOtherInput(); return }
-  let flags = event.flags
-  var down = flags.contains(targetMask)
-  if down, let bits = deviceBits[targetKeyCode] {
-    // Prefer the left/right device bit; keyboards that omit device bits fall back to toggling state.
-    down = flags.rawValue & bits.family != 0 ? flags.rawValue & bits.own != 0 : !isTargetDown
-  }
-  if down && !isTargetDown {
-    let others = flags.intersection(modifierMasks).subtracting(targetMask)
-    if others.isEmpty { targetDown() }
-  } else if !down && isTargetDown {
-    targetUp()
-  }
-}
+let monitor = ModifierMonitor(
+  targetKeyCode: targetKeyCode,
+  targetMask: targetMask,
+  deviceBit: deviceBits[targetKeyCode],
+  holdMs: holdMs
+)
 
-let callback: CGEventTapCallBack = { _, type, event, _ in
-  switch type {
-  case .tapDisabledByTimeout, .tapDisabledByUserInput:
-    if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
-  case .flagsChanged:
-    handleFlagsChanged(event)
-  case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown:
-    markOtherInput()
-  default:
-    break
+let callback: CGEventTapCallBack = { _, type, event, userInfo in
+  if let userInfo {
+    let active = Unmanaged<ModifierMonitor>.fromOpaque(userInfo).takeUnretainedValue()
+    active.handleEvent(type: type, event: event)
   }
   return Unmanaged.passUnretained(event)
 }
@@ -127,7 +162,7 @@ let mask = interesting.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventM
 
 guard let tap = CGEvent.tapCreate(
   tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-  eventsOfInterest: mask, callback: callback, userInfo: nil
+  eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(monitor).toOpaque()
 ) else {
   _ = CGRequestListenEventAccess() // registers Helm in System Settings → Input Monitoring
   emit([
@@ -136,8 +171,10 @@ guard let tap = CGEvent.tapCreate(
   ])
   exit(3)
 }
-eventTap = tap
-CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0), .commonModes)
+monitor.eventTap = tap
+if let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) {
+  CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+}
 CGEvent.tapEnable(tap: tap, enable: true)
 
 // Never orphan: exit when the parent (Electron) dies or closes our stdin.
