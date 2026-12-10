@@ -37,6 +37,8 @@ export class DictationStreamSession {
   private provider: DictationEngine = "sarvam";
   private pendingFrames: string[] = [];
   private finalizedSegments: string[] = [];
+  private indexedFinals = new Map<number, string>();
+  private indexedPartials = new Map<number, string>();
   private currentPartial = "";
   private entryId?: string;
   private appName?: string;
@@ -194,6 +196,14 @@ export class DictationStreamSession {
   }
 
   private combinedTranscript(): string {
+    if (this.indexedFinals.size > 0 || this.indexedPartials.size > 0) {
+      const keys = [...new Set([...this.indexedFinals.keys(), ...this.indexedPartials.keys()])].sort((a, b) => a - b);
+      return keys
+        .map((idx) => this.indexedFinals.get(idx) ?? this.indexedPartials.get(idx) ?? "")
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+    }
     return [...this.finalizedSegments, this.currentPartial].filter(Boolean).join(" ").trim();
   }
 
@@ -210,6 +220,11 @@ export class DictationStreamSession {
       return;
     }
 
+    if (event === "session.end") {
+      this.finishFlushWait();
+      return;
+    }
+
     const data = payload.data as Record<string, unknown> | undefined;
     const text = (
       typeof payload.transcript === "string" ? payload.transcript
@@ -217,24 +232,38 @@ export class DictationStreamSession {
           : typeof payload.text === "string" ? payload.text
             : ""
     ).trim();
+    const utteranceIdx = typeof payload.utterance_idx === "number"
+      ? payload.utterance_idx
+      : typeof data?.utterance_idx === "number"
+        ? data.utterance_idx
+        : undefined;
 
     if (event === "transcript.partial") {
       if (!text) return;
-      this.currentPartial = text;
+      if (utteranceIdx !== undefined) {
+        if (!this.indexedFinals.has(utteranceIdx)) this.indexedPartials.set(utteranceIdx, text);
+      } else {
+        this.currentPartial = text;
+      }
       this.sendClient({ type: "partial", text: this.combinedTranscript() });
       return;
     }
 
     if (event === "transcript.final" || event === "data") {
       if (text) {
-        const last = this.finalizedSegments.at(-1);
-        if (last && text.startsWith(last)) {
-          this.finalizedSegments[this.finalizedSegments.length - 1] = text;
-        } else if (last !== text) {
-          this.finalizedSegments.push(text);
+        if (utteranceIdx !== undefined) {
+          this.indexedFinals.set(utteranceIdx, text);
+          this.indexedPartials.delete(utteranceIdx);
+        } else {
+          const last = this.finalizedSegments.at(-1);
+          if (last && text.startsWith(last)) {
+            this.finalizedSegments[this.finalizedSegments.length - 1] = text;
+          } else if (last !== text) {
+            this.finalizedSegments.push(text);
+          }
         }
       }
-      this.currentPartial = "";
+      if (utteranceIdx === undefined) this.currentPartial = "";
       const combined = this.combinedTranscript();
       if (combined) this.sendClient({ type: "partial", text: combined });
       if (this.stopping) {

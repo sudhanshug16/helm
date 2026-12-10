@@ -1,481 +1,1144 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, Check, Copy, KeyRound, Mic, Plus, Radio, RefreshCw, RotateCcw, ShieldCheck, Sparkles, Square, Trash2, X,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  HardDrive,
+  KeyRound,
+  Laptop,
+  Mic,
+  MicOff,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+  X,
 } from "lucide-react";
 import {
-  DictationConfig, DictationPolishProvider, DictationProvider,
-  type DictationHistoryEntry, type DictationStatus,
+  DEFAULT_DICTATION_POLISH_PROMPT,
+  DictationConfig,
+  type DictationConfigPatch,
+  type DictationHistoryEntry,
+  type DictationPolishProvider,
+  type DictationProvider,
+  type DictationStatus,
+  type GeminiTranscribeMode,
+  type SarvamOutputMode,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { cx, Panel, Pill, Spinner, Toggle, useAction } from "../components/ui";
-import { getDesktopBridge, type DesktopDictationPermissions, type DesktopDictationSpool } from "../lib/desktop-bridge";
+import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "../components/ui";
+import { getDesktopBridge, type DesktopDictationSpool } from "../lib/desktop-bridge";
+import { classifyDictationIssue } from "../lib/dictation-issues";
 import {
-  clearDictationError, getDictationState, retryLocalSpool, setCachedDictationConfig, subscribeDictationState, syncDictationShortcut, toggleDictation,
+  clearDictationError,
+  getDictationState,
+  retryLocalSpool,
+  setCachedDictationConfig,
+  subscribeDictationState,
+  syncDictationShortcut,
+  toggleDictation,
   type DictationLiveState,
 } from "../lib/dictation-recorder";
+import {
+  deleteManualMicProfile,
+  deleteSavedMicSetup,
+  enumerateLiveAudioInputs,
+  readMicProfiles,
+  rememberMicForCurrentSetup,
+  resolveActiveMic,
+  saveManualMicProfile,
+  selectMicProfileMode,
+  type AudioInputDevice,
+  type MicProfilesState,
+} from "../lib/mic-profiles";
 import { age } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
 const SHORTCUT_PRESETS = [
-  { value: "Alt+Space", label: "Option / Alt + Space" },
-  { value: "CommandOrControl+Shift+D", label: "⌘ / Ctrl + Shift + D" },
-  { value: "CommandOrControl+Shift+Space", label: "⌘ / Ctrl + Shift + Space" },
-  { value: "Alt+Shift+Space", label: "Option / Alt + Shift + Space" },
+  { label: "Option / Alt + Space", value: "Alt+Space" },
+  { label: "Control + Option + Space (Vaani)", value: "Control+Alt+Space" },
+  { label: "⌘ / Ctrl + Shift + Space", value: "CommandOrControl+Shift+Space" },
+  { label: "⌘ / Ctrl + Shift + D", value: "CommandOrControl+Shift+D" },
+  { label: "Option / Alt + D", value: "Alt+D" },
 ] as const;
 
-const PROVIDER_LABELS: Record<DictationProvider, string> = {
-  auto: "Auto (fastest available)",
-  sarvam: "Sarvam AI (saaras:v4 · live streaming)",
-  groq: "Groq Whisper (whisper-large-v3-turbo)",
-  openai: "OpenAI Transcribe (gpt-transcribe · live streaming)",
-  gemini: "Gemini 3.5 Transcribe (1-shot)",
-  "local-http": "Local Whisper Server",
-  "local-cli": "Local Whisper CLI (offline)",
-};
+const LANGUAGE_OPTIONS = [
+  { value: "", label: "Auto-detect" },
+  { value: "en-IN", label: "English (India · en-IN)" },
+  { value: "en-US", label: "English (US · en-US)" },
+  { value: "hi-IN", label: "Hindi / Hinglish (hi-IN)" },
+  { value: "ta-IN", label: "Tamil (ta-IN)" },
+  { value: "te-IN", label: "Telugu (te-IN)" },
+  { value: "kn-IN", label: "Kannada (kn-IN)" },
+  { value: "ml-IN", label: "Malayalam (ml-IN)" },
+  { value: "bn-IN", label: "Bengali (bn-IN)" },
+  { value: "mr-IN", label: "Marathi (mr-IN)" },
+  { value: "gu-IN", label: "Gujarati (gu-IN)" },
+  { value: "pa-IN", label: "Punjabi (pa-IN)" },
+] as const;
 
-const SECRET_PLACEHOLDERS: Record<string, string> = {
-  sarvam_api_key: "Paste Sarvam AI API subscription key…",
-  groq_api_key: "Paste gsk_… Groq API key",
-  openai_api_key: "Paste sk-… OpenAI API key",
-  gemini_api_key: "Paste AIza… Gemini API key",
-  anthropic_api_key: "Paste sk-ant-… Anthropic API key",
-};
+const SARVAM_MODES: ReadonlyArray<{ value: SarvamOutputMode; label: string; hint: string }> = [
+  { value: "translit", label: "Romanized Hinglish", hint: "Hindi in Latin letters with English preserved (Vaani default)" },
+  { value: "transcribe", label: "Original script", hint: "Native script (Devanagari, Tamil, etc.)" },
+  { value: "translate", label: "English translation", hint: "Translate Indic speech to English" },
+  { value: "codemix", label: "Code-mix", hint: "Mixed native + English script" },
+];
 
-function formatDuration(ms: number): string {
-  const sec = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${String(s).padStart(2, "0")}`;
+const GEMINI_MODES: ReadonlyArray<{ value: GeminiTranscribeMode; label: string }> = [
+  { value: "SMART", label: "Smart (clean disfluencies)" },
+  { value: "VERBATIM", label: "Verbatim (exact words)" },
+];
+
+const PROVIDER_CARDS: ReadonlyArray<{
+  id: Exclude<DictationProvider, "auto">;
+  title: string;
+  tagline: string;
+  secretName?: string;
+  keyPlaceholder?: string;
+  badge?: string;
+}> = [
+  {
+    id: "gemini",
+    title: "Gemini Transcribe 1",
+    tagline: "gemini-3.5-transcribe · 93 languages · custom vocabulary · up to 8h batch",
+    secretName: "gemini_api_key",
+    keyPlaceholder: "AIza…",
+    badge: "New",
+  },
+  {
+    id: "sarvam",
+    title: "Sarvam AI",
+    tagline: "Vaani setup · Romanized Hinglish & Indic · live WS or batch",
+    secretName: "sarvam_api_key",
+    keyPlaceholder: "sk_…",
+    badge: "Vaani",
+  },
+  {
+    id: "groq",
+    title: "Groq Whisper",
+    tagline: "whisper-large-v3-turbo · ultra-fast REST",
+    secretName: "groq_api_key",
+    keyPlaceholder: "gsk_…",
+  },
+  {
+    id: "openai",
+    title: "OpenAI Transcribe",
+    tagline: "gpt-transcribe · optional live streaming",
+    secretName: "openai_api_key",
+    keyPlaceholder: "sk-…",
+  },
+  {
+    id: "local-http",
+    title: "Local Whisper Server",
+    tagline: "Self-hosted OpenAI-compatible endpoint ($0)",
+  },
+  {
+    id: "local-cli",
+    title: "Local Whisper CLI",
+    tagline: "Offline whisper-cli / mlx_whisper ($0)",
+  },
+];
+
+function fmtDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
 export function DictationSettings() {
-  const { callSystem, openSettings, notify, session } = useHelmStore(useShallow((state) => ({
-    callSystem: state.callSystem,
-    openSettings: state.openSettings,
-    notify: state.notify,
-    session: state.session,
+  const { callSystem, notify, openSettings } = useHelmStore(useShallow((s) => ({
+    callSystem: s.callSystem,
+    notify: s.notify,
+    openSettings: s.openSettings,
   })));
-  const desktopDictation = getDesktopBridge()?.dictation;
+  const action = useAction();
 
   const [config, setConfig] = useState<DictationConfig>(() => DictationConfig.parse({}));
-  const [status, setStatus] = useState<DictationStatus>();
+  const [status, setStatus] = useState<DictationStatus | null>(null);
   const [history, setHistory] = useState<DictationHistoryEntry[]>([]);
-  const [localSpools, setLocalSpools] = useState<DesktopDictationSpool[]>([]);
-  const [permissions, setPermissions] = useState<DesktopDictationPermissions>();
-  const [shortcutState, setShortcutState] = useState<{ registered: boolean; shortcut: string; error?: string }>();
+  const [spools, setSpools] = useState<DesktopDictationSpool[]>([]);
   const [live, setLive] = useState<DictationLiveState>(() => getDictationState());
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string>();
+  const [shortcutNotice, setShortcutNotice] = useState<string | undefined>();
 
-  // Draft inputs for dictionary, snippets, inline API keys, and optional overrides
+  // Microphone setups & profiles (Vaani-style hardware memory)
+  const [mics, setMics] = useState<AudioInputDevice[]>([]);
+  const [micProfiles, setMicProfiles] = useState<MicProfilesState>(() => readMicProfiles());
+  const [pickedMicId, setPickedMicId] = useState<string>("");
+  const [profileNameDraft, setProfileNameDraft] = useState("");
+  const [micTesting, setMicTesting] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const micTestCleanupRef = useRef<(() => void) | null>(null);
+
+  // Inline API key inputs (write-only to Secrets Vault)
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+
+  // Polish prompt, Dictionary & Snippets drafts
+  const [promptEditorOpen, setPromptEditorOpen] = useState(false);
+  const [promptDraft, setPromptDraft] = useState("");
+  const [polishUrlDraft, setPolishUrlDraft] = useState("");
   const [dictInput, setDictInput] = useState("");
   const [snippetTrigger, setSnippetTrigger] = useState("");
   const [snippetReplacement, setSnippetReplacement] = useState("");
-  const [customShortcut, setCustomShortcut] = useState("");
+  const [customModelDraft, setCustomModelDraft] = useState("");
   const [baseUrlDraft, setBaseUrlDraft] = useState("");
-  const [cliPathDraft, setCliPathDraft] = useState("");
-  const [modelDraft, setModelDraft] = useState("");
-  const [languageDraft, setLanguageDraft] = useState("");
-  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
-  const [savingSecret, setSavingSecret] = useState<string>();
-  const [copiedId, setCopiedId] = useState<string>();
-  const [showRawId, setShowRawId] = useState<string>();
-  const action = useAction();
 
-  useEffect(() => subscribeDictationState(setLive), []);
+  const desktopDict = getDesktopBridge()?.dictation;
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const refresh = useCallback(async () => {
     try {
-      const [res, spools, perms] = await Promise.all([
-        callSystem("dictation.get", {}),
-        desktopDictation ? desktopDictation.listSpools().catch(() => [] as DesktopDictationSpool[]) : Promise.resolve([] as DesktopDictationSpool[]),
-        desktopDictation ? desktopDictation.getPermissions().catch(() => undefined) : Promise.resolve(undefined),
-      ]);
+      const res = await callSystem("dictation.get", {});
       setConfig(res.config);
-      setCachedDictationConfig(res.config);
       setStatus(res.status);
       setHistory(res.history);
-      setLocalSpools(spools);
-      setPermissions(perms);
-      setCustomShortcut(res.config.shortcut);
+      setCachedDictationConfig(res.config);
+      setCustomModelDraft(res.config.model ?? "");
       setBaseUrlDraft(res.config.baseUrl ?? "");
-      setCliPathDraft(res.config.localCliPath ?? "");
-      setModelDraft(res.config.model ?? "");
-      setLanguageDraft(res.config.language ?? "");
-      setError(undefined);
-    } catch (reason) {
-      setError(errorText(reason));
+      setPolishUrlDraft(res.config.polishBaseUrl ?? "");
+      setPromptDraft(res.config.polishPrompt ?? DEFAULT_DICTATION_POLISH_PROMPT);
+    } catch {
+      /* pod may not be live in tests */
     } finally {
       setLoading(false);
     }
-  }, [callSystem, desktopDictation]);
+    if (desktopDict) {
+      try {
+        setSpools(await desktopDict.listSpools());
+      } catch { /* ignore */ }
+    }
+  }, [callSystem, desktopDict]);
 
-  useEffect(() => { void load(); }, [load, session]);
+  const refreshMics = useCallback(async () => {
+    try {
+      const inputs = await enumerateLiveAudioInputs();
+      setMics(inputs);
+      const resolved = resolveActiveMic(inputs, readMicProfiles());
+      setPickedMicId((prev) => (prev && inputs.some((m) => m.deviceId === prev) ? prev : (resolved.device?.deviceId ?? inputs[0]?.deviceId ?? "")));
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
-    if (live.phase === "done" || live.phase === "error") void load();
-  }, [live.phase, load]);
+    void refresh();
+    void refreshMics();
+    const unsub = subscribeDictationState((next) => {
+      setLive(next);
+      if (next.phase === "done" || next.phase === "error") void refresh();
+    });
+    const media = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
+    const onDeviceChange = () => { void refreshMics(); };
+    media?.addEventListener?.("devicechange", onDeviceChange);
+    return () => {
+      unsub();
+      media?.removeEventListener?.("devicechange", onDeviceChange);
+      micTestCleanupRef.current?.();
+    };
+  }, [refresh, refreshMics]);
 
-  const patchConfig = async (patch: Parameters<typeof callSystem<"dictation.set">>[1]["config"]) => {
+  const resolvedMic = useMemo(() => resolveActiveMic(mics, micProfiles), [mics, micProfiles]);
+
+  const savePatch = useCallback(async (patch: DictationConfigPatch, toast?: string) => {
     const res = await callSystem("dictation.set", { config: patch });
     setConfig(res.config);
-    setCachedDictationConfig(res.config);
     setStatus(res.status);
-    if (patch.enabled !== undefined || patch.shortcut !== undefined) {
+    setCachedDictationConfig(res.config);
+    if (patch.shortcut !== undefined || patch.enabled !== undefined) {
       const reg = await syncDictationShortcut(res.config);
-      if (reg) setShortcutState(reg);
+      setShortcutNotice(reg && !reg.registered ? (reg.error ?? `Could not register ${res.config.shortcut}`) : undefined);
     }
-  };
+    if (toast) notify(toast);
+  }, [callSystem, notify]);
 
-  const saveProviderKey = async (secretName: string, label: string) => {
-    const value = (keyDrafts[secretName] ?? "").trim();
-    if (!value) return;
-    setSavingSecret(secretName);
+  const saveSecretKey = async (secretName: string, providerId: DictationProvider) => {
+    const val = (keyDrafts[secretName] ?? "").trim();
+    if (!val) return;
+    setSavingKey(secretName);
     try {
-      await callSystem("secrets.set", { name: secretName, value });
+      await callSystem("secrets.set", { name: secretName, value: val });
       setKeyDrafts((prev) => ({ ...prev, [secretName]: "" }));
-      setError(undefined);
-      notify(`Saved ${label} API key in Helm Secrets Vault`);
-      await load();
-    } catch (reason) {
-      const msg = errorText(reason);
-      setError(`Could not save ${label} API key: ${msg}`);
-      notify(`Could not save ${label} API key: ${msg}`);
+      await savePatch({ provider: providerId }, `Saved ${secretName} & selected ${providerId}`);
+      await refresh();
+    } catch (e) {
+      notify(errorText(e));
     } finally {
-      setSavingSecret(undefined);
+      setSavingKey(null);
     }
   };
 
-  const addDictionaryTerm = () => {
-    const term = dictInput.trim();
-    if (!term) return;
-    if (config.dictionary.some((item) => item.toLowerCase() === term.toLowerCase())) {
-      setDictInput("");
+  const toggleMicTest = async () => {
+    if (micTesting) {
+      micTestCleanupRef.current?.();
+      micTestCleanupRef.current = null;
+      setMicTesting(false);
+      setMicLevel(0);
       return;
     }
+    try {
+      const rawCapture = config.rawCapture !== false;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(pickedMicId ? { deviceId: { exact: pickedMicId } } : {}),
+          channelCount: 1,
+          echoCancellation: !rawCapture,
+          noiseSuppression: !rawCapture,
+          autoGainControl: !rawCapture,
+        },
+      });
+      // Refresh labels once OS mic permission has been granted.
+      void refreshMics();
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      const timer = setInterval(() => {
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i]! - 128) / 128;
+          sum += v * v;
+        }
+        setMicLevel(Math.min(1, Math.sqrt(sum / buf.length) * 4.5));
+      }, 60);
+      micTestCleanupRef.current = () => {
+        clearInterval(timer);
+        for (const t of stream.getTracks()) t.stop();
+        void ctx.close().catch(() => {});
+      };
+      setMicTesting(true);
+    } catch (e) {
+      notify(`Mic test failed: ${errorText(e)}`);
+    }
+  };
+
+  const handleRememberMic = () => {
+    const mic = mics.find((m) => m.deviceId === pickedMicId);
+    if (!mic) return;
+    const next = rememberMicForCurrentSetup(mics, mic);
+    setMicProfiles(next);
+    notify(`Remembered "${mic.label}" for ${resolvedMic.setupLabel}`);
+  };
+
+  const handleSaveManualProfile = () => {
+    const mic = mics.find((m) => m.deviceId === pickedMicId);
+    const name = profileNameDraft.trim();
+    if (!mic || !name) {
+      notify("Select a microphone and enter a profile name (e.g. Home or Office).");
+      return;
+    }
+    const { state } = saveManualMicProfile(name, mic, true);
+    setMicProfiles(state);
+    setProfileNameDraft("");
+    notify(`Saved & activated profile "${name}" (${mic.label})`);
+  };
+
+  const addDictTerm = () => {
+    const terms = dictInput.split(/[,\n]+/).map((t) => t.trim()).filter(Boolean);
+    if (!terms.length) return;
+    const merged = [...new Set([...config.dictionary, ...terms])].slice(0, 200);
     setDictInput("");
-    void action.run(() => patchConfig({ dictionary: [...config.dictionary, term] }));
+    void action.run(() => savePatch({ dictionary: merged }, `Added ${terms.length} dictionary term${terms.length > 1 ? "s" : ""}`));
   };
 
   const addSnippet = () => {
     const trigger = snippetTrigger.trim();
     const replacement = snippetReplacement.trim();
     if (!trigger || !replacement) return;
+    const next = [...config.snippets.filter((s) => s.trigger.toLowerCase() !== trigger.toLowerCase()), { trigger, replacement }];
     setSnippetTrigger("");
     setSnippetReplacement("");
-    const filtered = config.snippets.filter((item) => item.trigger.toLowerCase() !== trigger.toLowerCase());
-    void action.run(() => patchConfig({ snippets: [...filtered, { trigger, replacement }] }));
+    void action.run(() => savePatch({ snippets: next }, `Saved snippet "${trigger}"`));
   };
 
-  const copyText = (id: string, text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopiedId(id);
-      setTimeout(() => setCopiedId((prev) => (prev === id ? undefined : prev)), 1500);
-      notify("Copied transcript");
-    }, (reason) => notify(errorText(reason)));
-  };
+  const classifiedError = live.lastError ? classifyDictationIssue(live.lastError.message) : null;
+  const providerStatusById = new Map((status?.providers ?? []).map((p) => [p.id, p]));
+  const activeEngine = status?.activeProvider ?? (config.provider === "auto" ? undefined : config.provider);
+  const showSarvamControls = config.provider === "sarvam" || activeEngine === "sarvam" || config.provider === "auto";
+  const showGeminiControls = config.provider === "gemini" || activeEngine === "gemini" || config.provider === "auto";
 
-  const unrecoveredSpools = localSpools.filter((item) => item.status === "failed" || item.status === "pending" || item.status === "recording");
-  const activeError = live.lastError?.message ?? error;
+  const savedSetupsList = Object.entries(micProfiles.setups);
+  const manualProfilesList = Object.entries(micProfiles.manualProfiles);
+  const failedSpools = spools.filter((s) => s.status !== "completed");
 
-  return <div className="flex flex-col gap-5">
-    {activeError && <div role="alert" data-dictation-error className="flex items-start gap-3 rounded-xl border border-bad/40 bg-bad-soft px-4 py-3 text-xs">
-      <AlertTriangle size={15} className="mt-0.5 shrink-0 text-bad" />
-      <div className="min-w-0 flex-1">
-        <p className="font-semibold text-fg">Dictation error{live.lastError?.at ? <span className="ml-1.5 font-normal text-fg-3">· {age(live.lastError.at)}</span> : null}</p>
-        <p className="mt-0.5 whitespace-pre-wrap text-fg-2 selectable">{activeError}</p>
-        {live.lastError?.spoolId && <p className="mt-1 text-2xs text-fg-3">Your audio was saved safely on disk — fix the issue (e.g. add an API key below) and click Retry without re-recording.</p>}
-      </div>
-      <div className="flex shrink-0 items-center gap-1.5">
-        {live.lastError?.spoolId && <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={action.busy}
-          onClick={() => void action.run(async () => {
-            const text = await retryLocalSpool(live.lastError!.spoolId!);
-            await navigator.clipboard.writeText(text).catch(() => {});
-            notify("Recording recovered and copied to clipboard!");
-            await load();
-          })}><RotateCcw size={11} /> Retry saved recording</button>}
-        <button type="button" className="icon-btn size-6" aria-label="Dismiss dictation error" title="Dismiss"
-          onClick={() => { clearDictationError(); setError(undefined); }}><X size={12} /></button>
-      </div>
-    </div>}
-
-    <Panel title="Voice Dictation (System-Wide)" icon={Mic} actions={<div className="flex items-center gap-2">
-      <Pill tone={status?.ready ? "ok" : "warn"}>{status?.ready ? `Ready · ${status.activeProvider}` : "Engine needed"}</Pill>
-      <button type="button" className={cx("btn h-7 px-2.5 text-xs", live.phase === "listening" ? "btn-danger" : "btn-primary")}
-        disabled={live.phase === "transcribing" || live.phase === "polishing"}
-        onClick={() => void toggleDictation({ appName: "Helm" })}>
-        {live.phase === "listening" ? <><Square size={11} /> Stop ({formatDuration(live.durationMs)})</>
-          : live.phase === "transcribing" || live.phase === "polishing" ? <><Spinner size={11} /> Working…</>
-            : <><Mic size={12} /> Test dictate</>}
-      </button>
-    </div>} bodyClassName="flex flex-col gap-4 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Toggle checked={config.enabled} onChange={(enabled) => void action.run(() => patchConfig({ enabled }))}
-          label="Enable global dictation hotkey"
-          description="Press your shortcut anywhere on your computer to speak, clean up filler words, and paste directly into the active app. Audio is spooled to disk every 2 seconds so long recordings are never lost." />
-      </div>
-
-      {live.phase === "listening" && live.partialText && <div className="flex items-center gap-2 rounded-lg border border-info/30 bg-info-soft px-3 py-2 text-xs text-fg">
-        <Radio size={13} className="shrink-0 text-info" />
-        <span className="truncate">{live.partialText}</span>
-      </div>}
-
-      <div className="grid gap-3 border-t border-line pt-4 md:grid-cols-2">
-        <div className="flex flex-col gap-2">
-          <span className="text-xs font-medium text-fg-2">Global hotkey</span>
-          <div className="flex flex-wrap gap-1.5">
-            {SHORTCUT_PRESETS.map((preset) => <button key={preset.value} type="button"
-              onClick={() => { setCustomShortcut(preset.value); void action.run(() => patchConfig({ shortcut: preset.value })); }}
-              className={cx("btn h-7 px-2 text-xs", config.shortcut === preset.value && "border-line-2 bg-active text-fg")}>
-              {preset.label}
-            </button>)}
-          </div>
-          <div className="flex items-center gap-2">
-            <input className="field h-7 flex-1 font-mono text-xs" aria-label="Custom global shortcut" value={customShortcut}
-              placeholder="Alt+Space" onChange={(e) => setCustomShortcut(e.target.value)} />
-            <button type="button" className="btn h-7 px-2.5 text-xs" disabled={!customShortcut.trim() || customShortcut.trim() === config.shortcut || action.busy}
-              onClick={() => void action.run(() => patchConfig({ shortcut: customShortcut.trim() }))}>Apply</button>
-          </div>
-          {shortcutState?.error && <p className="text-2xs text-bad">{shortcutState.error}</p>}
-          {shortcutState?.registered && <p className="text-2xs text-ok">Active system-wide: {shortcutState.shortcut} (press Esc while recording to cancel)</p>}
-        </div>
-
-        <div className="flex flex-col gap-2.5">
-          <span className="text-xs font-medium text-fg-2">Behavior</span>
-          <Toggle checked={config.streaming} onChange={(streaming) => void action.run(() => patchConfig({ streaming }))}
-            label="Live audio streaming"
-            description="Streams speech in real time over WebSocket on supported engines (Sarvam AI, OpenAI) while keeping 2-second disk spooling as automatic fallback." />
-          <Toggle checked={config.polish} onChange={(polish) => void action.run(() => patchConfig({ polish }))}
-            label="Smart polish (Wispr Flow style)"
-            description={`Removes fillers, resolves self-corrections, and formats punctuation. ${status?.polishDetail ?? ""}`} />
-          <Toggle checked={config.autoPaste} onChange={(autoPaste) => void action.run(() => patchConfig({ autoPaste }))}
-            label="Auto-paste at cursor"
-            description="Pastes directly into Slack, Chrome, editors, or any focused OS app (otherwise copies to clipboard)." />
-          <Toggle checked={config.restoreClipboard} onChange={(restoreClipboard) => void action.run(() => patchConfig({ restoreClipboard }))}
-            label="Restore previous clipboard after paste"
-            description="Keeps whatever you had copied before dictating." />
-        </div>
-      </div>
-
-      {desktopDictation && permissions && permissions.platform === "darwin" && <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-3.5 py-2.5 text-xs">
-        <ShieldCheck size={14} className="shrink-0 text-fg-3" />
-        <span className="font-medium text-fg-2">macOS permissions:</span>
-        <Pill tone={permissions.microphone === "granted" ? "ok" : "warn"}>Microphone: {permissions.microphone}</Pill>
-        {permissions.microphone !== "granted" && <button type="button" className="btn h-6 px-2 text-2xs"
-          onClick={() => void desktopDictation.requestPermission("microphone").then(setPermissions)}>Grant mic</button>}
-        <Pill tone={permissions.accessibility ? "ok" : "warn"}>Accessibility (auto-paste): {permissions.accessibility ? "granted" : "needed"}</Pill>
-        {!permissions.accessibility && <button type="button" className="btn h-6 px-2 text-2xs"
-          onClick={() => void desktopDictation.requestPermission("accessibility").then(setPermissions)}>Open Accessibility Settings</button>}
-        <button type="button" className="icon-btn ml-auto size-6" title="Recheck permissions" aria-label="Recheck permissions"
-          onClick={() => void desktopDictation.getPermissions().then(setPermissions)}><RefreshCw size={11} /></button>
-      </div>}
-    </Panel>
-
-    <Panel title="Transcription Engine & API Keys" icon={Sparkles} actions={<button type="button" className="btn btn-ghost h-7 px-2 text-xs"
-      onClick={() => openSettings("secrets")}><KeyRound size={12} /> All vault secrets</button>} bodyClassName="flex flex-col gap-4 p-5">
-      {status && !status.ready && <div data-dictation-setup-hint className="flex items-center gap-2.5 rounded-lg border border-warn/40 bg-warn/5 px-3.5 py-2.5 text-xs text-fg-2">
-        <KeyRound size={14} className="shrink-0 text-warn" />
-        <span>No speech engine is configured yet. Paste a key for <strong>Sarvam AI</strong> (recommended for Indian English + live streaming), Groq, OpenAI, or Gemini below — keys are stored write-only in Helm&apos;s Secrets Vault.</span>
-      </div>}
-
-      <div className="grid gap-3 md:grid-cols-2">
-        <label className="label">Speech-to-text engine
-          <select className="field" aria-label="Speech-to-text engine" value={config.provider}
-            onChange={(e) => void action.run(() => patchConfig({ provider: DictationProvider.parse(e.target.value) }))}>
-            {DictationProvider.options.map((id) => <option key={id} value={id}>{PROVIDER_LABELS[id]}</option>)}
-          </select>
-        </label>
-        <label className="label">Polish model provider
-          <select className="field" aria-label="Polish provider" value={config.polishProvider} disabled={!config.polish}
-            onChange={(e) => void action.run(() => patchConfig({ polishProvider: DictationPolishProvider.parse(e.target.value) }))}>
-            <option value="auto">Auto (match engine)</option>
-            <option value="groq">Groq (Llama 3.3 70B)</option>
-            <option value="openai">OpenAI (GPT-6 Luna)</option>
-            <option value="gemini">Gemini (3.5 Flash)</option>
-            <option value="anthropic">Anthropic (Claude Haiku)</option>
-          </select>
-        </label>
-      </div>
-
-      {status && <div className="grid gap-2.5 sm:grid-cols-2">
-        {status.providers.map((item) => {
-          const secretName = item.secretName;
-          const draft = secretName ? (keyDrafts[secretName] ?? "") : "";
-          const saving = !!secretName && savingSecret === secretName;
-          return <div key={item.id} data-provider-card={item.id} className={cx("flex flex-col gap-2 rounded-lg border px-3 py-2.5 text-xs",
-            status.activeProvider === item.id ? "border-line-2 bg-active/50" : "border-line bg-surface")}>
-            <div className="flex items-center gap-1.5">
-              <span className={cx("size-1.5 shrink-0 rounded-full", item.available ? "bg-ok" : "bg-fg-3/40")} />
-              <span className="font-medium text-fg">{item.label}</span>
-              {item.supportsStreaming && <Pill tone="info" className="h-4 px-1.5 text-2xs">Streaming</Pill>}
-              {status.activeProvider === item.id && <Pill tone="ok" className="ml-auto h-4 px-1.5 text-2xs">Active</Pill>}
+  return (
+    <div className="flex flex-col gap-5" data-dictation-settings>
+      {/* Actionable Vaani-style Error Recovery Banner */}
+      {classifiedError && (
+        <div role="alert" data-dictation-error
+          className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-bad/40 bg-bad-soft/35 px-4 py-3 text-xs"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle size={15} className="mt-0.5 shrink-0 text-bad" />
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold text-fg">{classifiedError.title}</div>
+              <p className="mt-0.5 text-fg-2">{classifiedError.recovery}</p>
+              <p className="mt-1 truncate font-mono text-2xs text-fg-3" title={classifiedError.detail}>{classifiedError.detail}</p>
             </div>
-            <p className="text-2xs text-fg-3">{item.detail}</p>
-            {secretName && <form className="flex items-center gap-1.5 pt-0.5" onSubmit={(e) => { e.preventDefault(); void saveProviderKey(secretName, item.label); }}>
-              <input type="password" autoComplete="off" spellCheck={false}
-                data-provider-key-input={item.id}
-                aria-label={`${item.label} API key`}
-                className="field h-7 flex-1 font-mono text-2xs"
-                placeholder={item.available ? "Replace saved key…" : (SECRET_PLACEHOLDERS[secretName] ?? `Paste ${secretName}…`)}
-                value={draft}
-                onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [secretName]: e.target.value }))} />
-              <button type="submit" className={cx("btn h-7 shrink-0 px-2.5 text-2xs", !item.available && "btn-primary")}
-                disabled={!draft.trim() || saving}>
-                {saving ? <Spinner size={10} /> : item.available ? "Update" : "Save key"}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {classifiedError.action.kind === "sarvam_dashboard" && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  const b = getDesktopBridge();
+                  if (b) void b.externalUrl(classifiedError.action.kind === "sarvam_dashboard" ? classifiedError.action.url : "", true);
+                  else window.open("https://indus.sarvam.ai/", "_blank", "noopener");
+                }}
+              >
+                <ExternalLink size={11} /> {classifiedError.action.label}
               </button>
-            </form>}
-          </div>;
-        })}
-      </div>}
-
-      {config.polish && config.polishProvider === "anthropic" && <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-xs">
-        <KeyRound size={12} className="shrink-0 text-fg-3" />
-        <span className="font-medium text-fg-2">Anthropic polish key</span>
-        <form className="flex min-w-[240px] flex-1 items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); void saveProviderKey("anthropic_api_key", "Anthropic"); }}>
-          <input type="password" autoComplete="off" spellCheck={false} aria-label="Anthropic API key"
-            className="field h-7 flex-1 font-mono text-2xs"
-            placeholder={SECRET_PLACEHOLDERS.anthropic_api_key}
-            value={keyDrafts.anthropic_api_key ?? ""}
-            onChange={(e) => setKeyDrafts((prev) => ({ ...prev, anthropic_api_key: e.target.value }))} />
-          <button type="submit" className="btn h-7 shrink-0 px-2.5 text-2xs"
-            disabled={!(keyDrafts.anthropic_api_key ?? "").trim() || savingSecret === "anthropic_api_key"}>Save key</button>
-        </form>
-      </div>}
-
-      <div className="grid gap-3 border-t border-line pt-4 md:grid-cols-2">
-        {config.provider === "local-http" && <label className="label md:col-span-2">Local Whisper server URL
-          <div className="flex gap-2">
-            <input className="field flex-1 font-mono text-xs" placeholder="http://127.0.0.1:8080/v1" value={baseUrlDraft}
-              onChange={(e) => setBaseUrlDraft(e.target.value)} />
-            <button type="button" className="btn h-8 px-3 text-xs" onClick={() => void action.run(() => patchConfig({ baseUrl: baseUrlDraft.trim() || null }))}>Save</button>
-          </div>
-        </label>}
-        {config.provider === "local-cli" && <label className="label md:col-span-2">Local CLI binary path (optional)
-          <div className="flex gap-2">
-            <input className="field flex-1 font-mono text-xs" placeholder="whisper-cli or /opt/homebrew/bin/mlx_whisper" value={cliPathDraft}
-              onChange={(e) => setCliPathDraft(e.target.value)} />
-            <button type="button" className="btn h-8 px-3 text-xs" onClick={() => void action.run(() => patchConfig({ localCliPath: cliPathDraft.trim() || null }))}>Save</button>
-          </div>
-        </label>}
-        <label className="label">Model override <span className="font-normal text-fg-3">· optional</span>
-          <div className="flex gap-2">
-            <input className="field flex-1 font-mono text-xs" placeholder="Default for engine (e.g. saaras:v4)" value={modelDraft}
-              onChange={(e) => setModelDraft(e.target.value)} />
-            <button type="button" className="btn h-8 px-2.5 text-xs" disabled={modelDraft.trim() === (config.model ?? "")}
-              onClick={() => void action.run(() => patchConfig({ model: modelDraft.trim() || null }))}>Save</button>
-          </div>
-        </label>
-        <label className="label">Language hint <span className="font-normal text-fg-3">· optional ISO / BCP-47 code</span>
-          <div className="flex gap-2">
-            <input className="field flex-1 font-mono text-xs" placeholder="e.g. en-IN, hi-IN, en, or leave blank" value={languageDraft}
-              onChange={(e) => setLanguageDraft(e.target.value)} />
-            <button type="button" className="btn h-8 px-2.5 text-xs" disabled={languageDraft.trim() === (config.language ?? "")}
-              onClick={() => void action.run(() => patchConfig({ language: languageDraft.trim() || null }))}>Save</button>
-          </div>
-        </label>
-      </div>
-    </Panel>
-
-    <div className="grid gap-5 lg:grid-cols-2">
-      <Panel title="Personal Dictionary" bodyClassName="flex flex-col gap-3 p-5">
-        <p className="text-xs text-fg-3">Names, repos, and jargon Helm always spells accurately. Agents can also add terms via <span className="font-mono">helm_dictation_dictionary_add</span>.</p>
-        <div className="flex gap-2">
-          <input className="field h-8 flex-1 text-xs" aria-label="Add dictionary word" placeholder="e.g. NoScrubs, helmd, jalebi, T3 Code"
-            value={dictInput} onChange={(e) => setDictInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addDictionaryTerm(); } }} />
-          <button type="button" className="btn h-8 px-2.5 text-xs" disabled={!dictInput.trim() || action.busy} onClick={addDictionaryTerm}>
-            <Plus size={12} /> Add
-          </button>
-        </div>
-        {config.dictionary.length > 0 && <div className="flex flex-wrap gap-1.5">
-          {config.dictionary.map((term) => <span key={term} className="pill h-6 gap-1 pr-1 text-xs">
-            {term}
-            <button type="button" className="grid size-4 place-items-center rounded-full hover:bg-hover" aria-label={`Remove ${term}`}
-              onClick={() => void action.run(() => patchConfig({ dictionary: config.dictionary.filter((t) => t !== term) }))}><X size={10} /></button>
-          </span>)}
-        </div>}
-      </Panel>
-
-      <Panel title="Voice Snippets" bodyClassName="flex flex-col gap-3 p-5">
-        <p className="text-xs text-fg-3">Say a trigger phrase and Helm expands it automatically.</p>
-        <div className="flex flex-col gap-2">
-          <div className="flex gap-2">
-            <input className="field h-8 w-[40%] text-xs" aria-label="Snippet trigger" placeholder="Trigger (e.g. my cal)"
-              value={snippetTrigger} onChange={(e) => setSnippetTrigger(e.target.value)} />
-            <input className="field h-8 flex-1 text-xs" aria-label="Snippet replacement" placeholder="Replacement text or URL"
-              value={snippetReplacement} onChange={(e) => setSnippetReplacement(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addSnippet(); } }} />
-            <button type="button" className="btn h-8 px-2.5 text-xs" disabled={!snippetTrigger.trim() || !snippetReplacement.trim() || action.busy} onClick={addSnippet}>
-              <Plus size={12} />
+            )}
+            {classifiedError.action.kind === "permissions" && (
+              <button type="button" className="btn btn-sm" onClick={() => openSettings("permissions")}>
+                <ShieldCheck size={11} /> {classifiedError.action.label}
+              </button>
+            )}
+            {live.lastError?.spoolId && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={action.busy}
+                onClick={() => void action.run(async () => {
+                  await retryLocalSpool(live.lastError!.spoolId!);
+                  clearDictationError();
+                  await refresh();
+                })}
+              >
+                <RefreshCw size={11} /> Retry saved audio
+              </button>
+            )}
+            <button type="button" className="icon-btn size-6" aria-label="Dismiss error" onClick={clearDictationError}>
+              <X size={13} />
             </button>
           </div>
-          {config.snippets.map((snippet) => <div key={snippet.trigger} className="flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs">
-            <span className="font-medium text-fg">{snippet.trigger}</span>
-            <span className="text-fg-3">→</span>
-            <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-2">{snippet.replacement}</span>
-            <button type="button" className="icon-btn size-5" aria-label={`Remove snippet ${snippet.trigger}`}
-              onClick={() => void action.run(() => patchConfig({ snippets: config.snippets.filter((s) => s.trigger !== snippet.trigger) }))}><X size={11} /></button>
-          </div>)}
+        </div>
+      )}
+
+      {/* 1. Hero Voice Dictation Control Bar */}
+      <Panel
+        title="Voice Dictation (System-Wide)"
+        icon={Mic}
+        actions={
+          <div className="flex items-center gap-2">
+            <Toggle checked={config.enabled} onChange={(enabled) => void action.run(() => savePatch({ enabled }))} label="Enable dictation" />
+            <button
+              type="button"
+              className={live.phase === "listening" ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm"}
+              onClick={() => void toggleDictation({ appName: "Helm Settings" })}
+            >
+              {live.phase === "listening" ? (
+                <><Square size={11} fill="currentColor" /> Stop ({fmtDuration(live.durationMs)})</>
+              ) : live.phase === "transcribing" || live.phase === "polishing" ? (
+                <><Spinner /> {live.phase === "polishing" ? "Polishing…" : "Transcribing…"}</>
+              ) : (
+                <><Mic size={12} /> Test Dictation</>
+              )}
+            </button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4 p-4">
+          {/* Status summary pills */}
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Pill tone={status?.ready ? "ok" : "warn"}>
+              {loading ? "Checking engines…" : status?.ready ? `Ready · ${providerStatusById.get(status.activeProvider!)?.label ?? status.activeProvider}` : "No API key configured"}
+            </Pill>
+            <Pill tone={resolvedMic.missingPreferred ? "bad" : "quiet"}>
+              {resolvedMic.missingPreferred
+                ? `Mic missing: ${resolvedMic.preferred?.micLabel ?? "saved profile"}`
+                : `Mic: ${resolvedMic.device?.label ?? "System default"} (${resolvedMic.mode === "manual" ? resolvedMic.profileName : "Auto"})`}
+            </Pill>
+            {status?.polishAvailable && config.polish && <Pill tone="info">Polish · {status.polishDetail}</Pill>}
+            <button type="button" className="ml-auto text-xs text-fg-3 hover:text-fg" onClick={() => openSettings("permissions")}>
+              OS & Mic Permissions →
+            </button>
+          </div>
+
+          {/* Shortcut + Language + Paste behavior */}
+          <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-fg-2">Global hotkey (works in any OS app)</span>
+              <select
+                className="field h-8 text-xs"
+                value={config.shortcut}
+                onChange={(e) => void action.run(() => savePatch({ shortcut: e.target.value }, `Hotkey set to ${e.target.value}`))}
+              >
+                {SHORTCUT_PRESETS.map((p) => (
+                  <option key={p.value} value={p.value}>{p.label}</option>
+                ))}
+                {!SHORTCUT_PRESETS.some((p) => p.value === config.shortcut) && (
+                  <option value={config.shortcut}>{config.shortcut}</option>
+                )}
+              </select>
+              {shortcutNotice && <span className="text-2xs text-warn">{shortcutNotice}</span>}
+            </label>
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-fg-2">Spoken language</span>
+              <select
+                className="field h-8 text-xs"
+                value={config.language ?? ""}
+                onChange={(e) => void action.run(() => savePatch({ language: e.target.value || null }))}
+              >
+                {LANGUAGE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-field/40 px-3 py-2 text-xs">
+              <span className="text-fg-2">Auto-paste at cursor</span>
+              <Toggle checked={config.autoPaste} onChange={(autoPaste) => void action.run(() => savePatch({ autoPaste }))} label="Auto-paste at cursor" />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-field/40 px-3 py-2 text-xs">
+              <span className="text-fg-2">Restore previous clipboard after paste</span>
+              <Toggle checked={config.restoreClipboard} onChange={(restoreClipboard) => void action.run(() => savePatch({ restoreClipboard }))} label="Restore previous clipboard after paste" />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-field/40 px-3 py-2 text-xs">
+              <span className="text-fg-2" title="Vaani default: captures raw 16kHz mono PCM without browser AGC/noise suppression for cleaner Hinglish recognition">Raw 16kHz capture</span>
+              <Toggle checked={config.rawCapture !== false} onChange={(rawCapture) => void action.run(() => savePatch({ rawCapture }))} label="Raw 16kHz capture" />
+            </div>
+          </div>
+        </div>
+      </Panel>
+
+      {/* 2. Speech Recognition Engine (Gemini Transcribe 1 + Vaani Sarvam AI + others) */}
+      <Panel
+        title="Speech Engine & API Keys"
+        icon={Sliders}
+        actions={
+          <select
+            aria-label="Active dictation provider"
+            className="field h-7 text-xs"
+            value={config.provider}
+            onChange={(e) => void action.run(() => savePatch({ provider: e.target.value as DictationProvider }))}
+          >
+            <option value="auto">Auto (best configured)</option>
+            <option value="gemini">Gemini 3.5 Transcribe (1-shot)</option>
+            <option value="sarvam">Sarvam AI (saaras:v4 · live streaming)</option>
+            <option value="groq">Groq Whisper (whisper-large-v3-turbo)</option>
+            <option value="openai">OpenAI Transcribe (gpt-transcribe · live streaming)</option>
+            <option value="local-http">Local Whisper Server</option>
+            <option value="local-cli">Local Whisper CLI</option>
+          </select>
+        }
+      >
+        <div className="flex flex-col gap-4 p-4">
+          {/* Engine cards with inline write-only Secrets Vault setup */}
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            {PROVIDER_CARDS.map((card) => {
+              const st = providerStatusById.get(card.id);
+              const selected = config.provider === card.id || (config.provider === "auto" && status?.activeProvider === card.id);
+              return (
+                <div
+                  key={card.id}
+                  className={`flex flex-col gap-2 rounded-xl border p-3 transition-colors ${selected ? "border-info bg-info-soft/15" : "border-line bg-field/30"}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 text-left"
+                      onClick={() => void action.run(() => savePatch({ provider: card.id }))}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-medium text-fg">{card.title}</span>
+                        {card.badge && <Pill tone="info">{card.badge}</Pill>}
+                        {selected && <Pill tone="ok">Active</Pill>}
+                      </div>
+                      <p className="mt-0.5 text-2xs text-fg-3">{st?.available ? st.detail : card.tagline}</p>
+                    </button>
+                    {st?.available && <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-ok" />}
+                  </div>
+
+                  {card.secretName && (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="password"
+                        data-provider-key-input={card.id}
+                        className="field h-7 min-w-0 flex-1 font-mono text-2xs"
+                        placeholder={st?.available ? "Replace key in Secrets Vault…" : `Paste ${card.secretName} (${card.keyPlaceholder})`}
+                        value={keyDrafts[card.secretName] ?? ""}
+                        onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [card.secretName!]: e.target.value }))}
+                        onKeyDown={(e) => { if (e.key === "Enter") void saveSecretKey(card.secretName!, card.id); }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm h-7"
+                        disabled={savingKey === card.secretName || !(keyDrafts[card.secretName] ?? "").trim()}
+                        onClick={() => void saveSecretKey(card.secretName!, card.id)}
+                      >
+                        <KeyRound size={11} /> Save
+                      </button>
+                    </div>
+                  )}
+
+                  {card.id === "local-http" && (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="url"
+                        className="field h-7 min-w-0 flex-1 font-mono text-2xs"
+                        placeholder="http://127.0.0.1:8080/v1"
+                        value={baseUrlDraft}
+                        onChange={(e) => setBaseUrlDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm h-7"
+                        onClick={() => void action.run(() => savePatch({ baseUrl: baseUrlDraft.trim() || null, provider: "local-http" }, "Saved local server URL"))}
+                      >
+                        <Save size={11} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Engine-specific tuning: Gemini Transcribe 1 & Vaani Sarvam AI */}
+          <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 md:grid-cols-2">
+            {showGeminiControls && (
+              <div className="flex flex-col gap-2 rounded-lg border border-line bg-field/35 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-fg">Gemini Transcribe 1 options</span>
+                  <Pill tone="quiet">Batch REST · 93 langs</Pill>
+                </div>
+                <Segmented
+                  label="Gemini Transcribe mode"
+                  size="sm"
+                  value={config.geminiMode ?? "SMART"}
+                  onChange={(geminiMode) => void action.run(() => savePatch({ geminiMode }))}
+                  options={GEMINI_MODES.map((m) => ({ value: m.value, label: m.label }))}
+                />
+                <p className="text-2xs text-fg-3">
+                  Uses <span className="font-mono">gemini-3.5-transcribe</span> with your Personal Dictionary automatically passed as <span className="font-mono">customVocabulary</span> (up to 1,000 terms).
+                </p>
+              </div>
+            )}
+
+            {showSarvamControls && (
+              <div className="flex flex-col gap-2 rounded-lg border border-line bg-field/35 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-fg">Sarvam AI options (Vaani setup)</span>
+                  <Pill tone="quiet">saaras:v4 · balanced</Pill>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {SARVAM_MODES.map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      title={m.hint}
+                      onClick={() => void action.run(() => savePatch({ sarvamMode: m.value }))}
+                      className={`rounded-md border px-2 py-1.5 text-left text-xs transition-colors ${
+                        (config.sarvamMode ?? "translit") === m.value
+                          ? "border-info bg-info-soft/20 font-medium text-fg"
+                          : "border-line bg-surface text-fg-2 hover:bg-hover"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between pt-1 text-xs">
+                  <span className="text-fg-2">Live audio streaming (Sarvam / OpenAI WS)</span>
+                  <Toggle checked={config.streaming} onChange={(streaming) => void action.run(() => savePatch({ streaming }))} label="Live audio streaming" />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Recognition hints + optional model override */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3 text-xs">
+            <label className="flex items-center gap-2 text-fg-2">
+              <Toggle checked={config.recognitionHints !== false} onChange={(recognitionHints) => void action.run(() => savePatch({ recognitionHints }))} label="Vocabulary recognition hints" />
+              Feed Personal Dictionary as ASR recognition hints (Gemini customVocabulary &amp; Sarvam keyterms)
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                className="field h-7 w-48 font-mono text-2xs"
+                placeholder="Model override (optional)"
+                value={customModelDraft}
+                onChange={(e) => setCustomModelDraft(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-sm h-7"
+                onClick={() => void action.run(() => savePatch({ model: customModelDraft.trim() || null }, "Updated model override"))}
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      </Panel>
+
+      {/* 3. Microphones & Desk Setup Profiles (Ported from Vaani, Helm-native UI) */}
+      <Panel
+        title="Microphones & Desk Setups"
+        icon={Laptop}
+        actions={
+          <div className="flex items-center gap-1.5">
+            <button type="button" className="btn btn-sm" onClick={() => void refreshMics()}>
+              <RefreshCw size={11} /> Refresh devices
+            </button>
+            <button type="button" className={micTesting ? "btn btn-danger btn-sm" : "btn btn-sm"} onClick={() => void toggleMicTest()}>
+              {micTesting ? <><MicOff size={11} /> Stop meter</> : <><Volume2 size={11} /> Test mic</>}
+            </button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4 p-4" data-mic-profiles>
+          {/* Current Desk Setup Banner + Live Level Meter */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-field/40 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-medium text-fg">
+                <span>Current setup: {resolvedMic.setupLabel}</span>
+                <Pill tone={resolvedMic.mode === "automatic" ? "info" : "ok"}>
+                  {resolvedMic.mode === "automatic" ? "Automatic matching" : `Pinned profile: ${resolvedMic.profileName}`}
+                </Pill>
+              </div>
+              <p className="mt-0.5 text-2xs text-fg-3">
+                Helm remembers your preferred microphone per hardware setup and switches automatically when you plug or unplug headsets, docks, or USB mics.
+              </p>
+            </div>
+            {resolvedMic.mode === "manual" && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setMicProfiles(selectMicProfileMode(null));
+                  notify("Switched back to Automatic desk setup matching");
+                }}
+              >
+                Return to Automatic
+              </button>
+            )}
+          </div>
+
+          {micTesting && (
+            <div className="flex items-center gap-3 rounded-lg border border-line bg-surface px-3 py-2 text-xs">
+              <span className="text-fg-2">Live input level</span>
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-field">
+                <div className="h-full rounded-full bg-ok transition-[width] duration-75" style={{ width: `${Math.max(4, Math.round(micLevel * 100))}%` }} />
+              </div>
+              <span className="w-10 text-right font-mono text-2xs text-fg-3 tnum">{Math.round(micLevel * 100)}%</span>
+            </div>
+          )}
+
+          {/* Connected Microphone Picker + Remember / Save Profile */}
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Select microphone"
+                className="field h-8 min-w-[220px] flex-1 text-xs"
+                value={pickedMicId}
+                onChange={(e) => setPickedMicId(e.target.value)}
+              >
+                {mics.length === 0 ? (
+                  <option value="">Click "Test mic" to grant permission &amp; list devices</option>
+                ) : (
+                  mics.map((m) => <option key={m.deviceId} value={m.deviceId}>{m.label}</option>)
+                )}
+              </select>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm h-8"
+                disabled={!pickedMicId}
+                onClick={handleRememberMic}
+              >
+                <Check size={12} /> Remember for this setup
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                className="field h-8 min-w-[200px] flex-1 text-xs"
+                placeholder="Save as separate named profile (e.g. Home, Office, Studio)…"
+                value={profileNameDraft}
+                onChange={(e) => setProfileNameDraft(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") handleSaveManualProfile(); }}
+              />
+              <button
+                type="button"
+                className="btn btn-sm h-8"
+                disabled={!pickedMicId || !profileNameDraft.trim()}
+                onClick={handleSaveManualProfile}
+              >
+                <Plus size={12} /> Save named profile
+              </button>
+            </div>
+          </div>
+
+          {/* Saved Desk Setups & Named Profiles Lists */}
+          {(savedSetupsList.length > 0 || manualProfilesList.length > 0) && (
+            <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 md:grid-cols-2">
+              <div>
+                <h4 className="mb-1.5 text-2xs font-semibold tracking-wide text-fg-3 uppercase">Remembered Desk Setups (Auto)</h4>
+                {savedSetupsList.length === 0 ? (
+                  <p className="text-xs text-fg-3">None saved yet.</p>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    {savedSetupsList.map(([id, pref]) => (
+                      <div key={id} className="flex items-center justify-between gap-2 rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs">
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-fg">{pref.name}</div>
+                          <div className="truncate text-2xs text-fg-3">Mic: {pref.micLabel}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-btn size-6 hover:text-bad"
+                          title="Forget setup"
+                          onClick={() => setMicProfiles(deleteSavedMicSetup(id))}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <h4 className="mb-1.5 text-2xs font-semibold tracking-wide text-fg-3 uppercase">Named Manual Profiles</h4>
+                {manualProfilesList.length === 0 ? (
+                  <p className="text-xs text-fg-3">Save a Home or Office profile to pin a mic across hardware changes.</p>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    {manualProfilesList.map(([id, pref]) => {
+                      const activeProfile = micProfiles.manualProfileId === id;
+                      return (
+                        <div key={id} className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${activeProfile ? "border-info bg-info-soft/15" : "border-line bg-surface"}`}>
+                          <button
+                            type="button"
+                            className="min-w-0 flex-1 text-left"
+                            onClick={() => {
+                              setMicProfiles(selectMicProfileMode(activeProfile ? null : id));
+                              notify(activeProfile ? "Returned to Automatic setup" : `Activated profile "${pref.name}"`);
+                            }}
+                          >
+                            <div className="flex items-center gap-1.5 font-medium text-fg">
+                              <span className="truncate">{pref.name}</span>
+                              {activeProfile && <Pill tone="ok">Active</Pill>}
+                            </div>
+                            <div className="truncate text-2xs text-fg-3">Mic: {pref.micLabel}</div>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn size-6 hover:text-bad"
+                            title="Delete profile"
+                            onClick={() => setMicProfiles(deleteManualMicProfile(id))}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      {/* 4. Smart Polish, Personal Dictionary & Voice Snippets */}
+      <Panel
+        title="Smart Polish, Dictionary & Snippets"
+        icon={Sparkles}
+        actions={
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-fg-2">Smart polish (Wispr Flow style)</span>
+            <Toggle checked={config.polish} onChange={(polish) => void action.run(() => savePatch({ polish }))} label="Smart polish" />
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4 p-4">
+          {config.polish && (
+            <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-field/35 p-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="text-fg-2">Polish provider</span>
+                  <select
+                    className="field h-7 text-xs"
+                    value={config.polishProvider}
+                    onChange={(e) => void action.run(() => savePatch({ polishProvider: e.target.value as DictationPolishProvider }))}
+                  >
+                    <option value="auto">Auto (best configured LLM)</option>
+                    <option value="openai">OpenAI / OpenAI-compatible</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="groq">Groq</option>
+                    <option value="anthropic">Anthropic</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="text-fg-2">Custom OpenAI-compatible polish URL (optional)</span>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="url"
+                      className="field h-7 min-w-0 flex-1 font-mono text-2xs"
+                      placeholder="https://api.openai.com/v1"
+                      value={polishUrlDraft}
+                      onChange={(e) => setPolishUrlDraft(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm h-7"
+                      onClick={() => void action.run(() => savePatch({ polishBaseUrl: polishUrlDraft.trim() || null }, "Saved polish endpoint"))}
+                    >
+                      Save
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between pt-1">
+                <button type="button" className="text-xs text-fg-2 hover:text-fg" onClick={() => setPromptEditorOpen((v) => !v)}>
+                  {promptEditorOpen ? "Hide polish prompt" : "Customize conservative polish prompt (Vaani anti-injection default)…"}
+                </button>
+                {config.polishPrompt && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setPromptDraft(DEFAULT_DICTATION_POLISH_PROMPT);
+                      void action.run(() => savePatch({ polishPrompt: null }, "Reset polish prompt to Vaani default"));
+                    }}
+                  >
+                    <RotateCcw size={11} /> Reset default
+                  </button>
+                )}
+              </div>
+
+              {promptEditorOpen && (
+                <div className="flex flex-col gap-2">
+                  <textarea
+                    className="field min-h-[110px] text-xs"
+                    value={promptDraft}
+                    onChange={(e) => setPromptDraft(e.target.value)}
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void action.run(() => savePatch({ polishPrompt: promptDraft.trim() || null }, "Saved polish prompt"))}
+                    >
+                      <Save size={11} /> Save prompt
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Personal Dictionary */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-fg">Personal Dictionary</h4>
+              <span className="text-2xs text-fg-3">Used by Gemini customVocabulary, Sarvam keyterms, Polish &amp; agents (<span className="font-mono">helm_dictation_dictionary_add</span>)</span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                className="field h-8 flex-1 text-xs"
+                placeholder="Add names, repos, jargon (comma-separated, e.g. NoScrubs, Sarvam, Helm)…"
+                value={dictInput}
+                onChange={(e) => setDictInput(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") addDictTerm(); }}
+              />
+              <button type="button" className="btn btn-sm h-8" onClick={addDictTerm}>
+                <Plus size={12} /> Add
+              </button>
+            </div>
+            {config.dictionary.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {config.dictionary.map((term) => (
+                  <span key={term} className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-xs text-fg-2">
+                    {term}
+                    <button
+                      type="button"
+                      className="text-fg-3 hover:text-bad"
+                      aria-label={`Remove ${term}`}
+                      onClick={() => void action.run(() => savePatch({ dictionary: config.dictionary.filter((t) => t !== term) }))}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Voice Snippets */}
+          <div className="flex flex-col gap-2 border-t border-line pt-3">
+            <h4 className="text-xs font-semibold text-fg">Voice Snippets</h4>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.5fr_auto]">
+              <input
+                type="text"
+                className="field h-8 text-xs"
+                placeholder='Spoken trigger (e.g. "my calendar link")'
+                value={snippetTrigger}
+                onChange={(e) => setSnippetTrigger(e.target.value)}
+              />
+              <input
+                type="text"
+                className="field h-8 text-xs"
+                placeholder="Replacement text or URL…"
+                value={snippetReplacement}
+                onChange={(e) => setSnippetReplacement(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") addSnippet(); }}
+              />
+              <button type="button" className="btn btn-sm h-8" onClick={addSnippet}>
+                <Plus size={12} /> Add
+              </button>
+            </div>
+            {config.snippets.length > 0 && (
+              <div className="divide-y divide-line rounded-lg border border-line">
+                {config.snippets.map((s) => (
+                  <div key={s.trigger} className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs">
+                    <div className="min-w-0 truncate">
+                      <span className="font-medium text-fg">"{s.trigger}"</span>
+                      <span className="mx-1.5 text-fg-3">→</span>
+                      <span className="text-fg-2">{s.replacement}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn size-6 hover:text-bad"
+                      onClick={() => void action.run(() => savePatch({ snippets: config.snippets.filter((x) => x.trigger !== s.trigger) }))}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </Panel>
+
+      {/* 5. Recent Dictations & Crash-Safe Disk Recovery */}
+      <Panel
+        title="Recent Dictations & Recovery"
+        icon={HardDrive}
+        actions={
+          history.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void action.run(async () => {
+                await callSystem("dictation.history.clear", {});
+                setHistory([]);
+                notify("Cleared dictation history");
+              })}
+            >
+              <Trash2 size={11} /> Clear history
+            </button>
+          )
+        }
+      >
+        <div className="flex flex-col divide-y divide-line">
+          {failedSpools.map((sp) => (
+            <div key={sp.id} className="flex flex-wrap items-center justify-between gap-2 bg-warn-soft/20 px-4 py-2.5 text-xs">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 font-medium text-fg">
+                  <Pill tone="warn">Local spool · {sp.status}</Pill>
+                  <span>{fmtDuration(sp.durationMs)}</span>
+                  <span className="text-fg-3">{age(sp.createdAt)}</span>
+                </div>
+                {sp.error && <p className="mt-0.5 truncate text-bad">{sp.error}</p>}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={action.busy}
+                  onClick={() => void action.run(async () => {
+                    await retryLocalSpool(sp.id);
+                    await refresh();
+                  })}
+                >
+                  <RefreshCw size={11} /> Retry
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={action.busy}
+                  onClick={() => void action.run(async () => {
+                    await desktopDict?.deleteSpool(sp.id);
+                    await refresh();
+                  })}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {history.length === 0 && failedSpools.length === 0 ? (
+            <EmptyState compact icon={Mic} title="No dictations yet">
+              Press <span className="font-mono">{config.shortcut}</span> from any app or click Test Dictation. Every recording streams safely to disk so nothing is ever lost.
+            </EmptyState>
+          ) : (
+            history.slice(0, 20).map((entry) => (
+              <div key={entry.id} className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Pill tone={entry.status === "completed" ? "ok" : "bad"}>{entry.provider}</Pill>
+                    {entry.polished && <Pill tone="info">Polished</Pill>}
+                    {entry.appName && <span className="text-fg-3">{entry.appName}</span>}
+                    <span className="text-fg-3">{fmtDuration(entry.durationMs)} · {age(entry.createdAt)}</span>
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap text-fg-2">
+                    {entry.text || entry.rawText || (entry.error ? `Error: ${entry.error}` : "(empty)")}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {(entry.text || entry.rawText) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void navigator.clipboard.writeText(entry.text || entry.rawText).then(() => notify("Copied transcript"))}
+                    >
+                      <Copy size={11} /> Copy
+                    </button>
+                  )}
+                  {entry.audioPath && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={action.busy}
+                      title="Re-transcribe from saved audio on disk"
+                      onClick={() => void action.run(async () => {
+                        await callSystem("dictation.retry", { id: entry.id });
+                        await refresh();
+                        notify("Re-transcribed saved recording");
+                      })}
+                    >
+                      <Play size={11} /> Retry
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </Panel>
     </div>
-
-    {unrecoveredSpools.length > 0 && <Panel title={`Saved Local Recordings (${unrecoveredSpools.length})`} bodyClassName="flex flex-col gap-2 p-5">
-      <p className="text-xs text-fg-3">These recordings were safely spooled to disk during a disconnect or error. Retry them anytime without re-recording.</p>
-      {unrecoveredSpools.map((spool) => <div key={spool.id} className="flex items-center gap-3 rounded-lg border border-warn/40 bg-warn/5 px-3 py-2 text-xs">
-        <div className="min-w-0 flex-1">
-          <p className="font-medium text-fg">{formatDuration(spool.durationMs)} recording{spool.appName ? ` · ${spool.appName}` : ""} <span className="font-normal text-fg-3">· {age(spool.createdAt)}</span></p>
-          {spool.error && <p className="truncate text-2xs text-bad">{spool.error}</p>}
-        </div>
-        <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={action.busy}
-          onClick={() => void action.run(async () => {
-            const text = await retryLocalSpool(spool.id);
-            await navigator.clipboard.writeText(text).catch(() => {});
-            notify("Recording recovered and copied to clipboard!");
-            await load();
-          })}><RotateCcw size={11} /> Retry</button>
-        <button type="button" className="icon-btn size-6" title="Discard local audio" aria-label={`Discard ${spool.id}`}
-          onClick={() => void desktopDictation?.deleteSpool(spool.id).then(load)}><Trash2 size={11} /></button>
-      </div>)}
-    </Panel>}
-
-    <Panel title="Recent Dictations & Recovery" actions={history.length > 0 && <button type="button" className="btn btn-ghost h-7 px-2 text-xs"
-      disabled={action.busy} onClick={() => void action.run(async () => { await callSystem("dictation.history.clear", {}); setHistory([]); })}>
-      <Trash2 size={11} /> Clear history</button>} bodyClassName="flex flex-col gap-2 p-5">
-      {loading && !history.length ? <p className="text-xs text-fg-3">Loading dictation history…</p>
-        : !history.length ? <p className="text-xs text-fg-3">No dictations yet. Press <span className="font-mono text-fg-2">{config.shortcut}</span> anywhere to speak, or click Test dictate above. Agents can also retrieve past dictations via <span className="font-mono">helm_dictation_list</span>.</p>
-          : history.map((entry) => {
-            const showingRaw = showRawId === entry.id;
-            const body = showingRaw ? entry.rawText : entry.text;
-            const failed = entry.status === "failed";
-            return <article key={entry.id} className={cx("flex flex-col gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs",
-              failed ? "border-warn/40 bg-warn/5" : "border-line bg-surface")}>
-              <div className="flex items-center gap-2 text-2xs text-fg-3">
-                <span className="tnum">{age(entry.createdAt)}</span>
-                <span>· {formatDuration(entry.durationMs)}</span>
-                {entry.appName && <span>· {entry.appName}</span>}
-                <span>· {entry.provider}</span>
-                {failed ? <Pill tone="warn">Failed · audio saved</Pill> : entry.polished && <Pill tone="ok">Polished</Pill>}
-                <span className="ml-auto flex items-center gap-1">
-                  {entry.polished && entry.rawText && entry.rawText !== entry.text && <button type="button" className="btn btn-ghost h-6 px-1.5 text-2xs"
-                    onClick={() => setShowRawId(showingRaw ? undefined : entry.id)}>{showingRaw ? "Polished" : "Raw"}</button>}
-                  {entry.audioPath && <button type="button" className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy}
-                    title="Re-transcribe from saved audio file" onClick={() => void action.run(async () => {
-                      const recovered = await callSystem("dictation.retry", { id: entry.id });
-                      await navigator.clipboard.writeText(recovered.text).catch(() => {});
-                      notify("Re-transcribed and copied to clipboard");
-                      await load();
-                    })}><RotateCcw size={10} /> Retry</button>}
-                  {body && <button type="button" className="btn btn-ghost h-6 px-1.5 text-2xs" onClick={() => copyText(entry.id, body)}>
-                    {copiedId === entry.id ? <><Check size={10} className="text-ok" /> Copied</> : <><Copy size={10} /> Copy</>}
-                  </button>}
-                </span>
-              </div>
-              {failed
-                ? <p className="text-xs text-bad">{entry.error || "Transcription failed. Click Retry to recover from saved audio."}</p>
-                : <p className="whitespace-pre-wrap text-sm leading-relaxed text-fg selectable">{body}</p>}
-            </article>;
-          })}
-    </Panel>
-  </div>;
+  );
 }

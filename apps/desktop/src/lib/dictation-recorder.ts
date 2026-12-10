@@ -1,5 +1,6 @@
 import type { DictationConfig } from "@helm/protocol";
 import { getDesktopBridge, type DesktopDictationHudState } from "./desktop-bridge";
+import { enumerateLiveAudioInputs, resolveActiveMic } from "./mic-profiles";
 import { dictationStreamUrl, errorText, useHelmStore } from "../store/useHelmStore";
 
 export interface DictationErrorInfo {
@@ -13,6 +14,7 @@ export interface DictationLiveState {
   durationMs: number;
   level: number;
   appName?: string;
+  activeMicLabel?: string;
   detail?: string;
   partialText?: string;
   streaming?: boolean;
@@ -332,24 +334,72 @@ export async function startDictation(options: { appName?: string; onText?: (text
   }
 
   const desktop = getDesktopBridge()?.dictation;
+  const rawCapture = cachedConfig?.rawCapture !== false;
+  let chosenDeviceId: string | undefined;
+  let chosenMicLabel: string | undefined;
+  try {
+    const inputs = await enumerateLiveAudioInputs();
+    if (inputs.length > 0) {
+      const resolved = resolveActiveMic(inputs);
+      if (resolved.missingPreferred && resolved.preferred) {
+        const message = `Preferred microphone "${resolved.preferred.micLabel}" (${resolved.profileName ?? "saved setup"}) is disconnected. Pick a microphone in Settings → Dictation → Microphones or switch to Automatic.`;
+        emit({
+          phase: "error",
+          detail: "Preferred mic disconnected",
+          durationMs: 0,
+          level: 0,
+          lastError: { message, at: new Date().toISOString() },
+        });
+        useHelmStore.getState().notify(message);
+        return;
+      }
+      chosenDeviceId = resolved.device?.deviceId;
+      chosenMicLabel = resolved.device?.label;
+    }
+  } catch {
+    /* enumerateDevices optional before first permission grant */
+  }
+
+  const audioConstraints: MediaTrackConstraints = {
+    ...(chosenDeviceId ? { deviceId: { exact: chosenDeviceId } } : {}),
+    channelCount: 1,
+    echoCancellation: !rawCapture,
+    noiseSuppression: !rawCapture,
+    autoGainControl: !rawCapture,
+  };
+
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
   } catch (error) {
-    const msg = errorText(error);
-    const message = `Microphone permission needed: ${msg}`;
-    emit({
-      phase: "error",
-      detail: "Microphone access denied",
-      durationMs: 0,
-      level: 0,
-      lastError: { message, at: new Date().toISOString() },
-    });
-    useHelmStore.getState().notify(message);
-    return;
+    // If exact deviceId became stale right before capture, retry once with default mic when not pinned to a missing profile.
+    if (chosenDeviceId && error instanceof Error && error.name === "OverconstrainedError") {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: !rawCapture, noiseSuppression: !rawCapture, autoGainControl: !rawCapture },
+        });
+      } catch (retryErr) {
+        const msg = errorText(retryErr);
+        const message = `Microphone permission needed: ${msg}`;
+        emit({ phase: "error", detail: "Microphone access denied", durationMs: 0, level: 0, lastError: { message, at: new Date().toISOString() } });
+        useHelmStore.getState().notify(message);
+        return;
+      }
+    } else {
+      const msg = errorText(error);
+      const message = `Microphone permission needed: ${msg}`;
+      emit({
+        phase: "error",
+        detail: "Microphone access denied",
+        durationMs: 0,
+        level: 0,
+        lastError: { message, at: new Date().toISOString() },
+      });
+      useHelmStore.getState().notify(message);
+      return;
+    }
   }
+  const actualMicLabel = stream.getAudioTracks()[0]?.label || chosenMicLabel;
 
   const mimeType = preferredMimeType();
   const id = makeSpoolId();
@@ -392,6 +442,17 @@ export async function startDictation(options: { appName?: string; onText?: (text
     cancelled: false,
   };
   active = session;
+  emit({ activeMicLabel: actualMicLabel });
+
+  // Vaani safety rule: if the microphone disconnects mid-recording, stop cleanly and preserve spooled audio + text.
+  for (const track of stream.getAudioTracks()) {
+    track.addEventListener("ended", () => {
+      if (active === session && !session.cancelled) {
+        useHelmStore.getState().notify("Microphone disconnected — finishing & saving your recording.");
+        void stopDictation();
+      }
+    });
+  }
 
   // Attempt live streaming in parallel with disk spooling (falls back seamlessly if unsupported or offline).
   session.liveStream = openLiveStream(session);

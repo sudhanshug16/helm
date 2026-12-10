@@ -485,4 +485,85 @@ describe("Helm Dictation service", () => {
       core.close();
     }
   });
+
+  test("Gemini Transcribe 1 sends native audioTranscriptionConfig (SMART/VERBATIM + customVocabulary) and Vaani Sarvam honors sarvamMode + utterance_idx", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      let capturedBody: Record<string, any> | undefined;
+      const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "Shipped NoScrubs on Helm." }] } }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const svc = new DictationService({
+        core,
+        secrets: new SecretStore(undefined, {}),
+        env: { GEMINI_API_KEY: "gem_test_key" },
+        fetch: mockFetch,
+      });
+      svc.setConfig({ provider: "gemini", dictionary: ["NoScrubs", "Helm"], geminiMode: "SMART", language: "en-IN" });
+      const res = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 2200 });
+      expect(res.text).toBe("Shipped NoScrubs on Helm.");
+      expect(capturedBody?.generationConfig?.audioTranscriptionConfig).toEqual({
+        mode: "SMART",
+        languageCodes: ["en-IN"],
+        customVocabulary: ["NoScrubs", "Helm"],
+      });
+
+      // Raw-only flips Gemini Transcribe 1 mode to VERBATIM
+      await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1200, rawOnly: true });
+      expect(capturedBody?.generationConfig?.audioTranscriptionConfig?.mode).toBe("VERBATIM");
+
+      // Vaani SarvamProtocol: default sarvamMode=translit, stream_type=balanced, utterance_idx accumulator
+      const sarvamSvc = new DictationService({
+        core,
+        secrets: new SecretStore(undefined, {}),
+        env: { SARVAM_API_KEY: "sarvam_test_key" },
+        fetch: mockFetch,
+      });
+      sarvamSvc.setConfig({ provider: "sarvam", sarvamMode: "translit", dictionary: ["Vaani"], recognitionHints: true, polish: false });
+      const target = sarvamSvc.getStreamingTarget();
+      expect(target?.provider).toBe("sarvam");
+      expect(target?.wsUrl).toContain("mode=translit");
+      expect(target?.wsUrl).toContain("stream_type=balanced");
+      expect(target?.wsUrl).toContain("model=saaras%3Av4");
+
+      const clientFrames: Array<Record<string, unknown>> = [];
+      const handlers: Record<string, Array<(ev: { data?: unknown }) => void>> = {};
+      const fakeUpstream: UpstreamSocket = {
+        readyState: 1,
+        send: (raw) => {
+          const msg = JSON.parse(raw) as { event?: string };
+          if (msg.event === "audio_input") {
+            for (const fn of handlers.message ?? []) {
+              fn({ data: JSON.stringify({ event: "transcript.partial", utterance_idx: 0, text: "aaj hum" }) });
+              fn({ data: JSON.stringify({ event: "transcript.final", utterance_idx: 0, text: "aaj hum Helm ship kar rahe hain" }) });
+              fn({ data: JSON.stringify({ event: "transcript.final", utterance_idx: 1, text: "with Vaani setup" }) });
+            }
+          } else if (msg.event === "flush") {
+            for (const fn of handlers.message ?? []) fn({ data: JSON.stringify({ event: "session.end" }) });
+          }
+        },
+        close: () => {},
+        addEventListener: (ev, fn) => { (handlers[ev] ??= []).push(fn); },
+      };
+      const streamSession = new DictationStreamSession(
+        { send: (s) => clientFrames.push(JSON.parse(s) as Record<string, unknown>), close: () => {} },
+        sarvamSvc,
+        undefined,
+        () => fakeUpstream,
+      );
+      await streamSession.handleMessage(JSON.stringify({ type: "start", entryId: "dct_vaani_1" }));
+      for (const fn of handlers.open ?? []) fn({});
+      await streamSession.handleMessage(new Uint8Array(640));
+      await streamSession.handleMessage(JSON.stringify({ type: "stop", durationMs: 2100 }));
+      const done = clientFrames.find((f) => f.type === "done") as { result?: { text: string } } | undefined;
+      expect(done?.result?.text).toBe("aaj hum Helm ship kar rahe hain with Vaani setup");
+    } finally {
+      core.close();
+    }
+  });
 });

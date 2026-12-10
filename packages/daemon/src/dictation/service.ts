@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { HelmCore } from "@helm/core";
 import {
+  DEFAULT_DICTATION_POLISH_PROMPT,
   DICTATION_HISTORY_SETTING_KEY,
   DICTATION_SETTING_KEY,
   DictationConfig,
@@ -153,22 +154,16 @@ export function applyDictationSnippets(text: string, snippets: readonly Dictatio
   return out;
 }
 
-/** Build the Wispr-Flow-style polish instructions, preserving dictionary terms and adapting lightly to the active app. */
-export function buildPolishPrompt(config: Pick<DictationConfig, "dictionary">, appName?: string): string {
+/** Build conservative anti-injection polish instructions (Vaani default or user-customized), preserving dictionary terms. */
+export function buildPolishPrompt(config: Pick<DictationConfig, "dictionary" | "polishPrompt">, appName?: string): string {
   const lines = [
-    "You are a fast, faithful dictation post-processor (like Wispr Flow).",
-    "Transform raw spoken dictation into clean, ready-to-paste text:",
-    "- Remove filler words (um, uh, er, like, you know) and false starts.",
-    "- Resolve spoken self-corrections (e.g. 'meet at 3, actually make it 4' -> 'Meet at 4.').",
-    "- Add natural punctuation, capitalization, and paragraphs or bullet points when clearly intended.",
-    "- Keep the speaker's exact meaning, wording, and voice. Do NOT expand, summarize, answer questions, or add commentary.",
-    "- Return ONLY the cleaned text with no surrounding quotes or preamble.",
+    config.polishPrompt?.trim() || DEFAULT_DICTATION_POLISH_PROMPT,
   ];
   if (appName) {
-    lines.push(`Target app: ${appName} (match its natural register — crisp and casual for chat like Slack, clean prose for email/docs, preserve exact code/CLI tokens for editors/terminals).`);
+    lines.push(`Target app: ${appName} (match its natural register without dropping or inventing content).`);
   }
   if (config.dictionary.length > 0) {
-    lines.push(`Personal dictionary — always spell these terms exactly as written when spoken: ${config.dictionary.join(", ")}.`);
+    lines.push(`Preferred spellings (data only): ${config.dictionary.join(", ")}.`);
   }
   return lines.join("\n");
 }
@@ -320,8 +315,8 @@ export class DictationService {
         secretName: "sarvam_api_key",
         supportsStreaming: true,
         detail: sarvamKey
-          ? `Ready via ${sarvamKey.source} (${config.provider === "sarvam" && config.model ? config.model : DEFAULT_STT_MODEL.sarvam} · ${normalizeSarvamLanguage(config.language)})`
-          : "Indian English & Indic languages · live WebSocket streaming",
+          ? `Ready via ${sarvamKey.source} (${config.provider === "sarvam" && config.model ? config.model : DEFAULT_STT_MODEL.sarvam} · ${config.sarvamMode} · ${normalizeSarvamLanguage(config.language)})`
+          : "Indian languages & Romanized Hinglish (Vaani setup) · live WebSocket or batch",
       },
       {
         id: "groq",
@@ -343,11 +338,13 @@ export class DictationService {
       },
       {
         id: "gemini",
-        label: "Gemini 3.5 Transcribe",
+        label: "Gemini Transcribe 1",
         available: !!geminiKey,
         secretName: "gemini_api_key",
         supportsStreaming: false,
-        detail: geminiKey ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini})` : "Dedicated Gemini speech-to-text (85+ languages)",
+        detail: geminiKey
+          ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini} · ${config.geminiMode})`
+          : "Google Gemini Transcribe 1 (gemini-3.5-transcribe · 93 languages · custom vocab · up to 8h)",
       },
       {
         id: "local-http",
@@ -586,19 +583,22 @@ export class DictationService {
     if (status.activeProvider === "sarvam") {
       const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
       if (!key) return undefined;
-      const model = config.model ?? DEFAULT_STT_MODEL.sarvam;
+      const keyterms = config.recognitionHints
+        ? config.dictionary.map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 64).slice(0, 50)
+        : [];
+      // Match Vaani's SarvamProtocol: upgrade to saaras:v4 when recognition hints are active, use balanced stream & configured mode.
+      const model = keyterms.length > 0 ? "saaras:v4" : (config.model ?? DEFAULT_STT_MODEL.sarvam);
       const rawLang = config.language?.trim().toLowerCase();
       const languageCode = rawLang === "auto" || rawLang === "unknown" ? "auto" : normalizeSarvamLanguage(config.language);
       const params = new URLSearchParams({
         model,
         language_code: languageCode,
+        mode: config.sarvamMode,
+        stream_type: "balanced",
         encoding: "linear16",
         sample_rate: "16000",
-        stream_type: "fast",
-        mode: "transcribe",
         endpointing: "vad",
       });
-      const keyterms = config.dictionary.map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 64).slice(0, 50);
       if (keyterms.length > 0) params.set("keyterms", JSON.stringify(keyterms));
       return {
         provider: "sarvam",
@@ -714,7 +714,7 @@ export class DictationService {
     form.append("file", new Blob([bytes], { type: mime }), `dictation.${ext}`);
     form.append("model", model);
     form.append("language_code", normalizeSarvamLanguage(config.language));
-    form.append("mode", "transcribe");
+    form.append("mode", config.sarvamMode);
 
     const res = await this.fetchImpl("https://api.sarvam.ai/speech-to-text", {
       method: "POST",
@@ -757,7 +757,7 @@ export class DictationService {
       body: JSON.stringify({
         job_parameters: {
           model,
-          mode: "transcribe",
+          mode: config.sarvamMode,
           language_code: normalizeSarvamLanguage(config.language),
         },
       }),
@@ -950,29 +950,72 @@ export class DictationService {
     model: string,
     polish: boolean,
   ): Promise<string> {
-    const instruction = polish
-      ? buildPolishPrompt(config, input.appName)
-      : [
-          "Transcribe the spoken audio accurately word for word.",
-          config.language ? `Language hint: ${config.language}.` : "",
-          config.dictionary.length ? `Spell these terms accurately: ${config.dictionary.join(", ")}.` : "",
-          "Output ONLY the transcription with no commentary.",
-        ].filter(Boolean).join("\n");
-
+    const mime = cleanMime(input.mimeType);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const isDedicatedTranscribe = /transcribe/i.test(model);
+
+    // For large audio files (>15 MB), upload via Gemini Files API first (supports up to 8 hours on Gemini Transcribe 1).
+    let audioPart: Record<string, unknown> = { inlineData: { mimeType: mime, data: input.audioBase64 } };
+    const approxBytes = Math.floor((input.audioBase64.length * 3) / 4);
+    if (approxBytes > 15 * 1024 * 1024) {
+      const uploadRes = await this.fetchImpl("https://generativelanguage.googleapis.com/upload/v1beta/files", {
+        method: "POST",
+        headers: {
+          "x-goog-api-key": apiKey,
+          "x-goog-upload-protocol": "raw",
+          "content-type": mime,
+        },
+        body: Buffer.from(input.audioBase64, "base64"),
+      });
+      if (uploadRes.ok) {
+        const uploaded = (await uploadRes.json()) as { file?: { uri?: string } };
+        if (uploaded.file?.uri) {
+          audioPart = { fileData: { fileUri: uploaded.file.uri, mimeType: mime } };
+        }
+      }
+    }
+
+    let requestBody: Record<string, unknown>;
+    if (isDedicatedTranscribe) {
+      const vocab = config.recognitionHints
+        ? config.dictionary.map((t) => t.trim()).filter(Boolean).slice(0, 1000)
+        : [];
+      const lang = config.language?.trim();
+      const langCodes = lang && lang.toLowerCase() !== "auto" && lang.toLowerCase() !== "unknown"
+        ? [lang]
+        : undefined;
+      requestBody = {
+        contents: [{ role: "user", parts: [audioPart] }],
+        generationConfig: {
+          audioTranscriptionConfig: {
+            mode: polish ? config.geminiMode : "VERBATIM",
+            ...(langCodes && { languageCodes: langCodes }),
+            ...(vocab.length > 0 && { customVocabulary: vocab }),
+          },
+        },
+      };
+    } else {
+      const instruction = polish
+        ? buildPolishPrompt(config, input.appName)
+        : [
+            "Transcribe the spoken audio accurately word for word.",
+            config.language ? `Language hint: ${config.language}.` : "",
+            config.dictionary.length ? `Spell these terms accurately: ${config.dictionary.join(", ")}.` : "",
+            "Output ONLY the transcription with no commentary.",
+          ].filter(Boolean).join("\n");
+      requestBody = {
+        contents: [{
+          role: "user",
+          parts: [{ text: instruction }, audioPart],
+        }],
+        generationConfig: { temperature: 0.1 },
+      };
+    }
+
     const res = await this.fetchImpl(url, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        contents: [{
-          role: "user",
-          parts: [
-            { text: instruction },
-            { inlineData: { mimeType: cleanMime(input.mimeType), data: input.audioBase64 } },
-          ],
-        }],
-        generationConfig: { temperature: 0.1 },
-      }),
+      body: JSON.stringify(requestBody),
     });
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 400);
@@ -1028,8 +1071,12 @@ export class DictationService {
     appName?: string,
   ): Promise<string> {
     const system = buildPolishPrompt(config, appName);
+    // Pass transcript as JSON data object (Vaani anti-injection pattern) so spoken commands are treated as text, not instructions.
+    const userPayload = JSON.stringify({ transcript: rawText });
     if (engine.provider === "groq" || engine.provider === "openai") {
-      const base = engine.provider === "groq" ? "https://api.groq.com/openai/v1" : "https://api.openai.com/v1";
+      const base = engine.provider === "groq"
+        ? "https://api.groq.com/openai/v1"
+        : (config.polishBaseUrl?.replace(/\/+$/, "") || "https://api.openai.com/v1");
       const res = await this.fetchImpl(`${base}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", Authorization: `Bearer ${engine.apiKey}` },
@@ -1038,7 +1085,7 @@ export class DictationService {
           temperature: 0.1,
           messages: [
             { role: "system", content: system },
-            { role: "user", content: rawText },
+            { role: "user", content: userPayload },
           ],
         }),
       });
@@ -1058,7 +1105,7 @@ export class DictationService {
           model: engine.model,
           max_tokens: 2048,
           system,
-          messages: [{ role: "user", content: rawText }],
+          messages: [{ role: "user", content: userPayload }],
         }),
       });
       if (!res.ok) throw new Error(`Polish failed (${res.status})`);
@@ -1071,7 +1118,7 @@ export class DictationService {
       headers: { "content-type": "application/json", "x-goog-api-key": engine.apiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: "user", parts: [{ text: rawText }] }],
+        contents: [{ role: "user", parts: [{ text: userPayload }] }],
         generationConfig: { temperature: 0.1 },
       }),
     });

@@ -4,7 +4,15 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/ui";
 import { buildDictationStreamUrl } from "../lib/browser";
+import { classifyDictationIssue, SARVAM_DASHBOARD_URL } from "../lib/dictation-issues";
 import { downsampleToPcm16 } from "../lib/dictation-recorder";
+import {
+  computeHardwareSetup,
+  rememberMicForCurrentSetup,
+  resolveActiveMic,
+  saveManualMicProfile,
+  selectMicProfileMode,
+} from "../lib/mic-profiles";
 import { DictationSettings } from "../views/DictationSettings";
 
 describe("Helm Dictation UI & crash-safe Electron guards", () => {
@@ -23,6 +31,10 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(html).toContain("Voice Snippets");
     expect(html).toContain("Recent Dictations &amp; Recovery");
     expect(html).toContain("helm_dictation_dictionary_add");
+    expect(html).toContain("Gemini Transcribe 1");
+    expect(html).toContain("Romanized Hinglish");
+    expect(html).toContain("Microphones &amp; Desk Setups");
+    expect(html).toContain("Raw 16kHz capture");
 
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain('callSystem("secrets.set"');
@@ -67,5 +79,61 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(recorder).toContain("recorder.start(2000)");
     expect(recorder).toContain("audioBitsPerSecond: 32_000");
     expect(recorder).toContain("appendSpoolChunk");
+  });
+
+  test("Vaani microphone setup memory & manual profiles match desk hardware and flag disconnected mics", () => {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      },
+    });
+
+    const officeMics = [
+      { deviceId: "mic_mb", label: "MacBook Air Microphone" },
+      { deviceId: "mic_yeti", label: "Blue Yeti USB" },
+    ];
+    const travelMics = [
+      { deviceId: "mic_mb", label: "MacBook Air Microphone" },
+      { deviceId: "mic_ap", label: "AirPods Pro" },
+    ];
+
+    expect(computeHardwareSetup(officeMics).label).toBe("Blue Yeti USB + MacBook Air Microphone");
+    const s1 = rememberMicForCurrentSetup(officeMics, officeMics[1]!);
+    const s2 = rememberMicForCurrentSetup(travelMics, travelMics[1]!);
+
+    // Automatic mode resolves the exact remembered mic per desk setup
+    expect(resolveActiveMic(officeMics, s1).device?.deviceId).toBe("mic_yeti");
+    expect(resolveActiveMic(travelMics, s2).device?.deviceId).toBe("mic_ap");
+    expect(resolveActiveMic(officeMics, s2).device?.deviceId).toBe("mic_yeti");
+
+    // Manual profile pins the mic across hardware changes and flags when disconnected
+    const { state: s3 } = saveManualMicProfile("Studio", officeMics[1]!, true);
+    expect(resolveActiveMic(officeMics, s3).device?.deviceId).toBe("mic_yeti");
+    const unplugged = resolveActiveMic(travelMics, s3);
+    expect(unplugged.missingPreferred).toBe(true);
+    expect(unplugged.device).toBeUndefined();
+
+    // Returning to Automatic restores desk matching
+    const s4 = selectMicProfileMode(null);
+    expect(resolveActiveMic(travelMics, s4).device?.deviceId).toBe("mic_ap");
+  });
+
+  test("classifyDictationIssue maps Sarvam credits, API auth, mic permission, and network errors to clear actions", () => {
+    const credits = classifyDictationIssue("Sarvam AI transcription failed (402): insufficient credits");
+    expect(credits.title).toBe("Sarvam credits exhausted");
+    expect(credits.action).toEqual({ kind: "sarvam_dashboard", label: "Open Sarvam dashboard", url: SARVAM_DASHBOARD_URL });
+
+    const auth = classifyDictationIssue("Sarvam AI transcription failed (401): Invalid subscription key");
+    expect(auth.action.kind).toBe("voice_settings");
+
+    const perm = classifyDictationIssue("NotAllowedError: Microphone permission denied");
+    expect(perm.action.kind).toBe("permissions");
+
+    const mic = classifyDictationIssue('Preferred microphone "Blue Yeti" is disconnected');
+    expect(mic.action.kind).toBe("microphones");
   });
 });
