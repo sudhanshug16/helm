@@ -13,7 +13,7 @@ export interface OsPermissionsSnapshot {
   camera: OsPermissionStatus;
   screen: OsPermissionStatus;
   accessibility: boolean | "unsupported";
-  notifications: "granted" | "unsupported";
+  notifications: OsPermissionStatus;
   checkedAt: string;
 }
 

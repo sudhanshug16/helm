@@ -1,7 +1,7 @@
 import type { DictationConfig } from "@helm/protocol";
 import { getDesktopBridge, type DesktopDictationHudState } from "./desktop-bridge";
 import { enumerateLiveAudioInputs, resolveActiveMic } from "./mic-profiles";
-import { dictationStreamUrl, errorText, useHelmStore } from "../store/useHelmStore";
+import { errorText, useHelmStore } from "../store/useHelmStore";
 
 export interface DictationErrorInfo {
   message: string;
@@ -101,26 +101,12 @@ export function downsampleToPcm16(input: Float32Array, inputRate: number, target
   return out;
 }
 
-function hudPreview(text: string): string {
-  const clean = text.trim();
-  if (clean.length <= 46) return clean;
-  return `…${clean.slice(-45)}`;
-}
+/** Tail window kept open after pressing Stop so trailing words & OS mic buffers are never clipped. */
+export const STOP_TAIL_DRAIN_MS = 380;
 
 interface StreamTranscriptResult {
   text: string;
   rawText: string;
-}
-
-interface StreamHandle {
-  ws: WebSocket;
-  ready: boolean;
-  unsupported: boolean;
-  failed: boolean;
-  sentFrames: number;
-  partialText: string;
-  donePromise: Promise<StreamTranscriptResult | null>;
-  resolveDone: (result: StreamTranscriptResult | null) => void;
 }
 
 interface ActiveSession {
@@ -133,14 +119,11 @@ interface ActiveSession {
   recorder: MediaRecorder;
   stream: MediaStream;
   audioCtx?: AudioContext;
-  processor?: ScriptProcessorNode;
   meterTimer?: ReturnType<typeof setInterval>;
-  pcmBuffer: Int16Array[];
-  pcmSamples: number;
-  liveStream?: StreamHandle;
   chunks: Blob[];
   spoolQueue: Promise<unknown>;
   spooled: boolean;
+  stopping: boolean;
   cancelled: boolean;
 }
 
@@ -168,139 +151,8 @@ export function setCachedDictationConfig(config: DictationConfig): void {
   cachedConfig = config;
 }
 
-function flushPcmBuffer(session: ActiveSession): void {
-  const handle = session.liveStream;
-  if (!handle || handle.failed || handle.unsupported || handle.ws.readyState === WebSocket.CLOSING || handle.ws.readyState === WebSocket.CLOSED) {
-    session.pcmBuffer = [];
-    session.pcmSamples = 0;
-    return;
-  }
-  // While the WebSocket handshake is still in flight, keep buffering up to 5s of opening speech so the first words are never dropped.
-  if (!handle.ready || handle.ws.readyState !== WebSocket.OPEN) {
-    const MAX_PRECONNECT_SAMPLES = 16_000 * 5;
-    while (session.pcmSamples > MAX_PRECONNECT_SAMPLES && session.pcmBuffer.length > 0) {
-      const dropped = session.pcmBuffer.shift()!;
-      session.pcmSamples -= dropped.length;
-    }
-    return;
-  }
-  if (session.pcmSamples === 0) return;
-  const merged = new Int16Array(session.pcmSamples);
-  let offset = 0;
-  for (const chunk of session.pcmBuffer) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
-  }
-  session.pcmBuffer = [];
-  session.pcmSamples = 0;
-  if (handle.ws.bufferedAmount < 128_000) {
-    try {
-      handle.ws.send(merged.buffer);
-      handle.sentFrames++;
-    } catch {
-      handle.failed = true;
-    }
-  }
-}
-
-function openLiveStream(session: ActiveSession): StreamHandle | undefined {
-  if (typeof WebSocket === "undefined") return undefined;
-  if (cachedConfig && cachedConfig.streaming === false) return undefined;
-  const store = useHelmStore.getState();
-  if (!store.origin) return undefined;
-
-  let ws: WebSocket;
-  try {
-    ws = new WebSocket(dictationStreamUrl(store));
-  } catch {
-    return undefined;
-  }
-
-  let resolveDone!: (result: StreamTranscriptResult | null) => void;
-  const donePromise = new Promise<StreamTranscriptResult | null>((resolve) => {
-    resolveDone = resolve;
-  });
-
-  const handle: StreamHandle = {
-    ws,
-    ready: false,
-    unsupported: false,
-    failed: false,
-    sentFrames: 0,
-    partialText: "",
-    donePromise,
-    resolveDone,
-  };
-
-  ws.addEventListener("open", () => {
-    if (session.cancelled) {
-      try { ws.close(); } catch { /* ignore */ }
-      return;
-    }
-    try {
-      ws.send(JSON.stringify({
-        type: "start",
-        entryId: session.id,
-        appName: session.appName,
-        audioPath: session.audioPath,
-        mimeType: session.mimeType,
-      }));
-    } catch {
-      handle.failed = true;
-      handle.resolveDone(null);
-    }
-  });
-
-  ws.addEventListener("message", (event) => {
-    if (typeof event.data !== "string") return;
-    let msg: Record<string, unknown>;
-    try { msg = JSON.parse(event.data) as Record<string, unknown>; } catch { return; }
-
-    if (msg.type === "ready") {
-      handle.ready = true;
-      flushPcmBuffer(session);
-      if (active === session) emit({ streaming: true });
-    } else if (msg.type === "unsupported") {
-      handle.unsupported = true;
-      handle.resolveDone(null);
-      try { ws.close(); } catch { /* ignore */ }
-    } else if (msg.type === "partial" && typeof msg.text === "string") {
-      handle.partialText = msg.text;
-      if (active === session) {
-        emit({ partialText: msg.text, detail: hudPreview(msg.text), streaming: true });
-      }
-    } else if (msg.type === "done" && msg.result && typeof msg.result === "object") {
-      const payload = msg.result as Record<string, unknown>;
-      if (typeof payload.text === "string") {
-        handle.resolveDone({ text: payload.text, rawText: typeof payload.rawText === "string" ? payload.rawText : payload.text });
-      } else {
-        handle.resolveDone(null);
-      }
-      try { ws.close(); } catch { /* ignore */ }
-    } else if (msg.type === "empty" || msg.type === "error") {
-      handle.failed = true;
-      handle.resolveDone(null);
-      try { ws.close(); } catch { /* ignore */ }
-    }
-  });
-
-  ws.addEventListener("error", () => {
-    handle.failed = true;
-    handle.resolveDone(null);
-  });
-
-  ws.addEventListener("close", () => {
-    handle.resolveDone(null);
-  });
-
-  return handle;
-}
-
 function cleanupAudio(session: ActiveSession) {
   if (session.meterTimer) clearInterval(session.meterTimer);
-  if (session.processor) {
-    try { session.processor.onaudioprocess = null; session.processor.disconnect(); } catch { /* ignore */ }
-  }
   for (const track of session.stream.getTracks()) {
     try { track.stop(); } catch { /* ignore */ }
   }
@@ -311,12 +163,12 @@ function cleanupAudio(session: ActiveSession) {
  * Start or stop a crash-safe dictation session.
  * - While recording, 2-second Opus chunks are appended directly to disk (`~/.helm/dictation/recordings/`)
  *   so even a 10+ minute recording survives Wi-Fi disconnects, API timeouts, or app restarts.
- * - When a live-streaming engine (Sarvam AI) is active and streaming is enabled, 16kHz PCM audio is also
- *   streamed over `WS /api/dictation/stream` for near-instant transcription and live HUD feedback, while
- *   keeping the local disk spool as an automatic fallback if the socket drops.
+ * - On stop, keeps capturing for a short tail-drain window (`STOP_TAIL_DRAIN_MS`) before stopping the
+ *   mic so the last spoken words in the OS audio buffer are never clipped, then transcribes + polishes.
  */
 export async function toggleDictation(options: { appName?: string; onText?: (text: string) => void } = {}): Promise<void> {
   if (active) {
+    if (active.stopping) return;
     await stopDictation();
     return;
   }
@@ -434,11 +286,10 @@ export async function startDictation(options: { appName?: string; onText?: (text
     onText: options.onText,
     recorder,
     stream,
-    pcmBuffer: [],
-    pcmSamples: 0,
     chunks: [],
     spoolQueue: Promise.resolve(),
     spooled,
+    stopping: false,
     cancelled: false,
   };
   active = session;
@@ -447,17 +298,14 @@ export async function startDictation(options: { appName?: string; onText?: (text
   // Vaani safety rule: if the microphone disconnects mid-recording, stop cleanly and preserve spooled audio + text.
   for (const track of stream.getAudioTracks()) {
     track.addEventListener("ended", () => {
-      if (active === session && !session.cancelled) {
+      if (active === session && !session.stopping && !session.cancelled) {
         useHelmStore.getState().notify("Microphone disconnected — finishing & saving your recording.");
-        void stopDictation();
+        void stopDictation({ tailDrainMs: 0 });
       }
     });
   }
 
-  // Attempt live streaming in parallel with disk spooling (falls back seamlessly if unsupported or offline).
-  session.liveStream = openLiveStream(session);
-
-  // Live audio-level metering + 16kHz PCM streaming tap.
+  // Live audio-level metering for the floating HUD pill.
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (AudioCtx) {
@@ -467,34 +315,10 @@ export async function startDictation(options: { appName?: string; onText?: (text
       analyser.fftSize = 256;
       source.connect(analyser);
 
-      if (session.liveStream && typeof audioCtx.createScriptProcessor === "function") {
-        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-        const mute = audioCtx.createGain();
-        mute.gain.value = 0;
-        processor.onaudioprocess = (ev) => {
-          if (active !== session || session.cancelled) return;
-          const handle = session.liveStream;
-          if (!handle || handle.unsupported || handle.failed) return;
-          const input = ev.inputBuffer.getChannelData(0);
-          const pcm = downsampleToPcm16(input, audioCtx.sampleRate, 16_000);
-          if (pcm.length === 0) return;
-          session.pcmBuffer.push(pcm);
-          session.pcmSamples += pcm.length;
-          // Send ~250ms (4000 samples @ 16kHz) frames for low latency + minimal WebSocket overhead.
-          if (session.pcmSamples >= 4000) {
-            flushPcmBuffer(session);
-          }
-        };
-        source.connect(processor);
-        processor.connect(mute);
-        mute.connect(audioCtx.destination);
-        session.processor = processor;
-      }
-
       const samples = new Uint8Array(analyser.fftSize);
       session.audioCtx = audioCtx;
       session.meterTimer = setInterval(() => {
-        if (active !== session) return;
+        if (active !== session || session.stopping) return;
         analyser.getByteTimeDomainData(samples);
         let sum = 0;
         for (let i = 0; i < samples.length; i++) {
@@ -503,8 +327,7 @@ export async function startDictation(options: { appName?: string; onText?: (text
         }
         const rms = Math.sqrt(sum / samples.length);
         const level = Math.min(1, rms * 4.5);
-        const preview = session.liveStream?.partialText ? hudPreview(session.liveStream.partialText) : "Listening";
-        emit({ phase: "listening", level, durationMs: Date.now() - startedAt, appName: options.appName, detail: preview });
+        emit({ phase: "listening", level, durationMs: Date.now() - startedAt, appName: options.appName, detail: "Listening" });
       }, 65);
     }
   } catch { /* meter optional */ }
@@ -531,13 +354,6 @@ export async function cancelDictation(): Promise<void> {
   if (!session) return;
   active = undefined;
   session.cancelled = true;
-  if (session.liveStream) {
-    try {
-      if (session.liveStream.ws.readyState === WebSocket.OPEN) session.liveStream.ws.send(JSON.stringify({ type: "cancel" }));
-      session.liveStream.ws.close();
-    } catch { /* ignore */ }
-    session.liveStream.resolveDone(null);
-  }
   try {
     if (session.recorder.state !== "inactive") session.recorder.stop();
   } catch { /* ignore */ }
@@ -549,35 +365,26 @@ export async function cancelDictation(): Promise<void> {
   emit({ phase: "idle", level: 0, durationMs: 0, detail: undefined, partialText: undefined, streaming: false });
 }
 
-async function finishLiveStream(session: ActiveSession, durationMs: number): Promise<StreamTranscriptResult | null> {
-  const handle = session.liveStream;
-  if (!handle || handle.unsupported || handle.failed || !handle.ready || handle.sentFrames === 0) {
-    try { handle?.ws.close(); } catch { /* ignore */ }
-    return null;
-  }
-  flushPcmBuffer(session);
-  if (handle.ws.readyState !== WebSocket.OPEN) return null;
-  try {
-    handle.ws.send(JSON.stringify({ type: "stop", durationMs }));
-  } catch {
-    return null;
-  }
-  const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000));
-  const result = await Promise.race([handle.donePromise, timeout]);
-  try { handle.ws.close(); } catch { /* ignore */ }
-  return result;
-}
-
-export async function stopDictation(): Promise<void> {
+export async function stopDictation(options: { tailDrainMs?: number } = {}): Promise<void> {
   const session = active;
-  if (!session) return;
-  active = undefined;
+  if (!session || session.stopping) return;
+  session.stopping = true;
 
+  const initialDurationMs = Math.max(0, Date.now() - session.startedAt);
+  emit({ phase: "transcribing", level: 0, durationMs: initialDurationMs, detail: "Finishing…" });
+
+  // Keep mic + MediaRecorder capturing briefly after the Stop hotkey so trailing words in the OS
+  // audio buffer are never clipped when the user hits Stop immediately after finishing a sentence.
+  const drainMs = Math.max(0, options.tailDrainMs ?? STOP_TAIL_DRAIN_MS);
+  if (drainMs > 0 && session.recorder.state === "recording") {
+    await new Promise<void>((resolve) => setTimeout(resolve, drainMs));
+  }
+  if (session.cancelled) {
+    if (active === session) active = undefined;
+    return;
+  }
+  if (active === session) active = undefined;
   const durationMs = Math.max(0, Date.now() - session.startedAt);
-  emit({ phase: "transcribing", level: 0, durationMs, detail: session.liveStream?.ready ? "Finalizing…" : "Transcribing…" });
-
-  // Flush final buffered PCM samples before stopping the audio context.
-  flushPcmBuffer(session);
 
   await new Promise<void>((resolve) => {
     if (session.recorder.state === "inactive") return resolve();
@@ -587,7 +394,7 @@ export async function stopDictation(): Promise<void> {
   cleanupAudio(session);
   if (session.cancelled) return;
 
-  // Always finalize the local disk spool in parallel so crash recovery stays intact even when streaming succeeds.
+  // Finalize the crash-safe local disk spool before transcribing.
   await session.spoolQueue;
   const desktop = getDesktopBridge()?.dictation;
   let audioBase64 = "";
@@ -609,30 +416,23 @@ export async function stopDictation(): Promise<void> {
       try { cachedConfig = (await useHelmStore.getState().callSystem("dictation.get", {})).config; } catch { /* defaults */ }
     }
     if (cachedConfig?.polish !== false) {
-      emit({ phase: "polishing", durationMs, level: 0, detail: session.liveStream?.ready ? "Polishing…" : "Transcribing & polishing…" });
-    }
-
-    // 1. Prefer the live-streamed transcript if active and healthy.
-    const streamed = await finishLiveStream(session, durationMs);
-
-    // 2. Otherwise seamlessly fall back to batch transcription from the crash-safe disk spool.
-    let result: StreamTranscriptResult;
-    if (streamed) {
-      result = streamed;
+      emit({ phase: "polishing", durationMs, level: 0, detail: "Transcribing & polishing…" });
     } else {
-      if (!audioBase64) {
-        emit({ phase: "idle", durationMs: 0, level: 0, partialText: undefined, streaming: false });
-        return;
-      }
-      result = await useHelmStore.getState().callSystem("dictation.transcribe", {
-        entryId: session.id,
-        audioBase64,
-        mimeType: session.mimeType,
-        durationMs,
-        ...(session.appName && { appName: session.appName }),
-        ...(audioPath && { audioPath }),
-      });
+      emit({ phase: "transcribing", durationMs, level: 0, detail: "Transcribing…" });
     }
+
+    if (!audioBase64) {
+      emit({ phase: "idle", durationMs: 0, level: 0, partialText: undefined, streaming: false });
+      return;
+    }
+    const result: StreamTranscriptResult = await useHelmStore.getState().callSystem("dictation.transcribe", {
+      entryId: session.id,
+      audioBase64,
+      mimeType: session.mimeType,
+      durationMs,
+      ...(session.appName && { appName: session.appName }),
+      ...(audioPath && { audioPath }),
+    });
 
     if (session.spooled && desktop) {
       void desktop.markSpool({ id: session.id, status: "completed", text: result.text, rawText: result.rawText }).catch(() => {});

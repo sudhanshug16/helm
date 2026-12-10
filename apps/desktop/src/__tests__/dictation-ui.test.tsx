@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/ui";
 import { buildDictationStreamUrl } from "../lib/browser";
 import { classifyDictationIssue, SARVAM_DASHBOARD_URL } from "../lib/dictation-issues";
-import { downsampleToPcm16 } from "../lib/dictation-recorder";
+import { downsampleToPcm16, STOP_TAIL_DRAIN_MS } from "../lib/dictation-recorder";
+import { formatAccelerator, keyboardEventToAccelerator } from "../lib/shortcut-recorder";
 import {
   computeHardwareSetup,
   rememberMicForCurrentSetup,
@@ -16,17 +17,17 @@ import {
 import { DictationSettings } from "../views/DictationSettings";
 
 describe("Helm Dictation UI & crash-safe Electron guards", () => {
-  test("DictationSettings renders Sarvam AI, streaming toggle, hotkey presets, inline key vault setup, and recovery section", () => {
+  test("DictationSettings renders Gemini Transcribe 1, arbitrary shortcut recorder, Smart Polish above Microphones, and no live-streaming toggle", () => {
     const html = renderToStaticMarkup(<DictationSettings />);
     expect(html).toContain("Voice Dictation (System-Wide)");
-    expect(html).toContain("Sarvam AI (saaras:v4 · live streaming)");
-    expect(html).toContain("OpenAI Transcribe (gpt-transcribe · live streaming)");
-    expect(html).toContain("Gemini 3.5 Transcribe (1-shot)");
-    expect(html).toContain("Live audio streaming");
-    expect(html).toContain("Option / Alt + Space");
-    expect(html).toContain("Smart polish (Wispr Flow style)");
+    expect(html).toContain("Gemini Transcribe 1 (gemini-transcribe-1)");
+    expect(html).toContain("gemini-transcribe-1");
+    expect(html).not.toContain("gemini-3.5-transcribe");
+    expect(html).not.toContain("Live audio streaming");
+    expect(html).toContain("data-shortcut-recorder");
+    expect(html).toContain("data-shortcut-capture");
     expect(html).toContain("Auto-paste at cursor");
-    expect(html).toContain("Restore previous clipboard after paste");
+    expect(html).toContain("Restore clipboard");
     expect(html).toContain("Personal Dictionary");
     expect(html).toContain("Voice Snippets");
     expect(html).toContain("Recent Dictations &amp; Recovery");
@@ -35,11 +36,28 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(html).toContain("Romanized Hinglish");
     expect(html).toContain("Microphones &amp; Desk Setups");
     expect(html).toContain("Raw 16kHz capture");
+    expect(html.indexOf("Smart Polish, Dictionary &amp; Snippets")).toBeLessThan(html.indexOf("Microphones &amp; Desk Setups"));
 
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain('callSystem("secrets.set"');
     expect(source).toContain('role="alert" data-dictation-error');
     expect(source).toContain("data-provider-key-input");
+    expect(STOP_TAIL_DRAIN_MS).toBeGreaterThanOrEqual(300);
+  });
+
+  test("arbitrary shortcut recorder converts any modifier+key or function key (including macOS Option+key symbols) cleanly", () => {
+    // macOS Option+D produces key "∂" with code "KeyD"
+    expect(keyboardEventToAccelerator({ key: "∂", code: "KeyD", altKey: true }, true)).toEqual({ ok: true, accelerator: "Alt+D" });
+    expect(keyboardEventToAccelerator({ key: "\u00a0", code: "Space", ctrlKey: true, altKey: true }, true)).toEqual({ ok: true, accelerator: "Control+Alt+Space" });
+    expect(keyboardEventToAccelerator({ key: "v", code: "KeyV", metaKey: true, shiftKey: true }, true)).toEqual({ ok: true, accelerator: "Shift+CommandOrControl+V" });
+    expect(keyboardEventToAccelerator({ key: "F5", code: "F5" }, true)).toEqual({ ok: true, accelerator: "F5" });
+    expect(keyboardEventToAccelerator({ key: "a", code: "KeyA" }, true)).toEqual({ ok: false, reason: "needs-modifier" });
+    expect(keyboardEventToAccelerator({ key: "Escape", code: "Escape" }, true)).toEqual({ ok: false, reason: "cancel" });
+    expect(keyboardEventToAccelerator({ key: "Meta", code: "MetaLeft", metaKey: true }, true)).toEqual({ ok: false, reason: "modifier-only" });
+
+    expect(formatAccelerator("Control+Alt+Space", true)).toBe("⌃ ⌥ Space");
+    expect(formatAccelerator("CommandOrControl+Shift+V", true)).toBe("⌘ ⇧ V");
+    expect(formatAccelerator("Alt+D", false)).toBe("Alt + D");
   });
 
   test("downsampleToPcm16 converts 48kHz Float32 mic samples to 16kHz signed 16-bit PCM and buildDictationStreamUrl preserves token", () => {

@@ -147,6 +147,7 @@ export function PermissionsSettings() {
     status: OsPermissionStatus | boolean;
     detail: string;
     canRequest: boolean;
+    requestLabel?: string;
   }> = [
     {
       key: "microphone",
@@ -184,9 +185,12 @@ export function PermissionsSettings() {
       key: "notifications",
       label: "Desktop Notifications",
       icon: Bell,
-      status: os?.notifications ?? "granted",
-      detail: "Alerts from Slack, Gmail, Calendar, and Helm agents.",
-      canRequest: false,
+      status: os?.notifications ?? "unknown",
+      detail: isMac && os?.notifications !== "granted"
+        ? "Not registered in macOS Notification Center (unsigned build) — Helm automatically delivers clickable top-right desktop banners for Slack & Web Apps."
+        : "Alerts from Slack, Gmail, Calendar, and Helm agents.",
+      canRequest: true,
+      requestLabel: "Test alert",
     },
   ];
 
@@ -255,7 +259,7 @@ export function PermissionsSettings() {
                         await refresh();
                       })}
                     >
-                      {row.status === "not-determined" ? "Request access" : "Fix in System Settings"}
+                      {row.requestLabel ?? (row.status === "not-determined" ? "Request access" : "Fix in System Settings")}
                     </button>
                   )}
                   {(isMac || os?.platform === "win32") && (

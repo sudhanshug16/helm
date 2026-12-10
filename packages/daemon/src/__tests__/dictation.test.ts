@@ -80,7 +80,7 @@ describe("Helm Dictation service", () => {
     }
   });
 
-  test("Gemini 3.5 Transcribe transcribes and polishes in a single call with x-goog-api-key header", async () => {
+  test("Gemini Transcribe 1 transcribes and polishes in a single call with x-goog-api-key header", async () => {
     const core = new HelmCore({ path: ":memory:" });
     try {
       let reqUrl = "";
@@ -102,7 +102,7 @@ describe("Helm Dictation service", () => {
       expect(res.provider).toBe("gemini");
       expect(res.polished).toBe(true);
       expect(res.text).toBe("Shipped the Helm dictation feature.");
-      expect(reqUrl).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent");
+      expect(reqUrl).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent");
       expect(reqKeyHeader).toBe("gem_test");
       expect(reqBody).toContain(SAMPLE_AUDIO);
     } finally {
@@ -249,7 +249,7 @@ describe("Helm Dictation service", () => {
       expect(restRes.text).toBe("deploy noscrubs now");
 
       // Test live Sarvam Realtime WS streaming (16kHz linear16 -> audio_input -> flush -> transcript.partial/final -> done)
-      svc.setConfig({ dictionary: ["NoScrubs", "helmd"] });
+      svc.setConfig({ dictionary: ["NoScrubs", "helmd"], streaming: true });
       let connectedUrl = "";
       let connectedHeaders: Record<string, string> = {};
       const clientFrames: Record<string, unknown>[] = [];
@@ -431,6 +431,7 @@ describe("Helm Dictation service", () => {
       expect(restRes.text).toBe("Ship the release.");
 
       // Test OpenAI Realtime live transcription session (`wss://api.openai.com/v1/realtime?intent=transcription`)
+      svc.setConfig({ streaming: true });
       let wsUrl = "";
       let authHeader = "";
       const clientFrames: Record<string, unknown>[] = [];
@@ -524,7 +525,7 @@ describe("Helm Dictation service", () => {
         env: { SARVAM_API_KEY: "sarvam_test_key" },
         fetch: mockFetch,
       });
-      sarvamSvc.setConfig({ provider: "sarvam", sarvamMode: "translit", dictionary: ["Vaani"], recognitionHints: true, polish: false });
+      sarvamSvc.setConfig({ provider: "sarvam", sarvamMode: "translit", dictionary: ["Vaani"], recognitionHints: true, polish: false, streaming: true });
       const target = sarvamSvc.getStreamingTarget();
       expect(target?.provider).toBe("sarvam");
       expect(target?.wsUrl).toContain("mode=translit");

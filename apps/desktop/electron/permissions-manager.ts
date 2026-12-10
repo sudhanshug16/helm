@@ -11,6 +11,9 @@
  *     on "Not now" dismissals so multi-stream calls (audio + video + enumerateDevices) never stack prompts.
  *  4. Keeps a diagnostic ring buffer of recent permission decisions showing BOTH OS status and Site rule.
  */
+import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   BrowserWindow,
   Notification,
@@ -63,6 +66,48 @@ const WIN_PRIVACY_URLS: Record<OsPermissionKey, string> = {
 export interface PermissionsManagerHooks {
   onChanged?: (snapshot: PermissionsSnapshot) => void;
   onOsBlocked?: (entry: PermissionActivityEntry) => void;
+  onSendTestNotification?: () => void;
+}
+
+const HELM_MAC_BUNDLE_ID = "dev.helm.desktop";
+
+/**
+ * Inspect macOS Notification Center preferences (`~/Library/Preferences/com.apple.ncprefs.plist`)
+ * so Helm reports the real registration / authorization state instead of blindly assuming
+ * `Notification.isSupported() === true` means macOS granted permission.
+ */
+export function parseMacNotificationCenterStatus(ncprefsJson: string, bundleId = HELM_MAC_BUNDLE_ID): OsPermissionStatus {
+  try {
+    const parsed = JSON.parse(ncprefsJson) as { apps?: Array<Record<string, unknown>> };
+    const apps = Array.isArray(parsed?.apps) ? parsed.apps : [];
+    const target = bundleId.toLowerCase();
+    const entry = apps.find((item) => typeof item?.["bundle-id"] === "string" && item["bundle-id"].toLowerCase() === target);
+    if (!entry) return "not-determined";
+    if (entry.auth === 1) return "denied";
+    const flags = typeof entry.flags === "number" ? entry.flags : undefined;
+    // Bit 12 (0x1000) is set when the user explicitly toggles notifications Off for an app in System Settings.
+    if (flags !== undefined && (flags === 0 || ((flags & 0x1000) !== 0 && (flags & (1 << 25)) === 0))) {
+      return "denied";
+    }
+    return "granted";
+  } catch {
+    return "unknown";
+  }
+}
+
+function readMacNotificationStatus(): OsPermissionStatus {
+  if (!Notification.isSupported()) return "unsupported";
+  try {
+    const plistPath = join(homedir(), "Library", "Preferences", "com.apple.ncprefs.plist");
+    const json = execFileSync("plutil", ["-convert", "json", "-o", "-", plistPath], {
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseMacNotificationCenterStatus(json);
+  } catch {
+    return "not-determined";
+  }
 }
 
 export class PermissionsManager {
@@ -71,6 +116,8 @@ export class PermissionsManager {
   private readonly inflightOsAsks = new Map<string, Promise<boolean>>();
   private readonly dismissCooldown = new Map<string, number>();
   private readonly lastOsToast = new Map<string, number>();
+  private nativeNotificationFailed = false;
+  private nativeNotificationError?: string;
 
   constructor(
     userDataDir: string,
@@ -82,10 +129,28 @@ export class PermissionsManager {
 
   /* ------------------------------- OS layer ------------------------------- */
 
+  reportNativeNotificationResult(ok: boolean, error?: string): void {
+    const changed = this.nativeNotificationFailed !== !ok || this.nativeNotificationError !== error;
+    this.nativeNotificationFailed = !ok;
+    this.nativeNotificationError = ok ? undefined : error;
+    if (!ok && changed) {
+      this.record(
+        "https://helm.local",
+        "notifications",
+        "notifications",
+        "denied",
+        "allow",
+        "blocked_by_os",
+        `macOS Notification Center rejected native notification (${error || "unsigned app"}) — using Helm desktop banners instead`,
+      );
+    } else if (changed) {
+      this.hooks.onChanged?.(this.snapshot());
+    }
+  }
+
   getOsPermissions(): OsPermissionsSnapshot {
     const checkedAt = new Date().toISOString();
     const platform = process.platform;
-    const notifications = Notification.isSupported() ? "granted" : "unsupported";
     if (platform === "darwin") {
       const readMedia = (kind: "microphone" | "camera" | "screen"): OsPermissionStatus => {
         try {
@@ -100,6 +165,9 @@ export class PermissionsManager {
       } catch {
         accessibility = "unsupported";
       }
+      const notifications: OsPermissionStatus = this.nativeNotificationFailed
+        ? "denied"
+        : readMacNotificationStatus();
       return {
         platform,
         microphone: readMedia("microphone"),
@@ -110,6 +178,7 @@ export class PermissionsManager {
         checkedAt,
       };
     }
+    const notifications = Notification.isSupported() ? "granted" : "unsupported";
     return {
       platform,
       microphone: "granted",
@@ -148,8 +217,15 @@ export class PermissionsManager {
         }
         await this.openOsPermissionSettings("accessibility");
       } else if (kind === "notifications") {
-        await this.openOsPermissionSettings("notifications");
+        // Trigger a real test notification (which registers with macOS if signed, or falls back to Helm's floating banner).
+        if (this.hooks.onSendTestNotification) {
+          this.hooks.onSendTestNotification();
+        } else {
+          await this.openOsPermissionSettings("notifications");
+        }
       }
+    } else if (kind === "notifications" && this.hooks.onSendTestNotification) {
+      this.hooks.onSendTestNotification();
     } else {
       await this.openOsPermissionSettings(kind);
     }

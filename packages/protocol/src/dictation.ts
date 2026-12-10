@@ -54,8 +54,8 @@ export const DictationConfig = z.object({
   geminiMode: GeminiTranscribeMode.default("SMART"),
   /** Feed Personal Dictionary terms as ASR vocabulary / keyterm hints (Gemini Transcribe & Sarvam v4). */
   recognitionHints: z.boolean().default(true),
-  /** Stream live audio while speaking on providers that support real-time WebSocket STT (e.g. Sarvam AI). */
-  streaming: z.boolean().default(true),
+  /** Stream live audio while speaking on providers that support real-time WebSocket STT (deprecated in UI; defaults off for higher accuracy). */
+  streaming: z.boolean().default(false),
   /** Capture raw 16kHz mono audio without browser AGC/noise suppression (Vaani default — avoids Hinglish regressions). */
   rawCapture: z.boolean().default(true),
   /** Clean filler words, resolve self-corrections, and format punctuation/casing. */

@@ -138,7 +138,6 @@ jobs:
           cat <<'EOF' >> android/gradle.properties
           org.gradle.caching=true
           org.gradle.parallel=true
-          org.gradle.configureondemand=true
           EOF
 
       - uses: gradle/actions/setup-gradle@v6

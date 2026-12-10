@@ -36,6 +36,7 @@ import {
 import { BrowserStorage } from "./browser-storage";
 import { EVENTS } from "./channels";
 import { ExtensionManager } from "./extension-manager";
+import { NotificationBannerManager } from "./notification-banners";
 import { PermissionsManager } from "./permissions-manager";
 import { TrayManager } from "./tray-manager";
 
@@ -116,6 +117,7 @@ export class BrowserManager {
   private readonly storage: BrowserStorage;
   private readonly extensions: ExtensionManager;
   private readonly tray: TrayManager;
+  private readonly banners = new NotificationBannerManager();
   readonly bridge: PodBridge;
 
   private readonly onWinBlur = () => {
@@ -894,6 +896,7 @@ export class BrowserManager {
     clearTimeout(this.metaTimer);
     clearTimeout(this.sessionTimer);
     clearTimeout(this.restoreFocusTimer);
+    this.banners.dispose();
     // Persist the current Browser tabs synchronously before tearing them down.
     const browserTabs = [...this.tabs.values()]
       .filter((t) => !t.info.appId)
@@ -1193,6 +1196,74 @@ export class BrowserManager {
     }
   }
 
+  /** Show a desktop notification via Electron native Notification, falling back seamlessly to Helm's floating top-right banner if macOS Notification Center rejects/drops it (e.g. unsigned builds). */
+  showDesktopNotification(opts: { title: string; subtitle?: string; body?: string; silent?: boolean; onClick?: () => void }): void {
+    if (this.disposed) return;
+    let settled = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const showFallback = () => {
+      if (settled || this.disposed) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      this.banners.show(opts);
+    };
+
+    if (!Notification.isSupported()) {
+      showFallback();
+      return;
+    }
+
+    const macNotGranted = process.platform === "darwin" && this.opts.permissions?.getOsPermissions().notifications !== "granted";
+    try {
+      const osNotif = new Notification({
+        title: opts.title,
+        ...(opts.subtitle ? { subtitle: opts.subtitle } : {}),
+        body: opts.body ?? "",
+        silent: !!opts.silent,
+      });
+      osNotif.on("show", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        this.opts.permissions?.reportNativeNotificationResult(true);
+      });
+      osNotif.on("failed", (_event, error) => {
+        this.opts.permissions?.reportNativeNotificationResult(false, error);
+        showFallback();
+      });
+      if (opts.onClick) {
+        osNotif.on("click", () => {
+          try { opts.onClick?.(); } catch { /* ignore */ }
+        });
+      }
+      if (macNotGranted) {
+        // Unsigned macOS Electron 42+ builds often fail or silently drop UNUserNotificationCenter alerts.
+        fallbackTimer = setTimeout(showFallback, 250);
+      }
+      osNotif.show();
+    } catch (error) {
+      this.opts.permissions?.reportNativeNotificationResult(false, error instanceof Error ? error.message : String(error));
+      showFallback();
+    }
+  }
+
+  /** Send a one-click test notification (used by Settings → Permissions). */
+  sendTestNotification(): void {
+    this.showDesktopNotification({
+      title: "Helm Notifications Active",
+      subtitle: "Test alert",
+      body: "Alerts from Slack, Gmail, and Helm agents will appear here. Click to focus Helm.",
+      onClick: () => {
+        if (!this.win.isDestroyed()) {
+          electronApp.focus({ steal: true });
+          if (this.win.isMinimized()) this.win.restore();
+          this.win.show();
+          this.win.focus();
+        }
+      },
+    });
+  }
+
   /** Parse and resurface a Web Notification captured from an embedded tab (e.g. Slack). */
   handleTabNotification(sender: WebContents, raw: RawWebNotification): void {
     const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
@@ -1218,38 +1289,36 @@ export class BrowserManager {
         }
       }
     }
-    if (!Notification.isSupported()) return;
-    const osNotif = new Notification({
+    this.showDesktopNotification({
       title: parsed.title,
-      ...(parsed.subtitle ? { subtitle: parsed.subtitle } : {}),
+      subtitle: parsed.subtitle,
       body: parsed.body,
       silent: !!raw.silent,
-    });
-    osNotif.on("click", () => {
-      if (!this.win.isDestroyed()) {
-        electronApp.focus({ steal: true });
-        if (this.win.isMinimized()) this.win.restore();
-        this.win.show();
-        this.win.focus();
-      }
-      if (this.tabs.has(tab.info.tabId)) {
-        this.activate(tab.info.tabId);
-        if (tab.info.appId) this.emitAppRoute(tab.info.appId, tab.info.tabId);
-        if (!sender.isDestroyed()) sender.send(EVENTS.tabNotificationClick, parsed.id);
-        if (parsed.deepLink && tab.info.url !== parsed.deepLink) {
-          // Give the page's own SPA onclick handler a brief beat before falling back to deep-link navigation.
-          const beforeUrl = tab.info.url;
-          setTimeout(() => {
-            if (this.tabs.has(tab.info.tabId) && tab.info.url === beforeUrl && parsed.deepLink) {
-              void this.navigateTab({ tabId: tab.info.tabId, url: parsed.deepLink }).catch(() => {});
-            }
-          }, 350);
+      onClick: () => {
+        if (!this.win.isDestroyed()) {
+          electronApp.focus({ steal: true });
+          if (this.win.isMinimized()) this.win.restore();
+          this.win.show();
+          this.win.focus();
         }
-      } else if (parsed.deepLink) {
-        this.routeUrl(parsed.deepLink, { background: false });
-      }
+        if (this.tabs.has(tab.info.tabId)) {
+          this.activate(tab.info.tabId);
+          if (tab.info.appId) this.emitAppRoute(tab.info.appId, tab.info.tabId);
+          if (!sender.isDestroyed()) sender.send(EVENTS.tabNotificationClick, parsed.id);
+          if (parsed.deepLink && tab.info.url !== parsed.deepLink) {
+            // Give the page's own SPA onclick handler a brief beat before falling back to deep-link navigation.
+            const beforeUrl = tab.info.url;
+            setTimeout(() => {
+              if (this.tabs.has(tab.info.tabId) && tab.info.url === beforeUrl && parsed.deepLink) {
+                void this.navigateTab({ tabId: tab.info.tabId, url: parsed.deepLink }).catch(() => {});
+              }
+            }, 350);
+          }
+        } else if (parsed.deepLink) {
+          this.routeUrl(parsed.deepLink, { background: false });
+        }
+      },
     });
-    osNotif.show();
   }
 
   private handleWindowOpen(details: Electron.HandlerDetails, sourceTab?: Tab): Electron.WindowOpenHandlerResponse {

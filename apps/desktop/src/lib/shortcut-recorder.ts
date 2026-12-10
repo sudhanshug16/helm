@@ -1,0 +1,186 @@
+/**
+ * Arbitrary global-shortcut recorder helpers for Electron `globalShortcut.register`.
+ *
+ * Uses `event.code` first so macOS Option+Key combinations (where `event.key` turns into
+ * dead keys or Unicode symbols like `∂`, `√`, or `\u00a0`) still map cleanly to valid
+ * Electron accelerators (`Alt+D`, `Alt+V`, `Alt+Space`, `Control+Alt+Space`, `F5`, etc.).
+ */
+
+export interface KeyEventLike {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}
+
+const MODIFIER_KEYS = new Set([
+  "Meta",
+  "Control",
+  "Alt",
+  "Shift",
+  "AltGraph",
+  "CapsLock",
+  "NumLock",
+  "ScrollLock",
+  "Fn",
+  "FnLock",
+  "Super",
+  "Hyper",
+  "OS",
+  "Dead",
+  "Process",
+  "Unidentified",
+]);
+
+const CODE_TO_ACCEL_KEY: Record<string, string> = {
+  Space: "Space",
+  Tab: "Tab",
+  Enter: "Return",
+  NumpadEnter: "Return",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  NumpadAdd: "numadd",
+  NumpadSubtract: "numsub",
+  NumpadMultiply: "nummult",
+  NumpadDivide: "numdiv",
+  NumpadDecimal: "numdec",
+};
+
+const KEY_FALLBACK_MAP: Record<string, string> = {
+  " ": "Space",
+  "\u00a0": "Space",
+  Spacebar: "Space",
+  Enter: "Return",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+};
+
+function resolveMainKey(event: KeyEventLike): { key: string; isFunctionKey: boolean } | null {
+  const code = event.code ?? "";
+  if (/^Key[A-Z]$/.test(code)) {
+    return { key: code.slice(3), isFunctionKey: false };
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return { key: code.slice(5), isFunctionKey: false };
+  }
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    return { key: code, isFunctionKey: true };
+  }
+  if (/^Numpad[0-9]$/.test(code)) {
+    return { key: `num${code.slice(6)}`, isFunctionKey: false };
+  }
+  if (CODE_TO_ACCEL_KEY[code]) {
+    return { key: CODE_TO_ACCEL_KEY[code]!, isFunctionKey: false };
+  }
+
+  const rawKey = event.key;
+  if (!rawKey || MODIFIER_KEYS.has(rawKey)) return null;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(rawKey)) {
+    return { key: rawKey.toUpperCase(), isFunctionKey: true };
+  }
+  if (KEY_FALLBACK_MAP[rawKey]) {
+    return { key: KEY_FALLBACK_MAP[rawKey]!, isFunctionKey: false };
+  }
+  if (rawKey.length === 1 && /^[a-z0-9\-=[\]\\;',./`]$/i.test(rawKey)) {
+    return { key: rawKey.toUpperCase(), isFunctionKey: false };
+  }
+  return null;
+}
+
+export type ShortcutCaptureResult =
+  | { ok: true; accelerator: string }
+  | { ok: false; reason: "modifier-only" | "cancel" | "needs-modifier" | "unsupported" };
+
+/**
+ * Convert an arbitrary DOM `KeyboardEvent` into an Electron `globalShortcut` accelerator.
+ * - Accepts any combination of Cmd / Ctrl / Option / Shift + any main key.
+ * - Accepts standalone Function keys (`F1`–`F24`).
+ * - Rejects bare printable keys or Shift+letter so normal typing is never hijacked globally.
+ */
+export function keyboardEventToAccelerator(event: KeyEventLike, isMac = false): ShortcutCaptureResult {
+  if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    return { ok: false, reason: "cancel" };
+  }
+  if (MODIFIER_KEYS.has(event.key)) {
+    return { ok: false, reason: "modifier-only" };
+  }
+
+  const resolved = resolveMainKey(event);
+  if (!resolved) {
+    return { ok: false, reason: "unsupported" };
+  }
+
+  const mods: string[] = [];
+  if (isMac) {
+    if (event.ctrlKey) mods.push("Control");
+    if (event.altKey) mods.push("Alt");
+    if (event.shiftKey) mods.push("Shift");
+    if (event.metaKey) mods.push("CommandOrControl");
+  } else {
+    if (event.ctrlKey) mods.push("CommandOrControl");
+    if (event.altKey) mods.push("Alt");
+    if (event.shiftKey) mods.push("Shift");
+    if (event.metaKey) mods.push("Super");
+  }
+
+  const hasNonShiftMod = Boolean(event.metaKey || event.ctrlKey || event.altKey);
+  if (!resolved.isFunctionKey && !hasNonShiftMod) {
+    return { ok: false, reason: "needs-modifier" };
+  }
+
+  return { ok: true, accelerator: [...mods, resolved.key].join("+") };
+}
+
+/** Format an Electron accelerator cleanly for display (e.g. `⌥ Space` on macOS, `Alt + Space` elsewhere). */
+export function formatAccelerator(accelerator: string, isMac = false): string {
+  const parts = accelerator.split("+").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return "Not set";
+  const mapped = parts.map((part) => {
+    const lower = part.toLowerCase();
+    if (lower === "commandorcontrol" || lower === "cmdorctrl") return isMac ? "⌘" : "Ctrl";
+    if (lower === "command" || lower === "cmd") return "⌘";
+    if (lower === "control" || lower === "ctrl") return isMac ? "⌃" : "Ctrl";
+    if (lower === "alt" || lower === "option") return isMac ? "⌥" : "Alt";
+    if (lower === "shift") return isMac ? "⇧" : "Shift";
+    if (lower === "super" || lower === "meta") return isMac ? "⌘" : "Win";
+    if (lower === "return") return "↵";
+    if (lower === "backspace") return "⌫";
+    if (lower === "up") return "↑";
+    if (lower === "down") return "↓";
+    if (lower === "left") return "←";
+    if (lower === "right") return "→";
+    return part.length === 1 ? part.toUpperCase() : part;
+  });
+  return isMac ? mapped.join(" ") : mapped.join(" + ");
+}

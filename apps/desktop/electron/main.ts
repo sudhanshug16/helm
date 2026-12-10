@@ -362,6 +362,9 @@ if (!app.requestSingleInstanceLock()) {
           mainWindow.webContents.send(EVENTS.permissionsOsBlocked, entry);
         }
       },
+      onSendTestNotification: () => {
+        browserManager?.sendTestNotification();
+      },
     });
     // Allow Helm's own shell frame to access mic/camera/screen for Dictation & Clips (subject to OS permissions).
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {

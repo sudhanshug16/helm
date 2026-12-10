@@ -41,7 +41,7 @@ const DEFAULT_STT_MODEL: Record<"sarvam" | "groq" | "openai" | "gemini" | "local
   sarvam: "saaras:v4",
   groq: "whisper-large-v3-turbo",
   openai: "gpt-transcribe",
-  gemini: "gemini-3.5-transcribe",
+  gemini: "gemini-transcribe-1",
   "local-http": "whisper-1",
 };
 
@@ -344,7 +344,7 @@ export class DictationService {
         supportsStreaming: false,
         detail: geminiKey
           ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini} · ${config.geminiMode})`
-          : "Google Gemini Transcribe 1 (gemini-3.5-transcribe · 93 languages · custom vocab · up to 8h)",
+          : "Google Gemini Transcribe 1 (gemini-transcribe-1 · 93 languages · custom vocab · up to 8h)",
       },
       {
         id: "local-http",
@@ -393,27 +393,36 @@ export class DictationService {
     };
   }
 
+  private resolvePolishCandidates(
+    config: DictationConfig,
+    sttProvider: DictationEngine | undefined,
+    keys: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined>,
+  ): Array<{ provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string }> {
+    if (!config.polish) return [];
+    if (config.polishProvider !== "auto") {
+      const k = keys[config.polishProvider];
+      if (!k) return [];
+      return [{ provider: config.polishProvider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[config.polishProvider], apiKey: k.value }];
+    }
+    const order: Exclude<DictationPolishProvider, "auto">[] = [];
+    if (sttProvider === "groq" || sttProvider === "openai" || sttProvider === "gemini") order.push(sttProvider);
+    for (const fallback of ["gemini", "groq", "openai", "anthropic"] as const) {
+      if (!order.includes(fallback)) order.push(fallback);
+    }
+    const out: Array<{ provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string }> = [];
+    for (const provider of order) {
+      const k = keys[provider];
+      if (k) out.push({ provider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[provider], apiKey: k.value });
+    }
+    return out;
+  }
+
   private resolvePolishEngine(
     config: DictationConfig,
     sttProvider: DictationEngine | undefined,
     keys: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined>,
   ): { provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string } | undefined {
-    if (!config.polish) return undefined;
-    if (config.polishProvider !== "auto") {
-      const k = keys[config.polishProvider];
-      if (!k) return undefined;
-      return { provider: config.polishProvider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[config.polishProvider], apiKey: k.value };
-    }
-    const order: Exclude<DictationPolishProvider, "auto">[] = [];
-    if (sttProvider === "groq" || sttProvider === "openai" || sttProvider === "gemini") order.push(sttProvider);
-    for (const fallback of ["groq", "openai", "gemini", "anthropic"] as const) {
-      if (!order.includes(fallback)) order.push(fallback);
-    }
-    for (const provider of order) {
-      const k = keys[provider];
-      if (k) return { provider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[provider], apiKey: k.value };
-    }
-    return undefined;
+    return this.resolvePolishCandidates(config, sttProvider, keys)[0];
   }
 
   /** Re-transcribe a saved or failed dictation from its spooled audio file on disk. */
@@ -527,16 +536,21 @@ export class DictationService {
             gemini: this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
             anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
           };
-          const polishEngine = this.resolvePolishEngine(config, engine, keys);
-          if (polishEngine) {
+          const candidates = this.resolvePolishCandidates(config, engine, keys);
+          for (const polishEngine of candidates) {
             try {
               const cleaned = await this.polishText(withSnippets, config, polishEngine, input.appName);
               if (cleaned) {
                 finalText = applyDictationSnippets(cleaned, config.snippets);
                 polished = true;
+                break;
               }
             } catch (error) {
-              this.deps.logger?.warn("dictation polish failed; returning raw transcript", { error: error instanceof Error ? error.message : String(error) });
+              this.deps.logger?.warn("dictation polish failed; trying fallback or raw transcript", {
+                provider: polishEngine.provider,
+                model: polishEngine.model,
+                error: error instanceof Error ? error.message : String(error),
+              });
             }
           }
         }
@@ -654,16 +668,19 @@ export class DictationService {
         gemini: this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
         anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
       };
-      const polishEngine = this.resolvePolishEngine(config, input.provider, keys);
-      if (polishEngine) {
+      const candidates = this.resolvePolishCandidates(config, input.provider, keys);
+      for (const polishEngine of candidates) {
         try {
           const cleaned = await this.polishText(withSnippets, config, polishEngine, input.appName);
           if (cleaned) {
             finalText = applyDictationSnippets(cleaned, config.snippets);
             polished = true;
+            break;
           }
         } catch (error) {
-          this.deps.logger?.warn("dictation polish failed on streamed transcript; returning raw", {
+          this.deps.logger?.warn("dictation polish failed on streamed transcript; trying fallback or raw", {
+            provider: polishEngine.provider,
+            model: polishEngine.model,
             error: error instanceof Error ? error.message : String(error),
           });
         }
@@ -1077,12 +1094,13 @@ export class DictationService {
       const base = engine.provider === "groq"
         ? "https://api.groq.com/openai/v1"
         : (config.polishBaseUrl?.replace(/\/+$/, "") || "https://api.openai.com/v1");
+      const skipTemperature = engine.provider === "openai" && /^(gpt-[56]|o[134]\b)/i.test(engine.model);
       const res = await this.fetchImpl(`${base}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", Authorization: `Bearer ${engine.apiKey}` },
         body: JSON.stringify({
           model: engine.model,
-          temperature: 0.1,
+          ...(skipTemperature ? {} : { temperature: 0.1 }),
           messages: [
             { role: "system", content: system },
             { role: "user", content: userPayload },

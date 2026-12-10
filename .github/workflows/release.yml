@@ -489,7 +489,6 @@ jobs:
           cat <<'EOF' >> android/gradle.properties
           org.gradle.caching=true
           org.gradle.parallel=true
-          org.gradle.configureondemand=true
           org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g
           EOF
           ndk_version="$(sed -n 's/.*ndkVersion.*"\([0-9][0-9.]*\)".*/\1/p' android/build.gradle | head -n1)"
