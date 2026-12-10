@@ -40,6 +40,12 @@ mac:
   entitlements: assets/entitlements.mac.plist
   entitlementsInherit: assets/entitlements.mac.plist
   notarize: false
+  # @electron/osx-sign checks `isBinaryFile()` rather than Mach-O headers, which would otherwise
+  # invoke `codesign --timestamp` sequentially on hundreds of static assets (e.g. uBlock Origin's
+  # 270+ PNGs/WOFF2s/WASMs). They are still integrity-sealed by Helm.app's CodeResources.
+  signIgnore:
+    - /Contents/Resources/extensions/
+    - "\\.(png|ico|icns|jpg|jpeg|gif|webp|woff2?|ttf|otf|wasm|pak|dat|bin|asar)$"
   extendInfo:
     NSMicrophoneUsageDescription: Web apps in Helm's browser can ask to use your microphone.
     NSCameraUsageDescription: Web apps in Helm's browser can ask to use your camera.
@@ -47,6 +53,10 @@ mac:
     NSUserNotificationAlertStyle: alert
 dmg:
   artifactName: Helm_${version}_aarch64.${ext}
+  # Apple LZFSE (native on all Apple Silicon Macs) compresses much faster than zlib-9 UDZO,
+  # and we don't ship electron-updater .blockmap files.
+  format: ULFO
+  writeUpdateInfo: false
 
 linux:
   category: Utility
