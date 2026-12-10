@@ -1,0 +1,48 @@
+import { mock } from "bun:test";
+
+export interface MockNativeImage {
+  isEmpty(): boolean;
+  getSize(): { width: number; height: number };
+  resize(o: { width?: number; height?: number }): MockNativeImage;
+  toDataURL(): string;
+}
+
+const makeImg = (w: number, h: number): MockNativeImage => ({
+  isEmpty: () => w === 0,
+  getSize: () => ({ width: w, height: h }),
+  resize: (o) => makeImg(o.width ?? Math.round((w * (o.height ?? h)) / h), o.height ?? Math.round((h * (o.width ?? w)) / w)),
+  toDataURL: () => `data:image/png;base64,${w}x${h}`,
+});
+
+export const mockGlobalShortcuts = new Map<string, () => void>();
+
+let installed = false;
+
+/**
+ * Install a single shared `"electron"` mock for Bun tests (Bun's `mock.module` is process-global,
+ * so separate test files must not clobber each other's named exports).
+ */
+export function installMockElectron(): void {
+  if (installed) return;
+  installed = true;
+  mock.module("electron", () => ({
+    BrowserWindow: class {},
+    clipboard: { readText: () => "", writeText: () => {} },
+    globalShortcut: {
+      register: (accel: string, cb: () => void) => {
+        if (mockGlobalShortcuts.has(accel)) return false;
+        mockGlobalShortcuts.set(accel, cb);
+        return true;
+      },
+      unregister: (accel: string) => { mockGlobalShortcuts.delete(accel); },
+    },
+    screen: {},
+    shell: {},
+    systemPreferences: {},
+    nativeImage: {
+      createFromBuffer: (buf: Buffer) => (buf[0] === 0x89 ? makeImg(32, 32) : makeImg(0, 0)),
+      createFromBitmap: (_b: Buffer, o: { width: number; height: number }) => makeImg(o.width, o.height),
+      createFromDataURL: () => makeImg(128, 128),
+    },
+  }));
+}

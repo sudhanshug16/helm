@@ -1,4 +1,5 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { installMockElectron } from "./mock-electron";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -273,20 +274,7 @@ describe("desktop notification delivery", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("AppIconCache", () => {
-  type Img = { isEmpty(): boolean; getSize(): { width: number; height: number }; resize(o: { width?: number; height?: number }): Img; toDataURL(): string };
-  const makeImg = (w: number, h: number): Img => ({
-    isEmpty: () => w === 0,
-    getSize: () => ({ width: w, height: h }),
-    resize: (o) => makeImg(o.width ?? Math.round((w * (o.height ?? h)) / h), o.height ?? Math.round((h * (o.width ?? w)) / w)),
-    toDataURL: () => `data:image/png;base64,${w}x${h}`,
-  });
-  mock.module("electron", () => ({
-    nativeImage: {
-      createFromBuffer: (buf: Buffer) => (buf[0] === 0x89 ? makeImg(32, 32) : makeImg(0, 0)),
-      createFromBitmap: (_b: Buffer, o: { width: number; height: number }) => makeImg(o.width, o.height),
-      createFromDataURL: () => makeImg(128, 128),
-    },
-  }));
+  installMockElectron();
   const pngBytes = Buffer.from(PNG_1PX, "base64");
   const response = (body: Buffer | string, ok = true, type = "image/png") =>
     new Response(ok ? (typeof body === "string" ? body : new Blob([new Uint8Array(body)])) : null, { status: ok ? 200 : 404, headers: { "content-type": type } });

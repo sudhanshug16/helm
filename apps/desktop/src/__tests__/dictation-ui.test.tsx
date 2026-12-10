@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { installMockElectron, mockGlobalShortcuts } from "./mock-electron";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -353,19 +354,8 @@ describe("Talk to Agent shortcuts", () => {
 });
 
 describe("DictationManager dual hotkeys (electron mocked)", () => {
-  const bound = new Map<string, () => void>();
-  mock.module("electron", () => ({
-    BrowserWindow: class {},
-    clipboard: { readText: () => "", writeText: () => {} },
-    globalShortcut: {
-      register: (accel: string, cb: () => void) => { if (bound.has(accel)) return false; bound.set(accel, cb); return true; },
-      unregister: (accel: string) => { bound.delete(accel); },
-    },
-    screen: {},
-    shell: {},
-    systemPreferences: {},
-    nativeImage: { createFromBuffer: () => ({}), createFromBitmap: () => ({}), createFromDataURL: () => ({}) },
-  }));
+  installMockElectron();
+  const bound = mockGlobalShortcuts;
 
   const fakeWindow = () => {
     const sent: Array<{ channel: string; payload: Record<string, unknown> }> = [];
