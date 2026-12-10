@@ -77,12 +77,13 @@ export function redactSecrets(text: string): string {
 }
 
 /**
- * Glob over dotted topics: `*` matches exactly one segment (or part of one, e.g. `pull_*`),
- * `**` matches zero or more segments, anything else must match exactly.
+ * Glob over dotted/slash-delimited topics (`/` and `.` are equivalent so URL-style
+ * `noscrubs/scrubber.deactivated` matches `noscrubs.scrubber.deactivated`):
+ * `*` matches one segment (or part of one, e.g. `pull_*`), `**` matches zero or more segments.
  */
 export function topicMatches(pattern: string, topic: string): boolean {
-  const p = pattern.trim().split(".");
-  const t = topic.trim().split(".");
+  const p = pattern.trim().replaceAll("/", ".").replace(/^\.+|\.+$/g, "").split(".").filter(Boolean);
+  const t = topic.trim().replaceAll("/", ".").replace(/^\.+|\.+$/g, "").split(".").filter(Boolean);
   const seg = (pat: string, s: string) => {
     if (pat === "*") return s.length > 0;
     if (!pat.includes("*")) return pat === s;
@@ -540,22 +541,24 @@ export class HubClient {
     return !allowed || allowed.length === 0 || allowed.includes(provider);
   }
 
-  /** Route an LLM provider through `${url}/proxy/llm/<provider>` when the hub LLM proxy is on. */
+  /** Route an LLM provider through `${url}/proxy/llm/<provider>` (with version prefix expected by each adapter). */
   getLlmProxyOverride(provider: HubLlmProvider | string): HubProxyOverride | undefined {
     const config = this.getConfig();
     if (!config.proxyLlm) return undefined;
     const base = this.active(config);
     if (!base || !this.providerAllowed(provider)) return undefined;
-    return { baseUrl: `${base.url}/proxy/llm/${provider}`, apiKey: base.apiKey };
+    const suffix = provider === "openai" || provider === "openrouter" ? "/v1" : provider === "gemini" ? "/v1beta" : "";
+    return { baseUrl: `${base.url}/proxy/llm/${provider}${suffix}`, apiKey: base.apiKey };
   }
 
-  /** Route dictation through `${url}/proxy/dictation/<provider>` when the hub dictation proxy is on. */
+  /** Route dictation through `${url}/proxy/dictation/<provider>` (with version prefix expected by each adapter). */
   getDictationProxyOverride(provider: HubDictationProvider): HubProxyOverride | undefined {
     const config = this.getConfig();
     if (!config.proxyDictation) return undefined;
     const base = this.active(config);
     if (!base) return undefined;
-    return { baseUrl: `${base.url}/proxy/dictation/${provider}`, apiKey: base.apiKey };
+    const suffix = provider === "groq" || provider === "openai" ? "/v1" : "";
+    return { baseUrl: `${base.url}/proxy/dictation/${provider}${suffix}`, apiKey: base.apiKey };
   }
 
   /** Universal webhook URL template (`<webhookBaseUrl>/<topic>`), when connected. */

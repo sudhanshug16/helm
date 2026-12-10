@@ -528,10 +528,14 @@ describe("HubClient", () => {
     expect(client.getLlmProxyOverride("anthropic")).toBeUndefined();
     await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, proxyLlm: true });
     expect(client.getLlmProxyOverride("anthropic")).toEqual({ baseUrl: "https://hub.test/proxy/llm/anthropic", apiKey: "hk_test_key_123" });
+    expect(client.getLlmProxyOverride("openai")).toEqual({ baseUrl: "https://hub.test/proxy/llm/openai/v1", apiKey: "hk_test_key_123" });
     expect(client.getLlmProxyOverride("gemini")).toBeUndefined(); // not in allowedProviders
     expect(client.getDictationProxyOverride("sarvam")).toBeUndefined();
     await client.configure({ proxyDictation: true });
     expect(client.getDictationProxyOverride("sarvam")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/sarvam", apiKey: "hk_test_key_123" });
+    expect(client.getDictationProxyOverride("groq")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/groq/v1", apiKey: "hk_test_key_123" });
+    expect(topicMatches("noscrubs/scrubber.deactivated", "noscrubs.scrubber.deactivated")).toBe(true);
+    expect(topicMatches("noscrubs/*", "noscrubs.scrubber")).toBe(true);
     await client.configure({ enabled: false });
     expect(client.getLlmProxyOverride("anthropic")).toBeUndefined();
   });
