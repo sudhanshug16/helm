@@ -6,13 +6,14 @@
  * - Supports loading user-selected unpacked Chrome extensions (MV2/MV3) with enable/disable/options/remove.
  * - Powered by `electron-chrome-extensions` with our Electron 45+ preload patch (`chrome-extension-api.preload.cjs`).
  */
-import { Menu, dialog, type BrowserWindow, type MenuItem, type Session, type WebContents } from "electron";
+import { Menu, app as electronApp, dialog, type BrowserWindow, type MenuItem, type Session, type WebContents } from "electron";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { ElectronChromeExtensions } from "electron-chrome-extensions";
 import type { BrowserExtensionInfo } from "../src/lib/browser-features";
 import type { BrowserStorage } from "./browser-storage";
 import { findBundledExtensionDir, readManifestInfo, UBLOCK_BUNDLED_KEY } from "./extension-manifest";
+import { purgePoisonedExtensionStorage } from "./extension-storage-rescue";
 
 export { UBLOCK_BUNDLED_KEY, findBundledExtensionDir, readManifestInfo };
 
@@ -141,6 +142,10 @@ export class ExtensionManager {
   /** Load bundled uBlock Origin + any persisted unpacked extensions. Safe to call once after BrowserManager init. */
   async initialize(): Promise<void> {
     if (this.disposed) return;
+    // 0. Rescue profiles poisoned by the old `storage.managed -> storage.local` alias (multi-GB self-nesting
+    //    `cachedManagedStorage` in uBlock Origin's LevelDB). Must run BEFORE any `loadExtension()`, otherwise
+    //    uBO's `storage.local.get(null)` pulls the whole bomb into RAM and hangs/OOM-crashes the main process.
+    this.purgePoisonedStorage();
     const reg = this.storage.getExtensionRegistry();
 
     // 1. Pre-installed uBlock Origin (enabled by default unless explicitly toggled off).
@@ -180,6 +185,17 @@ export class ExtensionManager {
     }
 
     this.scheduleEmit();
+  }
+
+  private purgePoisonedStorage(): void {
+    try {
+      const storagePath = (this.ses as Session & { storagePath?: string | null }).storagePath;
+      const partition = storagePath ? basename(storagePath) : undefined;
+      const purged = purgePoisonedExtensionStorage(electronApp.getPath("userData"), { partition });
+      for (const p of purged) {
+        console.warn(`[extensions] purged poisoned extension storage (${p.reason}, ${p.bytes} bytes): ${p.dir}`);
+      }
+    } catch { /* best effort; never block extension startup */ }
   }
 
   private async registerDir(spec: { key: string; bundled: boolean; path: string; enabled: boolean }): Promise<ManagedExtension> {

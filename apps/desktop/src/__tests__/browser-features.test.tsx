@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PodBrowserTab } from "@helm/protocol";
 import { BrowserStorage } from "../../electron/browser-storage";
 import { readManifestInfo, UBLOCK_BUNDLED_KEY } from "../../electron/extension-manifest";
+import { fileContainsBytes, purgePoisonedExtensionStorage } from "../../electron/extension-storage-rescue";
 import { patchExtensionPreloadSource } from "../../scripts/prepare-extension-preload";
 import { handleBrowserShortcut } from "../components/AppShell";
 import {
@@ -65,6 +67,19 @@ function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
   useHelmStore.setState(patch);
   Object.assign(useHelmStore.getInitialState(), patch);
 }
+
+const STORAGE_FACTORY_SAMPLE = `
+        storage: {
+          factory: (base) => {
+            const local = base && base.local;
+            return {
+              ...base,
+              // TODO: provide a backend for browsers to opt-in to
+              managed: local,
+              sync: local
+            };
+          }
+        },`;
 
 afterEach(() => {
   useHelmStore.setState(initialStoreSnapshot);
@@ -172,7 +187,7 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
       mainWorldScript();
       return;
     }`;
-    const patched = patchExtensionPreloadSource(sample);
+    const patched = patchExtensionPreloadSource(sample + STORAGE_FACTORY_SAMPLE);
     expect(patched).toContain('Object.defineProperty(globalThis, "chrome"');
     expect(patched).not.toContain("console.log(fnName, args)");
 
@@ -192,6 +207,93 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     // Preload MUST be emitted as .cjs because @helm/desktop sets "type": "module".
     const preloadScript = readFileSync(join(import.meta.dir, "..", "..", "scripts", "prepare-extension-preload.ts"), "utf8");
     expect(preloadScript).toContain("chrome-extension-api.preload.cjs");
+  });
+
+  test("extension preload patcher drops the storage.managed/sync -> local alias (uBO cachedManagedStorage OOM bomb)", () => {
+    const req = createRequire(join(import.meta.dir, "..", "..", "package.json"));
+    const upstream = readFileSync(req.resolve("electron-chrome-extensions/preload"), "utf8");
+    expect(upstream).toContain("managed: local");
+
+    const patched = patchExtensionPreloadSource(upstream);
+    expect(patched).not.toContain("managed: local");
+    expect(patched).not.toContain("sync: local");
+    expect(patched).toContain("return { ...base };");
+    expect(patched).toContain('local.remove?.("cachedManagedStorage")');
+    expect(patched).toContain("__helmCachedManagedStorageEvicted");
+    expect(patched).toContain('Object.defineProperty(globalThis, "chrome"');
+
+    // Patched storage factory: no managed/sync, one-time eviction of the leftover key.
+    const factorySrc = /storage: \{\s*factory: (\(base\) => \{[\s\S]*?return \{ \.\.\.base \};\s*\})/.exec(patched)?.[1];
+    expect(factorySrc).toBeDefined();
+    const removed: string[] = [];
+    const local = { get: () => {}, remove: (key: string) => { removed.push(key); return Promise.resolve(); } };
+    const g = globalThis as { __helmCachedManagedStorageEvicted?: boolean };
+    delete g.__helmCachedManagedStorageEvicted;
+    try {
+      const factory = new Function(`return ${factorySrc}`)() as (base: unknown) => Record<string, unknown>;
+      const api = factory({ local, onChanged: {} });
+      factory({ local });
+      expect(api.local).toBe(local);
+      expect(api.managed).toBeUndefined();
+      expect(api.sync).toBeUndefined();
+      expect(removed).toEqual(["cachedManagedStorage"]);
+    } finally {
+      delete g.__helmCachedManagedStorageEvicted;
+    }
+
+    const contextGuardOnly = `    if (!process.contextIsolated) {
+      console.warn(\`injectExtensionAPIs: context isolation disabled in \${location.href}\`);
+      mainWorldScript();
+      return;
+    }`;
+    expect(() => patchExtensionPreloadSource(contextGuardOnly)).toThrow(/storage factory/);
+  });
+
+  test("purgePoisonedExtensionStorage removes cachedManagedStorage / oversized LevelDB dirs and keeps clean ones", () => {
+    const userData = mkdtempSync(join(tmpdir(), "helm-ext-rescue-"));
+    try {
+      const partRoot = join(userData, "Partitions", "helm-browser", "Local Extension Settings");
+      const rootLevel = join(userData, "Local Extension Settings");
+      const mk = (root: string, id: string, files: Record<string, string | Buffer>) => {
+        const dir = join(root, id);
+        mkdirSync(dir, { recursive: true });
+        for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body);
+        return dir;
+      };
+      const poisonedLog = mk(partRoot, "ubo-log", { "000003.log": `\x00\x01{"cachedManagedStorage":{"x":1}}`, CURRENT: "MANIFEST-000001\n" });
+      // Marker straddling the 256 KB scan-chunk boundary must still be found.
+      const ldbBody = Buffer.concat([Buffer.alloc(256 * 1024 - 7, 0x61), Buffer.from("cachedManagedStorage"), Buffer.alloc(100, 0x62)]);
+      const poisonedLdb = mk(rootLevel, "ubo-ldb", { "000005.ldb": ldbBody });
+      const oversized = mk(partRoot, "big-ext", { "000007.ldb": Buffer.alloc(4096, 0x63) });
+      const clean = mk(partRoot, "clean-ext", { "000009.log": "user-filters ||ads.example^", LOCK: "" });
+      // Marker in a non-LevelDB file is ignored.
+      const cleanOther = mk(partRoot, "clean-other", { "notes.txt": "cachedManagedStorage" });
+
+      expect(fileContainsBytes(join(poisonedLdb, "000005.ldb"), Buffer.from("cachedManagedStorage"), 64 * 1024)).toBe(true);
+
+      const purged = purgePoisonedExtensionStorage(userData, { maxBytes: 2048 });
+      expect(purged.map((p) => [p.dir, p.reason]).sort()).toEqual([
+        [oversized, "size"],
+        [poisonedLog, "marker"],
+        [poisonedLdb, "size"],
+      ].sort());
+      expect(existsSync(poisonedLog)).toBe(false);
+      expect(existsSync(poisonedLdb)).toBe(false);
+      expect(existsSync(oversized)).toBe(false);
+      expect(existsSync(join(clean, "000009.log"))).toBe(true);
+      expect(existsSync(join(cleanOther, "notes.txt"))).toBe(true);
+
+      // With the default 128 MB cap the chunk-straddling .ldb is caught by the marker scan.
+      const poisonedLdb2 = mk(rootLevel, "ubo-ldb2", { "000005.ldb": ldbBody });
+      expect(purgePoisonedExtensionStorage(userData)).toEqual([{ dir: poisonedLdb2, reason: "marker", bytes: ldbBody.length }]);
+      expect(existsSync(poisonedLdb2)).toBe(false);
+      expect(existsSync(clean)).toBe(true);
+
+      // Missing roots are a no-op.
+      expect(purgePoisonedExtensionStorage(join(userData, "does-not-exist"))).toEqual([]);
+    } finally {
+      rmSync(userData, { recursive: true, force: true });
+    }
   });
 
   test("BrowserView renders uBlock Origin toolbar controls, Bookmarks bar, Find bar, Zoom pill, Audio indicator, Side panel & Target URL", () => {

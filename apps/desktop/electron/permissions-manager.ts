@@ -95,8 +95,15 @@ export function parseMacNotificationCenterStatus(ncprefsJson: string, bundleId =
   }
 }
 
-function readMacNotificationStatus(): OsPermissionStatus {
+const MAC_NOTIF_CACHE_TTL_MS = 5_000;
+let macNotifCache: { status: OsPermissionStatus; checkedAt: number } | undefined;
+
+function readMacNotificationStatus(forceRefresh = false): OsPermissionStatus {
   if (!Notification.isSupported()) return "unsupported";
+  const now = Date.now();
+  if (!forceRefresh && macNotifCache && now - macNotifCache.checkedAt < MAC_NOTIF_CACHE_TTL_MS) {
+    return macNotifCache.status;
+  }
   try {
     const plistPath = join(homedir(), "Library", "Preferences", "com.apple.ncprefs.plist");
     const json = execFileSync("plutil", ["-convert", "json", "-o", "-", plistPath], {
@@ -104,8 +111,11 @@ function readMacNotificationStatus(): OsPermissionStatus {
       timeout: 1500,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    return parseMacNotificationCenterStatus(json);
+    const status = parseMacNotificationCenterStatus(json);
+    macNotifCache = { status, checkedAt: now };
+    return status;
   } catch {
+    macNotifCache = { status: "not-determined", checkedAt: now };
     return "not-determined";
   }
 }
@@ -130,6 +140,7 @@ export class PermissionsManager {
   /* ------------------------------- OS layer ------------------------------- */
 
   reportNativeNotificationResult(ok: boolean, error?: string): void {
+    macNotifCache = undefined;
     const changed = this.nativeNotificationFailed !== !ok || this.nativeNotificationError !== error;
     this.nativeNotificationFailed = !ok;
     this.nativeNotificationError = ok ? undefined : error;
