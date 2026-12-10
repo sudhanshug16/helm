@@ -134,11 +134,8 @@ jobs:
           HELM_BUILD_FLAVOR: sideload
         run: |
           bunx expo prebuild --platform android --no-install --clean
+          printf '\norg.gradle.caching=true\norg.gradle.parallel=true\n' >> android/gradle.properties
           grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
-          cat <<'EOF' >> android/gradle.properties
-          org.gradle.caching=true
-          org.gradle.parallel=true
-          EOF
 
       - uses: gradle/actions/setup-gradle@v6
         with:
