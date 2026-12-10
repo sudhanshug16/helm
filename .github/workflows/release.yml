@@ -295,8 +295,10 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) is the only non-Linux job in
-  # the workflow (required for macOS `hdiutil` DMG creation and Apple Silicon ad-hoc code signing).
+  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) needs macos-latest for `hdiutil`
+  # DMG creation & Apple Silicon ad-hoc signing; Desktop (windows-x64) needs windows-latest because
+  # electron-builder's NSIS target executes the uninstaller stub (Wine breaks under Docker seccomp on
+  # GitHub's Linux 7.0 kernels).
   release-desktop:
     name: Desktop (${{ matrix.target }})
     needs: prepare
@@ -319,6 +321,12 @@ jobs:
             electron_cache: |
               ~/.cache/electron
               ~/.cache/electron-builder
+          - os: windows-latest
+            target: windows-x64
+            builder: --win nsis --x64
+            electron_cache: |
+              ~/AppData/Local/electron/Cache
+              ~/AppData/Local/electron-builder/Cache
     defaults:
       run:
         shell: bash
@@ -397,6 +405,7 @@ jobs:
           case "${{ matrix.target }}" in
             darwin-arm64) cp "$out/Helm_${VERSION}_aarch64.dmg" release-assets/ ;;
             linux-x64)    cp "$out/Helm_${VERSION}_amd64.AppImage" "$out/Helm_${VERSION}_amd64.deb" release-assets/ ;;
+            windows-x64)  cp "$out/Helm_${VERSION}_x64-setup.exe" release-assets/ ;;
           esac
           ls -la release-assets
 
@@ -413,92 +422,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-${{ matrix.target }}
-          path: release-assets/*
-          if-no-files-found: error
-
-  # Builds the Windows x64 NSIS installer on Linux using electron-builder's official Wine image
-  # (resedit runs natively in JS; Wine is only used by NSIS to extract the uninstaller stub).
-  release-desktop-windows:
-    name: Desktop (windows-x64)
-    needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    container:
-      image: electronuserland/builder:wine
-    timeout-minutes: 45
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
-      # GitHub mounts $HOME (/github/home) owned by host UID 1001 while the container runs as root;
-      # pointing WINEPREFIX at /root/.wine avoids Wine's home-ownership refusal and reuses the image prefix.
-      WINEPREFIX: /root/.wine
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Cache Bun install cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: bun-linux-wine-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-linux-wine-${{ env.BUN_VERSION }}-
-
-      - name: Cache Electron & electron-builder downloads
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/electron
-            ~/.cache/electron-builder
-          key: electron-windows-x64-linux-${{ hashFiles('bun.lock', 'apps/desktop/electron-builder.yml') }}
-          restore-keys: electron-windows-x64-linux-
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Bundle windows-x64 helmd sidecar & extensions
-        env:
-          HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-        run: bun run --cwd apps/desktop prepare:sidecar -- --target windows-x64
-
-      - name: Build renderer and Electron bundles
-        run: bun run --cwd apps/desktop build
-
-      - name: Build Windows NSIS installer on Linux
-        working-directory: apps/desktop
-        run: |
-          for attempt in 1 2 3; do
-            if bun x electron-builder --publish never --win nsis --x64 -c.extraMetadata.version="$VERSION"; then
-              exit 0
-            fi
-            echo "::warning::electron-builder attempt $attempt failed"
-            sleep 20
-          done
-          exit 1
-
-      - name: Collect installer
-        run: |
-          mkdir -p release-assets
-          cp "apps/desktop/release/Helm_${VERSION}_x64-setup.exe" release-assets/
-          ls -la release-assets
-
-      - name: Checksums
-        working-directory: release-assets
-        run: |
-          for f in *; do
-            case "$f" in *.sha256) continue ;; esac
-            hash=$(sha256sum "$f" | cut -d' ' -f1)
-            echo "$hash  $f" > "$f.sha256"
-            cat "$f.sha256"
-          done
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-desktop-windows-x64
           path: release-assets/*
           if-no-files-found: error
 
@@ -622,7 +545,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-desktop-windows, release-android]
+    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-android]
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
