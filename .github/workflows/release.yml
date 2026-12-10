@@ -295,11 +295,10 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) uses macos-15 (Apple Silicon —
-  # avoids the congested macos-26 `macos-latest` queue while running native arm64 codesign/hdiutil
-  # and smoke-testing the darwin-arm64 helmd binary). Desktop (windows-x64) needs windows-latest
-  # because electron-builder's NSIS target executes the uninstaller stub (Wine breaks under Docker
-  # seccomp on GitHub's Linux 7.0 kernels).
+  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) uses macos-15-intel to avoid
+  # GitHub's macOS arm64 runner queue congestion (signIgnore + ULFO keep builds ~3m; swiftc + bun
+  # cross-compile arm64 binaries natively). Desktop (windows-x64) needs windows-latest because
+  # electron-builder's NSIS target executes the uninstaller stub (Wine breaks under Docker seccomp).
   release-desktop:
     name: Desktop (${{ matrix.target }})
     needs: prepare
@@ -310,7 +309,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-15-intel
             target: darwin-arm64
             builder: --mac dmg --arm64
             electron_cache: |
