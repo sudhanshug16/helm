@@ -168,9 +168,18 @@ export function setCachedDictationConfig(config: DictationConfig): void {
 
 function flushPcmBuffer(session: ActiveSession): void {
   const handle = session.liveStream;
-  if (!handle || !handle.ready || handle.failed || handle.unsupported || handle.ws.readyState !== WebSocket.OPEN) {
+  if (!handle || handle.failed || handle.unsupported || handle.ws.readyState === WebSocket.CLOSING || handle.ws.readyState === WebSocket.CLOSED) {
     session.pcmBuffer = [];
     session.pcmSamples = 0;
+    return;
+  }
+  // While the WebSocket handshake is still in flight, keep buffering up to 5s of opening speech so the first words are never dropped.
+  if (!handle.ready || handle.ws.readyState !== WebSocket.OPEN) {
+    const MAX_PRECONNECT_SAMPLES = 16_000 * 5;
+    while (session.pcmSamples > MAX_PRECONNECT_SAMPLES && session.pcmBuffer.length > 0) {
+      const dropped = session.pcmBuffer.shift()!;
+      session.pcmSamples -= dropped.length;
+    }
     return;
   }
   if (session.pcmSamples === 0) return;

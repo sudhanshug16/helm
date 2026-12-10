@@ -111,7 +111,7 @@ export class DictationStreamSession {
 
     const headers: Record<string, string> = target.provider === "openai"
       ? { Authorization: `Bearer ${target.apiKey}` }
-      : { "Api-Subscription-Key": target.apiKey, "api-subscription-key": target.apiKey };
+      : { "api-subscription-key": target.apiKey };
 
     try {
       const upstream = this.makeSocket(target.wsUrl, headers);
@@ -217,27 +217,35 @@ export class DictationStreamSession {
           : typeof payload.text === "string" ? payload.text
             : ""
     ).trim();
-    if (!text) return;
 
     if (event === "transcript.partial") {
+      if (!text) return;
       this.currentPartial = text;
       this.sendClient({ type: "partial", text: this.combinedTranscript() });
       return;
     }
 
     if (event === "transcript.final" || event === "data") {
-      const last = this.finalizedSegments.at(-1);
-      if (last && text.startsWith(last)) {
-        this.finalizedSegments[this.finalizedSegments.length - 1] = text;
-      } else if (last !== text) {
-        this.finalizedSegments.push(text);
+      if (text) {
+        const last = this.finalizedSegments.at(-1);
+        if (last && text.startsWith(last)) {
+          this.finalizedSegments[this.finalizedSegments.length - 1] = text;
+        } else if (last !== text) {
+          this.finalizedSegments.push(text);
+        }
       }
       this.currentPartial = "";
-      this.sendClient({ type: "partial", text: this.combinedTranscript() });
+      const combined = this.combinedTranscript();
+      if (combined) this.sendClient({ type: "partial", text: combined });
       if (this.stopping) {
         clearTimeout(this.settleTimer);
-        this.settleTimer = setTimeout(() => this.finishFlushWait(), 350);
+        this.settleTimer = setTimeout(() => this.finishFlushWait(), text ? 350 : 120);
       }
+      return;
+    }
+
+    if (this.stopping && (event === "flushed" || event === "flush_complete")) {
+      this.finishFlushWait();
     }
   }
 

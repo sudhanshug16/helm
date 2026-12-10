@@ -251,6 +251,7 @@ describe("Helm Dictation service", () => {
       // Test live Sarvam Realtime WS streaming (16kHz linear16 -> audio_input -> flush -> transcript.partial/final -> done)
       svc.setConfig({ dictionary: ["NoScrubs", "helmd"] });
       let connectedUrl = "";
+      let connectedHeaders: Record<string, string> = {};
       const clientFrames: Record<string, unknown>[] = [];
       const upstreamSent: string[] = [];
       const handlers: Record<string, Array<(ev: { data?: unknown; message?: string }) => void>> = {};
@@ -278,7 +279,7 @@ describe("Helm Dictation service", () => {
         { send: (s) => clientFrames.push(JSON.parse(s) as Record<string, unknown>), close: () => {} },
         svc,
         undefined,
-        (url) => { connectedUrl = url; return fakeUpstream; },
+        (url, headers) => { connectedUrl = url; connectedHeaders = headers; return fakeUpstream; },
       );
       await streamSession.handleMessage(JSON.stringify({ type: "start", entryId: "dct_stream_1", appName: "Slack" }));
       for (const fn of handlers.open ?? []) fn({});
@@ -287,13 +288,108 @@ describe("Helm Dictation service", () => {
 
       expect(connectedUrl).toContain("wss://api.sarvam.ai/speech-to-text-realtime/ws?");
       expect(connectedUrl).toContain("encoding=linear16");
+      expect(connectedUrl).toContain("endpointing=vad");
       expect(connectedUrl).toContain("keyterms=");
+      // Exactly one api-subscription-key header (sending both Title-Case and lowercase causes Bun/HTTP to join them as "key, key" -> Invalid subscription key).
+      expect(Object.keys(connectedHeaders)).toEqual(["api-subscription-key"]);
+      expect(connectedHeaders["api-subscription-key"]).toBe("sarvam_test_key");
       expect(upstreamSent.some((s) => s.includes('"event":"audio_input"'))).toBe(true);
       expect(upstreamSent.some((s) => s.includes('"event":"flush"'))).toBe(true);
       expect(clientFrames.some((f) => f.type === "ready" && f.provider === "sarvam")).toBe(true);
       expect(clientFrames.some((f) => f.type === "partial" && f.text === "streamed Indian")).toBe(true);
       const done = clientFrames.find((f) => f.type === "done") as { result?: { text: string; provider: string } } | undefined;
       expect(done?.result).toMatchObject({ text: "streamed Indian English works fast", provider: "sarvam" });
+    } finally {
+      core.close();
+    }
+  });
+
+  test("Sarvam AI automatically uses Batch API (/speech-to-text/job/v1) for recordings > 30s and on 400 duration fallback", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      const steps: string[] = [];
+      let statusPolls = 0;
+      let blobTypeHeader = "";
+      let rejectSyncOnce = false;
+
+      const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        steps.push(`${method} ${url}`);
+
+        if (url === "https://api.sarvam.ai/speech-to-text" && rejectSyncOnce) {
+          rejectSyncOnce = false;
+          return new Response(JSON.stringify({
+            error: { message: "Audio duration exceeds the maximum limit of 30 seconds. Please use the batch API for longer audio files.", code: "invalid_request_error" },
+          }), { status: 400, headers: { "content-type": "application/json" } });
+        }
+        if (url === "https://api.sarvam.ai/speech-to-text/job/v1" && method === "POST") {
+          return new Response(JSON.stringify({ job_id: "job_long_1", storage_container_type: "Azure_V1", job_state: "Accepted" }), {
+            status: 202, headers: { "content-type": "application/json" },
+          });
+        }
+        if (url === "https://api.sarvam.ai/speech-to-text/job/v1/upload-files" && method === "POST") {
+          return new Response(JSON.stringify({
+            job_id: "job_long_1",
+            storage_container_type: "Azure_V1",
+            upload_urls: { "dictation.webm": { file_url: "https://sarvam.blob.core.windows.net/in/dictation.webm?sas=1" } },
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url.startsWith("https://sarvam.blob.core.windows.net/in/") && method === "PUT") {
+          blobTypeHeader = (init?.headers as Record<string, string>)["x-ms-blob-type"] ?? "";
+          return new Response("", { status: 201 });
+        }
+        if (url === "https://api.sarvam.ai/speech-to-text/job/v1/job_long_1/start" && method === "POST") {
+          return new Response(JSON.stringify({ job_id: "job_long_1", job_state: "Running" }), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        if (url === "https://api.sarvam.ai/speech-to-text/job/v1/job_long_1/status" && method === "GET") {
+          statusPolls++;
+          if (statusPolls === 1) {
+            return new Response(JSON.stringify({ job_id: "job_long_1", job_state: "Running" }), {
+              status: 200, headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({
+            job_id: "job_long_1",
+            job_state: "Completed",
+            job_details: [{ file_name: "dictation.webm", status: "Completed", outputs: [{ file_name: "0.json" }] }],
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url === "https://api.sarvam.ai/speech-to-text/job/v1/download-files" && method === "POST") {
+          return new Response(JSON.stringify({
+            job_id: "job_long_1",
+            download_urls: { "0.json": { file_url: "https://sarvam.blob.core.windows.net/out/0.json?sas=2" } },
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url.startsWith("https://sarvam.blob.core.windows.net/out/") && method === "GET") {
+          return new Response(JSON.stringify({ transcript: "sixty five second recording transcribed cleanly via batch api", language_code: "en-IN" }), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(`unexpected ${method} ${url}`, { status: 500 });
+      }) as typeof fetch;
+
+      const svc = new DictationService({
+        core, secrets: new SecretStore(undefined, {}), env: { SARVAM_API_KEY: "sarvam_test_key" }, fetch: mockFetch, batchPollIntervalMs: 5,
+      });
+
+      // 1. Recording with durationMs > 28s goes straight to Batch API without hitting the 30s sync endpoint.
+      const longRes = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm;codecs=opus", durationMs: 65_273, rawOnly: true });
+      expect(longRes.text).toBe("sixty five second recording transcribed cleanly via batch api");
+      expect(blobTypeHeader).toBe("BlockBlob");
+      expect(steps[0]).toBe("POST https://api.sarvam.ai/speech-to-text/job/v1");
+      expect(steps).not.toContain("POST https://api.sarvam.ai/speech-to-text");
+
+      // 2. Underreported durationMs (e.g. 0) that gets 400 "exceeds 30 seconds" seamlessly falls back to Batch API.
+      steps.length = 0;
+      statusPolls = 0;
+      rejectSyncOnce = true;
+      const fallbackRes = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 0, rawOnly: true });
+      expect(fallbackRes.text).toBe("sixty five second recording transcribed cleanly via batch api");
+      expect(steps[0]).toBe("POST https://api.sarvam.ai/speech-to-text");
+      expect(steps[1]).toBe("POST https://api.sarvam.ai/speech-to-text/job/v1");
     } finally {
       core.close();
     }

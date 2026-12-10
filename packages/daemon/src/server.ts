@@ -1048,7 +1048,13 @@ export class HelmDaemon {
         return c.json({ id: "", ok: false, error: { code: "bad_request", message: "invalid JSON" } }, 400);
       }
       const call = body as { method?: unknown; params?: { name?: unknown } } | null;
-      if (call?.method === "tools.call" && call.params?.name === "helm_request_secret") c.env?.allowSecretWait?.();
+      if (
+        (call?.method === "tools.call" && call.params?.name === "helm_request_secret")
+        || call?.method === "dictation.transcribe"
+        || call?.method === "dictation.retry"
+      ) {
+        c.env?.allowSecretWait?.();
+      }
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
       const response = await handleRpc(this, body, {
         actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,

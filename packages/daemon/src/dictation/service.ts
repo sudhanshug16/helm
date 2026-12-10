@@ -31,6 +31,9 @@ export type LocalCliRunner = (binary: string, args: string[], timeoutMs: number)
 
 const MAX_HISTORY = 50;
 const MAX_SPOOLED_FILES = 30;
+/** Sarvam's synchronous `/speech-to-text` REST API caps audio at 30 seconds; longer clips route through `/speech-to-text/job/v1`. */
+const SARVAM_SYNC_MAX_MS = 28_000;
+const SARVAM_BATCH_MAX_WAIT_MS = 10 * 60 * 1000;
 const LOCAL_CLI_CANDIDATES = ["whisper-cli", "whisper-cpp", "mlx_whisper", "whisper"] as const;
 
 const DEFAULT_STT_MODEL: Record<"sarvam" | "groq" | "openai" | "gemini" | "local-http", string> = {
@@ -192,6 +195,7 @@ export class DictationService {
   private readonly cliRunner: LocalCliRunner;
   private readonly spoolDir?: string;
   private readonly retryDelayMs: number;
+  private readonly batchPollIntervalMs: number;
 
   constructor(private readonly deps: {
     core: Pick<HelmCore, "settings" | "clock">;
@@ -202,6 +206,7 @@ export class DictationService {
     fetch?: typeof fetch;
     cliRunner?: LocalCliRunner;
     retryDelayMs?: number;
+    batchPollIntervalMs?: number;
     logger?: Logger;
   }) {
     this.env = deps.env ?? process.env;
@@ -209,6 +214,7 @@ export class DictationService {
     this.cliRunner = deps.cliRunner ?? defaultCliRunner;
     this.spoolDir = deps.dataDir ? join(deps.dataDir, "dictation") : undefined;
     this.retryDelayMs = deps.retryDelayMs ?? 1200;
+    this.batchPollIntervalMs = deps.batchPollIntervalMs ?? 1500;
   }
 
   getConfig(): DictationConfig {
@@ -590,7 +596,7 @@ export class DictationService {
         sample_rate: "16000",
         stream_type: "fast",
         mode: "transcribe",
-        endpointing: "manual",
+        endpointing: "vad",
       });
       const keyterms = config.dictionary.map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 64).slice(0, 50);
       if (keyterms.length > 0) params.set("keyterms", JSON.stringify(keyterms));
@@ -695,6 +701,12 @@ export class DictationService {
     apiKey: string,
     model: string,
   ): Promise<string> {
+    // Sarvam's synchronous `/speech-to-text` endpoint strictly caps audio at 30 seconds.
+    // Route longer recordings directly through Sarvam's Batch API (`/speech-to-text/job/v1`, up to 2 hours).
+    if (input.durationMs >= SARVAM_SYNC_MAX_MS) {
+      return this.transcribeWithSarvamBatch(input, config, apiKey, model);
+    }
+
     const bytes = Buffer.from(input.audioBase64, "base64");
     const mime = cleanMime(input.mimeType);
     const ext = mimeToExt(mime);
@@ -711,10 +723,189 @@ export class DictationService {
     });
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 400);
+      // Also auto-fallback if durationMs was 0/underreported and Sarvam rejects the clip for exceeding 30 seconds.
+      if (res.status === 400 && /30\s*seconds|batch\s*api|exceeds.*duration/i.test(detail)) {
+        return this.transcribeWithSarvamBatch(input, config, apiKey, model);
+      }
       throw new Error(`Sarvam AI transcription failed (${res.status}): ${detail || res.statusText}`);
     }
     const payload = (await res.json()) as { transcript?: string; text?: string };
     return (payload.transcript ?? payload.text ?? "").trim();
+  }
+
+  /**
+   * Sarvam AI Batch Speech-to-Text API (`https://api.sarvam.ai/speech-to-text/job/v1`) for audio > 30 seconds
+   * (supports up to 2 hours per file, including WebM/Opus, WAV, MP3, OGG, M4A).
+   */
+  private async transcribeWithSarvamBatch(
+    input: DictationTranscribeInput,
+    config: DictationConfig,
+    apiKey: string,
+    model: string,
+  ): Promise<string> {
+    const base = "https://api.sarvam.ai/speech-to-text/job/v1";
+    const jsonHeaders = { "api-subscription-key": apiKey, "content-type": "application/json" };
+    const bytes = Buffer.from(input.audioBase64, "base64");
+    const mime = cleanMime(input.mimeType);
+    const ext = mimeToExt(mime);
+    const fileName = `dictation.${ext}`;
+
+    // 1. Initiate job
+    const createRes = await this.fetchImpl(base, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        job_parameters: {
+          model,
+          mode: "transcribe",
+          language_code: normalizeSarvamLanguage(config.language),
+        },
+      }),
+    });
+    if (!createRes.ok) {
+      const detail = (await createRes.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Sarvam AI batch init failed (${createRes.status}): ${detail || createRes.statusText}`);
+    }
+    const created = (await createRes.json()) as { job_id?: string; storage_container_type?: string };
+    const jobId = created.job_id;
+    if (!jobId) throw new Error("Sarvam AI batch init returned no job_id");
+
+    // 2. Request pre-signed upload URL
+    const uploadLinkRes = await this.fetchImpl(`${base}/upload-files`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ job_id: jobId, files: [fileName] }),
+    });
+    if (!uploadLinkRes.ok) {
+      const detail = (await uploadLinkRes.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Sarvam AI batch upload-files failed (${uploadLinkRes.status}): ${detail || uploadLinkRes.statusText}`);
+    }
+    const uploadLinkPayload = (await uploadLinkRes.json()) as {
+      storage_container_type?: string;
+      upload_urls?: Record<string, { file_url?: string }>;
+    };
+    const uploadUrl = uploadLinkPayload.upload_urls?.[fileName]?.file_url
+      ?? Object.values(uploadLinkPayload.upload_urls ?? {})[0]?.file_url;
+    if (!uploadUrl) throw new Error("Sarvam AI batch upload-files returned no upload URL");
+
+    // 3. Upload audio bytes directly to cloud storage (Azure Blob requires `x-ms-blob-type: BlockBlob`)
+    const storageType = uploadLinkPayload.storage_container_type ?? created.storage_container_type ?? "";
+    const putHeaders: Record<string, string> = { "content-type": mime };
+    if (!storageType || /azure/i.test(storageType) || uploadUrl.includes(".blob.core.windows.net")) {
+      putHeaders["x-ms-blob-type"] = "BlockBlob";
+    }
+    const putRes = await this.fetchImpl(uploadUrl, {
+      method: "PUT",
+      headers: putHeaders,
+      body: bytes,
+    });
+    if (!putRes.ok) {
+      const detail = (await putRes.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Sarvam AI batch upload PUT failed (${putRes.status}): ${detail || putRes.statusText}`);
+    }
+
+    // 4. Start job
+    const startRes = await this.fetchImpl(`${base}/${encodeURIComponent(jobId)}/start`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: "{}",
+    });
+    if (!startRes.ok) {
+      const detail = (await startRes.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Sarvam AI batch start failed (${startRes.status}): ${detail || startRes.statusText}`);
+    }
+
+    // 5. Poll job status until completion
+    const deadline = Date.now() + SARVAM_BATCH_MAX_WAIT_MS;
+    let outputFiles: string[] = [];
+    let transientErrors = 0;
+    while (true) {
+      const statusRes = await this.fetchImpl(`${base}/${encodeURIComponent(jobId)}/status`, {
+        method: "GET",
+        headers: { "api-subscription-key": apiKey },
+      });
+      if (!statusRes.ok) {
+        const detail = (await statusRes.text().catch(() => "")).slice(0, 400);
+        if ((statusRes.status === 429 || statusRes.status >= 500) && transientErrors < 4) {
+          transientErrors++;
+          await sleep(this.batchPollIntervalMs);
+          continue;
+        }
+        throw new Error(`Sarvam AI batch status failed (${statusRes.status}): ${detail || statusRes.statusText}`);
+      }
+      transientErrors = 0;
+      const status = (await statusRes.json()) as {
+        job_state?: string;
+        error_message?: string | null;
+        job_details?: Array<{
+          file_name?: string;
+          state?: string;
+          status?: string;
+          error_message?: string | null;
+          outputs?: Array<{ file_name?: string }>;
+        }>;
+      };
+      const state = (status.job_state ?? "").toLowerCase();
+      if (state === "completed" || state === "partiallycompleted" || state === "partially_completed") {
+        const names = (status.job_details ?? [])
+          .flatMap((d) => (d.outputs ?? []).map((o) => o.file_name).filter((n): n is string => Boolean(n)));
+        outputFiles = names.length > 0 ? names : ["0.json"];
+        break;
+      }
+      if (state === "failed" || state === "error" || state === "cancelled") {
+        const detailMsg = status.error_message
+          ?? status.job_details?.find((d) => d.error_message)?.error_message
+          ?? `job state: ${status.job_state}`;
+        throw new Error(`Sarvam AI batch transcription failed: ${detailMsg}`);
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Sarvam AI batch transcription timed out (job ${jobId}, state: ${status.job_state ?? "unknown"})`);
+      }
+      await sleep(this.batchPollIntervalMs);
+    }
+
+    // 6. Fetch presigned download links & read transcript JSON
+    const downloadLinkRes = await this.fetchImpl(`${base}/download-files`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ job_id: jobId, files: outputFiles }),
+    });
+    if (!downloadLinkRes.ok) {
+      const detail = (await downloadLinkRes.text().catch(() => "")).slice(0, 400);
+      throw new Error(`Sarvam AI batch download-files failed (${downloadLinkRes.status}): ${detail || downloadLinkRes.statusText}`);
+    }
+    const downloadPayload = (await downloadLinkRes.json()) as {
+      download_urls?: Record<string, { file_url?: string }>;
+    };
+    const urls = outputFiles
+      .map((name) => downloadPayload.download_urls?.[name]?.file_url)
+      .filter((u): u is string => Boolean(u));
+    const finalUrls = urls.length > 0
+      ? urls
+      : Object.values(downloadPayload.download_urls ?? {}).map((v) => v.file_url).filter((u): u is string => Boolean(u));
+    if (finalUrls.length === 0) throw new Error("Sarvam AI batch download-files returned no download URLs");
+
+    const parts: string[] = [];
+    for (const url of finalUrls) {
+      const fileRes = await this.fetchImpl(url, { method: "GET" });
+      if (!fileRes.ok) {
+        const detail = (await fileRes.text().catch(() => "")).slice(0, 400);
+        throw new Error(`Sarvam AI batch output download failed (${fileRes.status}): ${detail || fileRes.statusText}`);
+      }
+      const data = (await fileRes.json()) as {
+        transcript?: string;
+        text?: string;
+        diarized_transcript?: { entries?: Array<{ transcript?: string }> };
+      };
+      const text = (
+        data.transcript
+        ?? data.text
+        ?? data.diarized_transcript?.entries?.map((e) => e.transcript ?? "").join(" ")
+        ?? ""
+      ).trim();
+      if (text) parts.push(text);
+    }
+    return parts.join(" ").trim();
   }
 
   private async transcribeOpenAiCompatible(
