@@ -797,7 +797,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openWebApp: (activeAppId, tabId) => {
       const state = get();
       const appTabs = state.browserTabs.filter((tab) => tab.appId === activeAppId);
-      const targetTabId = tabId ?? appTabs[0]?.tabId;
+      const targetTabId = tabId ?? state.activeAppTabs[activeAppId] ?? appTabs[0]?.tabId;
+      const alreadyViewing = state.section === "app"
+        && state.activeAppId === activeAppId
+        && !state.taskId
+        && !state.appUnread[activeAppId]
+        && (targetTabId === undefined || state.activeAppTabs[activeAppId] === targetTabId);
+      if (alreadyViewing) return;
       const nextUnread = { ...state.appUnread };
       delete nextUnread[activeAppId];
       set({

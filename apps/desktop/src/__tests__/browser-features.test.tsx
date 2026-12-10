@@ -289,4 +289,37 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(handleBrowserShortcut("b", useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState().browserPrefs.showBookmarksBar).toBe(false);
   });
+
+  test("ExtensionManager suppresses re-entrant selectTab echoes and openWebApp is idempotent", () => {
+    const extSrc = readFileSync(join(import.meta.dir, "../../electron/extension-manager.ts"), "utf8");
+    expect(extSrc).toContain("hostSyncDepth");
+    expect(extSrc).toContain("if (this.hostSyncDepth > 0) return;");
+    const bmSrc = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
+    expect(bmSrc).toContain("if (!tab || tab.info.active) return;");
+
+    let updateCalls = 0;
+    useHelmStore.setState({
+      section: "board",
+      activeAppId: undefined,
+      activeAppTabs: {},
+      appUnread: {},
+      browserTabs: [
+        { tabId: 1, appId: "app_slack", url: "https://app.slack.com", title: "Slack", pinned: false, active: false, loading: false, canGoBack: false, canGoForward: false, paused: false, agentActive: false },
+        { tabId: 2, appId: "app_admin", url: "https://admin.example.com", title: "Admin", pinned: false, active: false, loading: false, canGoBack: false, canGoForward: false, paused: false, agentActive: false },
+      ],
+      nativeBrowser: {
+        updateTab: async () => { updateCalls++; return { tab: useHelmStore.getState().browserTabs[0]!, tabs: useHelmStore.getState().browserTabs }; },
+      } as unknown as ReturnType<typeof useHelmStore.getState>["nativeBrowser"],
+    });
+    useHelmStore.getState().openWebApp("app_slack", 1);
+    expect(updateCalls).toBe(1);
+    // Repeated openWebApp for the already-active app & tab must be a no-op (no IPC echo).
+    useHelmStore.getState().openWebApp("app_slack", 1);
+    expect(updateCalls).toBe(1);
+    // Switching to another app still fires once.
+    useHelmStore.getState().openWebApp("app_admin", 2);
+    expect(updateCalls).toBe(2);
+    useHelmStore.getState().openWebApp("app_admin", 2);
+    expect(updateCalls).toBe(2);
+  });
 });

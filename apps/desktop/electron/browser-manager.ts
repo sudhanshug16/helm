@@ -167,7 +167,7 @@ export class BrowserManager {
       },
       selectTabByWebContents: (wc) => {
         const tab = [...this.tabs.values()].find((item) => item.view.webContents === wc);
-        if (!tab) return;
+        if (!tab || tab.info.active) return;
         this.activate(tab.info.tabId);
         if (!this.disposed && !this.win.isDestroyed()) {
           if (tab.info.appId) this.emitAppRoute(tab.info.appId, tab.info.tabId);

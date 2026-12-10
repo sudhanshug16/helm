@@ -67,6 +67,9 @@ export class ExtensionManager {
   private readonly managed = new Map<string, ManagedExtension>();
   private readonly loadedIds = new Set<string>();
   private activeWebContentsId?: number;
+  private activeWebContents?: WebContents;
+  /** Re-entrancy depth while Helm itself is syncing tab state into electron-chrome-extensions. */
+  private hostSyncDepth = 0;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
 
@@ -85,9 +88,15 @@ export class ExtensionManager {
           return [opened.webContents, opened.window];
         },
         selectTab: (tab) => {
+          // `electron-chrome-extensions` invokes `impl.selectTab` synchronously during our own
+          // `addTab()` (via TabsAPI.observeTab -> onActivated) and `selectTab()` calls.
+          // Only forward genuine extension-initiated switches (e.g. `chrome.tabs.update({ active: true })`),
+          // otherwise background preloads & tab switches echo `appRoute` back and ping-pong forever.
+          if (this.hostSyncDepth > 0) return;
           this.host.selectTabByWebContents(tab);
         },
         removeTab: (tab) => {
+          if (this.hostSyncDepth > 0) return;
           this.host.closeTabByWebContents(tab);
         },
       });
@@ -218,16 +227,38 @@ export class ExtensionManager {
   /* ----------------------------- tab hooks -------------------------------- */
 
   addTab(wc: WebContents, win: BrowserWindow): void {
-    try { this.chromeExt?.addTab(wc, win); } catch { /* ignore */ }
+    const prevActive = this.activeWebContents;
+    this.hostSyncDepth++;
+    try {
+      this.chromeExt?.addTab(wc, win);
+      // `TabsAPI.observeTab` unconditionally activates every newly added tab inside `chromeExt`,
+      // even for background-preloaded Web Apps. Restore the real active tab if one is already shown.
+      if (prevActive && prevActive !== wc && !prevActive.isDestroyed()) {
+        this.chromeExt?.selectTab(prevActive);
+      }
+    } catch { /* ignore */ } finally {
+      this.hostSyncDepth--;
+    }
   }
 
   removeTab(wc: WebContents): void {
-    try { this.chromeExt?.removeTab(wc); } catch { /* ignore */ }
+    if (this.activeWebContents === wc) {
+      this.activeWebContents = undefined;
+      this.activeWebContentsId = undefined;
+    }
+    this.hostSyncDepth++;
+    try { this.chromeExt?.removeTab(wc); } catch { /* ignore */ } finally {
+      this.hostSyncDepth--;
+    }
   }
 
   selectTab(wc: WebContents): void {
+    this.activeWebContents = wc;
     this.activeWebContentsId = wc.id;
-    try { this.chromeExt?.selectTab(wc); } catch { /* ignore */ }
+    this.hostSyncDepth++;
+    try { this.chromeExt?.selectTab(wc); } catch { /* ignore */ } finally {
+      this.hostSyncDepth--;
+    }
     this.scheduleEmit();
   }
 
