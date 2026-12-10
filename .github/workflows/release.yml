@@ -295,10 +295,10 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) needs macos-latest for `hdiutil`
-  # DMG creation & Apple Silicon ad-hoc signing; Desktop (windows-x64) needs windows-latest because
-  # electron-builder's NSIS target executes the uninstaller stub (Wine breaks under Docker seccomp on
-  # GitHub's Linux 7.0 kernels).
+  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) uses macos-15-intel for native
+  # `hdiutil` DMG creation & Apple Silicon ad-hoc `codesign` without hitting the congested macOS arm64
+  # runner queue. Desktop (windows-x64) needs windows-latest because electron-builder's NSIS target
+  # executes the uninstaller stub (Wine breaks under Docker seccomp on GitHub's Linux 7.0 kernels).
   release-desktop:
     name: Desktop (${{ matrix.target }})
     needs: prepare
@@ -309,7 +309,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             target: darwin-arm64
             builder: --mac dmg --arm64
             electron_cache: |
@@ -367,18 +367,26 @@ jobs:
           HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: bun run --cwd apps/desktop prepare:sidecar -- --target "${{ matrix.target }}"
 
-      # Native smoke test for the darwin-arm64 helmd binary (since release-daemon cross-compiles on Linux).
-      - name: Smoke test darwin-arm64 helmd sidecar
+      # Verify the cross-compiled darwin-arm64 helmd sidecar (native smoke test on arm64 hosts; Mach-O check on Intel).
+      - name: Verify darwin-arm64 helmd sidecar
         if: matrix.target == 'darwin-arm64'
         run: |
           bin="apps/desktop/resources/bin/helmd"
-          reported="$("$bin" --version | tr -d '\r')"
-          if [ "$reported" != "$VERSION" ]; then echo "::error::helmd --version printed '$reported', expected '$VERSION'"; exit 1; fi
-          set +e
-          "$bin" mcp-stdio-proxy < /dev/null
-          code=$?
-          set -e
-          if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
+          kind="$(file -b "$bin")"
+          echo "$bin -> $kind"
+          if ! printf '%s\n' "$kind" | grep -Eq 'Mach-O 64-bit.*arm64'; then
+            echo "::error::Unexpected binary type for darwin-arm64 sidecar: $kind"
+            exit 1
+          fi
+          if [ "$(uname -m)" = "arm64" ]; then
+            reported="$("$bin" --version | tr -d '\r')"
+            if [ "$reported" != "$VERSION" ]; then echo "::error::helmd --version printed '$reported', expected '$VERSION'"; exit 1; fi
+            set +e
+            "$bin" mcp-stdio-proxy < /dev/null
+            code=$?
+            set -e
+            if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
+          fi
 
       - name: Build renderer and Electron bundles
         run: bun run --cwd apps/desktop build
