@@ -111,6 +111,18 @@
         "playwright",
       ],
     },
+    "packages/hub": {
+      "name": "@helm/hub",
+      "version": "0.1.0",
+      "bin": {
+        "helm-hub": "./dist/cli.js",
+      },
+      "dependencies": {
+        "@helm/protocol": "workspace:*",
+        "hono": "^4.10.4",
+        "zod": "^4.6.7",
+      },
+    },
     "packages/protocol": {
       "name": "@helm/protocol",
       "version": "0.1.0",
@@ -445,6 +457,8 @@
     "@helm/daemon": ["@helm/daemon@workspace:packages/daemon"],
 
     "@helm/desktop": ["@helm/desktop@workspace:apps/desktop"],
+
+    "@helm/hub": ["@helm/hub@workspace:packages/hub"],
 
     "@helm/mobile": ["@helm/mobile@workspace:apps/mobile"],
 

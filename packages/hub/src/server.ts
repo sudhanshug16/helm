@@ -1,0 +1,150 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { Server } from "bun";
+import { Hono } from "hono";
+import { HubAuth, resolveAdminKey, resolveOrgHookToken, type HubEnv } from "./auth";
+import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
+import { renderDashboardHtml } from "./dashboard";
+import { HubStore } from "./db";
+import { adminRoutes } from "./routes/admin";
+import { eventRoutes } from "./routes/events";
+import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
+import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
+import { telemetryRoutes } from "./routes/telemetry";
+
+export interface HubServerOptions {
+  /** Directory for the database, bootstrap secrets, and git repos. */
+  dataDir: string;
+  /** SQLite path; defaults to `<dataDir>/hub.db`. `":memory:"` works for tests. */
+  dbPath?: string;
+  /** Public base URL used in webhook / git URLs. Defaults to the bound address once `listen()` runs. */
+  publicUrl?: string;
+  /** Bootstrap admin key; otherwise read from / generated into `<dataDir>/admin-key.txt`. */
+  adminKey?: string;
+  /** Org-wide webhook token; otherwise read from / generated into `<dataDir>/org-hook-token.txt`. */
+  orgHookToken?: string;
+  /** Upstream provider secrets; falls back to `env` (`ANTHROPIC_API_KEY`, …) for any not given. */
+  upstreamKeys?: Partial<Record<ProxyProvider, string>>;
+  /** Override upstream base URLs (tests point these at a fake). */
+  upstreamBases?: Partial<Record<ProxyProvider, string>>;
+  /** Fetch used for upstream proxy calls. */
+  fetch?: FetchLike;
+  /** Environment to read provider keys from (default `process.env`). */
+  env?: Record<string, string | undefined>;
+  /** Git executable (default `git`). */
+  gitBinary?: string;
+  /** Allow members to push to `org/shared.git` (default true). */
+  orgRepoWritable?: boolean;
+  /** Max webhook body size in bytes (default 1 MiB). */
+  maxWebhookBytes?: number;
+  log?: (message: string) => void;
+}
+
+export interface HubServer {
+  app: Hono<HubEnv>;
+  fetch: (req: Request) => Response | Promise<Response>;
+  store: HubStore;
+  ctx: HubContext;
+  adminKey: string;
+  /** True when this boot generated the admin key (written to `adminKeyPath`). */
+  adminKeyGenerated: boolean;
+  adminKeyPath: string | null;
+  orgHookToken: string;
+  /** Start listening; `port: 0` picks a free port. Fills `publicUrl` from the bound address if it wasn't set. */
+  listen(port?: number, hostname?: string): Server<undefined>;
+  close(): Promise<void>;
+}
+
+export function createHubServer(opts: HubServerOptions): HubServer {
+  const dataDir = opts.dataDir;
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const reposDir = join(dataDir, "repos");
+  mkdirSync(reposDir, { recursive: true });
+
+  const env = opts.env ?? process.env;
+  const upstreamKeys: Partial<Record<ProxyProvider, string>> = {};
+  for (const p of PROXY_PROVIDERS) {
+    const value = opts.upstreamKeys?.[p] ?? env[UPSTREAM_KEY_ENV[p]];
+    if (value?.trim()) upstreamKeys[p] = value.trim();
+  }
+
+  const store = new HubStore(opts.dbPath ?? join(dataDir, "hub.db"));
+  const admin = resolveAdminKey(opts.adminKey, dataDir);
+  const orgHook = resolveOrgHookToken(opts.orgHookToken, dataDir);
+  const auth = new HubAuth(store, admin.value);
+  const publicUrlFixed = opts.publicUrl !== undefined && opts.publicUrl.trim() !== "";
+
+  const ctx: HubContext = {
+    store,
+    auth,
+    dataDir,
+    reposDir,
+    publicUrl: (opts.publicUrl ?? "http://127.0.0.1:4343").replace(/\/+$/, ""),
+    orgHookToken: orgHook.value,
+    upstreamKeys,
+    upstreamBases: opts.upstreamBases ?? {},
+    fetch: opts.fetch ?? ((req) => fetch(req)),
+    gitBinary: opts.gitBinary ?? "git",
+    orgRepoWritable: opts.orgRepoWritable ?? true,
+    maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
+    log: opts.log ?? ((m) => console.error(`[helm-hub] ${m}`)),
+  };
+
+  try {
+    ensureBareRepo(ctx, orgRepoPath(ctx));
+  } catch (err) {
+    ctx.log(`could not initialise org repo: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const app = new Hono<HubEnv>();
+  app.onError((err, c) => {
+    ctx.log(`unhandled error on ${c.req.method} ${new URL(c.req.url).pathname}: ${err.stack ?? err.message}`);
+    return c.json({ error: "internal error" }, 500);
+  });
+  app.notFound((c) => c.json({ error: "not found" }, 404));
+
+  app.get("/", (c) => c.redirect("/dashboard"));
+  app.get("/healthz", (c) => c.json({ ok: true, service: "helm-hub", version: HUB_VERSION }));
+  app.get("/dashboard", (c) => {
+    c.header("Cache-Control", "no-store");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header(
+      "Content-Security-Policy",
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    );
+    return c.html(renderDashboardHtml());
+  });
+
+  app.route("/", adminRoutes(ctx));
+  app.route("/", eventRoutes(ctx));
+  app.route("/", proxyRoutes(ctx));
+  app.route("/", telemetryRoutes(ctx));
+  app.route("/", gitRoutes(ctx));
+
+  let server: Server<undefined> | null = null;
+
+  return {
+    app,
+    fetch: (req) => app.fetch(req),
+    store,
+    ctx,
+    adminKey: admin.value,
+    adminKeyGenerated: admin.generated,
+    adminKeyPath: admin.path,
+    orgHookToken: orgHook.value,
+    listen(port = 4343, hostname = "127.0.0.1") {
+      server = Bun.serve({ port, hostname, fetch: (req) => app.fetch(req), idleTimeout: 255 });
+      if (!publicUrlFixed) {
+        const host = hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname.includes(":") ? `[${hostname}]` : hostname;
+        ctx.publicUrl = `http://${host}:${server.port}`;
+      }
+      return server;
+    },
+    async close() {
+      if (server) await server.stop(true);
+      server = null;
+      store.close();
+    },
+  };
+}

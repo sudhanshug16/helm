@@ -1,0 +1,105 @@
+import type { ProxyProvider } from "./context";
+
+/**
+ * Rough list prices (USD per 1M tokens, or per audio minute) used to
+ * *estimate* spend for the dashboard. Matching is longest-prefix on the model
+ * id (provider prefixes like `anthropic/` are stripped first). Unknown models
+ * fall back to a per-provider default. These are estimates, not invoices.
+ */
+
+interface TokenPrice {
+  input: number;
+  output: number;
+}
+
+const MODEL_PRICES: [prefix: string, price: TokenPrice][] = [
+  ["claude-opus-4-1", { input: 15, output: 75 }],
+  ["claude-opus-4-0", { input: 15, output: 75 }],
+  ["claude-opus-4-2", { input: 15, output: 75 }],
+  ["claude-opus-4", { input: 5, output: 25 }],
+  ["claude-opus", { input: 5, output: 25 }],
+  ["claude-sonnet", { input: 3, output: 15 }],
+  ["claude-3-7-sonnet", { input: 3, output: 15 }],
+  ["claude-3-5-sonnet", { input: 3, output: 15 }],
+  ["claude-haiku", { input: 1, output: 5 }],
+  ["claude-3-5-haiku", { input: 0.8, output: 4 }],
+  ["claude-3-haiku", { input: 0.25, output: 1.25 }],
+  ["gpt-4o-mini", { input: 0.15, output: 0.6 }],
+  ["gpt-4o", { input: 2.5, output: 10 }],
+  ["gpt-4.1-nano", { input: 0.1, output: 0.4 }],
+  ["gpt-4.1-mini", { input: 0.4, output: 1.6 }],
+  ["gpt-4.1", { input: 2, output: 8 }],
+  ["gpt-5-nano", { input: 0.05, output: 0.4 }],
+  ["gpt-5-mini", { input: 0.25, output: 2 }],
+  ["gpt-5", { input: 1.25, output: 10 }],
+  ["o4-mini", { input: 1.1, output: 4.4 }],
+  ["o3-mini", { input: 1.1, output: 4.4 }],
+  ["o3", { input: 2, output: 8 }],
+  ["gemini-2.5-pro", { input: 1.25, output: 10 }],
+  ["gemini-2.5-flash-lite", { input: 0.1, output: 0.4 }],
+  ["gemini-2.5-flash", { input: 0.3, output: 2.5 }],
+  ["gemini-2.0-flash", { input: 0.1, output: 0.4 }],
+  ["gemini-3-pro", { input: 2, output: 12 }],
+  ["gemini-3-flash", { input: 0.5, output: 3 }],
+  ["llama-3.3-70b", { input: 0.59, output: 0.79 }],
+  ["llama-3.1-8b", { input: 0.05, output: 0.08 }],
+];
+
+const PROVIDER_DEFAULTS: Record<ProxyProvider, TokenPrice> = {
+  anthropic: { input: 3, output: 15 },
+  openai: { input: 2.5, output: 10 },
+  gemini: { input: 0.3, output: 2.5 },
+  openrouter: { input: 1, output: 4 },
+  sarvam: { input: 0, output: 0 },
+  groq: { input: 0.5, output: 0.8 },
+};
+
+/** USD per audio minute for transcription models. */
+const AUDIO_PER_MINUTE: [prefix: string, usdPerMinute: number][] = [
+  ["whisper-large-v3-turbo", 0.04 / 60],
+  ["whisper-large-v3", 0.111 / 60],
+  ["distil-whisper", 0.02 / 60],
+  ["whisper-1", 0.006],
+  ["gpt-4o-mini-transcribe", 0.003],
+  ["gpt-4o-transcribe", 0.006],
+  ["saarika", 0.5 / 60],
+  ["saaras", 0.5 / 60],
+];
+
+const normalizeModel = (model: string): string => {
+  const slash = model.lastIndexOf("/");
+  return (slash >= 0 ? model.slice(slash + 1) : model).toLowerCase();
+};
+
+function longestPrefix<T>(table: [string, T][], model: string): T | undefined {
+  let best: [string, T] | undefined;
+  for (const entry of table) {
+    if (model.startsWith(entry[0]) && (!best || entry[0].length > best[0].length)) best = entry;
+  }
+  return best?.[1];
+}
+
+export function estimateCostUsd(input: {
+  provider: ProxyProvider;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  audioSeconds: number;
+  /** Cost the upstream reported itself (OpenRouter `usage.cost`), preferred when present. */
+  reportedCostUsd?: number | undefined;
+}): number {
+  if (input.reportedCostUsd !== undefined && Number.isFinite(input.reportedCostUsd)) return round(input.reportedCostUsd);
+  const model = normalizeModel(input.model);
+  let cost = 0;
+  if (input.inputTokens > 0 || input.outputTokens > 0) {
+    const price = longestPrefix(MODEL_PRICES, model) ?? PROVIDER_DEFAULTS[input.provider];
+    cost += (input.inputTokens * price.input + input.outputTokens * price.output) / 1_000_000;
+  }
+  if (input.audioSeconds > 0) {
+    const perMinute = longestPrefix(AUDIO_PER_MINUTE, model) ?? 0.006;
+    cost += (input.audioSeconds / 60) * perMinute;
+  }
+  return round(cost);
+}
+
+const round = (n: number): number => Math.round(n * 1e8) / 1e8;
