@@ -9,6 +9,14 @@ import type {
   BrowserTabMeta,
 } from "./browser-features";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
+import type {
+  OsPermissionKey,
+  OsPermissionsSnapshot,
+  PermissionActivityEntry,
+  PermissionsSnapshot,
+  SiteCapability,
+  SitePermissionDecision,
+} from "./permissions";
 
 /**
  * The typed API Helm Desktop's Electron preload exposes as `window.helmDesktop`
@@ -165,6 +173,75 @@ export interface DesktopBrowserApi {
   onOpenSection?(listener: (target: { section: "browser" | "settings-browser"; tabId?: number }) => void): () => void;
 }
 
+export interface DesktopPermissionsApi {
+  getSnapshot(): Promise<PermissionsSnapshot>;
+  requestOs(kind: OsPermissionKey): Promise<OsPermissionsSnapshot>;
+  openOsSettings(kind: OsPermissionKey): Promise<boolean>;
+  setSiteRule(input: { origin: string; capability: SiteCapability; decision: SitePermissionDecision }): Promise<PermissionsSnapshot>;
+  resetSite(origin: string): Promise<PermissionsSnapshot>;
+  clearAllSites(): Promise<PermissionsSnapshot>;
+  clearActivity(): Promise<PermissionsSnapshot>;
+  onChanged?(listener: (snapshot: PermissionsSnapshot) => void): () => void;
+  onOsBlocked?(listener: (entry: PermissionActivityEntry) => void): () => void;
+}
+
+export interface DesktopClipSource {
+  id: string;
+  name: string;
+  kind: "screen" | "window";
+  thumbnailDataUrl: string;
+  displayId?: string;
+}
+
+export interface DesktopClipSpool {
+  id: string;
+  title: string;
+  createdAt: string;
+  durationMs: number;
+  width?: number;
+  height?: number;
+  mimeType: string;
+  bytes: number;
+  status: "recording" | "saved" | "uploaded" | "error";
+  sourceName?: string;
+  hasCamera: boolean;
+  hasAudio: boolean;
+  hasThumbnail: boolean;
+  videoPath: string;
+  clipId?: string;
+  error?: string;
+}
+
+export interface DesktopClipHudState {
+  phase: "idle" | "countdown" | "recording" | "paused";
+  countdown?: number;
+  durationMs?: number;
+  level?: number;
+}
+
+export interface DesktopClipsApi {
+  listSources(): Promise<{ sources: DesktopClipSource[]; ffmpegAvailable: boolean }>;
+  startSpool(input: { id: string; title: string; mimeType: string; sourceName?: string; hasCamera?: boolean; hasAudio?: boolean }): Promise<DesktopClipSpool>;
+  appendChunk(input: { id: string; videoBase64?: string; audioPcmBase64?: string; durationMs?: number }): Promise<{ bytes: number }>;
+  saveThumbnail(input: { id: string; pngBase64: string }): Promise<{ ok: true }>;
+  finishSpool(input: { id: string; durationMs: number; width?: number; height?: number }): Promise<DesktopClipSpool>;
+  markSpool(input: { id: string; status: DesktopClipSpool["status"]; clipId?: string; error?: string }): Promise<DesktopClipSpool | undefined>;
+  listSpools(): Promise<DesktopClipSpool[]>;
+  uploadSpoolToPod(input: { id: string; origin: string; token?: string; title?: string }): Promise<{ clip: unknown }>;
+  deleteSpool(id: string): Promise<boolean>;
+  exportClip(input: {
+    title: string;
+    format: "webm" | "mp4";
+    videoUrl?: string;
+    token?: string;
+    spoolId?: string;
+    trimStartMs?: number;
+    trimEndMs?: number;
+  }): Promise<{ savedPath?: string; canceled?: boolean; usedFfmpeg?: boolean }>;
+  updateHud(state: DesktopClipHudState): void;
+  onHudCommand(listener: (cmd: { action: string }) => void): () => void;
+}
+
 export interface HelmDesktopBridge {
   platform: string;
   window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
@@ -182,6 +259,10 @@ export interface HelmDesktopBridge {
   browser: DesktopBrowserApi;
   /** System-wide voice-to-text dictation (global hotkey, floating HUD, crash-safe audio spool, OS paste). */
   dictation?: DesktopDictationApi;
+  /** OS & per-site browser permissions manager (with live OS-vs-Site diagnostic log). */
+  permissions?: DesktopPermissionsApi;
+  /** Crash-safe local-first screen & camera Clip recorder (Loom alternative). */
+  clips?: DesktopClipsApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
 }

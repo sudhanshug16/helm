@@ -1,0 +1,564 @@
+/**
+ * Crash-safe local Clip recorder support in Electron main process (Helm's local-first Loom):
+ *  - Enumerates screens & windows with live thumbnails via `desktopCapturer.getSources`
+ *  - Streams video chunks (`raw.webm`) + parallel 16kHz mono PCM (`audio.pcm` -> `audio.wav`) straight to disk
+ *    so even an app crash mid-10-minute recording leaves a recoverable video on disk
+ *  - Floating non-intrusive Recording Controls HUD pill (Pause / Resume / Restart / Stop / Cancel) with
+ *    `type: "panel"` + `skipTransformProcessType: true` + `setContentProtection(true)`
+ *  - Native Save-As Export (`.webm` instant copy; `.mp4` and trimmed exports via `ffmpeg` when installed)
+ *  - Global shortcut (`CommandOrControl+Shift+2`) to start/stop recording from anywhere
+ */
+import { execFile } from "node:child_process";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
+import type { DesktopClipHudState, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
+import { EVENTS } from "./channels";
+
+const MAX_SAVED_SPOOLS = 30;
+const DEFAULT_CLIP_SHORTCUT = "CommandOrControl+Shift+2";
+
+function pcm16ToWavBuffer(pcm: Uint8Array, sampleRate = 16000): Buffer {
+  const header = Buffer.alloc(44);
+  const dataSize = pcm.byteLength;
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)]);
+}
+
+function runFfmpeg(args: string[]): Promise<{ ok: boolean; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile("ffmpeg", args, { timeout: 10 * 60 * 1000 }, (error, _stdout, stderr) => {
+      resolve({ ok: !error, stderr: String(stderr ?? "").trim() });
+    });
+  });
+}
+
+function probeFfmpeg(): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("ffmpeg", ["-version"], { timeout: 2500 }, (error) => resolve(!error));
+  });
+}
+
+const CLIP_HUD_HTML = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    height: 44px; padding: 0 12px 0 14px; border-radius: 999px;
+    background: rgba(15, 17, 23, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+    color: #f4f5f7; font-size: 12px; font-weight: 500;
+    -webkit-app-region: drag;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; flex-shrink: 0; animation: pulse 1.2s ease-in-out infinite; }
+  .dot.paused { background: #f59e0b; animation: none; }
+  .dot.countdown { background: #60a5fa; animation: none; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .timer { font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 600; min-width: 42px; color: #f9fafb; }
+  .meter { width: 28px; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
+  .meter-fill { height: 100%; width: 12%; background: #22c55e; border-radius: 999px; transition: width 70ms ease-out; }
+  .sep { width: 1px; height: 18px; background: rgba(255,255,255,0.14); margin: 0 2px; }
+  button {
+    -webkit-app-region: no-drag;
+    border: 0; background: rgba(255,255,255,0.08); color: #f3f4f6;
+    height: 28px; padding: 0 10px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  }
+  button:hover { background: rgba(255,255,255,0.18); }
+  #btn-stop { background: #ef4444; color: #fff; }
+  #btn-stop:hover { background: #dc2626; }
+  #btn-cancel { color: #fca5a5; }
+</style>
+</head>
+<body>
+  <div id="pill">
+    <span id="dot" class="dot"></span>
+    <span id="timer" class="timer">0:00</span>
+    <span class="meter"><span id="meter-fill" class="meter-fill"></span></span>
+    <span class="sep"></span>
+    <button id="btn-pause" type="button" title="Pause / Resume">Pause</button>
+    <button id="btn-restart" type="button" title="Restart">Restart</button>
+    <button id="btn-stop" type="button" title="Finish & save">Stop</button>
+    <button id="btn-cancel" type="button" title="Discard">✕</button>
+  </div>
+  <script>
+    const dot = document.getElementById("dot");
+    const timer = document.getElementById("timer");
+    const fill = document.getElementById("meter-fill");
+    const btnPause = document.getElementById("btn-pause");
+    function fmt(ms) {
+      const s = Math.max(0, Math.floor((ms || 0) / 1000));
+      const m = Math.floor(s / 60);
+      return m + ":" + String(s % 60).padStart(2, "0");
+    }
+    function send(action) {
+      document.title = "HELM_CLIP_CMD:" + action + ":" + Date.now();
+    }
+    btnPause.addEventListener("click", () => send("toggle-pause"));
+    document.getElementById("btn-restart").addEventListener("click", () => send("restart"));
+    document.getElementById("btn-stop").addEventListener("click", () => send("stop"));
+    document.getElementById("btn-cancel").addEventListener("click", () => send("cancel"));
+    window.__helmClipHudUpdate = function(state) {
+      const phase = state.phase || "idle";
+      if (phase === "countdown") {
+        dot.className = "dot countdown";
+        timer.textContent = String(state.countdown || 3) + "…";
+        fill.style.width = "0%";
+        btnPause.style.display = "none";
+        return;
+      }
+      btnPause.style.display = "inline-flex";
+      dot.className = phase === "paused" ? "dot paused" : "dot";
+      btnPause.textContent = phase === "paused" ? "Resume" : "Pause";
+      timer.textContent = fmt(state.durationMs);
+      const pct = Math.max(6, Math.min(100, Math.round((state.level || 0) * 100)));
+      fill.style.width = pct + "%";
+    };
+  </script>
+</body>
+</html>`;
+
+export class ClipsManager {
+  readonly spoolsDir: string;
+  private hudWin?: BrowserWindow;
+  private hudReady = false;
+  private pendingHud?: DesktopClipHudState;
+  private shortcutRegistered = false;
+  private disposed = false;
+
+  constructor(
+    userDataDir: string,
+    private readonly getMainWindow: () => BrowserWindow | undefined,
+  ) {
+    this.spoolsDir = join(userDataDir, "clips", "spools");
+    mkdirSync(this.spoolsDir, { recursive: true });
+    this.registerDefaultShortcut();
+  }
+
+  private registerDefaultShortcut(): void {
+    try {
+      const ok = globalShortcut.register(DEFAULT_CLIP_SHORTCUT, () => {
+        const win = this.getMainWindow();
+        if (win && !win.isDestroyed()) {
+          win.webContents.send(EVENTS.clipHudCommand, { action: "shortcut-toggle" });
+        }
+      });
+      this.shortcutRegistered = ok;
+    } catch {
+      this.shortcutRegistered = false;
+    }
+  }
+
+  /* --------------------------- source discovery --------------------------- */
+
+  async listSources(): Promise<{ sources: DesktopClipSource[]; ffmpegAvailable: boolean }> {
+    const [rawSources, ffmpegAvailable] = await Promise.all([
+      desktopCapturer.getSources({
+        types: ["screen", "window"],
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: false,
+      }),
+      probeFfmpeg(),
+    ]);
+    const sources: DesktopClipSource[] = rawSources
+      .filter((s) => s.name && !s.name.startsWith("HELM_CLIP_CMD:"))
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.id.startsWith("screen:") ? "screen" : "window",
+        thumbnailDataUrl: s.thumbnail.isEmpty() ? "" : s.thumbnail.toDataURL(),
+        displayId: s.display_id || undefined,
+      }));
+    return { sources, ffmpegAvailable };
+  }
+
+  /* -------------------------- crash-safe spooling ------------------------- */
+
+  private spoolDir(id: string): string {
+    const safe = id.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!safe) throw new Error("Invalid clip spool ID");
+    return join(this.spoolsDir, safe);
+  }
+
+  private metaPath(id: string): string {
+    return join(this.spoolDir(id), "meta.json");
+  }
+
+  private writeSpoolMeta(meta: DesktopClipSpool): void {
+    const dir = this.spoolDir(meta.id);
+    mkdirSync(dir, { recursive: true });
+    const target = this.metaPath(meta.id);
+    const tmp = `${target}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(meta, null, 2), "utf8");
+    renameSync(tmp, target);
+  }
+
+  private readSpoolMeta(id: string): DesktopClipSpool | undefined {
+    try {
+      const file = this.metaPath(id);
+      if (!existsSync(file)) return undefined;
+      return JSON.parse(readFileSync(file, "utf8")) as DesktopClipSpool;
+    } catch {
+      return undefined;
+    }
+  }
+
+  startSpool(input: { id: string; title: string; mimeType: string; sourceName?: string; hasCamera?: boolean; hasAudio?: boolean }): DesktopClipSpool {
+    const dir = this.spoolDir(input.id);
+    mkdirSync(dir, { recursive: true });
+    const videoPath = join(dir, "raw.webm");
+    writeFileSync(videoPath, Buffer.alloc(0));
+    if (input.hasAudio) {
+      writeFileSync(join(dir, "audio.pcm"), Buffer.alloc(0));
+    }
+    const meta: DesktopClipSpool = {
+      id: input.id,
+      title: input.title || "Untitled Clip",
+      createdAt: new Date().toISOString(),
+      durationMs: 0,
+      mimeType: input.mimeType || "video/webm",
+      bytes: 0,
+      status: "recording",
+      sourceName: input.sourceName,
+      hasCamera: Boolean(input.hasCamera),
+      hasAudio: Boolean(input.hasAudio),
+      hasThumbnail: false,
+      videoPath,
+    };
+    this.writeSpoolMeta(meta);
+    return meta;
+  }
+
+  appendChunk(input: { id: string; videoBase64?: string; audioPcmBase64?: string; durationMs?: number }): { bytes: number } {
+    const meta = this.readSpoolMeta(input.id);
+    if (!meta) throw new Error(`Clip spool not found: ${input.id}`);
+    const dir = this.spoolDir(input.id);
+    if (input.videoBase64) {
+      const buf = Buffer.from(input.videoBase64, "base64");
+      appendFileSync(join(dir, "raw.webm"), buf);
+      meta.bytes += buf.byteLength;
+    }
+    if (input.audioPcmBase64) {
+      const pcm = Buffer.from(input.audioPcmBase64, "base64");
+      appendFileSync(join(dir, "audio.pcm"), pcm);
+      meta.hasAudio = true;
+    }
+    if (input.durationMs !== undefined) {
+      meta.durationMs = Math.max(meta.durationMs, Math.round(input.durationMs));
+    }
+    this.writeSpoolMeta(meta);
+    return { bytes: meta.bytes };
+  }
+
+  saveThumbnail(input: { id: string; pngBase64: string }): { ok: true } {
+    const meta = this.readSpoolMeta(input.id);
+    if (!meta) throw new Error(`Clip spool not found: ${input.id}`);
+    const dir = this.spoolDir(input.id);
+    writeFileSync(join(dir, "thumb.png"), Buffer.from(input.pngBase64, "base64"));
+    meta.hasThumbnail = true;
+    this.writeSpoolMeta(meta);
+    return { ok: true };
+  }
+
+  finishSpool(input: { id: string; durationMs: number; width?: number; height?: number }): DesktopClipSpool {
+    const meta = this.readSpoolMeta(input.id);
+    if (!meta) throw new Error(`Clip spool not found: ${input.id}`);
+    const dir = this.spoolDir(input.id);
+    const pcmPath = join(dir, "audio.pcm");
+    if (existsSync(pcmPath)) {
+      const pcm = readFileSync(pcmPath);
+      if (pcm.byteLength > 0) {
+        writeFileSync(join(dir, "audio.wav"), pcm16ToWavBuffer(pcm, 16000));
+        meta.hasAudio = true;
+      }
+      try { rmSync(pcmPath, { force: true }); } catch { /* ignore */ }
+    }
+    const videoPath = join(dir, "raw.webm");
+    meta.bytes = existsSync(videoPath) ? statSync(videoPath).size : meta.bytes;
+    meta.durationMs = Math.max(0, Math.round(input.durationMs));
+    meta.width = input.width;
+    meta.height = input.height;
+    meta.status = "saved";
+    this.writeSpoolMeta(meta);
+    this.pruneOldSpools();
+    return meta;
+  }
+
+  markSpool(input: { id: string; status: DesktopClipSpool["status"]; clipId?: string; error?: string }): DesktopClipSpool | undefined {
+    const meta = this.readSpoolMeta(input.id);
+    if (!meta) return undefined;
+    meta.status = input.status;
+    if (input.clipId) meta.clipId = input.clipId;
+    if (input.error !== undefined) meta.error = input.error;
+    this.writeSpoolMeta(meta);
+    return meta;
+  }
+
+  listSpools(): DesktopClipSpool[] {
+    if (!existsSync(this.spoolsDir)) return [];
+    const list: DesktopClipSpool[] = [];
+    for (const entry of readdirSync(this.spoolsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const meta = this.readSpoolMeta(entry.name);
+      if (!meta) continue;
+      const videoPath = join(this.spoolsDir, entry.name, "raw.webm");
+      if (!existsSync(videoPath) || statSync(videoPath).size === 0) continue;
+      list.push(meta);
+    }
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** Upload a finished local spool directly from disk to the connected Helm pod (`POST /api/clips/upload`) without inflating renderer RAM. */
+  async uploadSpoolToPod(input: { id: string; origin: string; token?: string; title?: string }): Promise<{ clip: unknown }> {
+    const meta = this.readSpoolMeta(input.id);
+    if (!meta) throw new Error(`Clip spool not found: ${input.id}`);
+    const dir = this.spoolDir(input.id);
+    const videoPath = join(dir, "raw.webm");
+    if (!existsSync(videoPath) || statSync(videoPath).size === 0) {
+      throw new Error("Recorded video file is empty");
+    }
+
+    // If the app crashed before `finishSpool` converted audio.pcm -> audio.wav, finalize it right now!
+    const pcmPath = join(dir, "audio.pcm");
+    const wavPath = join(dir, "audio.wav");
+    if (existsSync(pcmPath) && !existsSync(wavPath)) {
+      const pcm = readFileSync(pcmPath);
+      if (pcm.byteLength > 0) writeFileSync(wavPath, pcm16ToWavBuffer(pcm, 16000));
+    }
+
+    const form = new FormData();
+    form.set("meta", JSON.stringify({
+      title: input.title || meta.title,
+      durationMs: meta.durationMs,
+      width: meta.width,
+      height: meta.height,
+      mimeType: meta.mimeType,
+      hasCamera: meta.hasCamera,
+      sourceName: meta.sourceName,
+    }));
+    form.set("video", new Blob([readFileSync(videoPath)], { type: meta.mimeType }), "video.webm");
+    if (existsSync(wavPath) && statSync(wavPath).size > 44) {
+      form.set("audio", new Blob([readFileSync(wavPath)], { type: "audio/wav" }), "audio.wav");
+    }
+    const thumbPath = join(dir, "thumb.png");
+    if (existsSync(thumbPath) && statSync(thumbPath).size > 0) {
+      form.set("thumb", new Blob([readFileSync(thumbPath)], { type: "image/png" }), "thumb.png");
+    }
+
+    const uploadUrl = `${input.origin.replace(/\/+$/, "")}/api/clips/upload`;
+    const headers: Record<string, string> = {};
+    if (input.token) headers.authorization = `Bearer ${input.token}`;
+    const res = await fetch(uploadUrl, { method: "POST", headers, body: form });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`Pod upload failed (${res.status}): ${text || res.statusText}`);
+    }
+    const data = (await res.json()) as { clip: { id?: string } };
+    this.markSpool({ id: input.id, status: "uploaded", clipId: data.clip?.id });
+    return data;
+  }
+
+  deleteSpool(id: string): boolean {
+    const dir = this.spoolDir(id);
+    if (!existsSync(dir)) return false;
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  }
+
+  /** Export a recorded clip (from pod URL or local spool) as `.webm` or `.mp4` (with optional trim when ffmpeg is available). */
+  async exportClip(input: {
+    title: string;
+    format: "webm" | "mp4";
+    videoUrl?: string;
+    token?: string;
+    spoolId?: string;
+    trimStartMs?: number;
+    trimEndMs?: number;
+  }): Promise<{ savedPath?: string; canceled?: boolean; usedFfmpeg?: boolean }> {
+    const win = this.getMainWindow();
+    const safeName = (input.title || "helm-clip").replace(/[^a-zA-Z0-9._ -]+/g, "_").trim() || "helm-clip";
+    const wantMp4 = input.format === "mp4";
+    const hasFfmpeg = await probeFfmpeg();
+    if (wantMp4 && !hasFfmpeg) {
+      throw new Error("MP4 export requires ffmpeg on PATH (install via `brew install ffmpeg` or export as WebM instead).");
+    }
+
+    const picked = await dialog.showSaveDialog(win ?? ({} as BrowserWindow), {
+      title: "Export Clip",
+      defaultPath: `${safeName}.${input.format}`,
+      filters: wantMp4
+        ? [{ name: "MP4 Video", extensions: ["mp4"] }]
+        : [{ name: "WebM Video", extensions: ["webm"] }],
+    });
+    if (picked.canceled || !picked.filePath) return { canceled: true };
+
+    let sourcePath: string | undefined;
+    let tempDownload: string | undefined;
+    try {
+      if (input.spoolId) {
+        const candidate = join(this.spoolDir(input.spoolId), "raw.webm");
+        if (existsSync(candidate)) sourcePath = candidate;
+      }
+      if (!sourcePath && input.videoUrl) {
+        const headers: Record<string, string> = {};
+        if (input.token) headers.authorization = `Bearer ${input.token}`;
+        const res = await fetch(input.videoUrl, { headers });
+        if (!res.ok) throw new Error(`Could not fetch clip video (${res.status})`);
+        tempDownload = join(this.spoolsDir, `.export-${Date.now()}.webm`);
+        writeFileSync(tempDownload, Buffer.from(await res.arrayBuffer()));
+        sourcePath = tempDownload;
+      }
+      if (!sourcePath) throw new Error("No video source found for export.");
+
+      const hasTrim = (input.trimStartMs ?? 0) > 0 || (input.trimEndMs !== undefined && input.trimEndMs > 0);
+      if (!wantMp4 && !hasTrim) {
+        copyFileSync(sourcePath, picked.filePath);
+        shell.showItemInFolder(picked.filePath);
+        return { savedPath: picked.filePath, usedFfmpeg: false };
+      }
+
+      if (!hasFfmpeg) {
+        // Fallback when user asked for trimmed WebM without ffmpeg: save full WebM cleanly.
+        copyFileSync(sourcePath, picked.filePath);
+        shell.showItemInFolder(picked.filePath);
+        return { savedPath: picked.filePath, usedFfmpeg: false };
+      }
+
+      const args: string[] = ["-y"];
+      if ((input.trimStartMs ?? 0) > 0) args.push("-ss", String((input.trimStartMs ?? 0) / 1000));
+      args.push("-i", sourcePath);
+      if (input.trimEndMs !== undefined && input.trimEndMs > (input.trimStartMs ?? 0)) {
+        args.push("-t", String((input.trimEndMs - (input.trimStartMs ?? 0)) / 1000));
+      }
+      if (wantMp4) {
+        args.push("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", picked.filePath);
+      } else {
+        args.push("-c", "copy", picked.filePath);
+      }
+      const res = await runFfmpeg(args);
+      if (!res.ok) throw new Error(`ffmpeg export failed: ${res.stderr.slice(-300)}`);
+      shell.showItemInFolder(picked.filePath);
+      return { savedPath: picked.filePath, usedFfmpeg: true };
+    } finally {
+      if (tempDownload) try { rmSync(tempDownload, { force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  private pruneOldSpools(): void {
+    const all = this.listSpools().filter((s) => s.status === "uploaded");
+    for (const stale of all.slice(MAX_SAVED_SPOOLS)) {
+      this.deleteSpool(stale.id);
+    }
+  }
+
+  /* ----------------------- floating recording HUD ------------------------- */
+
+  private ensureHudWindow(): BrowserWindow {
+    if (this.hudWin && !this.hudWin.isDestroyed()) return this.hudWin;
+    this.hudReady = false;
+    const win = new BrowserWindow({
+      width: 340,
+      height: 60,
+      show: false,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      focusable: true,
+      hasShadow: false,
+      ...(process.platform === "darwin" ? { type: "panel" as const } : {}),
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    // Keep the HUD controls out of recorded screen frames where supported by the OS.
+    try { win.setContentProtection(true); } catch { /* unsupported */ }
+    try {
+      win.setAlwaysOnTop(true, "floating");
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+    } catch { /* unsupported */ }
+
+    win.on("page-title-updated", (_event, title) => {
+      if (!title.startsWith("HELM_CLIP_CMD:")) return;
+      const action = title.split(":")[1];
+      const mainWin = this.getMainWindow();
+      if (action && mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send(EVENTS.clipHudCommand, { action });
+      }
+    });
+
+    win.webContents.once("did-finish-load", () => {
+      this.hudReady = true;
+      if (this.pendingHud) this.pushHudState(this.pendingHud);
+    });
+    void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(CLIP_HUD_HTML)}`);
+    this.hudWin = win;
+    return win;
+  }
+
+  private positionHud(win: BrowserWindow): void {
+    const cursor = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cursor);
+    const { x, y, width, height } = display.workArea;
+    const [w = 340, h = 60] = win.getSize();
+    win.setPosition(Math.round(x + (width - w) / 2), Math.round(y + height - h - 22), false);
+  }
+
+  private pushHudState(state: DesktopClipHudState): void {
+    if (!this.hudWin || this.hudWin.isDestroyed() || !this.hudReady) return;
+    void this.hudWin.webContents.executeJavaScript(`window.__helmClipHudUpdate && window.__helmClipHudUpdate(${JSON.stringify(state)})`).catch(() => {});
+  }
+
+  updateHud(state: DesktopClipHudState): void {
+    if (this.disposed) return;
+    if (state.phase === "idle") {
+      this.pendingHud = undefined;
+      if (this.hudWin && !this.hudWin.isDestroyed()) this.hudWin.hide();
+      return;
+    }
+    const win = this.ensureHudWindow();
+    this.pendingHud = state;
+    if (!win.isVisible()) {
+      this.positionHud(win);
+      win.showInactive();
+    }
+    this.pushHudState(state);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.shortcutRegistered) {
+      try { globalShortcut.unregister(DEFAULT_CLIP_SHORTCUT); } catch { /* ignore */ }
+      this.shortcutRegistered = false;
+    }
+    if (this.hudWin && !this.hudWin.isDestroyed()) {
+      this.hudWin.destroy();
+    }
+    this.hudWin = undefined;
+  }
+}

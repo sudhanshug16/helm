@@ -8,6 +8,7 @@ import {
   DictationTranscribeInput,
   DictationTranscribeResult,
 } from "./dictation";
+import { ClipId, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import { DiagnosticsResult } from "./diagnostics";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
 import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
@@ -443,6 +444,36 @@ export const DaemonSystemMethods = {
     z.object({}).default({}),
     z.object({ ok: z.literal(true) }),
     "Clear saved dictation history.",
+  ),
+  "clips.list": method(
+    z.object({}).default({}),
+    z.object({ clips: z.array(ClipRecord) }),
+    "List recorded Helm Clips stored on this pod.",
+  ),
+  "clips.get": method(
+    z.object({ id: ClipId }),
+    z.object({ clip: ClipRecord }),
+    "Read metadata, transcript, summary, and watch URLs for a single Clip.",
+  ),
+  "clips.update": method(
+    ClipUpdateInput,
+    z.object({ clip: ClipRecord }),
+    "Update a Clip's title, trim markers, transcript, or summary.",
+  ),
+  "clips.delete": method(
+    z.object({ id: ClipId }),
+    z.object({ deleted: z.boolean() }),
+    "Delete a recorded Clip and its media files from this pod.",
+  ),
+  "clips.transcribe": method(
+    ClipTranscribeInput,
+    z.object({ clip: ClipRecord }),
+    "Transcribe a recorded Clip's audio using Helm's configured speech-to-text provider.",
+  ),
+  "clips.summarize": method(
+    z.object({ id: ClipId }),
+    z.object({ clip: ClipRecord }),
+    "Generate a title, summary, and action items from a Clip's transcript.",
   ),
 };
 export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;

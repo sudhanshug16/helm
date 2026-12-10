@@ -200,7 +200,10 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(isShellShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false })).toBe(false);
     const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
     expect(manager).toContain("const SHELL_SHORTCUT = /^[pj,1-9]$/i;");
-    expect(manager).toContain("setPermissionCheckHandler");
+    expect(manager).toContain("attachToSession(this.ses)");
+    const permsManager = readFileSync(join(import.meta.dir, "..", "..", "electron/permissions-manager.ts"), "utf8");
+    expect(permsManager).toContain("setPermissionCheckHandler");
+    expect(permsManager).toContain("setDisplayMediaRequestHandler");
     const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
     expect(preload).toContain("ServiceWorkerRegistration.prototype.showNotification");
   });

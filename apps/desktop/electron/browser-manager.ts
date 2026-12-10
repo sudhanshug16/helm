@@ -6,7 +6,7 @@
  * agent actions over `webContents.debugger` (CDP 1.3).
  */
 import {
-  BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, dialog, session, shell,
+  BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, session, shell,
   type DownloadItem, type Session, type WebContents,
 } from "electron";
 import { existsSync, rmSync } from "node:fs";
@@ -36,6 +36,7 @@ import {
 import { BrowserStorage } from "./browser-storage";
 import { EVENTS } from "./channels";
 import { ExtensionManager } from "./extension-manager";
+import { PermissionsManager } from "./permissions-manager";
 import { TrayManager } from "./tray-manager";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
@@ -43,8 +44,6 @@ export const BROWSER_PARTITION = "persist:helm-browser";
 const SHELL_SHORTCUT = /^[pj,1-9]$/i;
 /** Chrome-style browser shortcuts forwarded to the shell: ⌘T/W/L/F/D/Y and Shift combos (⇧⌘T reopen, ⇧⌘B bookmarks, ⇧⌘J downloads, ⇧⌘G find prev). */
 const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;
-const ALLOWED_PERMISSIONS = new Set(["clipboard-sanitized-write", "fullscreen", "notifications", "pointerLock"]);
-const PROMPT_PERMISSIONS = new Set(["media", "geolocation"]);
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 3.0;
 const ZOOM_STEP = 0.1;
@@ -75,6 +74,8 @@ export interface BrowserManagerOptions {
   tabPreloadPath?: string;
   /** App root directory (used to locate bundled extensions like uBlock Origin in dev builds). */
   appRoot?: string;
+  /** Persistent OS + per-site permissions manager (fixes looping permission prompts & powers Settings → Permissions). */
+  permissions?: PermissionsManager;
 }
 
 function uniqueDownloadPath(dir: string, rawName: string): string {
@@ -200,19 +201,9 @@ export class BrowserManager {
     void this.extensions.initialize().finally(() => {
       if (!this.disposed) this.restoreSessionIfEnabled();
     });
-    // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
-    this.ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
-    this.ses.setPermissionRequestHandler((contents, permission, callback, details) => {
-      if (ALLOWED_PERMISSIONS.has(permission)) return callback(true);
-      if (!PROMPT_PERMISSIONS.has(permission)) return callback(false);
-      let host = details.requestingUrl;
-      try { host = new URL(details.requestingUrl).host; } catch { /* keep raw */ }
-      const owner = BrowserWindow.fromWebContents(contents) ?? this.win;
-      void dialog.showMessageBox(owner, {
-        type: "question", buttons: ["Allow", "Block"], defaultId: 1, cancelId: 1,
-        message: `${host} wants to use your ${permission === "media" ? "camera / microphone" : "location"}.`,
-      }).then(({ response }) => callback(response === 0), () => callback(false));
-    });
+    // Persistent OS + per-origin permissions (fixes Slack Huddle dialog loops & wires display-capture screen share).
+    const perms = opts.permissions ?? new PermissionsManager(electronApp.getPath("userData"), () => this.win);
+    perms.attachToSession(this.ses);
     this.win.on("blur", this.onWinBlur);
     this.win.on("focus", this.onWinFocus);
     this.win.webContents.on("focus", this.onShellFocus);

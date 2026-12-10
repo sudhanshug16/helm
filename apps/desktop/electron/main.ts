@@ -7,7 +7,9 @@ import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEv
 import { join } from "node:path";
 import { BrowserManager } from "./browser-manager";
 import { EVENTS, IPC } from "./channels";
+import { ClipsManager } from "./clips";
 import { DictationManager } from "./dictation";
+import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { Sidecar, findHelmdBinary } from "./sidecar";
 import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
@@ -19,6 +21,8 @@ const SHELL_ORIGIN = "http://localhost";
 let mainWindow: BrowserWindow | undefined;
 let browserManager: BrowserManager | undefined;
 let dictationManager: DictationManager | undefined;
+let permissionsManager: PermissionsManager | undefined;
+let clipsManager: ClipsManager | undefined;
 /**
  * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
  * (Never `__dirname`: the bundler inlines it at build time.)
@@ -150,6 +154,16 @@ const dictation = () => {
   return dictationManager;
 };
 
+const permissions = () => {
+  if (!permissionsManager) throw new Error("Permissions manager is not ready yet.");
+  return permissionsManager;
+};
+
+const clips = () => {
+  if (!clipsManager) throw new Error("Clips manager is not ready yet.");
+  return clipsManager;
+};
+
 function registerIpc(): void {
   handle(IPC.windowMinimize, () => mainWindow?.minimize());
   handle(IPC.windowToggleMaximize, () => {
@@ -252,6 +266,29 @@ function registerIpc(): void {
   handle(IPC.dictationInsertText, (input: Parameters<DictationManager["insertText"]>[0]) => dictation().insertText(input));
   handle(IPC.dictationPermissions, () => dictation().getPermissions());
   handle(IPC.dictationRequestPermission, (kind: "microphone" | "accessibility") => dictation().requestPermission(kind));
+
+  handle(IPC.permissionsSnapshot, () => permissions().snapshot());
+  handle(IPC.permissionsRequestOs, (kind: Parameters<PermissionsManager["requestOsPermission"]>[0]) => permissions().requestOsPermission(kind));
+  handle(IPC.permissionsOpenOsSettings, (kind: Parameters<PermissionsManager["openOsPermissionSettings"]>[0]) => permissions().openOsPermissionSettings(kind));
+  handle(IPC.permissionsSetSiteRule, (input: { origin: string; capability: Parameters<PermissionsManager["setSiteRule"]>[1]; decision: Parameters<PermissionsManager["setSiteRule"]>[2] }) =>
+    permissions().setSiteRule(input.origin, input.capability, input.decision));
+  handle(IPC.permissionsResetSite, (origin: string) => permissions().resetSite(String(origin)));
+  handle(IPC.permissionsClearAllSites, () => permissions().clearAllSites());
+  handle(IPC.permissionsClearActivity, () => permissions().clearActivity());
+
+  handle(IPC.clipsListSources, () => clips().listSources());
+  handle(IPC.clipsStartSpool, (input: Parameters<ClipsManager["startSpool"]>[0]) => clips().startSpool(input));
+  handle(IPC.clipsAppendChunk, (input: Parameters<ClipsManager["appendChunk"]>[0]) => clips().appendChunk(input));
+  handle(IPC.clipsSaveThumbnail, (input: Parameters<ClipsManager["saveThumbnail"]>[0]) => clips().saveThumbnail(input));
+  handle(IPC.clipsFinishSpool, (input: Parameters<ClipsManager["finishSpool"]>[0]) => clips().finishSpool(input));
+  handle(IPC.clipsMarkSpool, (input: Parameters<ClipsManager["markSpool"]>[0]) => clips().markSpool(input));
+  handle(IPC.clipsListSpools, () => clips().listSpools());
+  handle(IPC.clipsUploadSpool, (input: Parameters<ClipsManager["uploadSpoolToPod"]>[0]) => clips().uploadSpoolToPod(input));
+  handle(IPC.clipsDeleteSpool, (id: string) => clips().deleteSpool(String(id)));
+  handle(IPC.clipsExport, (input: Parameters<ClipsManager["exportClip"]>[0]) => clips().exportClip(input));
+  ipcMain.on(IPC.clipsUpdateHud, (event, state) => {
+    if (fromShell(event) && state && typeof state === "object") clipsManager?.updateHud(state);
+  });
 }
 
 let quitting = false;
@@ -260,6 +297,8 @@ let shutdownPromise: Promise<void> | undefined;
 /** Stop the app-managed helmd (never an external one) and close every tab. */
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
+    clipsManager?.dispose();
+    clipsManager = undefined;
     dictationManager?.dispose();
     dictationManager = undefined;
     browserManager?.dispose();
@@ -312,15 +351,37 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     mainWindow = createWindow();
     rewriteShellOrigin(mainWindow);
+    permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {
+      onChanged: (snapshot) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(EVENTS.permissionsChanged, snapshot);
+        }
+      },
+      onOsBlocked: (entry) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(EVENTS.permissionsOsBlocked, entry);
+        }
+      },
+    });
+    // Allow Helm's own shell frame to access mic/camera/screen for Dictation & Clips (subject to OS permissions).
+    session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
+      if (mainWindow && contents === mainWindow.webContents) {
+        callback(permission === "media" || permission === "display-capture" || permission === "clipboard-read" || permission === "clipboard-sanitized-write");
+        return;
+      }
+      callback(false);
+    });
     browserManager = new BrowserManager(mainWindow, {
       version: app.getVersion(),
       loopbackToken: () => readOwnerToken(),
       tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
       appRoot: appRoot(),
+      permissions: permissionsManager,
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),
     });
+    clipsManager = new ClipsManager(app.getPath("userData"), () => mainWindow);
     const win = mainWindow;
     win.on("close", (event) => {
       // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.
@@ -329,6 +390,8 @@ if (!app.requestSingleInstanceLock()) {
         win.hide();
         return;
       }
+      clipsManager?.dispose();
+      clipsManager = undefined;
       dictationManager?.dispose();
       dictationManager = undefined;
       browserManager?.dispose();

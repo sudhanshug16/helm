@@ -74,6 +74,7 @@ import { createLogger, errorMessage, type Logger } from "./util/log";
 import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
+import { ClipsService, registerClipsTools, type ClipUploadMeta } from "./clips/service";
 import { sseFrame } from "./util/sse";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
@@ -149,6 +150,7 @@ export class HelmDaemon {
   readonly tools: ToolRegistry;
   readonly t3Code: T3CodeIntegration;
   readonly dictation: DictationService;
+  readonly clips: ClipsService;
   /** Pod approval mode: open (default) / decision model / manual Inbox. */
   readonly decisionGate: DecisionModelGate;
   readonly runtime: AgentRuntime;
@@ -368,6 +370,12 @@ export class HelmDaemon {
       logger: this.logger,
     });
     registerDictationTools(this.tools, this.dictation);
+    this.clips = new ClipsService({
+      dataDir: this.config.dataDir,
+      dictation: this.dictation,
+      logger: this.logger,
+    });
+    registerClipsTools(this.tools, this.clips);
     registerT3CodeTools(this.tools, this.t3Code);
     registerCoreTools(this.tools, {
       core: this.core,
@@ -1038,6 +1046,60 @@ export class HelmDaemon {
     app.get("/health", health);
     app.get("/api/health", health);
 
+    /* ------------------------------- Clips -------------------------------- */
+    app.post("/api/clips/upload", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      c.env?.allowSecretWait?.();
+      try {
+        const form = await c.req.formData();
+        const rawMeta = form.get("meta");
+        const meta = (typeof rawMeta === "string" && rawMeta.trim() ? JSON.parse(rawMeta) : {}) as ClipUploadMeta;
+        const videoField = form.get("video");
+        if (!(videoField instanceof Blob)) {
+          return c.json({ error: "missing video file" }, 400);
+        }
+        const video = new Uint8Array(await videoField.arrayBuffer());
+        const audioField = form.get("audio");
+        const audio = audioField instanceof Blob ? new Uint8Array(await audioField.arrayBuffer()) : undefined;
+        const audioMimeType = audioField instanceof Blob ? audioField.type || undefined : undefined;
+        const thumbField = form.get("thumb");
+        const thumb = thumbField instanceof Blob ? new Uint8Array(await thumbField.arrayBuffer()) : undefined;
+        const clip = this.clips.createFromUpload(meta, { video, audio, audioMimeType, thumb });
+        return c.json({ clip }, 201);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 400);
+      }
+    });
+
+    app.get("/clips/:id", (c) => {
+      try {
+        return this.clips.renderWatchPage(c.req.param("id"));
+      } catch {
+        return c.text("Clip not found", 404);
+      }
+    });
+
+    app.get("/clips/:id/video", (c) => {
+      try {
+        return this.clips.serveVideo(c.req.param("id"), c.req.header("range") ?? null);
+      } catch {
+        return c.text("Clip video not found", 404);
+      }
+    });
+
+    app.get("/clips/:id/thumb", (c) => {
+      try {
+        const p = this.clips.thumbFilePath(c.req.param("id"));
+        if (!p) return c.text("Thumbnail not found", 404);
+        return new Response(Bun.file(p), {
+          status: 200,
+          headers: { "content-type": "image/png", "cache-control": "private, max-age=3600" },
+        });
+      } catch {
+        return c.text("Thumbnail not found", 404);
+      }
+    });
+
     /* --------------------------------- RPC -------------------------------- */
     app.post("/api/rpc", async (c) => {
       if (!owner(c)) return unauthorized(c);
@@ -1052,6 +1114,8 @@ export class HelmDaemon {
         (call?.method === "tools.call" && call.params?.name === "helm_request_secret")
         || call?.method === "dictation.transcribe"
         || call?.method === "dictation.retry"
+        || call?.method === "clips.transcribe"
+        || call?.method === "clips.summarize"
       ) {
         c.env?.allowSecretWait?.();
       }

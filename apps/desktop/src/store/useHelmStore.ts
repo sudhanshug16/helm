@@ -35,9 +35,9 @@ type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
-export type Section = "browser" | "app" | "board" | "inbox" | "agents" | "memory" | "settings";
+export type Section = "browser" | "app" | "board" | "inbox" | "agents" | "clips" | "memory" | "settings";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "approvals" | "dictation" | "browser" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "approvals" | "permissions" | "dictation" | "browser" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 
 interface Snapshot {

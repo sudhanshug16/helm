@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Brain, Clock, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2 } from "lucide-react";
+import { Boxes, Brain, Clock, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
@@ -23,14 +23,16 @@ type Item = { key: string; group: string; title: string; meta?: string; mono?: b
 /** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3; Agents and Memory have no number shortcut. */
 const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
-  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "agents", label: "Agents", icon: Boxes }, { id: "memory", label: "Memory", icon: Brain },
+  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "agents", label: "Agents", icon: Boxes },
+  { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
 ];
 
 /** Settings sub-pages, mirrored from the Settings rail (kept here so the palette stays out of the lazy Settings chunk). */
 const settingsItems: { id: SettingsTab; label: string }[] = [
-  { id: "general", label: "General" }, { id: "approvals", label: "Approvals" }, { id: "dictation", label: "Dictation" },
-  { id: "browser", label: "Browser & Extensions" }, { id: "pods", label: "Pods & Mesh" }, { id: "integrations", label: "Integrations" },
-  { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" }, { id: "updates", label: "Updates" },
+  { id: "general", label: "General" }, { id: "approvals", label: "Approvals" }, { id: "permissions", label: "Permissions" },
+  { id: "dictation", label: "Dictation" }, { id: "browser", label: "Browser & Extensions" }, { id: "pods", label: "Pods & Mesh" },
+  { id: "integrations", label: "Integrations" }, { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" },
+  { id: "updates", label: "Updates" },
 ];
 
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
@@ -88,6 +90,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       { key: "browser-downloads", group: "Commands", title: "Browser: Downloads", meta: `⇧${modKey}J`, icon: <Download size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("downloads"); } },
       { key: "browser-extensions", group: "Commands", title: "Browser: Extensions", icon: <Puzzle size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("extensions"); } },
       { key: "ublock-dashboard", group: "Commands", title: "uBlock Origin: Open Dashboard", icon: <Shield size={15} />, run: () => useHelmStore.getState().nativeBrowser?.openExtensionOptions?.({ id: "bundled:ublock-origin" }) },
+      { key: "record-clip", group: "Commands", title: "Record Clip (Loom)", meta: `⇧${modKey}2`, icon: <Video size={15} />, run: () => navigate("clips") },
       { key: "new-web-app", group: "Commands", title: "Add web app", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
       { key: "agent-drawer", group: "Commands", title: "Toggle Agent drawer", meta: `${modKey}J`, icon: <PanelRight size={15} />, run: () => toggleAgentDrawer() },
       ...(activeProjectId ? [{
