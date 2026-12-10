@@ -41,7 +41,7 @@ const check = (ok: boolean, message: string) => {
   if (!ok) failures.push(message);
 };
 
-for (const flavor of ["play", "sideload"] as const) {
+for (const flavor of ["sideload"] as const) {
   const run = introspect(flavor);
   if (run.code !== 0) throw new Error(`expo config failed for ${flavor} (exit ${run.code}):\n${run.stderr}`);
   const config = JSON.parse(run.stdout) as Introspected;
@@ -87,4 +87,4 @@ if (failures.length) {
   console.error(`Android flavor check failed:\n- ${failures.join("\n- ")}`);
   process.exit(1);
 }
-console.log("Android flavor config OK (play, sideload, release version/versionCode, invalid flavor/version rejected)");
+console.log("Android sideload config OK (sideload permissions, release version/versionCode, invalid flavor/version rejected)");

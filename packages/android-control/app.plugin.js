@@ -5,10 +5,10 @@ const service = "dev.helm.androidcontrol.HelmAccessibilityService";
 const receiver = "dev.helm.androidcontrol.HelmSmsReceiver";
 const action = (name) => ({ action: [{ $: { "android:name": name } }] });
 
-/** @type {import("expo/config-plugins").ConfigPlugin<{ flavor?: "play" | "sideload" } | undefined>} */
+/** @type {import("expo/config-plugins").ConfigPlugin<{ flavor?: "sideload" } | undefined>} */
 module.exports = (config, options) => {
-  const flavor = options?.flavor ?? process.env.HELM_BUILD_FLAVOR ?? "play";
-  if (flavor !== "play" && flavor !== "sideload") throw new Error("HELM_BUILD_FLAVOR must be play or sideload");
+  const flavor = options?.flavor ?? process.env.HELM_BUILD_FLAVOR ?? "sideload";
+  if (flavor !== "sideload") throw new Error("HELM_BUILD_FLAVOR must be sideload");
 
   config = withGradleProperties(config, (mod) => {
     mod.modResults = mod.modResults.filter((entry) => entry.type !== "property" || entry.key !== "helm.buildFlavor");

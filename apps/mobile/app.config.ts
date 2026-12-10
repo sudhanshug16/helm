@@ -17,8 +17,8 @@ function resolveReleaseVersion(raw: string | undefined): { version: string; vers
 const iconBackground = "#0B0D10";
 
 export default ({ config }: ConfigContext): ExpoConfig => {
-  const flavor = process.env.HELM_BUILD_FLAVOR ?? "play";
-  if (flavor !== "play" && flavor !== "sideload") throw new Error("HELM_BUILD_FLAVOR must be play or sideload");
+  const flavor = process.env.HELM_BUILD_FLAVOR ?? "sideload";
+  if (flavor !== "sideload") throw new Error("HELM_BUILD_FLAVOR must be sideload");
   const { version, versionCode } = resolveReleaseVersion(process.env.HELM_RELEASE_VERSION);
 
   return withAndroidManifest({
