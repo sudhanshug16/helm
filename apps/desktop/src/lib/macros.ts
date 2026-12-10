@@ -431,104 +431,91 @@ const manifestBase = (id: string, name: string) => ({
   budget: { maxMcpCalls: 20, maxCallsPerTool: 5, maxDurationMs: 30_000, maxRowsReturned: 5_000, blockOnNPlusOne: false },
 });
 
-const STRUCTURED_UI_CODE = `import { defineMacro } from "@helm/macros";
-
-// Structured UI App: an ActiveAdmin-style list + detail screen drawn by Helm's UI Kit.
-export default defineMacro({
-  async render(ctx, params) {
-    const page = Number(params.page ?? 0);
-    const pageSize = 25;
-    // One batched call: never call a tool per row (N+1).
-    const result = await ctx.mcp.call("backend", "list_records", {
-      search: params.q ?? "", status: params.status ?? undefined, offset: page * pageSize, limit: pageSize,
-    });
-    return {
-      title: "Records",
-      blocks: [
-        { type: "header", title: "Records", subtitle: "Live from the backend MCP", badges: [{ label: "Admin", tone: "accent" }] },
-        { type: "metrics", items: [
-          { label: "Total", value: result.total },
-          { label: "Active", value: result.active, tone: "ok" },
-          { label: "Flagged", value: result.flagged, tone: "warn" },
+const STRUCTURED_UI_CODE = `// Structured UI App: an ActiveAdmin-style list + detail screen drawn by Helm's UI Kit.
+export async function render(ctx) {
+  const params = ctx.params ?? {};
+  const page = Number(params.page ?? 0);
+  const pageSize = 25;
+  // One batched call: never call a tool per row (N+1).
+  const result = await ctx.mcp.call("backend", "list_records", {
+    search: params.q ?? "", status: params.status ?? undefined, offset: page * pageSize, limit: pageSize,
+  });
+  return {
+    title: "Records",
+    blocks: [
+      { type: "header", title: "Records", subtitle: "Live from the backend MCP", badges: [{ label: "Admin", tone: "accent" }] },
+      { type: "metrics", items: [
+        { label: "Total", value: result.total },
+        { label: "Active", value: result.active, tone: "ok" },
+        { label: "Flagged", value: result.flagged, tone: "warn" },
+      ] },
+      { type: "filters", fields: [
+        { name: "q", label: "Search", type: "text", placeholder: "Name or email" },
+        { name: "status", label: "Status", type: "select", options: [
+          { label: "Active", value: "active" }, { label: "Deactivated", value: "deactivated" },
         ] },
-        { type: "filters", fields: [
-          { name: "q", label: "Search", type: "text", placeholder: "Name or email" },
-          { name: "status", label: "Status", type: "select", options: [
-            { label: "Active", value: "active" }, { label: "Deactivated", value: "deactivated" },
-          ] },
-        ], values: params },
-        { type: "table", title: "Results", rowIdKey: "id", detailAction: "open",
-          columns: [
-            { key: "id", label: "ID", kind: "mono" },
-            { key: "name", label: "Name" },
-            { key: "status", label: "Status", kind: "badge" },
-            { key: "updated_at", label: "Updated", kind: "date" },
-          ],
-          rows: result.items,
-          pagination: { page, pageSize, total: result.total },
-          rowActions: [{ id: "deactivate", label: "Deactivate", action: "deactivate", tone: "danger",
-            confirm: { title: "Deactivate record?", message: "This takes effect immediately.", confirmLabel: "Deactivate" } }],
-        },
-      ],
-    };
-  },
+      ], values: params },
+      { type: "table", title: "Results", rowIdKey: "id", detailAction: "open",
+        columns: [
+          { key: "id", label: "ID", kind: "mono" },
+          { key: "name", label: "Name" },
+          { key: "status", label: "Status", kind: "badge" },
+          { key: "updated_at", label: "Updated", kind: "date" },
+        ],
+        rows: result.items,
+        pagination: { page, pageSize, total: result.total },
+        rowActions: [{ id: "deactivate", label: "Deactivate", action: "deactivate", tone: "danger",
+          confirm: { title: "Deactivate record?", message: "This takes effect immediately.", confirmLabel: "Deactivate" } }],
+      },
+    ],
+  };
+}
 
-  async onAction(ctx, action, payload, params) {
-    if (action === "deactivate") {
-      await ctx.mcp.call("backend", "deactivate_record", { id: payload.rowId });
-      return { toast: { tone: "ok", message: "Record deactivated" } };
-    }
-  },
-});
+export async function onAction(action, payload, ctx) {
+  if (action === "deactivate") {
+    await ctx.mcp.call("backend", "deactivate_record", { id: payload.rowId });
+    return { toast: { tone: "ok", message: "Record deactivated" } };
+  }
+}
 `;
 
-const WEBHOOK_CODE = `import { defineMacro } from "@helm/macros";
-
-// Runs when Helm Hub receives a matching webhook (e.g. POST <webhook URL>/noscrubs/scrubber.deactivated).
-export default defineMacro({
-  async run(ctx) {
-    const event = ctx.event; // { topic, payload, headers }
-    ctx.log.info(\`Received \${event?.topic}\`);
-    const id = event?.payload?.id;
-    if (!id) return { skipped: true };
-    const record = await ctx.mcp.call("backend", "get_record", { id });
-    await ctx.mcp.call("slack", "post_message", {
-      channel: "#alerts",
-      text: \`⚠️ \${record.name} was deactivated by \${event.payload.actor ?? "someone"}\`,
-    });
-    return { notified: true };
-  },
-});
+const WEBHOOK_CODE = `// Runs when Helm Hub receives a matching webhook (e.g. POST <webhook URL>/noscrubs/scrubber.deactivated).
+export async function run(ctx) {
+  const event = ctx.event; // { topic, payload, headers }
+  ctx.log.info(\`Received \${event?.topic}\`);
+  const id = event?.payload?.id;
+  if (!id) return { skipped: true };
+  const record = await ctx.mcp.call("backend", "get_record", { id });
+  await ctx.mcp.call("slack", "post_message", {
+    channel: "#alerts",
+    text: \`⚠️ \${record.name} was deactivated by \${event.payload.actor ?? "someone"}\`,
+  });
+  return { notified: true };
+}
 `;
 
-const SCHEDULED_CODE = `import { defineMacro } from "@helm/macros";
-
-// Scheduled report: one aggregate query, one message.
-export default defineMacro({
-  async run(ctx) {
-    const stats = await ctx.mcp.call("backend", "daily_stats", { days: 1 });
-    const lines = stats.rows.map((row) => \`• \${row.label}: \${row.value}\`).join("\\n");
-    await ctx.mcp.call("slack", "post_message", { channel: "#daily-report", text: \`Daily report\\n\${lines}\` });
-    return { rows: stats.rows.length };
-  },
-});
+const SCHEDULED_CODE = `// Scheduled report: one aggregate query, one message.
+export async function run(ctx) {
+  const stats = await ctx.mcp.call("backend", "daily_stats", { days: 1 });
+  const lines = stats.rows.map((row) => \`• \${row.label}: \${row.value}\`).join("\\n");
+  await ctx.mcp.call("slack", "post_message", { channel: "#daily-report", text: \`Daily report\\n\${lines}\` });
+  return { rows: stats.rows.length };
+}
 `;
 
-const SANDBOX_CODE = `import { defineMacro } from "@helm/macros";
+const SANDBOX_CODE = `// Data for the custom sandboxed UI (ui.html). Read it there as window.helmMacro.initialData.
+export async function render(ctx) {
+  const params = ctx.params ?? {};
+  const result = await ctx.mcp.call("backend", "list_records", { limit: 50, search: params.q ?? "" });
+  return { initialData: { items: result.items, total: result.total } };
+}
 
-// Data for the custom sandboxed UI (ui.html). Read it there as window.helmMacro.initialData.
-export default defineMacro({
-  async render(ctx, params) {
-    const result = await ctx.mcp.call("backend", "list_records", { limit: 50, search: params.q ?? "" });
-    return { data: { items: result.items, total: result.total } };
-  },
-  async onAction(ctx, action, payload) {
-    if (action === "archive") {
-      await ctx.mcp.call("backend", "archive_record", { id: payload.id });
-      return { data: { archived: payload.id } };
-    }
-  },
-});
+export async function onAction(action, payload, ctx) {
+  if (action === "archive") {
+    await ctx.mcp.call("backend", "archive_record", { id: payload.id });
+    return { data: { archived: payload.id } };
+  }
+}
 `;
 
 const SANDBOX_UI = `<!-- Runs in a locked-down iframe: no network, no Helm APIs except window.helmMacro. -->
