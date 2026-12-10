@@ -25,7 +25,7 @@ function parsePatternLines(raw: string): { patterns: string[]; error?: string } 
 
 function WebAppForm({ appId, initial, close }: {
   appId?: string;
-  initial?: { name: string; url: string; icon?: string; urlPatterns?: string[]; showInDock?: boolean; showInTray?: boolean; preloadOnStart?: boolean };
+  initial?: { name: string; url: string; icon?: string; urlPatterns?: string[]; showInTray?: boolean; preloadOnStart?: boolean };
   close: () => void;
 }) {
   const { upsertWebApp, deleteWebApp, openWebApp, notify } = useHelmStore(useShallow((state) => ({
@@ -37,7 +37,7 @@ function WebAppForm({ appId, initial, close }: {
   const [showCustomIcon, setShowCustomIcon] = useState(!!initial?.icon);
   const [patternsText, setPatternsText] = useState((initial?.urlPatterns ?? []).join("\n"));
   const [showPatterns, setShowPatterns] = useState(!!initial?.urlPatterns?.length);
-  const [showInDock, setShowInDock] = useState(!!(initial?.showInDock ?? initial?.showInTray));
+  const [showInTray, setShowInTray] = useState(!!initial?.showInTray);
   const [preloadOnStart, setPreloadOnStart] = useState(initial?.preloadOnStart !== false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const action = useAction();
@@ -55,8 +55,7 @@ function WebAppForm({ appId, initial, close }: {
         url: normalized,
         icon: icon.trim() || null,
         urlPatterns: parsedPatterns.patterns.length ? parsedPatterns.patterns : null,
-        showInDock,
-        showInTray: showInDock,
+        showInTray,
         preloadOnStart,
       });
       notify(`${app.name} ${appId ? "updated" : "added"}`);
@@ -111,10 +110,10 @@ function WebAppForm({ appId, initial, close }: {
       )}
       <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-3.5 py-3">
         <Toggle
-          checked={showInDock}
-          onChange={(next) => { setShowInDock(next); if (next) setPreloadOnStart(true); }}
-          label="Show in Dock / Taskbar"
-          description="Give this app its own icon and live unread badge in the bottom Dock or Taskbar. Right-click it anytime to pop out or hide."
+          checked={showInTray}
+          onChange={(next) => { setShowInTray(next); if (next) setPreloadOnStart(true); }}
+          label="Show in status bar"
+          description="Pin this app's icon and live unread alerts to the top menu bar / system tray. Never clutters ⌘Tab."
         />
         <Toggle
           checked={preloadOnStart}

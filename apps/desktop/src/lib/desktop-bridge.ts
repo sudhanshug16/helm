@@ -96,7 +96,7 @@ export interface DesktopBrowserApi {
   navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;
   setBounds(bounds: DesktopTabBounds): void;
   openDevTools(tabId: number): Promise<void>;
-  /** Sync the user's configured Web Apps so link clicks, preloading & OS tray icons stay up to date. */
+  /** Sync the user's configured Web Apps so link clicks and background preloading stay up to date. */
   setWebApps?(apps: readonly WebApp[]): void;
   /** Pop a Web App out into its own standalone OS window (or focus it if already popped out). */
   popOutApp?(appId: string): Promise<{ poppedOut: string[] }>;
@@ -114,10 +114,8 @@ export interface DesktopBrowserApi {
   onAppBadge?(listener: (badge: DesktopAppBadgeEvent) => void): () => void;
   /** Emitted when Web Apps are popped out into standalone windows or docked back. */
   onPopoutChanged?(listener: (appIds: string[]) => void): () => void;
-  /** Emitted when the user chooses "Hide from Dock" from an OS Dock icon's right-click menu. */
+  /** Emitted when the user chooses "Hide from status bar" from a menu bar icon's right-click menu. */
   onTrayDisabled?(listener: (appId: string) => void): () => void;
-  /** Emitted when the user clicks Helm's own Dock icon while already on a Dock-pinned Web App. */
-  onReturnMain?(listener: () => void): () => void;
 }
 
 export interface HelmDesktopBridge {

@@ -278,10 +278,11 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(html).toContain('aria-label="Open in separate window"');
   });
 
-  test("WebAppModal exposes Show in Dock / Taskbar and Load on startup toggles", () => {
+  test("WebAppModal exposes Show in status bar and Load on startup toggles without Dock shims", () => {
     renderState({ mode: "live", webAppModal: {}, webApps: [slackApp] });
     const html = renderToStaticMarkup(<WebAppModal />);
-    expect(html).toContain("Show in Dock / Taskbar");
+    expect(html).toContain("Show in status bar");
+    expect(html).not.toContain("Show in Dock / Taskbar");
     expect(html).toContain("Load on startup (keep live in background)");
   });
 
@@ -300,82 +301,35 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(html).toContain("Dock back into Helm");
   });
 
-  test("returnFromDockApp drops from a Dock-pinned Web App back to lastNonDockView (or first non-dock sidebar item)", () => {
-    const pinnedSlack: WebApp = { ...slackApp, showInDock: true };
-    renderState({
-      mode: "live",
-      sidebarOrder: [],
-      webApps: [pinnedSlack, adminApp],
-      roles: [orchestrator],
-      defaultRoleId: orchestrator.id,
-      threads: [],
-    });
-
-    // Visit Inbox, then switch to Dock-pinned Slack -> returnFromDockApp returns to Inbox.
-    useHelmStore.getState().navigate("inbox");
-    useHelmStore.getState().openWebApp("app_slack");
-    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack" });
-    useHelmStore.getState().returnFromDockApp();
-    expect(useHelmStore.getState().section).toBe("inbox");
-
-    // Visit non-dock Web App (Admin), then switch to Slack -> returns to Admin.
-    useHelmStore.getState().openWebApp("app_admin");
-    useHelmStore.getState().openWebApp("app_slack");
-    useHelmStore.getState().returnFromDockApp();
-    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
-
-    // No-op when viewing a non-dock Web App.
-    useHelmStore.getState().returnFromDockApp();
-    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
-
-    // Fallback when lastNonDockView is absent: picks first non-dock sidebar item (Admin).
-    renderState({ section: "app", activeAppId: "app_slack", lastNonDockView: undefined });
-    useHelmStore.getState().returnFromDockApp();
-    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
-  });
-
-  test("Electron preload, dock manager, native macOS shim, browser manager, and main wire Badging API, advertised app icons, bottom Dock icons, and Cmd+Tab loop prevention", () => {
+  test("Electron preload, tray manager, browser manager, and main wire Badging API, top status bar alerts, pop-out windows, and a single Helm Dock icon", () => {
     const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
     expect(preload).toContain("setAppBadge");
     expect(preload).toContain("clearAppBadge");
-    expect(preload).toContain("apple-touch-icon");
-    expect(preload).toContain("IPC.tabIcon");
 
-    const dock = readFileSync(join(import.meta.dir, "..", "..", "electron/dock-manager.ts"), "utf8");
-    expect(dock).toContain("helm-dock-shim");
-    expect(dock).toContain("--parent-pid");
-    expect(dock).toContain("rmSync(binPath, { force: true })");
-    expect(dock).toContain("setAppDetails");
-    expect(dock).toContain("setOverlayIcon");
-    expect(dock).toContain("setIconCandidates");
-    expect(dock).toContain("rasterizeDataUrl");
-    expect(dock).not.toContain("new Tray(");
-
-    const shim = readFileSync(join(import.meta.dir, "..", "..", "native/dock-shim/main.m"), "utf8");
-    expect(shim).toContain("setBadgeLabel");
-    expect(shim).toContain("applicationDockMenu");
-    expect(shim).toContain("applicationDidResignActive");
-    expect(shim).toContain("yieldActivationToApplication");
-    expect(shim).toContain("[NSApp hide:nil]");
-    expect(shim).toContain("Hide from Dock");
-    expect(shim).toContain("Pop out into window");
+    const tray = readFileSync(join(import.meta.dir, "..", "..", "electron/tray-manager.ts"), "utf8");
+    expect(tray).toContain("new Tray(");
+    expect(tray).toContain("setTitle(");
+    expect(tray).toContain("Hide from status bar");
+    expect(tray).toContain("fetchUrl");
 
     const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(manager).toContain("new TrayManager(");
     expect(manager).toContain("electronApp.focus({ steal: true })");
     expect(manager).toContain("popOutApp(");
     expect(manager).toContain("dockApp(");
     expect(manager).toContain("handleTabBadge(");
-    expect(manager).toContain("handleTabIcons(");
-    expect(manager).toContain("rasterizeIconInTab(");
     expect(manager).toContain("restoreVisibleTabFocus");
     expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
     expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
+    expect(manager).not.toContain("DockManager");
+    expect(manager).not.toContain("helm-dock-shim");
 
     const nav = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
     expect(nav).toContain("event.currentTarget.blur()");
+    expect(nav).toContain("Show in status bar");
+    expect(nav).not.toContain("Show in Dock / Taskbar");
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
     expect(main).toContain("app.setBadgeCount(");
-    expect(main).toContain("EVENTS.appReturnMain");
   });
 });

@@ -57,7 +57,6 @@ const bridge: HelmDesktopBridge = {
     onAppBadge: (listener) => subscribe(EVENTS.appBadgeChanged, listener),
     onPopoutChanged: (listener) => subscribe(EVENTS.appPopoutChanged, listener),
     onTrayDisabled: (listener) => subscribe(EVENTS.appTrayDisabled, listener),
-    onReturnMain: (listener) => subscribe(EVENTS.appReturnMain, listener),
   },
   dictation: {
     configureShortcut: (input) => invoke(IPC.dictationConfigureShortcut, input),

@@ -331,7 +331,7 @@ export function AppShell() {
     return () => { unsubToggle(); unsubCancel(); };
   }, [mode, session]);
   useEffect(() => {
-    // Keep Helm's OS Dock/app badge strictly for Helm's Inbox (Web Apps show their own OS status bar badges).
+    // Show Helm's Inbox attention count on Helm's single OS Dock badge.
     getDesktopBridge()?.setAppBadge?.(mode === "live" ? count : 0);
   }, [mode, count]);
   useEffect(() => {

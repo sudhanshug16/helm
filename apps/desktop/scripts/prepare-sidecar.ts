@@ -99,23 +99,4 @@ if (import.meta.main) {
   }
   if (process.platform !== "win32") chmodSync(plan.outfile, 0o755);
   console.log(`helmd sidecar ready: ${(statSync(plan.outfile).size / 1024 / 1024).toFixed(1)} MB`);
-
-  // On macOS builds, also compile the tiny native AppKit Dock shim (~50 KB) into resources/bin/
-  // so pinned Web Apps get their own real icons & live red badges in the bottom macOS Dock.
-  if (plan.target.startsWith("darwin") && process.platform === "darwin") {
-    const shimSrc = resolve(DESKTOP_DIR, "native/dock-shim/main.m");
-    const shimOut = join(dirname(plan.outfile), "helm-dock-shim");
-    const arch = plan.target === "darwin-arm64" ? "arm64" : "x86_64";
-    console.log(`compiling macOS dock shim (${arch}) -> ${shimOut}`);
-    const shimRes = Bun.spawnSync(
-      ["clang", "-fobjc-arc", "-framework", "Cocoa", "-O2", "-Wall", "-Wextra", "-arch", arch, shimSrc, "-o", shimOut],
-      { stdio: ["inherit", "inherit", "inherit"] },
-    );
-    if (shimRes.exitCode !== 0) {
-      console.error(`helm-dock-shim build failed (exit ${shimRes.exitCode ?? "signal"})`);
-      process.exit(shimRes.exitCode || 1);
-    }
-    chmodSync(shimOut, 0o755);
-    console.log(`helm-dock-shim ready: ${(statSync(shimOut).size / 1024).toFixed(1)} KB`);
-  }
 }

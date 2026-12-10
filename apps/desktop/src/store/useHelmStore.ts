@@ -19,7 +19,7 @@ import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabOpenInput } fr
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
-import { readSidebarOrder, resolveSidebarItems, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
+import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -260,10 +260,6 @@ interface HelmStore extends Snapshot {
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
-  /** Last visited view that is NOT a Dock-pinned Web App (so clicking Helm's Dock icon returns there). */
-  lastNonDockView?: { section: Section; appId?: string; agentRoleId?: AgentId };
-  /** Return from a Dock-pinned Web App (e.g. Slack) to the last non-dock Helm view (or first non-dock sidebar item). */
-  returnFromDockApp(): void;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
   /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
@@ -608,7 +604,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
-    activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [], lastNonDockView: { section: "board" },
+    activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
     bindNativeBrowser: (api) => {
@@ -630,7 +626,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           appBadges: { ...state.appBadges, [badge.appId]: { count: badge.count, hasDot: badge.hasDot } },
         })));
         const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set({ poppedOutApps }));
-        const unsubReturnMain = api.onReturnMain?.(() => { get().returnFromDockApp(); });
         const unsubTrayDisabled = api.onTrayDisabled?.((appId) => {
           const app = get().webApps.find((item) => item.id === appId);
           if (!app) return;
@@ -640,11 +635,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             url: app.url,
             icon: app.icon ?? null,
             urlPatterns: app.urlPatterns ?? null,
-            showInDock: false,
             showInTray: false,
             preloadOnStart: app.preloadOnStart,
             order: app.order,
-          }).then(() => get().notify(`${app.name} hidden from Dock / Taskbar`), () => {});
+          }).then(() => get().notify(`${app.name} hidden from status bar`), () => {});
         });
         unbindNativeBrowser = () => {
           unsubTabs();
@@ -652,7 +646,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           unsubNotif?.();
           unsubBadge?.();
           unsubPopout?.();
-          unsubReturnMain?.();
           unsubTrayDisabled?.();
         };
         api.setWebApps?.(get().webApps);
@@ -674,49 +667,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { poppedOut } = await native.dockApp(appId);
       set({ poppedOutApps: poppedOut });
     },
-    returnFromDockApp: () => {
-      const state = get();
-      if (state.section !== "app" || !state.activeAppId) return;
-      const activeApp = state.webApps.find((item) => item.id === state.activeAppId);
-      if (!activeApp || !(activeApp.showInDock ?? activeApp.showInTray)) return;
-      const prev = state.lastNonDockView;
-      if (prev) {
-        if (prev.section === "app" && prev.appId) {
-          const prevApp = state.webApps.find((item) => item.id === prev.appId);
-          if (prevApp && !(prevApp.showInDock ?? prevApp.showInTray)) {
-            state.openWebApp(prevApp.id);
-            return;
-          }
-        } else if (prev.section === "agents" && prev.agentRoleId) {
-          state.openAgent(prev.agentRoleId);
-          return;
-        } else if (prev.section !== "app") {
-          state.navigate(prev.section);
-          return;
-        }
-      }
-      // Fallback: first item in the user's sidebar order that does NOT have its own Dock icon.
-      const items = resolveSidebarItems(state.webApps, state.sidebarOrder);
-      const firstNonDock = items.find((item) => item.kind === "section" || !(item.app.showInDock ?? item.app.showInTray));
-      if (firstNonDock?.kind === "app") state.openWebApp(firstNonDock.app.id);
-      else if (firstNonDock?.kind === "section") state.navigate(firstNonDock.sectionId);
-      else state.navigate("board");
-    },
-    navigate: (section) => set({
-      section,
-      taskId: undefined,
-      ...(section !== "app" && { lastNonDockView: { section } }),
-    }),
+    navigate: (section) => set({ section, taskId: undefined }),
     openBrowser: (tabId) => set((state) => ({
       section: "browser",
       taskId: undefined,
       activeBrowserTabId: tabId ?? state.activeBrowserTabId,
-      lastNonDockView: { section: "browser" },
     })),
     openWebApp: (activeAppId, tabId) => {
       const state = get();
-      const app = state.webApps.find((item) => item.id === activeAppId);
-      const isDockPinned = !!(app && (app.showInDock ?? app.showInTray));
       const appTabs = state.browserTabs.filter((tab) => tab.appId === activeAppId);
       const targetTabId = tabId ?? appTabs[0]?.tabId;
       const nextUnread = { ...state.appUnread };
@@ -726,7 +684,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         activeAppId,
         taskId: undefined,
         appUnread: nextUnread,
-        ...(!isDockPinned && { lastNonDockView: { section: "app", appId: activeAppId } }),
         ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
       });
       if (targetTabId !== undefined && state.nativeBrowser) {
@@ -767,7 +724,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         threadId: thread?.id,
         messageId: undefined,
         taskId: undefined,
-        lastNonDockView: { section: "agents", agentRoleId: roleId },
       });
     },
     openWebAppModal: (webAppModal) => set({ webAppModal }),

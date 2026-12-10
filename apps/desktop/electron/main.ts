@@ -208,9 +208,6 @@ function registerIpc(): void {
   ipcMain.on(IPC.tabBadge, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabBadge(event.sender, payload);
   });
-  ipcMain.on(IPC.tabIcon, (event, payload) => {
-    if (payload && typeof payload === "object") browserManager?.handleTabIcons(event.sender, payload);
-  });
 
   handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
   ipcMain.on(IPC.dictationUpdateHud, (event, state) => {
@@ -265,20 +262,11 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   // macOS: clicking Helm's Dock icon brings the hidden window back with its tabs and helmd intact.
-  // If Helm is currently sitting on a Web App that has its own Dock icon (e.g. Slack), return to
-  // the user's last non-dock Helm view (Board / Inbox / Agents / Browser) instead of looping on Slack.
   app.on("activate", () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
-    const win = mainWindow;
-    setTimeout(() => {
-      if (win.isDestroyed() || win.webContents.isDestroyed()) return;
-      if (!browserManager?.wasJustFocusedByDockShim() && browserManager?.isViewingDockPinnedApp()) {
-        win.webContents.send(EVENTS.appReturnMain);
-      }
-    }, 45);
   });
 
   app.on("before-quit", (event) => {
@@ -299,7 +287,6 @@ if (!app.requestSingleInstanceLock()) {
       version: app.getVersion(),
       loopbackToken: () => readOwnerToken(),
       tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
-      appRoot: appRoot(),
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),

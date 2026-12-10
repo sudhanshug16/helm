@@ -9,7 +9,8 @@ import {
   BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, dialog, session, shell,
   type Session, type WebContents,
 } from "electron";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { BrowserActionRequest, BrowserActionResult, PodBrowserTab, WebApp } from "@helm/protocol";
 import type {
   DesktopBridgeStatus, DesktopTabBounds, DesktopTabNavigateInput, DesktopTabOpenInput, DesktopTabUpdateInput,
@@ -23,7 +24,7 @@ import {
   type BridgeSocket,
 } from "./browser-core";
 import { EVENTS } from "./channels";
-import { DockManager, isWebAppPinnedToDock } from "./dock-manager";
+import { TrayManager } from "./tray-manager";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
@@ -48,8 +49,6 @@ export interface BrowserManagerOptions {
   loopbackToken(): string | undefined;
   /** Sandboxed preload script attached to embedded tabs (notification capture + click routing). */
   tabPreloadPath?: string;
-  /** App root directory (used to locate the bundled macOS `helm-dock-shim` binary). */
-  appRoot?: string;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -66,13 +65,12 @@ export class BrowserManager {
   private visibleId?: number;
   private tabHadFocus = false;
   private lastWinTransitionAt = 0;
-  private lastDockShimFocusAt = 0;
   private restoreFocusTimer?: ReturnType<typeof setTimeout>;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
-  private readonly dock: DockManager;
+  private readonly tray: TrayManager;
   readonly bridge: PodBridge;
 
   private readonly onWinBlur = () => {
@@ -108,16 +106,17 @@ export class BrowserManager {
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
     this.ses = session.fromPartition(BROWSER_PARTITION);
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
-    this.dock = new DockManager({
+    // Remove any leftover per-app Dock shim bundles from older Helm builds.
+    try { rmSync(join(electronApp.getPath("userData"), "dock-apps"), { recursive: true, force: true }); } catch { /* ignore */ }
+    this.tray = new TrayManager({
       focusApp: (appId) => this.focusApp(appId),
       popOutApp: (appId) => { this.popOutApp(appId); },
       dockApp: (appId) => { this.dockApp(appId); },
       reloadApp: (appId) => this.reloadApp(appId),
-      disableDock: (appId) => this.disableAppDock(appId),
+      disableTray: (appId) => this.disableAppTray(appId),
       isPoppedOut: (appId) => this.popouts.has(appId),
       fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
-      rasterizeDataUrl: (appId, dataUrl) => this.rasterizeIconInTab(appId, dataUrl),
-    }, opts.appRoot);
+    });
     this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
     // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
     this.ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
@@ -153,7 +152,7 @@ export class BrowserManager {
     return [...this.tabs.values()].map((tab) => ({ ...tab.info }));
   }
 
-  /** Sync configured sidebar Web Apps from the shell for URL→App routing, OS Dock/Taskbar icons, preloading, and home revert. */
+  /** Sync configured sidebar Web Apps from the shell for URL→App routing, status bar icons, preloading, and home revert. */
   setWebApps(apps: readonly WebApp[]): void {
     this.webApps = [...apps];
     for (const tab of this.tabs.values()) {
@@ -161,12 +160,12 @@ export class BrowserManager {
       const app = this.webApps.find((item) => item.id === tab.info.appId);
       if (app) tab.homeUrl = app.url;
     }
-    this.dock.syncApps(this.webApps);
+    this.tray.syncApps(this.webApps);
 
     // Preload configured Web Apps silently in the background (staggered) so Slack / Gmail notifications & badges stay live right from launch.
     let delay = 250;
     for (const app of this.webApps) {
-      if (app.preloadOnStart === false && !isWebAppPinnedToDock(app)) continue;
+      if (app.preloadOnStart === false && !app.showInTray) continue;
       if (this.preloadedApps.has(app.id)) continue;
       this.preloadedApps.add(app.id);
       const hasTab = [...this.tabs.values()].some((tab) => tab.info.appId === app.id);
@@ -188,7 +187,6 @@ export class BrowserManager {
 
   /** Focus a Web App in its pop-out window, or bring Helm to the foreground and switch to it. */
   focusApp(appId: string): void {
-    this.lastDockShimFocusAt = Date.now();
     const popped = this.popouts.get(appId);
     if (popped && !popped.window.isDestroyed()) {
       electronApp.focus({ steal: true });
@@ -268,12 +266,12 @@ export class BrowserManager {
         this.win.contentView.addChildView(tab!.view);
       }
       this.emitPopoutChanged();
-      this.dock.setPopoutWindow(appId, undefined);
+      this.tray.refreshAppMenu(appId);
     });
 
     this.popouts.set(appId, { window: popWin, tabId });
     this.emitPopoutChanged();
-    this.dock.setPopoutWindow(appId, popWin);
+    this.tray.refreshAppMenu(appId);
     if (!tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
     return { poppedOut: [...this.popouts.keys()] };
   }
@@ -303,8 +301,8 @@ export class BrowserManager {
     if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
   }
 
-  private disableAppDock(appId: string): void {
-    this.webApps = this.webApps.map((app) => (app.id === appId ? { ...app, showInDock: false, showInTray: false } : app));
+  private disableAppTray(appId: string): void {
+    this.webApps = this.webApps.map((app) => (app.id === appId ? { ...app, showInTray: false } : app));
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appTrayDisabled, appId);
     }
@@ -313,57 +311,6 @@ export class BrowserManager {
   private emitPopoutChanged(): void {
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appPopoutChanged, [...this.popouts.keys()]);
-    }
-  }
-
-  /** True when the visible embedded tab belongs to a Web App that has its own OS Dock icon. */
-  isViewingDockPinnedApp(): boolean {
-    if (this.visibleId === undefined) return false;
-    const tab = this.tabs.get(this.visibleId);
-    if (!tab?.info.appId) return false;
-    const app = this.webApps.find((item) => item.id === tab.info.appId);
-    return !!app && isWebAppPinnedToDock(app);
-  }
-
-  /** True right after a per-app Dock shim brought Helm to the front (prevents `activate` from bouncing away). */
-  wasJustFocusedByDockShim(): boolean {
-    return Date.now() - this.lastDockShimFocusAt < 500;
-  }
-
-  /** Handle advertised app icon candidates (`manifest.icons`, `apple-touch-icon`, favicons) from a tab. */
-  handleTabIcons(sender: WebContents, raw: { appIcons?: unknown; favicons?: unknown }): void {
-    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
-    const appId = tab?.info.appId;
-    if (!appId) return;
-    const toUrls = (v: unknown) => (Array.isArray(v) ? v.filter((u): u is string => typeof u === "string" && /^(https?:|data:image\/)/i.test(u)) : []);
-    this.dock.setIconCandidates(appId, { appIcons: toUrls(raw.appIcons), favicons: toUrls(raw.favicons) });
-  }
-
-  /** Rasterize an SVG/ICO/WebP `data:` image into a 256x256 PNG using the tab's Chromium `<canvas>`. */
-  private async rasterizeIconInTab(appId: string, dataUrl: string): Promise<string | undefined> {
-    const tab = [...this.tabs.values()].find((item) => item.info.appId === appId && !item.view.webContents.isDestroyed());
-    const target = tab?.view.webContents ?? (!this.win.isDestroyed() && !this.win.webContents.isDestroyed() ? this.win.webContents : undefined);
-    if (!target) return undefined;
-    try {
-      const script = `new Promise((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-          try {
-            const c = document.createElement("canvas");
-            c.width = 256; c.height = 256;
-            const ctx = c.getContext("2d");
-            if (!ctx) return resolve(null);
-            ctx.drawImage(img, 0, 0, 256, 256);
-            resolve(c.toDataURL("image/png"));
-          } catch { resolve(null); }
-        };
-        img.onerror = () => resolve(null);
-        img.src = ${JSON.stringify(dataUrl)};
-      })`;
-      const result = await target.executeJavaScript(script, false);
-      return typeof result === "string" ? result : undefined;
-    } catch {
-      return undefined;
     }
   }
 
@@ -382,7 +329,7 @@ export class BrowserManager {
     const prev = this.appBadges.get(appId);
     if (prev && prev.count === badge.count && prev.hasDot === badge.hasDot) return;
     this.appBadges.set(appId, badge);
-    this.dock.setBadge(appId, badge);
+    this.tray.setBadge(appId, badge);
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appBadgeChanged, { appId, ...badge });
     }
@@ -449,7 +396,7 @@ export class BrowserManager {
       this.popouts.delete(appId);
       try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
       this.emitPopoutChanged();
-      this.dock.setPopoutWindow(appId, undefined);
+      this.tray.refreshAppMenu(appId);
     }
     try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     const contents = tab.view.webContents;
@@ -568,7 +515,7 @@ export class BrowserManager {
     }
     for (const timer of this.preloadTimers) clearTimeout(timer);
     this.preloadTimers.clear();
-    this.dock.dispose();
+    this.tray.dispose();
     for (const popped of this.popouts.values()) {
       try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
     }
@@ -680,7 +627,7 @@ export class BrowserManager {
       const icon = favicons.find((value) => /^(https?:|data:image\/)/.test(value));
       if (icon) {
         tab.info.favIconUrl = icon;
-        if (tab.info.appId) this.dock.setFavicon(tab.info.appId, icon);
+        if (tab.info.appId) this.tray.setFavicon(tab.info.appId, icon);
       } else {
         delete tab.info.favIconUrl;
       }
