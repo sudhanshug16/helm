@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { findExecutable, type Env } from "../acp/presets";
 import type { ToolContext, ToolRegistry } from "../agents/tool-registry";
+import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
 
 export interface T3CodeExecResult {
@@ -30,7 +31,7 @@ export type T3CodeCommandRunner = (binary: string, argv: string[], options: Comm
 const runCommand: T3CodeCommandRunner = async (binary, argv, { env, stdin, timeoutMs, signal }) => {
   signal?.throwIfAborted();
   const proc = Bun.spawn([binary, ...argv], {
-    env,
+    env: childEnv(env, binary),
     stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
     stdout: "pipe",
     stderr: "pipe",

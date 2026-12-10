@@ -2,6 +2,7 @@ import { McpServerConfig } from "@helm/protocol";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SecretStore } from "../secrets";
+import { childEnv } from "../util/child-path";
 import { parseSse } from "../util/sse";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
@@ -154,7 +155,7 @@ class StdioConnection implements Connection {
   constructor(cfg: McpServerConfig, env: Record<string, string>) {
     this.proc = Bun.spawn([cfg.command as string, ...cfg.args], {
       cwd: cfg.cwd,
-      env: { ...process.env, ...env },
+      env: childEnv({ ...process.env, ...env }, cfg.command as string),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "ignore",

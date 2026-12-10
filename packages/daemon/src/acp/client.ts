@@ -1,4 +1,5 @@
 import type { Subprocess } from "bun";
+import { childEnv } from "../util/child-path";
 
 /* -------------------------------------------------------------------------- */
 /* ACP wire types (Agent Client Protocol v1, the subset Helm speaks)          */
@@ -169,7 +170,9 @@ export class AcpProcess {
     try {
       this.proc = Bun.spawn([opts.command, ...opts.args], {
         cwd: opts.cwd,
-        env: Object.fromEntries(Object.entries(opts.env ?? process.env).filter(([, v]) => v !== undefined)) as Record<string, string>,
+        // Enriched PATH: a GUI/launchd-started daemon has a stripped PATH, so `/opt/homebrew/bin/npx`
+        // would fail its `#!/usr/bin/env node` shebang without its own dir (and Homebrew/user dirs) on PATH.
+        env: childEnv(opts.env ?? process.env, opts.command),
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",

@@ -1,4 +1,5 @@
 import { ACP_PRESETS, type AcpAgentInfo, type AcpPreset } from "@helm/protocol";
+import { childEnv } from "../util/child-path";
 import { findExecutable, type Env } from "./presets";
 
 export interface DiscoverOptions {
@@ -12,7 +13,7 @@ export interface DiscoverOptions {
 export async function probeVersion(path: string, env: Env, timeoutMs = 4000): Promise<string | undefined> {
   try {
     const proc = Bun.spawn([path, "--version"], {
-      env: env as Record<string, string>,
+      env: childEnv(env, path),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

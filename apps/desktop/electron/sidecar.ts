@@ -9,7 +9,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readSync, statSync, fstatSync, accessSync, constants } from "node:fs";
 import { request } from "node:http";
-import { delimiter, join } from "node:path";
+import { delimiter, join, posix } from "node:path";
 import { dataDir } from "./pods";
 
 export const LOCAL_PORT = 4242;
@@ -76,6 +76,39 @@ export function findHelmdBinary(appDir?: string): string | undefined {
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   return firstExecutable(bundledCandidates(resourcesPath, appDir))
     ?? firstExecutable(fallbackCandidates(process.env.HOME || process.env.USERPROFILE, process.env.PATH));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Child environment                                                        */
+/* ------------------------------------------------------------------------ */
+
+const PREFIX_DIRS = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"];
+const HOME_DIRS = [".local/bin", ".bun/bin", ".volta/bin", ".mise/shims", ".local/share/mise/shims", ".asdf/shims", ".cargo/bin", ".npm-global/bin"];
+const SYSTEM_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/**
+ * PATH for helmd. An app opened from Finder/Dock/Spotlight inherits launchd's
+ * stripped `/usr/bin:/bin:/usr/sbin:/sbin`, so helmd and everything it spawns
+ * (ACP harnesses via `npx`, git, gh, node, whisper-cli) would miss Homebrew and
+ * user-installed tools. Keeps the inherited order and appends standard
+ * package-manager / user bin dirs that are missing. Windows is left untouched.
+ */
+export function sidecarPath(basePath: string | undefined, home: string | undefined, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") return basePath ?? "";
+  const dirs: string[] = [];
+  const add = (dir: string) => { if (dir && !dirs.includes(dir)) dirs.push(dir); };
+  for (const dir of (basePath ?? "").split(":")) add(dir);
+  for (const dir of PREFIX_DIRS) add(dir);
+  if (home) for (const rel of HOME_DIRS) add(posix.join(home, rel));
+  for (const dir of SYSTEM_DIRS) add(dir);
+  return dirs.join(":");
+}
+
+/** Environment for the helmd child: inherited env, enriched PATH, loopback port. */
+export function sidecarEnv(port: number, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env, HELM_PORT: String(port), HELM_HOST: "auto" };
+  if (platform !== "win32") out.PATH = sidecarPath(env.PATH, env.HOME, platform);
+  return out;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -270,7 +303,7 @@ export class Sidecar {
     let child: ChildProcess;
     try {
       child = spawn(binary, [], {
-        env: { ...process.env, HELM_PORT: String(this.port), HELM_HOST: "auto" },
+        env: sidecarEnv(this.port),
         stdio: ["ignore", fd ?? "ignore", fd ?? "ignore"],
         windowsHide: true,
         detached: false,

@@ -12,6 +12,7 @@ import {
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, relative, sep } from "node:path";
 import type { z } from "zod";
+import { childEnv } from "../util/child-path";
 import type { Logger } from "../util/log";
 import { lintMacroCode, loaderFor, type MacroLintWarning } from "./lint";
 
@@ -50,7 +51,7 @@ export const defaultGitRunner: GitRunner = (args, cwd, env = {}) => {
   try {
     const proc = Bun.spawnSync(["git", ...args], {
       cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", ...env },
+      env: childEnv({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", ...env }),
       stdout: "pipe",
       stderr: "pipe",
     });

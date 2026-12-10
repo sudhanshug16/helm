@@ -1,5 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
+import { buildChildPath, childEnv } from "../util/child-path";
+
+/** `which` over the enriched PATH, so Homebrew/user-installed CLIs resolve under a GUI/launchd daemon. */
+const which = (name: string): string | undefined => Bun.which(name, { PATH: buildChildPath(process.env.PATH) }) ?? undefined;
 
 /** Well-known CLIs probed on PATH. Helm drives SaaS through their official CLIs instead of hand-rolled integrations. */
 export const KNOWN_CLIS: Record<string, string> = {
@@ -101,14 +105,14 @@ export class CliRunner {
 
   private resolvePath(c: { name: string; path?: string }): string | undefined {
     if (c.path) return existsSync(c.path) ? c.path : undefined;
-    return Bun.which(c.name) ?? undefined;
+    return which(c.name);
   }
 
   discover(): CliInfo[] {
     const out: CliInfo[] = [];
     for (const [name, description] of Object.entries(KNOWN_CLIS)) {
       if (this.custom.has(name)) continue;
-      const path = Bun.which(name);
+      const path = which(name);
       if (path) out.push({ name, path, description, custom: false });
     }
     for (const c of this.custom.values()) {
@@ -125,7 +129,7 @@ export class CliRunner {
       return path ? { name, path, description: c.description, custom: true } : undefined;
     }
     if (!(name in KNOWN_CLIS)) return undefined;
-    const path = Bun.which(name);
+    const path = which(name);
     return path ? { name, path, description: KNOWN_CLIS[name] ?? "", custom: false } : undefined;
   }
 
@@ -139,7 +143,7 @@ export class CliRunner {
       stdin: input.stdin !== undefined ? new TextEncoder().encode(input.stdin) : "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, NO_COLOR: "1", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
+      env: childEnv({ ...process.env, NO_COLOR: "1", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }, info.path),
     });
     let timedOut = false;
     const timer = setTimeout(() => {

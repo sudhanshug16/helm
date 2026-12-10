@@ -25,6 +25,7 @@ import {
 import type { ToolRegistry } from "../agents/tool-registry";
 import type { SecretStore } from "../secrets";
 import { findExecutable } from "../acp/presets";
+import { childEnv } from "../util/child-path";
 import type { Logger } from "../util/log";
 
 type Env = Record<string, string | undefined>;
@@ -130,7 +131,7 @@ const MIME_EXT: Record<string, string> = {
 
 function defaultCliRunner(binary: string, args: string[], timeoutMs: number): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(binary, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(binary, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: childEnv(process.env, binary) }, (error, stdout, stderr) => {
       if (error && (error as NodeJS.ErrnoException).code === "ENOENT") return reject(error);
       const exitCode = error && typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : error ? 1 : 0;
       resolve({ exitCode, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });

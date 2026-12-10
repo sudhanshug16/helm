@@ -11,7 +11,7 @@ import {
   type ActionContext, type BridgeHost, type BridgeSocket, type CdpDebugger,
 } from "../../electron/browser-core";
 import { dataDir, readConfig, readOwnerToken, writeConfig } from "../../electron/pods";
-import { Sidecar, bundledCandidates, fallbackCandidates, firstExecutable, isHelmHealthResponse, probeLocalHealth } from "../../electron/sidecar";
+import { Sidecar, bundledCandidates, fallbackCandidates, firstExecutable, isHelmHealthResponse, probeLocalHealth, sidecarEnv, sidecarPath } from "../../electron/sidecar";
 import { assetNames, checksumFor, githubReleasePath, installation } from "../../electron/updater";
 import { hostTarget, resolveTarget, sidecarPlan } from "../../scripts/prepare-sidecar";
 
@@ -490,6 +490,20 @@ describe("electron/sidecar", () => {
       writeFileSync(join(pathDir, "plain"), "data");
       expect(firstExecutable([join(pathDir, "plain")])).toBeUndefined();
     }
+  });
+
+  test("enriches a Finder/Dock-stripped PATH for helmd with Homebrew and user tool dirs", () => {
+    const path = sidecarPath("/usr/bin:/bin:/usr/sbin:/sbin", "/Users/t", "darwin").split(":");
+    expect(path.slice(0, 4)).toEqual(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+    for (const dir of ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/Users/t/.local/bin", "/Users/t/.bun/bin", "/Users/t/.volta/bin", "/Users/t/.mise/shims", "/Users/t/.asdf/shims"]) {
+      expect(path).toContain(dir);
+    }
+    expect(new Set(path).size).toBe(path.length);
+    expect(sidecarPath("/opt/homebrew/bin:/custom", undefined, "darwin").split(":").slice(0, 2)).toEqual(["/opt/homebrew/bin", "/custom"]);
+    expect(sidecarPath(undefined, undefined, "linux").split(":")).not.toContain("");
+    expect(sidecarPath("C:\\Windows", "C:\\Users\\t", "win32")).toBe("C:\\Windows");
+    expect(sidecarEnv(4242, { PATH: "/usr/bin", HOME: "/Users/t" }, "darwin")).toMatchObject({ HELM_PORT: "4242", HELM_HOST: "auto", PATH: expect.stringContaining("/opt/homebrew/bin") });
+    expect(sidecarEnv(4242, { Path: "C:\\Windows" }, "win32")).toEqual({ Path: "C:\\Windows", HELM_PORT: "4242", HELM_HOST: "auto" });
   });
 
   test("reuses an external helmd and never stops it", async () => {

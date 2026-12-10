@@ -16,6 +16,7 @@ import { discoverAcpAgents } from "../acp/discover";
 import { resolveAcpLaunch } from "../acp/presets";
 import { MCP_STDIO_PROXY_COMMAND, isCompiledBinary, mcpStdioProxyLaunch } from "../acp/proxy-launch";
 import { isHelmMcpCall, riskFor, targetOf } from "../acp/runner";
+import { buildChildPath, childEnv } from "../util/child-path";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
 
 const MOCK_AGENT = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
@@ -105,6 +106,68 @@ describe("ACP protocol + launch", () => {
       args: ["acp", "--port", "0"],
       cwd: "/srv",
     });
+  });
+
+  test("child PATH: command dir first, inherited PATH, then standard tool dirs (deduped)", () => {
+    const path = buildChildPath("/usr/bin:/bin", "/opt/homebrew/bin/npx", "darwin", "/Users/test-nonexistent").split(":");
+    expect(path[0]).toBe("/opt/homebrew/bin");
+    expect(path.indexOf("/opt/homebrew/bin")).toBeLessThan(path.indexOf("/usr/bin"));
+    expect(path.slice(0, 3)).toEqual(["/opt/homebrew/bin", "/usr/bin", "/bin"]);
+    for (const dir of ["/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/sbin"]) expect(path).toContain(dir);
+    expect(new Set(path).size).toBe(path.length);
+    // Missing per-user dirs are not injected; existing ones are.
+    expect(path.some((d) => d.startsWith("/Users/test-nonexistent"))).toBe(false);
+    const home = join(work, "path-home");
+    mkdirSync(join(home, ".bun", "bin"), { recursive: true });
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    expect(buildChildPath("/usr/bin", undefined, "linux", home).split(":")).toEqual(expect.arrayContaining([join(home, ".bun", "bin"), join(home, ".local", "bin")]));
+    // Empty / undefined base PATH still yields a usable PATH, without blank entries.
+    expect(buildChildPath(undefined, "/usr/local/bin/codex", "darwin", home).split(":")).not.toContain("");
+    // Windows: prepend the command dir, keep the inherited PATH, no POSIX dirs.
+    expect(buildChildPath("C:\\Windows;C:\\Tools", "C:\\nodejs\\npx.cmd", "win32", "C:\\Users\\t")).toBe("C:\\nodejs;C:\\Windows;C:\\Tools");
+    expect(childEnv({ Path: "C:\\Windows", X: undefined }, "C:\\nodejs\\npx.cmd", "win32")).toEqual({ Path: "C:\\nodejs;C:\\Windows" });
+  });
+
+  test("child PATH falls back to the newest nvm node only when node is not already reachable", () => {
+    const home = join(work, "nvm-home");
+    for (const v of ["v18.20.0", "v22.3.0", "v9.0.0"]) {
+      mkdirSync(join(home, ".nvm", "versions", "node", v, "bin"), { recursive: true });
+      writeFileSync(join(home, ".nvm", "versions", "node", v, "bin", "node"), "");
+    }
+    const empty = join(work, "empty-bin");
+    mkdirSync(empty, { recursive: true });
+    const withNvm = buildChildPath(empty, undefined, "linux", home).split(":");
+    expect(withNvm).toContain(join(home, ".nvm", "versions", "node", "v22.3.0", "bin"));
+    expect(withNvm).not.toContain(join(home, ".nvm", "versions", "node", "v18.20.0", "bin"));
+    const nodeDir = join(work, "node-bin");
+    mkdirSync(nodeDir, { recursive: true });
+    writeFileSync(join(nodeDir, "node"), "");
+    expect(buildChildPath(nodeDir, undefined, "linux", home)).not.toContain(".nvm");
+  });
+
+  test("an absolute `#!/usr/bin/env node`-style launcher finds its sibling runtime under a stripped PATH", async () => {
+    if (process.platform === "win32") return;
+    // Mirrors /opt/homebrew/bin/npx → `env node`: a sibling interpreter only reachable via the launcher's own dir.
+    const brew = join(work, "fake-brew", "bin");
+    mkdirSync(brew, { recursive: true });
+    // `fakenode` (the interpreter `env` must find) ignores the script path and runs the mock ACP agent.
+    writeFileSync(join(brew, "fakenode"), `#!/bin/sh\nexec "${process.execPath}" "${MOCK_AGENT}"\n`);
+    writeFileSync(join(brew, "fake-npx"), "#!/usr/bin/env fakenode\n");
+    chmodSync(join(brew, "fakenode"), 0o755);
+    chmodSync(join(brew, "fake-npx"), 0o755);
+    const proc = new AcpProcess({
+      command: join(brew, "fake-npx"),
+      args: [],
+      cwd: work,
+      env: { PATH: "/usr/bin:/bin", HOME: join(work, "nohome"), MOCK_ACP_LOG: join(work, "stripped.log") },
+      handlers: { request: async () => ({}), notification: () => {} },
+    });
+    try {
+      expect(await acp.initialize(proc, "test")).toMatchObject({ protocolVersion: 1, agentInfo: { name: "mock-acp" } });
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
   });
 
   test("risk + target mapping for permission requests", () => {
