@@ -185,14 +185,19 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
 }
 
 /**
- * Chrome-style tab shortcuts (also replayed from a focused native page): ⌘T new tab (or new sub-tab in a Web App),
- * ⌘W close Browser tab or Web App sub-tab (else hide window on macOS), ⌘L address bar / copy Web App URL,
- * ⌘R reload, ⌘[ / ⌘] back / forward. Returns true when the key was handled.
+ * Chrome-style browser shortcuts (also replayed from a focused native page):
+ * ⌘T new tab (or sub-tab), ⇧⌘T reopen closed tab, ⌘W close tab, ⌘L address bar, ⌘R / ⇧⌘R reload,
+ * ⌘[ / ⌘] back / forward, ⌘F find in page, ⌘D bookmark page, ⇧⌘B bookmarks bar, ⌘Y history,
+ * ⇧⌘J downloads, ⌘+/⌘-/⌘0 page zoom.
  */
 export function handleBrowserShortcut(key: string, state: HelmState, shift = false): boolean {
-  if (state.mode !== "live" || document.querySelector("dialog[open]") || state.overlayModalCount > 0) return false;
+  if (state.mode !== "live" || (typeof document !== "undefined" && document.querySelector("dialog[open]")) || state.overlayModalCount > 0) return false;
   const tab = currentTab(state);
   const fail = (error: unknown) => state.notify(errorText(error));
+  if (key === "t" && shift) {
+    void state.reopenClosedBrowserTab().catch(fail);
+    return true;
+  }
   if (key === "t" && !shift) {
     if (state.section === "app" && state.activeAppId) {
       void state.newWebAppTab(state.activeAppId).catch(fail);
@@ -202,6 +207,20 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
       useHelmStore.getState().openBrowser(opened.tabId);
       requestAnimationFrame(() => focusAddressBar());
     }, fail);
+    return true;
+  }
+  if (key === "b" && shift && state.section === "browser") {
+    const next = !state.browserPrefs.showBookmarksBar;
+    void state.setBrowserPrefs({ showBookmarksBar: next }).catch(fail);
+    state.notify(next ? "Bookmarks bar shown" : "Bookmarks bar hidden");
+    return true;
+  }
+  if (key === "y" && !shift && state.section === "browser") {
+    state.toggleBrowserPanel("history");
+    return true;
+  }
+  if (key === "j" && shift && state.section === "browser") {
+    state.toggleBrowserPanel("downloads");
     return true;
   }
   if (key === "w" && !shift) {
@@ -223,12 +242,36 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     return false;
   }
   if (!tab) return false;
+  if (key === "f" && !shift) {
+    state.setBrowserFindOpen(true);
+    return true;
+  }
+  if (key === "d" && !shift && state.section === "browser") {
+    void state.toggleCurrentBookmark(tab).catch(fail);
+    return true;
+  }
+  if (key === "=" || key === "+") {
+    void state.setTabZoom(tab.tabId, "in").catch(fail);
+    return true;
+  }
+  if (key === "-") {
+    void state.setTabZoom(tab.tabId, "out").catch(fail);
+    return true;
+  }
+  if (key === "0") {
+    void state.setTabZoom(tab.tabId, "reset").catch(fail);
+    return true;
+  }
   if (key === "l" && !shift) {
     if (state.section === "browser") focusAddressBar();
     else void copyUrl(tab.url);
     return true;
   }
-  const action = key === "r" ? "reload" : key === "[" ? "back" : key === "]" ? "forward" : undefined;
+  if (key === "r") {
+    void state.navigateBrowserTab({ tabId: tab.tabId, action: shift ? "hard-reload" : "reload" }).catch(fail);
+    return true;
+  }
+  const action = key === "[" ? "back" : key === "]" ? "forward" : undefined;
   if (!action) return false;
   void state.navigateBrowserTab({ tabId: tab.tabId, action }).catch(fail);
   return true;
@@ -280,6 +323,22 @@ export function AppShell() {
   }, []);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const st = useHelmStore.getState();
+        if (st.browserFindOpen) {
+          event.preventDefault();
+          st.setBrowserFindOpen(false);
+        }
+        return;
+      }
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
+        const st = useHelmStore.getState();
+        if (st.mode === "live" && st.section === "browser") {
+          event.preventDefault();
+          st.cycleBrowserTab(event.shiftKey ? -1 : 1);
+        }
+        return;
+      }
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "p" && !event.shiftKey) {
@@ -287,7 +346,7 @@ export function AppShell() {
         if (useHelmStore.getState().mode === "live") setPalette((value) => !value);
         return;
       }
-      if (key === "j") {
+      if (key === "j" && !event.shiftKey) {
         const { mode, section: current } = useHelmStore.getState();
         if (mode !== "live" || (current !== "browser" && current !== "app") || document.querySelector("dialog[open]")) return;
         event.preventDefault();

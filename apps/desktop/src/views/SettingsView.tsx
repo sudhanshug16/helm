@@ -11,6 +11,7 @@ import { isDesktop } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { ApprovalSettings } from "./ApprovalSettings";
+import { BrowserSettings } from "./BrowserSettings";
 import { DictationSettings } from "./DictationSettings";
 import { GeneralSettings } from "./SettingsGeneral";
 import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
@@ -428,6 +429,7 @@ export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
   { id: "approvals", label: "Approvals", icon: ShieldCheck, description: "How agent actions get approved: open & automatic, a decision model, or you." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
+  { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Local ACP harnesses, run registry, and token spend." },
@@ -441,6 +443,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "general": return <GeneralSettings />;
     case "approvals": return <ApprovalSettings />;
     case "dictation": return <DictationSettings />;
+    case "browser": return <BrowserSettings />;
     case "pods": return <><LocalEnginePanel /><PodsPanel /><BrowserControlPanel /></>;
     case "integrations": return <IntegrationsSettings />;
     case "harnesses": return <><HarnessesPanel /><RunsOverview /><CliPanel /></>;

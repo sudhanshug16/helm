@@ -78,8 +78,8 @@ describe("browser shortcuts and tab helpers", () => {
     for (const key of ["t", "w", "l", "T"]) expect(isShellShortcut({ key, metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
     expect(isShellShortcut({ key: "t", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true })).toBe(false);
     const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("const TAB_SHORTCUT = /^[twl]$/i;");
-    expect(manager).toContain("(TAB_SHORTCUT.test(input.key) && !input.shift)");
+    expect(manager).toContain("const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;");
+    expect(manager).toContain("BROWSER_SHELL_SHORTCUT.test(input.key)");
   });
 
   test("macOS close hides the window, Dock reopens it, and no menu accelerator owns ⌘W", () => {

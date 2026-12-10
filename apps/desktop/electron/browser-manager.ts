@@ -7,11 +7,21 @@
  */
 import {
   BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, dialog, session, shell,
-  type Session, type WebContents,
+  type DownloadItem, type Session, type WebContents,
 } from "electron";
 import { existsSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import type { BrowserActionRequest, BrowserActionResult, PodBrowserTab, WebApp } from "@helm/protocol";
+import {
+  buildSearchUrl,
+  searchEngineOf,
+  type BrowserBookmark,
+  type BrowserDownloadItem,
+  type BrowserExtensionInfo,
+  type BrowserHistoryEntry,
+  type BrowserPrefs,
+  type BrowserTabMeta,
+} from "../src/lib/browser-features";
 import type {
   DesktopBridgeStatus, DesktopTabBounds, DesktopTabNavigateInput, DesktopTabOpenInput, DesktopTabUpdateInput,
 } from "../src/lib/desktop-bridge";
@@ -23,16 +33,29 @@ import {
   PodBridge, TakeoverError, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
 } from "./browser-core";
+import { BrowserStorage } from "./browser-storage";
 import { EVENTS } from "./channels";
+import { ExtensionManager } from "./extension-manager";
 import { TrayManager } from "./tray-manager";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
 const SHELL_SHORTCUT = /^[pj,1-9]$/i;
-/** Chrome-style tab shortcuts (⌘T new tab, ⌘W close tab, ⌘L address bar), forwarded only without Shift. */
-const TAB_SHORTCUT = /^[twl]$/i;
+/** Chrome-style browser shortcuts forwarded to the shell: ⌘T/W/L/F/D/Y and Shift combos (⇧⌘T reopen, ⇧⌘B bookmarks, ⇧⌘J downloads, ⇧⌘G find prev). */
+const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;
 const ALLOWED_PERMISSIONS = new Set(["clipboard-sanitized-write", "fullscreen", "notifications", "pointerLock"]);
 const PROMPT_PERMISSIONS = new Set(["media", "geolocation"]);
+const ZOOM_MIN = 0.25;
+const ZOOM_MAX = 3.0;
+const ZOOM_STEP = 0.1;
+const MAX_CLOSED_TABS = 25;
+
+interface ClosedTabRecord {
+  url: string;
+  title: string;
+  pinned: boolean;
+  appId?: string;
+}
 
 interface Tab {
   info: PodBrowserTab;
@@ -41,6 +64,7 @@ interface Tab {
   homeUrl?: string;
   /** Bumped on takeover / stop-all so an in-flight agent action aborts. */
   generation: number;
+  meta: BrowserTabMeta;
 }
 
 export interface BrowserManagerOptions {
@@ -49,12 +73,28 @@ export interface BrowserManagerOptions {
   loopbackToken(): string | undefined;
   /** Sandboxed preload script attached to embedded tabs (notification capture + click routing). */
   tabPreloadPath?: string;
+  /** App root directory (used to locate bundled extensions like uBlock Origin in dev builds). */
+  appRoot?: string;
+}
+
+function uniqueDownloadPath(dir: string, rawName: string): string {
+  const safe = rawName.replace(/[\\/:*?"<>|]+/g, "_").trim() || "download";
+  const ext = extname(safe);
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  let candidate = join(dir, safe);
+  let i = 1;
+  while (existsSync(candidate) && i < 1000) {
+    candidate = join(dir, `${stem} (${i++})${ext}`);
+  }
+  return candidate;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class BrowserManager {
   private readonly tabs = new Map<number, Tab>();
+  private readonly closedTabs: ClosedTabRecord[] = [];
+  private readonly activeDownloads = new Map<string, DownloadItem>();
   private readonly popouts = new Map<string, { window: BrowserWindow; tabId: number }>();
   private readonly appBadges = new Map<string, WebAppBadge>();
   private readonly apiBadgeApps = new Set<string>();
@@ -67,9 +107,13 @@ export class BrowserManager {
   private lastWinTransitionAt = 0;
   private restoreFocusTimer?: ReturnType<typeof setTimeout>;
   private emitTimer?: ReturnType<typeof setTimeout>;
+  private metaTimer?: ReturnType<typeof setTimeout>;
+  private sessionTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
+  private readonly storage: BrowserStorage;
+  private readonly extensions: ExtensionManager;
   private readonly tray: TrayManager;
   readonly bridge: PodBridge;
 
@@ -108,6 +152,40 @@ export class BrowserManager {
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
     // Remove any leftover per-app Dock shim bundles from older Helm builds.
     try { rmSync(join(electronApp.getPath("userData"), "dock-apps"), { recursive: true, force: true }); } catch { /* ignore */ }
+    this.storage = new BrowserStorage(electronApp.getPath("userData"));
+    this.extensions = new ExtensionManager(this.ses, this.storage, {
+      openExtensionTab: (url, activate) => {
+        const opened = this.openTab({ url, activate });
+        const tab = this.tabs.get(opened.tab.tabId)!;
+        if (activate && !this.disposed && !this.win.isDestroyed()) {
+          this.win.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId: opened.tab.tabId });
+        }
+        return { webContents: tab.view.webContents, window: this.win };
+      },
+      selectTabByWebContents: (wc) => {
+        const tab = [...this.tabs.values()].find((item) => item.view.webContents === wc);
+        if (!tab) return;
+        this.activate(tab.info.tabId);
+        if (!this.disposed && !this.win.isDestroyed()) {
+          if (tab.info.appId) this.emitAppRoute(tab.info.appId, tab.info.tabId);
+          else this.win.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId: tab.info.tabId });
+        }
+      },
+      closeTabByWebContents: (wc) => {
+        const tab = [...this.tabs.values()].find((item) => item.view.webContents === wc);
+        if (tab) this.closeTab(tab.info.tabId);
+      },
+      openExtensionsSettings: () => {
+        if (!this.disposed && !this.win.isDestroyed()) {
+          this.win.webContents.send(EVENTS.browserOpenSection, { section: "settings-browser" });
+        }
+      },
+      onChanged: (extensions) => {
+        if (!this.disposed && !this.win.isDestroyed()) {
+          this.win.webContents.send(EVENTS.browserExtensionsChanged, extensions);
+        }
+      },
+    }, opts.appRoot);
     this.tray = new TrayManager({
       focusApp: (appId) => this.focusApp(appId),
       popOutApp: (appId) => { this.popOutApp(appId); },
@@ -118,6 +196,10 @@ export class BrowserManager {
       fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
     });
     this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
+    this.wireDownloads();
+    void this.extensions.initialize().finally(() => {
+      if (!this.disposed) this.restoreSessionIfEnabled();
+    });
     // Synchronous permission checks (used by Notification.permission, navigator.permissions.query, and Service Workers).
     this.ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
     this.ses.setPermissionRequestHandler((contents, permission, callback, details) => {
@@ -341,6 +423,14 @@ export class BrowserManager {
     return tab;
   }
 
+  /** Allow standard http(s) / about:blank URLs plus our own loaded Chrome extension pages (e.g. uBlock Dashboard). */
+  private resolveNavigableUrl(rawUrl: string | undefined): string | undefined {
+    if (!rawUrl) return "about:blank";
+    const trimmed = rawUrl.trim();
+    if (this.extensions.isLoadedExtensionUrl(trimmed)) return trimmed;
+    return normalizeTabUrl(trimmed);
+  }
+
   /* ------------------------------ lifecycle ------------------------------- */
 
   openTab(input: DesktopTabOpenInput = {}): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
@@ -353,7 +443,7 @@ export class BrowserManager {
     }
     const app = input.appId ? this.webApps.find((item) => item.id === input.appId) : undefined;
     const rawUrl = input.url ?? app?.url;
-    const url = rawUrl ? normalizeTabUrl(rawUrl) : "about:blank";
+    const url = this.resolveNavigableUrl(rawUrl);
     if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
     const view = new WebContentsView({
       webPreferences: {
@@ -372,6 +462,7 @@ export class BrowserManager {
       view,
       generation: 0,
       homeUrl: input.homeUrl ?? app?.url ?? (input.appId && url !== "about:blank" ? url : undefined),
+      meta: { zoomFactor: 1, audible: false, muted: false },
       info: {
         tabId, url, title: "", pinned: !!input.pinned, active: false, loading: true, canGoBack: false, canGoForward: false,
         paused: false, agentActive: false, ...(input.appId && { appId: input.appId }),
@@ -379,16 +470,22 @@ export class BrowserManager {
     };
     this.tabs.set(tabId, tab);
     this.win.contentView.addChildView(view);
+    this.extensions.addTab(view.webContents, this.win);
     this.wire(tab);
     if (input.activate !== false) this.activate(tabId);
     void view.webContents.loadURL(url).catch(() => { /* reported via did-fail-load / title */ });
     this.changed();
+    this.emitTabMeta();
     return { tab: { ...tab.info }, tabs: this.list() };
   }
 
   closeTab(tabId: number): { tabs: PodBrowserTab[] } {
     const tab = this.tabs.get(tabId);
     if (!tab) return { tabs: this.list() };
+    if (tab.info.url && tab.info.url !== "about:blank") {
+      this.closedTabs.unshift({ url: tab.info.url, title: tab.info.title, pinned: tab.info.pinned, appId: tab.info.appId });
+      if (this.closedTabs.length > MAX_CLOSED_TABS) this.closedTabs.length = MAX_CLOSED_TABS;
+    }
     this.tabs.delete(tabId);
     tab.generation++;
     for (const [appId, popped] of this.popouts) {
@@ -400,6 +497,7 @@ export class BrowserManager {
     }
     try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     const contents = tab.view.webContents;
+    this.extensions.removeTab(contents);
     try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
     if (!contents.isDestroyed()) contents.close();
     if (this.visibleId === tabId) this.visibleId = undefined;
@@ -410,6 +508,7 @@ export class BrowserManager {
       if (next) next.info.active = true;
     }
     this.changed();
+    this.emitTabMeta();
     return { tabs: this.list() };
   }
 
@@ -439,8 +538,10 @@ export class BrowserManager {
     if (input.action === "back") { if (history.canGoBack()) history.goBack(); }
     else if (input.action === "forward") { if (history.canGoForward()) history.goForward(); }
     else if (input.action === "reload") contents.reload();
+    else if (input.action === "hard-reload") contents.reloadIgnoringCache();
+    else if (input.action === "stop") contents.stop();
     else if (input.url !== undefined) {
-      const url = normalizeTabUrl(input.url);
+      const url = this.resolveNavigableUrl(input.url);
       if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
       tab.info.url = url;
       void contents.loadURL(url).catch(() => { /* navigation errors surface as page state */ });
@@ -449,6 +550,295 @@ export class BrowserManager {
     }
     this.changed();
     return { tab: { ...tab.info } };
+  }
+
+  /* -------------- basic browser features (Find, Zoom, Audio, Tabs, Bookmarks, History, Downloads, Prefs, Extensions) -------------- */
+
+  findInPage(input: { tabId: number; text: string; forward?: boolean; findNext?: boolean; matchCase?: boolean }): void {
+    const tab = this.tabs.get(input.tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    const text = input.text ?? "";
+    if (!text) {
+      tab.view.webContents.stopFindInPage("clearSelection");
+      if (!this.disposed && !this.win.isDestroyed()) {
+        this.win.webContents.send(EVENTS.browserFindResult, { tabId: input.tabId, activeMatchOrdinal: 0, matches: 0, finalUpdate: true });
+      }
+      return;
+    }
+    tab.view.webContents.findInPage(text, {
+      forward: input.forward !== false,
+      findNext: !!input.findNext,
+      matchCase: !!input.matchCase,
+    });
+  }
+
+  stopFindInPage(tabId: number): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    tab.view.webContents.stopFindInPage("clearSelection");
+  }
+
+  setZoom(input: { tabId: number; action: "in" | "out" | "reset" | number }): { zoomFactor: number } {
+    const tab = this.require(input.tabId);
+    const contents = tab.view.webContents;
+    let next = contents.getZoomFactor();
+    if (input.action === "reset") next = 1;
+    else if (input.action === "in") next = Math.min(ZOOM_MAX, Math.round((next + ZOOM_STEP) * 100) / 100);
+    else if (input.action === "out") next = Math.max(ZOOM_MIN, Math.round((next - ZOOM_STEP) * 100) / 100);
+    else if (typeof input.action === "number" && Number.isFinite(input.action)) next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, input.action));
+    contents.setZoomFactor(next);
+    tab.meta.zoomFactor = next;
+    this.emitTabMeta();
+    return { zoomFactor: next };
+  }
+
+  toggleMute(tabId: number): { muted: boolean } {
+    const tab = this.require(tabId);
+    const contents = tab.view.webContents;
+    const muted = !contents.isAudioMuted();
+    contents.setAudioMuted(muted);
+    tab.meta.muted = muted;
+    this.emitTabMeta();
+    return { muted };
+  }
+
+  duplicateTab(tabId: number): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
+    const source = this.require(tabId);
+    return this.openTab({
+      url: source.info.url,
+      ...(source.info.appId && { appId: source.info.appId, homeUrl: source.homeUrl, newTab: true }),
+      activate: true,
+    });
+  }
+
+  reopenClosedTab(): { tab?: PodBrowserTab; tabs: PodBrowserTab[] } {
+    const last = this.closedTabs.shift();
+    if (!last) return { tabs: this.list() };
+    const opened = this.openTab({
+      url: last.url,
+      pinned: last.pinned,
+      ...(last.appId && { appId: last.appId, newTab: true }),
+      activate: true,
+    });
+    if (last.appId) this.emitAppRoute(last.appId, opened.tab.tabId);
+    return opened;
+  }
+
+  closeOtherTabs(tabId: number): { tabs: PodBrowserTab[] } {
+    const target = this.tabs.get(tabId);
+    if (!target) return { tabs: this.list() };
+    const sameGroup = [...this.tabs.values()].filter((t) => t.info.appId === target.info.appId && t.info.tabId !== tabId && !t.info.pinned);
+    for (const t of sameGroup) this.closeTab(t.info.tabId);
+    return { tabs: this.list() };
+  }
+
+  closeTabsToRight(tabId: number): { tabs: PodBrowserTab[] } {
+    const target = this.tabs.get(tabId);
+    if (!target) return { tabs: this.list() };
+    const group = [...this.tabs.values()].filter((t) => t.info.appId === target.info.appId);
+    const idx = group.findIndex((t) => t.info.tabId === tabId);
+    if (idx < 0) return { tabs: this.list() };
+    for (const t of group.slice(idx + 1)) {
+      if (!t.info.pinned) this.closeTab(t.info.tabId);
+    }
+    return { tabs: this.list() };
+  }
+
+  printTab(tabId: number): void {
+    const tab = this.tabs.get(tabId);
+    if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.print();
+  }
+
+  getTabMeta(): Record<number, BrowserTabMeta> {
+    const out: Record<number, BrowserTabMeta> = {};
+    for (const [id, tab] of this.tabs) out[id] = { ...tab.meta };
+    return out;
+  }
+
+  listBookmarks(): BrowserBookmark[] { return this.storage.listBookmarks(); }
+
+  toggleBookmark(input: { url: string; title?: string; favIconUrl?: string }): { bookmarked: boolean; bookmarks: BrowserBookmark[] } {
+    const res = this.storage.toggleBookmark(input);
+    this.emitBookmarks(res.bookmarks);
+    return res;
+  }
+
+  updateBookmark(input: { id: string; title?: string; url?: string }): BrowserBookmark[] {
+    const next = this.storage.updateBookmark(input.id, input);
+    this.emitBookmarks(next);
+    return next;
+  }
+
+  removeBookmark(idOrUrl: string): BrowserBookmark[] {
+    const next = this.storage.removeBookmark(idOrUrl);
+    this.emitBookmarks(next);
+    return next;
+  }
+
+  listHistory(input?: { query?: string; limit?: number }): BrowserHistoryEntry[] {
+    return this.storage.listHistory(input?.query, input?.limit);
+  }
+
+  deleteHistory(url: string): BrowserHistoryEntry[] { return this.storage.deleteHistory(url); }
+  clearHistory(): BrowserHistoryEntry[] { return this.storage.clearHistory(); }
+
+  listDownloads(): BrowserDownloadItem[] { return this.storage.listDownloads(); }
+
+  downloadAction(input: { id?: string; action: "pause" | "resume" | "cancel" | "open" | "reveal" | "clear" }): BrowserDownloadItem[] {
+    if (input.action === "clear") {
+      const next = this.storage.clearFinishedDownloads();
+      this.emitDownloads(next);
+      return next;
+    }
+    const id = input.id;
+    if (!id) return this.storage.listDownloads();
+    const active = this.activeDownloads.get(id);
+    if (input.action === "pause" && active && !active.isPaused()) active.pause();
+    else if (input.action === "resume" && active && active.canResume()) active.resume();
+    else if (input.action === "cancel" && active) active.cancel();
+    else {
+      const record = this.storage.listDownloads().find((d) => d.id === id);
+      if (record?.savePath) {
+        if (input.action === "open") void shell.openPath(record.savePath);
+        else if (input.action === "reveal") shell.showItemInFolder(record.savePath);
+      }
+    }
+    return this.storage.listDownloads();
+  }
+
+  getPrefs(): BrowserPrefs { return this.storage.getPrefs(); }
+
+  setPrefs(patch: Partial<BrowserPrefs>): BrowserPrefs {
+    const next = this.storage.setPrefs(patch);
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.browserPrefsChanged, next);
+    }
+    return next;
+  }
+
+  listExtensions(tabId?: number): BrowserExtensionInfo[] {
+    const wcId = tabId !== undefined ? this.tabs.get(tabId)?.view.webContents.id : undefined;
+    return this.extensions.list(wcId);
+  }
+
+  loadUnpackedExtension(): Promise<{ added?: BrowserExtensionInfo; extensions: BrowserExtensionInfo[] }> {
+    return this.extensions.loadUnpacked(this.win);
+  }
+
+  setExtensionEnabled(input: { id: string; enabled: boolean }): Promise<BrowserExtensionInfo[]> {
+    return this.extensions.setEnabled(input.id, input.enabled);
+  }
+
+  removeExtension(id: string): BrowserExtensionInfo[] {
+    return this.extensions.remove(id);
+  }
+
+  openExtensionPopup(input: { id: string; tabId?: number; anchorRect: { x: number; y: number; width: number; height: number } }): void {
+    const tab = (input.tabId !== undefined ? this.tabs.get(input.tabId) : undefined)
+      ?? (this.visibleId !== undefined ? this.tabs.get(this.visibleId) : undefined)
+      ?? [...this.tabs.values()].find((t) => t.info.active);
+    if (!tab) {
+      this.extensions.openOptions(input.id);
+      return;
+    }
+    this.extensions.openPopup(input.id, tab.view.webContents.id, input.anchorRect);
+  }
+
+  openExtensionOptions(input: { id: string; page?: string }): void {
+    this.extensions.openOptions(input.id, input.page);
+  }
+
+  openExtensionMenu(input: { id: string; anchorRect: { x: number; y: number; width: number; height: number } }): void {
+    this.extensions.openContextMenu(input.id, this.win, input.anchorRect);
+  }
+
+  private emitBookmarks(bookmarks: BrowserBookmark[]): void {
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.browserBookmarksChanged, bookmarks);
+    }
+  }
+
+  private emitDownloads(downloads: BrowserDownloadItem[]): void {
+    if (!this.disposed && !this.win.isDestroyed()) {
+      this.win.webContents.send(EVENTS.browserDownloadsChanged, downloads);
+    }
+  }
+
+  private emitTabMeta(): void {
+    if (this.disposed || this.metaTimer) return;
+    this.metaTimer = setTimeout(() => {
+      this.metaTimer = undefined;
+      if (!this.disposed && !this.win.isDestroyed()) {
+        this.win.webContents.send(EVENTS.browserTabMetaChanged, this.getTabMeta());
+      }
+    }, 30);
+  }
+
+  private scheduleSaveSession(): void {
+    if (this.disposed || this.sessionTimer) return;
+    this.sessionTimer = setTimeout(() => {
+      this.sessionTimer = undefined;
+      if (this.disposed) return;
+      const browserTabs = [...this.tabs.values()]
+        .filter((t) => !t.info.appId)
+        .map((t) => ({ url: t.info.url, pinned: t.info.pinned, active: t.info.active }));
+      this.storage.saveSession(browserTabs);
+    }, 500);
+  }
+
+  private restoreSessionIfEnabled(): void {
+    if (!this.storage.getPrefs().restoreSession) return;
+    const saved = this.storage.readSession();
+    if (saved.length === 0) return;
+    // Only restore if no non-app browser tabs have been opened yet.
+    if ([...this.tabs.values()].some((t) => !t.info.appId)) return;
+    let activeTabId: number | undefined;
+    for (const item of saved) {
+      try {
+        const opened = this.openTab({ url: item.url, pinned: item.pinned, activate: false });
+        if (item.active) activeTabId = opened.tab.tabId;
+      } catch { /* ignore invalid saved url */ }
+    }
+    if (activeTabId !== undefined) this.activate(activeTabId);
+  }
+
+  private wireDownloads(): void {
+    this.ses.on("will-download", (_event, item) => {
+      const id = `dl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const downloadsDir = electronApp.getPath("downloads");
+      const filename = item.getFilename() || "download";
+      const savePath = uniqueDownloadPath(downloadsDir, filename);
+      item.setSavePath(savePath);
+      this.activeDownloads.set(id, item);
+
+      const startedAt = new Date().toISOString();
+      const snapshot = (state: BrowserDownloadItem["state"]): BrowserDownloadItem => ({
+        id,
+        filename,
+        url: item.getURL(),
+        savePath: item.getSavePath() || savePath,
+        receivedBytes: item.getReceivedBytes(),
+        totalBytes: item.getTotalBytes(),
+        state,
+        paused: item.isPaused(),
+        startedAt,
+      });
+
+      this.emitDownloads(this.storage.upsertDownload(snapshot("progressing")));
+      let lastPush = Date.now();
+      item.on("updated", (_e, state) => {
+        const now = Date.now();
+        if (now - lastPush < 120 && state === "progressing") return;
+        lastPush = now;
+        this.emitDownloads(this.storage.upsertDownload(snapshot(state === "interrupted" ? "interrupted" : "progressing")));
+      });
+      item.once("done", (_e, state) => {
+        this.activeDownloads.delete(id);
+        const finalState: BrowserDownloadItem["state"] =
+          state === "completed" ? "completed" : state === "cancelled" ? "cancelled" : "interrupted";
+        this.emitDownloads(this.storage.upsertDownload(snapshot(finalState)));
+      });
+    });
   }
 
   /** Position the visible tab inside the renderer's stage, or hide every tab view. */
@@ -505,7 +895,15 @@ export class BrowserManager {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.emitTimer);
+    clearTimeout(this.metaTimer);
+    clearTimeout(this.sessionTimer);
     clearTimeout(this.restoreFocusTimer);
+    // Persist the current Browser tabs synchronously before tearing them down.
+    const browserTabs = [...this.tabs.values()]
+      .filter((t) => !t.info.appId)
+      .map((t) => ({ url: t.info.url, pinned: t.info.pinned, active: t.info.active }));
+    this.storage.saveSession(browserTabs);
+    this.extensions.dispose();
     if (!this.win.isDestroyed()) {
       this.win.removeListener("blur", this.onWinBlur);
       this.win.removeListener("focus", this.onWinFocus);
@@ -585,9 +983,14 @@ export class BrowserManager {
 
   private activate(tabId: number): void {
     const target = this.tabs.get(tabId);
-    if (!target || target.info.active) return;
-    for (const tab of this.tabs.values()) tab.info.active = tab.info.tabId === tabId;
-    this.changed();
+    if (!target) return;
+    if (!target.info.active) {
+      for (const tab of this.tabs.values()) tab.info.active = tab.info.tabId === tabId;
+      this.changed();
+    }
+    if (!target.view.webContents.isDestroyed()) {
+      this.extensions.selectTab(target.view.webContents);
+    }
   }
 
   private refresh(tab: Tab): void {
@@ -620,26 +1023,67 @@ export class BrowserManager {
     });
     contents.on("did-start-loading", refresh);
     contents.on("did-stop-loading", refresh);
-    contents.on("did-navigate", () => { delete tab.info.favIconUrl; refresh(); });
-    contents.on("did-navigate-in-page", refresh);
-    contents.on("page-title-updated", refresh);
+    contents.on("did-navigate", () => {
+      delete tab.info.favIconUrl;
+      refresh();
+      if (!tab.info.appId) this.storage.recordVisit({ url: tab.info.url, title: tab.info.title });
+      this.scheduleSaveSession();
+    });
+    contents.on("did-navigate-in-page", () => {
+      refresh();
+      if (!tab.info.appId) this.storage.recordVisit({ url: tab.info.url, title: tab.info.title, favIconUrl: tab.info.favIconUrl });
+      this.scheduleSaveSession();
+    });
+    contents.on("page-title-updated", () => {
+      refresh();
+      if (!tab.info.appId) this.storage.updateVisitMeta(tab.info.url, { title: tab.info.title });
+    });
     contents.on("page-favicon-updated", (_event, favicons) => {
       const icon = favicons.find((value) => /^(https?:|data:image\/)/.test(value));
       if (icon) {
         tab.info.favIconUrl = icon;
         if (tab.info.appId) this.tray.setFavicon(tab.info.appId, icon);
+        else this.storage.updateVisitMeta(tab.info.url, { favIconUrl: icon });
       } else {
         delete tab.info.favIconUrl;
       }
       this.changed();
     });
+    contents.on("found-in-page", (_event, result) => {
+      if (!this.disposed && !this.win.isDestroyed()) {
+        this.win.webContents.send(EVENTS.browserFindResult, {
+          tabId: tab.info.tabId,
+          activeMatchOrdinal: result.activeMatchOrdinal,
+          matches: result.matches,
+          finalUpdate: result.finalUpdate,
+        });
+      }
+    });
+    contents.on("update-target-url", (_event, url) => {
+      if (!this.disposed && !this.win.isDestroyed() && this.visibleId === tab.info.tabId) {
+        this.win.webContents.send(EVENTS.browserTargetUrl, { tabId: tab.info.tabId, url: url || "" });
+      }
+    });
+    const syncAudio = () => {
+      if (contents.isDestroyed()) return;
+      const audible = contents.isCurrentlyAudible();
+      const muted = contents.isAudioMuted();
+      if (tab.meta.audible !== audible || tab.meta.muted !== muted) {
+        tab.meta.audible = audible;
+        tab.meta.muted = muted;
+        this.emitTabMeta();
+      }
+    };
+    contents.on("media-started-playing", syncAudio);
+    contents.on("media-paused", syncAudio);
+    contents.on("audio-state-changed" as "media-paused", syncAudio);
     contents.on("will-navigate", (event, url) => {
       if (/^slack:\/\//i.test(url)) {
         event.preventDefault();
         this.routeUrl(url, { sourceTab: tab, background: false, allowSameAppNewTab: false });
         return;
       }
-      if (!/^(https?:|about:blank)/.test(url)) {
+      if (!/^(https?:|about:blank)/.test(url) && !this.extensions.isLoadedExtensionUrl(url)) {
         event.preventDefault();
         return;
       }
@@ -820,22 +1264,48 @@ export class BrowserManager {
       contents.openDevTools({ mode: "detach" });
       return;
     }
+    if (input.key === "Escape" && !mod && !input.alt && !input.control && !input.shift) {
+      if (contents.isLoading()) contents.stop();
+      this.win.webContents.send(EVENTS.shortcut, { key: "Escape", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false });
+      return;
+    }
+    // Ctrl+Tab / Ctrl+Shift+Tab cycles Browser tabs on every OS (like Chrome).
+    if (input.control && !input.meta && !input.alt && input.key === "Tab") {
+      event.preventDefault();
+      this.win.webContents.send(EVENTS.shortcut, { key: "Tab", metaKey: false, ctrlKey: true, altKey: false, shiftKey: input.shift });
+      return;
+    }
     if (!mod || input.alt) return;
     const key = input.key.toLowerCase();
     if (key === "r") {
       event.preventDefault();
-      contents.reload();
+      if (input.shift) contents.reloadIgnoringCache();
+      else contents.reload();
     } else if (key === "[" && contents.navigationHistory.canGoBack()) {
       event.preventDefault();
       contents.navigationHistory.goBack();
     } else if (key === "]" && contents.navigationHistory.canGoForward()) {
       event.preventDefault();
       contents.navigationHistory.goForward();
-    } else if (SHELL_SHORTCUT.test(input.key) || (TAB_SHORTCUT.test(input.key) && !input.shift)) {
+    } else if (key === "=" || key === "+") {
       event.preventDefault();
-      // Return focus to the shell so the palette / drawer / address bar receive typing.
-      // preventDefault also keeps ⌘W away from any menu accelerator: the shell decides what it closes.
-      this.win.webContents.focus();
+      this.setZoom({ tabId: tab.info.tabId, action: "in" });
+    } else if (key === "-") {
+      event.preventDefault();
+      this.setZoom({ tabId: tab.info.tabId, action: "out" });
+    } else if (key === "0") {
+      event.preventDefault();
+      this.setZoom({ tabId: tab.info.tabId, action: "reset" });
+    } else if (
+      SHELL_SHORTCUT.test(input.key)
+      || (key === "b" && input.shift)
+      || (BROWSER_SHELL_SHORTCUT.test(input.key) && (!input.shift || key === "t" || key === "g"))
+    ) {
+      event.preventDefault();
+      // Return focus to the shell for palette / drawer / address bar / find / bookmarks / history.
+      if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") {
+        this.win.webContents.focus();
+      }
       this.win.webContents.send(EVENTS.shortcut, { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
     }
   }
@@ -847,25 +1317,57 @@ export class BrowserManager {
     if (link) {
       items.push(
         {
-          label: tab.info.appId ? "Open Link in New Tab" : "Open Link in New Tab",
+          label: "Open Link in New Tab",
           click: () => {
             if (!this.routeUrl(params.linkURL || link, { sourceTab: tab, background: true, allowSameAppNewTab: true })) {
               try { this.openTab({ url: link, activate: false }); } catch { /* ignore */ }
             }
           },
         },
-        { label: "Open Link in Browser", click: () => void shell.openExternal(link) },
+        { label: "Open Link in External Browser", click: () => void shell.openExternal(link) },
         { label: "Copy Link Address", click: () => clipboard.writeText(link) },
         { type: "separator" },
       );
     }
-    if (params.isEditable) items.push({ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" });
-    else if (params.selectionText) items.push({ role: "copy" });
+    if (params.mediaType === "image" && params.srcURL) {
+      const imgUrl = normalizeTabUrl(params.srcURL);
+      items.push(
+        ...(imgUrl ? [{ label: "Open Image in New Tab", click: () => { try { this.openTab({ url: imgUrl, activate: false }); } catch { /* ignore */ } } }] : []),
+        { label: "Save Image As…", click: () => contents.downloadURL(params.srcURL) },
+        { label: "Copy Image", click: () => contents.copyImageAt(params.x, params.y) },
+        ...(imgUrl ? [{ label: "Copy Image Address", click: () => clipboard.writeText(imgUrl) }] : []),
+        { type: "separator" },
+      );
+    }
+    if (params.isEditable) {
+      items.push({ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" });
+    } else if (params.selectionText) {
+      const selected = params.selectionText.trim();
+      const prefs = this.storage.getPrefs();
+      const preview = selected.length > 36 ? `${selected.slice(0, 35)}…` : selected;
+      items.push(
+        { role: "copy" },
+        {
+          label: `Search ${searchEngineOf(prefs).label} for “${preview}”`,
+          click: () => {
+            const url = buildSearchUrl(selected, prefs);
+            const opened = this.openTab({ url, activate: true });
+            if (!this.disposed && !this.win.isDestroyed()) {
+              this.win.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId: opened.tab.tabId });
+            }
+          },
+        },
+      );
+    }
     if (items.length && items.at(-1)?.type !== "separator") items.push({ type: "separator" });
     items.push(
       { label: "Back", enabled: contents.navigationHistory.canGoBack(), click: () => contents.navigationHistory.goBack() },
       { label: "Forward", enabled: contents.navigationHistory.canGoForward(), click: () => contents.navigationHistory.goForward() },
-      { label: "Reload", click: () => contents.reload() },
+      contents.isLoading()
+        ? { label: "Stop", click: () => contents.stop() }
+        : { label: "Reload", click: () => contents.reload() },
+      { label: "Print…", click: () => contents.print() },
+      ...(tab.info.url && tab.info.url !== "about:blank" ? [{ label: "Copy Page URL", click: () => clipboard.writeText(tab.info.url) }] : []),
     );
     if (tab.info.appId && tab.homeUrl) {
       const homeUrl = tab.homeUrl;
@@ -886,11 +1388,16 @@ export class BrowserManager {
         },
       );
     }
-    items.push(
-      { type: "separator" },
-      { label: "Inspect", click: () => { contents.inspectElement(params.x, params.y); } },
-    );
-    Menu.buildFromTemplate(items).popup({ window: this.win });
+    // Include Chrome extension context menu items (e.g. uBlock Origin's "Block element…").
+    const extItems = this.extensions.getContextMenuItems(contents, params);
+    const finalMenu = Menu.buildFromTemplate(items);
+    if (extItems.length > 0) {
+      finalMenu.append(Menu.buildFromTemplate([{ type: "separator" }]).items[0]!);
+      for (const extItem of extItems) finalMenu.append(extItem);
+    }
+    finalMenu.append(Menu.buildFromTemplate([{ type: "separator" }]).items[0]!);
+    finalMenu.append(Menu.buildFromTemplate([{ label: "Inspect", click: () => { contents.inspectElement(params.x, params.y); } }]).items[0]!);
+    finalMenu.popup({ window: this.win });
   }
 
   /** Coalesce bursts of page events into one renderer update + bridge sync. */
@@ -902,6 +1409,7 @@ export class BrowserManager {
       const tabs = this.list();
       if (!this.win.isDestroyed()) this.win.webContents.send(EVENTS.tabsChanged, tabs);
       this.bridge.syncTabs();
+      this.scheduleSaveSession();
     }, 16);
   }
 

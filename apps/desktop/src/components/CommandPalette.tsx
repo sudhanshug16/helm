@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Brain, CornerDownLeft, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Search, Settings2 } from "lucide-react";
+import { Boxes, Brain, Clock, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2 } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
@@ -28,7 +28,8 @@ const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?:
 
 /** Settings sub-pages, mirrored from the Settings rail (kept here so the palette stays out of the lazy Settings chunk). */
 const settingsItems: { id: SettingsTab; label: string }[] = [
-  { id: "general", label: "General" }, { id: "approvals", label: "Approvals" }, { id: "pods", label: "Pods & Mesh" }, { id: "integrations", label: "Integrations" },
+  { id: "general", label: "General" }, { id: "approvals", label: "Approvals" }, { id: "dictation", label: "Dictation" },
+  { id: "browser", label: "Browser & Extensions" }, { id: "pods", label: "Pods & Mesh" }, { id: "integrations", label: "Integrations" },
   { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" }, { id: "updates", label: "Updates" },
 ];
 
@@ -81,7 +82,12 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         useHelmStore.setState({ quiet: config });
       } },
       { key: "new-project", group: "Commands", title: "New project", icon: <FolderPlus size={15} />, run: () => openProjectModal({ mode: "create" }) },
-      { key: "new-tab", group: "Commands", title: "New browser tab", icon: <Globe size={15} />, run: async () => { const tab = await openBrowserTab({ activate: true }); openBrowser(tab.tabId); } },
+      { key: "new-tab", group: "Commands", title: "New browser tab", meta: `${modKey}T`, icon: <Globe size={15} />, run: async () => { const tab = await openBrowserTab({ activate: true }); openBrowser(tab.tabId); } },
+      { key: "reopen-tab", group: "Commands", title: "Reopen closed browser tab", meta: `⇧${modKey}T`, icon: <Undo2 size={15} />, run: () => useHelmStore.getState().reopenClosedBrowserTab() },
+      { key: "browser-history", group: "Commands", title: "Browser: History", meta: `${modKey}Y`, icon: <Clock size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("history"); } },
+      { key: "browser-downloads", group: "Commands", title: "Browser: Downloads", meta: `⇧${modKey}J`, icon: <Download size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("downloads"); } },
+      { key: "browser-extensions", group: "Commands", title: "Browser: Extensions", icon: <Puzzle size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("extensions"); } },
+      { key: "ublock-dashboard", group: "Commands", title: "uBlock Origin: Open Dashboard", icon: <Shield size={15} />, run: () => useHelmStore.getState().nativeBrowser?.openExtensionOptions?.({ id: "bundled:ublock-origin" }) },
       { key: "new-web-app", group: "Commands", title: "Add web app", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
       { key: "agent-drawer", group: "Commands", title: "Toggle Agent drawer", meta: `${modKey}J`, icon: <PanelRight size={15} />, run: () => toggleAgentDrawer() },
       ...(activeProjectId ? [{

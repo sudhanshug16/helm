@@ -209,6 +209,35 @@ function registerIpc(): void {
     if (payload && typeof payload === "object") browserManager?.handleTabBadge(event.sender, payload);
   });
 
+  handle(IPC.browserFind, (input: Parameters<BrowserManager["findInPage"]>[0]) => browser().findInPage(input));
+  handle(IPC.browserStopFind, (tabId: number) => browser().stopFindInPage(Number(tabId)));
+  handle(IPC.browserSetZoom, (input: Parameters<BrowserManager["setZoom"]>[0]) => browser().setZoom(input));
+  handle(IPC.browserToggleMute, (tabId: number) => browser().toggleMute(Number(tabId)));
+  handle(IPC.browserDuplicateTab, (tabId: number) => browser().duplicateTab(Number(tabId)));
+  handle(IPC.browserReopenTab, () => browser().reopenClosedTab());
+  handle(IPC.browserCloseOthers, (tabId: number) => browser().closeOtherTabs(Number(tabId)));
+  handle(IPC.browserCloseRight, (tabId: number) => browser().closeTabsToRight(Number(tabId)));
+  handle(IPC.browserPrint, (tabId: number) => browser().printTab(Number(tabId)));
+  handle(IPC.browserTabMeta, () => browser().getTabMeta());
+  handle(IPC.browserBookmarksList, () => browser().listBookmarks());
+  handle(IPC.browserBookmarksToggle, (input: Parameters<BrowserManager["toggleBookmark"]>[0]) => browser().toggleBookmark(input));
+  handle(IPC.browserBookmarksUpdate, (input: Parameters<BrowserManager["updateBookmark"]>[0]) => browser().updateBookmark(input));
+  handle(IPC.browserBookmarksRemove, (idOrUrl: string) => browser().removeBookmark(String(idOrUrl)));
+  handle(IPC.browserHistoryList, (input?: { query?: string; limit?: number }) => browser().listHistory(input));
+  handle(IPC.browserHistoryDelete, (url: string) => browser().deleteHistory(String(url)));
+  handle(IPC.browserHistoryClear, () => browser().clearHistory());
+  handle(IPC.browserDownloadsList, () => browser().listDownloads());
+  handle(IPC.browserDownloadsAction, (input: Parameters<BrowserManager["downloadAction"]>[0]) => browser().downloadAction(input));
+  handle(IPC.browserPrefsGet, () => browser().getPrefs());
+  handle(IPC.browserPrefsSet, (patch: Parameters<BrowserManager["setPrefs"]>[0]) => browser().setPrefs(patch));
+  handle(IPC.browserExtensionsList, (tabId?: number) => browser().listExtensions(tabId));
+  handle(IPC.browserExtensionsLoadUnpacked, () => browser().loadUnpackedExtension());
+  handle(IPC.browserExtensionsSetEnabled, (input: { id: string; enabled: boolean }) => browser().setExtensionEnabled(input));
+  handle(IPC.browserExtensionsRemove, (id: string) => browser().removeExtension(String(id)));
+  handle(IPC.browserExtensionsOpenPopup, (input: Parameters<BrowserManager["openExtensionPopup"]>[0]) => browser().openExtensionPopup(input));
+  handle(IPC.browserExtensionsOpenOptions, (input: { id: string; page?: string }) => browser().openExtensionOptions(input));
+  handle(IPC.browserExtensionsOpenMenu, (input: Parameters<BrowserManager["openExtensionMenu"]>[0]) => browser().openExtensionMenu(input));
+
   handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
   ipcMain.on(IPC.dictationUpdateHud, (event, state) => {
     if (fromShell(event) && state && typeof state === "object") dictationManager?.updateHud(state);
@@ -287,6 +316,7 @@ if (!app.requestSingleInstanceLock()) {
       version: app.getVersion(),
       loopbackToken: () => readOwnerToken(),
       tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
+      appRoot: appRoot(),
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),

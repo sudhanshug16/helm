@@ -1,4 +1,13 @@
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
+import type {
+  BrowserBookmark,
+  BrowserDownloadItem,
+  BrowserExtensionInfo,
+  BrowserFindResult,
+  BrowserHistoryEntry,
+  BrowserPrefs,
+  BrowserTabMeta,
+} from "./browser-features";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
 
 /**
@@ -29,7 +38,7 @@ export interface DesktopApplyUpdateInput { version: string; assetUrl: string; sh
 
 export interface DesktopTabOpenInput { url?: string; appId?: string; homeUrl?: string; newTab?: boolean; pinned?: boolean; activate?: boolean }
 export interface DesktopTabUpdateInput { tabId: number; pinned?: boolean; active?: boolean; paused?: boolean }
-export interface DesktopTabNavigateInput { tabId: number; url?: string; action?: "back" | "forward" | "reload" }
+export interface DesktopTabNavigateInput { tabId: number; url?: string; action?: "back" | "forward" | "reload" | "hard-reload" | "stop" }
 /** Window-relative CSS px rect for the native tab view; `visible: false` hides every tab view. */
 export interface DesktopTabBounds { tabId?: number; x: number; y: number; width: number; height: number; visible: boolean }
 export interface DesktopAppRouteEvent { appId: string; tabId?: number }
@@ -116,6 +125,44 @@ export interface DesktopBrowserApi {
   onPopoutChanged?(listener: (appIds: string[]) => void): () => void;
   /** Emitted when the user chooses "Hide from status bar" from a menu bar icon's right-click menu. */
   onTrayDisabled?(listener: (appId: string) => void): () => void;
+
+  /* --- basic browser controls (Find, Zoom, Audio, Tabs, Bookmarks, History, Downloads, Prefs, Extensions) --- */
+  findInPage?(input: { tabId: number; text: string; forward?: boolean; findNext?: boolean; matchCase?: boolean }): Promise<void>;
+  stopFindInPage?(tabId: number): Promise<void>;
+  setZoom?(input: { tabId: number; action: "in" | "out" | "reset" | number }): Promise<{ zoomFactor: number }>;
+  toggleMute?(tabId: number): Promise<{ muted: boolean }>;
+  duplicateTab?(tabId: number): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
+  reopenClosedTab?(): Promise<{ tab?: PodBrowserTab; tabs: PodBrowserTab[] }>;
+  closeOtherTabs?(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
+  closeTabsToRight?(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
+  printTab?(tabId: number): Promise<void>;
+  getTabMeta?(): Promise<Record<number, BrowserTabMeta>>;
+  listBookmarks?(): Promise<BrowserBookmark[]>;
+  toggleBookmark?(input: { url: string; title?: string; favIconUrl?: string }): Promise<{ bookmarked: boolean; bookmarks: BrowserBookmark[] }>;
+  updateBookmark?(input: { id: string; title?: string; url?: string }): Promise<BrowserBookmark[]>;
+  removeBookmark?(idOrUrl: string): Promise<BrowserBookmark[]>;
+  listHistory?(input?: { query?: string; limit?: number }): Promise<BrowserHistoryEntry[]>;
+  deleteHistory?(url: string): Promise<BrowserHistoryEntry[]>;
+  clearHistory?(): Promise<BrowserHistoryEntry[]>;
+  listDownloads?(): Promise<BrowserDownloadItem[]>;
+  downloadAction?(input: { id?: string; action: "pause" | "resume" | "cancel" | "open" | "reveal" | "clear" }): Promise<BrowserDownloadItem[]>;
+  getPrefs?(): Promise<BrowserPrefs>;
+  setPrefs?(patch: Partial<BrowserPrefs>): Promise<BrowserPrefs>;
+  listExtensions?(tabId?: number): Promise<BrowserExtensionInfo[]>;
+  loadUnpackedExtension?(): Promise<{ added?: BrowserExtensionInfo; extensions: BrowserExtensionInfo[] }>;
+  setExtensionEnabled?(input: { id: string; enabled: boolean }): Promise<BrowserExtensionInfo[]>;
+  removeExtension?(id: string): Promise<BrowserExtensionInfo[]>;
+  openExtensionPopup?(input: { id: string; tabId?: number; anchorRect: { x: number; y: number; width: number; height: number } }): Promise<void>;
+  openExtensionOptions?(input: { id: string; page?: string }): Promise<void>;
+  openExtensionMenu?(input: { id: string; anchorRect: { x: number; y: number; width: number; height: number } }): Promise<void>;
+  onFindResult?(listener: (result: BrowserFindResult) => void): () => void;
+  onTabMetaChanged?(listener: (meta: Record<number, BrowserTabMeta>) => void): () => void;
+  onBookmarksChanged?(listener: (bookmarks: BrowserBookmark[]) => void): () => void;
+  onDownloadsChanged?(listener: (downloads: BrowserDownloadItem[]) => void): () => void;
+  onPrefsChanged?(listener: (prefs: BrowserPrefs) => void): () => void;
+  onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
+  onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
+  onOpenSection?(listener: (target: { section: "browser" | "settings-browser"; tabId?: number }) => void): () => void;
 }
 
 export interface HelmDesktopBridge {

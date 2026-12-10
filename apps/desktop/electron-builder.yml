@@ -19,6 +19,9 @@ extraResources:
   - from: resources/bin
     to: bin
     filter: ["**/*"]
+  - from: resources/extensions
+    to: extensions
+    filter: ["**/*"]
 asar: true
 npmRebuild: false
 nodeGypRebuild: false

@@ -1,0 +1,278 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { PodBrowserTab } from "@helm/protocol";
+import { BrowserStorage } from "../../electron/browser-storage";
+import { readManifestInfo, UBLOCK_BUNDLED_KEY } from "../../electron/extension-manifest";
+import { patchExtensionPreloadSource } from "../../scripts/prepare-extension-preload";
+import { handleBrowserShortcut } from "../components/AppShell";
+import {
+  buildSearchUrl,
+  DEFAULT_BROWSER_PREFS,
+  formatBytes,
+  formatZoomPercent,
+  normalizeAddressWithPrefs,
+  rankOmniboxSuggestions,
+  type BrowserExtensionInfo,
+} from "../lib/browser-features";
+import type { DesktopBrowserApi } from "../lib/desktop-bridge";
+import { useHelmStore } from "../store/useHelmStore";
+import { BrowserSettings } from "../views/BrowserSettings";
+import { BrowserView } from "../views/BrowserView";
+import { SettingsLayout } from "../views/SettingsView";
+
+const baseTab: PodBrowserTab = {
+  tabId: 7,
+  url: "https://example.com/docs",
+  title: "Example Docs",
+  pinned: false,
+  active: true,
+  loading: false,
+  canGoBack: true,
+  canGoForward: false,
+  paused: false,
+  agentActive: false,
+};
+
+const fakeUboExt: BrowserExtensionInfo = {
+  id: "paobpdmabknhkamipnmmdkcjhieodhil",
+  key: UBLOCK_BUNDLED_KEY,
+  name: "uBlock Origin",
+  version: "1.77.4",
+  description: "Finally, an efficient wide-spectrum content blocker.",
+  bundled: true,
+  enabled: true,
+  loaded: true,
+  path: "/app/resources/extensions/ublock-origin",
+  iconDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  optionsUrl: "chrome-extension://paobpdmabknhkamipnmmdkcjhieodhil/dashboard.html",
+  popupUrl: "chrome-extension://paobpdmabknhkamipnmmdkcjhieodhil/popup-fenix.html",
+  badgeText: "12",
+  badgeColor: "#cc2222",
+  title: "uBlock Origin (12)",
+};
+
+const stubNative = {
+  loadUnpackedExtension: async () => ({ extensions: [] }),
+  setExtensionEnabled: async () => [],
+  openExtensionOptions: async () => {},
+} as unknown as DesktopBrowserApi;
+
+const initialStoreSnapshot = { ...useHelmStore.getInitialState() };
+function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
+  useHelmStore.setState(patch);
+  Object.assign(useHelmStore.getInitialState(), patch);
+}
+
+afterEach(() => {
+  useHelmStore.setState(initialStoreSnapshot);
+  Object.assign(useHelmStore.getInitialState(), initialStoreSnapshot);
+});
+
+describe("Basic browser features, storage & uBlock Origin extension support", () => {
+  test("buildSearchUrl & normalizeAddressWithPrefs honor configured search engines and direct URLs", () => {
+    expect(buildSearchUrl("helm browser", { searchEngine: "duckduckgo" })).toBe("https://duckduckgo.com/?q=helm%20browser");
+    expect(buildSearchUrl("react 19", { searchEngine: "kagi" })).toBe("https://kagi.com/search?q=react%2019");
+    expect(buildSearchUrl("uBlock", { searchEngine: "custom", customSearchUrl: "https://search.internal/?query=%s" }))
+      .toBe("https://search.internal/?query=uBlock");
+    expect(normalizeAddressWithPrefs("localhost:3000/app", DEFAULT_BROWSER_PREFS)).toBe("https://localhost:3000/app");
+    expect(normalizeAddressWithPrefs("github.com/gorhill/uBlock", DEFAULT_BROWSER_PREFS)).toBe("https://github.com/gorhill/uBlock");
+    expect(normalizeAddressWithPrefs("how to block ads", { searchEngine: "brave" })).toBe("https://search.brave.com/search?q=how%20to%20block%20ads");
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+    expect(formatZoomPercent(1.2)).toBe("120%");
+  });
+
+  test("rankOmniboxSuggestions ranks open tabs, bookmarks, and history cleanly", () => {
+    const items = rankOmniboxSuggestions("example", {
+      tabs: [baseTab],
+      bookmarks: [{ id: "bm1", url: "https://example.org", title: "Example Org", createdAt: "2026-12-10T00:00:00Z" }],
+      history: [{ url: "https://news.example.net", title: "Example News", visitedAt: "2026-12-10T00:00:00Z", visitCount: 5 }],
+      prefs: DEFAULT_BROWSER_PREFS,
+    });
+    expect(items[0]?.kind).toBe("search");
+    expect(items.some((i) => i.kind === "tab" && i.tabId === 7)).toBe(true);
+    expect(items.some((i) => i.kind === "bookmark" && i.url === "https://example.org")).toBe(true);
+    expect(items.some((i) => i.kind === "history" && i.url === "https://news.example.net")).toBe(true);
+  });
+
+  test("BrowserStorage persists bookmarks, history, downloads, session tabs, prefs, and extensions across restarts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-browser-store-"));
+    try {
+      const store1 = new BrowserStorage(dir);
+
+      // Bookmarks
+      const added = store1.toggleBookmark({ url: "https://github.com/gorhill/uBlock", title: "uBlock Origin" });
+      expect(added.bookmarked).toBe(true);
+      expect(added.bookmarks).toHaveLength(1);
+      store1.updateBookmark(added.bookmarks[0]!.id, { title: "uBO Repo" });
+
+      // History (dedupes URLs, ignores about:blank & chrome-extension://)
+      store1.recordVisit({ url: "about:blank", title: "Blank" });
+      store1.recordVisit({ url: "chrome-extension://abc/dashboard.html", title: "Dashboard" });
+      store1.recordVisit({ url: "https://example.com", title: "Example" });
+      store1.recordVisit({ url: "https://example.com", title: "Example" });
+      store1.updateVisitMeta("https://example.com", { title: "Example Updated", favIconUrl: "https://example.com/favicon.ico" });
+
+      // Downloads (in-progress download becomes interrupted after restart)
+      store1.upsertDownload({
+        id: "dl_1",
+        filename: "archive.zip",
+        url: "https://example.com/archive.zip",
+        savePath: "/tmp/archive.zip",
+        receivedBytes: 512,
+        totalBytes: 1024,
+        state: "progressing",
+        paused: false,
+        startedAt: "2026-12-10T00:00:00Z",
+      });
+
+      // Session tabs, prefs, extension registry
+      store1.saveSession([
+        { url: "https://example.com", pinned: true, active: true },
+        { url: "about:blank", pinned: false, active: false },
+      ]);
+      store1.setPrefs({ searchEngine: "kagi", showBookmarksBar: false });
+      store1.setBundledExtensionEnabled(UBLOCK_BUNDLED_KEY, false);
+      store1.upsertCustomExtension("/tmp/my-ext", true);
+
+      // Reload fresh instance from disk
+      const store2 = new BrowserStorage(dir);
+      expect(store2.listBookmarks()[0]?.title).toBe("uBO Repo");
+      expect(store2.listHistory()).toHaveLength(1);
+      expect(store2.listHistory()[0]).toMatchObject({ url: "https://example.com", title: "Example Updated", visitCount: 2 });
+      expect(store2.listDownloads()[0]?.state).toBe("interrupted");
+      expect(store2.readSession()).toEqual([{ url: "https://example.com", pinned: true, active: true }]);
+      expect(store2.getPrefs()).toMatchObject({ searchEngine: "kagi", showBookmarksBar: false, restoreSession: true });
+      expect(store2.getExtensionRegistry()).toEqual({
+        bundledEnabled: { [UBLOCK_BUNDLED_KEY]: false },
+        custom: [{ path: "/tmp/my-ext", enabled: true }],
+      });
+
+      // Cleanup mutations
+      expect(store2.toggleBookmark({ url: "https://github.com/gorhill/uBlock" }).bookmarked).toBe(false);
+      expect(store2.clearHistory()).toEqual([]);
+      expect(store2.clearFinishedDownloads()).toEqual([]);
+      expect(store2.removeCustomExtension("/tmp/my-ext").custom).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("extension preload patcher preserves chrome.* APIs on Electron 45+ MV2 pages and bundled uBlock Origin manifest parses cleanly", () => {
+    const sample = `
+      if (true) {
+        console.log(fnName, args);
+      }
+    if (!process.contextIsolated) {
+      console.warn(\`injectExtensionAPIs: context isolation disabled in \${location.href}\`);
+      mainWorldScript();
+      return;
+    }`;
+    const patched = patchExtensionPreloadSource(sample);
+    expect(patched).toContain('Object.defineProperty(globalThis, "chrome"');
+    expect(patched).not.toContain("console.log(fnName, args)");
+
+    const bundledDir = join(import.meta.dir, "..", "..", "resources", "extensions", "ublock-origin");
+    if (existsSync(join(bundledDir, "manifest.json"))) {
+      const info = readManifestInfo(bundledDir);
+      expect(info.name).toBe("uBlock Origin");
+      expect(info.version).toBe("1.77.4");
+      expect(info.popupPath).toBe("popup-fenix.html");
+      expect(info.iconDataUrl).toMatch(/^data:image\/png;base64,/);
+    }
+
+    const builderYml = readFileSync(join(import.meta.dir, "..", "..", "electron-builder.yml"), "utf8");
+    expect(builderYml).toContain("from: resources/extensions");
+    expect(builderYml).toContain("to: extensions");
+
+    // Preload MUST be emitted as .cjs because @helm/desktop sets "type": "module".
+    const preloadScript = readFileSync(join(import.meta.dir, "..", "..", "scripts", "prepare-extension-preload.ts"), "utf8");
+    expect(preloadScript).toContain("chrome-extension-api.preload.cjs");
+  });
+
+  test("BrowserView renders uBlock Origin toolbar controls, Bookmarks bar, Find bar, Zoom pill, Audio indicator, Side panel & Target URL", () => {
+    renderState({
+      mode: "live",
+      section: "browser",
+      nativeBrowser: stubNative,
+      browserTabs: [baseTab],
+      activeBrowserTabId: 7,
+      browserBookmarks: [{ id: "bm1", url: baseTab.url, title: "Example Docs", createdAt: "2026-12-10T00:00:00Z" }],
+      browserPrefs: { ...DEFAULT_BROWSER_PREFS, showBookmarksBar: true },
+      browserExtensions: [fakeUboExt],
+      browserTabMeta: { 7: { zoomFactor: 1.2, audible: true, muted: false } },
+      browserFindOpen: true,
+      browserFindResult: { tabId: 7, activeMatchOrdinal: 2, matches: 9, finalUpdate: true },
+      browserPanel: "extensions",
+      browserTargetUrl: "https://example.com/next-page",
+    });
+
+    const html = renderToStaticMarkup(<BrowserView />);
+    expect(html).toContain('data-extension-button="bundled:ublock-origin"');
+    expect(html).toContain(">12<");
+    expect(html).toContain("data-bookmarks-bar");
+    expect(html).toContain("data-find-bar");
+    expect(html).toContain("2 / 9");
+    expect(html).toContain("data-zoom-pill");
+    expect(html).toContain("120%");
+    expect(html).toContain('aria-label="Mute tab"');
+    expect(html).toContain('data-browser-panel="extensions"');
+    expect(html).toContain("Dashboard &amp; Filter Lists");
+    expect(html).toContain("data-target-url");
+    expect(html).toContain("https://example.com/next-page");
+  });
+
+  test("Settings → Browser renders pre-installed uBlock Origin controls, unpacked extension loader, and browser prefs", () => {
+    renderState({
+      mode: "live",
+      nativeBrowser: stubNative,
+      browserExtensions: [fakeUboExt],
+      browserPrefs: { ...DEFAULT_BROWSER_PREFS, searchEngine: "duckduckgo" },
+      browserBookmarks: [],
+      browserDownloads: [],
+    });
+
+    const settingsHtml = renderToStaticMarkup(<BrowserSettings />);
+    expect(settingsHtml).toContain("uBlock Origin");
+    expect(settingsHtml).toContain("Pre-installed");
+    expect(settingsHtml).toContain("Dashboard &amp; Filter Lists");
+    expect(settingsHtml).toContain("Logger");
+    expect(settingsHtml).toContain("Load unpacked extension");
+    expect(settingsHtml).toContain("Default search engine");
+    expect(settingsHtml).toContain("Restore open browser tabs on startup");
+
+    const layoutHtml = renderToStaticMarkup(<SettingsLayout tab="browser" onSelect={() => {}} />);
+    expect(layoutHtml).toContain("Browser");
+    expect(layoutHtml).toContain("uBlock Origin");
+  });
+
+  test("handleBrowserShortcut supports Find (⌘F), Bookmarks bar (⇧⌘B), History (⌘Y), and Downloads (⇧⌘J)", () => {
+    useHelmStore.setState({
+      mode: "live",
+      section: "browser",
+      overlayModalCount: 0,
+      nativeBrowser: undefined,
+      browserTabs: [baseTab],
+      activeBrowserTabId: 7,
+      browserFindOpen: false,
+      browserPanel: undefined,
+      browserPrefs: { ...DEFAULT_BROWSER_PREFS, showBookmarksBar: true },
+    });
+
+    expect(handleBrowserShortcut("f", useHelmStore.getState(), false)).toBe(true);
+    expect(useHelmStore.getState().browserFindOpen).toBe(true);
+
+    expect(handleBrowserShortcut("y", useHelmStore.getState(), false)).toBe(true);
+    expect(useHelmStore.getState().browserPanel).toBe("history");
+
+    expect(handleBrowserShortcut("j", useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState().browserPanel).toBe("downloads");
+
+    expect(handleBrowserShortcut("b", useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState().browserPrefs.showBookmarksBar).toBe(false);
+  });
+});

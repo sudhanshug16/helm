@@ -11,6 +11,7 @@
  */
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { prepareBundledExtensions } from "./prepare-extensions";
 
 export const SIDECAR_TARGETS = {
   "darwin-arm64": "bun-darwin-arm64",
@@ -99,4 +100,7 @@ if (import.meta.main) {
   }
   if (process.platform !== "win32") chmodSync(plan.outfile, 0o755);
   console.log(`helmd sidecar ready: ${(statSync(plan.outfile).size / 1024 / 1024).toFixed(1)} MB`);
+
+  // Bundle pre-installed browser extensions (uBlock Origin) into resources/extensions/ for extraResources.
+  await prepareBundledExtensions(DESKTOP_DIR);
 }

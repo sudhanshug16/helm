@@ -13,9 +13,18 @@ import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
-import { buildBrowserStreamUrl, buildDictationStreamUrl } from "../lib/browser";
+import { buildBrowserStreamUrl, buildDictationStreamUrl, sortTabs } from "../lib/browser";
+import {
+  DEFAULT_BROWSER_PREFS,
+  type BrowserBookmark,
+  type BrowserDownloadItem,
+  type BrowserExtensionInfo,
+  type BrowserFindResult,
+  type BrowserPrefs,
+  type BrowserTabMeta,
+} from "../lib/browser-features";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
-import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabOpenInput } from "../lib/desktop-bridge";
+import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabNavigateInput, type DesktopTabOpenInput } from "../lib/desktop-bridge";
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
@@ -28,7 +37,7 @@ export const activeStatuses = ["backlog", "working", "needs_decision", "blocked"
 export type HistoryStatus = "shipped" | "archived";
 export type Section = "browser" | "app" | "board" | "inbox" | "agents" | "memory" | "settings";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "approvals" | "dictation" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "approvals" | "dictation" | "browser" | "pods" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 
 interface Snapshot {
@@ -276,6 +285,26 @@ interface HelmStore extends Snapshot {
   popOutWebApp(appId: string): Promise<void>;
   /** Dock a popped-out Web App back into Helm's main window. */
   dockWebApp(appId: string): Promise<void>;
+  /** Basic browser features (persisted via Electron BrowserStorage & ExtensionManager). */
+  browserBookmarks: BrowserBookmark[];
+  browserDownloads: BrowserDownloadItem[];
+  browserPrefs: BrowserPrefs;
+  browserExtensions: BrowserExtensionInfo[];
+  browserTabMeta: Record<number, BrowserTabMeta>;
+  browserFindOpen: boolean;
+  browserFindResult?: BrowserFindResult;
+  browserPanel?: "history" | "downloads" | "extensions";
+  browserTargetUrl: string;
+  setBrowserFindOpen(open: boolean): void;
+  setBrowserPanel(panel?: "history" | "downloads" | "extensions"): void;
+  toggleBrowserPanel(panel: "history" | "downloads" | "extensions"): void;
+  toggleCurrentBookmark(tab: Pick<PodBrowserTab, "url" | "title" | "favIconUrl">): Promise<void>;
+  setBrowserPrefs(patch: Partial<BrowserPrefs>): Promise<void>;
+  reopenClosedBrowserTab(): Promise<void>;
+  duplicateBrowserTab(tabId: number): Promise<void>;
+  toggleTabMute(tabId: number): Promise<void>;
+  setTabZoom(tabId: number, action: "in" | "out" | "reset" | number): Promise<void>;
+  cycleBrowserTab(delta: 1 | -1): void;
   /** Tab shown when `section === "browser"`. */
   activeBrowserTabId?: number;
   /** Agent picked from the sidebar (its thread is `threadId` once it has one). */
@@ -300,7 +329,7 @@ interface HelmStore extends Snapshot {
   openBrowserTab(input?: BrowserTabOpenInput & Pick<DesktopTabOpenInput, "newTab" | "homeUrl">): Promise<PodBrowserTab>;
   closeBrowserTab(tabId: number): Promise<void>;
   updateBrowserTab(input: BrowserTabUpdateInput): Promise<PodBrowserTab>;
-  navigateBrowserTab(input: BrowserTabNavigateInput): Promise<PodBrowserTab>;
+  navigateBrowserTab(input: DesktopTabNavigateInput): Promise<PodBrowserTab>;
   /** Live `meta` frame from the browser stream. */
   receiveBrowserTab(tab: PodBrowserTab): void;
   /** `closed` frame from the browser stream. */
@@ -605,6 +634,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
     activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
+    browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
+    browserFindOpen: false, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
     bindNativeBrowser: (api) => {
@@ -640,6 +671,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             order: app.order,
           }).then(() => get().notify(`${app.name} hidden from status bar`), () => {});
         });
+        const unsubFind = api.onFindResult?.((browserFindResult) => set({ browserFindResult }));
+        const unsubMeta = api.onTabMetaChanged?.((browserTabMeta) => set({ browserTabMeta }));
+        const unsubBookmarks = api.onBookmarksChanged?.((browserBookmarks) => set({ browserBookmarks }));
+        const unsubDownloads = api.onDownloadsChanged?.((browserDownloads) => set({ browserDownloads }));
+        const unsubPrefs = api.onPrefsChanged?.((browserPrefs) => set({ browserPrefs }));
+        const unsubExtensions = api.onExtensionsChanged?.((browserExtensions) => set({ browserExtensions }));
+        const unsubTargetUrl = api.onTargetUrl?.(({ url }) => set({ browserTargetUrl: url }));
+        const unsubOpenSection = api.onOpenSection?.((target) => {
+          if (target.section === "settings-browser") get().openSettings("browser");
+          else get().openBrowser(target.tabId);
+        });
         unbindNativeBrowser = () => {
           unsubTabs();
           unsubRoute?.();
@@ -647,13 +689,92 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           unsubBadge?.();
           unsubPopout?.();
           unsubTrayDisabled?.();
+          unsubFind?.();
+          unsubMeta?.();
+          unsubBookmarks?.();
+          unsubDownloads?.();
+          unsubPrefs?.();
+          unsubExtensions?.();
+          unsubTargetUrl?.();
+          unsubOpenSection?.();
         };
         api.setWebApps?.(get().webApps);
+        void api.listBookmarks?.().then((browserBookmarks) => { if (get().nativeBrowser === api) set({ browserBookmarks }); }).catch(() => {});
+        void api.listDownloads?.().then((browserDownloads) => { if (get().nativeBrowser === api) set({ browserDownloads }); }).catch(() => {});
+        void api.getPrefs?.().then((browserPrefs) => { if (get().nativeBrowser === api) set({ browserPrefs }); }).catch(() => {});
+        void api.listExtensions?.().then((browserExtensions) => { if (get().nativeBrowser === api) set({ browserExtensions }); }).catch(() => {});
+        void api.getTabMeta?.().then((browserTabMeta) => { if (get().nativeBrowser === api) set({ browserTabMeta }); }).catch(() => {});
       } else {
         unbindNativeBrowser = undefined;
       }
       set({ nativeBrowser: api });
       if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set(browserFields(result)); });
+    },
+    setBrowserFindOpen: (browserFindOpen) => set(browserFindOpen ? { browserFindOpen } : { browserFindOpen: false, browserFindResult: undefined }),
+    setBrowserPanel: (browserPanel) => set({ browserPanel }),
+    toggleBrowserPanel: (panel) => set((state) => ({ browserPanel: state.browserPanel === panel ? undefined : panel })),
+    toggleCurrentBookmark: async (tab) => {
+      const native = get().nativeBrowser;
+      if (!native?.toggleBookmark || !tab.url || tab.url === "about:blank") return;
+      const res = await native.toggleBookmark({ url: tab.url, title: tab.title, favIconUrl: tab.favIconUrl });
+      set({ browserBookmarks: res.bookmarks });
+      get().notify(res.bookmarked ? "Bookmarked page" : "Removed bookmark");
+    },
+    setBrowserPrefs: async (patch) => {
+      const native = get().nativeBrowser;
+      if (!native?.setPrefs) {
+        set((state) => ({ browserPrefs: { ...state.browserPrefs, ...patch } }));
+        return;
+      }
+      const browserPrefs = await native.setPrefs(patch);
+      set({ browserPrefs });
+    },
+    reopenClosedBrowserTab: async () => {
+      const native = get().nativeBrowser;
+      if (!native?.reopenClosedTab) return;
+      const res = await native.reopenClosedTab();
+      set({ browserTabs: res.tabs });
+      if (res.tab && !res.tab.appId) get().openBrowser(res.tab.tabId);
+      else if (!res.tab) get().notify("No recently closed tabs");
+    },
+    duplicateBrowserTab: async (tabId) => {
+      const native = get().nativeBrowser;
+      if (!native?.duplicateTab) return;
+      const res = await native.duplicateTab(tabId);
+      set({ browserTabs: res.tabs });
+      if (res.tab.appId) get().openWebApp(res.tab.appId, res.tab.tabId);
+      else get().openBrowser(res.tab.tabId);
+    },
+    toggleTabMute: async (tabId) => {
+      const native = get().nativeBrowser;
+      if (!native?.toggleMute) return;
+      const { muted } = await native.toggleMute(tabId);
+      set((state) => ({
+        browserTabMeta: {
+          ...state.browserTabMeta,
+          [tabId]: { zoomFactor: 1, audible: false, ...state.browserTabMeta[tabId], muted },
+        },
+      }));
+    },
+    setTabZoom: async (tabId, action) => {
+      const native = get().nativeBrowser;
+      if (!native?.setZoom) return;
+      const { zoomFactor } = await native.setZoom({ tabId, action });
+      set((state) => ({
+        browserTabMeta: {
+          ...state.browserTabMeta,
+          [tabId]: { audible: false, muted: false, ...state.browserTabMeta[tabId], zoomFactor },
+        },
+      }));
+    },
+    cycleBrowserTab: (delta) => {
+      const state = get();
+      const ordered = sortTabs(state.browserTabs.filter((t) => !t.appId));
+      if (ordered.length < 2) return;
+      const idx = ordered.findIndex((t) => t.tabId === state.activeBrowserTabId);
+      const next = ordered[(Math.max(0, idx) + delta + ordered.length) % ordered.length]!;
+      state.openBrowser(next.tabId);
+      void state.updateBrowserTab({ tabId: next.tabId, active: true }).catch(() => {});
     },
     popOutWebApp: async (appId) => {
       const native = get().nativeBrowser;
@@ -818,7 +939,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     navigateBrowserTab: async (input) => {
       const native = get().nativeBrowser;
-      const { tab } = native ? await native.navigateTab(input) : await get().callSystem("browser.tabs.navigate", input);
+      if (native) {
+        const { tab } = await native.navigateTab(input);
+        get().receiveBrowserTab(tab);
+        return tab;
+      }
+      const action = input.action === "hard-reload" ? "reload" : input.action === "stop" ? undefined : input.action;
+      if (!action && input.url === undefined) {
+        const existing = get().browserTabs.find((item) => item.tabId === input.tabId);
+        if (existing) return existing;
+      }
+      const { tab } = await get().callSystem("browser.tabs.navigate", { tabId: input.tabId, ...(input.url !== undefined && { url: input.url }), ...(action && { action }) });
       get().receiveBrowserTab(tab);
       return tab;
     },
