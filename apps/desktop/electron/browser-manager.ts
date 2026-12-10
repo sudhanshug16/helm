@@ -30,7 +30,7 @@ import {
   type RawWebNotification, type WebAppBadge,
 } from "../src/lib/web-app-routing";
 import {
-  PodBridge, TakeoverError, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
+  PodBridge, TakeoverError, chromeClientHintHeaders, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
 } from "./browser-core";
 import { BrowserStorage } from "./browser-storage";
@@ -198,7 +198,25 @@ export class BrowserManager {
       isPoppedOut: (appId) => this.popouts.has(appId),
       fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
     });
-    this.ses.setUserAgent(scrubUserAgent(this.ses.getUserAgent()));
+    const chromeUa = scrubUserAgent(this.ses.getUserAgent());
+    this.ses.setUserAgent(chromeUa);
+    const hints = chromeClientHintHeaders(chromeUa);
+    this.ses.webRequest.onBeforeSendHeaders({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
+      const headers = details.requestHeaders;
+      headers["User-Agent"] = chromeUa;
+      if (hints.secChUa) {
+        const hasChUa = Object.keys(headers).find((k) => k.toLowerCase() === "sec-ch-ua");
+        if (hasChUa) headers[hasChUa] = hints.secChUa;
+        else headers["Sec-CH-UA"] = hints.secChUa;
+      }
+      if (hints.secChUaFullVersionList) {
+        const hasFull = Object.keys(headers).find((k) => k.toLowerCase() === "sec-ch-ua-full-version-list");
+        if (hasFull) headers[hasFull] = hints.secChUaFullVersionList;
+      }
+      const hasPlatform = Object.keys(headers).find((k) => k.toLowerCase() === "sec-ch-ua-platform");
+      if (hasPlatform) headers[hasPlatform] = hints.secChUaPlatform;
+      callback({ requestHeaders: headers });
+    });
     this.wireDownloads();
     void this.extensions.initialize().finally(() => {
       if (!this.disposed) this.restoreSessionIfEnabled();

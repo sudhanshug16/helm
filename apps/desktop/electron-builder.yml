@@ -35,11 +35,16 @@ mac:
     - target: dmg
       arch: [arm64]
   artifactName: Helm_${version}_aarch64.${ext}
-  # Not notarized: keep the runtime unhardened so the ad-hoc signed app runs without extra entitlements.
-  hardenedRuntime: false
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: assets/entitlements.mac.plist
+  entitlementsInherit: assets/entitlements.mac.plist
+  notarize: false
   extendInfo:
     NSMicrophoneUsageDescription: Web apps in Helm's browser can ask to use your microphone.
     NSCameraUsageDescription: Web apps in Helm's browser can ask to use your camera.
+    NSAppleEventsUsageDescription: Helm Dictation uses Apple Events to paste dictated text into your active app.
+    NSUserNotificationAlertStyle: alert
 dmg:
   artifactName: Helm_${version}_aarch64.${ext}
 

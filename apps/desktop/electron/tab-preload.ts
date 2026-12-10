@@ -336,5 +336,10 @@ ipcRenderer.on(EVENTS.tabLoading, (_event, loading: unknown) => {
   syncTabOverlay();
 });
 
+const UNTOUCHED_AUTH_HOST = /(?:^|\.)(?:accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|idmsa\.apple\.com)$/i;
+
 // Inject before page scripts run so apps like Slack immediately see Notification.permission === "granted".
-void webFrame.executeJavaScript(PAGE_BRIDGE_SCRIPT).catch(() => {});
+// Skip identity-provider sign-in pages so Google/Microsoft/Apple auth see untouched native browser APIs.
+if (!UNTOUCHED_AUTH_HOST.test(window.location.hostname || "")) {
+  void webFrame.executeJavaScript(PAGE_BRIDGE_SCRIPT).catch(() => {});
+}

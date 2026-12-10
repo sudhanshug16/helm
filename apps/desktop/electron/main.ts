@@ -6,6 +6,7 @@
 import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEvent } from "electron";
 import { join } from "node:path";
 import { BrowserManager } from "./browser-manager";
+import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { ClipsManager } from "./clips";
 import { DictationManager } from "./dictation";
@@ -347,6 +348,8 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => app.quit());
 
   void app.whenReady().then(() => {
+    // Scrub Electron/Helm tokens from the global fallback UA so OAuth popups, workers & subframes present a clean Chrome UA.
+    app.userAgentFallback = scrubUserAgent(app.userAgentFallback);
     buildMenu();
     registerIpc();
     mainWindow = createWindow();

@@ -7,7 +7,7 @@ import { ExtensionHub, type HubSocket } from "../../../../packages/daemon/src/br
 import { SNAPSHOT_SCRIPT } from "../../../../packages/daemon/src/browser/aria-snapshot";
 import { createLogger } from "../../../../packages/daemon/src/util/log";
 import {
-  ALLOWED_CDP_METHODS, BRIDGE_BROWSER, PodBridge, bridgeUrl, guardedCdp, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
+  ALLOWED_CDP_METHODS, BRIDGE_BROWSER, PodBridge, bridgeUrl, chromeClientHintHeaders, guardedCdp, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type ActionContext, type BridgeHost, type BridgeSocket, type CdpDebugger,
 } from "../../electron/browser-core";
 import { dataDir, readConfig, readOwnerToken, writeConfig } from "../../electron/pods";
@@ -33,6 +33,22 @@ describe("browser policy helpers", () => {
     expect(scrubUserAgent(ua)).toBe("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Safari/537.36");
     expect(scrubUserAgent("Mozilla/5.0 (X11) AppleWebKit/537.36 @helm/desktop/0.1.0 Chrome/140.0.0.0 Electron/38.0.0 Safari/537.36"))
       .toBe("Mozilla/5.0 (X11) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36");
+  });
+
+  test("derives Chrome-aligned Sec-CH-UA client hint headers and leaves Google auth origins untouched", () => {
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.7778.101 Safari/537.36";
+    const hints = chromeClientHintHeaders(ua, "darwin");
+    expect(hints.secChUa).toContain('"Google Chrome";v="148"');
+    expect(hints.secChUa).toContain('"Chromium";v="148"');
+    expect(hints.secChUaFullVersionList).toContain('"Google Chrome";v="148.0.7778.101"');
+    expect(hints.secChUaPlatform).toBe('"macOS"');
+    expect(chromeClientHintHeaders(ua, "win32").secChUaPlatform).toBe('"Windows"');
+    expect(chromeClientHintHeaders(ua, "linux").secChUaPlatform).toBe('"Linux"');
+
+    const preloadSrc = readFileSync(join(import.meta.dir, "../../electron/tab-preload.ts"), "utf8");
+    expect(preloadSrc).toContain("accounts\\.google\\.com");
+    const mainSrc = readFileSync(join(import.meta.dir, "../../electron/main.ts"), "utf8");
+    expect(mainSrc).toContain("app.userAgentFallback = scrubUserAgent(app.userAgentFallback)");
   });
 
   test("normalizes tab URLs and refuses non-web schemes or credentials", () => {

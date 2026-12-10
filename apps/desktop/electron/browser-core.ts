@@ -32,6 +32,24 @@ export function scrubUserAgent(ua: string): string {
     .trim();
 }
 
+/** Build standard Chrome `Sec-CH-UA` Client Hint headers matching the scrubbed Chrome version. */
+export function chromeClientHintHeaders(ua: string, platform: NodeJS.Platform = process.platform): {
+  secChUa?: string;
+  secChUaFullVersionList?: string;
+  secChUaPlatform: string;
+} {
+  const match = /\bChrome\/(\d+)(\.\d+\.\d+\.\d+)?/.exec(ua);
+  const secChUaPlatform = platform === "darwin" ? '"macOS"' : platform === "win32" ? '"Windows"' : '"Linux"';
+  if (!match) return { secChUaPlatform };
+  const major = match[1]!;
+  const full = `${major}${match[2] ?? ".0.0.0"}`;
+  return {
+    secChUa: `"Google Chrome";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
+    secChUaFullVersionList: `"Google Chrome";v="${full}", "Chromium";v="${full}", "Not_A Brand";v="24.0.0.0"`,
+    secChUaPlatform,
+  };
+}
+
 /** URL a Helm tab may load: http(s) without embedded credentials, or `about:blank`. Undefined otherwise. */
 export function normalizeTabUrl(input: string | undefined): string | undefined {
   const value = input?.trim();
