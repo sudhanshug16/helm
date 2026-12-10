@@ -1,5 +1,5 @@
 import type { DictationConfig } from "@helm/protocol";
-import { getDesktopBridge, type DesktopDictationHudState } from "./desktop-bridge";
+import { getDesktopBridge, type DesktopDictationHudState, type DesktopShortcutRegistration } from "./desktop-bridge";
 import { enumerateLiveAudioInputs, resolveActiveMic } from "./mic-profiles";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -129,9 +129,15 @@ interface ActiveSession {
 
 let active: ActiveSession | undefined;
 let cachedConfig: DictationConfig | undefined;
+let lastShortcutRegistration: DesktopShortcutRegistration | undefined;
+
+/** Result of the most recent global hotkey sync (e.g. a missing Input Monitoring permission for Right Option). */
+export function getLastShortcutRegistration(): DesktopShortcutRegistration | undefined {
+  return lastShortcutRegistration;
+}
 
 /** Keep the latest dictation config synced with the Electron global shortcut. */
-export async function syncDictationShortcut(config?: DictationConfig): Promise<{ registered: boolean; shortcut: string; error?: string } | undefined> {
+export async function syncDictationShortcut(config?: DictationConfig): Promise<DesktopShortcutRegistration | undefined> {
   const desktop = getDesktopBridge()?.dictation;
   if (!desktop) return undefined;
   let cfg = config;
@@ -144,7 +150,9 @@ export async function syncDictationShortcut(config?: DictationConfig): Promise<{
     }
   }
   cachedConfig = cfg;
-  return desktop.configureShortcut({ enabled: cfg.enabled, shortcut: cfg.shortcut });
+  const result = await desktop.configureShortcut({ enabled: cfg.enabled, shortcut: cfg.shortcut });
+  lastShortcutRegistration = result;
+  return result;
 }
 
 export function setCachedDictationConfig(config: DictationConfig): void {
@@ -173,6 +181,25 @@ export async function toggleDictation(options: { appName?: string; onText?: (tex
     return;
   }
   if (state.phase === "transcribing" || state.phase === "polishing") return;
+  await startDictation(options);
+}
+
+/** Whether a session is capturing audio right now (not yet stopping / transcribing). */
+export function isDictationRecording(): boolean {
+  return Boolean(active && !active.stopping);
+}
+
+/**
+ * Global hotkey entry point. `toggle` for combos and quick single-modifier taps; `start` / `stop`
+ * for push-to-talk holds (start only when idle, stop only while recording).
+ */
+export async function handleDictationHotkey(action: "toggle" | "start" | "stop" = "toggle", options: { appName?: string } = {}): Promise<void> {
+  if (action === "toggle") return toggleDictation(options);
+  if (action === "stop") {
+    if (isDictationRecording()) await stopDictation();
+    return;
+  }
+  if (active || state.phase === "transcribing" || state.phase === "polishing") return;
   await startDictation(options);
 }
 

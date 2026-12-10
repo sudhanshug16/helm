@@ -88,8 +88,17 @@ export interface DesktopDictationPermissions {
   accessibility: boolean;
 }
 
+export interface DesktopShortcutRegistration {
+  registered: boolean;
+  shortcut: string;
+  error?: string;
+  /** `permission_denied` (Accessibility / Input Monitoring), `unsupported_platform`, `missing_helper`, … */
+  errorCode?: string;
+}
+
 export interface DesktopDictationApi {
-  configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<{ registered: boolean; shortcut: string; error?: string }>;
+  /** `shortcut` is an Electron accelerator or a single-modifier token like `RightOption` (macOS). */
+  configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<DesktopShortcutRegistration>;
   updateHud(state: DesktopDictationHudState): void;
   startSpool(input: { id: string; mimeType: string; appName?: string }): Promise<DesktopDictationSpool>;
   appendSpoolChunk(input: { id: string; chunkBase64: string; durationMs: number }): Promise<{ bytes: number }>;
@@ -101,7 +110,8 @@ export interface DesktopDictationApi {
   insertText(input: { text: string; autoPaste: boolean; restoreClipboard: boolean }): Promise<{ mode: "pasted" | "copied"; needsAccessibility?: boolean }>;
   getPermissions(): Promise<DesktopDictationPermissions>;
   requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions>;
-  onToggle(listener: (payload: { appName?: string; helmFocused: boolean }) => void): () => void;
+  /** `action`: `toggle` (default), or `start` / `stop` for push-to-talk holds of a single-modifier hotkey. */
+  onToggle(listener: (payload: { appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop" }) => void): () => void;
   onCancel(listener: () => void): () => void;
 }
 

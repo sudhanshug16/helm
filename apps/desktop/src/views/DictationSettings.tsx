@@ -42,6 +42,7 @@ import { classifyDictationIssue } from "../lib/dictation-issues";
 import {
   clearDictationError,
   getDictationState,
+  getLastShortcutRegistration,
   retryLocalSpool,
   setCachedDictationConfig,
   subscribeDictationState,
@@ -62,8 +63,13 @@ import {
   type MicProfilesState,
 } from "../lib/mic-profiles";
 import { age } from "../lib/presentation";
-import { formatAccelerator, keyboardEventToAccelerator } from "../lib/shortcut-recorder";
+import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut } from "../lib/shortcut-recorder";
 import { errorText, useHelmStore } from "../store/useHelmStore";
+
+/** macOS-only: a bare modifier tap (toggle) / hold (push-to-talk) via the `helm-modifier-key` helper. */
+const MAC_SHORTCUT_PRESETS = [
+  { label: "Right Option (⌥): tap to toggle, hold to talk", value: "RightOption" },
+] as const;
 
 const SHORTCUT_PRESETS = [
   { label: "Option / Alt + Space", value: "Alt+Space" },
@@ -170,10 +176,16 @@ export function DictationSettings() {
   const [spools, setSpools] = useState<DesktopDictationSpool[]>([]);
   const [live, setLive] = useState<DictationLiveState>(() => getDictationState());
   const [loading, setLoading] = useState(true);
-  const [shortcutNotice, setShortcutNotice] = useState<string | undefined>();
+  const [shortcutNotice, setShortcutNotice] = useState<string | undefined>(() => {
+    const last = getLastShortcutRegistration();
+    return last && !last.registered ? last.error : undefined;
+  });
+  const [shortcutNeedsPermission, setShortcutNeedsPermission] = useState(() => getLastShortcutRegistration()?.errorCode === "permission_denied");
   const [recordingShortcut, setRecordingShortcut] = useState(false);
   const shortcutCaptureRef = useRef<HTMLButtonElement | null>(null);
   const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  const [shortcutRecorder] = useState(() => createShortcutRecorder(isMac));
+  const shortcutPresets = isMac ? [...MAC_SHORTCUT_PRESETS, ...SHORTCUT_PRESETS] : SHORTCUT_PRESETS;
 
   // Microphone setups & profiles (Vaani-style hardware memory)
   const [mics, setMics] = useState<AudioInputDevice[]>([]);
@@ -262,10 +274,11 @@ export function DictationSettings() {
     setCachedDictationConfig(res.config);
     if (patch.shortcut !== undefined || patch.enabled !== undefined) {
       const reg = await syncDictationShortcut(res.config);
-      setShortcutNotice(reg && !reg.registered ? (reg.error ?? `Could not register ${res.config.shortcut}`) : undefined);
+      setShortcutNotice(reg && !reg.registered ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
+      setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
     }
     if (toast) notify(toast);
-  }, [callSystem, notify]);
+  }, [callSystem, notify, isMac]);
 
   const beginShortcutRecording = async () => {
     if (recordingShortcut) {
@@ -274,6 +287,8 @@ export function DictationSettings() {
       return;
     }
     setShortcutNotice(undefined);
+    setShortcutNeedsPermission(false);
+    shortcutRecorder.reset();
     setRecordingShortcut(true);
     // Temporarily unregister the active global hotkey so pressing a similar combo won't trigger dictation mid-capture.
     try { await desktopDict?.configureShortcut({ enabled: false, shortcut: "" }); } catch { /* ignore */ }
@@ -286,11 +301,28 @@ export function DictationSettings() {
     void syncDictationShortcut(config);
   };
 
+  const commitShortcut = (shortcut: string) => {
+    shortcutRecorder.reset();
+    setRecordingShortcut(false);
+    setShortcutNotice(undefined);
+    void action.run(() => savePatch({ shortcut }, `Hotkey set to ${formatAcceleratorLabel(shortcut, isMac)}`));
+  };
+
+  // Combos are captured on keydown; a bare modifier (e.g. Right Option) is captured when it is
+  // released without any other key in between.
+  const handleShortcutKeyUp = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!recordingShortcut) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const captured = shortcutRecorder.keyUp(event);
+    if (captured.ok) commitShortcut(captured.accelerator);
+  };
+
   const handleShortcutKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (!recordingShortcut) return;
     event.preventDefault();
     event.stopPropagation();
-    const captured = keyboardEventToAccelerator(event, isMac);
+    const captured = shortcutRecorder.keyDown(event);
     if (!captured.ok) {
       if (captured.reason === "cancel") {
         cancelShortcutRecording();
@@ -301,9 +333,7 @@ export function DictationSettings() {
       }
       return;
     }
-    setRecordingShortcut(false);
-    setShortcutNotice(undefined);
-    void action.run(() => savePatch({ shortcut: captured.accelerator }, `Hotkey set to ${formatAccelerator(captured.accelerator, isMac)}`));
+    commitShortcut(captured.accelerator);
   };
 
   const saveSecretKey = async (secretName: string, providerId: DictationProvider) => {
@@ -524,6 +554,7 @@ export function DictationSettings() {
                   data-shortcut-capture
                   onClick={() => void beginShortcutRecording()}
                   onKeyDown={handleShortcutKeyDown}
+                  onKeyUp={handleShortcutKeyUp}
                   onBlur={cancelShortcutRecording}
                   className={`flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border px-2.5 text-left text-xs transition-colors ${
                     recordingShortcut
@@ -534,10 +565,12 @@ export function DictationSettings() {
                   <span className="flex min-w-0 items-center gap-2 truncate">
                     <Keyboard size={13} className={recordingShortcut ? "shrink-0 text-info" : "shrink-0 text-fg-3"} />
                     {recordingShortcut ? (
-                      <span className="truncate font-medium text-info">Press any key combination… (Esc to cancel)</span>
+                      <span className="truncate font-medium text-info">
+                        {isMac ? "Press any shortcut or tap Right Option (⌥) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
+                      </span>
                     ) : (
                       <span className="truncate font-mono text-xs font-medium text-fg">
-                        {formatAccelerator(config.shortcut, isMac)}
+                        {formatAcceleratorLabel(config.shortcut, isMac)}
                       </span>
                     )}
                   </span>
@@ -547,7 +580,7 @@ export function DictationSettings() {
                 </button>
               </div>
               <div className="flex flex-wrap items-center gap-1">
-                {SHORTCUT_PRESETS.map((preset) => {
+                {shortcutPresets.map((preset) => {
                   const activePreset = config.shortcut === preset.value;
                   return (
                     <button
@@ -556,7 +589,7 @@ export function DictationSettings() {
                       title={preset.label}
                       onClick={() => {
                         setRecordingShortcut(false);
-                        void action.run(() => savePatch({ shortcut: preset.value }, `Hotkey set to ${formatAccelerator(preset.value, isMac)}`));
+                        void action.run(() => savePatch({ shortcut: preset.value }, `Hotkey set to ${formatAcceleratorLabel(preset.value, isMac)}`));
                       }}
                       className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
                         activePreset
@@ -564,12 +597,24 @@ export function DictationSettings() {
                           : "border-line bg-surface text-fg-3 hover:border-line-2 hover:text-fg-2"
                       }`}
                     >
-                      {formatAccelerator(preset.value, isMac)}
+                      {formatAcceleratorLabel(preset.value, isMac)}
                     </button>
                   );
                 })}
               </div>
-              {shortcutNotice && <span className="text-2xs text-warn">{shortcutNotice}</span>}
+              {isSingleModifierShortcut(config.shortcut) && !shortcutNotice && (
+                <span className="text-2xs text-fg-3">Tap to start or stop · hold to talk, release to finish. {formatAcceleratorLabel(config.shortcut, isMac)} + another key still works normally.</span>
+              )}
+              {shortcutNotice && (
+                <div className="flex flex-wrap items-center gap-1.5 text-2xs text-warn" data-shortcut-error>
+                  <span>{shortcutNotice}</span>
+                  {shortcutNeedsPermission && (
+                    <button type="button" className="btn btn-sm" onClick={() => openSettings("permissions")}>
+                      <ShieldCheck size={11} /> Open Settings → Permissions
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <label className="flex flex-col gap-1.5 text-xs">
@@ -1214,7 +1259,7 @@ export function DictationSettings() {
 
           {history.length === 0 && failedSpools.length === 0 ? (
             <EmptyState compact icon={Mic} title="No dictations yet">
-              Press <span className="font-mono">{config.shortcut}</span> from any app or click Test Dictation. Every recording streams safely to disk so nothing is ever lost.
+              Press <span className="font-mono">{formatAcceleratorLabel(config.shortcut, isMac)}</span> from any app or click Test Dictation. Every recording streams safely to disk so nothing is ever lost.
             </EmptyState>
           ) : (
             history.slice(0, 20).map((entry) => (

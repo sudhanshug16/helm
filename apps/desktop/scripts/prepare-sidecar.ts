@@ -8,6 +8,9 @@
  * finds it. Without `--target` the host platform is used. Older Rust-triple targets
  * (`aarch64-apple-darwin`, …) are still accepted. The release version is forwarded through
  * HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
+ *
+ * macOS targets built on a Mac also get `resources/bin/helm-modifier-key`, the CGEventTap helper that
+ * lets a bare modifier (Right Option, Fn, …) act as the Dictation hotkey (`electron/modifier-hotkey.ts`).
  */
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -73,6 +76,35 @@ export function sidecarPlan(target: SidecarTarget, desktopDir = DESKTOP_DIR) {
   };
 }
 
+const MODIFIER_KEY_SOURCE = join(DESKTOP_DIR, "scripts", "helm-modifier-key.swift");
+
+/** `swiftc` invocation for the modifier-key helper; undefined when the target or host is not macOS. */
+export function modifierKeyHelperPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
+  if (!target.startsWith("darwin") || hostPlatform !== "darwin") return undefined;
+  const arch = target === "darwin-arm64" ? "arm64" : "x86_64";
+  const outfile = join(desktopDir, "resources", "bin", "helm-modifier-key");
+  return {
+    outfile,
+    command: ["swiftc", "-O", "-target", `${arch}-apple-macos13.0`, "-o", outfile, join(desktopDir, "scripts", "helm-modifier-key.swift")],
+  };
+}
+
+function buildModifierKeyHelper(target: SidecarTarget): void {
+  const plan = modifierKeyHelperPlan(target);
+  if (!plan) {
+    console.log(`helm-modifier-key: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
+    return;
+  }
+  if (!existsSync(MODIFIER_KEY_SOURCE)) throw new Error(`Missing ${MODIFIER_KEY_SOURCE}`);
+  console.log(`helm-modifier-key -> ${plan.outfile}`);
+  const result = Bun.spawnSync(plan.command, { stdio: ["inherit", "inherit", "inherit"] });
+  if (result.exitCode !== 0 || !existsSync(plan.outfile)) {
+    console.error(`helm-modifier-key build failed (exit ${result.exitCode ?? "signal"})`);
+    process.exit(result.exitCode || 1);
+  }
+  chmodSync(plan.outfile, 0o755);
+}
+
 if (import.meta.main) {
   const requested = parseTargetArg(process.argv.slice(2));
   const target = requested ? resolveTarget(requested) : hostTarget();
@@ -100,6 +132,8 @@ if (import.meta.main) {
   }
   if (process.platform !== "win32") chmodSync(plan.outfile, 0o755);
   console.log(`helmd sidecar ready: ${(statSync(plan.outfile).size / 1024 / 1024).toFixed(1)} MB`);
+
+  buildModifierKeyHelper(target);
 
   // Bundle pre-installed browser extensions (uBlock Origin) into resources/extensions/ for extraResources.
   await prepareBundledExtensions(DESKTOP_DIR);

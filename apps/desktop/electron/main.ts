@@ -386,6 +386,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),
+      appRoot: appRoot(),
     });
     clipsManager = new ClipsManager(app.getPath("userData"), () => mainWindow);
     const win = mainWindow;

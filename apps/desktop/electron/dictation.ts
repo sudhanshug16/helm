@@ -1,6 +1,6 @@
 /**
  * System-wide Helm Dictation (Wispr Flow alternative) for Electron main process:
- * - Global hotkey registration (`Alt+Space` default, customizable)
+ * - Global hotkey registration (`Alt+Space` default, customizable; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
  * - Non-focus-stealing floating HUD pill at the bottom of the active display
  * - System-wide auto-paste into ANY OS app (with clipboard restore) + direct paste into Helm & embedded Web Apps
@@ -15,7 +15,11 @@ import {
 import type {
   DesktopDictationHudState, DesktopDictationPermissions, DesktopDictationSpool,
 } from "../src/lib/desktop-bridge";
+import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
+import {
+  findModifierHotkeyBinary, ModifierHotkeyMonitor, modifierKeyCodeFor, type ModifierHotkeyAction,
+} from "./modifier-hotkey";
 
 const MAX_COMPLETED_SPOOLS = 30;
 
@@ -144,6 +148,18 @@ export interface DictationManagerOptions {
   spoolDir?: string;
   /** Returns the currently visible native browser tab webContents (if any), for direct paste inside Web Apps. */
   activeBrowserContents?: () => WebContents | undefined;
+  /** `app.getAppPath()`, used to find a dev-built `resources/bin/helm-modifier-key`. */
+  appRoot?: string;
+  /** Override for tests. */
+  modifierMonitor?: ModifierHotkeyMonitor;
+}
+
+export interface DictationShortcutRegistration {
+  registered: boolean;
+  shortcut: string;
+  error?: string;
+  /** e.g. `permission_denied` when a single-modifier hotkey lacks Accessibility / Input Monitoring. */
+  errorCode?: string;
 }
 
 export class DictationManager {
@@ -153,18 +169,28 @@ export class DictationManager {
   private hud?: BrowserWindow;
   private hideTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
+  private readonly modifierMonitor: ModifierHotkeyMonitor;
+  private shortcutGeneration = 0;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: DictationManagerOptions = {}) {
     this.spoolDir = opts.spoolDir ?? join(homedir(), ".helm", "dictation", "recordings");
+    this.modifierMonitor = opts.modifierMonitor ?? new ModifierHotkeyMonitor({
+      findBinary: () => findModifierHotkeyBinary(opts.appRoot),
+      onFailure: (code, error) => console.warn(`[dictation] modifier hotkey stopped (${code}): ${error}`),
+    });
   }
 
   /* --------------------------- global hotkey ---------------------------- */
 
-  configureShortcut(input: { enabled: boolean; shortcut: string }): { registered: boolean; shortcut: string; error?: string } {
+  async configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<DictationShortcutRegistration> {
+    const generation = ++this.shortcutGeneration;
     this.unregisterShortcut();
     const accel = input.shortcut.trim();
-    if (!input.enabled || !accel) {
+    if (!input.enabled || !accel || this.disposed) {
       return { registered: false, shortcut: accel };
+    }
+    if (isSingleModifierShortcut(accel)) {
+      return this.registerModifierShortcut(accel, generation);
     }
     try {
       const ok = globalShortcut.register(accel, () => {
@@ -180,7 +206,29 @@ export class DictationManager {
     }
   }
 
+  /** Bare modifier (e.g. `RightOption`): tap toggles, hold is push-to-talk. macOS only. */
+  private async registerModifierShortcut(shortcut: string, generation: number): Promise<DictationShortcutRegistration> {
+    const isMac = process.platform === "darwin";
+    const keyCode = modifierKeyCodeFor(shortcut);
+    if (!isMac || keyCode === undefined) {
+      return {
+        registered: false,
+        shortcut,
+        errorCode: "unsupported_platform",
+        error: `${formatAcceleratorLabel(shortcut, isMac)} on its own only works as a hotkey on macOS. Pick a key combination like Alt+Space instead.`,
+      };
+    }
+    const result = await this.modifierMonitor.start(keyCode, (action) => {
+      void this.triggerToggle(action);
+    });
+    if (generation !== this.shortcutGeneration) {
+      return { registered: false, shortcut, errorCode: "superseded", error: "Hotkey changed while registering." };
+    }
+    return result.ok ? { registered: true, shortcut } : { registered: false, shortcut, error: result.error, errorCode: result.code };
+  }
+
   private unregisterShortcut(): void {
+    this.modifierMonitor.stop();
     if (this.shortcut) {
       try { globalShortcut.unregister(this.shortcut); } catch { /* ignore */ }
       this.shortcut = undefined;
@@ -203,12 +251,13 @@ export class DictationManager {
     }
   }
 
-  private async triggerToggle(): Promise<void> {
+  private async triggerToggle(action: ModifierHotkeyAction = "toggle"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return;
     const helmFocused = this.win.isFocused();
-    const appName = helmFocused ? "Helm" : await detectFrontmostAppName();
+    // Stopping needs no target app; skip the osascript round-trip so push-to-talk release is instant.
+    const appName = helmFocused ? "Helm" : action === "stop" ? undefined : await detectFrontmostAppName();
     if (!this.win.isDestroyed()) {
-      this.win.webContents.send(EVENTS.dictationToggle, { appName, helmFocused });
+      this.win.webContents.send(EVENTS.dictationToggle, { appName, helmFocused, action });
     }
   }
 
@@ -485,7 +534,9 @@ export class DictationManager {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.hideTimer);
+    this.shortcutGeneration++;
     this.unregisterShortcut();
+    this.modifierMonitor.dispose();
     this.setCancelShortcut(false);
     if (this.hud && !this.hud.isDestroyed()) {
       try { this.hud.destroy(); } catch { /* ignore */ }

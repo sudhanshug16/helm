@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
-import { cancelDictation, syncDictationShortcut, toggleDictation } from "../lib/dictation-recorder";
+import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
@@ -382,8 +382,8 @@ export function AppShell() {
     const dictation = getDesktopBridge()?.dictation;
     if (!dictation || mode !== "live") return;
     void syncDictationShortcut();
-    const unsubToggle = dictation.onToggle(({ appName }) => {
-      void toggleDictation({ appName });
+    const unsubToggle = dictation.onToggle(({ appName, action }) => {
+      void handleDictationHotkey(action, { appName });
     });
     const unsubCancel = dictation.onCancel(() => {
       void cancelDictation();
