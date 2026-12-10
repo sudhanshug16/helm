@@ -144,9 +144,23 @@ export function toViewport(clientX: number, clientY: number, rect: { left: numbe
   return { x: Math.max(0, Math.min(viewport.width, Math.round(x))), y: Math.max(0, Math.min(viewport.height, Math.round(y))) };
 }
 
-export const WEB_APP_PRESETS = [
-  { name: "Slack", url: "https://app.slack.com" },
-  { name: "Gmail", url: "https://mail.google.com" },
-  { name: "GitHub", url: "https://github.com" },
-  { name: "Linear", url: "https://linear.app" },
-] as const;
+export interface WebAppPreset {
+  name: string;
+  url: string;
+  /** Template default for "Silence Helm notification sound" (false when omitted). */
+  silentNotifications?: boolean;
+  /** Short setup guidance shown in the Add Web App modal when this template is picked. */
+  hint?: string;
+}
+
+export const WEB_APP_PRESETS: readonly WebAppPreset[] = [
+  {
+    name: "Slack",
+    url: "https://app.slack.com",
+    silentNotifications: true,
+    hint: "Sign in at app.slack.com — Helm keeps your workspace signed in and routes slack:// links here. Helm's notification sound is silenced by default since Slack plays its own sound.",
+  },
+  { name: "Gmail", url: "https://mail.google.com", silentNotifications: false },
+  { name: "GitHub", url: "https://github.com", silentNotifications: false },
+  { name: "Linear", url: "https://linear.app", silentNotifications: false },
+];

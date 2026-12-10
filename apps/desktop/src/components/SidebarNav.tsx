@@ -153,6 +153,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         urlPatterns: app.urlPatterns ?? null,
         showInTray: !inTray,
         preloadOnStart: !inTray ? true : app.preloadOnStart,
+        silentNotifications: app.silentNotifications,
         order: app.order,
       }).then(() => notify(inTray ? `${app.name} hidden from status bar` : `${app.name} pinned to status bar`), fail);
 

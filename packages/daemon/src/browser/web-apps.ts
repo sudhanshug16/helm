@@ -38,6 +38,7 @@ export class WebAppsStore {
       urlPatterns,
       ...(showInDock !== undefined && { showInDock, showInTray: showInDock }),
       preloadOnStart: input.preloadOnStart ?? previous?.preloadOnStart,
+      silentNotifications: input.silentNotifications ?? previous?.silentNotifications,
       order: input.order ?? previous?.order ?? 0,
       createdAt: previous?.createdAt ?? this.core.clock().toISOString(),
     });

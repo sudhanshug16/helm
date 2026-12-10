@@ -668,6 +668,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             urlPatterns: app.urlPatterns ?? null,
             showInTray: false,
             preloadOnStart: app.preloadOnStart,
+            silentNotifications: app.silentNotifications,
             order: app.order,
           }).then(() => get().notify(`${app.name} hidden from status bar`), () => {});
         });

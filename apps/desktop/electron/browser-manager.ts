@@ -1311,11 +1311,13 @@ export class BrowserManager {
       rawIcon: raw.icon,
       pageUrl: raw.pageUrl,
     });
+    // Per-app opt-out of Helm's OS sound (e.g. Slack already plays its own in-page sound → avoid a double ding).
+    const silent = !!raw.silent || !!app?.silentNotifications;
     const notify = (icon?: ResolvedAppIcon) => this.showDesktopNotification({
       title: parsed.title,
       subtitle: parsed.subtitle,
       body: parsed.body,
-      silent: !!raw.silent,
+      silent,
       ...(icon && { icon: icon.image, iconDataUrl: icon.dataUrl }),
       ...(iconPlan.emoji && { iconEmoji: iconPlan.emoji }),
       onClick: () => {

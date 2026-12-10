@@ -7,6 +7,7 @@ import {
   PodBrowserTab,
   WEB_APPS_SETTING_KEY,
   WebApp,
+  WebAppUpsertInput,
 } from "../index";
 
 describe("browser workspace protocol contract", () => {
@@ -23,6 +24,21 @@ describe("browser workspace protocol contract", () => {
     expect(tab.pinned).toBe(false);
     expect(tab.paused).toBe(false);
     expect(tab.agentActive).toBe(false);
+  });
+
+  test("WebApp silentNotifications is optional (backwards-compatible) and round-trips when set", () => {
+    const base = { id: "slack", name: "Slack", url: "https://app.slack.com", createdAt: "2026-12-09T00:00:00.000Z" };
+    const legacy = WebApp.parse(base);
+    expect(legacy.silentNotifications).toBeUndefined();
+    expect(!!legacy.silentNotifications).toBe(false);
+    expect(WebApp.parse({ ...base, silentNotifications: true }).silentNotifications).toBe(true);
+    expect(WebApp.parse({ ...base, silentNotifications: false }).silentNotifications).toBe(false);
+    expect(() => WebApp.parse({ ...base, silentNotifications: "yes" })).toThrow();
+    expect(WebAppUpsertInput.parse({ name: "Slack", url: "https://app.slack.com", silentNotifications: true }).silentNotifications).toBe(true);
+    expect(WebAppUpsertInput.parse({ name: "Slack", url: "https://app.slack.com" }).silentNotifications).toBeUndefined();
+    expect(DaemonSystemMethods["browser.apps.upsert"].input.parse({
+      app: { name: "Slack", url: "https://app.slack.com", silentNotifications: true },
+    }).app.silentNotifications).toBe(true);
   });
 
   test("validates extended BrowserAction kinds", () => {

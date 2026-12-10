@@ -7,8 +7,9 @@ import {
 } from "@helm/protocol";
 import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
 import { AppsNav, PrimaryNav } from "../components/SidebarNav";
-import { WebAppModal } from "../components/WebAppModal";
-import { currentTab, isShellShortcut } from "../lib/browser";
+import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../components/WebAppModal";
+import { currentTab, isShellShortcut, WEB_APP_PRESETS } from "../lib/browser";
+import { nativeNotificationOptions } from "../../electron/desktop-notifications";
 import { reorderSidebarKeys, resolveSidebarItems } from "../lib/sidebar-order";
 import {
   convertSlackDeepLink, formatBadgeCount, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
@@ -335,5 +336,59 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
     expect(main).toContain("app.setBadgeCount(");
+  });
+});
+
+describe("Silent desktop notifications & Slack template defaults", () => {
+  const silentToggle = /<input[^>]*name="silentNotifications"[^>]*>/;
+
+  test("Slack preset defaults silentNotifications on and carries setup guidance; other presets stay audible", () => {
+    const slack = WEB_APP_PRESETS.find((preset) => preset.name === "Slack");
+    expect(slack).toMatchObject({ url: "https://app.slack.com", silentNotifications: true });
+    expect(slack?.hint).toContain("Sign in at app.slack.com");
+    expect(slack?.hint).toContain("slack://");
+    for (const name of ["Gmail", "GitHub", "Linear"]) {
+      expect(WEB_APP_PRESETS.find((preset) => preset.name === name)?.silentNotifications).toBe(false);
+    }
+  });
+
+  test("WebAppModal renders the Silence Helm notification sound toggle with the generic hint for new apps", () => {
+    renderState({ mode: "live", webAppModal: {}, webApps: [] });
+    const html = renderToStaticMarkup(<WebAppModal />);
+    expect(html).toContain("Silence Helm notification sound");
+    expect(html).toContain(SILENT_HINT_DEFAULT);
+    expect(html).not.toContain("data-webapp-preset-hint");
+    expect(html.match(silentToggle)?.[0]).not.toContain("checked");
+  });
+
+  test("editing a Slack app loads its saved silentNotifications state and shows the double-ding hint", () => {
+    renderState({ mode: "live", webAppModal: { id: "app_slack" }, webApps: [{ ...slackApp, silentNotifications: true }] });
+    const html = renderToStaticMarkup(<WebAppModal />);
+    expect(html).toContain(SILENT_HINT_SLACK.replace("'", "&#x27;"));
+    expect(html.match(silentToggle)?.[0]).toContain("checked");
+
+    renderState({ webAppModal: { id: "app_admin" }, webApps: [adminApp] });
+    const adminHtml = renderToStaticMarkup(<WebAppModal />);
+    expect(adminHtml).toContain(SILENT_HINT_DEFAULT);
+    expect(adminHtml.match(silentToggle)?.[0]).not.toContain("checked");
+  });
+
+  test("modal wires presets, saves silentNotifications, and status-bar toggles never wipe it", () => {
+    const modal = readFileSync(join(import.meta.dir, "..", "components/WebAppModal.tsx"), "utf8");
+    expect(modal).toContain("setSilentNotifications(!!preset.silentNotifications)");
+    expect(modal).toContain("        silentNotifications,\n      });");
+    const store = readFileSync(join(import.meta.dir, "..", "store/useHelmStore.ts"), "utf8");
+    expect(store).toMatch(/showInTray: false,[\s\S]{0,120}silentNotifications: app\.silentNotifications/);
+    const nav = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
+    expect(nav).toContain("silentNotifications: app.silentNotifications");
+  });
+
+  test("browser-manager silences desktop notifications for apps with silentNotifications and passes silent to Electron", () => {
+    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(manager).toContain("const silent = !!raw.silent || !!app?.silentNotifications;");
+    const handler = manager.slice(manager.indexOf("handleTabNotification("));
+    expect(handler.slice(0, handler.indexOf("onClick:"))).toMatch(/showDesktopNotification\(\{[\s\S]*\n\s+silent,\n/);
+    expect(nativeNotificationOptions({ title: "Jane in #ops", silent: true }).silent).toBe(true);
+    expect(nativeNotificationOptions({ title: "Jane in #ops" }).silent).toBe(false);
   });
 });

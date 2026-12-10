@@ -138,6 +138,26 @@ test("Web Apps validate, sort, persist, and converge through synced settings", (
   }
 });
 
+test("Web Apps persist silentNotifications on create, preserve it when omitted, and update it when provided", () => {
+  const core = new HelmCore({ path: ":memory:" });
+  try {
+    const store = new WebAppsStore(core);
+    const plain = store.upsertApp({ name: "Gmail", url: "https://mail.google.com" }).app;
+    expect(plain.silentNotifications).toBeUndefined();
+    const slack = store.upsertApp({ name: "Slack", url: "https://app.slack.com", silentNotifications: true }).app;
+    expect(slack.silentNotifications).toBe(true);
+    // Updates that omit the field (e.g. toggling the status bar) keep the saved value.
+    expect(store.upsertApp({ id: slack.id, name: "Slack", url: "https://app.slack.com", showInTray: true }).app)
+      .toMatchObject({ silentNotifications: true, showInDock: true });
+    expect(store.upsertApp({ id: slack.id, name: "Slack", url: "https://app.slack.com", silentNotifications: false }).app.silentNotifications).toBe(false);
+    expect(store.upsertApp({ id: plain.id, name: "Gmail", url: "https://mail.google.com", silentNotifications: true }).app.silentNotifications).toBe(true);
+    expect(store.listApps().find((app) => app.id === slack.id)?.silentNotifications).toBe(false);
+    expect(core.settings.get<WebApp[]>(WEB_APPS_SETTING_KEY, []).find((app) => app.id === plain.id)?.silentNotifications).toBe(true);
+  } finally {
+    core.close();
+  }
+});
+
 test("discovers executable overrides, builds persistent launch arguments, and applies a scrubbed UA", async () => {
   const dir = mkdtempSync(join(tmpdir(), "helm-cdp-bin-"));
   try {

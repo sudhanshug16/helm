@@ -18,6 +18,11 @@ export const WebApp = z.object({
   showInTray: z.boolean().optional(),
   /** Load this Web App in the background when Helm launches so notifications & counts stay live (default true). */
   preloadOnStart: z.boolean().optional(),
+  /**
+   * Show this app's desktop notifications without Helm's OS notification sound (treated as `false` when omitted).
+   * Useful for apps like Slack that already play their own in-page sound, avoiding a double ding.
+   */
+  silentNotifications: z.boolean().optional(),
   order: z.number().int().default(0),
   createdAt: Timestamp,
 });
@@ -32,6 +37,7 @@ export const WebAppUpsertInput = z.object({
   showInDock: z.boolean().optional(),
   showInTray: z.boolean().optional(),
   preloadOnStart: z.boolean().optional(),
+  silentNotifications: z.boolean().optional(),
   order: z.number().int().optional(),
 });
 export type WebAppUpsertInput = z.infer<typeof WebAppUpsertInput>;
