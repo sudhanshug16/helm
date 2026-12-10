@@ -20,6 +20,8 @@ export * from "./repositories/tasks";
 export * from "./repositories/runs";
 export * from "./repositories/events";
 export * from "./repositories/mesh";
+export * from "./repositories/macros";
+export * from "./repositories/issues";
 export * from "./importer/helm-v1-importer";
 export * from "./importer/muse-importer";
 export * from "./util/canonical";

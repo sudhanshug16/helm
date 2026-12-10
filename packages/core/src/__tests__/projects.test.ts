@@ -47,6 +47,9 @@ function downgradeToV1(path: string): void {
     DROP TABLE IF EXISTS projects;
     DROP TABLE IF EXISTS allowance_uses;
     DROP TABLE IF EXISTS local_connector_status;
+    DROP TABLE IF EXISTS macro_runs;
+    DROP TABLE IF EXISTS macro_kv;
+    DROP TABLE IF EXISTS issue_reports;
   `);
   db.exec(MIGRATIONS[0]!.sql); // recreates the v1 views (everything else is IF NOT EXISTS)
   db.exec("PRAGMA user_version = 1");
@@ -61,7 +64,7 @@ function downgradeToV1(path: string): void {
   db.close();
 }
 
-describe("migration v1 → v6", () => {
+describe("migration v1 → v7", () => {
   test("a populated v1 database migrates in place, keeping every row Global", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-projects-"));
     dirs.push(dir);
@@ -80,7 +83,7 @@ describe("migration v1 → v6", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(6);
+    expect(LATEST_SCHEMA_VERSION).toBe(7);
     expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
     expect(migrated.oplog.count()).toBe(opsBefore);

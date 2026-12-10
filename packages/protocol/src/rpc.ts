@@ -9,6 +9,26 @@ import {
   DictationTranscribeResult,
 } from "./dictation";
 import { ClipId, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
+import {
+  HubConfigPatchSchema,
+  HubIdentitySchema,
+  HubStatusSchema,
+  IssueKindSchema,
+  IssueReportInputSchema,
+  IssueReportSchema,
+  IssueStatusSchema,
+  MacroRunStatusSchema,
+} from "./hub";
+import {
+  MacroIdSchema,
+  MacroKindSchema,
+  MacroManifestSchema,
+  MacroRunRecordSchema,
+  MacroScopeSchema,
+  MacroSourceSchema,
+  MacroSummarySchema,
+  MacroUiRenderResultSchema,
+} from "./macros";
 import { DiagnosticsResult } from "./diagnostics";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
 import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
@@ -474,6 +494,106 @@ export const DaemonSystemMethods = {
     z.object({ id: ClipId }),
     z.object({ clip: ClipRecord }),
     "Generate a title, summary, and action items from a Clip's transcript.",
+  ),
+  "hub.status": method(Empty, HubStatusSchema, "Read Helm Hub connection status, identity, and settings."),
+  "hub.configure": method(
+    z.object({ config: HubConfigPatchSchema }),
+    HubStatusSchema,
+    "Update Helm Hub settings (URL, API key reference, proxying, polling limits).",
+  ),
+  "hub.test": method(
+    z.object({ config: HubConfigPatchSchema.optional() }).default({}),
+    z.object({
+      ok: z.boolean(),
+      identity: HubIdentitySchema.nullable(),
+      latencyMs: z.number().int().nonnegative().optional(),
+      error: z.string().optional(),
+    }),
+    "Verify the Helm Hub connection (optionally with unsaved settings) without modifying saved settings.",
+  ),
+  "hub.syncNow": method(
+    Empty,
+    z.object({ status: HubStatusSchema, eventsProcessed: z.number().int().nonnegative() }),
+    "Immediately sync identity and macros with Helm Hub and poll queued events.",
+  ),
+  "issues.list": method(
+    z.object({
+      status: z.array(IssueStatusSchema).optional(),
+      kind: IssueKindSchema.optional(),
+      macroId: z.string().optional(),
+      limit: z.number().int().min(1).max(500).default(100),
+    }).default({ limit: 100 }),
+    z.object({ items: z.array(IssueReportSchema) }),
+    "List issue reports filed from this pod, newest first.",
+  ),
+  "issues.create": method(
+    IssueReportInputSchema,
+    z.object({ issue: IssueReportSchema }),
+    "File an issue report (N+1 backend, slow tool, macro bug, ...) and queue it for Helm Hub.",
+  ),
+  "issues.updateStatus": method(
+    z.object({ id: z.string().min(1), status: IssueStatusSchema }),
+    z.object({ issue: IssueReportSchema }),
+    "Change an issue report's status.",
+  ),
+  "macros.list": method(
+    z.object({ scope: MacroScopeSchema.optional(), kind: MacroKindSchema.optional() }).default({}),
+    z.object({ items: z.array(MacroSummarySchema) }),
+    "List personal and shared Deterministic Macros with recent run health.",
+  ),
+  "macros.get": method(
+    z.object({ id: MacroIdSchema }),
+    z.object({ source: MacroSourceSchema, summary: MacroSummarySchema }),
+    "Read a macro's manifest, source code, and recent run health.",
+  ),
+  "macros.save": method(
+    MacroSourceSchema.omit({ repoPath: true }),
+    z.object({ source: MacroSourceSchema }),
+    "Create or update a macro's manifest and code in the personal macros repo.",
+  ),
+  "macros.delete": method(
+    z.object({ id: MacroIdSchema }),
+    z.object({ deleted: z.boolean() }),
+    "Delete a personal macro.",
+  ),
+  "macros.toggle": method(
+    z.object({ id: MacroIdSchema, enabled: z.boolean() }),
+    z.object({ manifest: MacroManifestSchema }),
+    "Enable or disable a macro's triggers.",
+  ),
+  "macros.run": method(
+    z.object({ id: MacroIdSchema, input: z.record(z.string(), z.unknown()).optional() }),
+    z.object({ run: MacroRunRecordSchema }),
+    "Run a macro manually under its budget and return the run record.",
+  ),
+  "macros.renderUi": method(
+    z.object({ id: MacroIdSchema, params: z.record(z.string(), z.unknown()).optional() }),
+    MacroUiRenderResultSchema,
+    "Render a UI macro (structured UI Kit spec or sandboxed HTML).",
+  ),
+  "macros.runUiAction": method(
+    z.object({
+      id: MacroIdSchema,
+      action: z.string().min(1),
+      payload: z.record(z.string(), z.unknown()).optional(),
+      params: z.record(z.string(), z.unknown()).optional(),
+    }),
+    MacroUiRenderResultSchema,
+    "Invoke a UI macro action (button, form, row action) and return the re-rendered UI.",
+  ),
+  "macros.runs": method(
+    z.object({
+      macroId: MacroIdSchema.optional(),
+      status: MacroRunStatusSchema.optional(),
+      limit: z.number().int().min(1).max(500).default(50),
+    }).default({ limit: 50 }),
+    z.object({ items: z.array(MacroRunRecordSchema) }),
+    "List recent macro runs with logs and telemetry, newest first.",
+  ),
+  "macros.publish": method(
+    z.object({ id: MacroIdSchema, message: z.string().trim().min(1).optional() }),
+    z.object({ manifest: MacroManifestSchema, commitSha: z.string().optional() }),
+    "Publish a personal macro to the org's shared macros repo via Helm Hub.",
   ),
 };
 export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;

@@ -54,6 +54,8 @@ import {
 } from "./policy/policy-engine";
 import type { CoreContext } from "./repositories/context";
 import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
+import { IssueReportsRepository } from "./repositories/issues";
+import { MacroKvRepository, MacroRunsRepository } from "./repositories/macros";
 import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
 import { ProjectRepository } from "./repositories/projects";
 import { RoleRepository } from "./repositories/roles";
@@ -120,6 +122,12 @@ export class HelmCore {
   readonly runs: RunRepository;
   readonly events: EventRepository;
   readonly mesh: MeshRepository;
+  /** Pod-local Deterministic Macro run history. */
+  readonly macroRuns: MacroRunsRepository;
+  /** Pod-local per-macro key/value state. */
+  readonly macroKv: MacroKvRepository;
+  /** Pod-local issue reports queued for Helm Hub. */
+  readonly issues: IssueReportsRepository;
   readonly memory: MemoryEngine;
   readonly policy: PolicyEngine;
   readonly decisions: DecisionInbox;
@@ -158,6 +166,9 @@ export class HelmCore {
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles, opts.modelPricing);
     this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
+    this.macroRuns = new MacroRunsRepository(ctx);
+    this.macroKv = new MacroKvRepository(ctx);
+    this.issues = new IssueReportsRepository(ctx);
     this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory, (event) => this.emit(event));
     this.policy = new PolicyEngine(this.db, this.oplog, this.clock, (id) => this.roles.get(id));
     this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);

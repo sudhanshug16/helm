@@ -28,3 +28,5 @@ export * from "./t3-code";
 export * from "./browser-workspace";
 export * from "./dictation";
 export * from "./clips";
+export * from "./hub";
+export * from "./macros";

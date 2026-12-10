@@ -535,6 +535,60 @@ CREATE VIEW IF NOT EXISTS v_projects AS
   SELECT id, slug, name, description, color, archived_at, created_at, updated_at FROM projects WHERE deleted_at IS NULL;
 `;
 
+/**
+ * v7 — Deterministic Macros run history, per-macro key/value state, and
+ * issue reports. All three are pod-local (never replicated through the op
+ * log): runs and issues sync to Helm Hub through their own reporting path.
+ */
+const M007_MACROS_ISSUES = /* sql */ `
+CREATE TABLE IF NOT EXISTS macro_runs (
+  run_id TEXT PRIMARY KEY,
+  macro_id TEXT NOT NULL,
+  macro_name TEXT NOT NULL,
+  trigger_kind TEXT NOT NULL,
+  trigger_event_id TEXT,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  result_json TEXT,
+  logs_json TEXT NOT NULL DEFAULT '[]',
+  telemetry_json TEXT NOT NULL DEFAULT '{}',
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_macro_runs_macro ON macro_runs(macro_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_macro_runs_started ON macro_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS macro_kv (
+  macro_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (macro_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS issue_reports (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  macro_id TEXT,
+  run_id TEXT,
+  mcp_server_id TEXT,
+  mcp_tool TEXT,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  user_id TEXT,
+  device_id TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  synced_to_hub INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_reports_created ON issue_reports(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_issue_reports_unsynced ON issue_reports(created_at) WHERE synced_to_hub = 0;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -580,6 +634,7 @@ export const MIGRATIONS: readonly Migration[] = [
         FROM tasks;
     `,
   },
+  { version: 7, name: "macros and issue reports", sql: M007_MACROS_ISSUES },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
