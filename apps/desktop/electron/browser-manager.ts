@@ -29,6 +29,7 @@ import {
   convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
   type RawWebNotification, type WebAppBadge,
 } from "../src/lib/web-app-routing";
+import { planNotificationIcon } from "../src/lib/notification-icons";
 import {
   PodBridge, TakeoverError, chromeClientHintHeaders, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
@@ -36,6 +37,8 @@ import {
 import { BrowserStorage } from "./browser-storage";
 import { EVENTS } from "./channels";
 import { ExtensionManager } from "./extension-manager";
+import { AppIconCache, NOTIFICATION_ICON_BUDGET_MS, rasterizeScript, type ResolvedAppIcon } from "./app-icons";
+import { deliverDesktopNotification, type DesktopNotificationOptions } from "./desktop-notifications";
 import { NotificationBannerManager } from "./notification-banners";
 import { PermissionsManager } from "./permissions-manager";
 import { TrayManager } from "./tray-manager";
@@ -118,6 +121,8 @@ export class BrowserManager {
   private readonly extensions: ExtensionManager;
   private readonly tray: TrayManager;
   private readonly banners = new NotificationBannerManager();
+  /** Shared Web App icon cache: OS tray icons + notification icons for every Web App (tray-enabled or not). */
+  private readonly icons: AppIconCache;
   readonly bridge: PodBridge;
 
   private readonly onWinBlur = () => {
@@ -189,6 +194,10 @@ export class BrowserManager {
         }
       },
     }, opts.appRoot);
+    this.icons = new AppIconCache({
+      fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
+      rasterize: (dataUrl, size) => this.rasterizeIcon(dataUrl, size),
+    });
     this.tray = new TrayManager({
       focusApp: (appId) => this.focusApp(appId),
       popOutApp: (appId) => { this.popOutApp(appId); },
@@ -197,7 +206,7 @@ export class BrowserManager {
       disableTray: (appId) => this.disableAppTray(appId),
       isPoppedOut: (appId) => this.popouts.has(appId),
       fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
-    });
+    }, this.icons);
     const chromeUa = scrubUserAgent(this.ses.getUserAgent());
     this.ses.setUserAgent(chromeUa);
     const hints = chromeClientHintHeaders(chromeUa);
@@ -254,6 +263,11 @@ export class BrowserManager {
       if (app) tab.homeUrl = app.url;
     }
     this.tray.syncApps(this.webApps);
+    // Warm notification icons for ALL Web Apps (not only tray-enabled ones) so alerts carry their icon instantly.
+    for (const app of this.webApps) {
+      const liveTab = [...this.tabs.values()].find((tab) => tab.info.appId === app.id && tab.info.favIconUrl);
+      this.icons.prewarmApp(app, liveTab?.info.favIconUrl);
+    }
 
     // Preload configured Web Apps silently in the background (staggered) so Slack / Gmail notifications & badges stay live right from launch.
     let delay = 250;
@@ -931,6 +945,7 @@ export class BrowserManager {
     for (const timer of this.preloadTimers) clearTimeout(timer);
     this.preloadTimers.clear();
     this.tray.dispose();
+    this.icons.dispose();
     for (const popped of this.popouts.values()) {
       try { if (!popped.window.isDestroyed()) popped.window.destroy(); } catch { /* ignore */ }
     }
@@ -1084,8 +1099,13 @@ export class BrowserManager {
       const icon = favicons.find((value) => /^(https?:|data:image\/)/.test(value));
       if (icon) {
         tab.info.favIconUrl = icon;
-        if (tab.info.appId) this.tray.setFavicon(tab.info.appId, icon);
-        else this.storage.updateVisitMeta(tab.info.url, { favIconUrl: icon });
+        if (tab.info.appId) {
+          this.tray.setFavicon(tab.info.appId, icon);
+          const app = this.webApps.find((item) => item.id === tab.info.appId);
+          if (app) this.icons.prewarmApp(app, icon);
+        } else {
+          this.storage.updateVisitMeta(tab.info.url, { favIconUrl: icon });
+        }
       } else {
         delete tab.info.favIconUrl;
       }
@@ -1215,53 +1235,30 @@ export class BrowserManager {
   }
 
   /** Show a desktop notification via Electron native Notification, falling back seamlessly to Helm's floating top-right banner if macOS Notification Center rejects/drops it (e.g. unsigned builds). */
-  showDesktopNotification(opts: { title: string; subtitle?: string; body?: string; silent?: boolean; onClick?: () => void }): void {
-    if (this.disposed) return;
-    let settled = false;
-    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    const showFallback = () => {
-      if (settled || this.disposed) return;
-      settled = true;
-      clearTimeout(fallbackTimer);
-      this.banners.show(opts);
-    };
+  showDesktopNotification(opts: DesktopNotificationOptions): void {
+    deliverDesktopNotification(opts, {
+      Notification,
+      showBanner: (banner) => this.banners.show(banner),
+      isDisposed: () => this.disposed,
+      nativeMayBeDropped: process.platform === "darwin" && this.opts.permissions?.getOsPermissions().notifications !== "granted",
+      reportResult: (ok, error) => this.opts.permissions?.reportNativeNotificationResult(ok, error),
+    });
+  }
 
-    if (!Notification.isSupported()) {
-      showFallback();
-      return;
-    }
-
-    const macNotGranted = process.platform === "darwin" && this.opts.permissions?.getOsPermissions().notifications !== "granted";
+  /** Rasterize SVG/WebP/GIF icons inside Helm's own (trusted) shell renderer; no extra windows are created. */
+  private async rasterizeIcon(dataUrl: string, size: number): Promise<string | undefined> {
+    if (this.disposed || this.win.isDestroyed()) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const osNotif = new Notification({
-        title: opts.title,
-        ...(opts.subtitle ? { subtitle: opts.subtitle } : {}),
-        body: opts.body ?? "",
-        silent: !!opts.silent,
-      });
-      osNotif.on("show", () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(fallbackTimer);
-        this.opts.permissions?.reportNativeNotificationResult(true);
-      });
-      osNotif.on("failed", (_event, error) => {
-        this.opts.permissions?.reportNativeNotificationResult(false, error);
-        showFallback();
-      });
-      if (opts.onClick) {
-        osNotif.on("click", () => {
-          try { opts.onClick?.(); } catch { /* ignore */ }
-        });
-      }
-      if (macNotGranted) {
-        // Unsigned macOS Electron 42+ builds often fail or silently drop UNUserNotificationCenter alerts.
-        fallbackTimer = setTimeout(showFallback, 250);
-      }
-      osNotif.show();
-    } catch (error) {
-      this.opts.permissions?.reportNativeNotificationResult(false, error instanceof Error ? error.message : String(error));
-      showFallback();
+      const result: unknown = await Promise.race([
+        this.win.webContents.executeJavaScript(rasterizeScript(dataUrl, size), false),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), 2_500); }),
+      ]);
+      return typeof result === "string" ? result : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1307,11 +1304,20 @@ export class BrowserManager {
         }
       }
     }
-    this.showDesktopNotification({
+    const iconPlan = planNotificationIcon({
+      app,
+      tabFavIconUrl: tab.info.favIconUrl,
+      tabUrl: tab.info.url,
+      rawIcon: raw.icon,
+      pageUrl: raw.pageUrl,
+    });
+    const notify = (icon?: ResolvedAppIcon) => this.showDesktopNotification({
       title: parsed.title,
       subtitle: parsed.subtitle,
       body: parsed.body,
       silent: !!raw.silent,
+      ...(icon && { icon: icon.image, iconDataUrl: icon.dataUrl }),
+      ...(iconPlan.emoji && { iconEmoji: iconPlan.emoji }),
       onClick: () => {
         if (!this.win.isDestroyed()) {
           electronApp.focus({ steal: true });
@@ -1337,6 +1343,13 @@ export class BrowserManager {
         }
       },
     });
+    // Cached icons attach in 0 ms; otherwise give the fetch a tight budget so delivery is never noticeably delayed.
+    const cached = this.icons.peek(iconPlan);
+    if (cached || iconPlan.sources.length === 0) {
+      notify(cached);
+    } else {
+      void this.icons.resolve(iconPlan, NOTIFICATION_ICON_BUDGET_MS).then(notify, () => notify());
+    }
   }
 
   private handleWindowOpen(details: Electron.HandlerDetails, sourceTab?: Tab): Electron.WindowOpenHandlerResponse {

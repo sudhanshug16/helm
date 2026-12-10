@@ -12,6 +12,8 @@
 import { Menu, Tray, nativeImage, type NativeImage } from "electron";
 import type { WebApp } from "@helm/protocol";
 import { formatBadgeCount, type WebAppBadge } from "../src/lib/web-app-routing";
+import { isIconUrl } from "../src/lib/notification-icons";
+import { AppIconCache } from "./app-icons";
 
 export interface TrayManagerHost {
   focusApp(appId: string): void;
@@ -142,13 +144,16 @@ function paintUnreadDot(buf: Buffer, size: number, urgent: boolean): void {
 
 export class TrayManager {
   private readonly entries = new Map<string, TrayEntry>();
-  private readonly faviconCache = new Map<string, NativeImage>();
-  private readonly pendingFetches = new Set<string>();
   private readonly badges = new Map<string, WebAppBadge>();
   private readonly favicons = new Map<string, string>();
   private disposed = false;
 
-  constructor(private readonly host: TrayManagerHost) {}
+  private readonly icons: AppIconCache;
+
+  /** `icons` is the shared Web App icon cache (also used for notification icons); one is created if omitted. */
+  constructor(private readonly host: TrayManagerHost, icons?: AppIconCache) {
+    this.icons = icons ?? new AppIconCache({ fetchUrl: host.fetchUrl });
+  }
 
   /** Reconcile active OS tray icons against the user's configured Web Apps. */
   syncApps(apps: readonly WebApp[]): void {
@@ -181,7 +186,7 @@ export class TrayManager {
         entry.badge = badge;
       }
 
-      const iconUrl = this.favicons.get(appId) ?? (app.icon && /^https?:\/\//i.test(app.icon) ? app.icon : undefined);
+      const iconUrl = this.favicons.get(appId) ?? (isIconUrl(app.icon) ? app.icon?.trim() : undefined);
       if (iconUrl && iconUrl !== entry.faviconUrl) {
         entry.faviconUrl = iconUrl;
         void this.loadFavicon(appId, iconUrl);
@@ -313,55 +318,13 @@ export class TrayManager {
   }
 
   private async loadFavicon(appId: string, url: string): Promise<void> {
-    const cached = this.faviconCache.get(url);
-    if (cached) {
-      const entry = this.entries.get(appId);
-      if (entry && entry.faviconUrl === url) {
-        entry.baseImage = cached;
-        this.refreshTray(entry);
-      }
-      return;
-    }
-    if (this.pendingFetches.has(url)) return;
-    this.pendingFetches.add(url);
-    try {
-      if (/^data:image\//i.test(url)) {
-        const img = nativeImage.createFromDataURL(url);
-        if (!img.isEmpty()) {
-          this.faviconCache.set(url, img);
-          for (const entry of this.entries.values()) {
-            if (entry.faviconUrl === url) {
-              entry.baseImage = img;
-              this.refreshTray(entry);
-            }
-          }
-        }
-        return;
-      }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
-      try {
-        const res = await (this.host.fetchUrl ? this.host.fetchUrl(url, controller.signal) : fetch(url, { signal: controller.signal }));
-        if (!res.ok) return;
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.byteLength === 0 || buf.byteLength > 2 * 1024 * 1024) return;
-        const img = nativeImage.createFromBuffer(buf);
-        if (img.isEmpty()) return;
-        this.faviconCache.set(url, img);
-        if (this.disposed) return;
-        for (const entry of this.entries.values()) {
-          if (entry.faviconUrl === url) {
-            entry.baseImage = img;
-            this.refreshTray(entry);
-          }
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-    } catch {
-      /* keep monogram fallback */
-    } finally {
-      this.pendingFetches.delete(url);
+    // Shared loader: session-aware fetch, PNG/JPEG/ICO decode + SVG/WebP rasterization, LRU cache.
+    const icon = await this.icons.load(url);
+    if (!icon || this.disposed) return;
+    const entry = this.entries.get(appId);
+    if (entry && entry.faviconUrl === url) {
+      entry.baseImage = icon.image;
+      this.refreshTray(entry);
     }
   }
 
