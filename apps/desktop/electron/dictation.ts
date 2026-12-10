@@ -219,6 +219,7 @@ export class DictationManager {
     const hud = new BrowserWindow({
       width: 360,
       height: 56,
+      ...(process.platform === "darwin" ? { type: "panel" as const } : {}),
       frame: false,
       transparent: true,
       resizable: false,
@@ -240,7 +241,9 @@ export class DictationManager {
     hud.setIgnoreMouseEvents(true);
     try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
     if (process.platform === "darwin") {
-      try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+      // CRITICAL: `skipTransformProcessType: true` prevents Electron from switching Helm's entire macOS
+      // activationPolicy from Regular -> Accessory (which hides Helm from the Dock and Cmd+Tab!).
+      try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
     }
     void hud.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(HUD_HTML)}`);
     this.hud = hud;

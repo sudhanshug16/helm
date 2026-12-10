@@ -57,6 +57,7 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
   test("Electron DictationManager spools audio incrementally to disk and keeps floating HUD non-focusable", () => {
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
     expect(main).toContain("focusable: false");
+    expect(main).toContain("skipTransformProcessType: true");
     expect(main).toContain("showInactive()");
     expect(main).toContain("appendFileSync");
     expect(main).toContain("globalShortcut.register");
