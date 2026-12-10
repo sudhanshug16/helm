@@ -429,6 +429,9 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      # GitHub mounts $HOME (/github/home) owned by host UID 1001 while the container runs as root;
+      # pointing WINEPREFIX at /root/.wine avoids Wine's home-ownership refusal and reuses the image prefix.
+      WINEPREFIX: /root/.wine
     steps:
       - uses: actions/checkout@v7
         with:
