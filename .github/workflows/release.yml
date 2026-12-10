@@ -128,31 +128,15 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Release $version (tag v$version on ${SHA:0:12}, prerelease=$prerelease, publish=$publish)" >> "$GITHUB_STEP_SUMMARY"
 
+  # Bun cross-compiles helmd for Linux, macOS (arm64) and Windows (x64) from one ubuntu-latest runner,
+  # avoiding Windows runners and the second macOS runner queue. The darwin-arm64 binary is additionally
+  # smoke-tested natively on macOS inside `release-desktop (darwin-arm64)`.
   release-daemon:
-    name: helmd (${{ matrix.platform }})
+    name: helmd (all platforms)
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            os: ubuntu-latest
-            bun-target: bun-linux-x64
-            exe: helmd
-          - platform: darwin-arm64
-            os: macos-latest
-            bun-target: bun-darwin-arm64
-            exe: helmd
-          - platform: windows-x64
-            os: windows-latest
-            bun-target: bun-windows-x64
-            exe: helmd.exe
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       # Baked into the binary by scripts/build-binary.ts so `helmd --version` reports the release.
@@ -176,46 +160,80 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Compile standalone binary
-        run: bun run --cwd packages/daemon build:binary --target=${{ matrix.bun-target }}
-
-      - name: Smoke test binary
+      - name: Cross-compile, verify & package helmd for all targets
         run: |
-          bin="packages/daemon/dist/bin/${{ matrix.exe }}"
-          reported="$("$bin" --version | tr -d '\r')"
-          if [ "$reported" != "$VERSION" ]; then echo "::error::helmd --version printed '$reported', expected '$VERSION'"; exit 1; fi
-          # The embedded stdio MCP bridge must be reachable and fail fast without HELM_MCP_URL.
-          set +e
-          "$bin" mcp-stdio-proxy < /dev/null
-          code=$?
-          set -e
-          if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
-
-      - name: Package
-        run: |
+          set -euo pipefail
           mkdir -p release-assets
           out="$PWD/release-assets"
-          name="helmd-$VERSION-${{ matrix.platform }}"
-          cd packages/daemon/dist/bin
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a -tzip "$out/$name.zip" "${{ matrix.exe }}" > /dev/null
-          else
-            tar -czf "$out/$name.tar.gz" "${{ matrix.exe }}"
-          fi
+
+          build_target() {
+            local platform="$1" bun_target="$2" exe="$3" magic_re="$4" archive="$5"
+            local stage="$RUNNER_TEMP/helmd-$platform"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            bun run --cwd packages/daemon build:binary --target="$bun_target" --outfile="$stage/$exe"
+
+            local bin="$stage/$exe"
+            if [ ! -s "$bin" ]; then
+              echo "::error::Missing or empty binary for $platform at $bin"
+              exit 1
+            fi
+            local info
+            info="$(file "$bin")"
+            echo "$platform: $info"
+            if ! grep -Eq "$magic_re" <<< "$info"; then
+              echo "::error::Unexpected binary format for $platform: $info"
+              exit 1
+            fi
+
+            if [ "$platform" = "linux-x64" ]; then
+              chmod +x "$bin"
+              local reported
+              reported="$("$bin" --version | tr -d '\r')"
+              if [ "$reported" != "$VERSION" ]; then
+                echo "::error::helmd --version printed '$reported', expected '$VERSION'"
+                exit 1
+              fi
+              set +e
+              "$bin" mcp-stdio-proxy < /dev/null
+              local code=$?
+              set -e
+              if [ "$code" -ne 2 ]; then
+                echo "::error::mcp-stdio-proxy exited $code, expected 2"
+                exit 1
+              fi
+            elif [ "$platform" = "darwin-arm64" ]; then
+              chmod +x "$bin"
+            fi
+
+            local name="helmd-$VERSION-$platform"
+            (
+              cd "$stage"
+              if [ "$archive" = "zip" ]; then
+                zip -q "$out/$name.zip" "$exe"
+              else
+                tar -czf "$out/$name.tar.gz" "$exe"
+              fi
+            )
+          }
+
+          build_target linux-x64   bun-linux-x64   helmd     'ELF 64-bit.*x86-64'    tar.gz
+          build_target darwin-arm64 bun-darwin-arm64 helmd   'Mach-O 64-bit.*arm64'  tar.gz
+          build_target windows-x64 bun-windows-x64 helmd.exe 'PE32\+.*x86-64'        zip
 
       - name: Checksums
         working-directory: release-assets
         run: |
           for f in *; do
             case "$f" in *.sha256) continue ;; esac
-            if command -v sha256sum > /dev/null; then hash=$(sha256sum "$f" | cut -d' ' -f1); else hash=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+            hash=$(sha256sum "$f" | cut -d' ' -f1)
             echo "$hash  $f" > "$f.sha256"
             cat "$f.sha256"
           done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-daemon-${{ matrix.platform }}
+          name: release-daemon
           path: release-assets/*
           if-no-files-found: error
 
@@ -277,6 +295,8 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
+  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) is the only non-Linux job in
+  # the workflow (required for macOS `hdiutil` DMG creation and Apple Silicon ad-hoc code signing).
   release-desktop:
     name: Desktop (${{ matrix.target }})
     needs: prepare
@@ -299,12 +319,6 @@ jobs:
             electron_cache: |
               ~/.cache/electron
               ~/.cache/electron-builder
-          - os: windows-latest
-            target: windows-x64
-            builder: --win nsis --x64
-            electron_cache: |
-              ~/AppData/Local/electron/Cache
-              ~/AppData/Local/electron-builder/Cache
     defaults:
       run:
         shell: bash
@@ -338,12 +352,25 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Compiles helmd for this target as apps/desktop/resources/bin/helmd[.exe]; electron-builder ships it
-      # as <app resources>/bin (extraResources) so Desktop can start a local pod with zero setup.
-      - name: Bundle helmd sidecar
+      # Compiles helmd for this target as apps/desktop/resources/bin/helmd and bundles uBlock Origin;
+      # electron-builder ships them via extraResources so Desktop works out of the box.
+      - name: Bundle helmd sidecar & extensions
         env:
           HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: bun run --cwd apps/desktop prepare:sidecar -- --target "${{ matrix.target }}"
+
+      # Native smoke test for the darwin-arm64 helmd binary (since release-daemon cross-compiles on Linux).
+      - name: Smoke test darwin-arm64 helmd sidecar
+        if: matrix.target == 'darwin-arm64'
+        run: |
+          bin="apps/desktop/resources/bin/helmd"
+          reported="$("$bin" --version | tr -d '\r')"
+          if [ "$reported" != "$VERSION" ]; then echo "::error::helmd --version printed '$reported', expected '$VERSION'"; exit 1; fi
+          set +e
+          "$bin" mcp-stdio-proxy < /dev/null
+          code=$?
+          set -e
+          if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
 
       - name: Build renderer and Electron bundles
         run: bun run --cwd apps/desktop build
@@ -367,10 +394,9 @@ jobs:
         run: |
           mkdir -p release-assets
           out=apps/desktop/release
-          case "${{ runner.os }}" in
-            macOS)   cp "$out/Helm_${VERSION}_aarch64.dmg" release-assets/ ;;
-            Linux)   cp "$out/Helm_${VERSION}_amd64.AppImage" "$out/Helm_${VERSION}_amd64.deb" release-assets/ ;;
-            Windows) cp "$out/Helm_${VERSION}_x64-setup.exe" release-assets/ ;;
+          case "${{ matrix.target }}" in
+            darwin-arm64) cp "$out/Helm_${VERSION}_aarch64.dmg" release-assets/ ;;
+            linux-x64)    cp "$out/Helm_${VERSION}_amd64.AppImage" "$out/Helm_${VERSION}_amd64.deb" release-assets/ ;;
           esac
           ls -la release-assets
 
@@ -387,6 +413,89 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  # Builds the Windows x64 NSIS installer on Linux using electron-builder's official Wine image
+  # (resedit runs natively in JS; Wine is only used by NSIS to extract the uninstaller stub).
+  release-desktop-windows:
+    name: Desktop (windows-x64)
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: electronuserland/builder:wine
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-linux-wine-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-linux-wine-${{ env.BUN_VERSION }}-
+
+      - name: Cache Electron & electron-builder downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: electron-windows-x64-linux-${{ hashFiles('bun.lock', 'apps/desktop/electron-builder.yml') }}
+          restore-keys: electron-windows-x64-linux-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Bundle windows-x64 helmd sidecar & extensions
+        env:
+          HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bun run --cwd apps/desktop prepare:sidecar -- --target windows-x64
+
+      - name: Build renderer and Electron bundles
+        run: bun run --cwd apps/desktop build
+
+      - name: Build Windows NSIS installer on Linux
+        working-directory: apps/desktop
+        run: |
+          for attempt in 1 2 3; do
+            if bun x electron-builder --publish never --win nsis --x64 -c.extraMetadata.version="$VERSION"; then
+              exit 0
+            fi
+            echo "::warning::electron-builder attempt $attempt failed"
+            sleep 20
+          done
+          exit 1
+
+      - name: Collect installer
+        run: |
+          mkdir -p release-assets
+          cp "apps/desktop/release/Helm_${VERSION}_x64-setup.exe" release-assets/
+          ls -la release-assets
+
+      - name: Checksums
+        working-directory: release-assets
+        run: |
+          for f in *; do
+            case "$f" in *.sha256) continue ;; esac
+            hash=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "$hash  $f" > "$f.sha256"
+            cat "$f.sha256"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-windows-x64
           path: release-assets/*
           if-no-files-found: error
 
@@ -510,7 +619,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-android]
+    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-desktop-windows, release-android]
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
