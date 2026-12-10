@@ -20,7 +20,16 @@ export interface LlmRouterOptions {
   providers?: Partial<Record<ModelProvider | string, LlmProvider>>;
   pricing?: Record<string, Price>;
   anthropic?: AnthropicOptions;
+  /**
+   * Helm Hub LLM proxy: when it returns an override for a provider, requests whose model
+   * config has no explicit `baseUrl` go to the hub proxy with the hub API key.
+   */
+  getHubProxyOverride?: (provider: HubProxiedLlmProvider) => { baseUrl: string; apiKey: string } | undefined;
 }
+
+/** Providers the Helm Hub LLM proxy can stand in for. */
+export type HubProxiedLlmProvider = "anthropic" | "openai" | "gemini" | "openrouter";
+const HUB_PROXIED: ReadonlySet<string> = new Set<HubProxiedLlmProvider>(["anthropic", "openai", "gemini", "openrouter"]);
 
 /**
  * Flagship-first model router: one `complete()` for every provider, native
@@ -61,14 +70,28 @@ export class LlmRouter {
     }
     const provider = this.providers.get(req.config.provider);
     if (!provider) throw new LlmError(`no provider registered for ${req.config.provider}`);
-    let apiKey: string | undefined;
-    try {
-      apiKey = this.opts.secrets.resolveRef(req.config.apiKeyEnvOrRef);
-    } catch (e) {
-      throw new LlmError((e as Error).message, undefined, req.config.provider);
+    const proxy = this.hubProxy(req);
+    if (proxy) req = { ...req, config: { ...req.config, baseUrl: proxy.baseUrl } };
+    let apiKey: string | undefined = proxy?.apiKey;
+    if (!proxy) {
+      try {
+        apiKey = this.opts.secrets.resolveRef(req.config.apiKeyEnvOrRef);
+      } catch (e) {
+        throw new LlmError((e as Error).message, undefined, req.config.provider);
+      }
     }
     const res = await provider.complete(req, { apiKey, fetch: this.fetchImpl });
     return { ...res, costUsd: estimateCostUsd(res.model || req.config.model, res.usage, this.pricing) };
+  }
+
+  /** Hub proxy override for this request, unless the model pins its own `baseUrl`. */
+  private hubProxy(req: LlmRequest): { baseUrl: string; apiKey: string } | undefined {
+    if (!this.opts.getHubProxyOverride || req.config.baseUrl || !HUB_PROXIED.has(req.config.provider)) return undefined;
+    try {
+      return this.opts.getHubProxyOverride(req.config.provider as HubProxiedLlmProvider);
+    } catch {
+      return undefined;
+    }
   }
 }
 

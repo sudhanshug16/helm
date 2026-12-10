@@ -12,6 +12,7 @@ import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
+import { macroSummary } from "../agents/macro-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
 
 type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
@@ -256,6 +257,33 @@ export const DaemonMethods = {
     d.secrets.set(p.name, p.value);
     d.reloadConnectors();
     return { ref: `secret:${p.name}` };
+  }),
+  "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
+  "hub.configure": system(DaemonSystemMethods["hub.configure"], (p, d) => d.hubClient.configure(p.config)),
+  "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config)),
+  "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),
+  "issues.list": system(DaemonSystemMethods["issues.list"], (p, d) => ({ items: d.core.issues.list(p) })),
+  "issues.create": system(DaemonSystemMethods["issues.create"], async (p, d) => ({ issue: await d.hubClient.createIssue(p) })),
+  "issues.updateStatus": system(DaemonSystemMethods["issues.updateStatus"], (p, d) => ({ issue: d.core.issues.updateStatus(p.id, p.status) })),
+  "macros.list": system(DaemonSystemMethods["macros.list"], (p, d) => ({
+    items: d.macroStore.list(p).map((source) => macroSummary(d.core, source)),
+  })),
+  "macros.get": system(DaemonSystemMethods["macros.get"], (p, d) => {
+    const source = d.macroStore.require(p.id);
+    return { source, summary: macroSummary(d.core, source) };
+  }),
+  "macros.save": system(DaemonSystemMethods["macros.save"], (p, d) => ({ source: d.macroStore.save(p).source })),
+  "macros.delete": system(DaemonSystemMethods["macros.delete"], (p, d) => ({ deleted: d.macroStore.delete(p.id) })),
+  "macros.toggle": system(DaemonSystemMethods["macros.toggle"], (p, d) => ({ manifest: d.macroStore.toggle(p.id, p.enabled) })),
+  "macros.run": system(DaemonSystemMethods["macros.run"], async (p, d) => ({ run: await d.macroRunner.run(p.id, { input: p.input }) })),
+  "macros.renderUi": system(DaemonSystemMethods["macros.renderUi"], (p, d) => d.macroRunner.renderUi(p.id, p.params)),
+  "macros.runUiAction": system(DaemonSystemMethods["macros.runUiAction"], (p, d) => d.macroRunner.runUiAction(p.id, p.action, p.payload, p.params)),
+  "macros.runs": system(DaemonSystemMethods["macros.runs"], (p, d) => ({ items: d.core.macroRuns.list(p) })),
+  "macros.publish": system(DaemonSystemMethods["macros.publish"], (p, d) => {
+    // A failed push is retried by the next hub git sync; the local publish commit stands.
+    const res = d.macroStore.publishToShared(p.id, d.hubClient.gitSync(), p.message);
+    if (res.error) d.logger.warn("macro publish push failed; will retry on next hub sync", { macroId: p.id, error: res.error });
+    return { manifest: res.manifest, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
   }),
   "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names() })),
   "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {

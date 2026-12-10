@@ -1,0 +1,691 @@
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { HelmCore } from "@helm/core";
+import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, type HubIdentity, type HubQueuedEvent, type MacroManifestInput } from "@helm/protocol";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DictationService } from "../dictation/service";
+import { HubClient, redactSecrets, TokenBucket, topicMatches } from "../hub/client";
+import { LlmRouter, MockLlmProvider, type LlmRequest, type ProviderContext } from "../llm/router";
+import { MacroCronRunner } from "../macros/cron";
+import { findNPlusOneCalls, lintMacroCode } from "../macros/lint";
+import { MacroRunner } from "../macros/runner";
+import { MacroStore } from "../macros/store";
+import { SecretStore } from "../secrets";
+import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
+import { cleanupDirs, startDaemon } from "./helpers";
+
+const tmpDirs: string[] = [];
+const cores: HelmCore[] = [];
+function tmp(): string {
+  const dir = mkdtempSync(join(tmpdir(), "helm-macros-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const c of cores.splice(0)) c.close();
+});
+afterAll(() => {
+  for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
+  cleanupDirs();
+});
+
+function newCore(): HelmCore {
+  const core = new HelmCore({});
+  cores.push(core);
+  return core;
+}
+
+const hasGit = Bun.spawnSync(["git", "--version"]).exitCode === 0;
+
+function manifest(over: Partial<MacroManifestInput> = {}): MacroManifestInput {
+  return { id: "demo", name: "Demo", kind: "headless", ...over };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Fake MCP                                                                     */
+/* -------------------------------------------------------------------------- */
+
+type ToolImpl = (args: Record<string, unknown>, opts: McpCallOptions) => McpCallResult | Promise<McpCallResult>;
+
+function fakeMcp(tools: Record<string, ToolImpl>) {
+  const calls: { server: string; tool: string; args: Record<string, unknown>; opts: McpCallOptions }[] = [];
+  return {
+    calls,
+    get: (id: string) => (id === "db" || id === "crm" ? { id } : undefined),
+    async callTool(server: string, tool: string, args: Record<string, unknown> = {}, opts: McpCallOptions = {}): Promise<McpCallResult> {
+      calls.push({ server, tool, args, opts });
+      const impl = tools[`${server}:${tool}`];
+      if (!impl) return { content: [{ type: "text", text: `unknown tool ${tool}` }], isError: true };
+      return impl(args, opts);
+    },
+  };
+}
+
+const json = (value: unknown, meta?: Record<string, unknown>): McpCallResult => ({
+  content: [{ type: "text", text: JSON.stringify(value) }],
+  ...(meta ? { _meta: meta } : {}),
+});
+
+function runnerSetup(tools: Record<string, ToolImpl>) {
+  const core = newCore();
+  const store = new MacroStore({ dataDir: tmp() });
+  const mcp = fakeMcp(tools);
+  const notes: unknown[] = [];
+  const reports: unknown[] = [];
+  const runner = new MacroRunner({
+    store,
+    core,
+    mcp,
+    notify: (n) => notes.push(n),
+    hub: { userId: () => "usr_1", deviceId: () => "dev_test", reportMacroRun: (r) => reports.push(r) },
+  });
+  return { core, store, mcp, runner, notes, reports };
+}
+
+/* -------------------------------------------------------------------------- */
+/* MacroStore + lint                                                            */
+/* -------------------------------------------------------------------------- */
+
+describe("macro lint", () => {
+  test("flags mcp.call inside loops and iterators but not straight-line calls", () => {
+    const code = `
+export async function run(ctx) {
+  const users = await ctx.mcp.call("db", "list_users", {});
+  for (const u of users) {
+    await ctx.mcp.call("db", "get_orders", { id: u.id });
+  }
+  await Promise.all(users.map((u) => ctx.mcp.call("crm", "lookup", { id: u.id })));
+  // ctx.mcp.call inside a comment: for (x of y) { mcp.call() }
+  const s = "for (;;) { mcp.call('x') }";
+  return users.length;
+}`;
+    const warnings = findNPlusOneCalls(code);
+    expect(warnings.map((w) => w.line)).toEqual([5, 7]);
+    expect(warnings[0]!.message).toContain("N+1");
+  });
+
+  test("syntax errors fail; forbidden globals warn", () => {
+    expect(lintMacroCode("export async function run(ctx) { return (").ok).toBe(false);
+    const res = lintMacroCode("export async function run(ctx) { return fetch('https://x') }");
+    expect(res.ok).toBe(true);
+    expect(res.warnings.some((w) => w.kind === "forbidden_global")).toBe(true);
+  });
+});
+
+describe("MacroStore", () => {
+  test("save / list / get / toggle / delete with git commits", () => {
+    const dir = tmp();
+    const store = new MacroStore({ dataDir: dir });
+    const saved = store.save({
+      manifest: manifest({ triggers: [{ kind: "cron", expression: "*/5 * * * *" }] }),
+      code: `export async function run(ctx) {\n  for (const id of ctx.input.ids) await ctx.mcp.call("db", "get", { id });\n}\n`,
+    });
+    expect(saved.source.manifest).toMatchObject({ id: "demo", scope: "personal", enabled: true, entryFile: "index.ts" });
+    expect(saved.source.repoPath).toBe("macros/personal/demo");
+    expect(saved.warnings.some((w) => w.kind === "n_plus_one")).toBe(true);
+    expect(readFileSync(join(dir, "workspace/macros/personal/demo/index.ts"), "utf8")).toContain("mcp.call");
+    expect(store.list().map((s) => s.manifest.id)).toEqual(["demo"]);
+    expect(store.get("demo")?.code).toContain("export async function run");
+
+    expect(() => store.save({ manifest: manifest({ id: "broken" }), code: "export function run( {" })).toThrow(/syntax/);
+    expect(store.get("broken")).toBeUndefined();
+
+    expect(store.toggle("demo", false).enabled).toBe(false);
+    expect(store.get("demo")?.manifest.enabled).toBe(false);
+
+    if (hasGit) {
+      expect(store.gitAvailable).toBe(true);
+      const log = Bun.spawnSync(["git", "log", "--format=%s"], { cwd: join(dir, "workspace") }).stdout.toString();
+      expect(log).toContain("feat(macro): save demo");
+      expect(log).toContain("feat(macro): disable demo");
+    }
+
+    expect(store.delete("demo")).toBe(true);
+    expect(store.get("demo")).toBeUndefined();
+    expect(store.delete("demo")).toBe(false);
+  });
+
+  test("works without git (degrades gracefully)", () => {
+    const store = new MacroStore({ dataDir: tmp(), git: () => ({ ok: false, code: 127, stdout: "", stderr: "git: not found" }) });
+    store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
+    expect(store.gitAvailable).toBe(false);
+    expect(store.get("demo")?.manifest.id).toBe("demo");
+  });
+
+  test.skipIf(!hasGit)("syncWithHub pushes to remotes without persisting credentials", () => {
+    const remotes = tmp();
+    const userRepo = join(remotes, "user.git");
+    const orgRepo = join(remotes, "org.git");
+    for (const r of [userRepo, orgRepo]) {
+      mkdirSync(r);
+      Bun.spawnSync(["git", "init", "-q", "--bare", "-b", "main"], { cwd: r });
+    }
+    const dir = tmp();
+    const store = new MacroStore({ dataDir: dir, configSnapshot: () => ({ podName: "test" }) });
+    store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
+    const identity = {
+      userId: "usr_1", email: "a@b.c", name: "A", role: "member", webhookToken: "tok", webhookBaseUrl: "https://hub/hooks/tok",
+      gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
+    } satisfies HubIdentity;
+    const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
+      syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
+    const res = store.syncWithHub(config, "hk_supersecretkey123", identity);
+    expect(res).toMatchObject({ ok: true, personal: { pushed: true }, shared: { pushed: true } });
+    expect(existsSync(join(dir, "workspace/config/helm-config.json"))).toBe(true);
+    const remoteLog = Bun.spawnSync(["git", "log", "--format=%s", "main"], { cwd: userRepo }).stdout.toString();
+    expect(remoteLog).toContain("feat(macro): save demo");
+
+    const pub = store.publishToShared("demo", { config, apiKey: "hk_supersecretkey123", identity });
+    expect(pub).toMatchObject({ pushed: true, manifest: { scope: "shared" } });
+    expect(store.get("demo")?.manifest.scope).toBe("shared");
+    const orgLog = Bun.spawnSync(["git", "log", "--format=%s", "main"], { cwd: orgRepo }).stdout.toString();
+    expect(orgLog).toContain("feat(macro): publish demo");
+
+    for (const cfg of [join(dir, "workspace/.git/config"), join(dir, "workspace/macros/shared/.git/config")]) {
+      expect(readFileSync(cfg, "utf8")).not.toContain("hk_supersecretkey123");
+      expect(readFileSync(cfg, "utf8")).not.toContain("extraHeader");
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* MacroRunner                                                                  */
+/* -------------------------------------------------------------------------- */
+
+describe("MacroRunner", () => {
+  test("headless run propagates _meta.helm both ways and records telemetry", async () => {
+    const { store, runner, mcp, core, reports } = runnerSetup({
+      "db:list_orders": () => json([{ id: 1 }, { id: 2 }, { id: 3 }], { helm: { sqlCount: 2 } }),
+      "db:stats": () => json({ total: 3 }, { helm: { sqlCount: 1, rowsReturned: 10 } }),
+    });
+    store.save({
+      manifest: manifest({ requiredMcps: ["db"] }),
+      code: `
+        export async function run(ctx: any) {
+          const orders = await ctx.mcp.call("db", "list_orders", { status: "open" });
+          const stats = await ctx.mcp.call("db", "stats");
+          ctx.log("orders", orders.length);
+          console.log("via console");
+          return { count: orders.length, total: stats.total, input: ctx.input.x };
+        }`,
+    });
+    const run = await runner.run("demo", { input: { x: 7 } });
+    expect(run.status).toBe("ok");
+    expect(run.resultJson).toEqual({ count: 3, total: 3, input: 7 });
+    expect(run.telemetry).toMatchObject({ mcpCalls: 2, sqlCount: 3, rowsReturned: 13, callsByTool: { "db:list_orders": 1, "db:stats": 1 } });
+    expect(run.logs.map((l) => l.message)).toEqual(["orders 3", "via console"]);
+    const meta = mcp.calls[0]!.opts.meta as { helm: Record<string, unknown> };
+    expect(meta.helm).toMatchObject({ macroId: "demo", runId: run.runId, userId: "usr_1", deviceId: "dev_test" });
+    expect((meta.helm.budget as { maxRows: number }).maxRows).toBe(5000);
+    expect(core.macroRuns.get(run.runId)?.status).toBe("ok");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({ runId: run.runId, deviceId: "dev_test", userId: "usr_1", mcpCalls: 2, sqlCount: 3 });
+  });
+
+  test("client-side N+1 warns past maxCallsPerTool, server _meta N+1 is recorded", async () => {
+    const { store, runner } = runnerSetup({
+      "db:get": (args) => json({ id: args.id }),
+      "db:list": () => json([], { helm: { sqlCount: 40, nPlusOneSuspected: true, nPlusOneDetail: "orders.customer loaded per row" } }),
+    });
+    store.save({
+      manifest: manifest({ budget: { maxCallsPerTool: 2, maxMcpCalls: 10 } }),
+      code: `export async function run(ctx) {
+        await ctx.mcp.call("db", "list");
+        for (const id of [1, 2, 3, 4]) await ctx.mcp.call("db", "get", { id });
+        return "done";
+      }`,
+    });
+    const run = await runner.run("demo");
+    expect(run.status).toBe("ok");
+    const warnings = run.telemetry.nPlusOneWarnings;
+    expect(warnings).toHaveLength(2);
+    expect(warnings.find((w) => w.source === "server_meta")).toMatchObject({ serverId: "db", tool: "list", count: 40 });
+    expect(warnings.find((w) => w.source === "client_loop")).toMatchObject({ serverId: "db", tool: "get", count: 4 });
+    expect(run.telemetry.sqlCount).toBe(40);
+  });
+
+  test("blockOnNPlusOne hard-stops the loop with budget_exceeded", async () => {
+    const { store, runner, mcp } = runnerSetup({ "db:get": (args) => json({ id: args.id }) });
+    store.save({
+      manifest: manifest({ budget: { maxCallsPerTool: 2, blockOnNPlusOne: true } }),
+      code: `export async function run(ctx) {
+        for (const id of [1, 2, 3, 4, 5]) {
+          try { await ctx.mcp.call("db", "get", { id }); } catch (e) { /* swallowing must not help */ }
+        }
+        return "unreachable";
+      }`,
+    });
+    const run = await runner.run("demo");
+    expect(run.status).toBe("budget_exceeded");
+    expect(run.error).toContain("N+1 blocked");
+    expect(mcp.calls).toHaveLength(2);
+    expect(run.resultJson).toBeUndefined();
+  });
+
+  test("maxMcpCalls and maxRowsReturned budgets end the run", async () => {
+    const { store, runner, mcp } = runnerSetup({
+      "db:a": () => json({ ok: true }),
+      "db:b": () => json({ ok: true }),
+      "db:c": () => json({ ok: true }),
+      "db:rows": () => json({ items: Array.from({ length: 30 }, (_, i) => ({ i })) }),
+    });
+    store.save({
+      manifest: manifest({ budget: { maxMcpCalls: 2 } }),
+      code: `export async function run(ctx) { await ctx.mcp.call("db","a"); await ctx.mcp.call("db","b"); await ctx.mcp.call("db","c"); }`,
+    });
+    const run = await runner.run("demo");
+    expect(run.status).toBe("budget_exceeded");
+    expect(run.error).toContain("maxMcpCalls");
+    expect(mcp.calls).toHaveLength(2);
+
+    store.save({
+      manifest: manifest({ id: "rows", budget: { maxRowsReturned: 20 } }),
+      code: `export async function run(ctx) { return (await ctx.mcp.call("db","rows")).items.length }`,
+    });
+    const rows = await runner.run("rows");
+    expect(rows.status).toBe("budget_exceeded");
+    expect(rows.error).toContain("maxRowsReturned");
+    expect(rows.telemetry.rowsReturned).toBe(30);
+  });
+
+  test("maxDurationMs aborts slow runs", async () => {
+    const { store, runner } = runnerSetup({ "db:slow": (_a, opts) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => resolve(json({})), 5_000);
+      opts.signal?.addEventListener("abort", () => { clearTimeout(t); reject(new Error("aborted")); });
+    }) });
+    store.save({ manifest: manifest({ budget: { maxDurationMs: 50 } }), code: `export async function run(ctx) { await ctx.mcp.call("db", "slow") }` });
+    const run = await runner.run("demo");
+    expect(run.status).toBe("budget_exceeded");
+    expect(run.error).toContain("maxDurationMs");
+  });
+
+  test("sandbox shadows process / fetch / Bun, CommonJS exports work, missing MCP fails fast", async () => {
+    const { store, runner } = runnerSetup({});
+    store.save({
+      manifest: manifest(),
+      code: `module.exports = { run: async () => [typeof process, typeof fetch, typeof Bun, typeof globalThis, typeof self] };`,
+    });
+    const run = await runner.run("demo");
+    expect(run.status).toBe("ok");
+    expect(run.resultJson).toEqual(["undefined", "undefined", "undefined", "undefined", "undefined"]);
+
+    // Bun folds \`typeof require\` at transpile time, so check that calling it is blocked instead.
+    store.save({ manifest: manifest({ id: "req" }), code: `exports.run = async () => require("node:fs").readFileSync("/etc/hostname", "utf8");` });
+    const req = await runner.run("req");
+    expect(req.status).toBe("error");
+
+    store.save({ manifest: manifest({ id: "needs", requiredMcps: ["nope"] }), code: "export async function run() {}" });
+    const needs = await runner.run("needs");
+    expect(needs.status).toBe("error");
+    expect(needs.error).toContain("nope");
+  });
+
+  test("ctx.kv persists across runs and ctx.notify reaches the daemon hook", async () => {
+    const { store, runner, core, notes } = runnerSetup({});
+    store.save({
+      manifest: manifest(),
+      code: `export async function run(ctx) {
+        const n = (await ctx.kv.get("count", 0)) + 1;
+        await ctx.kv.set("count", n);
+        if (n === 2) await ctx.notify({ title: "second run", body: "hi" });
+        return n;
+      }`,
+    });
+    expect((await runner.run("demo")).resultJson).toBe(1);
+    expect((await runner.run("demo")).resultJson).toBe(2);
+    expect(core.macroKv.get("demo", "count")).toBe(2);
+    expect(notes).toEqual([expect.objectContaining({ macroId: "demo", title: "second run", body: "hi" })]);
+  });
+
+  test("render() returns a structured spec and onAction() updates it", async () => {
+    const { store, runner, core } = runnerSetup({ "crm:list": () => json([{ id: "a", name: "Acme" }]) });
+    store.save({
+      manifest: manifest({ id: "dash", kind: "ui" }),
+      code: `
+        export async function render(ctx) {
+          const rows = await ctx.mcp.call("crm", "list");
+          const clicks = await ctx.kv.get("clicks", 0);
+          return { title: "Accounts", blocks: [
+            { type: "metrics", items: [{ label: "Clicks", value: clicks }] },
+            { type: "table", columns: [{ key: "name", label: "Name" }], rows, rowActions: [{ id: "ping", label: "Ping", action: "ping" }] },
+          ] };
+        }
+        export async function onAction(action, payload, ctx) {
+          if (action === "ping") await ctx.kv.set("clicks", (await ctx.kv.get("clicks", 0)) + 1);
+          return { toast: "Pinged " + payload.id };
+        }`,
+    });
+    const first = await runner.renderUi("dash");
+    expect(first.mode).toBe("structured");
+    expect(first.error ?? null).toBeNull();
+    expect(first.spec?.blocks[1]).toMatchObject({ type: "table", rows: [{ id: "a", name: "Acme" }], rowIdKey: "id" });
+    const after = await runner.runUiAction("dash", "ping", { id: "a" });
+    expect(after.error ?? null).toBeNull();
+    expect(after.spec?.toast).toEqual({ message: "Pinged a" });
+    expect(after.spec?.blocks[0]).toMatchObject({ items: [{ value: 1 }] });
+    expect(core.macroRuns.list({ macroId: "dash" }).map((r) => r.triggerKind).sort()).toEqual(["ui_action", "ui_render"]);
+
+    store.save({
+      manifest: manifest({ id: "sbx", kind: "ui", uiMode: "sandbox" }),
+      code: `export async function render(ctx) { return { initialData: { n: 1 } } }`,
+      uiCode: "<!doctype html><html><body>hello</body></html>",
+    });
+    const sbx = await runner.renderUi("sbx");
+    expect(sbx).toMatchObject({ mode: "sandbox", html: "<!doctype html><html><body>hello</body></html>", initialData: { n: 1 } });
+  });
+
+  test("cron runner fires matching macros once per minute", async () => {
+    const { store, runner } = runnerSetup({});
+    store.save({ manifest: manifest({ triggers: [{ kind: "cron", expression: "*/5 * * * *", timezone: "UTC" }, { kind: "cron", expression: "* * * * *", timezone: "UTC" }] }), code: "export async function run() { return 1 }" });
+    store.save({ manifest: manifest({ id: "off", enabled: false, triggers: [{ kind: "cron", expression: "* * * * *" }] }), code: "export async function run() {}" });
+    const ran: string[] = [];
+    const cron = new MacroCronRunner({ list: () => store.list(), run: async (s) => { ran.push(s.manifest.id); return runner.runSource(s, { trigger: { kind: "cron" } }); } });
+    const at = new Date("2026-12-11T10:05:20Z");
+    expect(await cron.tick(at)).toEqual(["demo"]);
+    expect(await cron.tick(new Date("2026-12-11T10:05:50Z"))).toEqual([]);
+    expect(await cron.tick(new Date("2026-12-11T10:06:01Z"))).toEqual(["demo"]);
+    expect(ran).toEqual(["demo", "demo"]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* HubClient                                                                    */
+/* -------------------------------------------------------------------------- */
+
+const IDENTITY: HubIdentity = {
+  userId: "usr_1", email: "dev@example.com", name: "Dev", role: "member",
+  webhookToken: "wh_tok", webhookBaseUrl: "https://hub.test/hooks/wh_tok",
+  gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: ["anthropic", "openai"],
+};
+
+function queued(seq: number, topic: string): HubQueuedEvent {
+  return { seq, id: `evt_${seq}`, topic, source: "github", scope: "personal", payload: { n: seq }, headers: {}, receivedAt: "2026-12-11T00:00:00Z" };
+}
+
+function fakeHub(events: HubQueuedEvent[], claims: Record<string, boolean> = {}) {
+  const requests: { method: string; path: string; body?: any; auth?: string | null }[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const auth = new Headers(init?.headers).get("authorization");
+    requests.push({ method: init?.method ?? "GET", path: url.pathname + url.search, body, auth });
+    if (auth !== "Bearer hk_test_key_123") return new Response("nope", { status: 401 });
+    if (url.pathname === "/api/me") return Response.json(IDENTITY);
+    if (url.pathname === "/api/events/poll") {
+      const after = Number(url.searchParams.get("afterSeq"));
+      const limit = Number(url.searchParams.get("limit"));
+      return Response.json({ events: events.filter((e) => e.seq > after).slice(0, limit) });
+    }
+    const claim = /^\/api\/events\/([^/]+)\/claim$/.exec(url.pathname);
+    if (claim) return Response.json({ claimed: claims[claim[1]!] ?? true, claimedBy: claims[claim[1]!] === false ? "dev_other" : null });
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  return { requests, fetchImpl };
+}
+
+function hubSetup(events: HubQueuedEvent[] = [], opts: { claims?: Record<string, boolean>; macros?: ReturnType<typeof manifestOut>[] } = {}) {
+  const core = newCore();
+  const secrets = new SecretStore(undefined, { HUB_KEY: "hk_test_key_123" });
+  const hub = fakeHub(events, opts.claims);
+  let now = 1_000_000;
+  const ran: { macroId: string; eventId: string }[] = [];
+  const client = new HubClient({
+    core,
+    secrets,
+    fetch: hub.fetchImpl,
+    now: () => now,
+    listMacros: () => opts.macros ?? [],
+    runWebhookMacro: async (m, e) => {
+      ran.push({ macroId: m.id, eventId: e.id });
+    },
+  });
+  return { core, client, hub, ran, advance: (ms: number) => (now += ms) };
+}
+
+function manifestOut(id: string, topicPattern: string, dedupe: "per_user" | "once_globally" = "per_user") {
+  return { id, name: id, description: "", kind: "headless" as const, scope: "personal" as const, version: "1.0.0", enabled: true,
+    triggers: [{ kind: "webhook" as const, topicPattern, dedupe }], requiredMcps: [],
+    budget: { maxMcpCalls: 20, maxCallsPerTool: 5, maxDurationMs: 30_000, maxRowsReturned: 5_000, blockOnNPlusOne: false },
+    entryFile: "index.ts", tags: [] };
+}
+
+describe("HubClient", () => {
+  test("topic globs: * one segment, ** many, exact", () => {
+    expect(topicMatches("github.pull_request.*", "github.pull_request.opened")).toBe(true);
+    expect(topicMatches("github.*", "github.pull_request.opened")).toBe(false);
+    expect(topicMatches("github.**", "github.pull_request.opened")).toBe(true);
+    expect(topicMatches("**", "anything.at.all")).toBe(true);
+    expect(topicMatches("github.pull_*.opened", "github.pull_request.opened")).toBe(true);
+    expect(topicMatches("stripe.charge.failed", "stripe.charge.failed")).toBe(true);
+    expect(topicMatches("stripe.charge.failed", "stripe.charge.succeeded")).toBe(false);
+  });
+
+  test("token bucket refills evenly", () => {
+    let t = 0;
+    const b = new TokenBucket(6, () => t);
+    for (let i = 0; i < 6; i++) expect(b.take()).toBe(true);
+    expect(b.take()).toBe(false);
+    t += 10_000;
+    expect(b.available()).toBe(1);
+  });
+
+  test("configure + /api/me + test connection; deviceId is local and stable", async () => {
+    const { client, core, hub } = hubSetup();
+    expect(client.getStatus()).toMatchObject({ configured: false, connected: false });
+    const deviceId = client.deviceId();
+    expect(deviceId).toMatch(/^dev_/);
+    const status = await client.configure({ url: "https://hub.test/", apiKeyRef: "env:HUB_KEY", enabled: true });
+    expect(status).toMatchObject({ configured: true, connected: true, identity: { userId: "usr_1" }, config: { deviceId } });
+    expect(core.settings.get<Record<string, unknown>>(HUB_SETTING_KEY, {})).not.toHaveProperty("deviceId");
+    expect(hub.requests.at(-1)).toMatchObject({ path: "/api/me", auth: "Bearer hk_test_key_123" });
+
+    const bad = await client.testConnection({ apiKeyRef: "env:MISSING" });
+    expect(bad).toMatchObject({ ok: false, error: expect.stringContaining("env:MISSING") });
+    const good = await client.testConnection();
+    expect(good).toMatchObject({ ok: true, identity: { email: "dev@example.com" } });
+    expect(good.latencyMs).toBeGreaterThanOrEqual(0);
+  });
+
+  test("event poll: glob match, once_globally claims, ack, and per-minute throttling", async () => {
+    const events = [
+      queued(1, "github.pull_request.opened"),
+      queued(2, "stripe.charge.failed"),
+      queued(3, "github.pull_request.closed"),
+      queued(4, "github.issue.opened"),
+      queued(5, "github.pull_request.opened"),
+    ];
+    const { client, hub, ran, advance, core } = hubSetup(events, {
+      claims: { evt_3: false },
+      macros: [manifestOut("pr", "github.pull_request.*", "once_globally"), manifestOut("all-gh", "github.**")],
+    });
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, maxEventsPerMinute: 3, maxEventsPerBatch: 10 });
+
+    expect(await client.pollEvents()).toBe(3);
+    // evt_1 → pr (claimed) + all-gh; evt_2 → nothing; evt_3 → pr claim lost, all-gh runs.
+    expect(ran).toEqual([
+      { macroId: "pr", eventId: "evt_1" },
+      { macroId: "all-gh", eventId: "evt_1" },
+      { macroId: "all-gh", eventId: "evt_3" },
+    ]);
+    expect(hub.requests.find((r) => r.path.startsWith("/api/events/poll"))?.path).toContain("limit=3");
+    expect(hub.requests.filter((r) => r.path.endsWith("/claim")).map((r) => r.path)).toEqual(["/api/events/evt_1/claim", "/api/events/evt_3/claim"]);
+    expect(hub.requests.find((r) => r.path === "/api/events/ack")?.body).toMatchObject({ lastSeq: 3, deviceId: client.deviceId() });
+    expect(core.settings.get("local.hub.lastEventSeq", 0)).toBe(3);
+
+    // Bucket drained: a wake-up burst does not process more until tokens refill.
+    expect(await client.pollEvents()).toBe(0);
+    advance(20_000);
+    expect(await client.pollEvents()).toBe(1);
+    advance(60_000);
+    expect(await client.pollEvents()).toBe(1);
+    expect(client.getStatus().queuedEventsProcessed).toBe(5);
+    expect(ran.map((r) => r.eventId)).toEqual(["evt_1", "evt_1", "evt_3", "evt_4", "evt_5", "evt_5"]);
+  });
+
+  test("LLM and dictation proxy overrides", async () => {
+    const { client } = hubSetup();
+    expect(client.getLlmProxyOverride("anthropic")).toBeUndefined();
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, proxyLlm: true });
+    expect(client.getLlmProxyOverride("anthropic")).toEqual({ baseUrl: "https://hub.test/proxy/llm/anthropic", apiKey: "hk_test_key_123" });
+    expect(client.getLlmProxyOverride("gemini")).toBeUndefined(); // not in allowedProviders
+    expect(client.getDictationProxyOverride("sarvam")).toBeUndefined();
+    await client.configure({ proxyDictation: true });
+    expect(client.getDictationProxyOverride("sarvam")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/sarvam", apiKey: "hk_test_key_123" });
+    await client.configure({ enabled: false });
+    expect(client.getLlmProxyOverride("anthropic")).toBeUndefined();
+  });
+
+  test("LlmRouter routes through the hub proxy unless the model pins a baseUrl", async () => {
+    const seen: { baseUrl?: string; apiKey?: string }[] = [];
+    class Capture extends MockLlmProvider {
+      override async complete(req: LlmRequest, ctx?: ProviderContext) {
+        seen.push({ baseUrl: req.config.baseUrl, apiKey: ctx?.apiKey });
+        return super.complete(req);
+      }
+    }
+    const router = new LlmRouter({
+      secrets: new SecretStore(undefined, { ANTHROPIC_API_KEY: "local-key" }),
+      providers: { anthropic: new Capture([{ text: "ok" }], { id: "anthropic" }) },
+      getHubProxyOverride: (p) => ({ baseUrl: `https://hub.test/proxy/llm/${p}`, apiKey: "hk_test_key_123" }),
+    });
+    const base = { system: "", messages: [], tools: [] };
+    await router.complete({ ...base, config: { ...DEFAULT_FLAGSHIP_MODEL, provider: "anthropic", apiKeyEnvOrRef: "env:ANTHROPIC_API_KEY" } });
+    await router.complete({ ...base, config: { ...DEFAULT_FLAGSHIP_MODEL, provider: "anthropic", baseUrl: "https://custom.example/v1", apiKeyEnvOrRef: "env:ANTHROPIC_API_KEY" } });
+    expect(seen).toEqual([
+      { baseUrl: "https://hub.test/proxy/llm/anthropic", apiKey: "hk_test_key_123" },
+      { baseUrl: "https://custom.example/v1", apiKey: "local-key" },
+    ]);
+  });
+
+  test("DictationService sends Groq transcription through the hub proxy", async () => {
+    const urls: { url: string; auth: string | null }[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      urls.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+      return Response.json({ text: "hello world" });
+    }) as typeof fetch;
+    const core = newCore();
+    const dictation = new DictationService({
+      core, secrets: new SecretStore(undefined, {}), env: {}, fetch: fetchImpl, retryDelayMs: 1,
+      getHubProxyOverride: (p) => ({ baseUrl: `https://hub.test/proxy/dictation/${p}`, apiKey: "hk_test_key_123" }),
+    });
+    expect(dictation.getStatus().providers.find((p) => p.id === "groq")?.available).toBe(true);
+    const res = await dictation.transcribe({ audioBase64: Buffer.from("abc").toString("base64"), provider: "groq", rawOnly: true });
+    expect(res.rawText).toBe("hello world");
+    expect(urls[0]).toEqual({ url: "https://hub.test/proxy/dictation/groq/audio/transcriptions", auth: "Bearer hk_test_key_123" });
+  });
+
+  test("issues are redacted, stored, and synced when connected", async () => {
+    const { client, core, hub } = hubSetup();
+    const offline = await client.createIssue({ kind: "helm_bug", severity: "low", title: "offline", description: "token sk-abcdefghijklmnop" });
+    expect(offline.syncedToHub).toBe(false);
+    expect(offline.description).not.toContain("abcdefghijklmnop");
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
+    const issue = await client.createIssue({
+      kind: "backend_n_plus_one", severity: "high", title: "orders N+1", description: "Authorization: Bearer abcdef0123456789xyz",
+      mcpServerId: "db", mcpTool: "list_orders",
+      attachments: [{ name: "log.txt", content: "key=hk_live_abcdef123456 and sk-ant-0123456789abcdef" }],
+    });
+    expect(issue.syncedToHub).toBe(true);
+    expect(core.issues.get(offline.id)?.syncedToHub).toBe(true);
+    const uploaded = hub.requests.filter((r) => r.path === "/api/issues").map((r) => JSON.stringify(r.body));
+    expect(uploaded).toHaveLength(2);
+    for (const body of uploaded) {
+      expect(body).not.toContain("abcdef0123456789xyz");
+      expect(body).not.toContain("hk_live_abcdef123456");
+      expect(body).not.toContain("0123456789abcdef\"");
+    }
+    expect(redactSecrets("Bearer abcdefghijkl sk-abcdefghijkl hk_abcdefgh")).toBe("Bearer [redacted] sk-[redacted] hk_[redacted]");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Daemon RPC + agent tools                                                     */
+/* -------------------------------------------------------------------------- */
+
+describe("daemon RPC", () => {
+  test("macros.*, issues.*, hub.* and helm_report_issue / helm_hub_info", async () => {
+    const t = await startDaemon();
+    try {
+      const saved = await t.rpc("macros.save", {
+        manifest: { id: "hello", name: "Hello", kind: "headless" },
+        code: "export async function run(ctx) { await ctx.kv.set('k', ctx.input.n); return { n: ctx.input.n } }",
+      });
+      expect(saved.source.manifest).toMatchObject({ id: "hello", scope: "personal" });
+      const bad = await t.rpcRaw("macros.save", { manifest: { id: "bad", name: "Bad", kind: "headless" }, code: "export function run( {" });
+      expect(bad.body).toMatchObject({ ok: false, error: { code: "bad_request" } });
+
+      const run = await t.rpc("macros.run", { id: "hello", input: { n: 5 } });
+      expect(run.run).toMatchObject({ status: "ok", resultJson: { n: 5 }, triggerKind: "manual" });
+      const list = await t.rpc("macros.list");
+      expect(list.items).toEqual([expect.objectContaining({ manifest: expect.objectContaining({ id: "hello" }), lastRunStatus: "ok" })]);
+      expect((await t.rpc("macros.get", { id: "hello" })).source.code).toContain("ctx.kv.set");
+      expect((await t.rpc("macros.runs", { macroId: "hello" })).items).toHaveLength(1);
+      expect((await t.rpc("macros.toggle", { id: "hello", enabled: false })).manifest.enabled).toBe(false);
+
+      await t.rpc("macros.save", {
+        manifest: { id: "ui-demo", name: "UI", kind: "ui" },
+        code: `export function render(ctx) { return { title: "T" + (ctx.params.p ?? ""), blocks: [{ type: "markdown", content: "hi" }] } }
+               export function onAction(a, payload) { return { title: "acted " + a, blocks: [] } }`,
+      });
+      const ui = await t.rpc("macros.renderUi", { id: "ui-demo", params: { p: "!" } });
+      expect(ui).toMatchObject({ mode: "structured", spec: { title: "T!" } });
+      const acted = await t.rpc("macros.runUiAction", { id: "ui-demo", action: "go", payload: {} });
+      expect(acted.spec.title).toBe("acted go");
+
+      expect((await t.rpc("macros.publish", { id: "hello" })).manifest.scope).toBe("shared");
+      const del = await t.rpcRaw("macros.delete", { id: "hello" });
+      expect(del.body).toMatchObject({ ok: false, error: { code: "forbidden" } });
+      expect(await t.rpc("macros.delete", { id: "ui-demo" })).toEqual({ deleted: true });
+
+      const created = await t.rpc("issues.create", { kind: "slow_tool", severity: "medium", title: "slow", description: "Bearer abcdefghijklmnop" });
+      expect(created.issue).toMatchObject({ status: "open", syncedToHub: false, description: "Bearer [redacted]" });
+      expect((await t.rpc("issues.updateStatus", { id: created.issue.id, status: "resolved" })).issue.status).toBe("resolved");
+      expect((await t.rpc("issues.list", { status: ["resolved"] })).items).toHaveLength(1);
+
+      const reported = await t.rpc("tools.call", {
+        name: "helm_report_issue",
+        arguments: { kind: "backend_n_plus_one", severity: "high", title: "N+1 in list_orders", description: "uses sk-proj-abcdefghijklmnopqrst", mcpServerId: "db" },
+      });
+      expect(reported.status).toBe("ok");
+      expect(JSON.stringify(reported.output)).not.toContain("abcdefghijklmnopqrst");
+
+      const status = await t.rpc("hub.status");
+      expect(status).toMatchObject({ configured: false, connected: false, config: { enabled: false } });
+      const tested = await t.rpc("hub.test", { config: { url: "" } });
+      expect(tested).toMatchObject({ ok: false, identity: null });
+      const configured = await t.rpc("hub.configure", { config: { maxEventsPerMinute: 12 } });
+      expect(configured.config.maxEventsPerMinute).toBe(12);
+      expect(await t.rpc("hub.syncNow")).toMatchObject({ eventsProcessed: 0 });
+
+      const info = await t.rpc("tools.call", { name: "helm_hub_info", arguments: {} });
+      expect(info.output).toMatchObject({ connected: false, webhookUrlTemplate: null, mcpServers: [] });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("hub connection injects the webhook URL into the agent system prompt", async () => {
+    const hub = fakeHub([]);
+    const passthrough = globalThis.fetch;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).startsWith("https://hub.test") ? hub.fetchImpl(input, init) : passthrough(input, init)) as typeof fetch;
+    const t = await startDaemon({ fetch: fetchImpl, env: { HUB_KEY: "hk_test_key_123" } });
+    try {
+      await t.rpc("hub.configure", { config: { url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true } });
+      expect((await t.rpc("hub.status")).connected).toBe(true);
+      const info = await t.rpc("tools.call", { name: "helm_hub_info", arguments: {} });
+      expect(info.output.webhookUrlTemplate).toBe("https://hub.test/hooks/wh_tok/<topic>");
+      const thread = t.daemon.core.ensureRoleMainThread(t.daemon.core.getDefaultRoleId()!);
+      t.daemon.core.replyToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "hi" });
+      const run = t.daemon.core.startRun({ agentId: t.daemon.core.getDefaultRoleId()!, threadId: thread.id });
+      for (let i = 0; i < 100 && t.llm.requests.length === 0; i++) await Bun.sleep(10);
+      const system = t.llm.requests[0]?.system ?? "";
+      expect(system).toContain("## Macros & Anti-N+1 Guidelines");
+      expect(system).toContain("https://hub.test/hooks/wh_tok/<topic>");
+      expect(run.id).toBeTruthy();
+    } finally {
+      await t.stop();
+    }
+  });
+});

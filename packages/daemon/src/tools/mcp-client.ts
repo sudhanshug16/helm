@@ -19,6 +19,19 @@ export interface McpCallResult {
   content: { type: string; text?: string; [k: string]: unknown }[];
   structuredContent?: unknown;
   isError?: boolean;
+  /** Raw `_meta` returned by the server (e.g. Helm's `_meta.helm` cost telemetry). */
+  _meta?: Record<string, unknown>;
+  /** Alias of `_meta` for callers that prefer a non-underscored field. */
+  meta?: Record<string, unknown>;
+}
+
+export interface McpCallOptions {
+  /** Sent as `_meta` inside the `tools/call` params (MCP request metadata). */
+  meta?: Record<string, unknown>;
+  /** Per-call timeout; rejects with a timeout error when exceeded. */
+  timeoutMs?: number;
+  /** Aborts the call (the server is not notified; the result is discarded). */
+  signal?: AbortSignal;
 }
 
 interface JsonRpcResponse {
@@ -28,10 +41,44 @@ interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+interface RequestOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 interface Connection {
-  request(method: string, params?: unknown): Promise<unknown>;
+  request(method: string, params?: unknown, opts?: RequestOptions): Promise<unknown>;
   notify(method: string, params?: unknown): Promise<void>;
   close(): void;
+}
+
+function abortError(method: string, signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  return reason instanceof Error ? reason : new Error(`MCP ${method} aborted`);
+}
+
+/** Run `fn` with a combined timeout + caller abort signal (HTTP transport). */
+async function withDeadline<T>(method: string, opts: RequestOptions, fn: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+  if (!opts.timeoutMs && !opts.signal) return fn(undefined);
+  if (opts.signal?.aborted) throw abortError(method, opts.signal);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = opts.timeoutMs ? setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`MCP ${method} timed out`));
+  }, opts.timeoutMs) : undefined;
+  const onAbort = () => controller.abort(opts.signal?.reason ?? new Error(`MCP ${method} aborted`));
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await fn(controller.signal);
+  } catch (e) {
+    if (timedOut) throw new Error(`MCP ${method} timed out`);
+    if (opts.signal?.aborted) throw abortError(method, opts.signal);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 class HttpConnection implements Connection {
@@ -44,7 +91,7 @@ class HttpConnection implements Connection {
     private readonly fetchImpl: typeof fetch,
   ) {}
 
-  private async post(message: Record<string, unknown>): Promise<Response> {
+  private async post(message: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
@@ -52,15 +99,19 @@ class HttpConnection implements Connection {
       ...this.headers,
     };
     if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
-    const res = await this.fetchImpl(this.url, { method: "POST", headers, body: JSON.stringify(message) });
+    const res = await this.fetchImpl(this.url, { method: "POST", headers, body: JSON.stringify(message), ...(signal ? { signal } : {}) });
     const sid = res.headers.get("mcp-session-id");
     if (sid) this.sessionId = sid;
     return res;
   }
 
-  async request(method: string, params?: unknown): Promise<unknown> {
+  async request(method: string, params?: unknown, opts: RequestOptions = {}): Promise<unknown> {
+    return withDeadline(method, opts, (signal) => this.send(method, params, signal));
+  }
+
+  private async send(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown> {
     const id = this.nextId++;
-    const res = await this.post({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) });
+    const res = await this.post({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }, signal);
     if (!res.ok) throw new Error(`MCP HTTP ${res.status} for ${method}`);
     const type = res.headers.get("content-type") ?? "";
     let msg: JsonRpcResponse | undefined;
@@ -157,17 +208,29 @@ class StdioConnection implements Connection {
     stdin.flush?.();
   }
 
-  request(method: string, params?: unknown): Promise<unknown> {
+  request(method: string, params?: unknown, opts: RequestOptions = {}): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("MCP server is not running"));
+    if (opts.signal?.aborted) return Promise.reject(abortError(method, opts.signal));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(abortError(method, opts.signal));
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        opts.signal?.removeEventListener("abort", onAbort);
         reject(new Error(`MCP ${method} timed out`));
-      }, 60_000);
+      }, opts.timeoutMs ?? 60_000);
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      const settle = () => {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      };
       this.pending.set(id, {
-        resolve: (v) => (clearTimeout(timer), resolve(v)),
-        reject: (e) => (clearTimeout(timer), reject(e)),
+        resolve: (v) => (settle(), resolve(v)),
+        reject: (e) => (settle(), reject(e)),
       });
       this.write({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) });
     });
@@ -293,9 +356,21 @@ export class McpClientManager {
     return tools;
   }
 
-  async callTool(id: string, tool: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+  /**
+   * Call one MCP tool. `opts.meta` travels as `_meta` in the `tools/call`
+   * params; any `_meta` the server returns is surfaced on the result as both
+   * `_meta` and `meta`.
+   */
+  async callTool(id: string, tool: string, args: Record<string, unknown> = {}, opts: McpCallOptions = {}): Promise<McpCallResult> {
     const conn = await this.connect(id);
-    return (await conn.request("tools/call", { name: tool, arguments: args })) as McpCallResult;
+    const params: Record<string, unknown> = { name: tool, arguments: args };
+    if (opts.meta) params._meta = opts.meta;
+    const raw = (await conn.request("tools/call", params, { timeoutMs: opts.timeoutMs, signal: opts.signal })) as McpCallResult | undefined;
+    const result: McpCallResult = raw && typeof raw === "object" ? raw : { content: [] };
+    if (!Array.isArray(result.content)) result.content = [];
+    const meta = result._meta;
+    if (meta && typeof meta === "object" && !Array.isArray(meta)) result.meta = meta;
+    return result;
   }
 
   close(): void {

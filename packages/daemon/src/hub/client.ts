@@ -1,0 +1,573 @@
+import { HelmError, type HelmCore } from "@helm/core";
+import {
+  HUB_SETTING_KEY,
+  HubConfigSchema,
+  HubEventClaimResponseSchema,
+  HubIdentitySchema,
+  HubQueuedEventSchema,
+  IssueReportInputSchema,
+  mergeHubConfig,
+  ulid,
+  type HubConfig,
+  type HubConfigPatch,
+  type HubIdentity,
+  type HubMacroRunReport,
+  type HubQueuedEvent,
+  type HubStatus,
+  type IssueReport,
+  type MacroManifest,
+} from "@helm/protocol";
+import type { z } from "zod";
+import type { MacroHubSync, MacroSyncResult } from "../macros/store";
+import type { Logger } from "../util/log";
+
+export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
+export const HUB_LAST_EVENT_SEQ_KEY = "local.hub.lastEventSeq";
+
+export type HubLlmProvider = "anthropic" | "openai" | "gemini" | "openrouter";
+export type HubDictationProvider = "sarvam" | "gemini" | "groq" | "openai";
+
+export interface HubProxyOverride {
+  baseUrl: string;
+  apiKey: string;
+}
+
+export interface HubTestResult {
+  ok: boolean;
+  identity: HubIdentity | null;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface HubClientDeps {
+  core: Pick<HelmCore, "settings" | "clock" | "issues">;
+  secrets: { resolveRef(ref: string | undefined): string | undefined };
+  fetch?: typeof fetch;
+  logger?: Logger;
+  /** Monotonic-ish ms clock for throttling (tests inject). */
+  now?: () => number;
+  /** Only the mesh anchor polls events (default: always). */
+  isAnchor?: () => boolean;
+  /** Enabled macro manifests, for webhook trigger matching. */
+  listMacros?: () => MacroManifest[];
+  /** Run one macro for a queued hub event. */
+  runWebhookMacro?: (manifest: MacroManifest, event: HubQueuedEvent) => Promise<unknown>;
+  /** Git sync hook (`MacroStore.syncWithHub`). */
+  syncMacros?: (sync: MacroHubSync) => MacroSyncResult | Promise<MacroSyncResult>;
+  /** Per-request timeout for hub HTTP calls (default 15 s). */
+  timeoutMs?: number;
+}
+
+/** Secret-looking substrings scrubbed from issue reports before they are stored or uploaded. */
+const SECRET_PATTERNS: [RegExp, string][] = [
+  [/\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]"],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}/g, "sk-[redacted]"],
+  [/\bhk_[A-Za-z0-9_-]{6,}/g, "hk_[redacted]"],
+  [/\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{8,}/g, "[redacted]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[redacted]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, "[redacted]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[redacted]"],
+  [/((?:api[_-]?key|secret|password|token)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, "$1[redacted]"],
+];
+
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
+  return out;
+}
+
+/**
+ * Glob over dotted topics: `*` matches exactly one segment (or part of one, e.g. `pull_*`),
+ * `**` matches zero or more segments, anything else must match exactly.
+ */
+export function topicMatches(pattern: string, topic: string): boolean {
+  const p = pattern.trim().split(".");
+  const t = topic.trim().split(".");
+  const seg = (pat: string, s: string) => {
+    if (pat === "*") return s.length > 0;
+    if (!pat.includes("*")) return pat === s;
+    const re = new RegExp(`^${pat.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^.]*")}$`);
+    return re.test(s);
+  };
+  const match = (i: number, j: number): boolean => {
+    if (i === p.length) return j === t.length;
+    if (p[i] === "**") {
+      for (let k = j; k <= t.length; k++) if (match(i + 1, k)) return true;
+      return false;
+    }
+    return j < t.length && seg(p[i] as string, t[j] as string) && match(i + 1, j + 1);
+  };
+  return match(0, 0);
+}
+
+/** Token bucket: `capacity` tokens refilled evenly over one minute. */
+export class TokenBucket {
+  private tokens: number;
+  private last: number;
+
+  constructor(private capacity: number, private readonly now: () => number) {
+    this.tokens = capacity;
+    this.last = now();
+  }
+
+  setCapacity(capacity: number): void {
+    if (capacity === this.capacity) return;
+    this.refill();
+    this.capacity = capacity;
+    this.tokens = Math.min(this.tokens, capacity);
+  }
+
+  private refill(): void {
+    const t = this.now();
+    const elapsed = Math.max(0, t - this.last);
+    this.last = t;
+    this.tokens = Math.min(this.capacity, this.tokens + (elapsed * this.capacity) / 60_000);
+  }
+
+  available(): number {
+    this.refill();
+    return Math.floor(this.tokens + 1e-9);
+  }
+
+  take(n = 1): boolean {
+    this.refill();
+    if (this.tokens + 1e-9 < n) return false;
+    this.tokens -= n;
+    return true;
+  }
+}
+
+function normalizeUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Pod-side client for Helm Hub: identity (`/api/me`), a wake-safe, throttled event-queue
+ * poller that fans hub webhook events out to macro triggers, telemetry and issue upload,
+ * git sync of the macro workspace, and LLM / dictation proxy overrides.
+ */
+export class HubClient {
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
+  private readonly bucket: TokenBucket;
+  private identityCache: HubIdentity | null = null;
+  private connected = false;
+  private lastError: string | null = null;
+  private lastSyncAt: string | null = null;
+  private lastEventPollAt: string | null = null;
+  private processed = 0;
+  private pollTimer?: ReturnType<typeof setInterval>;
+  private syncTimer?: ReturnType<typeof setInterval>;
+  private polling?: Promise<number>;
+  private syncing?: Promise<void>;
+  private running = false;
+
+  constructor(private readonly deps: HubClientDeps) {
+    this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+    this.now = deps.now ?? (() => Date.now());
+    this.bucket = new TokenBucket(this.getConfig().maxEventsPerMinute, this.now);
+  }
+
+  /* ------------------------------ config ------------------------------ */
+
+  /** Saved config with this pod's local `deviceId` filled in. */
+  getConfig(): HubConfig {
+    const raw = this.deps.core.settings.get<unknown>(HUB_SETTING_KEY, undefined);
+    const parsed = HubConfigSchema.safeParse(raw ?? {});
+    const config = parsed.success ? parsed.data : HubConfigSchema.parse({});
+    return { ...config, deviceId: this.deviceId(config.deviceId) };
+  }
+
+  /** Stable per-pod device id (`dev_<ULID>`), kept in local (non-replicated) settings. */
+  deviceId(seed?: string): string {
+    const existing = this.deps.core.settings.get<string | null>(HUB_DEVICE_ID_KEY, null);
+    if (typeof existing === "string" && existing) return existing;
+    const id = seed ?? `dev_${ulid(this.deps.core.clock().getTime())}`;
+    this.deps.core.settings.set(HUB_DEVICE_ID_KEY, id);
+    return id;
+  }
+
+  get identity(): HubIdentity | null {
+    return this.identityCache;
+  }
+
+  get isConnected(): boolean {
+    return this.connected && !!this.identityCache;
+  }
+
+  private apiKey(config: HubConfig = this.getConfig()): string | undefined {
+    try {
+      return this.deps.secrets.resolveRef(config.apiKeyRef);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private active(config: HubConfig = this.getConfig()): { url: string; apiKey: string } | undefined {
+    if (!config.enabled || !config.url) return undefined;
+    const apiKey = this.apiKey(config);
+    return apiKey ? { url: normalizeUrl(config.url), apiKey } : undefined;
+  }
+
+  getStatus(): HubStatus {
+    const config = this.getConfig();
+    return {
+      configured: !!config.url && !!this.apiKey(config),
+      connected: config.enabled && this.isConnected,
+      url: config.url,
+      identity: this.identityCache,
+      lastSyncAt: this.lastSyncAt,
+      lastEventPollAt: this.lastEventPollAt,
+      queuedEventsProcessed: this.processed,
+      error: this.lastError,
+      config,
+    };
+  }
+
+  /** Apply a settings patch (deviceId goes to local settings), then reconnect. */
+  async configure(patch: HubConfigPatch): Promise<HubStatus> {
+    const current = this.getConfig();
+    const next = mergeHubConfig(current, patch);
+    if (patch.deviceId === null) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, null);
+    else if (patch.deviceId) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, patch.deviceId);
+    const { deviceId: _local, ...shared } = next;
+    this.deps.core.settings.set(HUB_SETTING_KEY, shared);
+    this.bucket.setCapacity(next.maxEventsPerMinute);
+    const changedEndpoint = normalizeUrl(current.url) !== normalizeUrl(next.url) || current.apiKeyRef !== next.apiKeyRef;
+    if (changedEndpoint) {
+      this.identityCache = null;
+      this.connected = false;
+      if (normalizeUrl(current.url) !== normalizeUrl(next.url)) this.deps.core.settings.set(HUB_LAST_EVENT_SEQ_KEY, 0);
+    }
+    this.lastError = null;
+    if (next.enabled && next.url) await this.refreshIdentity();
+    else {
+      this.connected = false;
+      this.identityCache = next.enabled ? this.identityCache : null;
+    }
+    if (this.running) this.schedule();
+    return this.getStatus();
+  }
+
+  /* ------------------------------ HTTP ------------------------------ */
+
+  private async request<T>(base: { url: string; apiKey: string }, path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("hub request timed out")), this.deps.timeoutMs ?? 15_000);
+    try {
+      const res = await this.fetchImpl(`${base.url}${path}`, {
+        method: init.method ?? "GET",
+        headers: {
+          authorization: `Bearer ${base.apiKey}`,
+          accept: "application/json",
+          ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
+        throw new Error(`hub ${init.method ?? "GET"} ${path} failed (${res.status})${detail ? `: ${detail}` : ""}`);
+      }
+      const text = await res.text();
+      return (text ? JSON.parse(text) : {}) as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private parseIdentity(body: unknown): HubIdentity {
+    const b = body as Record<string, unknown> | undefined;
+    const candidate = b?.identity ?? b?.user ?? b;
+    return HubIdentitySchema.parse(candidate);
+  }
+
+  /** `GET /api/me` against saved or patched settings, without saving anything. */
+  async testConnection(patch?: HubConfigPatch): Promise<HubTestResult> {
+    const config = patch ? mergeHubConfig(this.getConfig(), patch) : this.getConfig();
+    if (!config.url) return { ok: false, identity: null, error: "Hub URL is not set" };
+    const apiKey = this.apiKey(config);
+    if (!apiKey) return { ok: false, identity: null, error: `Hub API key ${config.apiKeyRef} is not set` };
+    const started = this.now();
+    try {
+      const identity = this.parseIdentity(await this.request<unknown>({ url: normalizeUrl(config.url), apiKey }, "/api/me"));
+      return { ok: true, identity, latencyMs: Math.max(0, Math.round(this.now() - started)) };
+    } catch (e) {
+      return { ok: false, identity: null, latencyMs: Math.max(0, Math.round(this.now() - started)), error: redactSecrets(errorMessage(e)) };
+    }
+  }
+
+  async refreshIdentity(): Promise<HubIdentity | null> {
+    const base = this.active();
+    if (!base) {
+      this.connected = false;
+      return null;
+    }
+    try {
+      this.identityCache = this.parseIdentity(await this.request<unknown>(base, "/api/me"));
+      this.connected = true;
+      this.lastError = null;
+    } catch (e) {
+      this.connected = false;
+      this.lastError = redactSecrets(errorMessage(e));
+    }
+    return this.identityCache;
+  }
+
+  /* ------------------------------ lifecycle ------------------------------ */
+
+  start(): void {
+    this.running = true;
+    this.schedule();
+    if (this.active()) void this.syncNow().catch(() => undefined);
+  }
+
+  stop(): void {
+    this.running = false;
+    clearInterval(this.pollTimer);
+    clearInterval(this.syncTimer);
+    this.pollTimer = this.syncTimer = undefined;
+  }
+
+  private schedule(): void {
+    clearInterval(this.pollTimer);
+    clearInterval(this.syncTimer);
+    this.pollTimer = this.syncTimer = undefined;
+    const config = this.getConfig();
+    if (!config.enabled || !config.url) return;
+    this.pollTimer = setInterval(() => void this.pollEvents().catch(() => undefined), config.eventPollIntervalSec * 1000);
+    this.syncTimer = setInterval(() => void this.periodicSync().catch(() => undefined), config.syncIntervalSec * 1000);
+    (this.pollTimer as { unref?: () => void }).unref?.();
+    (this.syncTimer as { unref?: () => void }).unref?.();
+  }
+
+  private async periodicSync(): Promise<void> {
+    if (this.syncing) return this.syncing;
+    this.syncing = (async () => {
+      await this.refreshIdentity();
+      if (!this.isConnected) return;
+      await this.syncUnsyncedIssues();
+      await this.syncGit();
+      this.lastSyncAt = this.deps.core.clock().toISOString();
+    })().finally(() => {
+      this.syncing = undefined;
+    });
+    return this.syncing;
+  }
+
+  private async syncGit(): Promise<void> {
+    const base = this.active();
+    if (!base || !this.identityCache || !this.deps.syncMacros) return;
+    try {
+      const res = await this.deps.syncMacros({ config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache });
+      if (!res.ok) this.deps.logger?.warn("hub macro git sync incomplete", { personal: res.personal.error, shared: res.shared.error });
+    } catch (e) {
+      this.deps.logger?.warn("hub macro git sync failed", { error: redactSecrets(errorMessage(e)) });
+    }
+  }
+
+  /** Credentials + identity for git operations (publish), when connected. */
+  gitSync(): MacroHubSync | undefined {
+    const base = this.active();
+    if (!base || !this.identityCache) return undefined;
+    return { config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache };
+  }
+
+  /** Identity refresh, issue upload, git sync and one event poll, right now. */
+  async syncNow(): Promise<{ status: HubStatus; eventsProcessed: number }> {
+    if (!this.active()) {
+      const status = this.getStatus();
+      return { status, eventsProcessed: 0 };
+    }
+    await this.periodicSync();
+    const eventsProcessed = this.isConnected ? await this.pollEvents() : 0;
+    return { status: this.getStatus(), eventsProcessed };
+  }
+
+  /* ------------------------------ events ------------------------------ */
+
+  /** Poll one batch of queued events (throttled by the per-minute token bucket). Returns events processed. */
+  async pollEvents(): Promise<number> {
+    if (this.polling) return this.polling;
+    this.polling = this.pollOnce().finally(() => {
+      this.polling = undefined;
+    });
+    return this.polling;
+  }
+
+  private async pollOnce(): Promise<number> {
+    const config = this.getConfig();
+    const base = this.active(config);
+    if (!base || (this.deps.isAnchor && !this.deps.isAnchor())) return 0;
+    this.bucket.setCapacity(config.maxEventsPerMinute);
+    const limit = Math.min(config.maxEventsPerBatch, this.bucket.available());
+    if (limit < 1) return 0;
+    const afterSeq = Number(this.deps.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)) || 0;
+    const deviceId = config.deviceId as string;
+    let events: HubQueuedEvent[];
+    try {
+      const qs = new URLSearchParams({ deviceId, afterSeq: String(afterSeq), limit: String(limit) });
+      const body = await this.request<unknown>(base, `/api/events/poll?${qs.toString()}`);
+      const list = Array.isArray(body) ? body : ((body as { events?: unknown[] })?.events ?? []);
+      events = list.flatMap((raw) => {
+        const parsed = HubQueuedEventSchema.safeParse(raw);
+        return parsed.success ? [parsed.data] : [];
+      }).sort((a, b) => a.seq - b.seq).filter((e) => e.seq > afterSeq).slice(0, limit);
+      this.lastEventPollAt = this.deps.core.clock().toISOString();
+      this.connected = true;
+    } catch (e) {
+      this.lastError = redactSecrets(errorMessage(e));
+      return 0;
+    }
+    if (!events.length) return 0;
+
+    let lastSeq = afterSeq;
+    let count = 0;
+    for (const event of events) {
+      if (!this.bucket.take()) break;
+      await this.dispatchEvent(event, base, deviceId);
+      lastSeq = event.seq;
+      count++;
+    }
+    if (lastSeq > afterSeq) {
+      this.deps.core.settings.set(HUB_LAST_EVENT_SEQ_KEY, lastSeq);
+      try {
+        await this.request(base, "/api/events/ack", { method: "POST", body: { deviceId, lastSeq } });
+      } catch (e) {
+        this.deps.logger?.warn("hub event ack failed", { error: redactSecrets(errorMessage(e)) });
+      }
+    }
+    this.processed += count;
+    return count;
+  }
+
+  /** Macros whose enabled webhook triggers match a topic. */
+  matchingMacros(topic: string): { manifest: MacroManifest; dedupe: "per_user" | "once_globally" }[] {
+    const out: { manifest: MacroManifest; dedupe: "per_user" | "once_globally" }[] = [];
+    for (const manifest of this.deps.listMacros?.() ?? []) {
+      if (!manifest.enabled) continue;
+      const trigger = manifest.triggers.find((t) => t.kind === "webhook" && topicMatches(t.topicPattern, topic));
+      if (trigger?.kind === "webhook") out.push({ manifest, dedupe: trigger.dedupe });
+    }
+    return out;
+  }
+
+  private async dispatchEvent(event: HubQueuedEvent, base: { url: string; apiKey: string }, deviceId: string): Promise<void> {
+    for (const { manifest, dedupe } of this.matchingMacros(event.topic)) {
+      if (dedupe === "once_globally") {
+        try {
+          const body = await this.request<unknown>(base, `/api/events/${encodeURIComponent(event.id)}/claim`, {
+            method: "POST",
+            body: { macroId: manifest.id, deviceId },
+          });
+          const claim = HubEventClaimResponseSchema.parse(body);
+          if (!claim.claimed) {
+            this.deps.logger?.debug("hub event claimed elsewhere", { eventId: event.id, macroId: manifest.id, claimedBy: claim.claimedBy });
+            continue;
+          }
+        } catch (e) {
+          this.deps.logger?.warn("hub event claim failed; skipping once_globally macro", { eventId: event.id, macroId: manifest.id, error: redactSecrets(errorMessage(e)) });
+          continue;
+        }
+      }
+      try {
+        await this.deps.runWebhookMacro?.(manifest, event);
+      } catch (e) {
+        this.deps.logger?.warn("webhook macro failed", { eventId: event.id, macroId: manifest.id, error: errorMessage(e) });
+      }
+    }
+  }
+
+  /* ------------------------------ telemetry + issues ------------------------------ */
+
+  /** Best-effort upload of a macro run report; never throws. */
+  async reportMacroRun(report: HubMacroRunReport): Promise<void> {
+    const base = this.active();
+    if (!base || !this.isConnected) return;
+    try {
+      await this.request(base, "/api/telemetry/runs", { method: "POST", body: report });
+    } catch (e) {
+      this.deps.logger?.debug("hub telemetry upload failed", { error: redactSecrets(errorMessage(e)) });
+    }
+  }
+
+  /** Redact, store, and (when connected) upload an issue report. */
+  async createIssue(input: z.input<typeof IssueReportInputSchema>): Promise<IssueReport> {
+    const parsed = IssueReportInputSchema.parse(input);
+    const clean = {
+      ...parsed,
+      title: redactSecrets(parsed.title),
+      description: redactSecrets(parsed.description),
+      attachments: parsed.attachments.map((a) => ({ ...a, name: redactSecrets(a.name), content: redactSecrets(a.content) })),
+    };
+    const issue = this.deps.core.issues.create(clean, {
+      ...(this.identityCache ? { userId: this.identityCache.userId } : {}),
+      deviceId: this.getConfig().deviceId,
+    });
+    if (this.active() && this.isConnected) {
+      await this.syncUnsyncedIssues();
+      return this.deps.core.issues.require(issue.id);
+    }
+    return issue;
+  }
+
+  /** Upload unsynced issue reports oldest-first; returns how many were uploaded. */
+  async syncUnsyncedIssues(): Promise<number> {
+    const base = this.active();
+    if (!base) return 0;
+    let uploaded = 0;
+    for (const issue of this.deps.core.issues.listUnsynced()) {
+      try {
+        await this.request(base, "/api/issues", { method: "POST", body: issue });
+        this.deps.core.issues.markSynced([issue.id]);
+        uploaded++;
+      } catch (e) {
+        this.deps.logger?.warn("hub issue upload failed", { issueId: issue.id, error: redactSecrets(errorMessage(e)) });
+        break;
+      }
+    }
+    return uploaded;
+  }
+
+  /* ------------------------------ proxies ------------------------------ */
+
+  private providerAllowed(provider: string): boolean {
+    const allowed = this.identityCache?.allowedProviders;
+    return !allowed || allowed.length === 0 || allowed.includes(provider);
+  }
+
+  /** Route an LLM provider through `${url}/proxy/llm/<provider>` when the hub LLM proxy is on. */
+  getLlmProxyOverride(provider: HubLlmProvider | string): HubProxyOverride | undefined {
+    const config = this.getConfig();
+    if (!config.proxyLlm) return undefined;
+    const base = this.active(config);
+    if (!base || !this.providerAllowed(provider)) return undefined;
+    return { baseUrl: `${base.url}/proxy/llm/${provider}`, apiKey: base.apiKey };
+  }
+
+  /** Route dictation through `${url}/proxy/dictation/<provider>` when the hub dictation proxy is on. */
+  getDictationProxyOverride(provider: HubDictationProvider): HubProxyOverride | undefined {
+    const config = this.getConfig();
+    if (!config.proxyDictation) return undefined;
+    const base = this.active(config);
+    if (!base) return undefined;
+    return { baseUrl: `${base.url}/proxy/dictation/${provider}`, apiKey: base.apiKey };
+  }
+
+  /** Universal webhook URL template (`<webhookBaseUrl>/<topic>`), when connected. */
+  webhookUrlTemplate(): string | undefined {
+    const base = this.identityCache?.webhookBaseUrl;
+    return base ? `${normalizeUrl(base)}/<topic>` : undefined;
+  }
+
+  /** Throws `unavailable` unless the hub is configured and reachable. */
+  requireConnected(): MacroHubSync {
+    const sync = this.gitSync();
+    if (!sync) throw new HelmError("unavailable", "Helm Hub is not connected");
+    return sync;
+  }
+}

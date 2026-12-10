@@ -1,4 +1,9 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
+import { registerMacroAndHubTools } from "./agents/macro-tools";
+import { HubClient } from "./hub/client";
+import { MacroCronRunner } from "./macros/cron";
+import { MacroRunner } from "./macros/runner";
+import { MacroStore } from "./macros/store";
 import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
@@ -178,6 +183,12 @@ export class HelmDaemon {
   readonly mcpClients: McpClientManager;
   readonly cli: CliRunner;
   readonly mcpServer: McpServer;
+  /** Git-backed Deterministic Macros workspace (`<dataDir>/workspace`). */
+  readonly macroStore: MacroStore;
+  readonly macroRunner: MacroRunner;
+  readonly macroCron: MacroCronRunner;
+  /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
+  readonly hubClient: HubClient;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
   readonly app: Hono<Env>;
   /** Primary listener (loopback in `auto` mode, else the explicit `HELM_HOST`). */
@@ -213,8 +224,51 @@ export class HelmDaemon {
     this.env = env;
     this.acpModels = new AcpModelRegistry({ env, clientVersion: HELMD_VERSION, logger: this.logger });
     this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env);
-    this.llm = new LlmRouter({ secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders });
+    this.llm = new LlmRouter({
+      secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
+      getHubProxyOverride: (provider) => this.hubClient?.getLlmProxyOverride(provider),
+    });
     this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch);
+    this.macroStore = new MacroStore({
+      dataDir: this.config.dataDir,
+      logger: this.logger,
+      clock: () => this.core.clock(),
+      configSnapshot: () => this.configSnapshot(),
+    });
+    this.hubClient = new HubClient({
+      core: this.core,
+      secrets: this.secrets,
+      fetch: opts.fetch,
+      logger: this.logger,
+      isAnchor: () => this.mesh.isAnchor(),
+      listMacros: () => this.macroStore.list().map((s) => s.manifest),
+      runWebhookMacro: (manifest, event) => this.macroRunner.run(manifest.id, {
+        trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
+      }),
+      syncMacros: (sync) => this.macroStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
+    });
+    this.macroRunner = new MacroRunner({
+      store: this.macroStore,
+      core: this.core,
+      mcp: this.mcpClients,
+      logger: this.logger,
+      notify: (n) => this.emitMacroEvent("macro.notify", n.title, { ...n }, `macro.notify:${n.runId}:${n.title}`),
+      emit: (topic, payload, src) => this.emitMacroEvent(`macro.${topic}`, `${src.macroId}: ${topic}`, { ...payload, macroId: src.macroId, runId: src.runId }),
+      hub: {
+        userId: () => this.hubClient.identity?.userId,
+        deviceId: () => this.hubClient.deviceId(),
+        reportMacroRun: (report) => void this.hubClient.reportMacroRun(report),
+      },
+    });
+    this.macroCron = new MacroCronRunner({
+      list: () => this.macroStore.list(),
+      run: (source, scheduledFor) => this.macroRunner.runSource(source, {
+        trigger: { kind: "cron", eventId: `cron:${source.manifest.id}@${scheduledFor}`, event: { scheduledFor } },
+      }),
+      logger: this.logger,
+      clock: () => this.core.clock(),
+      isAnchor: () => this.mesh.isAnchor(),
+    });
     this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
     this.android = new AndroidCommandQueue(() => this.core.clock());
 
@@ -368,6 +422,7 @@ export class HelmDaemon {
       env,
       fetch: opts.fetch,
       logger: this.logger,
+      getHubProxyOverride: (provider) => this.hubClient.getDictationProxyOverride(provider),
     });
     registerDictationTools(this.tools, this.dictation);
     this.clips = new ClipsService({
@@ -395,6 +450,13 @@ export class HelmDaemon {
       discoverAcp: (refresh) => this.discoverAcp(refresh),
       diagnostics: () => this.diagnostics(),
     });
+    registerMacroAndHubTools(this.tools, {
+      core: this.core,
+      store: this.macroStore,
+      runner: this.macroRunner,
+      hub: this.hubClient,
+      mcpClients: this.mcpClients,
+    });
     this.runtime = new AgentRuntime({
       core: this.core,
       hub: this.hub,
@@ -403,6 +465,7 @@ export class HelmDaemon {
       logger: this.logger,
       maxTurns: this.config.maxAgentTurns,
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
+      hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
       acp: {
         mcpUrl: () => `${this.url}/mcp`,
         ownerToken: this.config.ownerToken,
@@ -734,6 +797,39 @@ export class HelmDaemon {
     });
   }
 
+  /** Route a macro notification / emitted event into the event bus as an `internal` event. */
+  private emitMacroEvent(channel: string, summary: string, payload: Record<string, unknown>, dedupeKey?: string): void {
+    try {
+      const connectorId = this.bus.ensureConnector("internal", "Internal").id;
+      this.bus.ingest({
+        source: "internal",
+        connectorId,
+        dedupeKey: dedupeKey ?? `${channel}:${crypto.randomUUID()}`,
+        actorId: typeof payload.macroId === "string" ? `macro:${payload.macroId}` : "macro",
+        actorName: typeof payload.macroName === "string" ? payload.macroName : "Macro",
+        isOwner: false,
+        channelOrRepo: channel.slice(0, 200),
+        summary: summary.slice(0, 300),
+        payload,
+      });
+    } catch (e) {
+      this.logger.warn("macro event emit failed", { channel, error: errorMessage(e) });
+    }
+  }
+
+  /** Non-secret config exported into the macro workspace (`config/`) on hub sync. */
+  private configSnapshot(): Record<string, unknown> {
+    const hub = this.hubClient?.getConfig();
+    return {
+      podName: this.config.podName,
+      daemonVersion: HELMD_VERSION,
+      hub: hub ? { url: hub.url, enabled: hub.enabled, proxyLlm: hub.proxyLlm, proxyDictation: hub.proxyDictation } : null,
+      // URLs lose query strings / userinfo and stdio servers keep only the command (args and env may carry tokens).
+      mcpServers: this.mcpClients.list().map((s) => ({ id: s.id, name: s.name, transport: s.transport, enabled: s.enabled, ...(s.url ? { url: safeUrl(s.url) } : {}), ...(s.command ? { command: s.command } : {}) })),
+      macros: this.macroStore.list().map((m) => ({ id: m.manifest.id, scope: m.manifest.scope, enabled: m.manifest.enabled })),
+    };
+  }
+
   reloadConnectors(): void {
     this.github.reload();
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
@@ -757,6 +853,8 @@ export class HelmDaemon {
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
+      this.macroCron.start();
+      this.hubClient.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
@@ -788,6 +886,8 @@ export class HelmDaemon {
     this.secretRequests.stop();
     this.mesh.stop();
     this.cron.stop();
+    this.macroCron.stop();
+    this.hubClient.stop();
     this.slack.stop();
     this.github.stop();
     this.learner.stop();
@@ -1405,6 +1505,15 @@ export class HelmDaemon {
 }
 
 /** Construct and start a daemon. */
+function safeUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return "";
+  }
+}
+
 export async function createHelmDaemon(opts: HelmDaemonOptions = {}): Promise<HelmDaemon> {
   const d = new HelmDaemon(opts);
   return d.start();

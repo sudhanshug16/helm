@@ -184,6 +184,26 @@ function isRetryableError(error: unknown): boolean {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Dictation providers the Helm Hub dictation proxy can stand in for. */
+export type HubProxiedDictationProvider = "sarvam" | "gemini" | "groq" | "openai";
+
+/**
+ * Direct API bases. A Helm Hub proxy base replaces these one-for-one, so request paths
+ * below are appended identically (e.g. `${base}/audio/transcriptions`).
+ */
+const DIRECT_BASE: Record<HubProxiedDictationProvider, string> = {
+  sarvam: "https://api.sarvam.ai",
+  groq: "https://api.groq.com/openai/v1",
+  openai: "https://api.openai.com/v1",
+  gemini: "https://generativelanguage.googleapis.com",
+};
+const PROVIDER_KEYS: Record<HubProxiedDictationProvider, { secret: string; env: readonly string[] }> = {
+  sarvam: { secret: "sarvam_api_key", env: ["SARVAM_API_KEY"] },
+  groq: { secret: "groq_api_key", env: ["GROQ_API_KEY"] },
+  openai: { secret: "openai_api_key", env: ["OPENAI_API_KEY"] },
+  gemini: { secret: "gemini_api_key", env: ["GEMINI_API_KEY", "GOOGLE_API_KEY"] },
+};
+
 export class DictationService {
   private readonly env: Env;
   private readonly fetchImpl: typeof fetch;
@@ -203,6 +223,8 @@ export class DictationService {
     retryDelayMs?: number;
     batchPollIntervalMs?: number;
     logger?: Logger;
+    /** Helm Hub dictation proxy: base URL + hub API key replacing a provider's direct API. */
+    getHubProxyOverride?: (provider: HubProxiedDictationProvider) => { baseUrl: string; apiKey: string } | undefined;
   }) {
     this.env = deps.env ?? process.env;
     this.fetchImpl = deps.fetch ?? fetch;
@@ -289,6 +311,26 @@ export class DictationService {
     return undefined;
   }
 
+  private hubProxy(provider: HubProxiedDictationProvider): { baseUrl: string; apiKey: string } | undefined {
+    try {
+      return this.deps.getHubProxyOverride?.(provider);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** API key for a batch STT / polish call: the hub key when the hub proxy is on, else the provider key. */
+  private providerKey(provider: HubProxiedDictationProvider): { value: string; source: string } | undefined {
+    const proxy = this.hubProxy(provider);
+    if (proxy) return { value: proxy.apiKey, source: "Helm Hub proxy" };
+    return this.resolveKey(PROVIDER_KEYS[provider].secret, PROVIDER_KEYS[provider].env);
+  }
+
+  /** API base for a batch STT / polish call (hub proxy when enabled). */
+  private providerBase(provider: HubProxiedDictationProvider): string {
+    return (this.hubProxy(provider)?.baseUrl ?? DIRECT_BASE[provider]).replace(/\/+$/, "");
+  }
+
   private findLocalCli(config: DictationConfig): string | undefined {
     if (config.localCliPath) return findExecutable(config.localCliPath, this.env)?.path;
     for (const candidate of LOCAL_CLI_CANDIDATES) {
@@ -300,10 +342,10 @@ export class DictationService {
 
   getStatus(configOverride?: DictationConfig): DictationStatus {
     const config = configOverride ?? this.getConfig();
-    const sarvamKey = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
-    const groqKey = this.resolveKey("groq_api_key", ["GROQ_API_KEY"]);
-    const openaiKey = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]);
-    const geminiKey = this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+    const sarvamKey = this.providerKey("sarvam");
+    const groqKey = this.providerKey("groq");
+    const openaiKey = this.providerKey("openai");
+    const geminiKey = this.providerKey("gemini");
     const anthropicKey = this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
     const localCli = this.findLocalCli(config);
 
@@ -503,7 +545,7 @@ export class DictationService {
 
     try {
       if (engine === "gemini") {
-        const key = this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"])!;
+        const key = this.providerKey("gemini")!;
         const model = config.model ?? DEFAULT_STT_MODEL.gemini;
         const text = await runSttWithRetry(() => this.transcribeWithGemini(input, config, key.value, model, wantPolish));
         rawText = text;
@@ -511,14 +553,14 @@ export class DictationService {
         polished = wantPolish;
       } else {
         if (engine === "sarvam") {
-          const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"])!;
+          const key = this.providerKey("sarvam")!;
           rawText = await runSttWithRetry(() => this.transcribeWithSarvam(input, config, key.value, config.model ?? DEFAULT_STT_MODEL.sarvam));
         } else if (engine === "groq") {
-          const key = this.resolveKey("groq_api_key", ["GROQ_API_KEY"])!;
-          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, "https://api.groq.com/openai/v1", config.model ?? DEFAULT_STT_MODEL.groq, key.value));
+          const key = this.providerKey("groq")!;
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, this.providerBase("groq"), config.model ?? DEFAULT_STT_MODEL.groq, key.value));
         } else if (engine === "openai") {
-          const key = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"])!;
-          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, "https://api.openai.com/v1", config.model ?? DEFAULT_STT_MODEL.openai, key.value));
+          const key = this.providerKey("openai")!;
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, this.providerBase("openai"), config.model ?? DEFAULT_STT_MODEL.openai, key.value));
         } else if (engine === "local-http") {
           rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, config.baseUrl!, config.model ?? DEFAULT_STT_MODEL["local-http"], undefined));
         } else {
@@ -531,9 +573,9 @@ export class DictationService {
 
         if (wantPolish && withSnippets) {
           const keys = {
-            groq: this.resolveKey("groq_api_key", ["GROQ_API_KEY"]),
-            openai: this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]),
-            gemini: this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+            groq: this.providerKey("groq"),
+            openai: this.providerKey("openai"),
+            gemini: this.providerKey("gemini"),
             anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
           };
           const candidates = this.resolvePolishCandidates(config, engine, keys);
@@ -593,6 +635,9 @@ export class DictationService {
     const config = this.getConfig();
     if (!config.streaming) return undefined;
     const status = this.getStatus(config);
+    // Live streaming talks to provider WebSockets directly; with the Helm Hub dictation proxy on,
+    // fall back to batch transcription so every request goes through the hub.
+    if ((status.activeProvider === "sarvam" || status.activeProvider === "openai") && this.hubProxy(status.activeProvider)) return undefined;
 
     if (status.activeProvider === "sarvam") {
       const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
@@ -663,9 +708,9 @@ export class DictationService {
 
     if (config.polish && !input.rawOnly && withSnippets) {
       const keys = {
-        groq: this.resolveKey("groq_api_key", ["GROQ_API_KEY"]),
-        openai: this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]),
-        gemini: this.resolveKey("gemini_api_key", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+        groq: this.providerKey("groq"),
+        openai: this.providerKey("openai"),
+        gemini: this.providerKey("gemini"),
         anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
       };
       const candidates = this.resolvePolishCandidates(config, input.provider, keys);
@@ -733,7 +778,7 @@ export class DictationService {
     form.append("language_code", normalizeSarvamLanguage(config.language));
     form.append("mode", config.sarvamMode);
 
-    const res = await this.fetchImpl("https://api.sarvam.ai/speech-to-text", {
+    const res = await this.fetchImpl(`${this.providerBase("sarvam")}/speech-to-text`, {
       method: "POST",
       headers: { "api-subscription-key": apiKey },
       body: form,
@@ -760,7 +805,7 @@ export class DictationService {
     apiKey: string,
     model: string,
   ): Promise<string> {
-    const base = "https://api.sarvam.ai/speech-to-text/job/v1";
+    const base = `${this.providerBase("sarvam")}/speech-to-text/job/v1`;
     const jsonHeaders = { "api-subscription-key": apiKey, "content-type": "application/json" };
     const bytes = Buffer.from(input.audioBase64, "base64");
     const mime = cleanMime(input.mimeType);
@@ -968,14 +1013,15 @@ export class DictationService {
     polish: boolean,
   ): Promise<string> {
     const mime = cleanMime(input.mimeType);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const geminiBase = this.providerBase("gemini");
+    const url = `${geminiBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const isDedicatedTranscribe = /transcribe/i.test(model);
 
     // For large audio files (>15 MB), upload via Gemini Files API first (supports up to 8 hours on Gemini Transcribe 1).
     let audioPart: Record<string, unknown> = { inlineData: { mimeType: mime, data: input.audioBase64 } };
     const approxBytes = Math.floor((input.audioBase64.length * 3) / 4);
     if (approxBytes > 15 * 1024 * 1024) {
-      const uploadRes = await this.fetchImpl("https://generativelanguage.googleapis.com/upload/v1beta/files", {
+      const uploadRes = await this.fetchImpl(`${geminiBase}/upload/v1beta/files`, {
         method: "POST",
         headers: {
           "x-goog-api-key": apiKey,
@@ -1092,8 +1138,8 @@ export class DictationService {
     const userPayload = JSON.stringify({ transcript: rawText });
     if (engine.provider === "groq" || engine.provider === "openai") {
       const base = engine.provider === "groq"
-        ? "https://api.groq.com/openai/v1"
-        : (config.polishBaseUrl?.replace(/\/+$/, "") || "https://api.openai.com/v1");
+        ? this.providerBase("groq")
+        : (config.polishBaseUrl?.replace(/\/+$/, "") || this.providerBase("openai"));
       const skipTemperature = engine.provider === "openai" && /^(gpt-[56]|o[134]\b)/i.test(engine.model);
       const res = await this.fetchImpl(`${base}/chat/completions`, {
         method: "POST",
@@ -1130,7 +1176,7 @@ export class DictationService {
       const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
       return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("").trim();
     }
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(engine.model)}:generateContent`;
+    const url = `${this.providerBase("gemini")}/v1beta/models/${encodeURIComponent(engine.model)}:generateContent`;
     const res = await this.fetchImpl(url, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": engine.apiKey },

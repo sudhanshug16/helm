@@ -20,6 +20,7 @@ import type { LlmBlock, LlmMessage, LlmRouter, LlmToolDef } from "../llm/router"
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { postAgentMessage } from "./messages";
+import { macroPromptSection } from "./macro-tools";
 import { toolJsonSchema, type ToolContext, type ToolRegistry } from "./tool-registry";
 
 type ToolUse = Extract<LlmBlock, { type: "tool_use" }>;
@@ -99,6 +100,8 @@ export class AgentRuntime {
       maxTurns: number;
       maxHops?: number;
       promptAugment?: (role: AgentRole, thread: Thread) => string | undefined;
+      /** Helm Hub universal webhook URL template (`<webhookBaseUrl>/<topic>`) when connected. */
+      hubWebhookUrl?: () => string | undefined;
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger">;
     },
   ) {
@@ -370,6 +373,13 @@ export class AgentRuntime {
       }
     }
     parts.push(ctx.join("\n"));
+    let webhookUrl: string | undefined;
+    try {
+      webhookUrl = this.deps.hubWebhookUrl?.();
+    } catch {
+      webhookUrl = undefined;
+    }
+    parts.push(macroPromptSection(webhookUrl));
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();
     if (augmentation) parts.push(augmentation);
     return parts.join("\n\n");

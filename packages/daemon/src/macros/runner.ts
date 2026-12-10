@@ -1,0 +1,545 @@
+import { HelmError, type HelmCore } from "@helm/core";
+import {
+  emptyMacroRunTelemetry,
+  HELM_MCP_META_KEY,
+  MacroUiSpecSchema,
+  ulid,
+  type HubMacroRunReport,
+  type HubNPlusOneWarning,
+  type MacroBudget,
+  type MacroLogEntry,
+  type MacroLogLevel,
+  type MacroManifest,
+  type MacroRunRecord,
+  type MacroRunStatus,
+  type MacroRunTelemetry,
+  type MacroSource,
+  type MacroTriggerKind,
+  type MacroUiRenderResult,
+  type MacroUiSpec,
+} from "@helm/protocol";
+import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
+import type { Logger } from "../util/log";
+import { compileMacro, type MacroModule } from "./compile";
+import { loaderFor } from "./lint";
+import type { MacroStore } from "./store";
+
+/** Thrown inside a run when a budget limit is hit; ends the run with status `budget_exceeded`. */
+export class MacroBudgetExceededError extends Error {
+  override readonly name = "MacroBudgetExceededError";
+  constructor(
+    message: string,
+    readonly limit: "maxMcpCalls" | "maxCallsPerTool" | "maxDurationMs" | "maxRowsReturned" | "nPlusOne",
+  ) {
+    super(message);
+  }
+}
+
+/** An MCP tool returned `isError: true`. */
+export class MacroMcpToolError extends Error {
+  override readonly name = "MacroMcpToolError";
+  constructor(message: string, readonly serverId: string, readonly tool: string) {
+    super(message);
+  }
+}
+
+export interface MacroNotification {
+  macroId: string;
+  macroName: string;
+  runId: string;
+  title: string;
+  body?: string;
+  tone?: "neutral" | "accent" | "ok" | "warn" | "danger";
+}
+
+export interface MacroRunnerHubHooks {
+  userId(): string | undefined;
+  deviceId(): string;
+  /** Best-effort; must not throw. */
+  reportMacroRun(report: HubMacroRunReport): void;
+}
+
+export interface MacroRunnerDeps {
+  store: Pick<MacroStore, "require">;
+  core: Pick<HelmCore, "macroRuns" | "macroKv" | "clock">;
+  mcp: {
+    callTool(serverId: string, tool: string, args?: Record<string, unknown>, opts?: McpCallOptions): Promise<McpCallResult>;
+    get(serverId: string): unknown;
+  };
+  logger?: Logger;
+  notify?: (n: MacroNotification) => void;
+  emit?: (topic: string, payload: Record<string, unknown>, source: { macroId: string; runId: string }) => void;
+  hub?: MacroRunnerHubHooks;
+  /** Monotonic ms clock for durations / deadlines (tests inject). */
+  now?: () => number;
+}
+
+export interface MacroTriggerInput {
+  kind: MacroTriggerKind;
+  eventId?: string;
+  /** Webhook / cron payload exposed as `ctx.event`. */
+  event?: Record<string, unknown>;
+}
+
+/** Restricts which MCP servers a run may call (e.g. an agent's `allowedMcpServers`). */
+export type MacroServerGuard = (serverId: string) => boolean;
+
+interface ExecuteOptions {
+  allowServer?: MacroServerGuard;
+  trigger: MacroTriggerInput;
+  input?: Record<string, unknown>;
+  entry: "run" | "render" | "onAction";
+  action?: { name: string; payload: Record<string, unknown> };
+}
+
+interface ExecuteResult {
+  record: MacroRunRecord;
+  value: unknown;
+  /** `render()` output after an action (UI flows). */
+  rendered?: unknown;
+  module?: MacroModule;
+}
+
+const MAX_LOGS = 500;
+const MAX_LOG_CHARS = 2_000;
+const MAX_RESULT_BYTES = 256_000;
+const ROW_ARRAY_KEYS = ["items", "rows", "data", "results", "records", "nodes", "edges", "list"];
+
+/** Infer how many rows an MCP payload carried when the server did not say. */
+export function inferRows(value: unknown): number {
+  if (Array.isArray(value)) return value.length;
+  if (value && typeof value === "object") {
+    for (const key of ROW_ARRAY_KEYS) {
+      const v = (value as Record<string, unknown>)[key];
+      if (Array.isArray(v)) return v.length;
+    }
+  }
+  return 0;
+}
+
+/** Decode an MCP tool result into a value: structured content, JSON text, or plain text. */
+export function decodeMcpResult(result: McpCallResult): unknown {
+  if (result.structuredContent !== undefined) return result.structuredContent;
+  const texts = result.content.filter((c) => c.type === "text" && typeof c.text === "string").map((c) => c.text as string);
+  if (texts.length === 1) {
+    const text = texts[0] as string;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  }
+  if (texts.length > 1) return texts.join("\n");
+  return result.content;
+}
+
+interface ResponseMeta {
+  sqlCount?: number;
+  rowsReturned?: number;
+  nPlusOne?: { count: number; message: string };
+  warnings?: string[];
+}
+
+function num(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
+}
+
+/** Parse `_meta.helm` from an MCP response; accepts both `nPlusOne: {count,message}` and `nPlusOneSuspected/nPlusOneDetail`. */
+export function parseResponseMeta(meta: Record<string, unknown> | undefined): ResponseMeta {
+  const helm = meta?.[HELM_MCP_META_KEY];
+  if (!helm || typeof helm !== "object") return {};
+  const h = helm as Record<string, unknown>;
+  const out: ResponseMeta = {};
+  const sql = num(h.sqlCount);
+  if (sql !== undefined) out.sqlCount = sql;
+  const rows = num(h.rowsReturned);
+  if (rows !== undefined) out.rowsReturned = rows;
+  const n1 = h.nPlusOne as { count?: unknown; message?: unknown } | undefined;
+  if (n1 && typeof n1 === "object") {
+    out.nPlusOne = { count: num(n1.count) ?? sql ?? 1, message: typeof n1.message === "string" ? n1.message : "server reported an N+1 query pattern" };
+  } else if (h.nPlusOneSuspected === true) {
+    const detail = h.nPlusOneDetail;
+    out.nPlusOne = {
+      count: num((detail as { count?: unknown } | undefined)?.count) ?? sql ?? 1,
+      message: typeof detail === "string" ? detail : typeof (detail as { message?: unknown } | undefined)?.message === "string"
+        ? (detail as { message: string }).message : "server suspects an N+1 query pattern",
+    };
+  }
+  if (Array.isArray(h.warnings)) out.warnings = h.warnings.filter((w): w is string => typeof w === "string");
+  return out;
+}
+
+function stringify(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value instanceof Error) return value.message;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function jsonSafe(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  try {
+    const json = JSON.stringify(value);
+    if (json === undefined) return undefined;
+    if (json.length > MAX_RESULT_BYTES) return { truncated: true, preview: json.slice(0, 2_000) };
+    return JSON.parse(json);
+  } catch {
+    return { unserializable: String(value) };
+  }
+}
+
+function errorMessageOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Executes Deterministic Macros. Each execution (headless run, UI render, UI action) gets
+ * a fresh module instance in a shadowed `AsyncFunction` scope, a typed `ctx`, and a hard
+ * budget enforced inside `ctx.mcp.call`: call caps, per-tool N+1 detection, server-reported
+ * `_meta.helm` cost telemetry, row caps and a wall-clock deadline. Every execution is
+ * recorded in `core.macroRuns` and reported to Helm Hub when connected.
+ */
+export class MacroRunner {
+  private readonly now: () => number;
+
+  constructor(private readonly deps: MacroRunnerDeps) {
+    this.now = deps.now ?? (() => Date.now());
+  }
+
+  /** Run a headless (or any) macro's `run(ctx)`. */
+  async run(id: string, opts: { trigger?: MacroTriggerInput; input?: Record<string, unknown>; allowServer?: MacroServerGuard } = {}): Promise<MacroRunRecord> {
+    const source = this.deps.store.require(id);
+    const { record } = await this.execute(source, { trigger: opts.trigger ?? { kind: "manual" }, input: opts.input, entry: "run", allowServer: opts.allowServer });
+    return record;
+  }
+
+  /** Same as `run` for an already-loaded source (webhook / cron paths). */
+  async runSource(source: MacroSource, opts: { trigger: MacroTriggerInput; input?: Record<string, unknown> }): Promise<MacroRunRecord> {
+    return (await this.execute(source, { ...opts, entry: "run" })).record;
+  }
+
+  async renderUi(id: string, params: Record<string, unknown> = {}): Promise<MacroUiRenderResult> {
+    const source = this.requireUi(id);
+    const res = await this.execute(source, { trigger: { kind: "ui_render" }, input: params, entry: "render" });
+    return this.uiResult(source, res, res.value);
+  }
+
+  async runUiAction(id: string, action: string, payload: Record<string, unknown> = {}, params: Record<string, unknown> = {}): Promise<MacroUiRenderResult> {
+    const source = this.requireUi(id);
+    const res = await this.execute(source, {
+      trigger: { kind: "ui_action" },
+      input: params,
+      entry: "onAction",
+      action: { name: action, payload },
+    });
+    return this.uiResult(source, res, res.rendered, res.value);
+  }
+
+  private requireUi(id: string): MacroSource {
+    const source = this.deps.store.require(id);
+    if (source.manifest.kind !== "ui") throw new HelmError("bad_request", `macro ${id} is headless; use macros.run`);
+    return source;
+  }
+
+  private uiResult(source: MacroSource, res: ExecuteResult, rendered: unknown, actionResult?: unknown): MacroUiRenderResult {
+    const mode = source.manifest.uiMode ?? "structured";
+    const base = {
+      runId: res.record.runId,
+      mode,
+      telemetry: res.record.telemetry,
+      durationMs: res.record.durationMs,
+      error: res.record.error ?? null,
+    };
+    if (res.record.status !== "ok") return base;
+    const action = actionResult && typeof actionResult === "object" ? (actionResult as Record<string, unknown>) : undefined;
+    const toast = action?.toast as MacroUiSpec["toast"] | string | undefined;
+    const toastSpec = typeof toast === "string" ? { message: toast } : toast;
+    try {
+      if (mode === "structured") {
+        const candidate = action && Array.isArray(action.blocks) ? action : action?.spec ?? rendered;
+        if (candidate === undefined) return { ...base, error: "render() returned nothing" };
+        const spec = MacroUiSpecSchema.parse(candidate);
+        return { ...base, spec: toastSpec && !spec.toast ? { ...spec, toast: toastSpec } : spec };
+      }
+      const out = (action?.html !== undefined ? action : rendered) as Record<string, unknown> | string | undefined;
+      const html = typeof out === "string" ? out : typeof out?.html === "string" ? out.html : this.sandboxHtml(source);
+      const initialData = action && "data" in action ? action.data
+        : typeof out === "object" && out && "initialData" in out ? out.initialData
+          : typeof out === "object" && out && !("html" in out) ? out : undefined;
+      if (!html) return { ...base, error: "sandbox macro has no ui file and render() returned no html" };
+      return { ...base, html, ...(initialData !== undefined ? { initialData: jsonSafe(initialData) } : {}) };
+    } catch (e) {
+      return { ...base, error: `invalid UI from macro: ${errorMessageOf(e)}`.slice(0, 2_000) };
+    }
+  }
+
+  /** HTML for sandbox mode from the macro's UI file (`.html` verbatim; `.ts/.tsx/.js` transpiled into a module script). */
+  private sandboxHtml(source: MacroSource): string | undefined {
+    const ui = source.uiCode;
+    const file = source.manifest.uiEntryFile;
+    if (ui === undefined || !file) return undefined;
+    const loader = loaderFor(file);
+    if (!loader) return ui;
+    const js = new Bun.Transpiler({ loader, target: "browser" }).transformSync(ui).replace(/<\/script/gi, "<\\/script");
+    return `<!doctype html>\n<html><head><meta charset="utf-8"></head><body><div id="root"></div>\n<script type="module">\n${js}\n</script></body></html>`;
+  }
+
+  private async execute(source: MacroSource, opts: ExecuteOptions): Promise<ExecuteResult> {
+    const { manifest } = source;
+    const budget: MacroBudget = manifest.budget;
+    const runId = `mrun_${ulid()}`;
+    const startedAtIso = this.deps.core.clock().toISOString();
+    const started = this.now();
+    const deadline = started + budget.maxDurationMs;
+    const logs: MacroLogEntry[] = [];
+    const telemetry: MacroRunTelemetry = emptyMacroRunTelemetry();
+    const controller = new AbortController();
+    let budgetError: MacroBudgetExceededError | undefined;
+    const fail = (err: MacroBudgetExceededError): never => {
+      budgetError ??= err;
+      if (!controller.signal.aborted) controller.abort(err);
+      throw err;
+    };
+
+    const log = (level: MacroLogLevel, ...args: unknown[]) => {
+      if (logs.length >= MAX_LOGS) return;
+      logs.push({ ts: this.deps.core.clock().toISOString(), level, message: args.map(stringify).join(" ").slice(0, MAX_LOG_CHARS) });
+    };
+    const logFn = Object.assign((...args: unknown[]) => log("info", ...args), {
+      debug: (...a: unknown[]) => log("debug", ...a),
+      info: (...a: unknown[]) => log("info", ...a),
+      warn: (...a: unknown[]) => log("warn", ...a),
+      error: (...a: unknown[]) => log("error", ...a),
+    });
+    const consoleShim = { log: logFn.info, info: logFn.info, debug: logFn.debug, warn: logFn.warn, error: logFn.error };
+
+    const userId = this.deps.hub?.userId();
+    const deviceId = this.deps.hub?.deviceId();
+    const warnedClient = new Map<string, HubNPlusOneWarning>();
+
+    const callRaw = async (serverId: string, tool: string, args: Record<string, unknown> = {}): Promise<{ result: McpCallResult; value: unknown }> => {
+      if (typeof serverId !== "string" || typeof tool !== "string") throw new TypeError("ctx.mcp.call(serverId, toolName, args)");
+      if (opts.allowServer && !opts.allowServer(serverId)) throw new Error(`MCP server ${serverId} is not allowed for this run`);
+      if (controller.signal.aborted) throw budgetError ?? new Error("macro run aborted");
+      const remainingMs = deadline - this.now();
+      if (remainingMs <= 0) fail(new MacroBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`, "maxDurationMs"));
+      if (telemetry.mcpCalls + 1 > budget.maxMcpCalls) {
+        fail(new MacroBudgetExceededError(`maxMcpCalls (${budget.maxMcpCalls}) exceeded calling ${serverId}:${tool}`, "maxMcpCalls"));
+      }
+      const key = `${serverId}:${tool}`;
+      const count = (telemetry.callsByTool[key] ?? 0) + 1;
+      telemetry.callsByTool[key] = count;
+      telemetry.mcpCalls++;
+      if (count > budget.maxCallsPerTool) {
+        const existing = warnedClient.get(key);
+        if (existing) existing.count = count;
+        else {
+          const warning: HubNPlusOneWarning = {
+            serverId, tool, count, source: "client_loop",
+            message: `${key} called ${count}× in one run (maxCallsPerTool ${budget.maxCallsPerTool}); batch these calls into one aggregate tool call.`,
+          };
+          warnedClient.set(key, warning);
+          telemetry.nPlusOneWarnings.push(warning);
+          log("warn", `N+1 suspected: ${warning.message}`);
+        }
+        if (budget.blockOnNPlusOne) {
+          fail(new MacroBudgetExceededError(`N+1 blocked: ${key} called more than maxCallsPerTool (${budget.maxCallsPerTool}) times`, "nPlusOne"));
+        }
+      }
+      const meta = {
+        [HELM_MCP_META_KEY]: {
+          macroId: manifest.id,
+          runId,
+          ...(userId ? { userId } : {}),
+          ...(deviceId ? { deviceId } : {}),
+          remainingCalls: Math.max(0, budget.maxMcpCalls - telemetry.mcpCalls),
+          remainingRows: Math.max(0, budget.maxRowsReturned - telemetry.rowsReturned),
+          deadlineMs: Math.floor(Date.now() + remainingMs),
+          budget: { maxRows: Math.max(0, budget.maxRowsReturned - telemetry.rowsReturned), timeoutMs: Math.max(1, Math.floor(remainingMs)) },
+        },
+      };
+      let result: McpCallResult;
+      try {
+        result = await this.deps.mcp.callTool(serverId, tool, args, { meta, timeoutMs: Math.max(1, Math.floor(remainingMs)), signal: controller.signal });
+      } catch (e) {
+        if (budgetError) throw budgetError;
+        if (this.now() >= deadline) fail(new MacroBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded during ${key}`, "maxDurationMs"));
+        throw e;
+      }
+      const value = decodeMcpResult(result);
+      const rmeta = parseResponseMeta(result._meta ?? result.meta);
+      if (rmeta.sqlCount !== undefined) telemetry.sqlCount += rmeta.sqlCount;
+      telemetry.rowsReturned += rmeta.rowsReturned ?? inferRows(value);
+      for (const w of rmeta.warnings ?? []) log("warn", `${key}: ${w}`);
+      if (rmeta.nPlusOne) {
+        const warning: HubNPlusOneWarning = {
+          serverId, tool, count: rmeta.nPlusOne.count, source: "server_meta",
+          message: `${key}: ${rmeta.nPlusOne.message}`.slice(0, 500),
+        };
+        telemetry.nPlusOneWarnings.push(warning);
+        log("warn", `Backend N+1 reported: ${warning.message}`);
+        if (budget.blockOnNPlusOne) fail(new MacroBudgetExceededError(`N+1 blocked: ${warning.message}`, "nPlusOne"));
+      }
+      if (telemetry.rowsReturned > budget.maxRowsReturned) {
+        fail(new MacroBudgetExceededError(`maxRowsReturned (${budget.maxRowsReturned}) exceeded: ${telemetry.rowsReturned} rows`, "maxRowsReturned"));
+      }
+      if (result.isError) {
+        const text = typeof value === "string" ? value : stringify(value);
+        throw new MacroMcpToolError(`${key} failed: ${text}`.slice(0, 1_000), serverId, tool);
+      }
+      return { result, value };
+    };
+
+    const kv = this.deps.core.macroKv;
+    const ctx = Object.freeze({
+      macro: Object.freeze({ id: manifest.id, name: manifest.name, version: manifest.version, scope: manifest.scope }),
+      runId,
+      trigger: Object.freeze({ kind: opts.trigger.kind, ...(opts.trigger.eventId ? { eventId: opts.trigger.eventId } : {}) }),
+      event: opts.trigger.event ?? null,
+      input: opts.input ?? {},
+      params: opts.input ?? {},
+      budget: Object.freeze({ ...budget }),
+      signal: controller.signal,
+      user: Object.freeze({ ...(userId ? { id: userId } : {}), ...(deviceId ? { deviceId } : {}) }),
+      now: () => this.deps.core.clock(),
+      mcp: Object.freeze({
+        call: async (serverId: string, tool: string, args?: Record<string, unknown>) => (await callRaw(serverId, tool, args)).value,
+        callRaw: async (serverId: string, tool: string, args?: Record<string, unknown>) => {
+          const { result, value } = await callRaw(serverId, tool, args);
+          return { value, content: result.content, isError: !!result.isError, meta: result._meta ?? result.meta ?? null };
+        },
+      }),
+      kv: Object.freeze({
+        get: async <T>(key: string, fallback?: T) => kv.get<T | undefined>(manifest.id, key, fallback),
+        set: async <T>(key: string, value: T) => kv.set(manifest.id, key, value),
+        delete: async (key: string) => kv.delete(manifest.id, key),
+        list: async (prefix?: string) => kv.list(manifest.id, prefix),
+      }),
+      notify: async (msg: string | { title: string; body?: string; tone?: MacroNotification["tone"] }) => {
+        const n = typeof msg === "string" ? { title: msg } : msg;
+        if (!n?.title) throw new TypeError("ctx.notify needs a title");
+        log("info", `notify: ${n.title}`);
+        this.deps.notify?.({
+          macroId: manifest.id, macroName: manifest.name, runId,
+          title: String(n.title).slice(0, 200),
+          ...(n.body ? { body: String(n.body).slice(0, 2_000) } : {}),
+          ...(n.tone ? { tone: n.tone } : {}),
+        });
+      },
+      emit: async (topic: string, payload: Record<string, unknown> = {}) => {
+        if (typeof topic !== "string" || !topic.trim()) throw new TypeError("ctx.emit needs a topic");
+        log("debug", `emit: ${topic}`);
+        this.deps.emit?.(topic.trim(), (jsonSafe(payload) ?? {}) as Record<string, unknown>, { macroId: manifest.id, runId });
+      },
+      log: logFn,
+    });
+
+    let status: MacroRunStatus = "ok";
+    let error: string | null = null;
+    let value: unknown;
+    let rendered: unknown;
+    let module: MacroModule | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const missing = manifest.requiredMcps.filter((id) => !this.deps.mcp.get(id));
+      if (missing.length) throw new Error(`required MCP server(s) not registered: ${missing.join(", ")}`);
+      const denied = opts.allowServer ? manifest.requiredMcps.filter((id) => !opts.allowServer!(id)) : [];
+      if (denied.length) throw new Error(`required MCP server(s) not allowed for this run: ${denied.join(", ")}`);
+      const factory = compileMacro(source.code, manifest.entryFile);
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new MacroBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`, "maxDurationMs");
+          budgetError ??= err;
+          controller.abort(err);
+          reject(err);
+        }, Math.max(1, deadline - this.now()));
+      });
+      const work = (async () => {
+        module = await factory(consoleShim);
+        if (opts.entry === "run") {
+          if (typeof module.run !== "function") throw new Error(`macro ${manifest.id} does not export run(ctx)`);
+          value = await module.run(ctx);
+        } else if (opts.entry === "render") {
+          if (typeof module.render !== "function") {
+            if (manifest.uiMode === "sandbox" && source.uiCode !== undefined) value = undefined;
+            else throw new Error(`macro ${manifest.id} does not export render(ctx)`);
+          } else value = await module.render(ctx);
+        } else {
+          if (typeof module.onAction !== "function") throw new Error(`macro ${manifest.id} does not export onAction(action, payload, ctx)`);
+          value = await module.onAction(opts.action!.name, opts.action!.payload, ctx);
+          const v = value as Record<string, unknown> | undefined;
+          const needsRender = !(v && (Array.isArray(v.blocks) || v.spec !== undefined || typeof v.html === "string"));
+          if (needsRender && typeof module.render === "function") rendered = await module.render(ctx);
+        }
+      })();
+      work.catch(() => undefined);
+      await Promise.race([work, timeout]);
+      if (budgetError) throw budgetError;
+    } catch (e) {
+      const err = budgetError ?? e;
+      status = err instanceof MacroBudgetExceededError ? "budget_exceeded" : "error";
+      error = errorMessageOf(err).slice(0, 2_000);
+      log("error", error);
+    } finally {
+      clearTimeout(timer);
+      if (!controller.signal.aborted) controller.abort(new Error("macro run finished"));
+    }
+
+    const durationMs = Math.max(0, Math.round(this.now() - started));
+    const record: MacroRunRecord = {
+      runId,
+      macroId: manifest.id,
+      macroName: manifest.name,
+      triggerKind: opts.trigger.kind,
+      triggerEventId: opts.trigger.eventId ?? null,
+      status,
+      startedAt: startedAtIso,
+      finishedAt: this.deps.core.clock().toISOString(),
+      durationMs,
+      logs,
+      telemetry,
+      error,
+    };
+    if (opts.entry === "run" && status === "ok" && value !== undefined) record.resultJson = jsonSafe(value);
+    else if (opts.entry === "onAction") record.resultJson = jsonSafe({ action: opts.action?.name });
+    const saved = this.recordRun(record, manifest);
+    return { record: saved, value, rendered, module };
+  }
+
+  private recordRun(record: MacroRunRecord, manifest: MacroManifest): MacroRunRecord {
+    let saved = record;
+    try {
+      saved = this.deps.core.macroRuns.record(record);
+    } catch (e) {
+      this.deps.logger?.warn("macro run record failed", { macroId: manifest.id, error: errorMessageOf(e) });
+    }
+    if (this.deps.hub) {
+      try {
+        const userId = this.deps.hub.userId();
+        this.deps.hub.reportMacroRun({
+          runId: record.runId,
+          macroId: record.macroId,
+          macroName: record.macroName,
+          ...(userId ? { userId } : {}),
+          deviceId: this.deps.hub.deviceId(),
+          triggerKind: record.triggerKind,
+          status: record.status,
+          startedAt: record.startedAt,
+          finishedAt: record.finishedAt,
+          durationMs: record.durationMs,
+          mcpCalls: record.telemetry.mcpCalls,
+          rowsReturned: record.telemetry.rowsReturned,
+          sqlCount: record.telemetry.sqlCount,
+          nPlusOneWarnings: record.telemetry.nPlusOneWarnings,
+          error: record.error ?? null,
+        });
+      } catch (e) {
+        this.deps.logger?.debug("macro run hub report failed", { error: errorMessageOf(e) });
+      }
+    }
+    return saved;
+  }
+}
