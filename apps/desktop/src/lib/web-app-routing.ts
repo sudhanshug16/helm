@@ -216,25 +216,35 @@ export function parseWebNotification(
   let channel: string | undefined;
   let isDm = false;
 
-  const dmMatch = title.match(/^New (?:direct )?message from (.+)$/i);
-  const inChanMatch = title.match(/^(.+?)\s+in\s+(#[\w.-]+)$/i);
-  const parenChanMatch = title.match(/^(.+?)\s*\((#[\w.-]+)\)$/);
-  const chanOnlyMatch = title.match(/^(?:New message in\s+)?(#[\w.-]+)(?:\s*[—–-]\s*.+)?$/i);
+  const data = raw.data && typeof raw.data === "object" ? raw.data as Record<string, unknown> : undefined;
+  const slackChannelId = (typeof data?.channel === "string" && data.channel)
+    || (typeof data?.channel_id === "string" && data.channel_id)
+    || raw.tag?.match(/\b([CDG][A-Z0-9]{8,})\b/)?.[1];
+  const isKnownNonDmChannel = !!slackChannelId && /^[CG]/i.test(slackChannelId);
+  const isKnownDmChannel = !!slackChannelId && /^D/i.test(slackChannelId);
 
-  if (dmMatch) {
-    sender = dmMatch[1]!.trim();
-    isDm = true;
-  } else if (inChanMatch) {
+  const inChanMatch = title.match(/^(?:New message from\s+)?(.+?)\s+in\s+(#[\w.-]+|🔒\s*[\w.-]+|[\w.-]+)(?:\s*\([^)]*\))?(?:\s*[—–-]\s*Slack)?$/i);
+  const parenChanMatch = title.match(/^(.+?)\s*\((#[\w.-]+)\)$/);
+  const newMsgInChanMatch = title.match(/^New message in\s+(.+?)(?:\s*\([^)]*\))?(?:\s*[—–-]\s*Slack)?$/i);
+  const hashChanOnlyMatch = title.match(/^(#[\w.-]+)(?:\s*\([^)]*\))?(?:\s*[—–-]\s*.+)?$/);
+  const dmMatch = title.match(/^New (?:direct )?message from (.+)$/i);
+
+  if (inChanMatch && !/^New message in\b/i.test(title)) {
     sender = inChanMatch[1]!.trim();
     channel = inChanMatch[2]!.trim();
   } else if (parenChanMatch) {
     sender = parenChanMatch[1]!.trim();
     channel = parenChanMatch[2]!.trim();
-  } else if (chanOnlyMatch) {
-    channel = chanOnlyMatch[1]!.trim();
+  } else if (newMsgInChanMatch) {
+    channel = newMsgInChanMatch[1]!.trim();
+  } else if (hashChanOnlyMatch) {
+    channel = hashChanOnlyMatch[1]!.trim();
+  } else if (dmMatch && !isKnownNonDmChannel) {
+    sender = dmMatch[1]!.trim();
+    isDm = true;
   } else {
     sender = title.replace(/\s*[—–-]\s*Slack$/i, "").trim() || undefined;
-    isDm = !channel && !!sender;
+    isDm = isKnownDmChannel;
   }
 
   const isMention = /\bmentioned you\b|@(?:channel|here|everyone)\b/i.test(`${title} ${body}`);
