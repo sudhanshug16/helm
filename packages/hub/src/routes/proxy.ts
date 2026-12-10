@@ -2,7 +2,7 @@ import type { HubUsageKind } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubUser } from "../db";
-import type { HubContext, ProxyProvider } from "../context";
+import { delegatesToCliProxy, type HubContext, type ProxyProvider } from "../context";
 import { estimateCostUsd } from "../pricing";
 
 /**
@@ -16,6 +16,12 @@ import { estimateCostUsd } from "../pricing";
  * `api-subscription-key`, or Gemini's `?key=`). The hub swaps in the real
  * upstream secret, enforces `allowedProviders` + `monthlyTokenLimit`, streams
  * SSE straight through, and logs token usage into `hub_usage_logs`.
+ *
+ * With `HELM_HUB_CLIPROXY_URL` set, LLM calls for the providers listed in
+ * `HELM_HUB_CLIPROXY_PROVIDERS` (default anthropic, openai, gemini) go to
+ * CLIProxyAPI at `${url}<same path>` with the hub's CLIProxyAPI client key in
+ * that provider's usual auth header. Every guardrail above still applies;
+ * other providers and all dictation routes keep using vendor URLs + keys.
  */
 
 export const DEFAULT_UPSTREAM_BASES: Record<ProxyProvider, string> = {
@@ -41,11 +47,13 @@ const ROUTES: Record<"llm" | "dictation", ProxyProvider[]> = {
   dictation: ["sarvam", "gemini", "groq", "openai"],
 };
 
-function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string): void {
+/** Put `key` in the header `provider`'s API expects. `key` is undefined for a keyless CLIProxyAPI. */
+function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string | undefined): void {
+  if (provider === "anthropic" && !headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
+  if (key === undefined) return;
   switch (provider) {
     case "anthropic":
       headers.set("x-api-key", key);
-      if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
       break;
     case "gemini":
       headers.set("x-goog-api-key", key);
@@ -67,6 +75,7 @@ const STRIPPED_REQUEST_HEADERS = [
   "x-api-key",
   "x-goog-api-key",
   "api-subscription-key",
+  "x-management-key",
   "host",
   "connection",
   "content-length",
@@ -245,9 +254,17 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
 
-    const upstreamKey = ctx.upstreamKeys[provider];
-    if (!upstreamKey) return c.json({ error: `hub has no upstream key configured for '${provider}'` }, 503);
-    const base = (ctx.upstreamBases[provider] ?? DEFAULT_UPSTREAM_BASES[provider]).replace(/\/+$/, "");
+    const viaCliProxy = delegatesToCliProxy(ctx, kind, provider);
+    let base: string;
+    let upstreamKey: string | undefined;
+    if (viaCliProxy) {
+      base = ctx.cliProxy.url as string;
+      upstreamKey = ctx.cliProxy.apiKey;
+    } else {
+      upstreamKey = ctx.upstreamKeys[provider];
+      if (!upstreamKey) return c.json({ error: `hub has no upstream key configured for '${provider}'` }, 503);
+      base = (ctx.upstreamBases[provider] ?? DEFAULT_UPSTREAM_BASES[provider]).replace(/\/+$/, "");
+    }
 
     const incoming = new URL(c.req.url);
     const prefix = `/proxy/${kind}/${provider}`;
@@ -276,12 +293,15 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     try {
       upstream = await ctx.fetch(new Request(target, { method: req.method, headers, body, redirect: "manual" }));
     } catch (err) {
-      return c.json({ error: `upstream request failed: ${err instanceof Error ? err.message : String(err)}` }, 502);
+      const where = viaCliProxy ? "CLIProxyAPI" : "upstream";
+      ctx.log(`${where} request for ${kind}/${provider} failed: ${err instanceof Error ? err.message : String(err)}`);
+      return c.json({ error: `${where} request failed`, type: "hub_upstream_unreachable" }, 502);
     }
 
     const outHeaders = new Headers(upstream.headers);
     for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
     outHeaders.set("x-helm-hub-provider", provider);
+    outHeaders.set("x-helm-hub-upstream", viaCliProxy ? "cliproxyapi" : "direct");
     const contentType = upstream.headers.get("content-type") ?? "";
 
     if (contentType.includes("text/event-stream") && upstream.body) {

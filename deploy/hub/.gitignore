@@ -1,0 +1,3 @@
+# Real secrets — copy from the *.example files.
+.env
+cliproxyapi.yaml

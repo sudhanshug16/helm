@@ -1,6 +1,7 @@
 import { HubIdentitySchema, HubRoleSchema } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
+import { cliProxyStatus } from "../cliproxy";
 import { generateWebhookToken, isAdmin, issueApiKey, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubApiKey, type HubUser } from "../db";
 import {
@@ -10,6 +11,7 @@ import {
   intParam,
   orgWebhookBaseUrl,
   parseJsonBody,
+  PROXY_PROVIDERS,
   webhookBaseUrl,
   type HubContext,
 } from "../context";
@@ -228,7 +230,21 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       },
       orgWebhookBaseUrl: orgWebhookBaseUrl(ctx),
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
+      cliProxy: {
+        enabled: ctx.cliProxy.url !== undefined,
+        providers: ctx.cliProxy.url !== undefined ? [...ctx.cliProxy.providers] : [],
+      },
+      /** Providers with a vendor key configured (used for every route not delegated to CLIProxyAPI). */
+      directProviders: PROXY_PROVIDERS.filter((p) => ctx.upstreamKeys[p] !== undefined),
     });
+  });
+
+  // -- upstream proxy ---------------------------------------------------------
+
+  /** Live CLIProxyAPI health (3 s probes). Never includes key material. */
+  app.get("/api/admin/cliproxy/status", admin, async (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json(await cliProxyStatus(ctx));
   });
 
   return app;

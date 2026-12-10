@@ -1,4 +1,13 @@
 export * from "./auth";
+export {
+  CLIPROXY_ENV,
+  CLIPROXY_PROBE_TIMEOUT_MS,
+  cliProxyStatus,
+  displayCliProxyUrl,
+  resolveCliProxy,
+  type CliProxyStatus,
+  type CliProxySummary,
+} from "./cliproxy";
 export * from "./context";
 export * from "./db";
 export { renderDashboardHtml } from "./dashboard";

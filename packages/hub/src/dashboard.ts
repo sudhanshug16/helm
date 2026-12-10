@@ -129,9 +129,16 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .tpl-msg { font-size: 13px; margin-top: 10px; min-height: 18px; white-space: pre-wrap; }
 .tpl-msg.ok { color: var(--ok); }
 .tpl-msg.bad { color: var(--danger); }
+.upstream .row { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; padding: 4px 0; }
+.upstream .row .lbl { width: 150px; flex: 0 0 150px; color: var(--text-2); font-size: 12px; }
+.upstream .row .val { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.upstream .chip { padding: 1px 7px; }
+.upstream .probe { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.upstream .probe-err { color: var(--danger); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .kpi .value { font-size: 22px; }
   .copyline .lbl { width: 100%; }
+  .upstream .row .lbl { width: 100%; flex-basis: 100%; }
   th, td { padding: 8px 10px; }
 }
 `;
@@ -140,7 +147,7 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, templateDraft: null, templateMsg: null };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, templateDraft: null, templateMsg: null, cliproxy: null, cliproxyLoading: false };
   var root = document.getElementById("app");
 
   function esc(v) {
@@ -257,6 +264,71 @@ const SCRIPT = `
     );
   }
 
+  function chips(list, emptyMsg) {
+    if (!list || !list.length) return '<span class="muted">' + esc(emptyMsg) + "</span>";
+    return list.map(function (p) { return '<span class="chip">' + esc(p) + "</span>"; }).join("");
+  }
+  function upstreamRow(label, value) {
+    return '<div class="row"><span class="lbl">' + esc(label) + '</span><span class="val">' + value + "</span></div>";
+  }
+  function cliProxyProbeHtml() {
+    if (state.cliproxyLoading) return '<div class="probe muted">Checking CLIProxyAPI…</div>';
+    var st = state.cliproxy;
+    if (!st) return '<div class="probe muted">Press Refresh to probe CLIProxyAPI.</div>';
+    if (st.failed) return '<div class="probe"><div class="probe-err">' + esc(st.failed) + "</div></div>";
+    if (!st.enabled) return "";
+    var reach = st.reachable ? '<span class="badge ok">reachable</span>' : '<span class="badge danger">unreachable</span>';
+    var mgmt = !st.managementConfigured ? '<span class="badge">not configured</span>'
+      : st.managementOk ? '<span class="badge ok">ok</span>' : '<span class="badge danger">failed</span>';
+    var sum = st.summary || {};
+    var html = '<div class="probe">' + upstreamRow("Reachability", reach + (st.checkedAt ? ' <span class="muted">· checked ' + ago(st.checkedAt) + "</span>" : "")) +
+      upstreamRow("Management API", mgmt);
+    if (sum.models != null) html += upstreamRow("Models", num(sum.models) + ' <span class="muted">listed by /v1/models</span>');
+    if (sum.authFiles != null) {
+      var byProv = Object.keys(sum.authProviders || {}).map(function (k) { return k + " ×" + sum.authProviders[k]; });
+      html += upstreamRow("OAuth accounts", num(sum.activeAuthFiles) + " active of " + num(sum.authFiles) + (byProv.length ? " · " + chips(byProv, "") : ""));
+    }
+    if (st.error) html += '<div class="probe-err">' + esc(st.error) + "</div>";
+    return html + "</div>";
+  }
+  function upstreamCard(o) {
+    var cp = o.cliProxy || { enabled: false, providers: [] };
+    var direct = o.directProviders || [];
+    var mode = cp.enabled ? '<span class="badge accent">CLIProxyAPI</span>' : '<span class="badge">Direct</span>';
+    var body = '<div class="body upstream">' + upstreamRow("Mode", mode);
+    if (cp.enabled) {
+      var url = state.cliproxy && state.cliproxy.url ? '<span class="mono">' + esc(state.cliproxy.url) + "</span>" : '<span class="muted">—</span>';
+      body += upstreamRow("CLIProxyAPI URL", url) +
+        upstreamRow("Via CLIProxyAPI", chips(cp.providers.map(function (p) { return "llm/" + p; }), "no providers")) +
+        upstreamRow("Direct vendor keys", chips(direct, "none") + ' <span class="muted">· dictation + other providers</span>') +
+        '<div id="cliproxy-status">' + cliProxyProbeHtml() + "</div>";
+    } else {
+      body += upstreamRow("Direct vendor keys", chips(direct, "none configured")) +
+        '<div class="probe muted">Set HELM_HUB_CLIPROXY_URL (and HELM_HUB_CLIPROXY_KEY) to route LLM calls through CLIProxyAPI.</div>';
+    }
+    body += "</div>";
+    return '<div class="card"><h3>Upstream Proxy <span class="count">' + (cp.enabled ? "CLIProxyAPI" : "Direct") + '</span><span class="spacer"></span>' +
+      (cp.enabled ? '<button class="btn small" data-act="cliproxy-refresh"' + (state.cliproxyLoading ? " disabled" : "") + ">Refresh</button>" : "") + "</h3>" + body + "</div>";
+  }
+  async function refreshCliProxy() {
+    if (state.cliproxyLoading) return;
+    state.cliproxyLoading = true;
+    paintCliProxy();
+    try {
+      var st = await api("GET", "/api/admin/cliproxy/status");
+      st.checkedAt = new Date().toISOString();
+      state.cliproxy = st;
+    } catch (e) {
+      state.cliproxy = { failed: "Status check failed: " + e.message };
+    }
+    state.cliproxyLoading = false;
+    paintCliProxy();
+  }
+  function paintCliProxy() {
+    var slot = document.getElementById("upstream-card");
+    if (slot && state.lastOverview) slot.innerHTML = upstreamCard(state.lastOverview);
+  }
+
   async function viewOverview() {
     if (state.session.isAdmin) {
       var o = await api("GET", "/api/admin/overview");
@@ -268,6 +340,8 @@ const SCRIPT = `
         kpi("Token spend · month", usd(o.usage.totals.estimatedCostUsd), num(o.usage.totals.inputTokens + o.usage.totals.outputTokens) + " tokens · " + num(o.usage.totals.requests) + " req") +
         kpi("Queued events", num(o.events.total), "webhook deliveries") +
         "</div>";
+      state.lastOverview = { cliProxy: o.cliProxy, directProviders: o.directProviders };
+      html += '<div id="upstream-card">' + upstreamCard(state.lastOverview) + '</div><div style="height:14px"></div>';
       html += '<div class="grid two">' +
         card("Spend by user", null, table([{ label: "User" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Est. cost", num: true }],
           o.usage.byUser.map(function (r) { return "<tr><td>" + esc(r.userName) + '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens + r.outputTokens) + '</td><td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>"; }), "No usage yet")) +
@@ -467,6 +541,7 @@ const SCRIPT = `
     var view = document.getElementById("view");
     try {
       view.innerHTML = await VIEWS[state.tab]();
+      if (state.tab === "overview" && state.session.isAdmin && state.lastOverview && state.lastOverview.cliProxy && state.lastOverview.cliProxy.enabled && !state.cliproxy) refreshCliProxy();
     } catch (e) {
       view.innerHTML = '<div class="empty" style="color:var(--danger)">' + esc(e.message) + "</div>";
     }
@@ -522,8 +597,9 @@ const SCRIPT = `
     if (el.dataset.tab) { state.tab = el.dataset.tab; return render(); }
     var act = el.dataset.act;
     try {
-      if (act === "logout") { saveKey(null); state.key = null; state.session = null; state.reveal = null; return renderLogin(); }
-      if (act === "refresh") return render();
+      if (act === "logout") { saveKey(null); state.key = null; state.session = null; state.reveal = null; state.cliproxy = null; state.lastOverview = null; return renderLogin(); }
+      if (act === "refresh") { state.cliproxy = null; return render(); }
+      if (act === "cliproxy-refresh") return refreshCliProxy();
       if (act === "dismiss-reveal") { state.reveal = null; return render(); }
       if (act === "issue-filter") { state.issueFilter = el.dataset.status; return render(); }
       if (act === "template-starter" || act === "template-format" || act === "template-revert" || act === "template-save") {

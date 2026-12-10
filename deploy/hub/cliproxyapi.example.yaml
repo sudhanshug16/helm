@@ -1,0 +1,36 @@
+# CLIProxyAPI config for the Helm Hub compose stack.
+#   cp cliproxyapi.example.yaml cliproxyapi.yaml
+#
+# Uses CLIProxyAPI's classic top-level keys, which current releases still accept.
+# (Newer releases also understand the v8 layout: server.port, oauth.auth-dir,
+# access.api-keys, management.*. They migrate this file automatically if you save
+# settings through the management API.)
+#
+# NOTE: CLIProxyAPI rewrites this file. On first start it replaces a plaintext
+# remote-management.secret-key with its bcrypt hash, so keep the plaintext copy
+# in .env (CLIPROXY_MANAGEMENT_KEY). Mount it read-write, as docker-compose.yml does.
+
+# Listen on all interfaces inside the container; docker-compose.yml publishes no
+# host ports, so only helm-hub (on helm-net) can reach it.
+host: ""
+port: 8317
+
+# Where OAuth tokens are stored (the cliproxy-auth volume).
+auth-dir: /root/.cli-proxy-api
+
+# Client keys allowed to call the proxy API (/v1/messages, /v1/chat/completions,
+# /v1beta/models/...). Must contain CLIPROXY_API_KEY from .env — helm-hub sends it.
+# Generate one with: openssl rand -hex 32
+api-keys:
+  - "replace-with-shared-internal-key"
+
+remote-management:
+  # helm-hub calls /v0/management from another container, so it is "remote".
+  allow-remote: true
+  # Plaintext here (hashed on first start); put the same plaintext in .env as
+  # CLIPROXY_MANAGEMENT_KEY. Leave empty to disable the management API entirely.
+  secret-key: "replace-with-management-secret"
+  # Keep the bundled web UI (/management.html) for OAuth logins and account status.
+  disable-control-panel: false
+
+debug: false

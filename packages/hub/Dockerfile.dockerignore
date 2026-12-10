@@ -1,0 +1,13 @@
+# Build-context allowlist for packages/hub/Dockerfile (context = repo root).
+*
+!package.json
+!bun.lock
+!tsconfig.base.json
+!packages/protocol
+!packages/hub
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*

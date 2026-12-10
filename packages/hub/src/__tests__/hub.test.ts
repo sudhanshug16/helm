@@ -455,6 +455,404 @@ describe("provider proxy + metering", () => {
   });
 });
 
+describe("CLIProxyAPI upstream", () => {
+  interface Captured {
+    url: string;
+    method: string;
+    headers: Headers;
+    body: string;
+  }
+
+  const CP_URL = "http://cliproxy.fake:8317";
+  const CP_KEY = "cpk-internal-shared";
+  const CP_MGMT = "cp-mgmt-secret";
+  const VENDOR_KEYS = {
+    anthropic: "sk-ant-vendor",
+    openai: "sk-openai-vendor",
+    gemini: "gm-vendor",
+    openrouter: "sk-or-vendor",
+    groq: "gsk-vendor",
+    sarvam: "sv-vendor",
+  };
+  const DIRECT_BASES = {
+    anthropic: "http://anthropic.fake",
+    openai: "http://openai.fake",
+    gemini: "http://gemini.fake",
+    openrouter: "http://openrouter.fake/api",
+    groq: "http://groq.fake/openai",
+    sarvam: "http://sarvam.fake",
+  };
+
+  const sseStream = (events: string[]) => {
+    const enc = new TextEncoder();
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const e of events) {
+          const mid = Math.floor(e.length / 2);
+          controller.enqueue(enc.encode(e.slice(0, mid)));
+          controller.enqueue(enc.encode(e.slice(mid)));
+        }
+        controller.close();
+      },
+    });
+  };
+  const sse = (events: string[]) => new Response(sseStream(events), { headers: { "content-type": "text/event-stream" } });
+
+  /** Fake CLIProxyAPI + vendor APIs. CLIProxyAPI enforces its own client key like the real one does. */
+  function fakeNetwork(opts: { authFiles?: unknown[] } = {}) {
+    const captured: Captured[] = [];
+    const fetchImpl = async (req: Request): Promise<Response> => {
+      captured.push({ url: req.url, method: req.method, headers: req.headers, body: req.method === "GET" ? "" : await req.text() });
+      const url = new URL(req.url);
+      if (url.host === "cliproxy.fake:8317") {
+        if (url.pathname.startsWith("/v0/management/")) {
+          if (req.headers.get("x-management-key") !== CP_MGMT) return Response.json({ error: "invalid management key" }, { status: 401 });
+          if (url.pathname === "/v0/management/auth-files") return Response.json({ files: opts.authFiles ?? [] });
+          return new Response("not found", { status: 404 });
+        }
+        const presented =
+          req.headers.get("x-api-key") ?? req.headers.get("x-goog-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer /, "") ?? null;
+        if (presented !== CP_KEY) return Response.json({ error: "Invalid API key" }, { status: 401 });
+        if (url.pathname === "/v1/models") {
+          return Response.json({ object: "list", data: [{ id: "claude-sonnet-4-5" }, { id: "gpt-5" }, { id: "gemini-2.5-pro" }] });
+        }
+        if (url.pathname === "/v1/messages") {
+          const body = captured.at(-1)?.body ?? "";
+          if (body.includes('"stream":true')) {
+            return sse([
+              'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":200,"output_tokens":1}}}\n\n',
+              'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"via cliproxy"}}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]);
+          }
+          return Response.json({ id: "msg_cp", model: "claude-sonnet-4-5", usage: { input_tokens: 1000, output_tokens: 500 } });
+        }
+        if (url.pathname === "/v1/chat/completions") {
+          return sse([
+            'data: {"id":"c1","model":"gpt-5","choices":[{"delta":{"content":"hi"}}]}\n\n',
+            'data: {"id":"c1","model":"gpt-5","choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        if (url.pathname === "/v1beta/models/gemini-2.5-pro:streamGenerateContent") {
+          return sse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"he"}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":2},"modelVersion":"gemini-2.5-pro"}\r\n\r\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"llo"}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":12,"thoughtsTokenCount":8},"modelVersion":"gemini-2.5-pro"}\r\n\r\n',
+          ]);
+        }
+        return new Response("not found", { status: 404 });
+      }
+      if (url.host === "groq.fake") return Response.json({ text: "hello world", duration: 4 });
+      if (url.host === "sarvam.fake") return Response.json({ transcript: "namaste" });
+      if (url.host === "openai.fake") return Response.json({ text: "whisper says hi", duration: 2 });
+      if (url.host === "openrouter.fake") return Response.json({ model: "meta/llama", usage: { prompt_tokens: 5, completion_tokens: 5 } });
+      return new Response("not found", { status: 404 });
+    };
+    return { captured, fetchImpl };
+  }
+
+  const leaks = (captured: Captured[], secrets: string[]) =>
+    captured.flatMap((c) => secrets.filter((s) => c.url.includes(s) || c.body.includes(s) || JSON.stringify([...c.headers.entries()]).includes(s)));
+
+  test("delegates anthropic/openai/gemini to CLIProxyAPI with its client key, streams SSE, and meters per user", async () => {
+    const { captured, fetchImpl } = fakeNetwork();
+    const { hub } = makeHub({
+      fetch: fetchImpl,
+      upstreamBases: DIRECT_BASES,
+      upstreamKeys: { groq: VENDOR_KEYS.groq, sarvam: VENDOR_KEYS.sarvam, openai: VENDOR_KEYS.openai, openrouter: VENDOR_KEYS.openrouter },
+      cliProxy: { url: `${CP_URL}/`, apiKey: CP_KEY, managementKey: CP_MGMT },
+    });
+    expect(hub.ctx.cliProxy).toMatchObject({ url: CP_URL, providers: ["anthropic", "openai", "gemini"] });
+    const alice = await createUser(hub, "alice@example.com");
+    const bob = await createUser(hub, "bob@example.com");
+
+    // Anthropic SSE — no vendor anthropic key configured at all, CLIProxyAPI handles it.
+    const a = await hub.fetch(
+      new Request("http://hub.local/proxy/llm/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "x-api-key": alice.key, "content-type": "application/json", "x-management-key": "client-supplied" },
+        body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, max_tokens: 10, messages: [] }),
+      }),
+    );
+    expect(a.status).toBe(200);
+    expect(a.headers.get("content-type")).toContain("text/event-stream");
+    expect(a.headers.get("x-helm-hub-upstream")).toBe("cliproxyapi");
+    expect(a.headers.get("x-helm-hub-provider")).toBe("anthropic");
+    const aText = await a.text();
+    expect(aText).toContain('"text":"via cliproxy"');
+    expect(aText).toContain("message_stop");
+    const upA = captured.at(-1) as Captured;
+    expect(upA.url).toBe(`${CP_URL}/v1/messages`);
+    expect(upA.headers.get("x-api-key")).toBe(CP_KEY);
+    expect(upA.headers.get("anthropic-version")).toBe("2023-06-01");
+    expect(upA.headers.get("authorization")).toBeNull();
+    expect(upA.headers.get("x-management-key")).toBeNull();
+
+    // OpenAI SSE — vendor key exists but LLM calls still go to CLIProxyAPI.
+    const o = await call(hub, "POST", "/proxy/llm/openai/v1/chat/completions?trace=1", {
+      key: alice.key,
+      body: { model: "gpt-5", stream: true, stream_options: { include_usage: true }, messages: [] },
+    });
+    expect(o.status).toBe(200);
+    expect(o.text).toContain("[DONE]");
+    expect(o.headers.get("x-helm-hub-upstream")).toBe("cliproxyapi");
+    const upO = captured.at(-1) as Captured;
+    expect(upO.url).toBe(`${CP_URL}/v1/chat/completions?trace=1`);
+    expect(upO.headers.get("authorization")).toBe(`Bearer ${CP_KEY}`);
+
+    // Gemini SSE — hub key as ?key= is stripped; CLIProxyAPI key goes in x-goog-api-key.
+    const g = await call(hub, "POST", `/proxy/llm/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=${bob.key}`, {
+      body: { contents: [] },
+    });
+    expect(g.status).toBe(200);
+    expect(g.text).toContain('"text":"llo"');
+    const upG = captured.at(-1) as Captured;
+    expect(upG.url).toBe(`${CP_URL}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse`);
+    expect(upG.headers.get("x-goog-api-key")).toBe(CP_KEY);
+    expect(upG.headers.get("authorization")).toBeNull();
+
+    // Providers not delegated keep their direct upstream + vendor key.
+    const or = await call(hub, "POST", "/proxy/llm/openrouter/v1/chat/completions", { key: bob.key, body: { model: "meta/llama" } });
+    expect(or.headers.get("x-helm-hub-upstream")).toBe("direct");
+    expect((captured.at(-1) as Captured).url).toBe("http://openrouter.fake/api/v1/chat/completions");
+    expect((captured.at(-1) as Captured).headers.get("authorization")).toBe(`Bearer ${VENDOR_KEYS.openrouter}`);
+
+    // Neither hub keys, the management key, nor vendor keys reach CLIProxyAPI.
+    const toCliProxy = captured.filter((c) => c.url.startsWith(CP_URL));
+    expect(toCliProxy).toHaveLength(3);
+    expect(leaks(toCliProxy, [alice.key, bob.key, CP_MGMT, "client-supplied", ...Object.values(VENDOR_KEYS)])).toEqual([]);
+    expect(leaks(captured, [alice.key, bob.key, CP_MGMT])).toEqual([]);
+    expect(leaks(captured.filter((c) => !c.url.startsWith(CP_URL)), [CP_KEY])).toEqual([]);
+
+    // Metering is per hub user, keyed by the logical provider.
+    const aliceUsage = await call(hub, "GET", "/api/usage", { key: alice.key });
+    const find = (rows: Json[], provider: string, model: string) => rows.find((r) => r.provider === provider && r.model === model);
+    expect(find(aliceUsage.json.rows, "anthropic", "claude-sonnet-4-5")).toMatchObject({ kind: "llm", requests: 1, inputTokens: 200, outputTokens: 50 });
+    expect(find(aliceUsage.json.rows, "openai", "gpt-5")).toMatchObject({ kind: "llm", requests: 1, inputTokens: 40, outputTokens: 10 });
+    expect(aliceUsage.json.quota.usedThisMonth).toBe(250 + 50);
+    const bobUsage = await call(hub, "GET", "/api/usage", { key: bob.key });
+    expect(find(bobUsage.json.rows, "gemini", "gemini-2.5-pro")).toMatchObject({ inputTokens: 30, outputTokens: 20 });
+    expect(bobUsage.json.quota.usedThisMonth).toBe(50 + 10);
+    expect(bobUsage.json.rows.some((r: Json) => r.provider === "anthropic")).toBe(false);
+  });
+
+  test("dictation (sarvam, groq, openai) and non-listed providers stay on direct vendor keys", async () => {
+    const { captured, fetchImpl } = fakeNetwork();
+    const { hub } = makeHub({
+      fetch: fetchImpl,
+      upstreamBases: DIRECT_BASES,
+      upstreamKeys: VENDOR_KEYS,
+      cliProxy: { url: CP_URL, apiKey: CP_KEY },
+    });
+    const alice = await createUser(hub, "alice@example.com");
+
+    const form = new FormData();
+    form.set("model", "whisper-large-v3-turbo");
+    form.set("file", new Blob([new Uint8Array([1, 2, 3])], { type: "audio/wav" }), "clip.wav");
+    const groq = await call(hub, "POST", "/proxy/dictation/groq/v1/audio/transcriptions", { key: alice.key, body: form });
+    expect(groq.json.text).toBe("hello world");
+    expect(groq.headers.get("x-helm-hub-upstream")).toBe("direct");
+    expect((captured.at(-1) as Captured).url).toBe("http://groq.fake/openai/v1/audio/transcriptions");
+    expect((captured.at(-1) as Captured).headers.get("authorization")).toBe(`Bearer ${VENDOR_KEYS.groq}`);
+
+    const sarvam = await call(hub, "POST", "/proxy/dictation/sarvam/speech-to-text", {
+      headers: { "api-subscription-key": alice.key, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(sarvam.json.transcript).toBe("namaste");
+    expect((captured.at(-1) as Captured).headers.get("api-subscription-key")).toBe(VENDOR_KEYS.sarvam);
+
+    // openai is delegated for LLM, but dictation/openai (Whisper) still uses the vendor API.
+    const whisper = new FormData();
+    whisper.set("model", "whisper-1");
+    whisper.set("file", new Blob([new Uint8Array([4, 5])], { type: "audio/wav" }), "clip.wav");
+    const w = await call(hub, "POST", "/proxy/dictation/openai/v1/audio/transcriptions", { key: alice.key, body: whisper });
+    expect(w.json.text).toBe("whisper says hi");
+    expect((captured.at(-1) as Captured).url).toBe("http://openai.fake/v1/audio/transcriptions");
+    expect((captured.at(-1) as Captured).headers.get("authorization")).toBe(`Bearer ${VENDOR_KEYS.openai}`);
+
+    expect(captured.some((c) => c.url.startsWith(CP_URL))).toBe(false);
+    expect(leaks(captured, [alice.key, CP_KEY])).toEqual([]);
+    const usage = await call(hub, "GET", "/api/usage", { key: alice.key });
+    expect(usage.json.rows.filter((r: Json) => r.kind === "dictation")).toHaveLength(3);
+
+    // Env-driven config: only the listed providers are delegated; unknown names are ignored.
+    const logs: string[] = [];
+    const { hub: envHub } = makeHub({
+      fetch: fetchImpl,
+      upstreamBases: DIRECT_BASES,
+      upstreamKeys: VENDOR_KEYS,
+      log: (m) => logs.push(m),
+      env: { HELM_HUB_CLIPROXY_URL: CP_URL, HELM_HUB_CLIPROXY_KEY: CP_KEY, HELM_HUB_CLIPROXY_PROVIDERS: " Anthropic, bogus " },
+    });
+    expect(envHub.ctx.cliProxy).toMatchObject({ url: CP_URL, apiKey: CP_KEY, managementKey: undefined, providers: ["anthropic"] });
+    expect(logs.join("\n")).toContain("bogus");
+    const carol = await createUser(envHub, "carol@example.com");
+    const before = captured.length;
+    await call(envHub, "POST", "/proxy/llm/openai/v1/chat/completions", { key: carol.key, body: { model: "gpt-4o-mini" } });
+    expect((captured.at(-1) as Captured).url).toBe("http://openai.fake/v1/chat/completions");
+    await call(envHub, "POST", "/proxy/llm/anthropic/v1/messages", { key: carol.key, body: { model: "claude-sonnet-4-5" } });
+    expect((captured.at(-1) as Captured).url).toBe(`${CP_URL}/v1/messages`);
+    expect(captured.length).toBe(before + 2);
+
+    // A non-http URL disables delegation instead of crashing.
+    const { hub: badHub } = makeHub({ fetch: fetchImpl, log: () => {}, env: { HELM_HUB_CLIPROXY_URL: "ftp://nope" } });
+    expect(badHub.ctx.cliProxy.url).toBeUndefined();
+  });
+
+  test("allowedProviders and monthlyTokenLimit (429) are enforced before CLIProxyAPI is contacted", async () => {
+    const { captured, fetchImpl } = fakeNetwork();
+    const { hub } = makeHub({ fetch: fetchImpl, cliProxy: { url: CP_URL, apiKey: CP_KEY } });
+    const bob = await createUser(hub, "bob@example.com", { allowedProviders: ["anthropic"], monthlyTokenLimit: 1000 });
+
+    expect((await call(hub, "POST", "/proxy/llm/openai/v1/chat/completions", { key: bob.key, body: { model: "gpt-5" } })).status).toBe(403);
+    expect(captured).toHaveLength(0);
+
+    const ok = await call(hub, "POST", "/proxy/llm/anthropic/v1/messages", { key: bob.key, body: { model: "claude-sonnet-4-5" } });
+    expect(ok.status).toBe(200);
+    expect(captured).toHaveLength(1);
+
+    const limited = await call(hub, "POST", "/proxy/llm/anthropic/v1/messages", { key: bob.key, body: { model: "claude-sonnet-4-5", stream: true } });
+    expect(limited.status).toBe(429);
+    expect(limited.json).toMatchObject({ type: "hub_quota_exceeded", used: 1500, limit: 1000 });
+    expect(captured).toHaveLength(1);
+    expect((await call(hub, "POST", "/proxy/llm/anthropic/v1/messages", { body: {} })).status).toBe(401);
+    expect(captured).toHaveLength(1);
+
+    // CLIProxyAPI down → 502 without echoing its URL or keys.
+    const { hub: downHub } = makeHub({
+      fetch: async () => {
+        throw new Error(`connect ECONNREFUSED ${CP_URL} (${CP_KEY})`);
+      },
+      cliProxy: { url: CP_URL, apiKey: CP_KEY },
+    });
+    const dave = await createUser(downHub, "dave@example.com");
+    const down = await call(downHub, "POST", "/proxy/llm/anthropic/v1/messages", { key: dave.key, body: { model: "x" } });
+    expect(down.status).toBe(502);
+    expect(down.text).not.toContain(CP_KEY);
+    expect(down.text).not.toContain("cliproxy.fake");
+  });
+
+  test("GET /api/admin/cliproxy/status: disabled, reachable + management, failures — never leaks secrets", async () => {
+    // Disabled.
+    const { hub: off } = makeHub({ upstreamKeys: { groq: "gsk" } });
+    const offStatus = await call(off, "GET", "/api/admin/cliproxy/status", { key: off.adminKey });
+    expect(offStatus.status).toBe(200);
+    expect(offStatus.json).toEqual({ enabled: false, url: null, providers: [], reachable: false, managementConfigured: false });
+    const offOverview = await call(off, "GET", "/api/admin/overview", { key: off.adminKey });
+    expect(offOverview.json.cliProxy).toEqual({ enabled: false, providers: [] });
+    expect(offOverview.json.directProviders).toEqual(["groq"]);
+
+    // Reachable, with the management API.
+    const { captured, fetchImpl } = fakeNetwork({
+      authFiles: [
+        { name: "a@example.com.json", provider: "claude", status: "ready", disabled: false },
+        { name: "b@example.com.json", provider: "codex", status: "ready" },
+        { name: "c@example.com.json", provider: "claude", status: "error", unavailable: true },
+      ],
+    });
+    const secretUrl = "http://ops:url-password@cliproxy.fake:8317";
+    const { hub } = makeHub({ fetch: fetchImpl, cliProxy: { url: secretUrl, apiKey: CP_KEY, managementKey: CP_MGMT, providers: ["anthropic", "openrouter"] } });
+    const member = await createUser(hub, "member@example.com");
+    expect((await call(hub, "GET", "/api/admin/cliproxy/status", { key: member.key })).status).toBe(403);
+    expect((await call(hub, "GET", "/api/admin/cliproxy/status")).status).toBe(401);
+
+    const st = await call(hub, "GET", "/api/admin/cliproxy/status", { key: hub.adminKey });
+    expect(st.status).toBe(200);
+    expect(st.headers.get("cache-control")).toBe("no-store");
+    expect(st.json).toEqual({
+      enabled: true,
+      url: CP_URL,
+      providers: ["anthropic", "openrouter"],
+      reachable: true,
+      managementConfigured: true,
+      managementOk: true,
+      summary: { models: 3, authFiles: 3, activeAuthFiles: 2, authProviders: { claude: 2, codex: 1 } },
+    });
+    const mgmtCall = captured.find((c) => c.url.includes("/v0/management/auth-files"));
+    expect(mgmtCall?.headers.get("x-management-key")).toBe(CP_MGMT);
+    expect(mgmtCall?.headers.get("authorization")).toBeNull();
+    const modelsCall = captured.find((c) => c.url.endsWith("/v1/models"));
+    expect(modelsCall?.headers.get("authorization")).toBe(`Bearer ${CP_KEY}`);
+    expect(modelsCall?.headers.get("x-management-key")).toBeNull();
+    const overview = await call(hub, "GET", "/api/admin/overview", { key: hub.adminKey });
+    expect(overview.json.cliProxy).toEqual({ enabled: true, providers: ["anthropic", "openrouter"] });
+
+    // Wrong client + management keys: reachable, but flagged.
+    const { hub: wrong } = makeHub({ fetch: fetchImpl, cliProxy: { url: CP_URL, apiKey: "wrong-client-key", managementKey: "wrong-mgmt-key" } });
+    const ws = await call(wrong, "GET", "/api/admin/cliproxy/status", { key: wrong.adminKey });
+    expect(ws.json).toMatchObject({ enabled: true, reachable: true, managementConfigured: true, managementOk: false, summary: { modelsStatus: 401 } });
+    expect(ws.json.error).toContain("client key rejected");
+    expect(ws.json.error).toContain("management API returned HTTP 401");
+
+    // Unreachable: the transport error mentions the URL + keys; none of it is echoed back.
+    const { hub: down } = makeHub({
+      fetch: async (req) => {
+        throw new Error(`connect ECONNREFUSED ${req.url} key=${CP_KEY} mgmt=${CP_MGMT}`);
+      },
+      cliProxy: { url: secretUrl, apiKey: CP_KEY, managementKey: CP_MGMT },
+    });
+    const ds = await call(down, "GET", "/api/admin/cliproxy/status", { key: down.adminKey });
+    expect(ds.json).toMatchObject({ enabled: true, url: CP_URL, reachable: false, managementConfigured: true, managementOk: false });
+    expect(ds.json.error).toContain("unreachable");
+    expect(ds.json.error).toContain("[redacted]");
+
+    for (const res of [st, ws, ds, overview]) {
+      for (const secret of [CP_KEY, CP_MGMT, "url-password", "ops:", "wrong-client-key", "wrong-mgmt-key"]) expect(res.text).not.toContain(secret);
+    }
+  });
+
+  test("status probe gives up after the 3s timeout even if fetch ignores the abort signal", async () => {
+    const { hub } = makeHub({ fetch: () => new Promise<Response>(() => {}), cliProxy: { url: CP_URL, apiKey: CP_KEY, managementKey: CP_MGMT } });
+    const started = Date.now();
+    const st = await call(hub, "GET", "/api/admin/cliproxy/status", { key: hub.adminKey });
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(2900);
+    expect(elapsed).toBeLessThan(4500);
+    expect(st.json).toMatchObject({ reachable: false, managementOk: false });
+    expect(st.json.error).toContain("timed out");
+  }, 10_000);
+
+  test("dashboard ships the Upstream Proxy card", async () => {
+    const { hub } = makeHub();
+    const res = await call(hub, "GET", "/dashboard");
+    expect(res.text).toContain("Upstream Proxy");
+    expect(res.text).toContain("/api/admin/cliproxy/status");
+    expect(res.text).toContain('data-act="cliproxy-refresh"');
+  });
+
+  const hasDockerCompose = (() => {
+    try {
+      return Bun.which("docker") !== null && Bun.spawnSync(["docker", "compose", "version"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+    } catch {
+      return false;
+    }
+  })();
+
+  test.skipIf(!hasDockerCompose)("deploy/hub/docker-compose.yml passes `docker compose config`", () => {
+    const repoRoot = join(import.meta.dir, "..", "..", "..", "..");
+    const r = Bun.spawnSync(["docker", "compose", "-f", join(repoRoot, "deploy/hub/docker-compose.yml"), "--env-file", join(repoRoot, "deploy/hub/.env.example"), "config", "--format", "json"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp" },
+    });
+    expect(r.stderr.toString()).not.toContain("error");
+    expect(r.exitCode).toBe(0);
+    const config = JSON.parse(r.stdout.toString()) as Json;
+    const hubSvc = config.services["helm-hub"];
+    const cpSvc = config.services.cliproxyapi;
+    expect(hubSvc.environment.HELM_HUB_CLIPROXY_URL).toBe("http://cliproxyapi:8317");
+    expect(hubSvc.environment.HELM_HUB_HOST).toBe("0.0.0.0");
+    expect(hubSvc.build.dockerfile).toBe("packages/hub/Dockerfile");
+    expect(Object.keys(hubSvc.depends_on)).toContain("cliproxyapi");
+    expect(cpSvc.image).toBe("eceasy/cli-proxy-api:latest");
+    expect(cpSvc.ports ?? []).toEqual([]);
+    expect(Object.keys(cpSvc.networks)).toEqual(["helm-net"]);
+    expect(Object.keys(hubSvc.networks)).toEqual(["helm-net"]);
+  });
+});
+
 describe("telemetry + issues + dashboard", () => {
   const run = (over: Partial<HubMacroRunReport> = {}): HubMacroRunReport => ({
     runId: `run_${Math.random().toString(36).slice(2)}`,

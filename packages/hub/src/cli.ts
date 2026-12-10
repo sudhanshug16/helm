@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { HUB_VERSION, PROXY_PROVIDERS } from "./context";
+import { displayCliProxyUrl } from "./cliproxy";
+import { delegatesToCliProxy, HUB_VERSION, PROXY_PROVIDERS } from "./context";
 import { createHubServer } from "./server";
 
 const HELP = `helm-hub ${HUB_VERSION} — Helm's self-hosted team server
@@ -14,6 +15,13 @@ Environment:
   HELM_HUB_ADMIN_KEY (otherwise generated into <data>/admin-key.txt, mode 0600)
   HELM_HUB_ORG_HOOK_TOKEN (otherwise generated into <data>/org-hook-token.txt)
   ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY SARVAM_API_KEY GROQ_API_KEY (proxy upstreams)
+
+  CLIProxyAPI upstream (optional; router-for-me/CLIProxyAPI):
+  HELM_HUB_CLIPROXY_URL             e.g. http://cliproxyapi:8317 — delegate LLM calls to CLIProxyAPI
+  HELM_HUB_CLIPROXY_KEY             a client key from CLIProxyAPI's api-keys list
+  HELM_HUB_CLIPROXY_MANAGEMENT_KEY  plaintext management key (status checks via /v0/management)
+  HELM_HUB_CLIPROXY_PROVIDERS       LLM providers to delegate (default anthropic,openai,gemini);
+                                    the rest, and all dictation, use the vendor keys above
 `;
 
 const args = process.argv.slice(2);
@@ -51,13 +59,18 @@ const hub = createHubServer({
 });
 const server = hub.listen(port, host);
 
+const cp = hub.ctx.cliProxy;
+const viaCliProxy = PROXY_PROVIDERS.filter((p) => delegatesToCliProxy(hub.ctx, "llm", p));
 const providers = PROXY_PROVIDERS.filter((p) => hub.ctx.upstreamKeys[p]);
 const lines = [
   `helm-hub ${HUB_VERSION} listening on http://${host.includes(":") ? `[${host}]` : host}:${server.port}`,
   `  public URL:  ${hub.ctx.publicUrl}`,
   `  dashboard:   ${hub.ctx.publicUrl}/dashboard`,
   `  data dir:    ${dataDir}`,
-  `  proxy:       ${providers.length ? providers.join(", ") : "no upstream provider keys configured"}`,
+  `  proxy:       ${providers.length ? `direct keys for ${providers.join(", ")}` : "no direct upstream provider keys configured"}`,
+  cp.url
+    ? `  cliproxyapi: ${displayCliProxyUrl(cp.url)} for llm/${viaCliProxy.join(", llm/") || "(no providers)"}${cp.apiKey ? "" : " (no HELM_HUB_CLIPROXY_KEY set)"}`
+    : "  cliproxyapi: disabled (set HELM_HUB_CLIPROXY_URL to delegate LLM calls)",
   hub.adminKeyPath
     ? `  admin key:   ${hub.adminKeyGenerated ? "generated and saved to" : "read from"} ${hub.adminKeyPath} (mode 0600)`
     : "  admin key:   from HELM_HUB_ADMIN_KEY",

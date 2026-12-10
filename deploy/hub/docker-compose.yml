@@ -1,0 +1,84 @@
+# Helm Hub + CLIProxyAPI.
+#
+#   cp .env.example .env                          # then fill in the secrets
+#   cp cliproxyapi.example.yaml cliproxyapi.yaml  # api-keys must match CLIPROXY_API_KEY
+#   docker compose up -d --build
+#
+# See README.md for OAuth login into CLIProxyAPI and onboarding the first user.
+
+name: helm-hub
+
+services:
+  helm-hub:
+    build:
+      context: ../..
+      dockerfile: packages/hub/Dockerfile
+    image: helm-hub:local
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${HELM_HUB_PORT:-4343}:4343"
+    environment:
+      HELM_HUB_HOST: 0.0.0.0
+      HELM_HUB_PORT: "4343"
+      HELM_HUB_DATA_DIR: /data
+      HELM_HUB_PUBLIC_URL: ${HELM_HUB_PUBLIC_URL:-http://localhost:4343}
+      # Empty → generated into /data/admin-key.txt on first boot.
+      HELM_HUB_ADMIN_KEY: ${HELM_HUB_ADMIN_KEY:-}
+      HELM_HUB_ORG_HOOK_TOKEN: ${HELM_HUB_ORG_HOOK_TOKEN:-}
+      # LLM calls for these providers go to CLIProxyAPI over the private network.
+      HELM_HUB_CLIPROXY_URL: http://cliproxyapi:8317
+      HELM_HUB_CLIPROXY_KEY: ${CLIPROXY_API_KEY:?set CLIPROXY_API_KEY in .env (must match api-keys in cliproxyapi.yaml)}
+      HELM_HUB_CLIPROXY_MANAGEMENT_KEY: ${CLIPROXY_MANAGEMENT_KEY:-}
+      HELM_HUB_CLIPROXY_PROVIDERS: ${HELM_HUB_CLIPROXY_PROVIDERS:-anthropic,openai,gemini}
+      # Direct vendor keys: dictation (Sarvam / Groq / Whisper) and any provider not delegated above.
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - helm-hub-data:/data
+    depends_on:
+      - cliproxyapi
+    networks:
+      - helm-net
+
+  cliproxyapi:
+    image: eceasy/cli-proxy-api:latest
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-UTC}
+    # Internal-only: helm-hub reaches it as http://cliproxyapi:8317 on helm-net.
+    # To use the management web UI (http://127.0.0.1:8317/management.html) from the
+    # host, publish on loopback only (and SSH-tunnel to it on a remote server):
+    # ports:
+    #   - "127.0.0.1:8317:8317"
+    # OAuth callback ports — only needed while running a login; README.md shows
+    # the one-off `docker compose run` commands that publish them temporarily:
+    #   - "127.0.0.1:54545:54545"   # Claude   (--claude-login)
+    #   - "127.0.0.1:1455:1455"     # Codex    (--codex-login)
+    #   - "127.0.0.1:8085:8085"     # Gemini   (--login)
+    #   - "127.0.0.1:51121:51121"   # Antigravity (--antigravity-login)
+    volumes:
+      # Read-write on purpose: CLIProxyAPI rewrites its config on startup (hashes a
+      # plaintext remote-management.secret-key, records a server-id) and when you
+      # change settings through the management API / web UI.
+      - type: bind
+        source: ./cliproxyapi.yaml
+        target: /CLIProxyAPI/config.yaml
+        bind:
+          create_host_path: false
+      # OAuth tokens for every logged-in account.
+      - cliproxy-auth:/root/.cli-proxy-api
+    networks:
+      - helm-net
+
+networks:
+  helm-net:
+    driver: bridge
+
+volumes:
+  helm-hub-data:
+  cliproxy-auth:
