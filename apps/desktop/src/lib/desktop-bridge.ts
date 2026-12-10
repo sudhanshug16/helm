@@ -196,7 +196,7 @@ export interface DesktopBrowserApi {
   onPrefsChanged?(listener: (prefs: BrowserPrefs) => void): () => void;
   onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
   onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
-  onOpenSection?(listener: (target: { section: "browser" | "settings-browser"; tabId?: number }) => void): () => void;
+  onOpenSection?(listener: (target: { section: "browser" | "settings-browser" | "settings-permissions"; tabId?: number }) => void): () => void;
 }
 
 export interface DesktopPermissionsApi {

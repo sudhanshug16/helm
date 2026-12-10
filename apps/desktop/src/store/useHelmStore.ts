@@ -681,6 +681,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const unsubTargetUrl = api.onTargetUrl?.(({ url }) => set({ browserTargetUrl: url }));
         const unsubOpenSection = api.onOpenSection?.((target) => {
           if (target.section === "settings-browser") get().openSettings("browser");
+          else if (target.section === "settings-permissions") get().openSettings("permissions");
           else get().openBrowser(target.tabId);
         });
         unbindNativeBrowser = () => {

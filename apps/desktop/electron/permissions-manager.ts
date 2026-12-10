@@ -4,7 +4,8 @@
  * Fixes three real-world Electron permission failure modes (including Slack Huddles):
  *  1. Persists Allow / Block decisions per origin & capability in `<userData>/permissions.json`
  *     and answers BOTH `setPermissionCheckHandler` (synchronous `navigator.permissions.query`)
- *     AND `setPermissionRequestHandler` from the same store.
+ *     AND `setPermissionRequestHandler` from the same store. "Ask" never reads as "denied" to pages,
+ *     so Huddles / Meet proceed to `getUserMedia()` and reach Helm's Allow/Block prompt.
  *  2. Checks macOS OS-level permissions (`systemPreferences.getMediaAccessStatus` / `askForMediaAccess`)
  *     BEFORE prompting for site permission so OS denials never trigger an infinite in-app dialog loop.
  *  3. Coalesces concurrent permission requests per `(origin, capabilities)` and applies a cooldown
@@ -45,7 +46,22 @@ import { PermissionsStore } from "./permissions-store";
 
 export { PermissionsStore };
 
-const DISMISS_COOLDOWN_MS = 10_000;
+/**
+ * After "Not now", silently deny repeat requests for this long. Short enough that a deliberate fresh click
+ * (e.g. re-pressing Huddle) prompts again, long enough to swallow an app's immediate automatic retry burst.
+ */
+const DISMISS_COOLDOWN_MS = 2_500;
+
+/**
+ * Capabilities whose actual grant always flows through `setPermissionRequestHandler` /
+ * `setDisplayMediaRequestHandler`, so the synchronous check handler may report them as available
+ * while the site rule is still "ask" (see `handlePermissionCheck`).
+ */
+const REQUEST_GATED_CAPABILITIES: ReadonlySet<SiteCapability> = new Set(["microphone", "camera", "screen", "location"]);
+
+export function isRequestGatedCapability(capability: SiteCapability): boolean {
+  return REQUEST_GATED_CAPABILITIES.has(capability);
+}
 
 const MAC_PRIVACY_URLS: Record<OsPermissionKey, string> = {
   microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
@@ -341,6 +357,24 @@ export class PermissionsManager {
     });
   }
 
+  /**
+   * Synchronous `setPermissionCheckHandler` answer (drives `navigator.permissions.query`,
+   * `enumerateDevices` labels, and Chromium's pre-flight status checks).
+   *
+   * Electron's check handler is boolean-only — there is no "prompt" state — so `false` surfaces to the
+   * page as `"denied"`. Apps like Slack Huddles / Google Meet read that and bail out with "enable your
+   * microphone in the address bar" WITHOUT ever calling `getUserMedia()`, so Helm's Allow/Block prompt
+   * and OS-blocked banner never got a chance to run.
+   *
+   * Request-gated capabilities (mic, camera, screen, location) therefore report `true` unless the site is
+   * explicitly blocked: the real grant still always goes through `handlePermissionRequest` /
+   * `handleDisplayMediaRequest`, which enforce the OS gate (`ensureOsAccess`), the saved rule, and the
+   * interactive prompt before any stream is handed out. OS denial is deliberately NOT short-circuited here
+   * so the request path can record `blocked_by_os` and show the "open System Settings" banner.
+   *
+   * Notifications and clipboard are answered strictly (`allow` only): parts of their Chromium paths
+   * consult this check handler alone, with no request-handler round-trip.
+   */
   handlePermissionCheck(
     contents: WebContents | null,
     permission: string,
@@ -357,15 +391,10 @@ export class PermissionsManager {
     const origin = normalizePermissionOrigin(requestingOrigin || contents?.getURL() || "");
     if (!origin) return false;
 
-    const os = this.getOsPermissions();
     for (const cap of mapped) {
-      const gate = osGateForCapability(cap);
-      if (gate && (os[gate] === "denied" || os[gate] === "restricted")) {
-        return false;
-      }
-      if (this.store.getRule(origin, cap) !== "allow") {
-        return false;
-      }
+      const rule = this.store.getRule(origin, cap);
+      if (rule === "block") return false;
+      if (rule !== "allow" && !isRequestGatedCapability(cap)) return false;
     }
     return true;
   }
@@ -441,15 +470,31 @@ export class PermissionsManager {
     capabilities: SiteCapability[],
     rawPermission: string,
   ): Promise<boolean> {
-    const owner = (contents && typeof contents.isDestroyed === "function" && !contents.isDestroyed()
-      ? BrowserWindow.fromWebContents(contents)
-      : null) ?? this.getMainWindow();
+    let owner: BrowserWindow | null | undefined;
+    try {
+      // `WebContentsView` contents (Web App tabs) may not resolve to a window — fall back to Helm's main window.
+      owner = contents && typeof contents.isDestroyed === "function" && !contents.isDestroyed()
+        ? BrowserWindow.fromWebContents(contents)
+        : null;
+    } catch {
+      owner = null;
+    }
+    owner ??= this.getMainWindow();
+    if (owner && !owner.isDestroyed()) {
+      // A sheet attached to a hidden/minimized window would be invisible and hang the request forever.
+      try {
+        if (owner.isMinimized()) owner.restore();
+        if (!owner.isVisible()) owner.show();
+      } catch {
+        /* ignore */
+      }
+    }
     const host = hostLabelOfOrigin(origin);
     const labelList = capabilities.map((c) => CAPABILITY_LABELS[c]).join(" & ");
 
     const opts: Electron.MessageBoxOptions = {
       type: "question",
-      buttons: ["Allow", "Block", "Not now"],
+      buttons: [`Allow for ${host}`, "Block", "Not now"],
       defaultId: 0,
       cancelId: 2,
       title: "Site Permission",
@@ -483,10 +528,10 @@ export class PermissionsManager {
       return false;
     }
 
-    // "Not now" — deny temporarily with a 10s cooldown so rapid retry loops (like Slack Huddles) don't spam dialogs.
+    // "Not now" — deny without saving; a brief cooldown swallows automatic retry bursts so dialogs never stack.
     this.dismissCooldown.set(promptKey, Date.now() + DISMISS_COOLDOWN_MS);
     for (const cap of capabilities) {
-      this.record(origin, cap, rawPermission, "granted", "ask", "prompted_dismiss", `Dismissed for ${host} (paused 10s)`);
+      this.record(origin, cap, rawPermission, "granted", "ask", "prompted_dismiss", `Dismissed for ${host} (not saved)`);
     }
     return false;
   }

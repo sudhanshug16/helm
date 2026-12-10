@@ -1513,6 +1513,22 @@ export class BrowserManager {
         },
       );
     }
+    // Frameless Web Apps have no address-bar permission chip — give every http(s) page a 1-click route
+    // to Settings → Permissions so a previously blocked mic/camera/screen rule is always reachable.
+    if (/^https?:\/\//i.test(tab.info.url || "")) {
+      items.push(
+        { type: "separator" },
+        {
+          label: "Site Permissions…",
+          click: () => {
+            if (!this.disposed && !this.win.isDestroyed()) {
+              this.win.webContents.send(EVENTS.browserOpenSection, { section: "settings-permissions" });
+              this.win.webContents.focus();
+            }
+          },
+        },
+      );
+    }
     // Include Chrome extension context menu items (e.g. uBlock Origin's "Block element…").
     const extItems = this.extensions.getContextMenuItems(contents, params);
     const finalMenu = Menu.buildFromTemplate(items);

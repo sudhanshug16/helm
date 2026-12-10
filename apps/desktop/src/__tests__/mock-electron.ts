@@ -16,6 +16,14 @@ const makeImg = (w: number, h: number): MockNativeImage => ({
 
 export const mockGlobalShortcuts = new Map<string, () => void>();
 
+/** Mutable stand-ins so tests can script dialog answers and macOS TCC status. */
+export const mockDialog: {
+  showMessageBox: (...args: unknown[]) => Promise<{ response: number; checkboxChecked?: boolean }>;
+} = {
+  showMessageBox: async () => ({ response: 2 }),
+};
+export const mockSystemPreferences: Record<string, unknown> = {};
+
 let installed = false;
 
 /**
@@ -26,7 +34,16 @@ export function installMockElectron(): void {
   if (installed) return;
   installed = true;
   mock.module("electron", () => ({
-    BrowserWindow: class {},
+    BrowserWindow: class {
+      static fromWebContents() { return null; }
+    },
+    Notification: class {
+      static isSupported() { return false; }
+    },
+    desktopCapturer: { getSources: async () => [] },
+    dialog: {
+      showMessageBox: (...args: unknown[]) => mockDialog.showMessageBox(...args),
+    },
     clipboard: { readText: () => "", writeText: () => {} },
     globalShortcut: {
       register: (accel: string, cb: () => void) => {
@@ -38,7 +55,7 @@ export function installMockElectron(): void {
     },
     screen: {},
     shell: {},
-    systemPreferences: {},
+    systemPreferences: mockSystemPreferences,
     nativeImage: {
       createFromBuffer: (buf: Buffer) => (buf[0] === 0x89 ? makeImg(32, 32) : makeImg(0, 0)),
       createFromBitmap: (_b: Buffer, o: { width: number; height: number }) => makeImg(o.width, o.height),
