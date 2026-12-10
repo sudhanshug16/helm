@@ -180,5 +180,161 @@ ipcRenderer.on(EVENTS.tabNotificationClick, (_event, id: unknown) => {
   ).catch(() => {});
 });
 
+// ---------------------------------------------------------------------------
+// Zero-layout-shift floating overlays (bottom-left link preview & frameless
+// top loading bar) rendered inside a closed Shadow DOM in the isolated preload
+// world. Uses CSSOM property setters + Web Animations API so strict page CSP
+// (`style-src 'none'`) never logs a violation and page layout never shifts.
+// ---------------------------------------------------------------------------
+interface TabOverlayElements {
+  host: HTMLDivElement;
+  pill: HTMLDivElement;
+  loaderTrack: HTMLDivElement;
+  loaderBar: HTMLDivElement;
+  loaderAnim?: Animation;
+}
+
+let overlayEls: TabOverlayElements | null = null;
+let pendingTargetUrl = "";
+let pendingLoading = false;
+let mountScheduled = false;
+
+function ensureTabOverlay(): TabOverlayElements | null {
+  const root = document.documentElement;
+  if (!root) {
+    if (!mountScheduled) {
+      mountScheduled = true;
+      window.addEventListener("DOMContentLoaded", () => {
+        mountScheduled = false;
+        syncTabOverlay();
+      }, { once: true });
+    }
+    return null;
+  }
+
+  if (overlayEls) {
+    if (!overlayEls.host.isConnected) root.appendChild(overlayEls.host);
+    return overlayEls;
+  }
+
+  const host = document.createElement("div");
+  host.setAttribute("data-helm-tab-overlay", "");
+  Object.assign(host.style, {
+    all: "initial",
+    position: "fixed",
+    inset: "0",
+    pointerEvents: "none",
+    zIndex: "2147483647",
+    contain: "layout style",
+  });
+
+  const shadow = host.attachShadow({ mode: "closed" });
+
+  const loaderTrack = document.createElement("div");
+  Object.assign(loaderTrack.style, {
+    position: "fixed",
+    top: "0",
+    left: "0",
+    right: "0",
+    height: "2px",
+    overflow: "hidden",
+    pointerEvents: "none",
+    backgroundColor: "rgba(56, 189, 248, 0.16)",
+    opacity: "0",
+    visibility: "hidden",
+    transition: "opacity 120ms ease",
+  });
+
+  const loaderBar = document.createElement("div");
+  Object.assign(loaderBar.style, {
+    position: "absolute",
+    top: "0",
+    bottom: "0",
+    left: "0",
+    width: "35%",
+    borderRadius: "9999px",
+    backgroundColor: "#38bdf8",
+    willChange: "transform",
+  });
+  loaderTrack.appendChild(loaderBar);
+
+  let loaderAnim: Animation | undefined;
+  if (typeof loaderBar.animate === "function") {
+    loaderAnim = loaderBar.animate(
+      [{ transform: "translateX(-100%)" }, { transform: "translateX(380%)" }],
+      { duration: 1200, iterations: Infinity, easing: "ease-in-out" },
+    );
+    loaderAnim.pause();
+  }
+
+  const pill = document.createElement("div");
+  Object.assign(pill.style, {
+    position: "fixed",
+    left: "0",
+    bottom: "0",
+    maxWidth: "min(65vw, 560px)",
+    padding: "3px 10px 3px 8px",
+    borderTopRightRadius: "6px",
+    borderTop: "1px solid rgba(255, 255, 255, 0.1)",
+    borderRight: "1px solid rgba(255, 255, 255, 0.1)",
+    backgroundColor: "rgba(19, 22, 29, 0.94)",
+    color: "#e5e7eb",
+    boxShadow: "0 2px 10px rgba(0, 0, 0, 0.35)",
+    fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace',
+    fontSize: "11px",
+    lineHeight: "1.35",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    pointerEvents: "none",
+    userSelect: "none",
+    opacity: "0",
+    visibility: "hidden",
+    transition: "opacity 100ms ease",
+  });
+
+  shadow.appendChild(loaderTrack);
+  shadow.appendChild(pill);
+  root.appendChild(host);
+
+  overlayEls = { host, pill, loaderTrack, loaderBar, loaderAnim };
+  return overlayEls;
+}
+
+function syncTabOverlay(): void {
+  if (!pendingTargetUrl && !pendingLoading && !overlayEls) return;
+  const els = ensureTabOverlay();
+  if (!els) return;
+
+  if (pendingTargetUrl) {
+    els.pill.textContent = pendingTargetUrl;
+    els.pill.style.visibility = "visible";
+    els.pill.style.opacity = "1";
+  } else {
+    els.pill.style.opacity = "0";
+    els.pill.style.visibility = "hidden";
+  }
+
+  if (pendingLoading) {
+    els.loaderTrack.style.visibility = "visible";
+    els.loaderTrack.style.opacity = "1";
+    els.loaderAnim?.play();
+  } else {
+    els.loaderTrack.style.opacity = "0";
+    els.loaderTrack.style.visibility = "hidden";
+    els.loaderAnim?.pause();
+  }
+}
+
+ipcRenderer.on(EVENTS.tabTargetUrl, (_event, url: unknown) => {
+  pendingTargetUrl = typeof url === "string" ? url : "";
+  syncTabOverlay();
+});
+
+ipcRenderer.on(EVENTS.tabLoading, (_event, loading: unknown) => {
+  pendingLoading = Boolean(loading);
+  syncTabOverlay();
+});
+
 // Inject before page scripts run so apps like Slack immediately see Notification.permission === "granted".
 void webFrame.executeJavaScript(PAGE_BRIDGE_SCRIPT).catch(() => {});

@@ -181,11 +181,11 @@ export function FindBar({ tabId }: { tabId?: number }) {
   </div>;
 }
 
-/** Slim bottom hover-link URL preview bar (in-flow so native view never paints over it). */
+/** Floating bottom-left hover-link URL preview pill (absolute overlay — zero layout shift; native tabs also paint a fixed Shadow DOM pill inside `tab-preload.ts`). */
 export function TargetUrlBar() {
   const targetUrl = useHelmStore((state) => state.browserTargetUrl);
   if (!targetUrl) return null;
-  return <div data-target-url className="flex h-[22px] shrink-0 items-center border-t border-line bg-surface px-3 font-mono text-[11px] text-fg-3">
+  return <div data-target-url className="pointer-events-none absolute bottom-0 left-0 z-20 flex max-w-[min(65%,560px)] items-center rounded-tr-md border-t border-r border-line bg-surface/95 px-2.5 py-0.5 font-mono text-[11px] text-fg-2 shadow-sm">
     <span className="truncate">{targetUrl}</span>
   </div>;
 }

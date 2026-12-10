@@ -180,7 +180,8 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     const viewHtml = renderToStaticMarkup(<BrowserView />);
     expect(viewHtml).not.toContain("data-ask-agent-edge");
     expect(viewHtml).toContain('data-loading-strip="true"');
-    expect(viewHtml).toContain("h-[3px]");
+    expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*top-0/);
+    expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
     const shellHtml = renderToStaticMarkup(<AppShell />);
     expect(shellHtml).toContain("data-ask-agent-sidebar");
     expect(shellHtml).toContain("Ask Agent");

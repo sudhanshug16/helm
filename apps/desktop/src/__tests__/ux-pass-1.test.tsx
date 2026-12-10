@@ -118,7 +118,7 @@ describe("browser chrome polish", () => {
     expect(renderToStaticMarkup(<LoadingStrip loading={false} />)).toBe("");
   });
 
-  test("Web App mode: full-width frameless viewport with no right gutter and an in-flow loading bar above the native tab", () => {
+  test("Web App mode: full-width frameless viewport with no right gutter and a zero-shift overlaid top loading bar", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp], nativeBrowser: fakeNative,
       browserTabs: [tab({ tabId: 8, url: "https://noscrubsgroup.slack.com/client", appId: "app_slack", loading: false })],
@@ -135,7 +135,8 @@ describe("browser chrome polish", () => {
     });
     const loadingHtml = renderToStaticMarkup(<BrowserView />);
     expect(loadingHtml).toContain('data-loading-strip="true"');
-    expect(loadingHtml).toContain("h-[3px]");
+    expect(loadingHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*top-0/);
+    expect(loadingHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
     expect(loadingHtml.indexOf('data-loading-strip="true"')).toBeLessThan(loadingHtml.indexOf('data-native-tab="8"'));
   });
 

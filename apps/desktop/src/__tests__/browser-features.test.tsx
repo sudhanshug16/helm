@@ -223,7 +223,21 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(html).toContain('data-browser-panel="extensions"');
     expect(html).toContain("Dashboard &amp; Filter Lists");
     expect(html).toContain("data-target-url");
+    expect(html).toMatch(/data-target-url="true"[^>]*pointer-events-none[^>]*absolute[^>]*bottom-0[^>]*left-0/);
+    expect(html).not.toMatch(/data-target-url="true"[^>]*shrink-0/);
     expect(html).toContain("https://example.com/next-page");
+  });
+
+  test("native tab preload renders zero-layout-shift fixed overlays for hover link previews and frameless loading", () => {
+    const preloadSrc = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
+    const managerSrc = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
+    expect(preloadSrc).toContain("EVENTS.tabTargetUrl");
+    expect(preloadSrc).toContain("EVENTS.tabLoading");
+    expect(preloadSrc).toContain('attachShadow({ mode: "closed" })');
+    expect(preloadSrc).toContain('position: "fixed"');
+    expect(preloadSrc).toContain('pointerEvents: "none"');
+    expect(managerSrc).toContain("EVENTS.tabTargetUrl");
+    expect(managerSrc).toContain("EVENTS.tabLoading");
   });
 
   test("Settings → Browser renders pre-installed uBlock Origin controls, unpacked extension loader, and browser prefs", () => {

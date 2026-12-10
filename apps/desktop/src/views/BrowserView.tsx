@@ -114,12 +114,12 @@ function BrowserPanelButtons() {
   </div>;
 }
 
-/** Thin indeterminate loading bar: overlaid on a header's bottom edge, or laid out in-flow above a frameless native viewport so WebContentsView never paints over it. */
-export function LoadingStrip({ loading, inline = false }: { loading?: boolean; inline?: boolean }) {
+/** Thin indeterminate loading bar overlaid along a header's bottom edge or a frameless viewport's top edge (never in-flow, zero layout shift; native frameless tabs also paint a fixed Shadow DOM bar inside `tab-preload.ts`). */
+export function LoadingStrip({ loading, edge = "bottom" }: { loading?: boolean; edge?: "top" | "bottom" }) {
   if (!loading) return null;
   return <div role="progressbar" aria-label="Loading page" data-loading-strip
-    className={cx("pointer-events-none overflow-hidden",
-      inline ? "relative h-[3px] w-full shrink-0 bg-line/60" : "absolute inset-x-0 bottom-0 z-10 h-[2px]")}>
+    className={cx("pointer-events-none absolute inset-x-0 z-20 h-[2px] overflow-hidden",
+      edge === "top" ? "top-0 bg-line/40" : "bottom-0")}>
     <div className="absolute inset-y-0 left-0 w-[35%] animate-indeterminate bg-info" />
   </div>;
 }
@@ -195,8 +195,8 @@ function Stage({ tab, empty, frameless = false, onOpenUrl }: {
     ? <><TabStatusBanner tab={tab} /><FindBar tabId={tab.tabId} /><NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /><TargetUrlBar /></>
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="relative flex min-h-0 flex-1">
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {frameless && <LoadingStrip loading={tab?.loading} inline />}
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      {frameless && <LoadingStrip loading={tab?.loading} edge="top" />}
       {view ?? empty}
     </div>
     {!frameless && onOpenUrl && <BrowserSidePanel onOpenUrl={onOpenUrl} />}

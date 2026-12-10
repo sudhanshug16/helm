@@ -103,6 +103,8 @@ export const EVENTS = {
   browserTargetUrl: "helm-browser-target-url",
   browserOpenSection: "helm-browser-open-section",
   tabNotificationClick: "helm-tab-notification-click",
+  tabTargetUrl: "helm-tab-target-url",
+  tabLoading: "helm-tab-loading",
   dictationToggle: "helm-dictation-toggle",
   dictationCancel: "helm-dictation-cancel",
   permissionsChanged: "helm-permissions-changed",

@@ -849,6 +849,11 @@ export class BrowserManager {
     }
     const next = show ? bounds.tabId : undefined;
     if (next !== this.visibleId) {
+      const prev = this.visibleId !== undefined ? this.tabs.get(this.visibleId) : undefined;
+      if (prev) this.sendTabOverlay(prev, EVENTS.tabTargetUrl, "");
+      if (!this.disposed && !this.win.isDestroyed()) {
+        this.win.webContents.send(EVENTS.browserTargetUrl, { tabId: next ?? this.visibleId ?? 0, url: "" });
+      }
       this.visibleId = next;
       if (next !== undefined) {
         this.activate(next);
@@ -1006,14 +1011,39 @@ export class BrowserManager {
     this.changed();
   }
 
+  /** Push lightweight overlay state (hover link preview, frameless loading bar) directly into the tab's isolated preload so overlays float above the page with zero layout shift. */
+  private sendTabOverlay(tab: Tab, channel: string, payload: unknown): void {
+    if (this.disposed || tab.view.webContents.isDestroyed()) return;
+    try { tab.view.webContents.send(channel, payload); } catch { /* ignore closing webContents */ }
+  }
+
   private wire(tab: Tab): void {
     const contents = tab.view.webContents;
     const refresh = () => this.refresh(tab);
+    const syncFramelessLoading = () => {
+      if (tab.info.appId) this.sendTabOverlay(tab, EVENTS.tabLoading, !contents.isDestroyed() && contents.isLoading());
+    };
     contents.on("focus", () => {
       if (this.visibleId === tab.info.tabId) this.tabHadFocus = true;
     });
-    contents.on("did-start-loading", refresh);
-    contents.on("did-stop-loading", refresh);
+    contents.on("did-start-loading", () => {
+      refresh();
+      syncFramelessLoading();
+    });
+    contents.on("did-stop-loading", () => {
+      refresh();
+      syncFramelessLoading();
+    });
+    contents.on("dom-ready", () => {
+      syncFramelessLoading();
+    });
+    contents.on("did-start-navigation", (_event, _url, _isInPlace, isMainFrame) => {
+      if (!isMainFrame) return;
+      this.sendTabOverlay(tab, EVENTS.tabTargetUrl, "");
+      if (!this.disposed && !this.win.isDestroyed() && this.visibleId === tab.info.tabId) {
+        this.win.webContents.send(EVENTS.browserTargetUrl, { tabId: tab.info.tabId, url: "" });
+      }
+    });
     contents.on("did-navigate", () => {
       delete tab.info.favIconUrl;
       refresh();
@@ -1051,8 +1081,10 @@ export class BrowserManager {
       }
     });
     contents.on("update-target-url", (_event, url) => {
+      const nextUrl = url || "";
+      this.sendTabOverlay(tab, EVENTS.tabTargetUrl, nextUrl);
       if (!this.disposed && !this.win.isDestroyed() && this.visibleId === tab.info.tabId) {
-        this.win.webContents.send(EVENTS.browserTargetUrl, { tabId: tab.info.tabId, url: url || "" });
+        this.win.webContents.send(EVENTS.browserTargetUrl, { tabId: tab.info.tabId, url: nextUrl });
       }
     });
     const syncAudio = () => {
