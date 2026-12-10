@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, Copy, Eye, EyeOff, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Cloud, Copy, Eye, EyeOff, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { isDesktop } from "../lib/desktop-bridge";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
+import { pendingHubOnboarding, setPendingHubOnboarding } from "../lib/hub";
 import { hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 import { cx, Dot, Spinner } from "./ui";
@@ -101,6 +102,55 @@ export function PairedPods() {
   }, [known, probeKnownPods]);
   return <PairedPodsList pods={pairedPodChoices(podConfig, podProbes)} origin={origin} connecting={probing} checking={checking}
     findingPod={findingPod} connect={(baseUrl) => connect(baseUrl)} findFastest={() => void probeAndSelectFastestPod()} />;
+}
+
+/**
+ * Optional teammate onboarding: Hub URL + personal API key, applied once a pod
+ * is live (key → the pod's secret store, then `hub.configure`). Held in memory only.
+ */
+export function HubOnboardingSection({ defaultOpen = false }: { defaultOpen?: boolean }) {
+  const pending = pendingHubOnboarding();
+  const [open, setOpen] = useState(defaultOpen || !!pending);
+  const [url, setUrl] = useState(pending?.url ?? "");
+  const [apiKey, setApiKey] = useState(pending?.apiKey ?? "");
+  const [reveal, setReveal] = useState(false);
+  const [error, setError] = useState("");
+  const update = (nextUrl: string, nextKey: string) => {
+    setUrl(nextUrl);
+    setApiKey(nextKey);
+    try {
+      setPendingHubOnboarding({ url: nextUrl, apiKey: nextKey });
+      setError("");
+    } catch (reason) {
+      setPendingHubOnboarding(undefined);
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  const ready = !!url.trim() && !!apiKey.trim() && !error;
+  return <section aria-label="Helm Hub" className="mt-4 border-t border-line pt-3">
+    <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)}
+      className="flex w-full items-center gap-2 rounded-md px-0.5 py-1 text-left text-xs text-fg-3 hover:text-fg-2">
+      <Cloud size={13} /><span className="flex-1">Connect Helm Hub (Team API Key)</span>
+      {ready && <span className="flex items-center gap-1 text-ok"><Check size={11} /> Ready</span>}
+      <ChevronDown size={13} className={cx("transition-transform", open && "rotate-180")} />
+    </button>
+    {open && <div className="mt-2 flex flex-col gap-2.5 animate-fade-in">
+      <label className="label">Hub URL
+        <input className="field h-8 font-mono text-sm" name="hubUrl" value={url} spellCheck={false} autoComplete="off" placeholder="https://hub.your-team.dev"
+          aria-invalid={!!error} onChange={(e) => update(e.target.value, apiKey)} />
+      </label>
+      <label className="label">Your Hub API key
+        <div className="relative">
+          <input className="field h-8 pr-9 font-mono text-sm" name="hubApiKey" type={reveal ? "text" : "password"} value={apiKey} spellCheck={false} autoComplete="off"
+            placeholder="From your Hub admin" onChange={(e) => update(url, e.target.value)} />
+          <button type="button" className="icon-btn absolute top-1/2 right-0.5 size-7 -translate-y-1/2" tabIndex={-1}
+            aria-label={reveal ? "Hide Hub API key" : "Show Hub API key"} onClick={() => setReveal((v) => !v)}>{reveal ? <EyeOff size={13} /> : <Eye size={13} />}</button>
+        </div>
+      </label>
+      {error ? <p role="alert" className="text-xs text-bad">{error}</p>
+        : <p className="text-2xs text-fg-3">Optional. Applied as soon as a pod connects: the key goes to the pod's secret store, never into settings.</p>}
+    </div>}
+  </section>;
 }
 
 /** Shown whenever no pod is connected: calm, centered, and one click from live. */
@@ -220,6 +270,7 @@ export function ConnectPodScreen() {
             {probing ? "Connecting" : "Connect"} {!probing && <ArrowRight size={14} />}
           </button>
         </form>
+        <HubOnboardingSection />
       </div>
 
       {!canStartLocal && <div className="mt-6 w-full">

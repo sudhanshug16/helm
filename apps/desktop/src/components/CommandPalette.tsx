@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Brain, Clock, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
+import { Blocks, Boxes, Brain, Clock, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
@@ -20,10 +20,10 @@ export function sectionMeta(id: Section, shortcut: number | undefined, waiting: 
 
 type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
 
-/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3; Agents and Memory have no number shortcut. */
+/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Macros ⌘4; Agents and Memory have no number shortcut. */
 const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
-  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "agents", label: "Agents", icon: Boxes },
+  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "macros", label: "Macros", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Agents", icon: Boxes },
   { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
 ];
 
@@ -31,7 +31,7 @@ const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?:
 const settingsItems: { id: SettingsTab; label: string }[] = [
   { id: "general", label: "General" }, { id: "approvals", label: "Approvals" }, { id: "permissions", label: "Permissions" },
   { id: "dictation", label: "Dictation" }, { id: "browser", label: "Browser & Extensions" }, { id: "pods", label: "Pods & Mesh" },
-  { id: "integrations", label: "Integrations" }, { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" },
+  { id: "hub", label: "Helm Hub" },   { id: "integrations", label: "Integrations" }, { id: "harnesses", label: "Harnesses & Runs" }, { id: "secrets", label: "Secrets & Data" },
   { id: "updates", label: "Updates" },
 ];
 

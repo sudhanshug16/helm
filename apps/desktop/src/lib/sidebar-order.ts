@@ -1,14 +1,15 @@
 import type { WebApp } from "@helm/protocol";
 import { sortWebApps } from "./browser";
 
-export type CoreSectionKey = "section:browser" | "section:board" | "section:inbox";
+export type CoreSectionKey = "section:browser" | "section:board" | "section:inbox" | "section:macros";
+export type CoreSectionId = "browser" | "board" | "inbox" | "macros";
 export type SidebarItemKey = CoreSectionKey | `app:${string}`;
 
-export const CORE_SECTION_KEYS: readonly CoreSectionKey[] = ["section:browser", "section:board", "section:inbox"];
+export const CORE_SECTION_KEYS: readonly CoreSectionKey[] = ["section:browser", "section:board", "section:inbox", "section:macros"];
 export const SIDEBAR_ORDER_STORAGE_KEY = "helm.sidebarOrder";
 
 export type SidebarEntry =
-  | { kind: "section"; key: CoreSectionKey; sectionId: "browser" | "board" | "inbox" }
+  | { kind: "section"; key: CoreSectionKey; sectionId: CoreSectionId }
   | { kind: "app"; key: `app:${string}`; app: WebApp };
 
 export function readSidebarOrder(): SidebarItemKey[] {
@@ -18,7 +19,7 @@ export function readSidebarOrder(): SidebarItemKey[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((item): item is SidebarItemKey =>
-      typeof item === "string" && (item === "section:browser" || item === "section:board" || item === "section:inbox" || item.startsWith("app:")));
+      typeof item === "string" && ((CORE_SECTION_KEYS as readonly string[]).includes(item) || item.startsWith("app:")));
   } catch {
     return [];
   }
@@ -33,17 +34,18 @@ export function writeSidebarOrder(order: readonly SidebarItemKey[]): void {
 }
 
 /**
- * Resolve the user's top-level sidebar items (Web Apps + Browser / Board / Inbox).
- * Default order puts Web Apps first at the top, followed by Browser, Board, Inbox.
+ * Resolve the user's top-level sidebar items (Web Apps + Browser / Board / Inbox / Macros).
+ * Default order puts Web Apps first at the top, followed by Browser, Board, Inbox, Macros.
  * Custom drag-and-drop order is preserved while cleanly inserting newly added Web Apps.
  */
 export function resolveSidebarItems(webApps: readonly WebApp[], savedOrder: readonly SidebarItemKey[]): SidebarEntry[] {
   const sortedApps = sortWebApps(webApps);
   const appByKey = new Map<SidebarItemKey, WebApp>(sortedApps.map((app) => [`app:${app.id}` as const, app]));
-  const sectionMap: Record<CoreSectionKey, "browser" | "board" | "inbox"> = {
+  const sectionMap: Record<CoreSectionKey, CoreSectionId> = {
     "section:browser": "browser",
     "section:board": "board",
     "section:inbox": "inbox",
+    "section:macros": "macros",
   };
 
   if (!savedOrder.length) {

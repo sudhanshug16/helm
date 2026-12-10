@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AppWindow, Bell, BellOff, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
+import { AppWindow, Bell, BellOff, Blocks, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
@@ -36,10 +36,11 @@ const SECTION_META = {
   browser: { label: "Browser", icon: Globe },
   board: { label: "Board", icon: LayoutGrid },
   inbox: { label: "Inbox", icon: Inbox },
+  macros: { label: "Macros", icon: Blocks },
 } as const;
 
 /**
- * Unified, drag-and-drop reorderable top sidebar navigation (Web Apps + Browser / Board / Inbox).
+ * Unified, drag-and-drop reorderable top sidebar navigation (Web Apps + Browser / Board / Inbox / Macros).
  * Defaults to Web Apps first at the top, followed by Browser, Board, Inbox — drag any row to customize
  * your order, and ⌘1…⌘9 automatically follows your exact order top-to-bottom.
  */

@@ -2,13 +2,14 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
+  ArrowDownToLine, ArrowUpFromLine, Blocks, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
   type LucideIcon,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
 import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
 import { canUpdateClient } from "../lib/desktop-updates";
+import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
@@ -31,14 +32,16 @@ const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ de
 const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SettingsView = lazy(() => import("../views/SettingsView").then((module) => ({ default: module.SettingsView })));
 const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
+const MacrosView = lazy(() => import("../views/MacrosView").then((module) => ({ default: module.MacrosView })));
 const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ default: module.ClipsView })));
 const AgentForm = lazy(() => import("./AgentForm").then((module) => ({ default: module.AgentForm })));
 
-/** Primary nav (⌘1…⌘3). Agents and Web Apps have their own sidebar sections; Memory sits beside Settings. */
+/** Primary nav (⌘1…⌘4). Agents and Web Apps have their own sidebar sections; Memory sits beside Settings. */
 export const sections = [
   { id: "browser", label: "Browser", icon: Globe },
   { id: "board", label: "Board", icon: LayoutGrid },
   { id: "inbox", label: "Inbox", icon: Inbox },
+  { id: "macros", label: "Macros", icon: Blocks },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
 const platform = desktopPlatform();
@@ -410,6 +413,17 @@ export function AppShell() {
     });
   }, [mode]);
   useEffect(() => {
+    // Hub URL + API key entered on the Connect screen: apply once the pod is live.
+    if (mode !== "live" || !pendingHubOnboarding()) return;
+    const { callSystem, notify } = useHelmStore.getState();
+    void applyPendingHubOnboarding(callSystem).then((status) => {
+      if (!status) return;
+      notify(status.connected
+        ? `Connected to Helm Hub${status.identity ? ` as ${status.identity.name}` : ""}`
+        : `Helm Hub saved${status.error ? ` · ${status.error}` : ""}. Check Settings → Helm Hub.`);
+    }, (error) => notify(`Helm Hub setup failed: ${errorText(error)}. Finish it in Settings → Helm Hub.`));
+  }, [mode, session]);
+  useEffect(() => {
     // Show Helm's Inbox attention count on Helm's single OS Dock badge.
     getDesktopBridge()?.setAppBadge?.(mode === "live" ? count : 0);
   }, [mode, count]);
@@ -490,6 +504,7 @@ export function AppShell() {
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
         {section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
           : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
+          : section === "macros" ? <MacrosView />
           : section === "clips" ? <ClipsView /> : section === "memory" ? <MemoryView /> : <SettingsView />}
       </Suspense>
     </main>

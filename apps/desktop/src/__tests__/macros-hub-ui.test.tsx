@@ -1,0 +1,449 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  HubConfigSchema, MacroManifestSchema, MacroSourceSchema, type HubStatus, type IssueReport, type MacroRunRecord, type MacroSummary, type MacroUiRenderResult,
+  type MacroUiSpec,
+} from "@helm/protocol";
+import { ConfirmActionModal, MacroUiRenderer, TelemetryStrip } from "../components/MacroUiRenderer";
+import { buildSandboxDocument, createSandboxBridge, MacroSandboxFrame, SANDBOX_CSP } from "../components/MacroSandboxFrame";
+import { IssueFiledNotice, IssueReportModal } from "../components/IssueReportModal";
+import { hubMacrosApi, type CallSystemFn, type HubMacrosApi } from "../lib/helm-client";
+import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
+import {
+  attachmentCandidates, buildIssueInput, dispatchUiAction, filterMacros, lintMacroCode, MACRO_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
+  runIssueContext, sortRows, telemetrySummary,
+} from "../lib/macros";
+import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { hubPatch, HubSettings } from "../views/HubSettings";
+import { MacrosView, runMacroNow } from "../views/MacrosView";
+import { SETTINGS_TABS } from "../views/SettingsView";
+import { resolveSidebarItems } from "../lib/sidebar-order";
+import { sections } from "../components/AppShell";
+
+const serverState = useHelmStore.getInitialState();
+const initial: HelmState = { ...serverState };
+afterEach(() => {
+  Object.assign(serverState, initial);
+  useHelmStore.setState(initial, true);
+  setPendingHubOnboarding(undefined);
+});
+
+/** Records every system call and answers with `reply`. */
+function fakeCallSystem(reply: (method: string, input: unknown) => unknown) {
+  const calls: { method: string; input: unknown }[] = [];
+  const callSystem = (async (method: string, input: unknown) => {
+    calls.push({ method, input });
+    return reply(method, input);
+  }) as unknown as CallSystemFn;
+  return { calls, callSystem };
+}
+
+const telemetry = {
+  mcpCalls: 14, callsByTool: { "backend/list_records": 1, "backend/get_owner": 12, "slack/post_message": 1 }, sqlCount: 37, rowsReturned: 250,
+  nPlusOneWarnings: [{ serverId: "backend", tool: "get_owner", count: 12, source: "client_loop" as const, message: "get_owner called 12× in one run" }],
+};
+
+const spec: MacroUiSpec = {
+  title: "Scrubbers",
+  blocks: [
+    { type: "header", title: "Scrubbers", subtitle: "Live admin", badges: [{ label: "Admin", tone: "accent" }],
+      actions: [{ id: "sync", label: "Sync all", action: "sync" }] },
+    { type: "metrics", items: [{ label: "Active scrubbers", value: 1284, delta: "+12 today", tone: "ok" }, { label: "Flagged", value: 7, tone: "warn" }] },
+    { type: "filters", fields: [
+      { name: "q", label: "Search", type: "text", placeholder: "Name or email" },
+      { name: "status", label: "Status", type: "select", options: [{ label: "Active", value: "active" }, { label: "Deactivated", value: "deactivated" }] },
+      { name: "since", label: "Since", type: "date" },
+      { name: "minScore", label: "Min score", type: "number" },
+      { name: "flagged", label: "Flagged only", type: "boolean" },
+    ] },
+    { type: "table", title: "Results", rowIdKey: "id", detailAction: "open",
+      columns: [{ key: "id", label: "ID", kind: "mono" }, { key: "name", label: "Name" }, { key: "status", label: "Status", kind: "badge" }, { key: "score", label: "Score", kind: "number" }],
+      rows: [{ id: "scr_1", name: "Bea", status: "active", score: 9 }, { id: "scr_2", name: "Ana", status: "deactivated", score: 12 }],
+      pagination: { page: 1, pageSize: 2, total: 9 },
+      rowActions: [{ id: "deactivate", label: "Deactivate", action: "deactivate", tone: "danger",
+        confirm: { title: "Deactivate scrubber?", message: "They lose access immediately.", confirmLabel: "Deactivate now" } }] },
+    { type: "chart", title: "Signups", chartType: "bar", xKey: "day", yKey: "count", valueSuffix: "", data: [{ day: "Mon", count: 3 }, { day: "Tue", count: 8 }, { day: "Wed", count: 5 }] },
+    { type: "chart", title: "Latency", chartType: "line", xKey: "t", yKey: "ms", valueSuffix: "ms", data: [{ t: "1", ms: 120 }, { t: "2", ms: 90 }] },
+    { type: "detail", title: "Scrubber scr_1", fields: [{ label: "Email", value: "bea@example.com", mono: true }, { label: "Verified", value: true }] },
+    { type: "form", title: "Invite", action: "invite", fields: [{ name: "email", label: "Email", type: "text", required: true }, { name: "note", label: "Note", type: "textarea" }],
+      confirm: { title: "Send invite?", message: "An email goes out now." } },
+    { type: "markdown", content: "**Heads up:** data refreshes hourly." },
+    { type: "alert", tone: "warn", title: "Backlog", message: "7 scrubbers awaiting review" },
+  ],
+};
+
+const noop = () => {};
+/** The `<input …>` tag with a given name (attribute order is React's business). */
+const inputTag = (html: string, name: string) => html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? "";
+
+describe("MacroUiRenderer", () => {
+  test("renders header, metrics, filters, table + pagination, chart, detail, form, markdown, alert, and the telemetry strip", () => {
+    const html = renderToStaticMarkup(<MacroUiRenderer spec={spec} telemetry={telemetry} durationMs={812} runId="run_1" macroId="scrubbers" macroName="Scrubbers"
+      onAction={noop} onParamsChange={noop} />);
+    // header + badges + actions
+    expect(html).toContain("Scrubbers");
+    expect(html).toContain("Admin");
+    expect(html).toContain("Sync all");
+    // metrics
+    expect(html).toContain("Active scrubbers");
+    expect(html).toMatch(/1,284|1 284|1\.284/);
+    expect(html).toContain("+12 today");
+    // filters: every typed input + Apply / Reset
+    expect(html).toContain('role="search"');
+    expect(html).toContain('name="q"');
+    expect(html).toMatch(/<select[^>]*name="status"/);
+    expect(html).toMatch(/type="date"[^>]*name="since"|name="since"[^>]*type="date"/);
+    expect(html).toMatch(/type="number"[^>]*name="minScore"|name="minScore"[^>]*type="number"/);
+    expect(html).toContain("Flagged only");
+    expect(html).toContain("Apply");
+    expect(html).toContain("Reset");
+    // table: columns, badge + mono cells, row action, clickable rows, pagination (zero-based page 1 → "Page 2 of 5")
+    expect(html).toContain("Results");
+    expect(html).toContain('data-row-id="scr_1"');
+    expect(html).toContain("pill-bad");
+    expect(html).toContain("font-mono");
+    expect(html).toContain("Deactivate");
+    expect(html).toContain("cursor-pointer");
+    expect(html).toContain("3–4 of 9");
+    expect(html).toContain("Page 2 of 5");
+    expect(html).toContain('aria-label="Previous page"');
+    expect(html).toContain('aria-label="Next page"');
+    // charts: dependency-free SVG with axis labels
+    expect(html).toContain("<svg");
+    expect(html).toContain("<rect");
+    expect(html).toContain("Signups");
+    expect(html).toContain(">Tue<");
+    expect(html).toContain("var(--c-info)");
+    expect(html).toContain("Latency");
+    // detail / form / markdown / alert
+    expect(html).toContain("bea@example.com");
+    expect(html).toContain("Yes");
+    expect(html).toContain("Invite");
+    expect(html).toMatch(/<textarea[^>]*name="note"/);
+    expect(html).toContain("<strong>Heads up:</strong>");
+    expect(html).toContain("7 scrubbers awaiting review");
+    // telemetry footer + N+1
+    expect(html).toContain("14 MCP calls · 37 SQL queries · 250 rows · 812ms");
+    expect(html).toContain("1 N+1 warning");
+    expect(html).toContain("backend/get_owner");
+    expect(html).toContain("Flag Issue");
+  });
+
+  test("destructive row actions go through a confirm dialog before running", () => {
+    const table = spec.blocks.find((block) => block.type === "table")!;
+    if (table.type !== "table") throw new Error("table");
+    const def = table.rowActions![0]!;
+    const row = table.rows[0]!;
+    const confirmed: unknown[] = [];
+    const ran: unknown[] = [];
+    const outcome = dispatchUiAction({ def, payload: rowActionPayload(def, row, table.rowIdKey) }, {
+      confirm: (pending) => confirmed.push(pending), run: (action, payload) => ran.push({ action, payload }),
+    });
+    expect(outcome).toBe("confirm");
+    expect(ran).toEqual([]);
+    expect(confirmed).toEqual([{ def, payload: { rowId: "scr_1", row } }]);
+
+    const modal = renderToStaticMarkup(<ConfirmActionModal pending={{ def, payload: { rowId: "scr_1" } }} onConfirm={noop} onCancel={noop} />);
+    expect(modal).toContain("Deactivate scrubber?");
+    expect(modal).toContain("They lose access immediately.");
+    expect(modal).toContain("Deactivate now");
+    expect(modal).toContain("btn-danger");
+
+    // Actions without a confirm run immediately.
+    expect(dispatchUiAction({ def: { label: "Sync", action: "sync" } }, { confirm: () => confirmed.push("x"), run: (action) => ran.push(action) })).toBe("run");
+    expect(ran).toEqual(["sync"]);
+  });
+
+  test("table helpers sort client-side and page safely", () => {
+    const rows = [{ n: "b", v: 10 }, { n: "a", v: 2 }, { n: "c", v: null }, { n: "d", v: 33 }];
+    expect(sortRows(rows, "v", "asc").map((row) => row.n)).toEqual(["a", "b", "d", "c"]);
+    expect(sortRows(rows, "v", "desc").map((row) => row.n)).toEqual(["d", "b", "a", "c"]);
+    expect(sortRows(rows, "n", "desc").map((row) => row.n)).toEqual(["d", "c", "b", "a"]);
+    expect(pageInfo({ page: 0, pageSize: 25, total: 0 })).toMatchObject({ from: 0, to: 0, pages: 1, hasPrev: false, hasNext: false });
+    expect(pageInfo({ page: 3, pageSize: 25, total: 80 })).toMatchObject({ page: 3, from: 76, to: 80, pages: 4, hasNext: false });
+  });
+
+  test("N+1 strip turns red for hot loops and Flag Issue is prefilled with macro / run / MCP context", () => {
+    const hot = { ...telemetry, nPlusOneWarnings: [{ ...telemetry.nPlusOneWarnings[0]!, count: 80 }] };
+    const html = renderToStaticMarkup(<TelemetryStrip telemetry={hot} durationMs={1500} onFlagIssue={noop} />);
+    expect(html).toContain("bg-bad-soft");
+    expect(html).toContain("80×");
+    expect(html).toContain("1.50s");
+    expect(renderToStaticMarkup(<TelemetryStrip telemetry={{ ...telemetry, nPlusOneWarnings: [] }} />)).not.toContain("N+1");
+
+    const draft = nPlusOneIssueDraft({ warnings: hot.nPlusOneWarnings, macroId: "scrubbers", macroName: "Scrubbers", runId: "run_1" });
+    expect(draft).toMatchObject({ kind: "backend_n_plus_one", severity: "high", macroId: "scrubbers", runId: "run_1", mcpServerId: "backend", mcpTool: "get_owner" });
+    expect(draft.title).toBe("N+1 in backend/get_owner (Scrubbers)");
+    expect(telemetrySummary(telemetry)).toBe("14 MCP calls · 37 SQL queries · 250 rows");
+  });
+});
+
+describe("MacroSandboxFrame", () => {
+  test("renders a strict allow-scripts sandbox without same-origin, top navigation, or popups", () => {
+    const api = hubMacrosApi(fakeCallSystem(() => ({})).callSystem);
+    const html = renderToStaticMarkup(<MacroSandboxFrame macroId="custom" html="<p>Hi</p>" api={api} nonce="abc123" />);
+    expect(html).toContain('sandbox="allow-scripts"');
+    expect(html).not.toContain("allow-same-origin");
+    expect(html).not.toContain("allow-top-navigation");
+    expect(html).not.toContain("allow-popups");
+    expect(html).toContain('src="./macro-sandbox.html"');
+    expect(html).toMatch(/referrerpolicy="no-referrer"/i);
+  });
+
+  test("the sandbox document carries the strict CSP, nonce bridge, and escaped initial data", () => {
+    expect(SANDBOX_CSP.startsWith("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:;")).toBe(true);
+    const doc = buildSandboxDocument({ html: "<div id=app></div>", nonce: "n0nce", initialData: { evil: "</script><script>alert(1)</script>" } });
+    expect(doc).toContain(`http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}"`);
+    expect(doc).toContain('var NONCE = "n0nce"');
+    expect(doc).toContain("window.parent.postMessage(message, \"*\")");
+    expect(doc).toContain("callAction");
+    expect(doc).toContain("refresh");
+    expect(doc).toContain("toast");
+    expect(doc).toContain("flagIssue");
+    expect(doc).not.toContain("</script><script>alert(1)");
+    expect(doc).toContain("\\u003c/script\\u003e");
+    expect(doc.indexOf("helmMacro")).toBeLessThan(doc.indexOf("<div id=app>"));
+    // The static shell (loaded in place of srcdoc so the app's own CSP is not inherited) has the same strict policy.
+    const shell = readFileSync(join(import.meta.dir, "..", "..", "public", "macro-sandbox.html"), "utf8");
+    expect(shell).toContain("default-src 'none'; script-src 'unsafe-inline'");
+    expect(shell).toContain("event.source !== window.parent");
+  });
+
+  test("bridge checks source + nonce, routes callAction / refresh to the pod, and replies with the nonce", async () => {
+    const posted: unknown[] = [];
+    const frame = { postMessage: (message: unknown) => posted.push(message) };
+    const calls: { method: string; input: unknown }[] = [];
+    const result = (initialData: unknown): MacroUiRenderResult => ({ runId: "run_2", mode: "sandbox", html: "<p/>", initialData, telemetry: { ...telemetry, nPlusOneWarnings: [] }, durationMs: 20 });
+    const api = {
+      macrosRunUiAction: async (input: unknown) => { calls.push({ method: "macros.runUiAction", input }); return result({ archived: true }); },
+      macrosRenderUi: async (input: unknown) => { calls.push({ method: "macros.renderUi", input }); return result({ items: [] }); },
+    } as unknown as HubMacrosApi;
+    const toasts: unknown[] = [];
+    const flags: unknown[] = [];
+    const results: unknown[] = [];
+    const handle = createSandboxBridge({
+      nonce: "good", macroId: "custom", api, getFrame: () => frame, getParams: () => ({ q: "x" }),
+      onToast: (message, tone) => toasts.push({ message, tone }), onFlagIssue: (draft) => flags.push(draft), onResult: (value) => results.push(value),
+    });
+
+    // Another window (or a nested frame) can't drive the bridge.
+    expect(await handle({ source: {}, data: { __helmMacro: true, nonce: "good", id: 1, type: "callAction", action: "archive" } })).toBe("ignored");
+    // Wrong nonce from the right frame is rejected without touching the pod.
+    expect(await handle({ source: frame, data: { __helmMacro: true, nonce: "bad", id: 1, type: "callAction", action: "archive" } })).toBe("rejected");
+    expect(calls).toEqual([]);
+
+    expect(await handle({ source: frame, data: { __helmMacro: true, nonce: "good", id: 7, type: "callAction", action: "archive", payload: { id: "r1" } } })).toBe("handled");
+    expect(calls[0]).toEqual({ method: "macros.runUiAction", input: { id: "custom", action: "archive", payload: { id: "r1" }, params: { q: "x" } } });
+    expect(posted[0]).toMatchObject({ __helmMacroReply: true, nonce: "good", id: 7, ok: true, result: { data: { archived: true } } });
+    expect(JSON.stringify(posted[0])).not.toContain("<p/>");
+
+    expect(await handle({ source: frame, data: { __helmMacro: true, nonce: "good", id: 8, type: "refresh", params: { page: 2 } } })).toBe("handled");
+    expect(calls[1]).toEqual({ method: "macros.renderUi", input: { id: "custom", params: { page: 2 } } });
+    expect(results).toHaveLength(2);
+
+    expect(await handle({ source: frame, data: { __helmMacro: true, nonce: "good", id: 9, type: "toast", message: "Archived", tone: "ok" } })).toBe("handled");
+    expect(toasts).toEqual([{ message: "Archived", tone: "ok" }]);
+    expect(await handle({ source: frame, data: { __helmMacro: true, nonce: "good", id: 10, type: "flagIssue", draft: { title: "Broken", kind: "macro_bug", evil: () => 1 } } })).toBe("handled");
+    expect(flags).toEqual([{ title: "Broken", kind: "macro_bug", macroId: "custom" }]);
+
+    expect(await handle({ source: frame, data: { __helmMacro: true, nonce: "good", id: 11, type: "eval" } })).toBe("rejected");
+    expect(posted.at(-1)).toMatchObject({ id: 11, ok: false, nonce: "good" });
+  });
+});
+
+const identity = {
+  userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const, webhookToken: "wh_tok", webhookBaseUrl: "https://hub.team.dev/hooks/wh_tok",
+  gitUserRepoUrl: "https://hub.team.dev/git/sam.git", gitOrgRepoUrl: "https://hub.team.dev/git/org.git", allowedProviders: ["anthropic", "openai"], monthlyTokenLimit: 5_000_000,
+};
+const hubStatus: HubStatus = {
+  configured: true, connected: true, url: "https://hub.team.dev", identity, lastSyncAt: "2026-12-10T10:00:00.000Z", lastEventPollAt: "2026-12-10T10:01:00.000Z",
+  queuedEventsProcessed: 42, error: null, config: HubConfigSchema.parse({ url: "https://hub.team.dev", enabled: true, proxyLlm: true }),
+};
+const issue: IssueReport = {
+  id: "iss_1", kind: "backend_n_plus_one", severity: "high", title: "N+1 in backend/get_owner", description: "", attachments: [], status: "open",
+  syncedToHub: false, createdAt: "2026-12-10T10:00:00.000Z", updatedAt: "2026-12-10T10:00:00.000Z", macroId: "scrubbers",
+};
+
+describe("HubSettings", () => {
+  test("Settings rail has a Helm Hub tab", () => {
+    expect(SETTINGS_TABS.find((tab) => tab.id === "hub")).toMatchObject({ label: "Helm Hub" });
+  });
+
+  test("renders the universal webhook URL, proxy toggles, throttling, and issues", () => {
+    const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [issue] }} />);
+    expect(html).toContain("Connected");
+    expect(html).toContain("Universal Webhook URL");
+    expect(html).toContain("https://hub.team.dev/hooks/wh_tok");
+    expect(html).toContain("Copy webhook URL");
+    expect(html).toContain("/noscrubs/scrubber.deactivated");
+    expect(html).toContain("Proxy LLM requests through Hub");
+    expect(html).toContain("Proxy Dictation requests through Hub");
+    expect(inputTag(html, "proxyLlm")).toContain("checked");
+    expect(inputTag(html, "proxyDictation")).not.toContain("checked");
+    expect(html).toContain("anthropic");
+    expect(html).toContain("5,000,000");
+    expect(html).toContain('name="maxEventsPerBatch"');
+    expect(html).toContain("Sync Now");
+    expect(html).toContain("Open Hub Dashboard");
+    expect(html).toContain("Test Connection");
+    expect(html).toContain('type="password"');
+    expect(html).toContain("Sam");
+    expect(html).toContain("N+1 in backend/get_owner");
+    expect(html).toContain("Queued");
+    expect(html).toContain("Report Issue");
+    // The saved key is never echoed back into the form.
+    expect(inputTag(html, "hubApiKey")).toContain('value=""');
+    expect(inputTag(html, "hubApiKey")).toContain('type="password"');
+  });
+
+  test("saves the API key to the secret store and passes only its reference to hub.configure", async () => {
+    const { calls, callSystem } = fakeCallSystem((method) => method === "secrets.set" ? { ref: "secret:hub_api_key" } : hubStatus);
+    await saveHubSettings(callSystem, hubPatch({ url: "hub.team.dev/", apiKey: "", enabled: true, proxyLlm: true, proxyDictation: false,
+      maxEventsPerBatch: "5", maxEventsPerMinute: "20", syncIntervalSec: "15" }), "  hub_live_SECRET  ");
+    expect(calls[0]).toEqual({ method: "secrets.set", input: { name: HUB_API_KEY_SECRET, value: "hub_live_SECRET" } });
+    expect(calls[1]).toEqual({ method: "hub.configure", input: { config: {
+      url: "https://hub.team.dev", enabled: true, proxyLlm: true, proxyDictation: false, maxEventsPerBatch: 5, maxEventsPerMinute: 20, syncIntervalSec: 15,
+      apiKeyRef: "secret:hub_api_key",
+    } } });
+    expect(JSON.stringify(calls[1])).not.toContain("hub_live_SECRET");
+
+    // Without a new key only hub.configure runs.
+    const second = fakeCallSystem(() => hubStatus);
+    await saveHubSettings(second.callSystem, { enabled: false });
+    expect(second.calls.map((call) => call.method)).toEqual(["hub.configure"]);
+    expect(() => hubPatch({ url: "https://hub.team.dev", apiKey: "", enabled: true, proxyLlm: false, proxyDictation: false, maxEventsPerBatch: "0", maxEventsPerMinute: "1", syncIntervalSec: "1" }))
+      .toThrow("Max events per batch");
+    expect(() => normalizeHubUrl("ftp://x")).toThrow();
+  });
+
+  test("Connect-screen onboarding is held in memory and applied once a pod is live", async () => {
+    setPendingHubOnboarding({ url: "hub.team.dev", apiKey: "k_123" });
+    expect(pendingHubOnboarding()).toEqual({ url: "https://hub.team.dev", apiKey: "k_123" });
+    const { calls, callSystem } = fakeCallSystem((method) => method === "secrets.set" ? { ref: "secret:hub_api_key" } : hubStatus);
+    expect(await applyPendingHubOnboarding(callSystem)).toEqual(hubStatus);
+    expect(calls.map((call) => call.method)).toEqual(["secrets.set", "hub.configure"]);
+    expect(calls[1]!.input).toEqual({ config: { url: "https://hub.team.dev", enabled: true, apiKeyRef: "secret:hub_api_key" } });
+    expect(pendingHubOnboarding()).toBeUndefined();
+    expect(await applyPendingHubOnboarding(callSystem)).toBeUndefined();
+    const { ConnectPodScreen } = await import("../components/ConnectPodScreen");
+    expect(renderToStaticMarkup(<ConnectPodScreen />)).toContain("Connect Helm Hub (Team API Key)");
+  });
+});
+
+const summary = (input: Parameters<typeof MacroManifestSchema.parse>[0], extra: Partial<MacroSummary> = {}): MacroSummary => ({
+  manifest: MacroManifestSchema.parse(input), lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0, ...extra,
+});
+const uiMacro = summary({ id: "scrubbers", name: "Scrubber Admin", kind: "ui", description: "ActiveAdmin replacement" }, { lastRunStatus: "ok", recentNPlusOneCount: 3 });
+const headless = summary({ id: "deactivation-alert", name: "Deactivation Alert", kind: "headless", scope: "shared",
+  triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*", dedupe: "once_globally" }, { kind: "cron", expression: "0 9 * * 1-5" }], requiredMcps: ["backend", "slack"] });
+const run: MacroRunRecord = {
+  runId: "run_9", macroId: "deactivation-alert", macroName: "Deactivation Alert", triggerKind: "webhook", status: "ok",
+  startedAt: "2026-12-10T10:00:00.000Z", finishedAt: "2026-12-10T10:00:01.000Z", durationMs: 1000,
+  logs: [{ ts: "2026-12-10T10:00:00.100Z", level: "info", message: "Received noscrubs.scrubber.deactivated" }, { ts: "2026-12-10T10:00:00.900Z", level: "warn", message: "slow get_owner" }],
+  telemetry, error: null,
+};
+
+describe("MacrosView", () => {
+  test("lists UI apps and automations with scope, status, and N+1 badges", () => {
+    const html = renderToStaticMarkup(<MacrosView initial={{ macros: [uiMacro, headless], selectedId: "deactivation-alert", runs: [run],
+      detail: { source: MacroSourceSchema.parse({ manifest: headless.manifest, code: "export default {}" }), summary: headless } }} />);
+    expect(html).toContain("Macros");
+    expect(html).toContain("UI Apps");
+    expect(html).toContain("Automations");
+    expect(html).toContain("Scrubber Admin");
+    expect(html).toContain("Deactivation Alert");
+    expect(html).toContain("Personal");
+    expect(html).toContain("Shared");
+    expect(html).toContain("N+1 · 3");
+    expect(html).toContain("New Macro");
+    expect(html).toContain('aria-label="Search macros"');
+    // Headless overview: triggers, dedupe, MCPs, budget, test-run panel. Shared → no publish / delete.
+    expect(html).toContain("Run Now");
+    expect(html).toContain("Overview &amp; Triggers");
+    expect(html).toContain("noscrubs.scrubber.*");
+    expect(html).toContain("Once globally");
+    expect(html).toContain("0 9 * * 1-5");
+    expect(html).toContain("slack");
+    expect(html).toContain("Max calls per tool");
+    expect(html).toContain("Test Run with Payload");
+    expect(html).not.toContain("Publish to Shared");
+    expect(html).not.toContain('aria-label="Delete macro"');
+    expect(filterMacros([uiMacro, headless], "ui", "").map((item) => item.manifest.id)).toEqual(["scrubbers"]);
+    expect(filterMacros([uiMacro, headless], "all", "deactiv").map((item) => item.manifest.id)).toEqual(["deactivation-alert"]);
+  });
+
+  test("UI macros render their live app with Refresh and Publish to Shared", () => {
+    const render: MacroUiRenderResult = { runId: "run_r", mode: "structured", spec, telemetry, durationMs: 400 };
+    const html = renderToStaticMarkup(<MacrosView initial={{ macros: [uiMacro, headless], selectedId: "scrubbers", render,
+      detail: { source: MacroSourceSchema.parse({ manifest: uiMacro.manifest, code: "export default {}" }), summary: uiMacro } }} />);
+    expect(html).toContain("Refresh");
+    expect(html).toContain("Publish to Shared");
+    expect(html).toContain('aria-label="Delete macro"');
+    expect(html).toContain("Active scrubbers");
+    expect(html).toContain("14 MCP calls");
+  });
+
+  test("Run Now calls macros.run for automations and macros.renderUi for UI apps", async () => {
+    const { calls, callSystem } = fakeCallSystem((method) => method === "macros.run" ? { run } : { runId: "r", mode: "structured", spec, telemetry, durationMs: 1 });
+    const api = hubMacrosApi(callSystem);
+    expect((await runMacroNow(api, headless)).kind).toBe("run");
+    expect((await runMacroNow(api, uiMacro, { page: 1 })).kind).toBe("render");
+    expect(calls).toEqual([
+      { method: "macros.run", input: { id: "deactivation-alert" } },
+      { method: "macros.renderUi", input: { id: "scrubbers", params: { page: 1 } } },
+    ]);
+  });
+
+  test("Flag Issue opens the report modal with user-selectable run log / telemetry attachments", () => {
+    const context = runIssueContext(run);
+    expect(context.draft).toMatchObject({ kind: "backend_n_plus_one", macroId: "deactivation-alert", runId: "run_9", mcpServerId: "backend", mcpTool: "get_owner" });
+    const html = renderToStaticMarkup(<MacrosView initial={{ macros: [uiMacro, headless], selectedId: "deactivation-alert", tab: "runs", runs: [run], flag: context,
+      detail: { source: MacroSourceSchema.parse({ manifest: headless.manifest, code: "export default {}" }), summary: headless } }} />);
+    expect(html).toContain("Runs &amp; N+1");
+    expect(html).toContain("Flag an issue");
+    expect(html).toContain("Attach run telemetry JSON");
+    expect(html).toContain("Attach run logs");
+    expect(inputTag(html, "attach-logs")).toContain("checked");
+    expect(inputTag(html, "attach-telemetry")).toContain("checked");
+    expect(html).toContain("Preview &amp; edit");
+    expect(html).toContain("Backend N+1 queries");
+
+    // Only what the user leaves checked (and edits) is sent.
+    const candidates = attachmentCandidates(context);
+    expect(candidates.map((item) => item.key)).toEqual(["telemetry", "logs"]);
+    const input = buildIssueInput({ ...context.draft, kind: "backend_n_plus_one", severity: "high", title: "N+1" }, candidates, { logs: true, telemetry: false }, { logs: "redacted" });
+    expect(input.attachments).toEqual([{ name: "run-logs.txt", contentType: "text/plain", content: "redacted" }]);
+    expect(input).toMatchObject({ macroId: "deactivation-alert", runId: "run_9", mcpServerId: "backend", mcpTool: "get_owner" });
+    expect(buildIssueInput({ kind: "helm_bug", severity: "low", title: " Hi " }, candidates, {}).attachments).toEqual([]);
+  });
+
+  test("issue modal shows whether a report synced to Hub or was queued locally", () => {
+    expect(renderToStaticMarkup(<IssueFiledNotice issue={{ ...issue, syncedToHub: true }} />)).toContain("Synced to Helm Hub");
+    expect(renderToStaticMarkup(<IssueFiledNotice issue={issue} />)).toContain("Queued locally");
+    const html = renderToStaticMarkup(<IssueReportModal onClose={noop} context={{ draft: { kind: "slow_tool" } }} />);
+    expect(html).not.toContain("Attach run logs");
+    expect(html).toMatch(/<option value="slow_tool" selected/);
+  });
+
+  test("lint flags MCP calls inside loops and unbalanced brackets; templates parse", () => {
+    const n1 = lintMacroCode(`export default defineMacro({\n  async run(ctx) {\n    for (const id of ids) {\n      await ctx.mcp.call("backend", "get", { id });\n    }\n  },\n});\n`);
+    expect(n1).toEqual([expect.objectContaining({ severity: "warn", line: 4, message: expect.stringContaining("N+1") })]);
+    expect(lintMacroCode("export default { run() { return [1, 2; } }")[0]).toMatchObject({ severity: "error" });
+    expect(lintMacroCode("const s = '}'; // {\nexport default {}")).toEqual([]);
+    for (const template of MACRO_TEMPLATES) {
+      const source = template.build("my-macro", "My macro");
+      expect(MacroSourceSchema.safeParse(source).success).toBe(true);
+      expect(lintMacroCode(source.code, source.manifest.kind).filter((item) => item.severity === "error")).toEqual([]);
+    }
+    expect(MACRO_TEMPLATES.map((item) => item.name)).toEqual([
+      "Structured UI App (ActiveAdmin Replacement)", "Webhook Event Alert Macro", "Scheduled Report Macro", "Custom Sandboxed HTML/React UI",
+    ]);
+  });
+
+  test("Macros sits in the workspace nav (sidebar order + ⌘ shortcuts)", () => {
+    expect(sections.map((item) => item.id)).toContain("macros");
+    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:inbox", "section:macros"]);
+  });
+});

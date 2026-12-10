@@ -243,12 +243,12 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(preload).toContain("ServiceWorkerRegistration.prototype.showNotification");
   });
 
-  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox, then Agents, and respect custom drag order", () => {
+  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox/Macros, then Agents, and respect custom drag order", () => {
     renderState({
       mode: "live",
       sidebarOrder: [],
-      webApps: [adminApp, slackApp], // order 1, order 0 → default: Slack (⌘1), Admin (⌘2), Browser (⌘3), Board (⌘4), Inbox (⌘5)
-      roles: [builder, orchestrator], // default orchestrator (⌘6), builder (⌘7)
+      webApps: [adminApp, slackApp], // order 1, order 0 → default: Slack (⌘1), Admin (⌘2), Browser (⌘3), Board (⌘4), Inbox (⌘5), Macros (⌘6)
+      roles: [builder, orchestrator], // default orchestrator (⌘7), builder (⌘8)
       defaultRoleId: orchestrator.id,
       threads: [],
     });
@@ -265,15 +265,17 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(run("5")).toBe(true);
     expect(useHelmStore.getState().section).toBe("inbox");
     expect(run("6")).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
+    expect(useHelmStore.getState().section).toBe("macros");
     expect(run("7")).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
+    expect(run("8")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: builder.id });
-    expect(run("8")).toBe(false);
+    expect(run("9")).toBe(false);
 
-    // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox)
+    // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox → Macros)
     const keys = resolveSidebarItems([adminApp, slackApp], []).map((item) => item.key);
     const reordered = reorderSidebarKeys(keys, "section:board", "app:app_admin");
-    expect(reordered).toEqual(["app:app_slack", "section:board", "app:app_admin", "section:browser", "section:inbox"]);
+    expect(reordered).toEqual(["app:app_slack", "section:board", "app:app_admin", "section:browser", "section:inbox", "section:macros"]);
     renderState({ sidebarOrder: reordered });
     expect(run("2")).toBe(true);
     expect(useHelmStore.getState().section).toBe("board");

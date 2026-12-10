@@ -86,6 +86,42 @@ export function removePodBookmark(origin: string): PodBookmark[] {
   return next;
 }
 
+/** Anything that can reach daemon system methods (`HelmClient.callSystem` or the store's live-client wrapper). */
+export type CallSystemFn = <M extends DaemonSystemMethod>(
+  method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
+) => Promise<DaemonSystemOutput<M>>;
+
+type Params<M extends DaemonSystemMethod> = DaemonSystemInput<M>;
+
+/**
+ * Typed helpers for Helm Hub, issue reports, and Deterministic Macros (`hub.*`, `issues.*`, `macros.*`).
+ * Views build one from the store's `callSystem`; `HelmClient` exposes the same helpers directly.
+ */
+export function hubMacrosApi(callSystem: CallSystemFn) {
+  return {
+    hubStatus: (signal?: AbortSignal) => callSystem("hub.status", {}, signal),
+    hubConfigure: (patch: Params<"hub.configure">["config"], signal?: AbortSignal) => callSystem("hub.configure", { config: patch }, signal),
+    hubTest: (input: Params<"hub.test"> = {}, signal?: AbortSignal) => callSystem("hub.test", input, signal),
+    hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
+    issuesList: (params: Params<"issues.list"> = {}, signal?: AbortSignal) => callSystem("issues.list", params, signal),
+    issuesCreate: (input: Params<"issues.create">, signal?: AbortSignal) => callSystem("issues.create", input, signal),
+    issuesUpdateStatus: (id: string, status: Params<"issues.updateStatus">["status"], signal?: AbortSignal) =>
+      callSystem("issues.updateStatus", { id, status }, signal),
+    macrosList: (params: Params<"macros.list"> = {}, signal?: AbortSignal) => callSystem("macros.list", params, signal),
+    macrosGet: (id: string, signal?: AbortSignal) => callSystem("macros.get", { id }, signal),
+    macrosSave: (input: Params<"macros.save">, signal?: AbortSignal) => callSystem("macros.save", input, signal),
+    macrosDelete: (id: string, signal?: AbortSignal) => callSystem("macros.delete", { id }, signal),
+    macrosToggle: (id: string, enabled: boolean, signal?: AbortSignal) => callSystem("macros.toggle", { id, enabled }, signal),
+    macrosRun: (input: Params<"macros.run">, signal?: AbortSignal) => callSystem("macros.run", input, signal),
+    macrosRenderUi: (input: Params<"macros.renderUi">, signal?: AbortSignal) => callSystem("macros.renderUi", input, signal),
+    macrosRunUiAction: (input: Params<"macros.runUiAction">, signal?: AbortSignal) => callSystem("macros.runUiAction", input, signal),
+    macrosRuns: (params: Params<"macros.runs"> = {}, signal?: AbortSignal) => callSystem("macros.runs", params, signal),
+    macrosPublish: (id: string, message?: string, signal?: AbortSignal) =>
+      callSystem("macros.publish", { id, ...(message ? { message } : {}) }, signal),
+  };
+}
+export type HubMacrosApi = ReturnType<typeof hubMacrosApi>;
+
 export class HelmRpcError extends Error {
   constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
     super(message);
@@ -132,6 +168,29 @@ export class HelmClient implements HelmTransport {
     return this.call("agents.delete", { id });
   }
 
+  private hubApi?: HubMacrosApi;
+  private get hubMacros(): HubMacrosApi {
+    return this.hubApi ??= hubMacrosApi((method, params, signal) => this.callSystem(method, params, signal));
+  }
+
+  hubStatus(...args: Parameters<HubMacrosApi["hubStatus"]>) { return this.hubMacros.hubStatus(...args); }
+  hubConfigure(...args: Parameters<HubMacrosApi["hubConfigure"]>) { return this.hubMacros.hubConfigure(...args); }
+  hubTest(...args: Parameters<HubMacrosApi["hubTest"]>) { return this.hubMacros.hubTest(...args); }
+  hubSyncNow(...args: Parameters<HubMacrosApi["hubSyncNow"]>) { return this.hubMacros.hubSyncNow(...args); }
+  issuesList(...args: Parameters<HubMacrosApi["issuesList"]>) { return this.hubMacros.issuesList(...args); }
+  issuesCreate(...args: Parameters<HubMacrosApi["issuesCreate"]>) { return this.hubMacros.issuesCreate(...args); }
+  issuesUpdateStatus(...args: Parameters<HubMacrosApi["issuesUpdateStatus"]>) { return this.hubMacros.issuesUpdateStatus(...args); }
+  macrosList(...args: Parameters<HubMacrosApi["macrosList"]>) { return this.hubMacros.macrosList(...args); }
+  macrosGet(...args: Parameters<HubMacrosApi["macrosGet"]>) { return this.hubMacros.macrosGet(...args); }
+  macrosSave(...args: Parameters<HubMacrosApi["macrosSave"]>) { return this.hubMacros.macrosSave(...args); }
+  macrosDelete(...args: Parameters<HubMacrosApi["macrosDelete"]>) { return this.hubMacros.macrosDelete(...args); }
+  macrosToggle(...args: Parameters<HubMacrosApi["macrosToggle"]>) { return this.hubMacros.macrosToggle(...args); }
+  macrosRun(...args: Parameters<HubMacrosApi["macrosRun"]>) { return this.hubMacros.macrosRun(...args); }
+  macrosRenderUi(...args: Parameters<HubMacrosApi["macrosRenderUi"]>) { return this.hubMacros.macrosRenderUi(...args); }
+  macrosRunUiAction(...args: Parameters<HubMacrosApi["macrosRunUiAction"]>) { return this.hubMacros.macrosRunUiAction(...args); }
+  macrosRuns(...args: Parameters<HubMacrosApi["macrosRuns"]>) { return this.hubMacros.macrosRuns(...args); }
+  macrosPublish(...args: Parameters<HubMacrosApi["macrosPublish"]>) { return this.hubMacros.macrosPublish(...args); }
+
   async callSystem<M extends DaemonSystemMethod>(
     method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
   ): Promise<DaemonSystemOutput<M>> {
@@ -139,6 +198,8 @@ export class HelmClient implements HelmTransport {
     const timeoutMs = method === "importer.helm_v1" || method === "importer.muse_bundle" || method === "learner.run" ? 120_000
       : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
       : method === "acp.models" ? 30_000
+      : method === "macros.run" || method === "macros.renderUi" || method === "macros.runUiAction" || method === "macros.publish" ? 90_000
+      : method === "hub.test" || method === "hub.syncNow" ? 30_000
       : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }

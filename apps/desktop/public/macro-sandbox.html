@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  Helm macro sandbox shell. Loaded in <iframe sandbox="allow-scripts"> (opaque origin).
+  It accepts exactly one document from its parent and replaces itself with it; the
+  document carries the same strict CSP plus the nonce-stamped window.helmMacro bridge.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'; base-uri 'none';">
+<meta name="referrer" content="no-referrer">
+</head>
+<body>
+<script>
+(function () {
+  "use strict";
+  var done = false;
+  window.addEventListener("message", function (event) {
+    if (done || event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || data.__helmMacroHost !== "render" || typeof data.doc !== "string") return;
+    done = true;
+    document.open();
+    document.write(data.doc);
+    document.close();
+  });
+  window.parent.postMessage({ __helmMacroShell: "ready" }, "*");
+})();
+</script>
+</body>
+</html>

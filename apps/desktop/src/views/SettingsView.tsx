@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  Activity, ArrowUpRight, Bot, Check, Chrome, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, Play, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, Play, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -14,6 +14,7 @@ import { ApprovalSettings } from "./ApprovalSettings";
 import { BrowserSettings } from "./BrowserSettings";
 import { DictationSettings } from "./DictationSettings";
 import { PermissionsSettings } from "./PermissionsSettings";
+import { HubSettings } from "./HubSettings";
 import { GeneralSettings } from "./SettingsGeneral";
 import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
@@ -433,6 +434,7 @@ export const SETTINGS_TABS = [
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
   { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
+  { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, universal webhooks, LLM / dictation proxy, macro sync, and issue reports." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Local ACP harnesses, run registry, and token spend." },
   { id: "secrets", label: "Secrets & Data", icon: KeyRound, description: "Write-only pod secrets and history imports." },
@@ -448,6 +450,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "dictation": return <DictationSettings />;
     case "browser": return <BrowserSettings />;
     case "pods": return <><LocalEnginePanel /><PodsPanel /><BrowserControlPanel /></>;
+    case "hub": return <HubSettings />;
     case "integrations": return <IntegrationsSettings />;
     case "harnesses": return <><HarnessesPanel /><RunsOverview /><CliPanel /></>;
     case "secrets": return <><SecretsPanel /><ImportersPanel /></>;
