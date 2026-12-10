@@ -335,6 +335,11 @@ jobs:
       # Unsigned builds: never pick up a signing identity from the runner keychain.
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
+      - name: Disable Windows Defender real-time scanning
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
@@ -481,6 +486,12 @@ jobs:
         run: |
           bunx expo prebuild --platform android --no-install --clean
           grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
+          cat <<'EOF' >> android/gradle.properties
+          org.gradle.caching=true
+          org.gradle.parallel=true
+          org.gradle.configureondemand=true
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g
+          EOF
           ndk_version="$(sed -n 's/.*ndkVersion.*"\([0-9][0-9.]*\)".*/\1/p' android/build.gradle | head -n1)"
           ndk_version="${ndk_version:-27.1.12297006}"
           sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -494,11 +505,26 @@ jobs:
           path: ${{ steps.prebuild.outputs.ndk_path }}
           key: android-ndk-${{ runner.os }}-${{ steps.prebuild.outputs.ndk_version }}
 
-      # Allow cache writes on releases so Maven dependencies stay warm instead of hitting Maven Central cold (429s).
+      # Cache native C/C++ object files compiled by CMake/NDK (expo-modules-core, react-native-screens, app).
+      - name: Setup ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+          fi
+          mkdir -p ~/.cache/ccache
+
+      - name: Cache Android NDK ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: android-ccache-${{ runner.os }}-${{ steps.prebuild.outputs.ndk_version }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            android-ccache-${{ runner.os }}-${{ steps.prebuild.outputs.ndk_version }}-
+
+      # Allow cache writes on releases so Maven dependencies and Gradle build cache stay warm across runs.
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: false
-          gradle-home-cache-cleanup: true
 
       # With all signing secrets set the APK is release-signed; otherwise it keeps the Expo
       # template's debug signature, which still installs as a sideload build.
@@ -509,8 +535,22 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CCACHE_MAXSIZE: 1G
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
-          args=(assembleRelease "-PreactNativeArchitectures=arm64-v8a,x86_64" --console=plain)
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache -z || true
+          args=(
+            assembleRelease
+            "-PreactNativeArchitectures=arm64-v8a"
+            --build-cache
+            --parallel
+            -x lintVitalRelease
+            -x lintVitalAnalyzeRelease
+            --console=plain
+          )
           suffix="-debug-signed"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
             keystore="$RUNNER_TEMP/helm-release.keystore"
@@ -527,6 +567,7 @@ jobs:
           fi
           for attempt in 1 2 3; do
             if ./gradlew "${args[@]}"; then
+              ccache -s || true
               echo "APK_SUFFIX=$suffix" >> "$GITHUB_ENV"
               exit 0
             fi

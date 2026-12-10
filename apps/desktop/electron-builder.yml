@@ -58,6 +58,8 @@ appImage:
   artifactName: Helm_${version}_amd64.${ext}
 deb:
   artifactName: Helm_${version}_amd64.${ext}
+  # gz compresses in ~5s vs ~85s for xz and is supported by every dpkg/apt version.
+  compression: gz
 
 win:
   icon: assets/icons/icon.ico

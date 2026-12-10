@@ -81,7 +81,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Workspace scripts cover every package and app, including Desktop renderer + Electron main/preload.
+      # Workspace scripts cover every package and app (mobile Expo export runs in `android-check` when mobile/protocol changes).
       - name: Typecheck
         run: bun run typecheck
 
@@ -89,7 +89,7 @@ jobs:
         run: bun run test
 
       - name: Build
-        run: bun run build
+        run: bun run --filter '!@helm/mobile' build
 
   android-check:
     name: Android flavors (play, sideload)
@@ -124,6 +124,9 @@ jobs:
       - name: Check Expo Android config per flavor
         run: bun run --cwd apps/mobile check:android
 
+      - name: Build Expo bundle
+        run: bun run --cwd apps/mobile build
+
       - name: Prebuild Android project (sideload)
         working-directory: apps/mobile
         env:
@@ -132,11 +135,15 @@ jobs:
         run: |
           bunx expo prebuild --platform android --no-install --clean
           grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
+          cat <<'EOF' >> android/gradle.properties
+          org.gradle.caching=true
+          org.gradle.parallel=true
+          org.gradle.configureondemand=true
+          EOF
 
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/master' }}
-          gradle-home-cache-cleanup: true
 
       # Compiles the native module's Kotlin sources (incl. sideload-only resources) against the
       # generated app, without packaging an APK. Retries transient Maven Central 429s.
@@ -144,7 +151,7 @@ jobs:
         working-directory: apps/mobile/android
         run: |
           for attempt in 1 2 3; do
-            if ./gradlew :helm-android-control:compileReleaseKotlin -PreactNativeArchitectures=arm64-v8a --console=plain; then
+            if ./gradlew :helm-android-control:compileReleaseKotlin -PreactNativeArchitectures=arm64-v8a --build-cache --parallel --console=plain; then
               exit 0
             fi
             echo "::warning::Gradle compile attempt $attempt failed"
