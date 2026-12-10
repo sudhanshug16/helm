@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, Check, Cloud, Copy, Eye, EyeOff, Flag, GitBranch, KeyRound, Plus, PlugZap, RefreshCw, Route, Webhook,
+  ArrowUpRight, Check, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, GitBranch, KeyRound, LayoutTemplate, Plus, PlugZap, RefreshCw, Route,
+  TriangleAlert, WandSparkles, Webhook,
 } from "lucide-react";
-import type { HubConfigPatch, HubIdentity, HubStatus, IssueReport, IssueStatus } from "@helm/protocol";
+import type {
+  DaemonSystemOutput, HubConfigPatch, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, IssueReport, IssueStatus,
+} from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { cx, EmptyState, openExternal, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "../components/ui";
@@ -117,8 +120,182 @@ export function IssuesList({ issues, onStatus }: { issues: IssueReport[]; onStat
   </ul>;
 }
 
+export type HubTemplateState = DaemonSystemOutput<"hub.template.get">;
+
+const plural = (n: number, one: string, many: string) => `+${formatInt(n)} ${n === 1 ? one : many}`;
+
+/** One-line summary of a template apply (`+3 web apps · +12 dictation words · +2 agents`). */
+export function templateApplySummary(result: HubTemplateApplyResult): string {
+  const parts: [number, string, string][] = [
+    [result.addedWebApps, "web app", "web apps"],
+    [result.addedAgents, "agent", "agents"],
+    [result.addedRoutingRules, "routing rule", "routing rules"],
+    [result.addedMcpServers, "MCP server", "MCP servers"],
+    [result.addedMemoryItems, "memory item", "memory items"],
+    [result.addedDictionaryWords, "dictation word", "dictation words"],
+    [result.addedSnippets, "snippet", "snippets"],
+  ];
+  return parts.filter(([n]) => n > 0).map(([n, one, many]) => plural(n, one, many)).join(" · ") || "Everything is already in place";
+}
+
+/** Headline counts shown for a template. */
+export function templateCounts(template: HubMasterTemplate): { label: string; value: number }[] {
+  return [
+    { label: "Web apps", value: template.webApps.length },
+    { label: "Agents", value: template.agents.length },
+    { label: "MCP servers", value: template.mcpServers.length },
+    { label: "Memory items", value: template.memory.facts.length + template.memory.workingBlocks.length },
+    { label: "Dictation words", value: template.dictation.dictionaryWords.length },
+  ];
+}
+
+const checklistKindLabel: Record<string, string> = {
+  web_app: "Web app", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", macro: "Macro", error: "Error",
+};
+
+function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret }: {
+  item: HubTemplateChecklistItem; draft: string; saving: boolean; onDraft: (value: string) => void; onSaveSecret: () => void;
+}) {
+  const isError = item.kind === "error";
+  const needsSecret = item.kind === "secret" && !item.done && !!item.refId;
+  return <li className="flex items-start gap-3 border-b border-line px-4 py-2.5 last:border-0" data-done={item.done ? "true" : "false"}>
+    <span className={cx("mt-0.5 grid size-4 shrink-0 place-items-center rounded-full", item.done ? "bg-ok text-primary-ink" : isError ? "text-bad" : "text-fg-3")}
+      aria-label={item.done ? "Done" : isError ? "Failed" : "Pending"}>
+      {item.done ? <Check size={10} strokeWidth={3} /> : isError ? <TriangleAlert size={13} /> : <Circle size={13} />}
+    </span>
+    <div className="flex min-w-0 flex-1 flex-col gap-1">
+      <p className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
+        <span className={cx("font-medium", item.done ? "text-fg-2" : "text-fg")}>{item.title}</span>
+        <Pill tone={isError ? "bad" : item.done ? "ok" : "quiet"}>{checklistKindLabel[item.kind] ?? item.kind}</Pill>
+      </p>
+      {item.description && <p className="text-xs text-fg-3">{item.description}</p>}
+      {item.detail && (item.kind === "harness" && !item.done
+        ? <code className="w-fit max-w-full truncate rounded border border-line bg-field px-1.5 py-0.5 font-mono text-2xs text-fg-2 selectable" title={item.detail}>{item.detail}</code>
+        : <p className={cx("text-2xs", isError ? "text-bad" : "text-fg-3")}>{item.detail}</p>)}
+      {needsSecret && <form className="mt-0.5 flex max-w-md items-center gap-2" onSubmit={(e) => { e.preventDefault(); onSaveSecret(); }}>
+        <input className="field h-7 flex-1 font-mono text-xs" type="password" name={`templateSecret-${item.refId}`} autoComplete="off" spellCheck={false}
+          aria-label={`Value for secret:${item.refId}`} placeholder={`secret:${item.refId}`} value={draft} onChange={(e) => onDraft(e.target.value)} />
+        <button type="submit" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={saving || !draft.trim()}>
+          {saving ? <Spinner size={11} /> : <KeyRound size={11} />} Save secret</button>
+      </form>}
+    </div>
+  </li>;
+}
+
+/** Settings → Helm Hub → the org's Master Template with a live onboarding checklist and Apply / Sync. */
+export function HubTemplatePanel({ api, initial, initialApply, connected = true }: {
+  api: HubMacrosApi; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
+}) {
+  const notify = useHelmStore((state) => state.notify);
+  const [state, setState] = useState<HubTemplateState | undefined>(initial);
+  const [lastApply, setLastApply] = useState<HubTemplateApplyResult | undefined>(initialApply);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [savingKey, setSavingKey] = useState<string>();
+  const [error, setError] = useState("");
+  const applying = useAction();
+  const previewing = useAction();
+  const refreshing = useAction();
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    const next = await api.hubTemplateGet(signal);
+    if (signal?.aborted) return;
+    setState(next);
+    setError("");
+  }, [api]);
+
+  const preloaded = !!initial;
+  useEffect(() => {
+    if (preloaded || !connected) return;
+    const controller = new AbortController();
+    void load(controller.signal).catch((reason) => { if (!controller.signal.aborted) setError(errorText(reason)); });
+    return () => controller.abort();
+  }, [connected, load, preloaded]);
+
+  async function apply(dryRun: boolean) {
+    const { result } = await api.hubTemplateApply(dryRun);
+    setLastApply(result);
+    setState((prev) => prev && { ...prev, checklist: result.checklist, appliedVersion: result.dryRun ? prev.appliedVersion : result.appliedVersion });
+    notify(dryRun ? `Template preview · ${templateApplySummary(result)}` : `Template v${result.appliedVersion} applied · ${templateApplySummary(result)}`);
+  }
+
+  async function saveSecret(key: string) {
+    const value = drafts[key]?.trim();
+    if (!value) return;
+    setSavingKey(key);
+    try {
+      await api.secretsSet(key, value);
+      setDrafts((prev) => ({ ...prev, [key]: "" }));
+      notify(`Saved secret:${key} · stored write-only in this pod's secret store`);
+      await load();
+    } catch (reason) {
+      notify(errorText(reason));
+    } finally {
+      setSavingKey(undefined);
+    }
+  }
+
+  const template = state?.template ?? null;
+  const checklist = state?.checklist ?? [];
+  const done = checklist.filter((item) => item.done).length;
+  const outdated = !!template && state?.appliedVersion !== template.version;
+
+  return <Panel title="Org Master Template & Onboarding Checklist" icon={LayoutTemplate} actions={<>
+    <button type="button" className="btn h-7 px-2.5 text-xs" aria-label="Refresh template" disabled={refreshing.busy || !connected}
+      onClick={() => void refreshing.run(() => load().catch((reason) => setError(errorText(reason))))}>
+      {refreshing.busy ? <Spinner size={12} /> : <RefreshCw size={12} />}</button>
+    {template && <button type="button" className="btn h-7 px-2.5 text-xs" disabled={previewing.busy || applying.busy} onClick={() => void previewing.run(() => apply(true))}>
+      {previewing.busy ? <Spinner size={12} /> : <Eye size={12} />} Preview</button>}
+    {template && <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={applying.busy || previewing.busy} onClick={() => void applying.run(() => apply(false))}>
+      {applying.busy ? <Spinner size={12} className="text-primary-ink" /> : <WandSparkles size={12} />} Apply / Sync Template</button>}
+  </>}>
+    {error || state?.error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error || state?.error}</p>
+      : !state ? <div className="grid h-20 place-items-center"><Spinner /></div>
+      : !template ? <EmptyState compact icon={LayoutTemplate} title="No Master Template yet">
+          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles web apps, agents, MCP servers, shared memory and dictation words for every teammate.
+        </EmptyState>
+      : <div className="flex flex-col">
+          <div className="flex flex-col gap-3 p-4">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-fg">{template.name}</span>
+              <Pill tone="info">v{template.version}</Pill>
+              {state.appliedVersion
+                ? <Pill tone={outdated ? "warn" : "ok"}>{outdated ? `Applied v${state.appliedVersion} · update available` : "Applied"}</Pill>
+                : <Pill tone="warn">Not applied yet</Pill>}
+              {template.updatedAt && <span className="ml-auto text-2xs text-fg-3 tnum">Updated {formatDate(template.updatedAt)}</span>}
+            </div>
+            {template.description && <p className="text-sm text-fg-2">{template.description}</p>}
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              {templateCounts(template).map((count) => <Stat key={count.label} label={count.label}>{formatInt(count.value)}</Stat>)}
+            </div>
+            {lastApply && <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-fg-2">
+              <Pill tone={lastApply.dryRun ? "info" : "ok"}>{lastApply.dryRun ? "Preview" : `Applied v${lastApply.appliedVersion}`}</Pill>
+              <span>{lastApply.dryRun ? "Would add " : ""}{templateApplySummary(lastApply)}</span>
+              {lastApply.skippedExisting > 0 && <span className="text-fg-3">· {formatInt(lastApply.skippedExisting)} already present or customized</span>}
+            </p>}
+            <p className="text-2xs text-fg-3">Applying only adds what is missing. Anything you renamed, edited or removed stays the way you left it.</p>
+          </div>
+          <div className="flex items-center gap-2 border-t border-line px-4 py-2 text-xs text-fg-2">
+            <ClipboardCheck size={13} className="text-fg-3" />
+            <span className="font-medium text-fg">Onboarding Checklist</span>
+            <span className="ml-auto tnum">{formatInt(done)} of {formatInt(checklist.length)} done</span>
+          </div>
+          {checklist.length
+            ? <ul className="flex flex-col border-t border-line">
+                {checklist.map((item) => <ChecklistRow key={item.id} item={item} draft={item.refId ? drafts[item.refId] ?? "" : ""}
+                  saving={!!item.refId && savingKey === item.refId}
+                  onDraft={(value) => item.refId && setDrafts((prev) => ({ ...prev, [item.refId as string]: value }))}
+                  onSaveSecret={() => item.refId && void saveSecret(item.refId)} />)}
+              </ul>
+            : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing to set up — this template has no onboarding steps.</p>}
+        </div>}
+  </Panel>;
+}
+
 /** Settings → Helm Hub: connection, webhook URL, proxying, sync throttling, and issue reports. */
-export function HubSettings({ initial, api: apiOverride }: { initial?: { status?: HubStatus; issues?: IssueReport[] }; api?: HubMacrosApi }) {
+export function HubSettings({ initial, api: apiOverride }: {
+  initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult };
+  api?: HubMacrosApi;
+}) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
   const api = useMemo(() => apiOverride ?? hubMacrosApi(callSystem), [apiOverride, callSystem]);
   const [status, setStatus] = useState<HubStatus | undefined>(initial?.status);
@@ -243,6 +420,9 @@ export function HubSettings({ initial, api: apiOverride }: { initial?: { status?
         {status?.identity && !test && <p className="flex items-center gap-2 text-xs text-fg-3">Signed in as <IdentityLine identity={status.identity} /></p>}
       </div>
     </Panel>
+
+    {(status?.connected || initial?.template) && <HubTemplatePanel api={api} connected={!!status?.connected}
+      {...(initial?.template ? { initial: initial.template } : {})} {...(initial?.templateApply ? { initialApply: initial.templateApply } : {})} />}
 
     <Panel title="Universal Webhook URL" icon={Webhook}>
       <div className="flex flex-col gap-2.5 p-4">

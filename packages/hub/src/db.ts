@@ -140,6 +140,16 @@ CREATE INDEX hub_usage_user_time ON hub_usage_logs(user_id, created_at);
 CREATE INDEX hub_usage_time ON hub_usage_logs(created_at);
 `,
   },
+  {
+    version: 2,
+    sql: `
+CREATE TABLE hub_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -390,6 +400,34 @@ export class HubStore {
 
   close(): void {
     this.raw.close();
+  }
+
+  // -- settings ------------------------------------------------------------
+
+  /** Read a JSON hub setting (`hub_settings`), or `undefined` when unset / unparseable. */
+  getSetting<T = unknown>(key: string): { value: T; updatedAt: string } | undefined {
+    const row = this.raw.query("SELECT value_json, updated_at FROM hub_settings WHERE key = ?").get(key) as
+      | { value_json: string; updated_at: string }
+      | null;
+    if (!row) return undefined;
+    try {
+      return { value: JSON.parse(row.value_json) as T, updatedAt: row.updated_at };
+    } catch {
+      return undefined;
+    }
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.raw
+      .query(
+        `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ($key, $value, $now)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run({ key, value: JSON.stringify(value), now: nowIso() });
+  }
+
+  deleteSetting(key: string): boolean {
+    return this.raw.query("DELETE FROM hub_settings WHERE key = ?").run(key).changes > 0;
   }
 
   // -- users ---------------------------------------------------------------

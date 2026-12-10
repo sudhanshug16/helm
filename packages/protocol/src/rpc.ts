@@ -12,7 +12,10 @@ import { ClipId, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clip
 import {
   HubConfigPatchSchema,
   HubIdentitySchema,
+  HubMasterTemplateSchema,
   HubStatusSchema,
+  HubTemplateApplyResultSchema,
+  HubTemplateChecklistItemSchema,
   IssueKindSchema,
   IssueReportInputSchema,
   IssueReportSchema,
@@ -515,6 +518,21 @@ export const DaemonSystemMethods = {
     Empty,
     z.object({ status: HubStatusSchema, eventsProcessed: z.number().int().nonnegative() }),
     "Immediately sync identity and macros with Helm Hub and poll queued events.",
+  ),
+  "hub.template.get": method(
+    Empty,
+    z.object({
+      template: HubMasterTemplateSchema.nullable(),
+      appliedVersion: z.string().nullable(),
+      checklist: z.array(HubTemplateChecklistItemSchema),
+      error: z.string().nullable().optional(),
+    }),
+    "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",
+  ),
+  "hub.template.apply": method(
+    z.object({ dryRun: z.boolean().optional() }).default({}),
+    z.object({ result: HubTemplateApplyResultSchema }),
+    "Apply (or preview with dryRun) the Hub Master Template: adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
   ),
   "issues.list": method(
     z.object({

@@ -233,3 +233,194 @@ export const HubUsageSummaryRowSchema = z.object({
   estimatedCostUsd: z.number().nonnegative(),
 });
 export type HubUsageSummaryRow = z.infer<typeof HubUsageSummaryRowSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Master Template — an org-wide, company-agnostic onboarding & starter bundle */
+/* -------------------------------------------------------------------------- */
+
+/** Local (non-replicated) setting recording which template items this pod already applied. */
+export const HUB_TEMPLATE_APPLIED_KEY = "local.hub.templateApplied";
+
+const TemplateItemId = z.string().trim().min(1).max(120);
+
+/** A sidebar Web App every teammate should have (Slack, admin console, docs, …). */
+export const HubTemplateWebAppSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(60),
+  url: z.url(),
+  iconUrl: z.string().trim().min(1).max(300).optional(),
+  showInTray: z.boolean().optional(),
+  silentNotifications: z.boolean().optional(),
+});
+export type HubTemplateWebApp = z.infer<typeof HubTemplateWebAppSchema>;
+
+/** A starter agent, created by `slug` only when the pod has no agent with that slug. */
+export const HubTemplateAgentSchema = z.object({
+  slug: z.string().trim().regex(/^[a-z][a-z0-9-]{1,31}$/, "slug must be lowercase letters, digits and dashes (2-32 chars)"),
+  name: z.string().trim().min(1).max(80),
+  description: z.string().max(500).optional(),
+  systemPrompt: z.string().trim().min(1),
+  /** Model provider (`anthropic`, `openai`, …); omitted = the pod's default agent model. */
+  provider: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  allowedMcpServers: z.array(z.string().trim().min(1)).optional(),
+  /** Make this the pod's default agent when it is created and the pod still uses the stock Main agent. */
+  setAsDefault: z.boolean().optional(),
+});
+export type HubTemplateAgent = z.infer<typeof HubTemplateAgentSchema>;
+
+/** An event routing rule whose target is resolved from an agent slug on each pod. */
+export const HubTemplateRoutingRuleSchema = z.object({
+  id: TemplateItemId,
+  name: z.string().trim().min(1).max(120),
+  /** A routing source (`slack`, `github`, `webhook`, … or `all`). */
+  source: z.string().trim().min(1),
+  /** Glob over `"<channelOrRepo>:<summary>"`, e.g. `#support:**`. */
+  pattern: z.string().trim().min(1),
+  targetAgentSlug: z.string().trim().min(1),
+  priority: z.number().int().optional(),
+  enabled: z.boolean().optional(),
+});
+export type HubTemplateRoutingRule = z.infer<typeof HubTemplateRoutingRuleSchema>;
+
+/**
+ * A credential an MCP server needs. Each teammate stores their own value under `key` in the pod's
+ * secret store; the server config only ever holds the reference (`secret:<key>`, or
+ * `${prefix}${secret:<key>}` when a prefix such as `Bearer ` is given).
+ */
+export const HubTemplateMcpSecretSchema = z.object({
+  key: z.string().trim().regex(/^[\w./-]+$/, "secret keys may contain letters, digits, _ . / -").max(120),
+  label: z.string().trim().min(1).max(120),
+  hint: z.string().max(500).optional(),
+  target: z.enum(["header", "env"]),
+  /** Header or environment variable name, e.g. `Authorization` or `GITHUB_TOKEN`. */
+  name: z.string().trim().min(1).max(120),
+  prefix: z.string().max(40).optional(),
+});
+export type HubTemplateMcpSecret = z.infer<typeof HubTemplateMcpSecretSchema>;
+
+export const HubTemplateMcpServerSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/, "MCP server ids are lowercase letters, digits, _ and - (max 48)"),
+  name: z.string().trim().min(1).max(120),
+  transport: z.enum(["http", "stdio"]),
+  url: z.url().optional(),
+  command: z.string().trim().min(1).optional(),
+  args: z.array(z.string()).optional(),
+  requiredSecrets: z.array(HubTemplateMcpSecretSchema).optional(),
+}).refine((s) => (s.transport === "http" ? !!s.url : !!s.command), {
+  message: "http MCP servers need url; stdio servers need command",
+});
+export type HubTemplateMcpServer = z.infer<typeof HubTemplateMcpServerSchema>;
+
+/** A CLI / coding harness the team recommends (Claude Code, Codex, gh, …). */
+export const HubTemplateHarnessSchema = z.object({
+  id: TemplateItemId,
+  name: z.string().trim().min(1).max(120),
+  /** Executable looked up on PATH to decide whether it is installed. */
+  command: z.string().trim().min(1).max(120),
+  installHint: z.string().trim().min(1).max(500),
+  docsUrl: z.url().optional(),
+  required: z.boolean().optional(),
+});
+export type HubTemplateHarness = z.infer<typeof HubTemplateHarnessSchema>;
+
+export const HubTemplateMemorySchema = z.object({
+  facts: z.array(z.object({
+    id: TemplateItemId,
+    content: z.string().trim().min(1).max(4000),
+    tags: z.array(z.string().trim().min(1).max(60)).optional(),
+  })).default([]),
+  workingBlocks: z.array(z.object({
+    id: TemplateItemId,
+    title: z.string().trim().min(1).max(120),
+    content: z.string().max(20_000),
+  })).default([]),
+});
+export type HubTemplateMemory = z.infer<typeof HubTemplateMemorySchema>;
+
+export const HubTemplateDictationSchema = z.object({
+  defaultProvider: z.string().trim().min(1).optional(),
+  defaultPolishProvider: z.string().trim().min(1).optional(),
+  defaultPolishModel: z.string().trim().min(1).max(120).optional(),
+  /** Route dictation through the hub's transcription proxy (only turned on when the pod hasn't). */
+  proxyViaHub: z.boolean().optional(),
+  dictionaryWords: z.array(z.string().trim().min(1).max(80)).default([]),
+  snippets: z.array(z.object({
+    trigger: z.string().trim().min(1).max(120),
+    expansion: z.string().trim().min(1).max(2000),
+  })).default([]),
+});
+export type HubTemplateDictation = z.infer<typeof HubTemplateDictationSchema>;
+
+export const HubTemplateOnboardingStepKindSchema = z.enum(["web_app", "secret", "harness", "mcp", "permission", "custom"]);
+export type HubTemplateOnboardingStepKind = z.infer<typeof HubTemplateOnboardingStepKindSchema>;
+
+export const HubTemplateOnboardingStepSchema = z.object({
+  id: TemplateItemId,
+  title: z.string().trim().min(1).max(160),
+  description: z.string().max(1000).optional(),
+  kind: HubTemplateOnboardingStepKindSchema,
+  /** The web app id / secret key / harness id / MCP server id this step checks. */
+  refId: z.string().trim().min(1).optional(),
+});
+export type HubTemplateOnboardingStep = z.infer<typeof HubTemplateOnboardingStepSchema>;
+
+/**
+ * The org's Master Template: everything a new teammate's pod should start with. Applying it is
+ * idempotent and non-destructive — items are only added when missing, never overwritten.
+ */
+export const HubMasterTemplateSchema = z.object({
+  version: z.string().trim().min(1).max(40).default("1.0.0"),
+  name: z.string().trim().min(1).max(120).default("Workspace Template"),
+  description: z.string().max(2000).optional(),
+  updatedAt: z.string().optional(),
+  webApps: z.array(HubTemplateWebAppSchema).default([]),
+  agents: z.array(HubTemplateAgentSchema).default([]),
+  routingRules: z.array(HubTemplateRoutingRuleSchema).default([]),
+  mcpServers: z.array(HubTemplateMcpServerSchema).default([]),
+  recommendedHarnesses: z.array(HubTemplateHarnessSchema).default([]),
+  memory: HubTemplateMemorySchema.default({ facts: [], workingBlocks: [] }),
+  dictation: HubTemplateDictationSchema.default({ dictionaryWords: [], snippets: [] }),
+  /** Shared macro ids every teammate should have pinned. */
+  pinnedSharedMacros: z.array(z.string().trim().min(1)).default([]),
+  onboardingSteps: z.array(HubTemplateOnboardingStepSchema).default([]),
+});
+export type HubMasterTemplate = z.infer<typeof HubMasterTemplateSchema>;
+export type HubMasterTemplateInput = z.input<typeof HubMasterTemplateSchema>;
+
+/** One live onboarding checklist row (onboarding steps + auto-generated secret / harness checks). */
+export const HubTemplateChecklistItemSchema = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  description: z.string().optional(),
+  kind: z.string(),
+  refId: z.string().optional(),
+  done: z.boolean(),
+  /** Why it is (not) done, or how to finish it (install hint, missing secret, …). */
+  detail: z.string().optional(),
+});
+export type HubTemplateChecklistItem = z.infer<typeof HubTemplateChecklistItemSchema>;
+
+export const HubTemplateApplyResultSchema = z.object({
+  appliedVersion: z.string(),
+  dryRun: z.boolean(),
+  addedWebApps: z.number().int().nonnegative(),
+  addedAgents: z.number().int().nonnegative(),
+  addedRoutingRules: z.number().int().nonnegative(),
+  addedMcpServers: z.number().int().nonnegative(),
+  addedMemoryItems: z.number().int().nonnegative(),
+  addedDictionaryWords: z.number().int().nonnegative(),
+  addedSnippets: z.number().int().nonnegative(),
+  /** Template items skipped because they already exist, were customized, or were removed by the user. */
+  skippedExisting: z.number().int().nonnegative(),
+  checklist: z.array(HubTemplateChecklistItemSchema),
+});
+export type HubTemplateApplyResult = z.infer<typeof HubTemplateApplyResultSchema>;
+
+/** What `local.hub.templateApplied` holds. */
+export const HubTemplateAppliedStateSchema = z.object({
+  version: z.string(),
+  appliedIds: z.array(z.string()).default([]),
+  appliedAt: z.string().optional(),
+});
+export type HubTemplateAppliedState = z.infer<typeof HubTemplateAppliedStateSchema>;

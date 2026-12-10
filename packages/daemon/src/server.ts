@@ -1,13 +1,14 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerMacroAndHubTools } from "./agents/macro-tools";
-import { HubClient } from "./hub/client";
+import { HubClient, redactSecrets } from "./hub/client";
+import { applyHubMasterTemplate, evaluateTemplateChecklist, fetchHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
 import { MacroCronRunner } from "./macros/cron";
 import { MacroRunner } from "./macros/runner";
 import { MacroStore } from "./macros/store";
 import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
-import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, type HelmCoreOptions, type RpcContext } from "@helm/core";
+import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, type HelmCoreOptions, type RpcContext } from "@helm/core";
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
@@ -25,6 +26,9 @@ import {
   PROTOCOL_VERSION,
   type HelmServerFrame,
   type HelmStreamEvent,
+  type HubMasterTemplate,
+  type HubTemplateApplyResult,
+  type HubTemplateChecklistItem,
   type ModelConfig,
   type RpcHandlers,
 } from "@helm/protocol";
@@ -119,6 +123,8 @@ export interface HelmDaemonOptions {
   seedMainAgent?: boolean;
   /** Model for the seeded Main agent (default: detected ACP harness, else the Anthropic API). */
   mainAgentModel?: ModelConfig;
+  /** PATH lookup used for Hub Master Template harness checks (default `Bun.which`; tests inject). */
+  which?: (command: string) => string | null | undefined;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -785,6 +791,39 @@ export class HelmDaemon {
         },
       },
     });
+  }
+
+  /** Everything the Hub Master Template engine reads and writes on this pod. */
+  hubTemplateDeps(): HubTemplateDeps {
+    return {
+      core: this.core,
+      webApps: this.webApps,
+      mcp: this.mcpClients,
+      secrets: this.secrets,
+      dictation: this.dictation,
+      hub: this.hubClient,
+      macros: { has: (id) => !!this.macroStore.get(id) },
+      ...(this.opts.which ? { which: this.opts.which } : {}),
+      logger: this.logger,
+    };
+  }
+
+  /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
+  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; error: string | null }> {
+    const appliedVersion = readAppliedState(this.core)?.version ?? null;
+    try {
+      const template = await fetchHubTemplate(this.hubClient);
+      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], error: null };
+    } catch (e) {
+      return { template: null, appliedVersion, checklist: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
+    }
+  }
+
+  /** `hub.template.apply`: fetch the org template and apply it (or preview with `dryRun`). */
+  async hubTemplateApply(opts: { dryRun?: boolean } = {}): Promise<HubTemplateApplyResult> {
+    const template = await fetchHubTemplate(this.hubClient);
+    if (!template) throw new HelmError("not_found", "Helm Hub has no Master Template yet");
+    return applyHubMasterTemplate(template, this.hubTemplateDeps(), opts);
   }
 
   diagnostics() {

@@ -11,6 +11,7 @@ import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
 import { telemetryRoutes } from "./routes/telemetry";
+import { templateRoutes } from "./routes/template";
 
 export interface HubServerOptions {
   /** Directory for the database, bootstrap secrets, and git repos. */
@@ -120,6 +121,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", eventRoutes(ctx));
   app.route("/", proxyRoutes(ctx));
   app.route("/", telemetryRoutes(ctx));
+  app.route("/", templateRoutes(ctx));
   app.route("/", gitRoutes(ctx));
 
   let server: Server<undefined> | null = null;

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  HubConfigSchema, MacroManifestSchema, MacroSourceSchema, type HubStatus, type IssueReport, type MacroRunRecord, type MacroSummary, type MacroUiRenderResult,
+  HubConfigSchema, HubMasterTemplateSchema, MacroManifestSchema, type HubTemplateApplyResult, MacroSourceSchema, type HubStatus, type IssueReport, type MacroRunRecord, type MacroSummary, type MacroUiRenderResult,
   type MacroUiSpec,
 } from "@helm/protocol";
 import { ConfirmActionModal, MacroUiRenderer, TelemetryStrip } from "../components/MacroUiRenderer";
@@ -16,7 +16,7 @@ import {
   runIssueContext, sortRows, telemetrySummary,
 } from "../lib/macros";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { hubPatch, HubSettings } from "../views/HubSettings";
+import { hubPatch, HubSettings, HubTemplatePanel, templateApplySummary, templateCounts, type HubTemplateState } from "../views/HubSettings";
 import { MacrosView, runMacroNow } from "../views/MacrosView";
 import { SETTINGS_TABS } from "../views/SettingsView";
 import { resolveSidebarItems } from "../lib/sidebar-order";
@@ -329,6 +329,111 @@ describe("HubSettings", () => {
     expect(await applyPendingHubOnboarding(callSystem)).toBeUndefined();
     const { ConnectPodScreen } = await import("../components/ConnectPodScreen");
     expect(renderToStaticMarkup(<ConnectPodScreen />)).toContain("Connect Helm Hub (Team API Key)");
+  });
+});
+
+const masterTemplate = HubMasterTemplateSchema.parse({
+  version: "2.1.0", name: "Acme Onboarding", description: "Starter bundle for every Acme pod", updatedAt: "2026-12-10T09:00:00.000Z",
+  webApps: [{ id: "chat", name: "Team Chat", url: "https://chat.example.com" }, { id: "docs", name: "Docs", url: "https://docs.example.com" }, { id: "crm", name: "CRM", url: "https://crm.example.com" }],
+  agents: [{ slug: "triage", name: "Triage", systemPrompt: "Triage." }, { slug: "reviewer", name: "Reviewer", systemPrompt: "Review." }],
+  mcpServers: [{ id: "tracker", name: "Tracker", transport: "http", url: "https://mcp.example.com",
+    requiredSecrets: [{ key: "tracker_token", label: "Tracker token", target: "header", name: "Authorization", prefix: "Bearer " }] }],
+  memory: { facts: [{ id: "f1", content: "Deploys on Tuesdays." }], workingBlocks: [{ id: "b1", title: "Glossary", content: "ACV" }] },
+  dictation: { dictionaryWords: ["Helm", "Kubernetes", "Terraform", "PostgreSQL"], snippets: [] },
+});
+const checklist = [
+  { id: "chat-login", title: "Sign in to Team Chat", kind: "web_app", refId: "chat", done: true, detail: "Team Chat is in your sidebar" },
+  { id: "tracker-token", title: "Add your Tracker token", kind: "secret", refId: "tracker_token", done: false, detail: "Missing secret:tracker_token — Settings → API" },
+  { id: "harness:fancy", title: "Install Fancy CLI", description: "Required · `fancy-cli`", kind: "harness", refId: "fancy", done: false, detail: "brew install fancy-cli" },
+  { id: "harness:git", title: "Install Git", kind: "harness", refId: "git", done: true, detail: "`git` found on PATH" },
+  { id: "mic", title: "Allow microphone access", kind: "permission", done: false, detail: "Manual step — complete it on this device" },
+];
+const templateState: HubTemplateState = { template: masterTemplate, appliedVersion: null, checklist, error: null };
+const applyResult: HubTemplateApplyResult = {
+  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedAgents: 2, addedRoutingRules: 0, addedMcpServers: 1, addedMemoryItems: 0,
+  addedDictionaryWords: 12, addedSnippets: 1, skippedExisting: 4, checklist,
+};
+
+describe("Org Master Template & Onboarding Checklist", () => {
+  test("API helpers call hub.template.get / hub.template.apply / secrets.set", async () => {
+    const { calls, callSystem } = fakeCallSystem((method) =>
+      method === "hub.template.get" ? templateState : method === "secrets.set" ? { ref: "secret:tracker_token" } : { result: applyResult });
+    const api = hubMacrosApi(callSystem);
+    expect(await api.hubTemplateGet()).toEqual(templateState);
+    await api.hubTemplateApply();
+    await api.hubTemplateApply(true);
+    expect(await api.secretsSet("tracker_token", "trk_live")).toEqual({ ref: "secret:tracker_token" });
+    expect(calls).toEqual([
+      { method: "hub.template.get", input: {} },
+      { method: "hub.template.apply", input: {} },
+      { method: "hub.template.apply", input: { dryRun: true } },
+      { method: "secrets.set", input: { name: "tracker_token", value: "trk_live" } },
+    ]);
+  });
+
+  test("apply summary and template counts", () => {
+    expect(templateApplySummary(applyResult)).toBe("+3 web apps · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 web app");
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 0, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 }))
+      .toBe("Everything is already in place");
+    expect(templateCounts(masterTemplate)).toEqual([
+      { label: "Web apps", value: 3 }, { label: "Agents", value: 2 }, { label: "MCP servers", value: 1 }, { label: "Memory items", value: 2 }, { label: "Dictation words", value: 4 },
+    ]);
+  });
+
+  test("renders template summary, live checklist with install hints, and an inline write-only secret input", () => {
+    const { callSystem } = fakeCallSystem(() => templateState);
+    const html = renderToStaticMarkup(<HubTemplatePanel api={hubMacrosApi(callSystem)} initial={templateState} />);
+    expect(html).toContain("Org Master Template &amp; Onboarding Checklist");
+    expect(html).toContain("Acme Onboarding");
+    expect(html).toContain("v2.1.0");
+    expect(html).toContain("Starter bundle for every Acme pod");
+    expect(html).toContain("Not applied yet");
+    for (const label of ["Web apps", "Agents", "MCP servers", "Memory items", "Dictation words"]) expect(html).toContain(label);
+    expect(html).toContain("Apply / Sync Template");
+    expect(html).toContain("Preview");
+    expect(html).toContain("Onboarding Checklist");
+    expect(html).toContain("2 of 5 done");
+    expect((html.match(/data-done="true"/g) ?? []).length).toBe(2);
+    expect((html.match(/data-done="false"/g) ?? []).length).toBe(3);
+    expect(html).toContain("Sign in to Team Chat");
+    expect(html).toContain("brew install fancy-cli");
+    expect(html).toContain("Allow microphone access");
+    // Only the missing secret gets an input; it is a password field labelled with its reference.
+    const secretInput = inputTag(html, "templateSecret-tracker_token");
+    expect(secretInput).toContain('type="password"');
+    expect(secretInput).toContain('aria-label="Value for secret:tracker_token"');
+    expect(html).toContain("Save secret");
+    expect(html.match(/name="templateSecret-/g)).toHaveLength(1);
+  });
+
+  test("shows the last apply summary, applied/outdated badges, empty and error states", () => {
+    const { callSystem } = fakeCallSystem(() => templateState);
+    const api = hubMacrosApi(callSystem);
+    const applied = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ ...templateState, appliedVersion: "2.1.0" }} initialApply={applyResult} />);
+    expect(applied).toContain("Applied v2.1.0");
+    expect(applied).toContain("+3 web apps · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
+    expect(applied).toContain("4 already present or customized");
+    expect(applied).not.toContain("Not applied yet");
+
+    const outdated = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ ...templateState, appliedVersion: "1.0.0" }} initialApply={{ ...applyResult, dryRun: true }} />);
+    expect(outdated).toContain("Applied v1.0.0 · update available");
+    expect(outdated).toContain("Would add +3 web apps");
+
+    const empty = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], error: null }} />);
+    expect(empty).toContain("No Master Template yet");
+    expect(empty).not.toContain("Apply / Sync Template");
+
+    const failed = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], error: "Helm Hub is not connected" }} />);
+    expect(failed).toContain("Helm Hub is not connected");
+  });
+
+  test("HubSettings shows the template panel only when connected to Hub", () => {
+    const connected = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [], template: templateState }} />);
+    expect(connected).toContain("Org Master Template &amp; Onboarding Checklist");
+    expect(connected).toContain("Acme Onboarding");
+    const disconnected = renderToStaticMarkup(<HubSettings initial={{ status: { ...hubStatus, connected: false }, issues: [] }} />);
+    expect(disconnected).not.toContain("Org Master Template");
   });
 });
 

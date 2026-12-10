@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from "node:path";
 
 const REF = /^(env|secret):([\w./-]+)$/;
+/** `${secret:name}` / `${env:VAR}` placeholders embedded in a larger value (e.g. `Bearer ${secret:token}`). */
+const EMBEDDED_REF = /\$\{((?:env|secret):[\w./-]+)\}/g;
 
 /**
  * Local, per-pod secret store (`<dataDir>/secrets.json`, mode 0600). Values
@@ -56,6 +58,12 @@ export class SecretStore {
     if (this.file) writeFileSync(this.file, JSON.stringify(all, null, 2), { mode: 0o600 });
   }
 
+  /** Whether a stored (non-empty) secret exists under `name`. */
+  has(name: string): boolean {
+    const all = this.load();
+    return Object.hasOwn(all, name) && !!all[name];
+  }
+
   names(): string[] {
     return Object.keys(this.load()).sort();
   }
@@ -74,10 +82,26 @@ export class SecretStore {
     return kind === "env" ? this.env[name] || undefined : (Object.hasOwn(this.load(), name) ? this.load()[name] : undefined);
   }
 
-  /** Resolve a reference, or pass through a value that is not a reference (config read from env at startup). */
+  /** True when `value` embeds at least one `${secret:name}` / `${env:VAR}` placeholder. */
+  static hasEmbeddedRef(value: unknown): value is string {
+    return typeof value === "string" && new RegExp(EMBEDDED_REF.source).test(value);
+  }
+
+  /**
+   * Resolve a reference, or pass through a value that is not a reference (config read from env at startup).
+   * Embedded placeholders (`Bearer ${secret:token}`) are substituted; any unset placeholder makes the whole value unset.
+   */
   resolveMaybe(value: string | undefined): string | undefined {
     if (!value) return undefined;
-    return REF.test(value) ? this.resolveRef(value) : value;
+    if (REF.test(value)) return this.resolveRef(value);
+    if (!SecretStore.hasEmbeddedRef(value)) return value;
+    let missing = false;
+    const out = value.replace(EMBEDDED_REF, (_m, ref: string) => {
+      const resolved = this.resolveRef(ref);
+      if (resolved === undefined) missing = true;
+      return resolved ?? "";
+    });
+    return missing ? undefined : out;
   }
 
   /** Resolve every reference-valued string in a flat record (e.g. MCP server env / headers). */

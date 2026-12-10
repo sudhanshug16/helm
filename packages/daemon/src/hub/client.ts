@@ -281,6 +281,13 @@ export class HubClient {
     }
   }
 
+  /** Authenticated JSON request against the saved hub; throws `unavailable` when the hub is not configured. */
+  async requestJson<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const base = this.active();
+    if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
+    return this.request<T>(base, path, init);
+  }
+
   private parseIdentity(body: unknown): HubIdentity {
     const b = body as Record<string, unknown> | undefined;
     const candidate = b?.identity ?? b?.user ?? b;

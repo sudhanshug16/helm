@@ -103,6 +103,13 @@ export function hubMacrosApi(callSystem: CallSystemFn) {
     hubConfigure: (patch: Params<"hub.configure">["config"], signal?: AbortSignal) => callSystem("hub.configure", { config: patch }, signal),
     hubTest: (input: Params<"hub.test"> = {}, signal?: AbortSignal) => callSystem("hub.test", input, signal),
     hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
+    /** The org's Master Template from Helm Hub plus this pod's live onboarding checklist. */
+    hubTemplateGet: (signal?: AbortSignal) => callSystem("hub.template.get", {}, signal),
+    /** Apply (or preview with `dryRun`) the Hub Master Template; only adds what is missing. */
+    hubTemplateApply: (dryRun?: boolean, signal?: AbortSignal) =>
+      callSystem("hub.template.apply", dryRun === undefined ? {} : { dryRun }, signal),
+    /** Store a secret value write-only in the pod's secret store; returns its `secret:` reference. */
+    secretsSet: (name: string, value: string, signal?: AbortSignal) => callSystem("secrets.set", { name, value }, signal),
     issuesList: (params: Params<"issues.list"> = {}, signal?: AbortSignal) => callSystem("issues.list", params, signal),
     issuesCreate: (input: Params<"issues.create">, signal?: AbortSignal) => callSystem("issues.create", input, signal),
     issuesUpdateStatus: (id: string, status: Params<"issues.updateStatus">["status"], signal?: AbortSignal) =>
@@ -177,6 +184,9 @@ export class HelmClient implements HelmTransport {
   hubConfigure(...args: Parameters<HubMacrosApi["hubConfigure"]>) { return this.hubMacros.hubConfigure(...args); }
   hubTest(...args: Parameters<HubMacrosApi["hubTest"]>) { return this.hubMacros.hubTest(...args); }
   hubSyncNow(...args: Parameters<HubMacrosApi["hubSyncNow"]>) { return this.hubMacros.hubSyncNow(...args); }
+  hubTemplateGet(...args: Parameters<HubMacrosApi["hubTemplateGet"]>) { return this.hubMacros.hubTemplateGet(...args); }
+  hubTemplateApply(...args: Parameters<HubMacrosApi["hubTemplateApply"]>) { return this.hubMacros.hubTemplateApply(...args); }
+  secretsSet(...args: Parameters<HubMacrosApi["secretsSet"]>) { return this.hubMacros.secretsSet(...args); }
   issuesList(...args: Parameters<HubMacrosApi["issuesList"]>) { return this.hubMacros.issuesList(...args); }
   issuesCreate(...args: Parameters<HubMacrosApi["issuesCreate"]>) { return this.hubMacros.issuesCreate(...args); }
   issuesUpdateStatus(...args: Parameters<HubMacrosApi["issuesUpdateStatus"]>) { return this.hubMacros.issuesUpdateStatus(...args); }
@@ -199,7 +209,7 @@ export class HelmClient implements HelmTransport {
       : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
       : method === "acp.models" ? 30_000
       : method === "macros.run" || method === "macros.renderUi" || method === "macros.runUiAction" || method === "macros.publish" ? 90_000
-      : method === "hub.test" || method === "hub.syncNow" ? 30_000
+      : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" ? 30_000
       : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }

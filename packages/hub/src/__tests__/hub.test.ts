@@ -5,12 +5,14 @@ import { join } from "node:path";
 import {
   HubEventClaimResponseSchema,
   HubIdentitySchema,
+  HubMasterTemplateSchema,
   HubQueuedEventSchema,
   IssueReportSchema,
   type HubMacroRunReport,
 } from "@helm/protocol";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { sha256Hex } from "../auth";
+import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -566,6 +568,69 @@ describe("telemetry + issues + dashboard", () => {
     const script = /<script>([\s\S]*)<\/script>/.exec(res.text)?.[1] ?? "";
     expect(() => new Function(script)).not.toThrow();
     expect((await call(hub, "GET", "/healthz")).json).toMatchObject({ ok: true, service: "helm-hub" });
+  });
+});
+
+describe("master template", () => {
+  test("GET /api/template is readable by any key; PUT /api/admin/template is admin-only, validated, and persisted", async () => {
+    const { hub, dir } = makeHub();
+    const member = await createUser(hub, "member@example.com");
+    const admin = await createUser(hub, "lead@example.com", { role: "admin" });
+
+    expect((await call(hub, "GET", "/api/template")).status).toBe(401);
+    expect((await call(hub, "GET", "/api/template", { key: member.key })).json).toEqual({ template: null });
+
+    // Members cannot write; unauthenticated callers cannot either.
+    expect((await call(hub, "PUT", "/api/admin/template", { key: member.key, body: STARTER_MASTER_TEMPLATE })).status).toBe(403);
+    expect((await call(hub, "PUT", "/api/admin/template", { body: STARTER_MASTER_TEMPLATE })).status).toBe(401);
+
+    // Validation errors come back as 400 with Zod issues, and nothing is stored.
+    const bad = await call(hub, "PUT", "/api/admin/template", {
+      key: hub.adminKey,
+      body: { webApps: [{ id: "x", name: "X", url: "not a url" }], agents: [{ slug: "Bad Slug", name: "B", systemPrompt: "p" }] },
+    });
+    expect(bad.status).toBe(400);
+    expect(bad.json.issues.map((i: { path: unknown[] }) => i.path.join("."))).toEqual(expect.arrayContaining(["webApps.0.url", "agents.0.slug"]));
+    expect(hub.store.getSetting(MASTER_TEMPLATE_SETTING_KEY)).toBeUndefined();
+    expect((await call(hub, "PUT", "/api/admin/template", { key: hub.adminKey, body: "{nope", headers: { "content-type": "application/json" } })).status).toBe(400);
+
+    // Admin users (not just the bootstrap key) may publish; defaults fill in and updatedAt is stamped.
+    const saved = await call(hub, "PUT", "/api/admin/template", {
+      key: admin.key,
+      body: { name: "Acme Onboarding", webApps: [{ id: "chat", name: "Chat", url: "https://chat.example.com" }], extraneous: true },
+    });
+    expect(saved.status).toBe(200);
+    const template = HubMasterTemplateSchema.parse(saved.json.template);
+    expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", agents: [], memory: { facts: [], workingBlocks: [] } });
+    expect(saved.json.template).not.toHaveProperty("extraneous");
+    expect(Date.parse(template.updatedAt ?? "")).toBeGreaterThan(0);
+
+    const read = await call(hub, "GET", "/api/template", { key: member.key });
+    expect(read.status).toBe(200);
+    expect(read.json.template).toEqual(saved.json.template);
+
+    // The starter example the dashboard offers is itself a valid template.
+    const starter = await call(hub, "PUT", "/api/admin/template", { key: hub.adminKey, body: STARTER_MASTER_TEMPLATE });
+    expect(starter.status).toBe(200);
+    expect(starter.json.template.mcpServers[0].requiredSecrets[0]).toMatchObject({ key: "github_token", target: "header", prefix: "Bearer " });
+
+    // Persisted across restarts in hub_settings.
+    await hub.close();
+    const again = createHubServer({ dataDir: dir, env: {}, log: () => {} });
+    cleanups.push(() => again.close());
+    const reread = await call(again, "GET", "/api/template", { key: member.key });
+    expect(reread.json.template.name).toBe("Workspace Template");
+    expect(reread.json.template.webApps).toHaveLength(3);
+  });
+
+  test("dashboard ships a Master Template tab with the starter example inline", async () => {
+    const { hub } = makeHub();
+    const res = await call(hub, "GET", "/dashboard");
+    expect(res.text).toContain("Master Template");
+    expect(res.text).toContain("Load Starter Example");
+    expect(res.text).toContain("Validate &amp; Save");
+    const json = /<script id="helm-starter-template" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
+    expect(HubMasterTemplateSchema.safeParse(JSON.parse(json)).success).toBe(true);
   });
 });
 

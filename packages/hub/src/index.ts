@@ -8,4 +8,5 @@ export { deriveTopic, eventRoutes, MAX_POLL_LIMIT, toQueuedEvent } from "./route
 export { ensureBareRepo, gitRoutes, orgRepoPath, userRepoPath } from "./routes/git";
 export { accumulateUsage, DEFAULT_UPSTREAM_BASES, proxyRoutes, sseUsageTap, UPSTREAM_KEY_ENV, type UsageAccumulator } from "./routes/proxy";
 export { telemetryRoutes } from "./routes/telemetry";
+export { MASTER_TEMPLATE_SETTING_KEY, readMasterTemplate, STARTER_MASTER_TEMPLATE, templateRoutes } from "./routes/template";
 export { createHubServer, type HubServer, type HubServerOptions } from "./server";

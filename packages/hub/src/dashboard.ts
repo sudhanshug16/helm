@@ -7,6 +7,8 @@
  * hold it in a plain TS template string.
  */
 
+import { STARTER_MASTER_TEMPLATE } from "./routes/template";
+
 const STYLE = `
 :root {
   color-scheme: dark;
@@ -121,6 +123,12 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .section-title { display: flex; align-items: center; gap: 10px; margin: 6px 0 12px; }
 .section-title h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .hidden { display: none !important; }
+.json-editor { width: 100%; min-height: 440px; resize: vertical; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; font: 12.5px/1.55 var(--mono); color: var(--text); tab-size: 2; }
+.json-editor:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.tpl-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.tpl-msg { font-size: 13px; margin-top: 10px; min-height: 18px; white-space: pre-wrap; }
+.tpl-msg.ok { color: var(--ok); }
+.tpl-msg.bad { color: var(--danger); }
 @media (max-width: 640px) {
   .kpi .value { font-size: 22px; }
   .copyline .lbl { width: 100%; }
@@ -132,7 +140,7 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, templateDraft: null, templateMsg: null };
   var root = document.getElementById("app");
 
   function esc(v) {
@@ -170,7 +178,11 @@ const SCRIPT = `
     });
     var json = {};
     try { json = await res.json(); } catch (e) {}
-    if (!res.ok) throw new Error(json.error || "HTTP " + res.status);
+    if (!res.ok) {
+      var err = new Error(json.error || "HTTP " + res.status);
+      err.issues = json.issues || null;
+      throw err;
+    }
     return json;
   }
 
@@ -380,8 +392,63 @@ const SCRIPT = `
     return '<div class="filters">' + filters + "</div>" + card("Issue & feedback reports", data.issues.length, list);
   }
 
-  var VIEWS = { overview: viewOverview, users: viewUsers, usage: viewUsage, macros: viewMacros, events: viewEvents, issues: viewIssues };
-  var LABELS = { overview: "Overview", users: "Users & keys", usage: "Usage", macros: "Macros & runs", events: "Events", issues: "Issues" };
+  function starterTemplate() {
+    var el = document.getElementById("helm-starter-template");
+    try { return el ? JSON.parse(el.textContent) : {}; } catch (e) { return {}; }
+  }
+  function templateCounts(t) {
+    var mem = t.memory || {}, dict = t.dictation || {};
+    return [
+      ["Web apps", (t.webApps || []).length],
+      ["Agents", (t.agents || []).length],
+      ["Routing rules", (t.routingRules || []).length],
+      ["MCP servers", (t.mcpServers || []).length],
+      ["Harnesses", (t.recommendedHarnesses || []).length],
+      ["Memory items", (mem.facts || []).length + (mem.workingBlocks || []).length],
+      ["Dictation words", (dict.dictionaryWords || []).length],
+      ["Snippets", (dict.snippets || []).length],
+      ["Onboarding steps", (t.onboardingSteps || []).length],
+    ];
+  }
+  function templateMsg() {
+    var m = state.templateMsg;
+    return '<div id="template-msg" class="tpl-msg ' + (m ? m.tone : "") + '">' + esc(m ? m.text : "") + "</div>";
+  }
+  function setTemplateMsg(tone, text) {
+    state.templateMsg = { tone: tone, text: text };
+    var el = document.getElementById("template-msg");
+    if (el) { el.className = "tpl-msg " + tone; el.textContent = text; }
+  }
+  function issuesText(issues) {
+    return (issues || []).slice(0, 8).map(function (i) { return "• " + ((i.path || []).join(".") || "(root)") + ": " + i.message; }).join("\\n");
+  }
+
+  async function viewTemplate() {
+    var data = await api("GET", "/api/template");
+    var t = data.template;
+    var meta = t
+      ? '<div class="tpl-meta"><strong>' + esc(t.name) + '</strong><span class="badge accent">v' + esc(t.version) + "</span>" +
+        (t.updatedAt ? '<span class="muted">updated ' + ago(t.updatedAt) + "</span>" : "") + "</div>" +
+        (t.description ? '<p class="dim" style="margin:0 0 12px">' + esc(t.description) + "</p>" : "") +
+        '<div class="grid kpis">' + templateCounts(t).map(function (c) { return kpi(c[0], num(c[1]), ""); }).join("") + "</div>"
+      : '<div class="empty">No Master Template yet. ' + (state.session.isAdmin ? "Load the starter example below, adapt it, then Validate &amp; Save." : "Ask a Hub admin to publish one.") + "</div>";
+    var html = card("Master Template", null, '<div class="body">' + meta +
+      '<p class="muted" style="margin:12px 0 0">Every connected pod can preview and apply this template from Settings → Helm Hub. Applying only adds what is missing and never overwrites a teammate&#39;s own changes.</p></div>');
+    if (!state.session.isAdmin) {
+      return html + (t ? '<div style="height:14px"></div>' + card("Template JSON", null, '<div class="body"><pre>' + esc(JSON.stringify(t, null, 2)) + "</pre></div>") : "");
+    }
+    var text = state.templateDraft != null ? state.templateDraft : t ? JSON.stringify(t, null, 2) : "";
+    html += '<div style="height:14px"></div>' + card("Edit template", null, '<div class="body">' +
+      '<textarea id="template-json" class="json-editor" spellcheck="false" autocomplete="off" placeholder="{ &quot;name&quot;: &quot;Workspace Template&quot;, &quot;webApps&quot;: [] }">' + esc(text) + "</textarea>" +
+      '<div class="form-row" style="margin-top:10px"><button class="btn" data-act="template-starter">Load Starter Example</button>' +
+      '<button class="btn" data-act="template-format">Format JSON</button>' +
+      (t ? '<button class="btn ghost" data-act="template-revert">Revert to saved</button>' : "") +
+      '<span class="spacer"></span><button class="btn primary" data-act="template-save">Validate &amp; Save</button></div>' + templateMsg() + "</div>");
+    return html;
+  }
+
+  var VIEWS = { overview: viewOverview, users: viewUsers, usage: viewUsage, macros: viewMacros, events: viewEvents, issues: viewIssues, template: viewTemplate };
+  var LABELS = { overview: "Overview", users: "Users & keys", usage: "Usage", macros: "Macros & runs", events: "Events", issues: "Issues", template: "Master Template" };
 
   function shell() {
     var s = state.session;
@@ -444,6 +511,10 @@ const SCRIPT = `
     }
   });
 
+  document.addEventListener("input", function (ev) {
+    if (ev.target && ev.target.id === "template-json") state.templateDraft = ev.target.value;
+  });
+
   document.addEventListener("click", async function (ev) {
     var el = ev.target.closest("[data-tab],[data-act],[data-copy]");
     if (!el) return;
@@ -455,6 +526,27 @@ const SCRIPT = `
       if (act === "refresh") return render();
       if (act === "dismiss-reveal") { state.reveal = null; return render(); }
       if (act === "issue-filter") { state.issueFilter = el.dataset.status; return render(); }
+      if (act === "template-starter" || act === "template-format" || act === "template-revert" || act === "template-save") {
+        var editor = document.getElementById("template-json");
+        if (act === "template-starter") {
+          if (editor.value.trim() && !confirm("Replace the editor contents with the starter example?")) return;
+          editor.value = state.templateDraft = JSON.stringify(starterTemplate(), null, 2);
+          return setTemplateMsg("", "Starter example loaded — adapt it, then Validate & Save.");
+        }
+        if (act === "template-revert") { state.templateDraft = null; state.templateMsg = null; return render(); }
+        var parsed;
+        try { parsed = JSON.parse(editor.value); } catch (e) { return setTemplateMsg("bad", "Not valid JSON: " + e.message); }
+        if (act === "template-format") { editor.value = state.templateDraft = JSON.stringify(parsed, null, 2); return setTemplateMsg("", ""); }
+        try {
+          var saved = await api("PUT", "/api/admin/template", parsed);
+          state.templateDraft = null;
+          state.templateMsg = { tone: "ok", text: "Saved " + saved.template.name + " v" + saved.template.version + "." };
+          toast("Template saved");
+          return render();
+        } catch (e) {
+          return setTemplateMsg("bad", e.message + (e.issues ? "\\n" + issuesText(e.issues) : ""));
+        }
+      }
       if (act === "issue-status") { await api("PATCH", "/api/issues/" + encodeURIComponent(el.dataset.issue), { status: el.dataset.status }); toast("Issue " + el.dataset.status); return render(); }
       if (act === "revoke") {
         if (!confirm("Revoke this API key? Pods using it will lose access.")) return;
@@ -482,6 +574,10 @@ const SCRIPT = `
 })();
 `;
 
+/** JSON for an inline `<script type="application/json">` (no `</script>` breakout). */
+const inlineJson = (value: unknown): string =>
+  JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+
 export function renderDashboardHtml(): string {
   return `<!doctype html>
 <html lang="en">
@@ -495,6 +591,7 @@ export function renderDashboardHtml(): string {
 <body>
 <div id="app"></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script id="helm-starter-template" type="application/json">${inlineJson(STARTER_MASTER_TEMPLATE)}</script>
 <script>${SCRIPT}</script>
 </body>
 </html>`;

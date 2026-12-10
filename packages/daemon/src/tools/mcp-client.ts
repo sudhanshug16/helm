@@ -1,7 +1,7 @@
 import { McpServerConfig } from "@helm/protocol";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { SecretStore } from "../secrets";
+import { SecretStore } from "../secrets";
 import { childEnv } from "../util/child-path";
 import { parseSse } from "../util/sse";
 
@@ -295,8 +295,8 @@ export class McpClientManager {
   register(input: unknown): McpServerConfig {
     const cfg = McpServerConfig.parse(input);
     for (const [k, v] of [...Object.entries(cfg.env), ...Object.entries(cfg.headers)]) {
-      if (/(token|secret|key|password|authorization)/i.test(k) && !/^(env|secret):/.test(v)) {
-        throw new Error(`${k} must be an env:VAR or secret:name reference`);
+      if (/(token|secret|key|password|authorization)/i.test(k) && !/^(env|secret):/.test(v) && !SecretStore.hasEmbeddedRef(v)) {
+        throw new Error(`${k} must be an env:VAR or secret:name reference (or embed one, e.g. "Bearer \${secret:name}")`);
       }
     }
     this.disconnect(cfg.id);
