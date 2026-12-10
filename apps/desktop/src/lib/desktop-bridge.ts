@@ -60,11 +60,18 @@ export type DesktopBridgeStatus = {
 
 export interface DesktopShortcut { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean }
 
+/** `dictate` pastes at the cursor; `agent` (Talk to Agent) sends the transcript to an agent thread. */
+export type DesktopDictationMode = "dictate" | "agent";
+
 export interface DesktopDictationHudState {
   phase: "idle" | "listening" | "transcribing" | "polishing" | "done" | "error";
   level?: number;
   durationMs?: number;
   detail?: string;
+  /** Talk to Agent sessions render in violet with an "Agent" badge. */
+  mode?: DesktopDictationMode;
+  /** Target agent name for agent-mode HUD labels. */
+  target?: string;
 }
 
 export interface DesktopDictationSpool {
@@ -94,11 +101,18 @@ export interface DesktopShortcutRegistration {
   error?: string;
   /** `permission_denied` (Accessibility / Input Monitoring), `unsupported_platform`, `missing_helper`, … */
   errorCode?: string;
+  /** True when every configured hotkey registered (older builds omit it). */
+  ok?: boolean;
+  agentRegistered?: boolean;
+  agentShortcut?: string;
+  agentError?: string;
+  /** `conflict` when the Talk to Agent hotkey equals the Dictation hotkey. */
+  agentErrorCode?: string;
 }
 
 export interface DesktopDictationApi {
   /** `shortcut` is an Electron accelerator or a single-modifier token like `RightOption` (macOS). */
-  configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<DesktopShortcutRegistration>;
+  configureShortcut(input: { enabled: boolean; shortcut: string; agentShortcut?: string; agentName?: string }): Promise<DesktopShortcutRegistration>;
   updateHud(state: DesktopDictationHudState): void;
   startSpool(input: { id: string; mimeType: string; appName?: string }): Promise<DesktopDictationSpool>;
   appendSpoolChunk(input: { id: string; chunkBase64: string; durationMs: number }): Promise<{ bytes: number }>;
@@ -110,8 +124,10 @@ export interface DesktopDictationApi {
   insertText(input: { text: string; autoPaste: boolean; restoreClipboard: boolean }): Promise<{ mode: "pasted" | "copied"; needsAccessibility?: boolean }>;
   getPermissions(): Promise<DesktopDictationPermissions>;
   requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions>;
+  /** Bring Helm's main window to the front (optional: older builds lack it). */
+  focusMainWindow?(): Promise<void>;
   /** `action`: `toggle` (default), or `start` / `stop` for push-to-talk holds of a single-modifier hotkey. */
-  onToggle(listener: (payload: { appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop" }) => void): () => void;
+  onToggle(listener: (payload: { appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop"; mode?: DesktopDictationMode }) => void): () => void;
   onCancel(listener: () => void): () => void;
 }
 

@@ -185,6 +185,36 @@ export function formatAccelerator(accelerator: string, isMac = false): string {
   return isMac ? mapped.join(" ") : mapped.join(" + ");
 }
 
+/**
+ * Canonical comparison key for a shortcut (case-insensitive, modifier order and aliases ignored), so
+ * `CommandOrControl+Space`, `Space+Cmd` and `command+space` all compare equal on macOS.
+ */
+export function normalizeShortcut(shortcut: string, isMac = false): string {
+  const trimmed = shortcut.trim();
+  if (!trimmed) return "";
+  if (isSingleModifierShortcut(trimmed)) return trimmed.toLowerCase();
+  const alias = (part: string): string => {
+    const lower = part.toLowerCase();
+    if (lower === "commandorcontrol" || lower === "cmdorctrl") return isMac ? "command" : "control";
+    if (lower === "command" || lower === "cmd") return "command";
+    if (lower === "control" || lower === "ctrl") return "control";
+    if (lower === "alt" || lower === "option" || lower === "altgr") return "alt";
+    if (lower === "super" || lower === "meta") return isMac ? "command" : "super";
+    return lower;
+  };
+  const modifierOrder = ["command", "control", "alt", "shift", "super"];
+  const parts = trimmed.split("+").map((p) => alias(p.trim())).filter(Boolean);
+  const mods = [...new Set(parts.filter((p) => modifierOrder.includes(p)))].sort((a, b) => modifierOrder.indexOf(a) - modifierOrder.indexOf(b));
+  const keys = parts.filter((p) => !modifierOrder.includes(p));
+  return [...mods, ...keys].join("+");
+}
+
+/** True when two configured shortcuts would fire on the same key press (both must be non-empty). */
+export function shortcutsCollide(a: string | undefined, b: string | undefined, isMac = false): boolean {
+  const left = normalizeShortcut(a ?? "", isMac);
+  return Boolean(left) && left === normalizeShortcut(b ?? "", isMac);
+}
+
 /* ------------------------------------------------------------------------ */
 /* Bare single-modifier hotkeys (e.g. tap Right Option)                     */
 /* ------------------------------------------------------------------------ */

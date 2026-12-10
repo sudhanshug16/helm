@@ -1,11 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/ui";
 import { buildDictationStreamUrl } from "../lib/browser";
 import { classifyDictationIssue, SARVAM_DASHBOARD_URL } from "../lib/dictation-issues";
-import { downsampleToPcm16, STOP_TAIL_DRAIN_MS } from "../lib/dictation-recorder";
+import {
+  downsampleToPcm16, getDictationState, pickVoiceAgentThread, resolveVoiceAgent, sendVoiceToAgent, STOP_TAIL_DRAIN_MS, toggleDictation,
+} from "../lib/dictation-recorder";
 import {
   createShortcutRecorder,
   formatAccelerator,
@@ -13,6 +15,8 @@ import {
   isSingleModifierShortcut,
   keyboardEventToAccelerator,
   modifierFromKeyboardCode,
+  normalizeShortcut,
+  shortcutsCollide,
   SINGLE_MODIFIER_SHORTCUTS,
 } from "../lib/shortcut-recorder";
 import { EventEmitter } from "node:events";
@@ -30,6 +34,8 @@ import {
   selectMicProfileMode,
 } from "../lib/mic-profiles";
 import { DictationSettings } from "../views/DictationSettings";
+import { useHelmStore } from "../store/useHelmStore";
+import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
 
 describe("Helm Dictation UI & crash-safe Electron guards", () => {
   test("DictationSettings renders Gemini Transcribe 1, arbitrary shortcut recorder, Smart Polish above Microphones, and no live-streaming toggle", () => {
@@ -159,7 +165,8 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
     expect(main).toContain("isSingleModifierShortcut(accel)");
-    expect(main).toContain("this.modifierMonitor.dispose()");
+    expect(main).toContain("this.modifierMonitors.dictate.dispose()");
+    expect(main).toContain("this.modifierMonitors.agent.dispose()");
   });
 
   test("ModifierHotkeyMonitor spawns the helper, forwards tap/hold actions, surfaces permission_denied, and stops cleanly", async () => {
@@ -321,3 +328,273 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(mic.action.kind).toBe("microphones");
   });
 });
+
+/* ------------------------------------------------------------------------ */
+/* Talk to Agent (voice handoff)                                             */
+/* ------------------------------------------------------------------------ */
+
+const now = "2026-12-01T00:00:00.000Z";
+const role = (id: string, name: string, slug: string, kind: "permanent" | "ephemeral" = "permanent") =>
+  ({ id, name, slug, kind, description: "", createdAt: now, updatedAt: now }) as unknown as AgentRole;
+const thread = (id: string, roleId: string, kind: Thread["kind"], status: Thread["status"] = "active", updatedAt = now) =>
+  ({ id, roleId, kind, status, title: id, unreadCount: 0, autoArchiveOnTaskLand: false, createdAt: now, updatedAt, ...(kind === "task_thread" && { taskId: "tsk_1" }) }) as unknown as Thread;
+
+describe("Talk to Agent shortcuts", () => {
+  test("normalizeShortcut / shortcutsCollide ignore case, modifier order and aliases", () => {
+    expect(normalizeShortcut("Space+CommandOrControl", true)).toBe("command+space");
+    expect(shortcutsCollide("CommandOrControl+Space", "cmd+space", true)).toBe(true);
+    expect(shortcutsCollide("Alt+Space", "option+space")).toBe(true);
+    expect(shortcutsCollide("Alt+Space", "Alt+Shift+Space")).toBe(false);
+    expect(shortcutsCollide("RightOption", "rightoption")).toBe(true);
+    expect(shortcutsCollide("RightOption", "RightCommand")).toBe(false);
+    expect(shortcutsCollide("", "")).toBe(false);
+    expect(shortcutsCollide("Alt+Space", undefined)).toBe(false);
+  });
+});
+
+describe("DictationManager dual hotkeys (electron mocked)", () => {
+  const bound = new Map<string, () => void>();
+  mock.module("electron", () => ({
+    BrowserWindow: class {},
+    clipboard: { readText: () => "", writeText: () => {} },
+    globalShortcut: {
+      register: (accel: string, cb: () => void) => { if (bound.has(accel)) return false; bound.set(accel, cb); return true; },
+      unregister: (accel: string) => { bound.delete(accel); },
+    },
+    screen: {},
+    shell: {},
+    systemPreferences: {},
+    nativeImage: { createFromBuffer: () => ({}), createFromBitmap: () => ({}), createFromDataURL: () => ({}) },
+  }));
+
+  const fakeWindow = () => {
+    const sent: Array<{ channel: string; payload: Record<string, unknown> }> = [];
+    let focused = 0;
+    const win = {
+      isDestroyed: () => false,
+      isFocused: () => true,
+      isMinimized: () => false,
+      restore: () => {},
+      show: () => {},
+      focus: () => { focused++; },
+      webContents: { send: (channel: string, payload: Record<string, unknown>) => sent.push({ channel, payload }) },
+    };
+    return { win, sent, focused: () => focused };
+  };
+  const fakeMonitor = () => {
+    const state: { keyCode?: number; onAction?: (a: ModifierHotkeyAction) => void; stops: number } = { stops: 0 };
+    const monitor = {
+      start: async (keyCode: number, onAction: (a: ModifierHotkeyAction) => void) => { state.keyCode = keyCode; state.onAction = onAction; return { ok: true as const }; },
+      stop: () => { state.stops++; state.keyCode = undefined; },
+      dispose: () => {},
+    } as unknown as ModifierHotkeyMonitor;
+    return { monitor, state };
+  };
+  const flush = () => new Promise((r) => setTimeout(r, 5));
+  afterEach(() => bound.clear());
+
+  test("rejects a Talk to Agent hotkey that equals the Dictation hotkey instead of colliding", async () => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const { win } = fakeWindow();
+    const manager = new DictationManager(win as never, { platform: "linux", spoolDir: "/nonexistent" });
+    const res = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space", agentShortcut: "option+space" });
+    expect(res).toMatchObject({ ok: false, registered: true, shortcut: "Alt+Space", agentRegistered: false, agentShortcut: "option+space", agentErrorCode: "conflict" });
+    expect(res.agentError).toContain("Dictate & Paste");
+    expect([...bound.keys()]).toEqual(["Alt+Space"]);
+    manager.dispose();
+    expect(bound.size).toBe(0);
+  });
+
+  test("registers two independent combos and tags each toggle with its mode", async () => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const { win, sent, focused } = fakeWindow();
+    const manager = new DictationManager(win as never, { platform: "linux", spoolDir: "/nonexistent" });
+    const res = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space", agentShortcut: "CommandOrControl+Shift+Space", agentName: "Main" });
+    expect(res).toMatchObject({ ok: true, registered: true, agentRegistered: true, agentShortcut: "CommandOrControl+Shift+Space" });
+    expect([...bound.keys()].sort()).toEqual(["Alt+Space", "CommandOrControl+Shift+Space"]);
+
+    bound.get("CommandOrControl+Shift+Space")!();
+    bound.get("Alt+Space")!();
+    await flush();
+    expect(sent.map((s) => s.payload)).toEqual([
+      { appName: "Helm", helmFocused: true, action: "toggle", mode: "agent" },
+      { appName: "Helm", helmFocused: true, action: "toggle", mode: "dictate" },
+    ]);
+
+    // Backwards compatible: the old `{ enabled, shortcut }` call drops the agent hotkey.
+    const legacy = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
+    expect(legacy).toMatchObject({ ok: true, registered: true, agentRegistered: false, agentShortcut: "" });
+    expect([...bound.keys()]).toEqual(["Alt+Space"]);
+
+    const off = await manager.configureShortcut({ enabled: false, shortcut: "Alt+Space", agentShortcut: "Alt+Shift+Space" });
+    expect(off).toMatchObject({ registered: false, agentRegistered: false });
+    expect(bound.size).toBe(0);
+
+    manager.focusMainWindow();
+    expect(focused()).toBe(1);
+    manager.dispose();
+  });
+
+  test("supports a bare single-modifier Talk to Agent hotkey on macOS via its own monitor", async () => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const { win, sent } = fakeWindow();
+    const dictate = fakeMonitor();
+    const agent = fakeMonitor();
+    const manager = new DictationManager(win as never, { platform: "darwin", spoolDir: "/nonexistent", modifierMonitor: dictate.monitor, agentModifierMonitor: agent.monitor });
+    const res = await manager.configureShortcut({ enabled: true, shortcut: "RightOption", agentShortcut: "RightCommand" });
+    expect(res).toMatchObject({ ok: true, registered: true, agentRegistered: true });
+    expect(dictate.state.keyCode).toBe(61);
+    expect(agent.state.keyCode).toBe(54);
+    expect(bound.size).toBe(0);
+
+    agent.state.onAction!("start");
+    agent.state.onAction!("stop");
+    dictate.state.onAction!("toggle");
+    await flush();
+    expect(sent.map((s) => [s.payload.action, s.payload.mode])).toEqual([["start", "agent"], ["stop", "agent"], ["toggle", "dictate"]]);
+
+    const clash = await manager.configureShortcut({ enabled: true, shortcut: "RightOption", agentShortcut: "RightOption" });
+    expect(clash).toMatchObject({ registered: true, agentRegistered: false, agentErrorCode: "conflict" });
+    expect(agent.state.keyCode).toBeUndefined();
+    manager.dispose();
+  });
+
+  test("floating HUD has a distinct violet Talk to Agent identity", () => {
+    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
+    expect(main).toContain("#8b5cf6");
+    expect(main).toContain("#a78bfa");
+    expect(main).toContain('"Listening for " + who');
+    expect(main).toContain('"Sent to " + who + " ✓"');
+    expect(main).toContain("hud.setIgnoreMouseEvents(true)");
+  });
+});
+
+describe("Talk to Agent settings & dispatch", () => {
+  const roles = [role("agt_main", "Main", "main"), role("agt_builder", "Builder", "builder"), role("agt_new", "Scout", "scout")];
+  const original = useHelmStore.getState();
+  afterEach(() => {
+    useHelmStore.setState({ roles: original.roles, defaultRoleId: original.defaultRoleId, threads: original.threads, call: original.call, messages: original.messages, threadId: original.threadId, section: original.section });
+    delete (globalThis as { window?: unknown }).window;
+  });
+
+  test("DictationSettings renders the Talk to Agent card: recorder, presets, target picker and open-on-send toggle", () => {
+    useHelmStore.setState({ roles, defaultRoleId: roles[0]!.id });
+    // Server rendering reads zustand's initial-state snapshot; seed the roles there for this render only.
+    const initialState = useHelmStore.getInitialState();
+    const saved = { roles: initialState.roles, defaultRoleId: initialState.defaultRoleId };
+    Object.assign(initialState, { roles, defaultRoleId: roles[0]!.id });
+    const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { platform: "MacIntel", userAgent: "Macintosh" } });
+    try {
+      const html = renderToStaticMarkup(<DictationSettings />);
+      expect(html).toContain("Talk to Agent (Voice Handoff)");
+      expect(html).toContain("Use a second global hotkey from any app to speak straight to your main agent instead of pasting text.");
+      expect(html).toContain("data-agent-shortcut-recorder");
+      expect(html).toContain("data-agent-shortcut-capture");
+      expect(html).toContain("Off · click to record a hotkey");
+      expect(html).toContain("Right Command (⌘)");
+      expect(html).toContain("⌘ Space");
+      expect(html).toContain("⌥ Space");
+      // Alt+Space is the Dictation default, so the matching agent preset is blocked.
+      expect(html).toContain('title="Already your Dictate &amp; Paste hotkey"');
+      expect(html).toContain("Default agent (Main)");
+      expect(html).toContain(">Builder</option>");
+      expect(html).toContain("Open Helm &amp; show thread after sending");
+      expect(html).toContain("Test Voice Handoff");
+      expect(html).toContain("Test Dictation");
+      expect(html.indexOf("Voice Dictation (System-Wide)")).toBeLessThan(html.indexOf("Talk to Agent (Voice Handoff)"));
+      expect(html.indexOf("Talk to Agent (Voice Handoff)")).toBeLessThan(html.indexOf("Speech Engine &amp; API Keys"));
+    } finally {
+      Object.assign(initialState, saved);
+      if (nav) Object.defineProperty(globalThis, "navigator", nav);
+    }
+    const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
+    expect(source).toContain("System Settings → Keyboard or pick Option + Space");
+    expect(source).toContain("Disable / Clear");
+    expect(source).toContain('toggleDictation({ appName: "Helm Settings", mode: "agent" })');
+  });
+
+  test("resolveVoiceAgent prefers an existing explicit agent, else the default agent; pickVoiceAgentThread skips archived & task threads", () => {
+    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id }, "agt_builder")?.name).toBe("Builder");
+    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id }, "agt_deleted")?.name).toBe("Main");
+    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id }, "")?.name).toBe("Main");
+    expect(resolveVoiceAgent({ roles: [], defaultRoleId: undefined })).toBeUndefined();
+
+    const threads = [
+      thread("thr_task", "agt_builder", "task_thread", "active", "2026-12-05T00:00:00.000Z"),
+      thread("thr_arch", "agt_builder", "side_chat", "archived", "2026-12-04T00:00:00.000Z"),
+      thread("thr_old", "agt_builder", "side_chat", "active", "2026-12-02T00:00:00.000Z"),
+      thread("thr_new", "agt_builder", "side_chat", "active", "2026-12-03T00:00:00.000Z"),
+      thread("thr_main_arch", "agt_main", "role_main", "archived"),
+      thread("thr_main", "agt_main", "role_main"),
+    ];
+    expect(pickVoiceAgentThread(threads, "agt_main")?.id).toBe("thr_main");
+    expect(pickVoiceAgentThread(threads, "agt_builder")?.id).toBe("thr_new");
+    expect(pickVoiceAgentThread(threads, "agt_new")).toBeUndefined();
+  });
+
+  test("sendVoiceToAgent posts to the default / explicit agent's thread, creates one if needed, and never pastes", async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let created = 0;
+    const call = (async (method: string, params: Record<string, unknown>) => {
+      calls.push({ method, params });
+      if (method === "threads.create") {
+        created++;
+        return { thread: thread(`thr_created_${created}`, String(params.roleId), "side_chat") };
+      }
+      if (method === "threads.send") {
+        const message = { id: `msg_${calls.length}`, threadId: params.threadId, content: params.content, createdAt: now } as unknown as ThreadMessage;
+        return { message };
+      }
+      throw new Error(`unexpected ${method}`);
+    }) as unknown as ReturnType<typeof useHelmStore.getState>["call"];
+    useHelmStore.setState({
+      roles,
+      defaultRoleId: roles[0]!.id,
+      threads: [thread("thr_main", "agt_main", "role_main"), thread("thr_b", "agt_builder", "side_chat")],
+      call,
+    });
+    const pasted: string[] = [];
+    let focusCalls = 0;
+    (globalThis as { window?: unknown }).window = {
+      helmDesktop: { dictation: {
+        insertText: async (input: { text: string }) => { pasted.push(input.text); return { mode: "pasted" }; },
+        focusMainWindow: async () => { focusCalls++; },
+        updateHud: () => {},
+      } },
+    };
+
+    const toDefault = await sendVoiceToAgent("  Ship the release notes  ");
+    expect(toDefault).toMatchObject({ threadId: "thr_main", created: false });
+    expect(toDefault.role.name).toBe("Main");
+    expect(calls.at(-1)).toEqual({ method: "threads.send", params: { threadId: "thr_main", content: "Ship the release notes", wake: true } });
+
+    const toBuilder = await sendVoiceToAgent("Fix the flaky test", { agentRoleId: "agt_builder" });
+    expect(toBuilder).toMatchObject({ threadId: "thr_b", created: false });
+
+    const missing = await sendVoiceToAgent("Fallback please", { agentRoleId: "agt_gone" });
+    expect(missing.role.id).toBe("agt_main");
+
+    const fresh = await sendVoiceToAgent("Hello scout", { agentRoleId: "agt_new", openOnSend: true });
+    expect(fresh).toMatchObject({ threadId: "thr_created_1", created: true });
+    expect(calls.find((c) => c.method === "threads.create")?.params).toEqual({ roleId: "agt_new", kind: "side_chat", title: "Voice handoff" });
+    expect(useHelmStore.getState().threads.some((t) => t.id === "thr_created_1")).toBe(true);
+    expect(useHelmStore.getState().threadId).toBe("thr_created_1");
+    expect(useHelmStore.getState().messages["thr_created_1"]?.length).toBe(1);
+    expect(focusCalls).toBe(1);
+
+    await expect(sendVoiceToAgent("   ")).rejects.toThrow("no speech");
+    expect(pasted).toEqual([]);
+
+    const recorder = readFileSync(join(import.meta.dir, "..", "lib/dictation-recorder.ts"), "utf8");
+    // The agent branch returns before the clipboard / insertText paste path.
+    expect(recorder.indexOf('if (session.mode === "agent")')).toBeLessThan(recorder.indexOf("desktop.insertText("));
+  });
+
+  test("toggleDictation keeps the no-arg form and a stop never starts a new session", async () => {
+    expect(getDictationState().mode).toBe("dictate");
+    await toggleDictation({ action: "stop", mode: "agent" });
+    expect(getDictationState().phase).toBe("idle");
+  });
+});
+

@@ -267,6 +267,7 @@ function registerIpc(): void {
   handle(IPC.dictationInsertText, (input: Parameters<DictationManager["insertText"]>[0]) => dictation().insertText(input));
   handle(IPC.dictationPermissions, () => dictation().getPermissions());
   handle(IPC.dictationRequestPermission, (kind: "microphone" | "accessibility") => dictation().requestPermission(kind));
+  handle(IPC.dictationFocusMain, () => dictation().focusMainWindow());
 
   handle(IPC.permissionsSnapshot, () => permissions().snapshot());
   handle(IPC.permissionsRequestOs, (kind: Parameters<PermissionsManager["requestOsPermission"]>[0]) => permissions().requestOsPermission(kind));

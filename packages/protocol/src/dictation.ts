@@ -74,6 +74,15 @@ export const DictationConfig = z.object({
   autoPaste: z.boolean().default(true),
   /** Restore the previous clipboard contents after auto-pasting into another OS app. */
   restoreClipboard: z.boolean().default(true),
+  /**
+   * Second global hotkey for "Talk to Agent" (voice handoff): same capture + polish pipeline, but the
+   * transcript is sent to an agent thread instead of pasted. Empty = disabled (never hijacks ⌘Space by default).
+   */
+  agentShortcut: z.string().trim().max(60).default(""),
+  /** Agent that receives voice handoffs; empty = the workspace's default (main) agent. */
+  agentRoleId: z.string().trim().max(120).default(""),
+  /** Bring Helm to the front and open the thread after a voice handoff (off = fire-and-forget from any app). */
+  agentOpenOnSend: z.boolean().default(false),
 });
 export type DictationConfig = z.infer<typeof DictationConfig>;
 
@@ -99,6 +108,9 @@ export const DictationConfigPatch = z.object({
   snippets: z.array(DictationSnippet).max(100).optional(),
   autoPaste: z.boolean().optional(),
   restoreClipboard: z.boolean().optional(),
+  agentShortcut: z.string().trim().max(60).optional(),
+  agentRoleId: z.string().trim().max(120).optional(),
+  agentOpenOnSend: z.boolean().optional(),
 });
 export type DictationConfigPatch = z.infer<typeof DictationConfigPatch>;
 
@@ -193,5 +205,8 @@ export function mergeDictationConfig(current: DictationConfig, patch: DictationC
     ...(patch.snippets !== undefined && { snippets: patch.snippets }),
     ...(patch.autoPaste !== undefined && { autoPaste: patch.autoPaste }),
     ...(patch.restoreClipboard !== undefined && { restoreClipboard: patch.restoreClipboard }),
+    ...(patch.agentShortcut !== undefined && { agentShortcut: patch.agentShortcut }),
+    ...(patch.agentRoleId !== undefined && { agentRoleId: patch.agentRoleId }),
+    ...(patch.agentOpenOnSend !== undefined && { agentOpenOnSend: patch.agentOpenOnSend }),
   });
 }

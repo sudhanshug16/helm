@@ -1,6 +1,7 @@
 /**
  * System-wide Helm Dictation (Wispr Flow alternative) for Electron main process:
  * - Global hotkey registration (`Alt+Space` default, customizable; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
+ * - Optional second "Talk to Agent" hotkey (`mode: "agent"`): same capture pipeline, transcript goes to an agent thread
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
  * - Non-focus-stealing floating HUD pill at the bottom of the active display
  * - System-wide auto-paste into ANY OS app (with clipboard restore) + direct paste into Helm & embedded Web Apps
@@ -15,7 +16,7 @@ import {
 import type {
   DesktopDictationHudState, DesktopDictationPermissions, DesktopDictationSpool,
 } from "../src/lib/desktop-bridge";
-import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
+import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import {
   findModifierHotkeyBinary, ModifierHotkeyMonitor, modifierKeyCodeFor, type ModifierHotkeyAction,
@@ -86,10 +87,21 @@ const HUD_HTML = `<!doctype html>
   .bar { width: 2.5px; border-radius: 2px; background: #e5e7eb; height: 4px; transition: height 55ms ease-out; }
   .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
   .timer { font-variant-numeric: tabular-nums; color: rgba(244,245,247,0.62); font-size: 11px; }
+  .badge { display: none; flex-shrink: 0; height: 18px; padding: 0 7px; border-radius: 999px; align-items: center;
+    font-size: 10px; font-weight: 600; letter-spacing: 0.01em; color: #ede9fe; background: rgba(139, 92, 246, 0.32); }
+  /* Talk to Agent: violet identity so it is never confused with Dictate & Paste (emerald/red). */
+  #pill.agent { border-color: rgba(167, 139, 250, 0.55); box-shadow: 0 10px 30px rgba(0,0,0,0.45), 0 0 0 1px rgba(139,92,246,0.25), 0 0 18px rgba(139,92,246,0.35); }
+  #pill.agent .badge { display: inline-flex; }
+  #pill.agent .dot { background: #8b5cf6; }
+  #pill.agent .dot.ok { background: #a78bfa; }
+  #pill.agent .dot.warn { background: #f59e0b; }
+  #pill.agent .dot.spin { background: transparent; border-top-color: #a78bfa; }
+  #pill.agent .bar { background: #c4b5fd; }
 </style>
 </head>
 <body>
   <div id="pill">
+    <span id="badge" class="badge">Agent</span>
     <span id="dot" class="dot"></span>
     <span id="bars" class="bars" style="display:none">
       <span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span>
@@ -98,6 +110,7 @@ const HUD_HTML = `<!doctype html>
     <span id="timer" class="timer"></span>
   </div>
   <script>
+    const pill = document.getElementById("pill");
     const dot = document.getElementById("dot");
     const bars = document.getElementById("bars");
     const barNodes = [...bars.querySelectorAll(".bar")];
@@ -111,6 +124,9 @@ const HUD_HTML = `<!doctype html>
     }
     window.__helmHudUpdate = function(state) {
       const phase = state.phase || "idle";
+      const agent = state.mode === "agent";
+      const who = state.target || "agent";
+      pill.className = agent ? "agent" : "";
       if (phase === "listening") {
         dot.className = "dot";
         bars.style.display = "flex";
@@ -120,17 +136,17 @@ const HUD_HTML = `<!doctype html>
           const h = Math.max(3, Math.min(17, Math.round(3 + lv * 14 * weights[i] * jitter)));
           b.style.height = h + "px";
         });
-        label.textContent = state.detail || "Listening";
+        label.textContent = state.detail || (agent ? "Listening for " + who + "…" : "Listening");
         timer.textContent = fmt(state.durationMs);
       } else if (phase === "transcribing" || phase === "polishing") {
         dot.className = "dot spin";
         bars.style.display = "none";
-        label.textContent = state.detail || (phase === "polishing" ? "Polishing…" : "Transcribing…");
+        label.textContent = state.detail || (agent ? "Sending to " + who + "…" : phase === "polishing" ? "Polishing…" : "Transcribing…");
         timer.textContent = state.durationMs ? fmt(state.durationMs) : "";
       } else if (phase === "done") {
         dot.className = "dot ok";
         bars.style.display = "none";
-        label.textContent = state.detail || "Pasted";
+        label.textContent = state.detail || (agent ? "Sent to " + who + " ✓" : "Pasted");
         timer.textContent = "";
       } else if (phase === "error") {
         dot.className = "dot warn";
@@ -152,6 +168,22 @@ export interface DictationManagerOptions {
   appRoot?: string;
   /** Override for tests. */
   modifierMonitor?: ModifierHotkeyMonitor;
+  /** Override for tests: monitor for a single-modifier Talk to Agent hotkey. */
+  agentModifierMonitor?: ModifierHotkeyMonitor;
+  /** Override for tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+}
+
+/** Which voice mode a hotkey drives: paste at cursor, or hand the transcript to an agent thread. */
+export type DictationHotkeyMode = "dictate" | "agent";
+
+export interface DictationShortcutInput {
+  enabled: boolean;
+  shortcut: string;
+  /** Optional second hotkey for Talk to Agent (empty / omitted = disabled). */
+  agentShortcut?: string;
+  /** Display name of the target agent (HUD fallback labels). */
+  agentName?: string;
 }
 
 export interface DictationShortcutRegistration {
@@ -160,78 +192,135 @@ export interface DictationShortcutRegistration {
   error?: string;
   /** e.g. `permission_denied` when a single-modifier hotkey lacks Accessibility / Input Monitoring. */
   errorCode?: string;
+  /** True when every configured hotkey registered (an empty hotkey counts as fine). */
+  ok: boolean;
+  agentRegistered?: boolean;
+  agentShortcut?: string;
+  agentError?: string;
+  /** `conflict` when it equals the Dictation hotkey; otherwise the same codes as `errorCode`. */
+  agentErrorCode?: string;
 }
+
+type SlotRegistration = { registered: boolean; error?: string; errorCode?: string };
 
 export class DictationManager {
   private readonly spoolDir: string;
-  private shortcut?: string;
+  /** Accelerators currently bound through `globalShortcut`, per mode. */
+  private readonly accelerators: Partial<Record<DictationHotkeyMode, string>> = {};
+  private readonly modifierMonitors: Record<DictationHotkeyMode, ModifierHotkeyMonitor>;
+  private readonly platform: NodeJS.Platform;
+  private agentName?: string;
   private cancelRegistered = false;
   private hud?: BrowserWindow;
   private hideTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
-  private readonly modifierMonitor: ModifierHotkeyMonitor;
   private shortcutGeneration = 0;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: DictationManagerOptions = {}) {
     this.spoolDir = opts.spoolDir ?? join(homedir(), ".helm", "dictation", "recordings");
-    this.modifierMonitor = opts.modifierMonitor ?? new ModifierHotkeyMonitor({
+    this.platform = opts.platform ?? process.platform;
+    const monitor = (mode: DictationHotkeyMode) => new ModifierHotkeyMonitor({
       findBinary: () => findModifierHotkeyBinary(opts.appRoot),
-      onFailure: (code, error) => console.warn(`[dictation] modifier hotkey stopped (${code}): ${error}`),
+      onFailure: (code, error) => console.warn(`[dictation] ${mode} modifier hotkey stopped (${code}): ${error}`),
     });
+    this.modifierMonitors = {
+      dictate: opts.modifierMonitor ?? monitor("dictate"),
+      agent: opts.agentModifierMonitor ?? monitor("agent"),
+    };
   }
 
   /* --------------------------- global hotkey ---------------------------- */
 
-  async configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<DictationShortcutRegistration> {
+  /**
+   * (Re)register both global hotkeys: the Dictation hotkey (`mode: "dictate"`) and the optional
+   * Talk to Agent hotkey (`mode: "agent"`). Each accepts an Electron accelerator or, on macOS, a bare
+   * single modifier (tap toggles, hold is push-to-talk). Identical hotkeys are rejected for the agent.
+   */
+  async configureShortcut(input: DictationShortcutInput): Promise<DictationShortcutRegistration> {
     const generation = ++this.shortcutGeneration;
     this.unregisterShortcut();
-    const accel = input.shortcut.trim();
-    if (!input.enabled || !accel || this.disposed) {
-      return { registered: false, shortcut: accel };
+    const accel = (input.shortcut ?? "").trim();
+    const agentAccel = (input.agentShortcut ?? "").trim();
+    this.agentName = input.agentName?.trim() || undefined;
+    if (!input.enabled || this.disposed) {
+      return { ok: true, registered: false, shortcut: accel, agentRegistered: false, agentShortcut: agentAccel };
     }
+
+    const primary: SlotRegistration = accel ? await this.registerSlot("dictate", accel, generation) : { registered: false };
+    let agent: SlotRegistration = { registered: false };
+    if (agentAccel) {
+      if (generation !== this.shortcutGeneration) {
+        agent = { registered: false, errorCode: "superseded", error: "Hotkey changed while registering." };
+      } else if (shortcutsCollide(accel, agentAccel, this.platform === "darwin")) {
+        agent = {
+          registered: false,
+          errorCode: "conflict",
+          error: `${formatAcceleratorLabel(agentAccel, this.platform === "darwin")} is already your Dictate & Paste hotkey. Pick a different key for Talk to Agent.`,
+        };
+      } else {
+        agent = await this.registerSlot("agent", agentAccel, generation);
+      }
+    }
+
+    return {
+      ok: (!accel || primary.registered) && (!agentAccel || agent.registered),
+      registered: primary.registered,
+      shortcut: accel,
+      ...(primary.error && { error: primary.error }),
+      ...(primary.errorCode && { errorCode: primary.errorCode }),
+      agentRegistered: agent.registered,
+      agentShortcut: agentAccel,
+      ...(agent.error && { agentError: agent.error }),
+      ...(agent.errorCode && { agentErrorCode: agent.errorCode }),
+    };
+  }
+
+  private async registerSlot(mode: DictationHotkeyMode, accel: string, generation: number): Promise<SlotRegistration> {
     if (isSingleModifierShortcut(accel)) {
-      return this.registerModifierShortcut(accel, generation);
+      return this.registerModifierShortcut(mode, accel, generation);
     }
     try {
       const ok = globalShortcut.register(accel, () => {
-        void this.triggerToggle();
+        void this.triggerToggle("toggle", mode);
       });
       if (!ok) {
-        return { registered: false, shortcut: accel, error: `Shortcut "${accel}" is already claimed by another app.` };
+        return { registered: false, error: `Shortcut "${accel}" is already claimed by another app.` };
       }
-      this.shortcut = accel;
-      return { registered: true, shortcut: accel };
+      this.accelerators[mode] = accel;
+      return { registered: true };
     } catch (error) {
-      return { registered: false, shortcut: accel, error: error instanceof Error ? error.message : String(error) };
+      return { registered: false, error: error instanceof Error ? error.message : String(error) };
     }
   }
 
   /** Bare modifier (e.g. `RightOption`): tap toggles, hold is push-to-talk. macOS only. */
-  private async registerModifierShortcut(shortcut: string, generation: number): Promise<DictationShortcutRegistration> {
-    const isMac = process.platform === "darwin";
+  private async registerModifierShortcut(mode: DictationHotkeyMode, shortcut: string, generation: number): Promise<SlotRegistration> {
+    const isMac = this.platform === "darwin";
     const keyCode = modifierKeyCodeFor(shortcut);
     if (!isMac || keyCode === undefined) {
       return {
         registered: false,
-        shortcut,
         errorCode: "unsupported_platform",
         error: `${formatAcceleratorLabel(shortcut, isMac)} on its own only works as a hotkey on macOS. Pick a key combination like Alt+Space instead.`,
       };
     }
-    const result = await this.modifierMonitor.start(keyCode, (action) => {
-      void this.triggerToggle(action);
+    const result = await this.modifierMonitors[mode].start(keyCode, (action) => {
+      void this.triggerToggle(action, mode);
     });
     if (generation !== this.shortcutGeneration) {
-      return { registered: false, shortcut, errorCode: "superseded", error: "Hotkey changed while registering." };
+      return { registered: false, errorCode: "superseded", error: "Hotkey changed while registering." };
     }
-    return result.ok ? { registered: true, shortcut } : { registered: false, shortcut, error: result.error, errorCode: result.code };
+    return result.ok ? { registered: true } : { registered: false, error: result.error, errorCode: result.code };
   }
 
   private unregisterShortcut(): void {
-    this.modifierMonitor.stop();
-    if (this.shortcut) {
-      try { globalShortcut.unregister(this.shortcut); } catch { /* ignore */ }
-      this.shortcut = undefined;
+    for (const mode of ["dictate", "agent"] as const) {
+      this.modifierMonitors[mode].stop();
+      const accel = this.accelerators[mode];
+      if (accel) {
+        try { globalShortcut.unregister(accel); } catch { /* ignore */ }
+        delete this.accelerators[mode];
+      }
     }
   }
 
@@ -251,13 +340,13 @@ export class DictationManager {
     }
   }
 
-  private async triggerToggle(action: ModifierHotkeyAction = "toggle"): Promise<void> {
+  private async triggerToggle(action: ModifierHotkeyAction = "toggle", mode: DictationHotkeyMode = "dictate"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return;
     const helmFocused = this.win.isFocused();
     // Stopping needs no target app; skip the osascript round-trip so push-to-talk release is instant.
     const appName = helmFocused ? "Helm" : action === "stop" ? undefined : await detectFrontmostAppName();
     if (!this.win.isDestroyed()) {
-      this.win.webContents.send(EVENTS.dictationToggle, { appName, helmFocused, action });
+      this.win.webContents.send(EVENTS.dictationToggle, { appName, helmFocused, action, mode });
     }
   }
 
@@ -323,14 +412,14 @@ export class DictationManager {
       this.positionHud(hud);
       hud.showInactive();
     }
-    const payload = JSON.stringify(state);
+    const payload = JSON.stringify(state.mode === "agent" && !state.target && this.agentName ? { ...state, target: this.agentName } : state);
     if (!hud.webContents.isDestroyed()) {
       void hud.webContents.executeJavaScript(`window.__helmHudUpdate && window.__helmHudUpdate(${payload})`).catch(() => {});
     }
     if (state.phase === "done" || state.phase === "error") {
       this.hideTimer = setTimeout(() => {
         if (this.hud && !this.hud.isDestroyed()) this.hud.hide();
-      }, state.phase === "error" ? 3200 : 1400);
+      }, state.phase === "error" ? 3200 : state.mode === "agent" ? 2000 : 1400);
     }
   }
 
@@ -509,6 +598,14 @@ export class DictationManager {
     return pasted ? { mode: "pasted" } : { mode: "copied", ...(needsAccessibility && { needsAccessibility: true }) };
   }
 
+  /** Bring Helm's main window to the front (Talk to Agent with "Open Helm & show thread after sending"). */
+  focusMainWindow(): void {
+    if (this.disposed || this.win.isDestroyed()) return;
+    if (this.win.isMinimized()) this.win.restore();
+    this.win.show();
+    this.win.focus();
+  }
+
   getPermissions(): DesktopDictationPermissions {
     if (process.platform === "darwin") {
       const mic = systemPreferences.getMediaAccessStatus("microphone");
@@ -536,7 +633,8 @@ export class DictationManager {
     clearTimeout(this.hideTimer);
     this.shortcutGeneration++;
     this.unregisterShortcut();
-    this.modifierMonitor.dispose();
+    this.modifierMonitors.dictate.dispose();
+    this.modifierMonitors.agent.dispose();
     this.setCancelShortcut(false);
     if (this.hud && !this.hud.isDestroyed()) {
       try { this.hud.destroy(); } catch { /* ignore */ }

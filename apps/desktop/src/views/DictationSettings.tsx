@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   Check,
   CheckCircle2,
   Copy,
@@ -16,6 +17,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -43,6 +45,7 @@ import {
   clearDictationError,
   getDictationState,
   getLastShortcutRegistration,
+  resendVoiceToAgent,
   retryLocalSpool,
   setCachedDictationConfig,
   subscribeDictationState,
@@ -63,8 +66,8 @@ import {
   type MicProfilesState,
 } from "../lib/mic-profiles";
 import { age } from "../lib/presentation";
-import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut } from "../lib/shortcut-recorder";
-import { errorText, useHelmStore } from "../store/useHelmStore";
+import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut, normalizeShortcut, shortcutsCollide } from "../lib/shortcut-recorder";
+import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
 
 /** macOS-only: a bare modifier tap (toggle) / hold (push-to-talk) via the `helm-modifier-key` helper. */
 const MAC_SHORTCUT_PRESETS = [
@@ -78,6 +81,22 @@ const SHORTCUT_PRESETS = [
   { label: "⌘ / Ctrl + Shift + D", value: "CommandOrControl+Shift+D" },
   { label: "Option / Alt + D", value: "Alt+D" },
 ] as const;
+
+/** Talk to Agent presets. ⌘ Space is opt-in only (macOS Spotlight owns it by default). */
+const MAC_AGENT_SHORTCUT_PRESETS = [
+  { label: "Right Command (⌘): tap to toggle, hold to talk", value: "RightCommand" },
+] as const;
+
+const AGENT_SHORTCUT_PRESETS = [
+  { label: "Option / Alt + Space", value: "Alt+Space" },
+  { label: "⌘ / Ctrl + Space", value: "CommandOrControl+Space" },
+  { label: "⌘ / Ctrl + Shift + Space", value: "CommandOrControl+Shift+Space" },
+  { label: "Option / Alt + Shift + Space", value: "Alt+Shift+Space" },
+] as const;
+
+const SPOTLIGHT_HINT = "If ⌘ Space is taken by Spotlight, disable Spotlight's shortcut in System Settings → Keyboard or pick Option + Space.";
+
+const isCommandSpace = (shortcut: string, isMac: boolean) => isMac && normalizeShortcut(shortcut, true) === "command+space";
 
 const LANGUAGE_OPTIONS = [
   { value: "", label: "Auto-detect" },
@@ -162,11 +181,159 @@ function fmtDuration(ms: number): string {
   return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
+/**
+ * Global hotkey recorder shared by Dictate & Paste and Talk to Agent: captures any modifier+key combo
+ * on keydown, or a bare modifier (e.g. Right Option) on keyup, plus one-click presets.
+ */
+function HotkeyField({
+  kind, label, value, isMac, presets, recordingPrompt, onCommit, onRecordingChange, onNotice, presetBlockedReason, children,
+}: {
+  kind: "dictate" | "agent";
+  label: string;
+  value: string;
+  isMac: boolean;
+  presets: ReadonlyArray<{ label: string; value: string }>;
+  recordingPrompt: string;
+  onCommit: (shortcut: string) => void;
+  /** Recording pauses the live global hotkeys (true) and restores them when cancelled (false). */
+  onRecordingChange: (recording: boolean) => void;
+  onNotice: (notice: string | undefined) => void;
+  presetBlockedReason?: (value: string) => string | undefined;
+  children?: React.ReactNode;
+}) {
+  const [recordingShortcut, setRecordingShortcut] = useState(false);
+  const [shortcutRecorder] = useState(() => createShortcutRecorder(isMac));
+  const shortcutCaptureRef = useRef<HTMLButtonElement | null>(null);
+
+  const beginShortcutRecording = () => {
+    if (recordingShortcut) {
+      setRecordingShortcut(false);
+      onRecordingChange(false);
+      return;
+    }
+    onNotice(undefined);
+    shortcutRecorder.reset();
+    setRecordingShortcut(true);
+    // Temporarily unregister the active global hotkeys so pressing a similar combo won't trigger dictation mid-capture.
+    onRecordingChange(true);
+    setTimeout(() => shortcutCaptureRef.current?.focus(), 0);
+  };
+
+  const cancelShortcutRecording = () => {
+    if (!recordingShortcut) return;
+    setRecordingShortcut(false);
+    onRecordingChange(false);
+  };
+
+  const commitShortcut = (shortcut: string) => {
+    shortcutRecorder.reset();
+    setRecordingShortcut(false);
+    onNotice(undefined);
+    onCommit(shortcut);
+  };
+
+  // Combos are captured on keydown; a bare modifier (e.g. Right Option) is captured when it is
+  // released without any other key in between.
+  const handleShortcutKeyUp = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!recordingShortcut) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const captured = shortcutRecorder.keyUp(event);
+    if (captured.ok) commitShortcut(captured.accelerator);
+  };
+
+  const handleShortcutKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!recordingShortcut) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const captured = shortcutRecorder.keyDown(event);
+    if (!captured.ok) {
+      if (captured.reason === "cancel") {
+        cancelShortcutRecording();
+      } else if (captured.reason === "needs-modifier") {
+        onNotice("Include Cmd, Ctrl, or Option/Alt (or use a Function key like F5).");
+      } else if (captured.reason === "unsupported") {
+        onNotice("That key is not supported as a global hotkey. Try another combination.");
+      }
+      return;
+    }
+    commitShortcut(captured.accelerator);
+  };
+
+  const recorderAttrs = kind === "agent" ? { "data-agent-shortcut-recorder": true } : { "data-shortcut-recorder": true };
+  const captureAttrs = kind === "agent" ? { "data-agent-shortcut-capture": true } : { "data-shortcut-capture": true };
+
+  return (
+    <div className="flex flex-col gap-1.5 text-xs" {...recorderAttrs}>
+      <span className="font-medium text-fg-2">{label}</span>
+      <div className="flex items-center gap-2">
+        <button
+          ref={shortcutCaptureRef}
+          type="button"
+          {...captureAttrs}
+          onClick={beginShortcutRecording}
+          onKeyDown={handleShortcutKeyDown}
+          onKeyUp={handleShortcutKeyUp}
+          onBlur={cancelShortcutRecording}
+          className={`flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border px-2.5 text-left text-xs transition-colors ${
+            recordingShortcut
+              ? "border-info bg-info-soft/20 text-fg ring-2 ring-info/30"
+              : "border-line bg-field text-fg hover:border-line-2"
+          }`}
+        >
+          <span className="flex min-w-0 items-center gap-2 truncate">
+            <Keyboard size={13} className={recordingShortcut ? "shrink-0 text-info" : "shrink-0 text-fg-3"} />
+            {recordingShortcut ? (
+              <span className="truncate font-medium text-info">{recordingPrompt}</span>
+            ) : value ? (
+              <span className="truncate font-mono text-xs font-medium text-fg">{formatAcceleratorLabel(value, isMac)}</span>
+            ) : (
+              <span className="truncate text-xs text-fg-3">Off · click to record a hotkey</span>
+            )}
+          </span>
+          <span className="shrink-0 text-2xs text-fg-3">
+            {recordingShortcut ? "Listening" : "Record"}
+          </span>
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        {presets.map((preset) => {
+          const activePreset = value === preset.value;
+          const blocked = activePreset ? undefined : presetBlockedReason?.(preset.value);
+          return (
+            <button
+              key={preset.value}
+              type="button"
+              title={blocked ?? preset.label}
+              disabled={Boolean(blocked)}
+              onClick={() => {
+                setRecordingShortcut(false);
+                onNotice(undefined);
+                onCommit(preset.value);
+              }}
+              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                activePreset
+                  ? "border-info/60 bg-info-soft/20 text-fg"
+                  : "border-line bg-surface text-fg-3 hover:border-line-2 hover:text-fg-2"
+              }`}
+            >
+              {formatAcceleratorLabel(preset.value, isMac)}
+            </button>
+          );
+        })}
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export function DictationSettings() {
-  const { callSystem, notify, openSettings } = useHelmStore(useShallow((s) => ({
+  const { callSystem, notify, openSettings, roles, defaultRoleId } = useHelmStore(useShallow((s) => ({
     callSystem: s.callSystem,
     notify: s.notify,
     openSettings: s.openSettings,
+    roles: s.roles,
+    defaultRoleId: s.defaultRoleId,
   })));
   const action = useAction();
 
@@ -181,11 +348,11 @@ export function DictationSettings() {
     return last && !last.registered ? last.error : undefined;
   });
   const [shortcutNeedsPermission, setShortcutNeedsPermission] = useState(() => getLastShortcutRegistration()?.errorCode === "permission_denied");
-  const [recordingShortcut, setRecordingShortcut] = useState(false);
-  const shortcutCaptureRef = useRef<HTMLButtonElement | null>(null);
+  const [agentShortcutNotice, setAgentShortcutNotice] = useState<string | undefined>(() => getLastShortcutRegistration()?.agentError);
+  const [agentNeedsPermission, setAgentNeedsPermission] = useState(() => getLastShortcutRegistration()?.agentErrorCode === "permission_denied");
   const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
-  const [shortcutRecorder] = useState(() => createShortcutRecorder(isMac));
   const shortcutPresets = isMac ? [...MAC_SHORTCUT_PRESETS, ...SHORTCUT_PRESETS] : SHORTCUT_PRESETS;
+  const agentShortcutPresets = isMac ? [...MAC_AGENT_SHORTCUT_PRESETS, ...AGENT_SHORTCUT_PRESETS] : AGENT_SHORTCUT_PRESETS;
 
   // Microphone setups & profiles (Vaani-style hardware memory)
   const [mics, setMics] = useState<AudioInputDevice[]>([]);
@@ -272,68 +439,32 @@ export function DictationSettings() {
     setConfig(res.config);
     setStatus(res.status);
     setCachedDictationConfig(res.config);
-    if (patch.shortcut !== undefined || patch.enabled !== undefined) {
+    if (patch.shortcut !== undefined || patch.enabled !== undefined || patch.agentShortcut !== undefined || patch.agentRoleId !== undefined) {
       const reg = await syncDictationShortcut(res.config);
-      setShortcutNotice(reg && !reg.registered ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
+      setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
+      const agentFailed = Boolean(reg && res.config.enabled && res.config.agentShortcut && !reg.agentRegistered);
+      setAgentShortcutNotice(agentFailed ? (reg?.agentError ?? `Could not register ${formatAcceleratorLabel(res.config.agentShortcut, isMac)}`) : undefined);
+      setAgentNeedsPermission(reg?.agentErrorCode === "permission_denied");
     }
     if (toast) notify(toast);
   }, [callSystem, notify, isMac]);
 
-  const beginShortcutRecording = async () => {
-    if (recordingShortcut) {
-      setRecordingShortcut(false);
-      await syncDictationShortcut(config);
-      return;
-    }
-    setShortcutNotice(undefined);
-    setShortcutNeedsPermission(false);
-    shortcutRecorder.reset();
-    setRecordingShortcut(true);
-    // Temporarily unregister the active global hotkey so pressing a similar combo won't trigger dictation mid-capture.
-    try { await desktopDict?.configureShortcut({ enabled: false, shortcut: "" }); } catch { /* ignore */ }
-    setTimeout(() => shortcutCaptureRef.current?.focus(), 0);
-  };
-
-  const cancelShortcutRecording = () => {
-    if (!recordingShortcut) return;
-    setRecordingShortcut(false);
-    void syncDictationShortcut(config);
-  };
+  // While a hotkey field is recording, pause both global hotkeys so the combo being pressed can't start a recording.
+  const pauseHotkeys = useCallback((recording: boolean) => {
+    if (recording) void desktopDict?.configureShortcut({ enabled: false, shortcut: "" }).catch(() => {});
+    else void syncDictationShortcut(config);
+  }, [desktopDict, config]);
 
   const commitShortcut = (shortcut: string) => {
-    shortcutRecorder.reset();
-    setRecordingShortcut(false);
-    setShortcutNotice(undefined);
     void action.run(() => savePatch({ shortcut }, `Hotkey set to ${formatAcceleratorLabel(shortcut, isMac)}`));
   };
 
-  // Combos are captured on keydown; a bare modifier (e.g. Right Option) is captured when it is
-  // released without any other key in between.
-  const handleShortcutKeyUp = (event: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (!recordingShortcut) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const captured = shortcutRecorder.keyUp(event);
-    if (captured.ok) commitShortcut(captured.accelerator);
-  };
-
-  const handleShortcutKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (!recordingShortcut) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const captured = shortcutRecorder.keyDown(event);
-    if (!captured.ok) {
-      if (captured.reason === "cancel") {
-        cancelShortcutRecording();
-      } else if (captured.reason === "needs-modifier") {
-        setShortcutNotice("Include Cmd, Ctrl, or Option/Alt (or use a Function key like F5).");
-      } else if (captured.reason === "unsupported") {
-        setShortcutNotice("That key is not supported as a global hotkey. Try another combination.");
-      }
-      return;
-    }
-    commitShortcut(captured.accelerator);
+  const commitAgentShortcut = (agentShortcut: string) => {
+    void action.run(() => savePatch(
+      { agentShortcut },
+      agentShortcut ? `Talk to Agent hotkey set to ${formatAcceleratorLabel(agentShortcut, isMac)}` : "Talk to Agent hotkey turned off",
+    ));
   };
 
   const saveSecretKey = async (secretName: string, providerId: DictationProvider) => {
@@ -438,7 +569,19 @@ export function DictationSettings() {
     void action.run(() => savePatch({ snippets: next }, `Saved snippet "${trigger}"`));
   };
 
-  const classifiedError = live.lastError ? classifyDictationIssue(live.lastError.message) : null;
+  const classifiedError = !live.lastError ? null : live.lastError.agentText
+    ? {
+      title: "Voice message not sent",
+      recovery: "Your recording and transcript are saved. Send it again once Helm is connected — no need to re-record.",
+      detail: live.lastError.message,
+      action: { kind: "retry", label: "Send again" } as const,
+    }
+    : classifyDictationIssue(live.lastError.message);
+  // Older pods may not return the Talk to Agent fields yet.
+  const agentShortcut = config.agentShortcut ?? "";
+  const defaultRole = defaultRoleOf({ roles, defaultRoleId });
+  const agentRoleExists = Boolean(config.agentRoleId) && roles.some((role) => role.id === config.agentRoleId);
+  const voiceAgentName = (agentRoleExists ? roles.find((role) => role.id === config.agentRoleId)?.name : defaultRole?.name) ?? "your agent";
   const providerStatusById = new Map((status?.providers ?? []).map((p) => [p.id, p]));
   const activeEngine = status?.activeProvider ?? (config.provider === "auto" ? undefined : config.provider);
   const showSarvamControls = config.provider === "sarvam" || activeEngine === "sarvam" || config.provider === "auto";
@@ -480,6 +623,19 @@ export function DictationSettings() {
             {classifiedError.action.kind === "permissions" && (
               <button type="button" className="btn btn-sm" onClick={() => openSettings("permissions")}>
                 <ShieldCheck size={11} /> {classifiedError.action.label}
+              </button>
+            )}
+            {live.lastError?.agentText && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={action.busy}
+                onClick={() => void action.run(async () => {
+                  await resendVoiceToAgent(live.lastError!.agentText!);
+                  await refresh();
+                })}
+              >
+                <Send size={11} /> Send again
               </button>
             )}
             {live.lastError?.spoolId && (
@@ -545,63 +701,17 @@ export function DictationSettings() {
 
           {/* Shortcut Recorder + Language + Paste behavior */}
           <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5 text-xs" data-shortcut-recorder>
-              <span className="font-medium text-fg-2">Global hotkey (works in any OS app)</span>
-              <div className="flex items-center gap-2">
-                <button
-                  ref={shortcutCaptureRef}
-                  type="button"
-                  data-shortcut-capture
-                  onClick={() => void beginShortcutRecording()}
-                  onKeyDown={handleShortcutKeyDown}
-                  onKeyUp={handleShortcutKeyUp}
-                  onBlur={cancelShortcutRecording}
-                  className={`flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border px-2.5 text-left text-xs transition-colors ${
-                    recordingShortcut
-                      ? "border-info bg-info-soft/20 text-fg ring-2 ring-info/30"
-                      : "border-line bg-field text-fg hover:border-line-2"
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2 truncate">
-                    <Keyboard size={13} className={recordingShortcut ? "shrink-0 text-info" : "shrink-0 text-fg-3"} />
-                    {recordingShortcut ? (
-                      <span className="truncate font-medium text-info">
-                        {isMac ? "Press any shortcut or tap Right Option (⌥) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
-                      </span>
-                    ) : (
-                      <span className="truncate font-mono text-xs font-medium text-fg">
-                        {formatAcceleratorLabel(config.shortcut, isMac)}
-                      </span>
-                    )}
-                  </span>
-                  <span className="shrink-0 text-2xs text-fg-3">
-                    {recordingShortcut ? "Listening" : "Record"}
-                  </span>
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1">
-                {shortcutPresets.map((preset) => {
-                  const activePreset = config.shortcut === preset.value;
-                  return (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      title={preset.label}
-                      onClick={() => {
-                        setRecordingShortcut(false);
-                        void action.run(() => savePatch({ shortcut: preset.value }, `Hotkey set to ${formatAcceleratorLabel(preset.value, isMac)}`));
-                      }}
-                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                        activePreset
-                          ? "border-info/60 bg-info-soft/20 text-fg"
-                          : "border-line bg-surface text-fg-3 hover:border-line-2 hover:text-fg-2"
-                      }`}
-                    >
-                      {formatAcceleratorLabel(preset.value, isMac)}
-                    </button>
-                  );
-                })}
-              </div>
+            <HotkeyField
+              kind="dictate"
+              label="Global hotkey (works in any OS app)"
+              value={config.shortcut}
+              isMac={isMac}
+              presets={shortcutPresets}
+              recordingPrompt={isMac ? "Press any shortcut or tap Right Option (⌥) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
+              onCommit={commitShortcut}
+              onRecordingChange={pauseHotkeys}
+              onNotice={(notice) => { setShortcutNotice(notice); setShortcutNeedsPermission(false); }}
+            >
               {isSingleModifierShortcut(config.shortcut) && !shortcutNotice && (
                 <span className="text-2xs text-fg-3">Tap to start or stop · hold to talk, release to finish. {formatAcceleratorLabel(config.shortcut, isMac)} + another key still works normally.</span>
               )}
@@ -615,7 +725,7 @@ export function DictationSettings() {
                   )}
                 </div>
               )}
-            </div>
+            </HotkeyField>
 
             <label className="flex flex-col gap-1.5 text-xs">
               <span className="font-medium text-fg-2">Spoken language</span>
@@ -656,6 +766,103 @@ export function DictationSettings() {
                 description="Skip browser AGC for cleaner Hinglish"
               />
             </div>
+          </div>
+        </div>
+      </Panel>
+
+      {/* 1b. Talk to Agent: second global hotkey, transcript goes to an agent thread instead of the cursor */}
+      <Panel
+        title="Talk to Agent (Voice Handoff)"
+        icon={Bot}
+        actions={
+          <button
+            type="button"
+            data-test-voice-handoff
+            className={live.phase === "listening" && live.mode === "agent" ? "btn btn-danger btn-sm" : "btn btn-sm"}
+            onClick={() => void toggleDictation({ appName: "Helm Settings", mode: "agent" })}
+          >
+            {live.phase === "listening" && live.mode === "agent" ? (
+              <><Square size={11} fill="currentColor" /> Stop ({fmtDuration(live.durationMs)})</>
+            ) : (live.phase === "transcribing" || live.phase === "polishing") && live.mode === "agent" ? (
+              <><Spinner /> Sending…</>
+            ) : (
+              <><Bot size={12} /> Test Voice Handoff</>
+            )}
+          </button>
+        }
+      >
+        <div className="flex flex-col gap-4 p-4" data-talk-to-agent>
+          <p className="text-xs text-fg-2">
+            Use a second global hotkey from any app to speak straight to your main agent instead of pasting text.
+          </p>
+          {!config.enabled && agentShortcut && (
+            <Pill tone="warn">Turn on dictation above to use this hotkey</Pill>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <HotkeyField
+              kind="agent"
+              label="Talk to Agent hotkey (works in any OS app)"
+              value={agentShortcut}
+              isMac={isMac}
+              presets={agentShortcutPresets}
+              recordingPrompt={isMac ? "Press any shortcut or tap a single modifier like Right Command (⌘) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
+              onCommit={commitAgentShortcut}
+              onRecordingChange={pauseHotkeys}
+              onNotice={(notice) => { setAgentShortcutNotice(notice); setAgentNeedsPermission(false); }}
+              presetBlockedReason={(value) => (shortcutsCollide(config.shortcut, value, isMac) ? "Already your Dictate & Paste hotkey" : undefined)}
+            >
+              {agentShortcut && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button type="button" className="btn btn-ghost btn-sm" data-agent-shortcut-clear onClick={() => commitAgentShortcut("")}>
+                    <X size={11} /> Disable / Clear
+                  </button>
+                  {isSingleModifierShortcut(agentShortcut) && !agentShortcutNotice && (
+                    <span className="text-2xs text-fg-3">Tap to start or stop · hold to talk, release to send.</span>
+                  )}
+                </div>
+              )}
+              {agentShortcutNotice && (
+                <div className="flex flex-wrap items-center gap-1.5 text-2xs text-warn" data-agent-shortcut-error>
+                  <span>{agentShortcutNotice}</span>
+                  {isCommandSpace(agentShortcut, isMac) && <span>{SPOTLIGHT_HINT}</span>}
+                  {agentNeedsPermission && (
+                    <button type="button" className="btn btn-sm" onClick={() => openSettings("permissions")}>
+                      <ShieldCheck size={11} /> Open Settings → Permissions
+                    </button>
+                  )}
+                </div>
+              )}
+              {!agentShortcutNotice && isCommandSpace(agentShortcut, isMac) && (
+                <span className="text-2xs text-fg-3">{SPOTLIGHT_HINT}</span>
+              )}
+            </HotkeyField>
+
+            <label className="flex flex-col gap-1.5 text-xs">
+              <span className="font-medium text-fg-2">Send to</span>
+              <select
+                aria-label="Voice handoff target agent"
+                data-agent-target
+                className="field h-8 text-xs"
+                value={agentRoleExists ? config.agentRoleId : ""}
+                onChange={(e) => void action.run(() => savePatch({ agentRoleId: e.target.value }))}
+              >
+                <option value="">{defaultRole ? `Default agent (${defaultRole.name})` : "Default agent"}</option>
+                {roles.map((role) => (
+                  <option key={role.id} value={role.id}>{role.name}</option>
+                ))}
+              </select>
+              <span className="text-2xs text-fg-3">Posts to {voiceAgentName}&apos;s main thread and wakes it.</span>
+            </label>
+          </div>
+
+          <div className="rounded-lg border border-line bg-field/40 px-3 py-2.5">
+            <Toggle
+              checked={config.agentOpenOnSend ?? false}
+              onChange={(agentOpenOnSend) => void action.run(() => savePatch({ agentOpenOnSend }))}
+              label="Open Helm & show thread after sending"
+              description="Off: stay in your current app; the floating pill confirms when it's sent"
+            />
           </div>
         </div>
       </Panel>

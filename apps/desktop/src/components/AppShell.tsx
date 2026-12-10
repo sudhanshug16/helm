@@ -382,8 +382,9 @@ export function AppShell() {
     const dictation = getDesktopBridge()?.dictation;
     if (!dictation || mode !== "live") return;
     void syncDictationShortcut();
-    const unsubToggle = dictation.onToggle(({ appName, action }) => {
-      void handleDictationHotkey(action, { appName });
+    // `mode: "agent"` comes from the Talk to Agent hotkey: same capture pipeline, transcript goes to an agent thread.
+    const unsubToggle = dictation.onToggle(({ appName, action, mode: voiceMode }) => {
+      void handleDictationHotkey(action, { appName, mode: voiceMode });
     });
     const unsubCancel = dictation.onCancel(() => {
       void cancelDictation();

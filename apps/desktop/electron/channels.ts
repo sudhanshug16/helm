@@ -66,6 +66,7 @@ export const IPC = {
   dictationInsertText: "helm:dictation:insert-text",
   dictationPermissions: "helm:dictation:permissions",
   dictationRequestPermission: "helm:dictation:request-permission",
+  dictationFocusMain: "helm:dictation:focus-main",
   permissionsSnapshot: "helm:permissions:snapshot",
   permissionsRequestOs: "helm:permissions:request-os",
   permissionsOpenOsSettings: "helm:permissions:open-os-settings",
