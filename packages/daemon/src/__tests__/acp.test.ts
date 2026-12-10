@@ -136,13 +136,13 @@ describe("ACP protocol + launch", () => {
     }
     const empty = join(work, "empty-bin");
     mkdirSync(empty, { recursive: true });
-    const withNvm = buildChildPath(empty, undefined, "linux", home).split(":");
+    const withNvm = buildChildPath(empty, undefined, "linux", home, { prefixDirs: [] }).split(":");
     expect(withNvm).toContain(join(home, ".nvm", "versions", "node", "v22.3.0", "bin"));
     expect(withNvm).not.toContain(join(home, ".nvm", "versions", "node", "v18.20.0", "bin"));
     const nodeDir = join(work, "node-bin");
     mkdirSync(nodeDir, { recursive: true });
     writeFileSync(join(nodeDir, "node"), "");
-    expect(buildChildPath(nodeDir, undefined, "linux", home)).not.toContain(".nvm");
+    expect(buildChildPath(nodeDir, undefined, "linux", home, { prefixDirs: [] })).not.toContain(".nvm");
   });
 
   test("an absolute `#!/usr/bin/env node`-style launcher finds its sibling runtime under a stripped PATH", async () => {

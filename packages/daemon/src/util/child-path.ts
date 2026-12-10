@@ -77,6 +77,7 @@ export function buildChildPath(
   command?: string,
   platform: NodeJS.Platform = process.platform,
   home: string | undefined = homedir(),
+  options?: { prefixDirs?: readonly string[] },
 ): string {
   const p = platform === "win32" ? win32 : posix;
   const dirs: string[] = [];
@@ -92,7 +93,7 @@ export function buildChildPath(
   for (const dir of (basePath ?? "").split(p.delimiter)) add(dir);
   if (platform === "win32") return dirs.join(p.delimiter);
 
-  for (const dir of POSIX_PREFIX_DIRS) add(dir);
+  for (const dir of options?.prefixDirs ?? POSIX_PREFIX_DIRS) add(dir);
   if (home) {
     for (const rel of HOME_TOOL_DIRS) {
       const dir = posix.join(home, rel);
