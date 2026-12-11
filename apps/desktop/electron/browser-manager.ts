@@ -3,7 +3,8 @@
  * a native `WebContentsView` in one persistent session (`persist:helm-browser`),
  * so logins survive closing a tab and restarting the app. The same tabs are
  * handed to the connected pod's agents through {@link PodBridge}, which runs
- * agent actions over `webContents.debugger` (CDP 1.3).
+ * agent actions with playwright-core over a filtered CDP relay (`cdp-relay.ts`),
+ * falling back to the built-in runner over `webContents.debugger` (CDP 1.3).
  */
 import {
   BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, session, shell,
@@ -41,6 +42,9 @@ import { AppIconCache, NOTIFICATION_ICON_BUDGET_MS, rasterizeScript, type Resolv
 import { deliverDesktopNotification, type DesktopNotificationOptions } from "./desktop-notifications";
 import { NotificationBannerManager } from "./notification-banners";
 import { PermissionsManager } from "./permissions-manager";
+import { DialogPendingError, DriverUnavailableError, PlaywrightDesktopDriver } from "./playwright-driver";
+import type { RelayDebugger } from "./cdp-relay";
+import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
@@ -121,6 +125,11 @@ export class BrowserManager {
   private metaTimer?: ReturnType<typeof setTimeout>;
   private sessionTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
+  /** Agent actions run through playwright-core over Helm's filtered CDP relay (lazy; see playwright-driver.ts). */
+  private readonly driver: PlaywrightDesktopDriver;
+  /** Set once playwright-core failed to load: actions use the built-in CDP runner from then on. */
+  private playwrightUnavailable = false;
+  private warnedPlaywrightFallback = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
   private readonly storage: BrowserStorage;
@@ -215,6 +224,11 @@ export class BrowserManager {
     }, this.icons);
     const chromeUa = scrubUserAgent(this.ses.getUserAgent());
     this.ses.setUserAgent(chromeUa);
+    this.driver = new PlaywrightDesktopDriver({
+      relayOptions: { chromeVersion: process.versions.chrome, userAgent: chromeUa },
+      load: () => loadPlaywrightCore(undefined, playwrightCandidates(opts.appRoot)),
+      log: (message) => console.info(`[helm-browser] ${message}`),
+    });
     const hints = chromeClientHintHeaders(chromeUa);
     this.ses.webRequest.onBeforeSendHeaders({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
       const headers = details.requestHeaders;
@@ -502,6 +516,13 @@ export class BrowserManager {
       },
     };
     this.tabs.set(tabId, tab);
+    const contents = view.webContents;
+    this.driver.addTab({
+      tabId,
+      debugger: contents.debugger as unknown as RelayDebugger,
+      url: () => (contents.isDestroyed() ? "" : contents.getURL()),
+      title: () => (contents.isDestroyed() ? "" : contents.getTitle()),
+    });
     this.win.contentView.addChildView(view);
     this.extensions.addTab(view.webContents, this.win);
     this.wire(tab);
@@ -542,6 +563,7 @@ export class BrowserManager {
     try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     const contents = tab.view.webContents;
     this.extensions.removeTab(contents);
+    this.driver.removeTab(tabId);
     try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
     if (!contents.isDestroyed()) contents.close();
     if (this.visibleId === tabId) this.visibleId = undefined;
@@ -975,6 +997,7 @@ export class BrowserManager {
     for (const tabId of [...this.tabs.keys()]) {
       try { this.closeTab(tabId); } catch { /* window already closing */ }
     }
+    void this.driver.dispose().catch(() => { /* shutting down */ });
   }
 
   /* --------------------------- agent automation --------------------------- */
@@ -1019,10 +1042,26 @@ export class BrowserManager {
     if (throttleToggle) contents.setBackgroundThrottling(false);
     tab.info.agentActive = true;
     this.changed();
+    const remaining = () => Math.max(1, request.timeoutMs - (Date.now() - started));
+    const legacy = () => runBrowserAction({ send, check, sleep, waitForLoad, isVisible }, request.action);
+    const perform = async () => {
+      if (this.playwrightUnavailable) return await legacy();
+      try {
+        return await this.driver.runAction(request.tabId, request.action, { timeoutMs: remaining(), isVisible, check });
+      } catch (error) {
+        if (!(error instanceof DriverUnavailableError)) throw error;
+        if (error.permanent) this.playwrightUnavailable = true;
+        if (!this.warnedPlaywrightFallback) {
+          this.warnedPlaywrightFallback = true;
+          console.warn(`[helm-browser] playwright-core unavailable, using the built-in CDP runner: ${error.message}`);
+        }
+        return await legacy();
+      }
+    };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
-        runBrowserAction({ send, check, sleep, waitForLoad, isVisible }, request.action),
+        perform(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("Browser action timed out")), Math.max(0, request.timeoutMs - (Date.now() - started)));
         }),
@@ -1030,7 +1069,10 @@ export class BrowserManager {
       check();
       return { ...base, ...result, ok: true, url: contents.getURL(), title: contents.getTitle(), durationMs: Date.now() - started };
     } catch (error) {
-      return { ...base, ok: false, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - started };
+      return {
+        ...base, ok: false, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - started,
+        ...(error instanceof DialogPendingError && { dialog: error.dialog }),
+      };
     } finally {
       clearTimeout(timer);
       if (throttleToggle && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
@@ -1062,6 +1104,7 @@ export class BrowserManager {
     tab.info.loading = contents.isLoading();
     tab.info.canGoBack = contents.navigationHistory.canGoBack();
     tab.info.canGoForward = contents.navigationHistory.canGoForward();
+    this.driver.updateTab(tab.info.tabId);
     if (tab.info.appId) {
       const popped = this.popouts.get(tab.info.appId);
       if (popped && popped.tabId === tab.info.tabId && !popped.window.isDestroyed() && tab.info.title) {

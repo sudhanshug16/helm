@@ -209,6 +209,30 @@ describe("CDP action runner", () => {
     expect(landed.events).toEqual([]);
   });
 
+  test("hover moves the mouse without pressing; hidden tabs hover via DOM pointer events", async () => {
+    const dbg = mockDebugger(() => ({ result: { value: { x: 12, y: 34 } } }));
+    await runBrowserAction(context(guardedCdp(dbg.target)), { kind: "hover", ref: "e3" });
+    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Input.dispatchMouseEvent"]);
+    expect(dbg.calls[1]!.params).toEqual({ x: 12, y: 34, type: "mouseMoved", button: "none", buttons: 0 });
+
+    const hidden = mockDebugger(() => ({ result: { value: { x: 12, y: 34 } } }));
+    await runBrowserAction({ ...context(guardedCdp(hidden.target)), isVisible: () => false }, { kind: "hover", ref: "e3" });
+    expect(hidden.calls.map((call) => call.method)).toEqual(["Runtime.evaluate"]);
+    const expression = String(hidden.calls[0]!.params!.expression);
+    expect(expression).toContain("pointerover");
+    expect(expression).toContain("mouseenter");
+    expect(expression).not.toContain("el.click()");
+  });
+
+  test("dialog answers through Page.handleJavaScriptDialog and explains when none is open", async () => {
+    const dbg = mockDebugger(() => ({}));
+    await runBrowserAction(context(guardedCdp(dbg.target)), { kind: "dialog", accept: true, promptText: "Ada" });
+    expect(dbg.calls).toEqual([{ method: "Page.handleJavaScriptDialog", params: { accept: true, promptText: "Ada" } }]);
+    const none = mockDebugger(() => { throw new Error("No dialog is showing"); });
+    await expect(runBrowserAction(context(guardedCdp(none.target)), { kind: "dialog", accept: false }))
+      .rejects.toThrow("No JavaScript dialog is open on this tab (No dialog is showing)");
+  });
+
   test("select runs the in-page select script on visible and hidden tabs without CDP input", async () => {
     for (const isVisible of [() => true, () => false]) {
       const dbg = mockDebugger(() => ({ result: { value: { value: "canceled", label: "Canceled" } } }));
@@ -355,6 +379,7 @@ describe("CDP action runner", () => {
       { kind: "snapshot_aria", interestingOnly: true }, { kind: "type", ref: "e1", text: "", submit: false }, { kind: "press", key: "Control+a" },
       { kind: "select", ref: "e1", value: "Open" }, { kind: "scroll", direction: "down", amount: 500 }, { kind: "wait", text: "Done" }, { kind: "wait", ms: 50 },
       { kind: "go_back" }, { kind: "go_forward" }, { kind: "reload" }, { kind: "screenshot", fullPage: true },
+      { kind: "hover", ref: "e1" }, { kind: "dialog", accept: true },
     ];
     for (const action of actions) await runBrowserAction(context(guardedCdp(dbg.target)), action);
     for (const method of seen) expect(ALLOWED_CDP_METHODS.has(method)).toBe(true);
@@ -380,6 +405,19 @@ describe("BrowserManager agent actions on background tabs", () => {
     expect(run).toMatch(/finally \{[\s\S]*!contents\.isDestroyed\(\)\) contents\.setBackgroundThrottling\(true\)/);
     expect(run).toContain("tab.view.getVisible()");
     expect(run).toContain("runBrowserAction({ send, check, sleep, waitForLoad, isVisible }");
+  });
+
+  test("runAction drives tabs through the Playwright driver and falls back to the CDP runner only when it is unavailable", () => {
+    const run = manager.slice(manager.indexOf("  async runAction("), manager.indexOf("  private activate("));
+    expect(run).toContain("this.driver.runAction(request.tabId, request.action, { timeoutMs: remaining(), isVisible, check })");
+    expect(run).toContain("if (!(error instanceof DriverUnavailableError)) throw error;");
+    expect(run).toContain("if (this.playwrightUnavailable) return await legacy();");
+    expect(run).toContain("error instanceof DialogPendingError && { dialog: error.dialog }");
+    const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
+    expect(open).toContain("this.driver.addTab({");
+    const close = manager.slice(manager.indexOf("  closeTab("), manager.indexOf("  updateTab("));
+    expect(close.indexOf("this.driver.removeTab(tabId)")).toBeLessThan(close.indexOf("contents.debugger.detach()"));
+    expect(manager).toContain("void this.driver.dispose()");
   });
 });
 

@@ -236,6 +236,8 @@ export type BrowserTabInfo = z.infer<typeof BrowserTabInfo>;
 export const BrowserAction = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("snapshot_aria"), interestingOnly: z.boolean().default(true) }),
   z.object({ kind: z.literal("click"), ref: z.string().min(1) }),
+  /** Move the pointer over an element (menus, tooltips, hover cards). */
+  z.object({ kind: z.literal("hover"), ref: z.string().min(1) }),
   z.object({
     kind: z.literal("type"),
     ref: z.string().min(1),
@@ -266,6 +268,8 @@ export const BrowserAction = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("go_forward") }),
   z.object({ kind: z.literal("reload") }),
   z.object({ kind: z.literal("screenshot"), fullPage: z.boolean().default(false) }),
+  /** Accept or dismiss the JavaScript `alert` / `confirm` / `prompt` / `beforeunload` dialog open on the tab. */
+  z.object({ kind: z.literal("dialog"), accept: z.boolean(), promptText: z.string().optional() }),
 ]);
 export type BrowserAction = z.infer<typeof BrowserAction>;
 export type BrowserActionKind = BrowserAction["kind"];
@@ -287,6 +291,11 @@ export const BrowserActionResult = z.object({
   ariaSnapshot: z.string().optional(),
   /** Present for `screenshot`. */
   screenshot: z.object({ mimeType: z.enum(["image/png", "image/jpeg"]), base64: z.string() }).optional(),
+  /**
+   * A JavaScript dialog is open on the tab (it opened during this action, or blocks it). The page is
+   * frozen until the agent answers with `{ kind: "dialog", accept }`.
+   */
+  dialog: z.object({ type: z.string(), message: z.string(), defaultValue: z.string().optional() }).optional(),
   /** Page state after the action. */
   url: z.string().optional(),
   title: z.string().optional(),

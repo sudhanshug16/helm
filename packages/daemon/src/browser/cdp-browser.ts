@@ -525,6 +525,18 @@ export class CdpBrowserPod {
         await send("Input.dispatchMouseEvent", { ...button, type: "mouseReleased", buttons: 0 });
         break;
       }
+      case "hover": {
+        const point = await evaluate<{ x: number; y: number }>(findRef(action.ref, CLICK_POINT_BODY));
+        await send("Input.dispatchMouseEvent", { ...point, type: "mouseMoved", button: "none", buttons: 0 });
+        break;
+      }
+      case "dialog":
+        try {
+          await send("Page.handleJavaScriptDialog", { accept: action.accept, ...(action.promptText !== undefined && { promptText: action.promptText }) });
+        } catch (error) {
+          throw new Error(`No JavaScript dialog is open on this tab (${error instanceof Error ? error.message : String(error)})`);
+        }
+        break;
       case "type":
         await evaluate(findRef(action.ref, TYPE_PREPARE_BODY));
         if (action.text) await send("Input.insertText", { text: action.text });

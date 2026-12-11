@@ -19,7 +19,7 @@ import {
 } from "@helm/protocol";
 import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
 import {
-  CLICK_POINT_BODY, DOM_CLICK_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody, findRef,
+  CLICK_POINT_BODY, DOM_CLICK_BODY, DOM_HOVER_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody, findRef,
 } from "../../../packages/daemon/src/browser/action-scripts";
 import { keyChord } from "../../../packages/daemon/src/browser/cdp-input";
 
@@ -129,6 +129,7 @@ export const ALLOWED_CDP_METHODS: ReadonlySet<string> = new Set([
   "Page.navigateToHistoryEntry",
   "Page.captureScreenshot",
   "Page.getLayoutMetrics",
+  "Page.handleJavaScriptDialog",
 ]);
 
 /** The subset of Electron's `webContents.debugger` the runner uses (injectable in tests). */
@@ -210,6 +211,22 @@ export async function runBrowserAction(ctx: ActionContext, action: BrowserAction
       await ctx.send("Input.dispatchMouseEvent", { ...button, type: "mouseReleased", buttons: 0 });
       return {};
     }
+    case "hover": {
+      if (hidden) {
+        await evaluate(ctx, findRef(action.ref, DOM_HOVER_BODY));
+        return {};
+      }
+      const point = await evaluate<{ x: number; y: number }>(ctx, findRef(action.ref, CLICK_POINT_BODY));
+      await ctx.send("Input.dispatchMouseEvent", { ...point, type: "mouseMoved", button: "none", buttons: 0 });
+      return {};
+    }
+    case "dialog":
+      try {
+        await ctx.send("Page.handleJavaScriptDialog", { accept: action.accept, ...(action.promptText !== undefined && { promptText: action.promptText }) });
+      } catch (error) {
+        throw new Error(`No JavaScript dialog is open on this tab (${error instanceof Error ? error.message : String(error)})`);
+      }
+      return {};
     case "type":
       await evaluate(ctx, findRef(action.ref, TYPE_PREPARE_BODY));
       if (action.text) {

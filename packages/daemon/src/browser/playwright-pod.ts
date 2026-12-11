@@ -8,6 +8,7 @@ import { BrowserError } from "./extension-hub";
 /* Minimal structural types for the parts of Playwright we use (it is an optional peer dependency). */
 interface PwLocator {
   click(o?: { timeout?: number }): Promise<void>;
+  hover(o?: { timeout?: number }): Promise<void>;
   fill(v: string, o?: { timeout?: number }): Promise<void>;
   press(k: string, o?: { timeout?: number }): Promise<void>;
   count(): Promise<number>;
@@ -25,6 +26,14 @@ interface PwPage {
   screenshot(o?: { fullPage?: boolean; type?: "png" | "jpeg" }): Promise<Uint8Array>;
   close(): Promise<void>;
   isClosed(): boolean;
+  on?(event: "dialog", listener: (dialog: PwDialog) => void): unknown;
+}
+interface PwDialog {
+  type(): string;
+  message(): string;
+  defaultValue(): string;
+  accept(promptText?: string): Promise<void>;
+  dismiss(): Promise<void>;
 }
 interface PwContext {
   newPage(): Promise<PwPage>;
@@ -53,6 +62,8 @@ export class PlaywrightPod {
   private context?: PwContext;
   private launching?: Promise<PwContext>;
   private readonly pages = new Map<number, PwPage>();
+  /** Open JavaScript dialog per tab, answered by `{ kind: "dialog" }`. */
+  private readonly dialogs = new Map<number, PwDialog>();
   private nextTabId = 1;
 
   constructor(
@@ -123,6 +134,8 @@ export class PlaywrightPod {
     const page = await ctx.newPage();
     const tabId = this.nextTabId++;
     this.pages.set(tabId, page);
+    // A page with a `dialog` listener keeps its dialogs open until the agent answers them.
+    page.on?.("dialog", (dialog) => this.dialogs.set(tabId, dialog));
     if (url) await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
     return tabId;
   }
@@ -148,6 +161,20 @@ export class PlaywrightPod {
           const loc = page.locator(`[data-helm-ref="${a.ref.replace(/"/g, "")}"]`);
           if ((await loc.count()) === 0) throw new Error("Unknown ref. Take a fresh ARIA snapshot.");
           await loc.click({ timeout });
+          break;
+        }
+        case "hover": {
+          const loc = page.locator(`[data-helm-ref="${a.ref.replace(/"/g, "")}"]`);
+          if ((await loc.count()) === 0) throw new Error("Unknown ref. Take a fresh ARIA snapshot.");
+          await loc.hover({ timeout });
+          break;
+        }
+        case "dialog": {
+          const dialog = this.dialogs.get(tabId);
+          if (!dialog) throw new Error("No JavaScript dialog is open on this tab");
+          this.dialogs.delete(tabId);
+          if (a.accept) await dialog.accept(a.promptText);
+          else await dialog.dismiss();
           break;
         }
         case "type": {

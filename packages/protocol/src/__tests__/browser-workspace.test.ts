@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   BrowserAction,
+  BrowserActionResult,
   BrowserStreamClientMessage,
   BrowserStreamServerMessage,
   DaemonSystemMethods,
@@ -53,6 +54,17 @@ describe("browser workspace protocol contract", () => {
     expect(BrowserAction.parse({ kind: "select", ref: "e1", value: "Canceled" })).toEqual({ kind: "select", ref: "e1", value: "Canceled" });
     expect(BrowserAction.safeParse({ kind: "select", ref: "", value: "Canceled" }).success).toBe(false);
     expect(BrowserAction.safeParse({ kind: "select", ref: "e1" }).success).toBe(false);
+    expect(BrowserAction.parse({ kind: "hover", ref: "e4" })).toEqual({ kind: "hover", ref: "e4" });
+    expect(BrowserAction.safeParse({ kind: "hover", ref: "" }).success).toBe(false);
+    expect(BrowserAction.parse({ kind: "dialog", accept: true })).toEqual({ kind: "dialog", accept: true });
+    expect(BrowserAction.parse({ kind: "dialog", accept: false, promptText: "Ada" })).toEqual({ kind: "dialog", accept: false, promptText: "Ada" });
+    expect(BrowserAction.safeParse({ kind: "dialog" }).success).toBe(false);
+  });
+
+  test("action results can report an open JavaScript dialog", () => {
+    const result = BrowserActionResult.parse({ requestId: "brw_01M9HA7M0PKJ2VJKVFGHVDCXJK", ok: true, dialog: { type: "prompt", message: "Name?", defaultValue: "Ada" } });
+    expect(result.dialog).toEqual({ type: "prompt", message: "Name?", defaultValue: "Ada" });
+    expect(BrowserActionResult.safeParse({ requestId: "brw_01M9HA7M0PKJ2VJKVFGHVDCXJK", ok: true, dialog: { type: "alert" } }).success).toBe(false);
   });
 
   test("validates browser stream client and server frames", () => {

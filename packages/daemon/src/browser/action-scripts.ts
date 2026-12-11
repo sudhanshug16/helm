@@ -51,6 +51,19 @@ export const DOM_CLICK_BODY = `${CLICK_GEOMETRY}
   return point;
 `;
 
+/** Hover via DOM events for hidden views (pointer/mouse over + enter + move at the element's center). */
+export const DOM_HOVER_BODY = `${CLICK_GEOMETRY}
+  const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: point.x, clientY: point.y };
+  const pointer = (type, extra) => el.dispatchEvent(typeof PointerEvent === 'function'
+    ? new PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra })
+    : new MouseEvent(type, { ...init, ...extra }));
+  const mouse = (type, extra) => el.dispatchEvent(new MouseEvent(type, { ...init, ...extra }));
+  pointer('pointerover'); mouse('mouseover');
+  pointer('pointerenter', { bubbles: false, cancelable: false }); mouse('mouseenter', { bubbles: false, cancelable: false });
+  pointer('pointermove'); mouse('mousemove');
+  return point;
+`;
+
 /** Focus `el` (for `press` with a ref). */
 export const FOCUS_REF_BODY = `
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });

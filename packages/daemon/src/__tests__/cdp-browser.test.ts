@@ -455,6 +455,17 @@ test("select resolves the ref and sets the option in-page, without CDP mouse or 
   expect(transport.commands("Input.dispatchKeyEvent")).toEqual([]);
 });
 
+test("hover moves the mouse to the ref without pressing; dialog answers via Page.handleJavaScriptDialog", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
+  expect(await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "hover", ref: "e2" }) })).toMatchObject({ ok: true });
+  const mouse = transport.commands("Input.dispatchMouseEvent");
+  expect(mouse).toHaveLength(1);
+  expect(mouse[0]!.params).toMatchObject({ type: "mouseMoved" });
+  expect(await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "dialog", accept: false, promptText: "x" }) })).toMatchObject({ ok: true });
+  expect(transport.commands("Page.handleJavaScriptDialog").map((call) => call.params)).toEqual([{ accept: false, promptText: "x" }]);
+});
+
 /* In-page scripts, run against a tiny fake DOM. */
 
 type FakeRect = { left: number; top: number; width: number; height: number };
@@ -606,6 +617,36 @@ test("Playwright select runs the shared in-page matcher on the ref", async () =>
   expect(evaluated).toHaveLength(1);
   expect(evaluated[0]).toContain('"e2"');
   expect(evaluated[0]).toContain("HTMLSelectElement");
+  await pod.close();
+  rmSync(profileDir, { recursive: true, force: true });
+});
+
+test("Playwright hover uses locator.hover; dialog answers the page's pending dialog", async () => {
+  const log: string[] = [];
+  let onDialog: ((dialog: unknown) => void) | undefined;
+  const page = {
+    url: () => "https://example.com/", title: async () => "Example", isClosed: () => false,
+    keyboard: { press: async () => {} },
+    on: (event: string, listener: (dialog: unknown) => void) => { if (event === "dialog") onDialog = listener; },
+    locator: (selector: string) => ({
+      count: async () => (selector.includes("e4") ? 1 : 0),
+      hover: async () => { log.push(`hover:${selector}`); },
+    }),
+  };
+  const silent = { debug() {}, info() {}, warn() {}, error() {} };
+  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
+  const pod = new PlaywrightPod({
+    profileDir, headless: true, enabled: true, logger: silent,
+    loader: async () => ({ chromium: { launchPersistentContext: async () => ({ newPage: async () => page, pages: () => [page], close: async () => {} }) } }),
+  });
+  const run = (action: Record<string, unknown>) => pod.action({ requestId: newId("browserAction"), tabId: 1, action: BrowserAction.parse(action) });
+  await pod.openTab();
+  expect(await run({ kind: "hover", ref: "e4" })).toMatchObject({ ok: true });
+  expect(log).toEqual(['hover:[data-helm-ref="e4"]']);
+  expect(await run({ kind: "dialog", accept: true })).toMatchObject({ ok: false, error: "No JavaScript dialog is open on this tab" });
+  onDialog!({ type: () => "prompt", message: () => "Name?", defaultValue: () => "", accept: async (text?: string) => { log.push(`accept:${text}`); }, dismiss: async () => {} });
+  expect(await run({ kind: "dialog", accept: true, promptText: "Ada" })).toMatchObject({ ok: true });
+  expect(log.at(-1)).toBe("accept:Ada");
   await pod.close();
   rmSync(profileDir, { recursive: true, force: true });
 });

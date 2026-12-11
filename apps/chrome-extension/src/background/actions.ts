@@ -91,6 +91,27 @@ export async function runBrowserAction(
       if (response.errorText || response.isDownload) throw new Error(response.errorText ?? "Navigation opened a download");
       return {};
     }
+    case "hover": {
+      const reference = refs.get(action.ref);
+      if (!reference) throw new Error("Element reference expired. Take a fresh ARIA snapshot.");
+      await inspectTarget(cdp, reference);
+      const node = { backendNodeId: reference.backendNodeId };
+      await cdp("DOM.scrollIntoViewIfNeeded", node);
+      const { quads } = await cdp<{ quads: number[][] }>("DOM.getContentQuads", node);
+      const quad = quads.find((candidate) => candidate.length === 8 && candidate.every(Number.isFinite));
+      if (!quad) throw new Error("Element is outside the viewport");
+      const x = (quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4;
+      const y = (quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4;
+      await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+      return {};
+    }
+    case "dialog":
+      // Answering page dialogs needs `Page.handleJavaScriptDialog`, which this extension's CDP
+      // policy does not grant. The owner can answer the dialog in Chrome.
+      throw new Error(
+        'Action "dialog" is not supported in delegated Chrome tabs. Ask the user to answer the dialog in Chrome, ' +
+        "or use Helm's pod or desktop browser.",
+      );
     case "click":
     case "type": {
       const reference = refs.get(action.ref);
