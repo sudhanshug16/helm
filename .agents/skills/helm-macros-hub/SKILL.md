@@ -89,9 +89,10 @@ Macros live in `<dataDir>/workspace/macros/{personal,shared}/<id>/` (`macro.json
 
 - **Never call `ctx.mcp.call(...)` inside `for`/`while`/`.map`/`.forEach` loops.** Always use batched queries (`includes`, `in` filters) or server-side aggregations (`records_aggregate`).
 - Respect `manifest.budget` defaults (`maxMcpCalls: 20`, `maxCallsPerTool: 5`, `maxDurationMs: 30_000`, `maxRowsReturned: 5_000`).
-- **Generic `_meta.helm` convention:**
-  - `MacroRunner` attaches `_meta.helm: { macroId, runId, userId, deviceId, remainingCalls, remainingRows, deadlineMs, budget: { maxRows, timeoutMs } }` to every MCP `tools/call`.
-  - Any MCP server may return `_meta.helm: { sqlCount, durationMs, rowsReturned, nPlusOne: { count, message }, warnings }` to surface backend N+1s directly in Helm's UI and Hub dashboard.
+- **Generic MCP `_meta` convention (zero Helm coupling required on servers):**
+  - `MacroRunner` attaches generic `_meta.budget: { maxRows, timeoutMs, remainingCalls }` and `_meta.trace: { macroId, runId, userId, deviceId }` (plus `_meta.helm` alias) on every MCP `tools/call`.
+  - Any MCP server can return generic top-level `_meta: { sqlCount, durationMs, rowsReturned, nPlusOne: { count, message }, warnings }` (or `_meta.telemetry` / `_meta.helm`) to surface backend N+1s directly in Helm's UI and Hub dashboard.
+  - Webhook ingress accepts standard `X-Webhook-Dedupe-Key`, `X-Event-Dedupe-Key`, `Idempotency-Key`, or `X-Helm-Dedupe-Key`.
 - **When a backend tool itself has an N+1 or missing capability:** Do NOT work around it with client-side loops — call `helm_report_issue` (redacts secrets automatically; user reviews attachments) so the backend team sees the exact tool, macro, and SQL trace on Helm Hub.
 
 ## Webhooks & Shared-Event Deduplication

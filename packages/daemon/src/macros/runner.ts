@@ -144,11 +144,20 @@ function num(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
 }
 
-/** Parse `_meta.helm` from an MCP response; accepts both `nPlusOne: {count,message}` and `nPlusOneSuspected/nPlusOneDetail`. */
+/**
+ * Parse telemetry from an MCP tool response `_meta`.
+ * Supports generic top-level `_meta` (`sqlCount`, `rowsReturned`, `nPlusOne`, `warnings`),
+ * `_meta.telemetry`, and `_meta.helm` so backend MCP servers never need Helm-specific keys.
+ */
 export function parseResponseMeta(meta: Record<string, unknown> | undefined): ResponseMeta {
-  const helm = meta?.[HELM_MCP_META_KEY];
-  if (!helm || typeof helm !== "object") return {};
-  const h = helm as Record<string, unknown>;
+  if (!meta || typeof meta !== "object") return {};
+  const nested =
+    (meta[HELM_MCP_META_KEY] && typeof meta[HELM_MCP_META_KEY] === "object"
+      ? (meta[HELM_MCP_META_KEY] as Record<string, unknown>)
+      : meta.telemetry && typeof meta.telemetry === "object"
+        ? (meta.telemetry as Record<string, unknown>)
+        : undefined);
+  const h = nested ?? meta;
   const out: ResponseMeta = {};
   const sql = num(h.sqlCount);
   if (sql !== undefined) out.sqlCount = sql;
@@ -349,16 +358,26 @@ export class MacroRunner {
           fail(new MacroBudgetExceededError(`N+1 blocked: ${key} called more than maxCallsPerTool (${budget.maxCallsPerTool}) times`, "nPlusOne"));
         }
       }
+      const remainingCalls = Math.max(0, budget.maxMcpCalls - telemetry.mcpCalls);
+      const remainingRows = Math.max(0, budget.maxRowsReturned - telemetry.rowsReturned);
+      const timeoutMs = Math.max(1, Math.floor(remainingMs));
+      const budgetMeta = { maxRows: remainingRows, timeoutMs, remainingCalls };
+      const traceMeta = {
+        macroId: manifest.id,
+        runId,
+        ...(userId ? { userId } : {}),
+        ...(deviceId ? { deviceId } : {}),
+      };
       const meta = {
+        // Generic standard fields so backend MCP servers never need Helm-specific keys.
+        budget: budgetMeta,
+        trace: traceMeta,
         [HELM_MCP_META_KEY]: {
-          macroId: manifest.id,
-          runId,
-          ...(userId ? { userId } : {}),
-          ...(deviceId ? { deviceId } : {}),
-          remainingCalls: Math.max(0, budget.maxMcpCalls - telemetry.mcpCalls),
-          remainingRows: Math.max(0, budget.maxRowsReturned - telemetry.rowsReturned),
+          ...traceMeta,
+          remainingCalls,
+          remainingRows,
           deadlineMs: Math.floor(Date.now() + remainingMs),
-          budget: { maxRows: Math.max(0, budget.maxRowsReturned - telemetry.rowsReturned), timeoutMs: Math.max(1, Math.floor(remainingMs)) },
+          budget: { maxRows: remainingRows, timeoutMs },
         },
       };
       let result: McpCallResult;

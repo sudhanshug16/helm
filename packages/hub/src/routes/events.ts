@@ -120,7 +120,15 @@ export function eventRoutes(ctx: HubContext): Hono<HubEnv> {
     const { topic, source } = deriveTopic(trailing, url.searchParams, c.req.raw.headers);
     const payload = await readPayload(c.req.raw, ctx.maxWebhookBytes);
     if (payload === "too_large") return c.json({ error: `payload exceeds ${ctx.maxWebhookBytes} bytes` }, 413);
-    const dedupe = c.req.header("x-helm-dedupe-key")?.trim().slice(0, 200) || null;
+    const dedupe =
+      (
+        c.req.header("x-webhook-dedupe-key") ??
+        c.req.header("x-event-dedupe-key") ??
+        c.req.header("idempotency-key") ??
+        c.req.header("x-helm-dedupe-key")
+      )
+        ?.trim()
+        .slice(0, 200) || null;
     const { event, duplicate } = ctx.store.enqueueEvent({
       userId: target.userId,
       scope: target.scope,
