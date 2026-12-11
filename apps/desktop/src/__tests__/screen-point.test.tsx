@@ -14,19 +14,21 @@ import {
   buildScreenPointRequest, normalizeHit, parseScreenPointLine, ScreenPointHelper, ScreenPointHelperError,
 } from "../../electron/screen-point-helper";
 import {
-  formatPointMessage, friendlyRole, parsePointAskConfig, parsePointContext, pointSummary,
+  formatPointMessage, friendlyRole, parsePointAskConfig, parsePointContext, pointIconKind, pointSummary, pointToolStatus,
   POINT_ASK_DEFAULT_SHORTCUT, POINT_CONTEXT_MAX, type PointTarget,
 } from "../lib/point-context";
 import {
-  clampRect, isDrag, placePopover, rectFromPoints, resizePopover, DRAG_THRESHOLD_PX,
+  clampRect, composeCardHeight, isDrag, placePopover, popoverWindowSize, rectFromPoints, resizePopover, DRAG_THRESHOLD_PX,
+  POINT_CHAT_CARD, POINT_COMPOSE_CARD, POINT_COMPOSE_CARD_MAX_HEIGHT, POINT_POPOVER_GAP, POINT_POPOVER_PAD,
 } from "../lib/point-geometry";
 import { buildPointChatSnapshot, fileUrl, pointAgentOptions, reservedHotkeys } from "../lib/point-ask";
 import { MessageRow } from "../components/ThreadMessages";
-import { buildDomHitScript, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
+import { buildDomHitScript, POINT_MARKDOWN_JS, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
 
 installMockElectron();
 const {
-  ScreenPointManager, pointShortcutCollision, parseMediaSourceWindowId, sanitizeChatSnapshot, targetFromDomHit, targetFromOsHit,
+  ScreenPointManager, pointShortcutCollision, parseMediaSourceWindowId, safeExternalUrl, sanitizeChatSnapshot, targetFromDomHit, targetFromOsHit,
+  COMPOSE_SIZE, CHAT_SIZE,
 } = await import("../../electron/screen-point");
 
 const DESKTOP = join(import.meta.dir, "..", "..");
@@ -240,6 +242,25 @@ describe("Point & Ask geometry", () => {
     expect(clampRect({ x: 0, y: 0, width: 5000, height: 5000 }, work, 8)).toEqual({ x: 8, y: 33, width: 1424, height: 859 });
   });
 
+  test("popover windows are the card plus the shadow pad; the composer fits its content within bounds", () => {
+    expect(POINT_POPOVER_PAD).toBe(18);
+    expect(COMPOSE_SIZE).toEqual({ width: POINT_COMPOSE_CARD.width + 36, height: POINT_COMPOSE_CARD.height + 36 });
+    expect(CHAT_SIZE).toEqual({ width: 496, height: 456 });
+    expect(POINT_CHAT_CARD).toEqual({ width: 460, height: 420 });
+    expect(popoverWindowSize({ width: 100, height: 50 }, 10)).toEqual({ width: 120, height: 70 });
+    expect(composeCardHeight(200)).toBe(200);
+    expect(composeCardHeight(10)).toBe(POINT_COMPOSE_CARD.height);
+    expect(composeCardHeight(99_999)).toBe(POINT_COMPOSE_CARD_MAX_HEIGHT);
+    expect(composeCardHeight("tall")).toBe(POINT_COMPOSE_CARD.height);
+    expect(composeCardHeight(Number.NaN)).toBe(POINT_COMPOSE_CARD.height);
+    // The window overlaps the element by the pad so the visible card sits 8px from it.
+    const below = placePopover({ x: 400, y: 300, width: 300, height: 40 }, COMPOSE_SIZE, work, { gap: POINT_POPOVER_GAP, margin: 0 });
+    expect(below.y + POINT_POPOVER_PAD - (300 + 40)).toBe(8);
+    const above = placePopover({ x: 400, y: 800, width: 300, height: 40 }, COMPOSE_SIZE, work, { gap: POINT_POPOVER_GAP, margin: 0 });
+    expect(above.placement).toBe("above");
+    expect(800 - (above.y + above.height - POINT_POPOVER_PAD)).toBe(8);
+  });
+
   test("grows composer → mini-chat downward, or upward when it sits above its element", () => {
     const chat = { width: 456, height: 380 };
     expect(resizePopover({ x: 100, y: 200, width: 476, height: 112 }, chat, work)).toEqual({ x: 100, y: 200, width: 456, height: 380 });
@@ -375,10 +396,13 @@ describe("Point targets + mini-chat state", () => {
     expect(script).toContain("const X = 10, Y = 21");
     expect(script).toContain("password|hidden");
     expect(buildDomHitScript(Number.NaN, 1)).toContain("const X = -1");
-    expect(POINT_OVERLAY_HTML).toContain("border: 1.5px solid #3b82f6");
-    expect(POINT_OVERLAY_HTML).toContain("rgba(59,130,246,0.12)");
-    expect(POINT_POPOVER_HTML).toContain("Ask Helm…");
+    expect(POINT_OVERLAY_HTML).toContain("border: 1.5px solid var(--hl)");
+    expect(POINT_OVERLAY_HTML).toContain("cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(POINT_OVERLAY_HTML).not.toContain('id="banner"');
+    expect(POINT_POPOVER_HTML).toContain("Ask anything about this&#x2026;");
     expect(POINT_POPOVER_HTML).toContain("Open in Helm");
+    expect(POINT_POPOVER_HTML).toContain("border-radius: 18px");
+    expect(POINT_POPOVER_HTML).not.toContain("<select");
   });
 
   test("mini-chat snapshot: question without its block, live stream, tool status, waiting and failures", () => {
@@ -394,7 +418,7 @@ describe("Point targets + mini-chat state", () => {
     const base = { messages: { thr_1: [agentMsg, owner] }, streaming: {}, runs: [run("running")] };
     const working = buildPointChatSnapshot({ state: base, sessionId: "pt_1", threadId: "thr_1", agentName: "Ops" });
     expect(working.phase).toBe("working");
-    expect(working.status).toBe("Running browser_click…");
+    expect(working.status).toBe("Clicking…");
     expect(working.messages.map((m) => [m.role, m.text])).toEqual([["owner", "Refund this order"], ["agent", "Looking up the order."]]);
 
     const streaming = buildPointChatSnapshot({
@@ -410,6 +434,82 @@ describe("Point targets + mini-chat state", () => {
     const sending = buildPointChatSnapshot({ state: { messages: {}, streaming: {}, runs: [] }, sessionId: "pt_1", sending: true, optimistic: ["Hi"] });
     expect(sending).toMatchObject({ phase: "sending", messages: [{ role: "owner", text: "Hi" }] });
     expect(buildPointChatSnapshot({ state: { messages: {}, streaming: {}, runs: [] }, sessionId: "pt_1", error: "offline" })).toMatchObject({ phase: "error", error: "offline" });
+  });
+
+  test("semantic icons by source / app / URL, and friendly tool status", () => {
+    expect(pointIconKind(slackElement)).toBe("chat");
+    expect(pointIconKind({ kind: "region", source: "region", appName: "Slack" })).toBe("region");
+    expect(pointIconKind({ kind: "element", source: "helm-shell" })).toBe("helm");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Calendar", bundleId: "com.apple.iCal" })).toBe("calendar");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Mail" })).toBe("mail");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Terminal" })).toBe("terminal");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Code", bundleId: "com.microsoft.VSCode" })).toBe("code");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Numbers" })).toBe("sheet");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Notes" })).toBe("doc");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Figma" })).toBe("design");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Safari" })).toBe("browser");
+    expect(pointIconKind({ kind: "element", source: "helm-tab", appName: "docs", url: "https://docs.google.com/spreadsheets/d/1" })).toBe("sheet");
+    expect(pointIconKind(adminRow)).toBe("browser");
+    expect(pointIconKind({ kind: "element", source: "os", appName: "Zork" })).toBe("app");
+    expect(pointToolStatus("browser_snapshot")).toBe("Reading page…");
+    expect(pointToolStatus("helm_browser_open")).toBe("Opening page…");
+    expect(pointToolStatus("mcp__github__search_code")).toBe("Searching…");
+    expect(pointToolStatus("helm_task_create")).toBe("Updating tasks…");
+    expect(pointToolStatus("bash")).toBe("Running a command…");
+    expect(pointToolStatus("helm_browser_takeover")).toBe("Running browser takeover…");
+  });
+
+  test("mini-chat links only open plain web / mail URLs", () => {
+    expect(safeExternalUrl("https://example.com/a?b=1&c=2")).toBe("https://example.com/a?b=1&c=2");
+    expect(safeExternalUrl("mailto:me@example.com")).toBe("mailto:me@example.com");
+    for (const bad of ["javascript:alert(1)", "file:///etc/passwd", "x-apple.systempreferences:foo", "data:text/html,hi", "not a url", "", 5, `https://a.b/${"x".repeat(3000)}`]) {
+      expect(safeExternalUrl(bad)).toBeUndefined();
+    }
+  });
+
+  test("page scripts are valid JS and pure ASCII (bundlers escape non-ASCII inside String.raw)", () => {
+    for (const html of [POINT_OVERLAY_HTML, POINT_POPOVER_HTML]) {
+      expect(/[^\x00-\x7f]/.test(html)).toBe(false);
+      const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+      expect(scripts.length).toBe(1);
+      for (const code of scripts) expect(() => new Function(code)).not.toThrow();
+    }
+  });
+
+  test("mini-chat Markdown renders rich answers and never emits raw HTML or unsafe links", () => {
+    const md = new Function(`${POINT_MARKDOWN_JS}\nreturn pointMd;`)() as (text: string) => string;
+    const html = md([
+      "### Plan", "", "Some **bold**, *italic*, ~~old~~ and `a<b>` code.", "",
+      "- one", "  - nested", "- [x] done", "", "3. three", "4. four", "",
+      "> quoted **text**", "", "```ts", "const x = '<script>alert(1)</script>';", "```", "",
+      "| A | B |", "|---|---|", "| 1 | <i>2</i> |", "",
+      "[site](https://example.com/?a=1&b=2) and https://helm.test/x.",
+      "[evil](javascript:alert(1)) <img src=x onerror=alert(1)> <a href=\"javascript:x\">y</a>",
+    ].join("\n"));
+    expect(html).toContain("<h5>Plan</h5>"); // ### → the smallest heading size in the mini-chat
+    expect(md("# Big")).toBe("<h3>Big</h3>");
+    expect(html).toContain("<strong>bold</strong>");
+    expect(html).toContain("<em>italic</em>");
+    expect(html).toContain("<del>old</del>");
+    expect(html).toContain("<code>a&lt;b&gt;</code>");
+    expect(html).toContain("<ul><li>one<ul><li>nested</li></ul></li><li><span class=\"task done\"></span>done</li></ul>");
+    expect(html).toContain('<ol start="3"><li>three</li><li>four</li></ol>');
+    expect(html).toContain("<blockquote><p>quoted <strong>text</strong></p></blockquote>");
+    expect(html).toContain('<span class="lang">ts</span>');
+    expect(html).toContain('class="cbtn"');
+    expect(html).toContain("const x = &#39;&lt;script&gt;alert(1)&lt;/script&gt;&#39;;");
+    expect(html).toContain("<td>&lt;i&gt;2&lt;/i&gt;</td>");
+    expect(html).toContain('data-href="https://example.com/?a=1&amp;b=2"');
+    expect(html).toContain('data-href="https://helm.test/x"');
+    // Nothing executable: no raw tags from the source, no href / javascript: links.
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script");
+    expect(html).not.toMatch(/<a [^>]*\shref=/);
+    expect(html).toContain("&lt;a href=&quot;javascript:x&quot;&gt;");
+    expect(html).not.toMatch(/data-href="javascript/i);
+    expect(html).toContain("[evil](javascript:alert(1))");
+    // An unterminated fence (mid-stream) still renders as code.
+    expect(md("```js\nlet a = 1")).toContain("<pre><code>let a = 1</code></pre>");
   });
 
   test("main process keeps only well-formed chat fields from the renderer", () => {

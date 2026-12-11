@@ -89,6 +89,57 @@ export function pointAppLabel(target: Pick<PointTarget, "source" | "appName">): 
   return name || (target.source === "region" ? "Screen region" : "App");
 }
 
+/** Semantic icon shown in the hover chip / composer header for a point target. */
+export type PointIconKind =
+  | "chat" | "mail" | "calendar" | "terminal" | "code" | "sheet" | "doc" | "design" | "browser" | "region" | "helm" | "app";
+
+const ICON_RULES: ReadonlyArray<[PointIconKind, RegExp]> = [
+  ["chat", /slack|discord|teams|messages|whatsapp|telegram|signal|messenger|mattermost|zulip|intercom|\bchat/],
+  ["mail", /mail|outlook|superhuman|spark|airmail|mimestream|hey\.com|proton\.me/],
+  ["calendar", /calendar|fantastical|\bcron\b|busycal|ical/],
+  ["terminal", /terminal|iterm|warp|ghostty|alacritty|kitty|wezterm|hyper\b|tmux/],
+  ["code", /xcode|vscode|visual studio|cursor|\bzed\b|jetbrains|intellij|webstorm|pycharm|goland|sublime|nova\b|neovim|\bvim\b|github|gitlab|bitbucket|\bcode\b/],
+  ["sheet", /excel|numbers|spreadsheet|airtable|\bsheets?\b|smartsheet/],
+  ["design", /figma|sketch|photoshop|illustrator|pixelmator|affinity|canva|framer|miro/],
+  ["doc", /notes|notion|obsidian|\bbear\b|craft|textedit|pages|\bword\b|docs?\b|quip|confluence|preview|pdf|readme/],
+  ["browser", /safari|chrome|chromium|firefox|\barc\b|brave|edge|opera|orion|vivaldi|browser/],
+];
+
+/** Which icon to show for a target: by source, then app name / bundle id / URL keywords. */
+export function pointIconKind(target: Pick<PointTarget, "kind" | "source" | "appName" | "bundleId" | "url">): PointIconKind {
+  if (target.kind === "region" || target.source === "region") return "region";
+  if (target.source === "helm-shell") return "helm";
+  let host = "";
+  try { host = target.url ? `${new URL(target.url).hostname} ${new URL(target.url).pathname}` : ""; } catch { /* not a URL */ }
+  const haystack = `${target.appName ?? ""} ${target.bundleId ?? ""} ${host}`.toLowerCase();
+  for (const [kind, rule] of ICON_RULES) if (rule.test(haystack)) return kind;
+  return target.source === "helm-tab" ? "browser" : "app";
+}
+
+/** Human-friendly live status for a running tool call: `browser_click` → `Clicking…`. */
+export function pointToolStatus(tool: string): string {
+  const bare = tool.replace(/^mcp__.+?__/, "").replace(/^helm_/, "").toLowerCase();
+  const rules: Array<[RegExp, string]> = [
+    [/snapshot|screenshot|read_page|page_text|extract|get_text|scrape/, "Reading page…"],
+    [/navigate|open|goto|visit/, "Opening page…"],
+    [/click|press|tap/, "Clicking…"],
+    [/type|fill|input|keyboard/, "Typing…"],
+    [/scroll/, "Scrolling…"],
+    [/search|find|query|grep/, "Searching…"],
+    [/memory|fact|recall/, "Checking memory…"],
+    [/task_(create|update|move)/, "Updating tasks…"],
+    [/task/, "Looking at tasks…"],
+    [/thread_(send|reply)|send_message|post/, "Sending a message…"],
+    [/thread|message|inbox/, "Reading messages…"],
+    [/bash|shell|exec|terminal|command|run/, "Running a command…"],
+    [/read|file|fetch|get|list|view/, "Reading…"],
+    [/write|edit|save|upsert|create/, "Writing…"],
+  ];
+  for (const [rule, label] of rules) if (rule.test(bare)) return label;
+  const words = bare.replace(/[_\-.]+/g, " ").trim();
+  return words ? `Running ${words}…` : "Working…";
+}
+
 /** One-line chip summary: `Slack · "I'll write back to all three…"`. */
 export function pointSummary(target: PointTarget): string {
   const app = pointAppLabel(target);
@@ -242,6 +293,10 @@ export interface PointPopoverState {
   summary: string;
   snippet: string;
   thumb?: string;
+  /** Semantic icon for the context header (`pointIconKind`). */
+  icon?: PointIconKind;
+  /** The popover sits above its anchor: it grows upward (keeps its bottom edge). */
+  growUp?: boolean;
   agents: PointAgentOption[];
   agentRoleId?: string;
   dictationAvailable: boolean;
@@ -265,6 +320,7 @@ export interface PointHoverResult {
   token?: number;
   local?: PointRect;
   appLabel?: string;
+  icon?: PointIconKind;
   snippet?: string;
   hint?: "accessibility" | "region-only";
 }

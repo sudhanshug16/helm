@@ -7,6 +7,30 @@ import type { PointRect } from "./point-context";
 export interface PointXY { x: number; y: number }
 export interface PointSize { width: number; height: number }
 
+/**
+ * Popover window sizing. The window is transparent around the card (room for its soft shadow), so
+ * every window size = card size + 2 × {@link POINT_POPOVER_PAD}. The page reads the same pad.
+ */
+export const POINT_POPOVER_PAD = 18;
+/** Visible gap between the pointed-at element and the card (the window overlaps by the pad). */
+export const POINT_POPOVER_GAP = 8 - POINT_POPOVER_PAD;
+/** Composer pill card (context strip + one-line input + footer); grows with the input up to the max. */
+export const POINT_COMPOSE_CARD: PointSize = { width: 460, height: 119 };
+export const POINT_COMPOSE_CARD_MAX_HEIGHT = 360;
+/** Expanded mini-chat card. */
+export const POINT_CHAT_CARD: PointSize = { width: 460, height: 420 };
+
+/** Card size → popover window size (adds the transparent shadow pad on every side). */
+export function popoverWindowSize(card: PointSize, pad = POINT_POPOVER_PAD): PointSize {
+  return { width: Math.round(card.width + pad * 2), height: Math.round(card.height + pad * 2) };
+}
+
+/** Composer card height the page asked for (`fit`), clamped to the composer's min / max. */
+export function composeCardHeight(requested: unknown): number {
+  const value = typeof requested === "number" && Number.isFinite(requested) ? Math.round(requested) : POINT_COMPOSE_CARD.height;
+  return Math.min(POINT_COMPOSE_CARD_MAX_HEIGHT, Math.max(POINT_COMPOSE_CARD.height, value));
+}
+
 /** A press that moved more than this many px is a drag-to-select, not a click. */
 export const DRAG_THRESHOLD_PX = 8;
 
