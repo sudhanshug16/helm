@@ -260,9 +260,11 @@ describe("CDP action runner", () => {
       expect(el.events).toEqual([{ type: "input", bubbles: true }, { type: "change", bubbles: true }]);
     });
 
-    test("matches by exact trimmed label, then case-insensitively", () => {
+    test("matches by exact trimmed label, then case-insensitively (preserving lowercase 's' and collapsing whitespace)", () => {
       const el = statusSelect();
+      el.options.push({ value: "in_progress", textContent: "In   Progress", label: "In   Progress", disabled: false, selected: false });
       expect(select(el, "Pickup Bag Scan").value).toBe("pickup_bag_scan");
+      expect(select(el, "In Progress")).toEqual({ value: "in_progress", label: "In Progress" });
       expect(select(el, "  Open ").value).toBe("open");
       expect(select(el, "CANCELED").value).toBe("canceled");
       expect(select(el, "pickup bag scan").value).toBe("pickup_bag_scan");

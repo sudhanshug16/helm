@@ -554,10 +554,10 @@ test("ARIA snapshot drops inert, hidden, closed and off-screen fixed UI, and emi
 });
 
 test("ARIA snapshot lists a <select>'s current value and its enabled options, capped for long lists", () => {
-  const statuses = ["Open", "Pickup Bag Scan", "Delivered", "Canceled"];
+  const statuses = ["Open", "Pickup Bag Scan", "In   Progress", "Delivered", "Canceled"];
   const snapshot = runSnapshot([
     {
-      tagName: "SELECT", attrs: { "aria-label": "Status" }, text: "Choose… Open Pickup Bag Scan Delivered Canceled Archived",
+      tagName: "SELECT", attrs: { "aria-label": "Status" }, text: "Choose… Open Pickup Bag Scan In Progress Delivered Canceled Archived",
       options: [
         { value: "", text: "Choose…", disabled: true },
         ...statuses.map((text) => ({ value: text.toLowerCase(), text, selected: text === "Pickup Bag Scan" })),
@@ -571,7 +571,7 @@ test("ARIA snapshot lists a <select>'s current value and its enabled options, ca
     { tagName: "SELECT", attrs: { "aria-label": "Empty" }, options: [] },
   ]);
   const lines = snapshot.split("\n");
-  expect(lines[0]).toBe('- combobox "Status" [ref=e1] [value="Pickup Bag Scan"] [options="Open, Pickup Bag Scan, Delivered, Canceled"]');
+  expect(lines[0]).toBe('- combobox "Status" [ref=e1] [value="Pickup Bag Scan"] [options="Open, Pickup Bag Scan, In Progress, Delivered, Canceled"]');
   const shown = Array.from({ length: 20 }, (_, i) => `UTC+${i}`).join(", ");
   expect(lines[1]).toBe(`- combobox "Time zone" [ref=e2] [value="UTC+0"] [options=${JSON.stringify(`${shown}, … (+10 more)`)}]`);
   expect(lines[2]).toBe('- combobox "Empty" [ref=e3]');

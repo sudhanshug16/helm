@@ -87,8 +87,8 @@ export const domSelectBody = (value: string) => `
   const wanted = ${JSON.stringify(value)};
   const trimmed = wanted.trim(), lower = trimmed.toLowerCase();
   const options = Array.from(el.options).filter((o) => !o.disabled);
-  const text = (o) => (o.textContent || '').replace(/\s+/g, ' ').trim();
-  const label = (o) => (o.label || '').replace(/\s+/g, ' ').trim();
+  const text = (o) => (o.textContent || '').replace(/\\s+/g, ' ').trim();
+  const label = (o) => (o.label || '').replace(/\\s+/g, ' ').trim();
   const match = options.find((o) => o.value === wanted)
     || options.find((o) => text(o) === trimmed || label(o) === trimmed)
     || options.find((o) => [o.value.trim(), text(o), label(o)].some((s) => s.toLowerCase() === lower));

@@ -30,7 +30,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
   };
   const buttonLabel = (el) => el.tagName === 'INPUT' && ['submit', 'reset', 'button'].includes(el.type) ? el.value : '';
   const nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || (el.labels && el.labels[0] && el.labels[0].innerText) || (el.tagName === 'SELECT' ? '' : el.innerText) || buttonLabel(el) || '').replace(/\\s+/g,' ').trim().slice(0,120);
-  const optionText = (o) => ((o.label || o.textContent || '') + '').replace(/\s+/g,' ').trim();
+  const optionText = (o) => ((o.label || o.textContent || '') + '').replace(/\\s+/g,' ').trim();
   const selectInfo = (el) => {
     let out = '';
     const all = Array.from(el.options || []);
