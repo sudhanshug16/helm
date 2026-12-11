@@ -492,8 +492,13 @@ describe.skipIf(!executable)("CdpRelay with real playwright-core and Chromium", 
       // Let the OOPIF commit its first compositor frame so Viz hit-testing routes the click into it.
       await frame.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
       const frameRef = /button "Inside OOPIF" \[ref=(f\d+e\d+)\]/.exec(snapshot)![1]!;
-      await page.locator(`aria-ref=${frameRef}`).click();
-      await frame.waitForFunction(() => document.body.dataset.clicked === "yes", null, { timeout: 5_000 });
+      // On slow headless Linux runners, Viz can finish syncing the OOPIF hit-test region
+      // slightly after the first click; retry the real click briefly if needed.
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await page.locator(`aria-ref=${frameRef}`).click();
+        if (await frame.evaluate(() => document.body.dataset.clicked) === "yes") break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
       expect(await frame.evaluate(() => document.body.dataset.clicked)).toBe("yes");
       // The iframe is out-of-process: its commands went over a flat child session.
       expect(dbg.methods.length).toBeGreaterThan(10);
