@@ -10,7 +10,9 @@
  * HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
  *
  * macOS targets built on a Mac also get `resources/bin/helm-modifier-key`, the CGEventTap helper that
- * lets a bare modifier (Right Option, Fn, …) act as the Dictation hotkey (`electron/modifier-hotkey.ts`).
+ * lets a bare modifier (Right Option, Fn, …) act as the Dictation hotkey (`electron/modifier-hotkey.ts`), and
+ * `resources/bin/helm-screen-point`, the Accessibility element hit-tester behind Point & Ask
+ * (`electron/screen-point-helper.ts`).
  */
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -76,33 +78,58 @@ export function sidecarPlan(target: SidecarTarget, desktopDir = DESKTOP_DIR) {
   };
 }
 
-const MODIFIER_KEY_SOURCE = join(DESKTOP_DIR, "scripts", "helm-modifier-key.swift");
+/** Swift helpers compiled next to `helmd` for macOS targets (name = `scripts/<name>.swift` → `resources/bin/<name>`). */
+export const MAC_SWIFT_HELPERS = ["helm-modifier-key", "helm-screen-point"] as const;
+export type MacSwiftHelper = (typeof MAC_SWIFT_HELPERS)[number];
 
-/** `swiftc` invocation for the modifier-key helper; undefined when the target or host is not macOS. */
-export function modifierKeyHelperPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
+/** `swiftc` invocation for a macOS Swift helper; undefined when the target or host is not macOS. */
+export function swiftHelperPlan(name: MacSwiftHelper, target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
   if (!target.startsWith("darwin") || hostPlatform !== "darwin") return undefined;
   const arch = target === "darwin-arm64" ? "arm64" : "x86_64";
-  const outfile = join(desktopDir, "resources", "bin", "helm-modifier-key");
+  const outfile = join(desktopDir, "resources", "bin", name);
+  const source = join(desktopDir, "scripts", `${name}.swift`);
   return {
+    name,
+    source,
     outfile,
-    command: ["swiftc", "-O", "-target", `${arch}-apple-macos13.0`, "-o", outfile, join(desktopDir, "scripts", "helm-modifier-key.swift")],
+    command: ["swiftc", "-O", "-target", `${arch}-apple-macos13.0`, "-o", outfile, source],
   };
 }
 
-function buildModifierKeyHelper(target: SidecarTarget): void {
-  const plan = modifierKeyHelperPlan(target);
+/** `swiftc` invocation for the modifier-key helper; undefined when the target or host is not macOS. */
+export function modifierKeyHelperPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
+  const plan = swiftHelperPlan("helm-modifier-key", target, hostPlatform, desktopDir);
+  return plan && { outfile: plan.outfile, command: plan.command };
+}
+
+/** `swiftc` invocation for the Point & Ask Accessibility hit-tester; undefined when the target or host is not macOS. */
+export function screenPointHelperPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
+  const plan = swiftHelperPlan("helm-screen-point", target, hostPlatform, desktopDir);
+  return plan && { outfile: plan.outfile, command: plan.command };
+}
+
+function buildSwiftHelper(name: MacSwiftHelper, target: SidecarTarget): void {
+  const plan = swiftHelperPlan(name, target);
   if (!plan) {
-    console.log(`helm-modifier-key: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
+    console.log(`${name}: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
     return;
   }
-  if (!existsSync(MODIFIER_KEY_SOURCE)) throw new Error(`Missing ${MODIFIER_KEY_SOURCE}`);
-  console.log(`helm-modifier-key -> ${plan.outfile}`);
+  if (!existsSync(plan.source)) throw new Error(`Missing ${plan.source}`);
+  console.log(`${name} -> ${plan.outfile}`);
   const result = Bun.spawnSync(plan.command, { stdio: ["inherit", "inherit", "inherit"] });
   if (result.exitCode !== 0 || !existsSync(plan.outfile)) {
-    console.error(`helm-modifier-key build failed (exit ${result.exitCode ?? "signal"})`);
+    console.error(`${name} build failed (exit ${result.exitCode ?? "signal"})`);
     process.exit(result.exitCode || 1);
   }
   chmodSync(plan.outfile, 0o755);
+}
+
+function buildModifierKeyHelper(target: SidecarTarget): void {
+  buildSwiftHelper("helm-modifier-key", target);
+}
+
+function buildScreenPointHelper(target: SidecarTarget): void {
+  buildSwiftHelper("helm-screen-point", target);
 }
 
 if (import.meta.main) {
@@ -134,6 +161,7 @@ if (import.meta.main) {
   console.log(`helmd sidecar ready: ${(statSync(plan.outfile).size / 1024 / 1024).toFixed(1)} MB`);
 
   buildModifierKeyHelper(target);
+  buildScreenPointHelper(target);
 
   // Bundle pre-installed browser extensions (uBlock Origin) into resources/extensions/ for extraResources.
   await prepareBundledExtensions(DESKTOP_DIR);

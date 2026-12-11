@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Blocks, Boxes, Brain, Clock, Copy, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
+import { Blocks, Boxes, Brain, Clock, Copy, CornerDownLeft, Crosshair, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
 import { copyableTabUrl, currentTab } from "../lib/browser";
+import { getDesktopBridge } from "../lib/desktop-bridge";
+import { startPointAsk } from "../lib/point-ask";
+import { readPointAskConfig } from "../lib/point-context";
+import { formatAcceleratorLabel } from "../lib/shortcut-recorder";
 import { ProjectDot } from "./ProjectPicker";
 import { defaultRoleOf, useHelmStore, type Section, type SettingsTab } from "../store/useHelmStore";
 import { sidebarAgents } from "./SidebarNav";
@@ -17,6 +21,13 @@ export function sectionMeta(id: Section, shortcut: number | undefined, waiting: 
   const keys = shortcut ? `${mod}${shortcut}` : undefined;
   if (id !== "inbox" || waiting <= 0) return keys;
   return keys ? `${waiting} waiting · ${keys}` : `${waiting} waiting`;
+}
+
+/** The Point & Ask hotkey label for the palette (`⌥⇧Space`), when one is set. */
+function pointAskMeta(): string | undefined {
+  const config = readPointAskConfig();
+  if (!config.enabled || !config.shortcut) return undefined;
+  return formatAcceleratorLabel(config.shortcut, modKey === "⌘");
 }
 
 type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
@@ -98,6 +109,11 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       { key: "browser-extensions", group: "Commands", title: "Browser: Extensions", icon: <Puzzle size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("extensions"); } },
       { key: "ublock-dashboard", group: "Commands", title: "uBlock Origin: Open Dashboard", icon: <Shield size={15} />, run: () => useHelmStore.getState().nativeBrowser?.openExtensionOptions?.({ id: "bundled:ublock-origin" }) },
       { key: "record-clip", group: "Commands", title: "Record Clip (Loom)", meta: `⇧${modKey}2`, icon: <Video size={15} />, run: () => navigate("clips") },
+      ...(getDesktopBridge()?.pointAsk ? [{
+        key: "point-ask", group: "Commands", title: "Point & Ask on screen", meta: pointAskMeta(), icon: <Crosshair size={15} />,
+        // Let the palette close (and its focus restore) before the overlay grabs the screen.
+        run: () => { window.setTimeout(() => { void startPointAsk().catch((error: Error) => useHelmStore.getState().notify(error.message)); }, 60); },
+      }] : []),
       { key: "new-web-app", group: "Commands", title: "Add web app", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
       { key: "agent-drawer", group: "Commands", title: "Toggle Agent drawer", meta: `${modKey}J`, icon: <PanelRight size={15} />, run: () => toggleAgentDrawer() },
       ...(activeProjectId ? [{

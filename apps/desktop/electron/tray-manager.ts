@@ -24,6 +24,8 @@ export interface TrayManagerHost {
   isPoppedOut(appId: string): boolean;
   /** Optional session-aware fetch (carries Web App cookies so authenticated favicons load). */
   fetchUrl?: (url: string, signal: AbortSignal) => Promise<Response>;
+  /** Start Point & Ask ("Point & Ask…" menu item; omitted = no item). */
+  pointAsk?: () => void;
 }
 
 interface TrayEntry {
@@ -257,6 +259,10 @@ export class TrayManager {
         label: "Reload",
         click: () => this.host.reloadApp(app.id),
       },
+      ...(this.host.pointAsk ? [
+        { type: "separator" as const },
+        { label: "Point & Ask…", click: () => this.host.pointAsk?.() },
+      ] : []),
       { type: "separator" },
       {
         label: "Hide from status bar",

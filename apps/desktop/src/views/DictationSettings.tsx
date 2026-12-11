@@ -69,6 +69,8 @@ import {
 import { age } from "../lib/presentation";
 import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut, normalizeShortcut, shortcutsCollide } from "../lib/shortcut-recorder";
 import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
+import { syncPointAsk } from "../lib/point-ask";
+import { PointAskSettings } from "./PointAskSettings";
 
 /** macOS-only: a bare modifier tap (toggle) / hold (push-to-talk) via the `helm-modifier-key` helper. */
 const MAC_SHORTCUT_PRESETS = [
@@ -186,10 +188,10 @@ function fmtDuration(ms: number): string {
  * Global hotkey recorder shared by Dictate & Paste and Talk to Agent: captures any modifier+key combo
  * on keydown, or a bare modifier (e.g. Right Option) on keyup, plus one-click presets.
  */
-function HotkeyField({
+export function HotkeyField({
   kind, label, value, isMac, presets, recordingPrompt, onCommit, onRecordingChange, onNotice, presetBlockedReason, children,
 }: {
-  kind: "dictate" | "agent";
+  kind: "dictate" | "agent" | "point";
   label: string;
   value: string;
   isMac: boolean;
@@ -261,8 +263,10 @@ function HotkeyField({
     commitShortcut(captured.accelerator);
   };
 
-  const recorderAttrs = kind === "agent" ? { "data-agent-shortcut-recorder": true } : { "data-shortcut-recorder": true };
-  const captureAttrs = kind === "agent" ? { "data-agent-shortcut-capture": true } : { "data-shortcut-capture": true };
+  const recorderAttrs = kind === "agent" ? { "data-agent-shortcut-recorder": true }
+    : kind === "point" ? { "data-point-shortcut-recorder": true } : { "data-shortcut-recorder": true };
+  const captureAttrs = kind === "agent" ? { "data-agent-shortcut-capture": true }
+    : kind === "point" ? { "data-point-shortcut-capture": true } : { "data-shortcut-capture": true };
 
   return (
     <div className="flex flex-col gap-1.5 text-xs" {...recorderAttrs}>
@@ -449,6 +453,7 @@ export function DictationSettings() {
       const agentFailed = Boolean(reg && res.config.enabled && res.config.agentShortcut && !reg.agentRegistered);
       setAgentShortcutNotice(agentFailed ? (reg?.agentError ?? `Could not register ${formatAcceleratorLabel(res.config.agentShortcut, isMac)}`) : undefined);
       setAgentNeedsPermission(reg?.agentErrorCode === "permission_denied");
+      void syncPointAsk();
     }
     if (toast) notify(toast);
   }, [callSystem, notify, isMac]);
@@ -897,6 +902,9 @@ export function DictationSettings() {
           </div>
         </div>
       </Panel>
+
+      {/* 1c. Point & Ask: point at anything on screen and ask an agent about it */}
+      <PointAskSettings dictation={config} isMac={isMac} />
 
       {/* 2. Speech Recognition Engine (Gemini Transcribe 1 + Vaani Sarvam AI + others) */}
       <Panel

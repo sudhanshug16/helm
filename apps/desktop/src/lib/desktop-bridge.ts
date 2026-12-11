@@ -10,6 +10,7 @@ import type {
 } from "./browser-features";
 import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
+import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type {
   OsPermissionKey,
   OsPermissionsSnapshot,
@@ -352,6 +353,55 @@ export interface DesktopTelemetryApi {
   set(enabled: boolean): Promise<DesktopTelemetryStatus>;
 }
 
+/** A hotkey another Helm feature already owns (collision check). */
+export interface DesktopReservedShortcut { label: string; shortcut: string }
+
+export interface DesktopPointAskConfigureInput {
+  enabled: boolean;
+  /** Electron accelerator; empty = no global hotkey. */
+  shortcut: string;
+  /** Dictate & Paste / Talk to Agent hotkeys: Point & Ask refuses to share them. */
+  reserved?: DesktopReservedShortcut[];
+  agents?: PointAgentOption[];
+  /** Pre-selected agent in the composer. */
+  agentRoleId?: string;
+  /** Show the composer's mic button (Dictation is set up). */
+  dictationAvailable?: boolean;
+  theme?: "dark" | "light";
+}
+
+export interface DesktopPointAskRegistration {
+  ok: boolean;
+  registered: boolean;
+  shortcut: string;
+  error?: string;
+  /** `conflict` (another Helm hotkey), `taken` (another app), `unsupported` (bare modifier), … */
+  errorCode?: string;
+}
+
+/** Main → shell: one question from the floating composer / mini-chat. */
+export interface DesktopPointAskSubmit {
+  sessionId: string;
+  text: string;
+  target: PointTarget;
+  screenshot?: Omit<PointScreenshot, "thumbDataUrl">;
+  agentRoleId?: string;
+  /** Follow-ups reuse the session's thread. */
+  threadId?: string;
+}
+
+export interface DesktopPointAskApi {
+  configure(input: DesktopPointAskConfigureInput): Promise<DesktopPointAskRegistration>;
+  /** Open the pointing overlay on the display under the cursor. */
+  start(): Promise<{ ok: boolean; error?: string }>;
+  /** Push the live mini-chat state (or dictated text) to the open popover. */
+  update(input: { sessionId: string; chat?: PointChatSnapshot; insertText?: string }): void;
+  onSubmit(listener: (payload: DesktopPointAskSubmit) => void): () => void;
+  onOpenThread(listener: (payload: { threadId: string }) => void): () => void;
+  onDictate(listener: (payload: { sessionId: string }) => void): () => void;
+  onClosed(listener: (payload: { sessionId: string }) => void): () => void;
+}
+
 export interface HelmDesktopBridge {
   platform: string;
   window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
@@ -377,6 +427,8 @@ export interface HelmDesktopBridge {
   diagnostics?: DesktopDiagnosticsApi;
   /** Crash & error reporting opt-in / opt-out. */
   telemetry?: DesktopTelemetryApi;
+  /** Point & Ask: point at anything on screen and ask an agent about it. */
+  pointAsk?: DesktopPointAskApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
 }

@@ -16,6 +16,7 @@ import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { Sidecar, findHelmdBinary } from "./sidecar";
+import { ScreenPointManager } from "./screen-point";
 import { registerTelemetryIpc } from "./telemetry";
 import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
 
@@ -31,6 +32,7 @@ let browserManager: BrowserManager | undefined;
 let dictationManager: DictationManager | undefined;
 let permissionsManager: PermissionsManager | undefined;
 let clipsManager: ClipsManager | undefined;
+let screenPointManager: ScreenPointManager | undefined;
 /**
  * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
  * (Never `__dirname`: the bundler inlines it at build time.)
@@ -139,6 +141,8 @@ function buildMenu(): void {
       submenu: [
         ...(DEV_SERVER_URL || !app.isPackaged ? [{ role: "toggleDevTools" as const }, { type: "separator" as const }] : []),
         { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" },
+        { type: "separator" },
+        { label: "Point & Ask…", click: () => { void screenPointManager?.start(); } },
       ],
     },
     // No `Close` (⌘W) accelerator: the shell owns ⌘W (close the active Browser tab, else hide the window on macOS).
@@ -185,6 +189,11 @@ const permissions = () => {
 const clips = () => {
   if (!clipsManager) throw new Error("Clips manager is not ready yet.");
   return clipsManager;
+};
+
+const pointAsk = () => {
+  if (!screenPointManager) throw new Error("Point & Ask is not ready yet.");
+  return screenPointManager;
 };
 
 function registerIpc(): void {
@@ -352,6 +361,14 @@ function registerIpc(): void {
   ipcMain.on(IPC.clipsHideBubble, (event) => {
     if (fromShell(event)) clipsManager?.hideCameraBubble();
   });
+
+  handle(IPC.pointAskConfigure, (input: Parameters<ScreenPointManager["configure"]>[0]) => pointAsk().configure(input));
+  handle(IPC.pointAskStart, () => pointAsk().start());
+  ipcMain.on(IPC.pointAskUpdate, (event, input) => {
+    if (fromShell(event)) screenPointManager?.handleUpdate(input);
+  });
+  // Sent by the Point overlay / popover pages (not the shell): the manager only accepts its own windows.
+  ipcMain.handle(IPC.screenPointInvoke, (event, payload) => screenPointManager?.handleInvoke(event.sender, payload));
 }
 
 let quitting = false;
@@ -360,6 +377,8 @@ let shutdownPromise: Promise<void> | undefined;
 /** Stop the app-managed helmd (never an external one) and close every tab. */
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
+    screenPointManager?.dispose();
+    screenPointManager = undefined;
     clipsManager?.dispose();
     clipsManager = undefined;
     dictationManager?.dispose();
@@ -465,12 +484,24 @@ if (!app.requestSingleInstanceLock()) {
       appRoot: appRoot(),
       permissions: permissionsManager,
       nativeUserAgent,
+      onPointAsk: () => { void screenPointManager?.start(); },
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),
       appRoot: appRoot(),
     });
     clipsManager = new ClipsManager(app.getPath("userData"), () => mainWindow);
+    screenPointManager = new ScreenPointManager({
+      mainWindow: () => mainWindow,
+      surfaces: () => browserManager?.pointSurfaces() ?? [],
+      preloadPath: join(appRoot(), "dist-electron/screen-point-preload.cjs"),
+      appRoot: appRoot(),
+    });
+    if (process.platform === "darwin") {
+      try {
+        app.dock?.setMenu(Menu.buildFromTemplate([{ label: "Point & Ask…", click: () => { void screenPointManager?.start(); } }]));
+      } catch { /* ignore */ }
+    }
     const win = mainWindow;
     win.on("close", (event) => {
       // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.
@@ -479,6 +510,8 @@ if (!app.requestSingleInstanceLock()) {
         win.hide();
         return;
       }
+      screenPointManager?.dispose();
+      screenPointManager = undefined;
       clipsManager?.dispose();
       clipsManager = undefined;
       dictationManager?.dispose();

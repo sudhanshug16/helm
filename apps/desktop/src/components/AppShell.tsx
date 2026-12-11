@@ -9,6 +9,7 @@ import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
 import { startActivityTracking } from "../lib/activity-sharing";
 import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
+import { installPointAskBridge, syncPointAsk } from "../lib/point-ask";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
@@ -437,7 +438,8 @@ export function AppShell() {
     // System-wide Helm Dictation hotkey listener + shortcut sync (stays active even when window is hidden).
     const dictation = getDesktopBridge()?.dictation;
     if (!dictation || mode !== "live") return;
-    void syncDictationShortcut();
+    // Point & Ask re-syncs after dictation so its hotkey never collides with Dictate & Paste / Talk to Agent.
+    void syncDictationShortcut().finally(() => { void syncPointAsk(); });
     // `mode: "agent"` comes from the Talk to Agent hotkey: same capture pipeline, transcript goes to an agent thread.
     const unsubToggle = dictation.onToggle(({ appName, action, mode: voiceMode, view }) => {
       void handleDictationHotkey(action, { appName, mode: voiceMode, ...(view && { osContext: view }) });
@@ -447,6 +449,18 @@ export function AppShell() {
     });
     return () => { unsubToggle(); unsubCancel(); };
   }, [mode, session]);
+  useEffect(() => {
+    // Point & Ask: the floating composer posts through this window's pod connection and streams replies back.
+    if (!getDesktopBridge()?.pointAsk) return;
+    const uninstall = installPointAskBridge();
+    void syncPointAsk();
+    // Agents and theme feed the composer's agent picker / colours.
+    const unsubStore = useHelmStore.subscribe((state, prev) => {
+      if (state.roles !== prev.roles || state.defaultRoleId !== prev.defaultRoleId) void syncPointAsk();
+    });
+    const unsubTheme = useThemePref.subscribe((state, prev) => { if (state.theme !== prev.theme) void syncPointAsk(); });
+    return () => { uninstall(); unsubStore(); unsubTheme(); };
+  }, []);
   useEffect(() => {
     // Surface OS-level permission blocks (e.g. macOS denying Microphone for Slack Huddles) clearly so the user knows it's the OS, not the site.
     const perms = getDesktopBridge()?.permissions;

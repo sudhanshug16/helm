@@ -190,6 +190,11 @@ export function setCachedDictationConfig(config: DictationConfig): void {
   cachedConfig = config;
 }
 
+/** Latest dictation config seen by this window (hotkeys, Talk to Agent target), if loaded. */
+export function getCachedDictationConfig(): DictationConfig | undefined {
+  return cachedConfig;
+}
+
 /* ------------------------- Talk to Agent handoff ------------------------- */
 
 /** Voice handoff target: the configured agent if it still exists, else the default (main) agent. */

@@ -99,6 +99,14 @@ export const IPC = {
   diagnosticsOpenLogs: "helm:diagnostics:open-logs",
   telemetryGet: "helm:telemetry:get",
   telemetrySet: "helm:telemetry:set",
+  /** Shell → main: register / update the Point & Ask hotkey, agents and theme. */
+  pointAskConfigure: "helm:point-ask:configure",
+  /** Shell → main: start pointing (Command Palette). */
+  pointAskStart: "helm:point-ask:start",
+  /** Shell → main: live mini-chat snapshot / dictated text for an open Point & Ask popover. */
+  pointAskUpdate: "helm:point-ask:update",
+  /** Point overlay / popover page → main: one operation (validated against the sender window). */
+  screenPointInvoke: "helm:screen-point:invoke",
 } as const;
 
 /** Main → renderer events. */
@@ -135,4 +143,14 @@ export const EVENTS = {
   clipHudCommand: "helm-clip-hud-command",
   updateProgress: "helm-client-update-progress",
   shortcut: "helm-shell-shortcut",
+  /** Main → shell: send a Point & Ask question (the shell owns the pod connection). */
+  pointAskSubmit: "helm-point-ask-submit",
+  /** Main → shell: open a Point & Ask thread in Helm. */
+  pointAskOpenThread: "helm-point-ask-open-thread",
+  /** Main → shell: toggle dictation into the Point & Ask composer. */
+  pointAskDictate: "helm-point-ask-dictate",
+  /** Main → shell: the floating popover closed (stop pushing updates). */
+  pointAskClosed: "helm-point-ask-closed",
+  /** Main → Point overlay / popover page: the latest render state. */
+  screenPointState: "helm-screen-point-state",
 } as const;

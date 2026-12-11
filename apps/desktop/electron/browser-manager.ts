@@ -106,6 +106,8 @@ export interface BrowserManagerOptions {
    * pages get this honest Electron UA; every other page gets the scrubbed Chrome UA.
    */
   nativeUserAgent?: string;
+  /** Start Point & Ask (tray menu item). */
+  onPointAsk?: () => void;
 }
 
 function uniqueDownloadPath(dir: string, rawName: string): string {
@@ -254,6 +256,7 @@ export class BrowserManager {
       disableTray: (appId) => this.disableAppTray(appId),
       isPoppedOut: (appId) => this.popouts.has(appId),
       fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
+      ...(opts.onPointAsk && { pointAsk: opts.onPointAsk }),
     }, this.icons);
     this.identity = browserIdentity(opts.nativeUserAgent ?? this.ses.getUserAgent(), process.versions.electron);
     this.ses.setUserAgent(this.identity.chrome);
@@ -1895,6 +1898,31 @@ export class BrowserManager {
       this.bridge.syncTabs();
       this.scheduleSaveSession();
     }, 16);
+  }
+
+  /**
+   * On-screen tab views for Point & Ask DOM hit-testing: the main window's visible tab plus every
+   * popped-out Web App window. `viewBounds` is relative to the owning window's content area.
+   */
+  pointSurfaces(): Array<{
+    window: BrowserWindow; contents: WebContents; viewBounds: Electron.Rectangle;
+    tabId: number; appId?: string; appName?: string; title: string; url: string; poppedOut: boolean;
+  }> {
+    const out: ReturnType<BrowserManager["pointSurfaces"]> = [];
+    const add = (window: BrowserWindow, tabId: number, poppedOut: boolean) => {
+      const tab = this.tabs.get(tabId);
+      if (!tab || window.isDestroyed() || tab.view.webContents.isDestroyed()) return;
+      if (!poppedOut && !tab.view.getVisible()) return;
+      const app = tab.info.appId ? this.webApps.find((item) => item.id === tab.info.appId) : undefined;
+      out.push({
+        window, contents: tab.view.webContents, viewBounds: tab.view.getBounds(), tabId, poppedOut,
+        ...(tab.info.appId && { appId: tab.info.appId }), ...(app?.name && { appName: app.name }),
+        title: tab.info.title, url: tab.info.url,
+      });
+    };
+    for (const popped of this.popouts.values()) add(popped.window, popped.tabId, true);
+    if (this.visibleId !== undefined && !this.disposed) add(this.win, this.visibleId, false);
+    return out;
   }
 
   /** Currently visible native tab webContents (for direct dictation paste inside Web Apps / Browser). */

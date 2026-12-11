@@ -157,6 +157,15 @@ const bridge: HelmDesktopBridge = {
     get: () => invoke(IPC.telemetryGet),
     set: (enabled) => invoke(IPC.telemetrySet, enabled),
   },
+  pointAsk: {
+    configure: (input) => invoke(IPC.pointAskConfigure, input),
+    start: () => invoke(IPC.pointAskStart),
+    update: (input) => ipcRenderer.send(IPC.pointAskUpdate, input),
+    onSubmit: (listener) => subscribe(EVENTS.pointAskSubmit, listener),
+    onOpenThread: (listener) => subscribe(EVENTS.pointAskOpenThread, listener),
+    onDictate: (listener) => subscribe(EVENTS.pointAskDictate, listener),
+    onClosed: (listener) => subscribe(EVENTS.pointAskClosed, listener),
+  },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
 };
 

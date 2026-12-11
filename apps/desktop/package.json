@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && bun run build:electron",
-    "build:electron": "bun scripts/build-electron-main.ts && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs && bun build electron/tab-preload.ts --target=node --external=electron --outfile=dist-electron/tab-preload.cjs --format=cjs && bun build electron/overlay-preload.ts --target=node --external=electron --outfile=dist-electron/overlay-preload.cjs --format=cjs && bun scripts/prepare-extension-preload.ts && bun scripts/prepare-playwright-core.ts",
+    "build:electron": "bun scripts/build-electron-main.ts && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs && bun build electron/tab-preload.ts --target=node --external=electron --outfile=dist-electron/tab-preload.cjs --format=cjs && bun build electron/overlay-preload.ts --target=node --external=electron --outfile=dist-electron/overlay-preload.cjs --format=cjs && bun build electron/screen-point-preload.ts --target=node --external=electron --outfile=dist-electron/screen-point-preload.cjs --format=cjs && bun scripts/prepare-extension-preload.ts && bun scripts/prepare-playwright-core.ts",
     "electron:dev": "bun scripts/electron-dev.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json",
     "prepare:extensions": "bun scripts/prepare-extensions.ts",

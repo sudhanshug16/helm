@@ -1,9 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, Eye, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw } from "lucide-react";
+import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, Crosshair, Eye, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw } from "lucide-react";
 import type { AgentRun, ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, latestRun, shortTime } from "../lib/presentation";
+import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { markThreadRead, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { cx, EmptyState, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction } from "./ui";
@@ -168,6 +169,23 @@ export function ViewContextChip({ context }: { context: Required<Pick<ParsedTalk
   </div>;
 }
 
+/** Point & Ask: what the owner pointed at on screen, folded into one quiet "Pointed at …" line. */
+export function PointContextChip({ context }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> }) {
+  const [open, setOpen] = useState(false);
+  return <div className="mt-2" data-point-context>
+    <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
+      title="What you pointed at on screen (shared with the agent)"
+      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-surface px-1.5 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
+      <Crosshair size={11} className="shrink-0 text-info" />
+      <span className="shrink-0 text-fg-3">Pointed at</span>
+      <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
+      {open ? <ChevronDown size={11} className="shrink-0 text-fg-3" /> : <ChevronRight size={11} className="shrink-0 text-fg-3" />}
+    </button>
+    {open && <pre className="selectable mt-1.5 max-h-[320px] overflow-auto rounded-md border border-line bg-field/40 px-2.5 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-fg-2">
+      {context.context.join("\n")}</pre>}
+  </div>;
+}
+
 /** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that jumps to the tab when it is still open. */
 export function TabRefChip({ tabRef }: { tabRef: MessageTabRef }) {
   const { appId, open } = useHelmStore(useShallow((state) => {
@@ -197,11 +215,16 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
-  const { tabRef, body, viewContext } = useMemo(() => {
-    if (!owner) return { tabRef: undefined, body: message.content, viewContext: undefined };
-    const talk = parseTalkToAgentContext(message.content);
+  const { tabRef, body, viewContext, pointContext } = useMemo(() => {
+    if (!owner) return { tabRef: undefined, body: message.content, viewContext: undefined, pointContext: undefined };
+    const point = parsePointContext(message.content);
+    const talk = parseTalkToAgentContext(point.body);
     const parsed = parseMessageTabContext(talk.body);
-    return { ...parsed, viewContext: talk.context ? { context: talk.context, summary: talk.summary } : undefined };
+    return {
+      ...parsed,
+      viewContext: talk.context ? { context: talk.context, summary: talk.summary } : undefined,
+      pointContext: point.context ? { context: point.context, summary: point.summary } : undefined,
+    };
   }, [owner, message.content]);
   return <article id={message.id}
     className={cx("group relative flex gap-3", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
@@ -217,6 +240,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
       <div className={cx("min-w-0", owner && chat && "mt-1 rounded-lg border border-line bg-surface px-3.5 py-2.5")}>
         {tabRef && <TabRefChip tabRef={tabRef} />}
         <Markdown content={body} />
+        {pointContext && <PointContextChip context={pointContext} />}
         {viewContext && <ViewContextChip context={viewContext} />}
       </div>
       {!hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />}
