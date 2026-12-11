@@ -136,6 +136,12 @@ export async function runBrowserAction(
       return { screenshot: { mimeType: "image/png", base64: data } };
     }
     case "press": {
+      if (action.ref) {
+        const reference = refs.get(action.ref);
+        if (!reference) throw new Error("Element reference expired. Take a fresh ARIA snapshot.");
+        await inspectTarget(cdp, reference);
+        await cdp("DOM.focus", { backendNodeId: reference.backendNodeId });
+      }
       const payload = { key: action.key, ...(action.modifiers ? { modifiers: action.modifiers } : {}) };
       await cdp("Input.dispatchKeyEvent", { ...payload, type: "rawKeyDown" });
       await cdp("Input.dispatchKeyEvent", { ...payload, type: "keyUp" });
