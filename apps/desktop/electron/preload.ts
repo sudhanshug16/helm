@@ -4,6 +4,10 @@
  * renderer never sees `ipcRenderer` itself.
  */
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+// Exposes `window.__SENTRY_IPC__` (classic IPC) so the renderer SDK can forward
+// scrubbed events to the main process. Shell frame only; inert unless the
+// renderer initializes Sentry.
+import "@sentry/electron/preload";
 import type { HelmDesktopBridge } from "../src/lib/desktop-bridge";
 import { EVENTS, IPC } from "./channels";
 
@@ -148,6 +152,10 @@ const bridge: HelmDesktopBridge = {
   diagnostics: {
     bundle: () => invoke(IPC.diagnosticsBundle),
     openLogs: () => invoke(IPC.diagnosticsOpenLogs),
+  },
+  telemetry: {
+    get: () => invoke(IPC.telemetryGet),
+    set: (enabled) => invoke(IPC.telemetrySet, enabled),
   },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
 };

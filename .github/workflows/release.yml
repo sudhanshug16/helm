@@ -332,6 +332,11 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      # Optional Sentry source-map upload (all three must be set). SENTRY_AUTH_TOKEN also switches the
+      # renderer / main builds to hidden source maps, which are deleted again before packaging.
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+      SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
     steps:
       - name: Disable Windows Defender real-time scanning
         if: runner.os == 'Windows'
@@ -391,8 +396,38 @@ jobs:
             if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
           fi
 
+      # Crash & error reporting DSN, baked into main.cjs (HELM_SENTRY_DSN) and the renderer (VITE_SENTRY_DSN).
+      # Both are empty when the SENTRY_DSN secret isn't configured, which leaves reporting off.
       - name: Build renderer and Electron bundles
+        env:
+          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
         run: bun run --cwd apps/desktop build
+
+      # Debug-id inject + upload the hidden renderer and main-process source maps for release helm@<version>.
+      - name: Upload source maps to Sentry
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' && env.SENTRY_ORG != '' && env.SENTRY_PROJECT != '' }}
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          sentry_cli() { bun x @sentry/cli@2.58.6 "$@"; }
+          release="helm@${VERSION}"
+          sentry_cli releases new "$release"
+          sentry_cli sourcemaps inject dist/assets dist-electron/main.cjs dist-electron/main.cjs.map
+          sentry_cli sourcemaps upload --release "$release" dist/assets dist-electron/main.cjs dist-electron/main.cjs.map
+          sentry_cli releases finalize "$release"
+
+      # Never ship source maps in the installers (no-op when none were generated).
+      - name: Remove source maps before packaging
+        run: |
+          set -euo pipefail
+          find apps/desktop/dist -name '*.map' -type f -print -delete
+          find apps/desktop/dist-electron -maxdepth 1 -name '*.map' -type f -print -delete
+          leftover="$(grep -rlE '^//# sourceMappingURL=' apps/desktop/dist/assets apps/desktop/dist-electron/main.cjs 2>/dev/null || true)"
+          if [ -n "$leftover" ]; then
+            echo "::error::Bundles still reference source maps: $leftover"
+            exit 1
+          fi
 
       # Artifact names come from electron-builder.yml and match release-client.ts (Helm_<version>_*.dmg/AppImage/deb/exe).
       # On macOS, uses Developer ID Application signing when CSC_LINK + CSC_KEY_PASSWORD secrets are configured;

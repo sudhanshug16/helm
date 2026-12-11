@@ -3,6 +3,7 @@
  * native `WebContentsView` browser tabs, the managed `helmd` sidecar, shared
  * pod config, and the native self-updater.
  */
+import { flushMainSentry, initMainSentry } from "./sentry";
 import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEvent } from "electron";
 import { release } from "node:os";
 import { join } from "node:path";
@@ -15,7 +16,11 @@ import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { Sidecar, findHelmdBinary } from "./sidecar";
+import { registerTelemetryIpc } from "./telemetry";
 import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
+
+// Crash & error reporting first, before anything else can throw (no-op without a DSN or when the user opted out).
+const telemetry = initMainSentry();
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
 /** Origin presented to helmd for the packaged `file://` shell (helmd allows loopback origins). */
@@ -31,7 +36,7 @@ let clipsManager: ClipsManager | undefined;
  * (Never `__dirname`: the bundler inlines it at build time.)
  */
 const appRoot = () => app.getAppPath();
-const sidecar = new Sidecar({ findBinary: () => findHelmdBinary(appRoot()) });
+const sidecar = new Sidecar({ findBinary: () => findHelmdBinary(appRoot()), env: () => telemetry.sidecarEnv() });
 
 /** `http:` / `https:` URL with a host and no embedded credentials. */
 export function validExternalUrl(raw: unknown): string {
@@ -200,6 +205,8 @@ function registerIpc(): void {
     if (open === true) await shell.openExternal(valid);
   });
 
+  registerTelemetryIpc(handle, telemetry);
+
   handle(IPC.podsRead, () => readSharedPodConfig());
   handle(IPC.podsWrite, (configJson: unknown) => {
     if (typeof configJson !== "string") throw new Error("Invalid pod config.");
@@ -360,6 +367,7 @@ function shutdown(): Promise<void> {
     browserManager?.dispose();
     browserManager = undefined;
     await sidecar.shutdownManaged().catch(() => {});
+    await flushMainSentry();
   })();
   return shutdownPromise;
 }

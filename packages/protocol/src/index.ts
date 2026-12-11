@@ -31,3 +31,5 @@ export * from "./dictation";
 export * from "./clips";
 export * from "./hub";
 export * from "./macros";
+export * from "./observability";
+export * from "./sentry-envelope";
