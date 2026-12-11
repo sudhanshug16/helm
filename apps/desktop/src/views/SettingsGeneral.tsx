@@ -177,11 +177,7 @@ function PodConnectionSettings() {
   </SettingsGroup>;
 }
 
-<<<<<<< HEAD
-/** Settings → General: appearance, typing, pod connection, diagnostics. */
-=======
-/** Settings → General: appearance, typing, pod connection, privacy. */
->>>>>>> bd20a2f
+/** Settings → General: appearance, typing, pod connection, diagnostics, privacy. */
 export function GeneralSettings() {
   return <div className="flex flex-col gap-8">
     <AppearanceSettings />

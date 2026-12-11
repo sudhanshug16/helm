@@ -159,6 +159,8 @@ export function modifierMask(event: { altKey: boolean; ctrlKey: boolean; metaKey
 export function isShellShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
   if (/^[pj,1-9]$/i.test(event.key)) return true;
+  // ⌘Esc / Ctrl+Esc steps ⌘1–9 up to the global sidebar (plain Escape still goes to the page).
+  if (event.key === "Escape" && !event.shiftKey) return true;
   // ⇧⌘C / Ctrl+Shift+C copies the current URL (bare ⌘C stays the page's text copy).
   if (event.shiftKey && event.key.toLowerCase() === "c") return true;
   // ⌘T new tab / ⌘W close tab / ⌘L address bar, like Chrome.

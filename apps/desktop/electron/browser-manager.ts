@@ -1120,6 +1120,12 @@ export class BrowserManager {
     if (input.type !== "keyDown") return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     if (!mod || input.alt) return;
+    if (input.key === "Escape" && !input.shift) {
+      // ⌘Esc / Ctrl+Esc from the Find card: step ⌘1–9 up to the global sidebar.
+      event.preventDefault();
+      this.win.webContents.send(EVENTS.shortcut, { key: "Escape", metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: false });
+      return;
+    }
     const key = input.key.toLowerCase();
     if (!SHELL_SHORTCUT.test(input.key) && !BROWSER_SHELL_SHORTCUT.test(input.key)) return;
     // ⌘G / ⇧⌘G / ⌘F stay with the focused Find card; everything else moves to the shell.
@@ -1702,6 +1708,13 @@ export class BrowserManager {
     if (input.key === "Escape" && !mod && !input.alt && !input.control && !input.shift) {
       if (contents.isLoading()) contents.stop();
       this.win.webContents.send(EVENTS.shortcut, { key: "Escape", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false });
+      return;
+    }
+    // ⌘Escape (macOS) / Ctrl+Escape (Linux, Windows): step ⌘1–9 up to the global sidebar. Plain Escape (above)
+    // stays with the page. Focus stays on the page too — the next ⌘1–9 is forwarded from here anyway.
+    if (mod && !input.alt && !input.shift && input.key === "Escape") {
+      event.preventDefault();
+      this.win.webContents.send(EVENTS.shortcut, { key: "Escape", metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: false });
       return;
     }
     // Ctrl+Tab / Ctrl+Shift+Tab cycles Browser tabs on every OS (like Chrome).

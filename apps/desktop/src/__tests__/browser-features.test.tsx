@@ -10,6 +10,7 @@ import { readManifestInfo, UBLOCK_BUNDLED_KEY } from "../../electron/extension-m
 import { fileContainsBytes, purgePoisonedExtensionStorage } from "../../electron/extension-storage-rescue";
 import { patchExtensionPreloadSource } from "../../scripts/prepare-extension-preload";
 import { handleBrowserShortcut } from "../components/AppShell";
+import { PrimaryNav } from "../components/SidebarNav";
 import {
   buildSearchUrl,
   DEFAULT_BROWSER_PREFS,
@@ -321,7 +322,10 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(html).toContain("2 / 9");
     expect(html).toContain("data-zoom-pill");
     expect(html).toContain("120%");
-    expect(html).toContain('aria-label="Mute tab"');
+    // The audio indicator moved with the tabs into the sidebar (Arc-style), under Browser.
+    expect(html).not.toContain('role="tablist"');
+    const nav = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    expect(nav).toMatch(/data-browser-tab="7"[\s\S]*title="Mute tab" aria-label="Mute [^"]+"/);
     expect(html).toContain('data-browser-panel="extensions"');
     expect(html).toContain("Dashboard &amp; Filter Lists");
     expect(html).toContain("data-target-url");

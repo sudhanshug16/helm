@@ -14,9 +14,9 @@ import {
   tabContextLabel, toViewport,
 } from "../lib/browser";
 import { AppShell } from "../components/AppShell";
-import { AgentsNav, AppsNav, sidebarAgents } from "../components/SidebarNav";
+import { AgentsNav, AppsNav, BrowserTabRow, PrimaryNav, sidebarAgents } from "../components/SidebarNav";
 import { AgentDrawer, resolveTabContext } from "../components/AgentDrawer";
-import { BrowserView, TabStrip } from "../views/BrowserView";
+import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
 
 const serverState = useHelmStore.getInitialState();
@@ -298,18 +298,25 @@ describe("Board header projects", () => {
 });
 
 describe("BrowserView", () => {
-  test("Browser chrome: pinned tabs before regular tabs, address bar, takeover and Ask Agent", () => {
+  test("Browser chrome: no top tab strip (tabs live in the sidebar), address bar, takeover and Ask Agent", () => {
     renderState({
       mode: "live", section: "browser", activeBrowserTabId: 3,
       browserTabs: [tab({ tabId: 3, title: "Docs" }), tab({ tabId: 5, title: "Pinned mail", pinned: true }), tab({ tabId: 8, title: "Slack", appId: "app_slack" })],
     });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html.indexOf('data-tab-id="5"')).toBeGreaterThan(-1);
-    expect(html.indexOf('data-tab-id="5"')).toBeLessThan(html.indexOf('data-tab-id="3"'));
-    expect(html).not.toContain('data-tab-id="8"'); // Web App tabs live behind their sidebar entry.
+    expect(html).not.toContain('role="tablist"');
+    expect(html).not.toContain("data-tab-id");
+    // The Address Bar row is now the draggable top chrome, clearing the custom window controls.
+    expect(html).toMatch(/<header data-drag-region="true" data-browser-chrome="true" class="[^"]*h-\[52px\][^"]*pr-\[calc\(0\.75rem\+var\(--wc-pad,0px\)\)\]/);
     expect(html).toContain('aria-label="Address"');
-    expect(html).toContain('aria-label="New tab"');
     expect(html).toContain("Take over");
+
+    // Pinned first, then regular tabs, nested under Browser in the sidebar; Web App tabs stay under their app.
+    const nav = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const browserGroup = nav.slice(nav.indexOf('aria-label="Browser tabs"'));
+    expect(browserGroup.indexOf('data-browser-tab="5"')).toBeGreaterThan(-1);
+    expect(browserGroup.indexOf('data-browser-tab="5"')).toBeLessThan(browserGroup.indexOf('data-browser-tab="3"'));
+    expect(nav).not.toContain('data-browser-tab="8"');
     expect(html).toContain("Ask Agent");
     expect(html).not.toContain('aria-label="Agent drawer"');
     expect(html).toContain("data-browser-canvas");
@@ -348,14 +355,16 @@ describe("BrowserView", () => {
     expect(html).toContain("Resume agent");
   });
 
-  test("TabStrip renders pinned tabs compactly before a divider", () => {
-    const html = renderToStaticMarkup(<TabStrip tabs={[tab({ tabId: 1, title: "One" }), tab({ tabId: 2, title: "Two", pinned: true })]} activeId={1}
-      onSelect={() => {}} onNew={() => {}} onClose={() => {}} onTogglePin={() => {}} />);
-    expect(html.indexOf('data-tab-id="2"')).toBeLessThan(html.indexOf('data-tab-id="1"'));
-    expect(html).toContain('aria-label="Pinned"');
-    expect(html).toContain('aria-hidden="true" class="mx-1 h-4 w-px');
-    expect(html).toContain('aria-label="Close One"');
-    expect(html).toContain('aria-label="Pin One"');
+  test("sidebar Browser tab rows: pinned indicator, hover close on regular tabs only", () => {
+    const regular = renderToStaticMarkup(<BrowserTabRow tab={tab({ tabId: 1, title: "One" })} active
+      onSelect={() => {}} onClose={() => {}} onToggleMute={() => {}} onContext={() => {}} />);
+    expect(regular).toContain('aria-label="Close One"');
+    expect(regular).toContain('aria-current="page"');
+    const pinned = renderToStaticMarkup(<BrowserTabRow tab={tab({ tabId: 2, title: "Two", pinned: true })} active={false}
+      onSelect={() => {}} onClose={() => {}} onToggleMute={() => {}} onContext={() => {}} />);
+    expect(pinned).toContain('aria-label="Pinned"');
+    expect(pinned).toContain('data-pinned="true"');
+    expect(pinned).not.toContain('aria-label="Close Two"');
   });
 
   test("AgentDrawer defaults to the default agent and lists every agent", () => {

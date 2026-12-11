@@ -12,7 +12,8 @@ import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { Toast, toastPlacement } from "../components/AppShell";
 import { AgentDrawer, clampDrawerWidth, DRAWER_DEFAULT_WIDTH } from "../components/AgentDrawer";
 import { MessageRow } from "../components/ThreadMessages";
-import { BrowserView, LoadingStrip, TabStrip } from "../views/BrowserView";
+import { BrowserView, LoadingStrip } from "../views/BrowserView";
+import { BrowserTabRow } from "../components/SidebarNav";
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -143,8 +144,8 @@ describe("browser chrome polish", () => {
   });
 
   test("pinned tabs explain how to unpin", () => {
-    const html = renderToStaticMarkup(<TabStrip tabs={[tab({ tabId: 2, title: "Mail", pinned: true })]} activeId={2}
-      onSelect={() => {}} onNew={() => {}} onClose={() => {}} onTogglePin={() => {}} />);
+    const html = renderToStaticMarkup(<BrowserTabRow tab={tab({ tabId: 2, title: "Mail", pinned: true })} active
+      onSelect={() => {}} onClose={() => {}} onToggleMute={() => {}} onContext={() => {}} />);
     expect(html).toContain("Right-click to unpin");
   });
 });

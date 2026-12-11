@@ -1,13 +1,15 @@
-import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { AppWindow, Bell, BellOff, Blocks, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
+import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Pin, Plus, RotateCcw, RotateCw, Star, Volume2, VolumeX, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
-import { sortWebApps, urlHost } from "../lib/browser";
+import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
+import { navScopeDisplay, shortcutBadge, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
 import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
+import { useBrowserTabMenu } from "./BrowserTabMenu";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, RoleAvatar, Spinner } from "./ui";
 
@@ -80,6 +82,38 @@ export function BrowserTabCount({ count }: { count: number }) {
     className="tnum shrink-0 text-2xs text-fg-3 tabular-nums">{count}</span>;
 }
 
+/**
+ * Quiet ⌘1–9 index badge on the rows the number keys currently target (top-level items in global scope,
+ * the locked item's tabs in item scope). Decorative: the row's tooltip already names the shortcut.
+ */
+export function ScopeBadge({ index, prominent = true, className }: { index: number; prominent?: boolean; className?: string }) {
+  const label = shortcutBadge(index);
+  if (!label) return null;
+  return <span aria-hidden data-scope-badge={label}
+    className={cx("grid h-4 min-w-4 shrink-0 place-items-center rounded-[4px] border border-line font-mono text-2xs leading-none tabular-nums text-fg-3 transition-opacity",
+      !prominent && "opacity-60", className)}>{label}</span>;
+}
+
+/** Crisp, quiet container highlight on the sidebar group ⌘1–9 is locked onto (box-shadow ring: zero layout shift). */
+const scopeGroupRing = "ring-1 ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)] bg-hover/40";
+
+const stepUpHint = `${modKey}1–9 switches tabs here · ${stepUpLabel(modKey)} for global sidebar`;
+
+/**
+ * Wraps the top-level sidebar navigation (Apps & Workspace + Agents) and shows where ⌘1–9 points:
+ * `data-nav-scope` is the effective scope, and right after ⌘Esc / Ctrl+Esc lifts the lock off a
+ * multi-tab item the whole area gets a crisp, quiet focus ring (no layout shift: the ring is a box-shadow).
+ */
+export function NavScopeFrame({ children }: { children: ReactNode }) {
+  const display = useHelmStore((state) => navScopeDisplay(state));
+  return <div data-nav-scope={display === "item" ? "item" : "global"} data-nav-stepped-up={display === "stepped-up" || undefined}
+    title={display === "stepped-up" ? `${modKey}1–9 now targets these sidebar items` : undefined}
+    className={cx("mx-1 flex flex-col rounded-xl pb-1 transition-shadow duration-150",
+      display === "stepped-up" && "bg-hover/30 ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_16%,transparent)]")}>
+    {children}
+  </div>;
+}
+
 const SECTION_META = {
   browser: { label: "Browser", icon: Globe },
   board: { label: "Board", icon: LayoutGrid },
@@ -95,8 +129,10 @@ const SECTION_META = {
 export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaiting: boolean }) {
   const {
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
+    activeBrowserId, browserTabMeta, scopeDisplay,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
     popOutWebApp, dockWebApp, upsertWebApp, openWebAppModal, setSidebarOrder, notify,
+    openBrowser, openBrowserTab, updateBrowserTab, toggleTabMute,
   } = useHelmStore(useShallow((state) => ({
     section: state.section,
     webApps: state.webApps,
@@ -109,6 +145,9 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     poppedOutApps: state.poppedOutApps,
     sidebarOrder: state.sidebarOrder,
     hasNative: !!state.nativeBrowser,
+    activeBrowserId: state.section === "browser" ? currentTab(state)?.tabId : undefined,
+    browserTabMeta: state.browserTabMeta,
+    scopeDisplay: navScopeDisplay(state),
     navigate: state.navigate,
     openWebApp: state.openWebApp,
     newWebAppTab: state.newWebAppTab,
@@ -121,8 +160,13 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     openWebAppModal: state.openWebAppModal,
     setSidebarOrder: state.setSidebarOrder,
     notify: state.notify,
+    openBrowser: state.openBrowser,
+    openBrowserTab: state.openBrowserTab,
+    updateBrowserTab: state.updateBrowserTab,
+    toggleTabMute: state.toggleTabMute,
   })));
   const [menu, setMenu] = useState<AppContextMenuState>();
+  const browserMenu = useBrowserTabMenu();
   const [draggingKey, setDraggingKey] = useState<SidebarItemKey>();
   const [dragOverKey, setDragOverKey] = useState<SidebarItemKey>();
   const menuRef = useRef<HTMLDivElement>(null);
@@ -155,6 +199,18 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
   const currentKeys = items.map((item) => item.key);
   const fail = (error: unknown) => notify(errorText(error));
 
+  const globalBadges = scopeDisplay !== "item";
+  const itemLocked = scopeDisplay === "item";
+  const browserTabsOrdered = sortTabs(browserTabs.filter((tab) => !tab.appId));
+  const newBrowserTab = () => void openBrowserTab({ activate: true }).then((opened) => {
+    useHelmStore.getState().openBrowser(opened.tabId);
+    requestAnimationFrame(() => focusAddressBar());
+  }, fail);
+  const selectBrowserTab = (tabId: number) => {
+    openBrowser(tabId);
+    void updateBrowserTab({ tabId, active: true }).catch(() => {});
+  };
+
   const onDropOn = (targetKey: SidebarItemKey) => {
     if (draggingKey && draggingKey !== targetKey) {
       setSidebarOrder(reorderSidebarKeys(currentKeys, draggingKey, targetKey));
@@ -163,31 +219,73 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     setDragOverKey(undefined);
   };
 
-  return <nav aria-label="Workspace" className="relative flex flex-col gap-px px-2.5">
+  return <nav aria-label="Workspace" data-nav-scope={itemLocked ? "item" : "global"} className="relative flex flex-col gap-px px-1.5">
     <SectionHeader title="Apps & Workspace" addLabel="Add web app" onAdd={() => openWebAppModal({})} />
     {items.map((entry, index) => {
       const shortcut = index < 9 ? `  ${modKey}${index + 1}` : "";
       const isOver = dragOverKey === entry.key && draggingKey && draggingKey !== entry.key;
 
+      const dragProps = {
+        draggable: true,
+        onDragStart: (event: DragEvent<HTMLDivElement>) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); },
+        onDragOver: (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dragOverKey !== entry.key) setDragOverKey(entry.key); },
+        onDragLeave: () => { if (dragOverKey === entry.key) setDragOverKey(undefined); },
+        onDrop: (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); onDropOn(entry.key); },
+        onDragEnd: () => { setDraggingKey(undefined); setDragOverKey(undefined); },
+      };
+      const badge = globalBadges && <ScopeBadge index={index} prominent={scopeDisplay === "stepped-up"} />;
+
+      if (entry.kind === "section" && entry.sectionId === "browser") {
+        const meta = SECTION_META.browser;
+        const locked = itemLocked && section === "browser";
+        // With tabs open the active *tab* row carries the highlight (Arc-style); the start page highlights the header.
+        const headerActive = section === "browser" && activeBrowserId === undefined;
+        return <div key={entry.key} data-sidebar-key={entry.key} data-scope-locked={locked || undefined} {...dragProps}
+          className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
+          <div className={cx("group relative flex items-center rounded-md", headerActive ? "bg-active" : "hover:bg-hover")}>
+            <button type="button" aria-current={headerActive ? "page" : undefined}
+              onClick={(event) => { event.currentTarget.blur(); openBrowser(); }}
+              title={`${meta.label}${shortcut}${locked ? `\n${stepUpHint}` : ""}\nDrag to reorder`}
+              className={cx(row, "pr-7 font-medium", section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+              <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
+              <span className="flex-1 text-left">{meta.label}</span>
+              <BrowserTabCount count={browserTabCount} />
+              {badge}
+            </button>
+            <div className="absolute right-1 flex items-center gap-0.5">
+              <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                title={`New browser tab  ${modKey}T`} aria-label="New browser tab" onClick={newBrowserTab}>
+                <Plus size={11} />
+              </button>
+            </div>
+          </div>
+          {browserTabsOrdered.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
+            className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
+            {browserTabsOrdered.map((tab, tabIndex) => <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
+              badgeIndex={locked ? tabIndex : undefined} audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
+              onSelect={() => selectBrowserTab(tab.tabId)}
+              onClose={() => void closeBrowserTab(tab.tabId).catch(fail)}
+              onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
+              onContext={(point, anchor) => browserMenu.open(tab, point, anchor)} />)}
+          </div>}
+        </div>;
+      }
+
       if (entry.kind === "section") {
         const meta = SECTION_META[entry.sectionId];
         const Icon = meta.icon;
         const active = section === entry.sectionId;
-        return <div key={entry.key} data-sidebar-key={entry.key} draggable
-          onDragStart={(event) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); }}
-          onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dragOverKey !== entry.key) setDragOverKey(entry.key); }}
-          onDragLeave={() => { if (dragOverKey === entry.key) setDragOverKey(undefined); }}
-          onDrop={(event) => { event.preventDefault(); onDropOn(entry.key); }}
-          onDragEnd={() => { setDraggingKey(undefined); setDragOverKey(undefined); }}
+        return <div key={entry.key} data-sidebar-key={entry.key} {...dragProps}
           className={cx("rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
           <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
             title={`${meta.label}${shortcut}\nDrag to reorder`}
-            className={cx(row, "font-medium", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+            // pr-7 keeps the trailing badges in one column with the app / Browser rows (whose right edge holds the hover +).
+            className={cx(row, "pr-7 font-medium", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
             <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
             <span className="flex-1 text-left">{meta.label}</span>
-            {entry.sectionId === "browser" && <BrowserTabCount count={browserTabCount} />}
             {entry.sectionId === "inbox" && count > 0 && <span className="tnum rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
             {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
+            {badge}
           </button>
         </div>;
       }
@@ -203,6 +301,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
       const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
       const hasDot = unread === 0 && !!liveBadge?.hasDot;
       const poppedOut = poppedOutApps.includes(app.id);
+      const locked = itemLocked && app.id === activeAppId;
       const inTray = !!app.showInTray;
       const toggleTray = () => void upsertWebApp({
         id: app.id,
@@ -216,19 +315,14 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         order: app.order,
       }).then(() => notify(inTray ? `${app.name} hidden from status bar` : `${app.name} pinned to status bar`), fail);
 
-      return <div key={entry.key} data-app-id={app.id} data-sidebar-key={entry.key} draggable
-        onDragStart={(event) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); }}
-        onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dragOverKey !== entry.key) setDragOverKey(entry.key); }}
-        onDragLeave={() => { if (dragOverKey === entry.key) setDragOverKey(undefined); }}
-        onDrop={(event) => { event.preventDefault(); onDropOn(entry.key); }}
-        onDragEnd={() => { setDraggingKey(undefined); setDragOverKey(undefined); }}
-        className={cx("flex flex-col rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
+      return <div key={entry.key} data-app-id={app.id} data-sidebar-key={entry.key} data-scope-locked={locked || undefined} {...dragProps}
+        className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
         <div
           onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "app", app, mainTab, anchor: anchorOf(event.currentTarget) }); }}
           className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
-            title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}\nRight-click for options · Drag to reorder`}
+            title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options · Drag to reorder`}
             className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
@@ -239,6 +333,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                 ? <span className="size-1.5 shrink-0 rounded-full bg-info group-hover:opacity-0" role="img" aria-label="Unread activity" title="Unread activity" />
                 : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
                   aria-label="An agent is using this app" title="An agent is using this app" />}
+            {(globalBadges || locked) && <ScopeBadge index={locked ? 0 : index} prominent={locked || scopeDisplay === "stepped-up"} className="group-hover:opacity-0" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
             <button type="button"
@@ -286,7 +381,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
 
         {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
           className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
-          {subTabs.map((subTab) => {
+          {subTabs.map((subTab, subIndex) => {
             const subActive = app.id === activeAppId && activeTabId === subTab.tabId;
             const subLabel = subTab.title || urlHost(subTab.url) || app.name;
             return <div key={subTab.tabId} data-app-subtab={subTab.tabId} className="flex flex-col">
@@ -302,6 +397,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                     subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
                   <SubTabFavicon tab={subTab} />
                   <span className="min-w-0 flex-1 truncate">{subLabel}</span>
+                  {locked && <ScopeBadge index={subIndex + 1} className="group-hover/sub:opacity-0" />}
                 </button>
                 <button type="button"
                   className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
@@ -334,7 +430,61 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     })}
     {!webApps.length && <button type="button" onClick={() => openWebAppModal({})} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
       <Plus size={13} /><span className="truncate">Add web app (Slack, Admin, Gmail…)</span></button>}
+    {browserMenu.menu}
   </nav>;
+}
+
+/**
+ * One regular Browser tab nested under the sidebar's Browser entry (Arc-style), in the same visual pattern
+ * as a Web App sub-tab: favicon / spinner, title, pin / agent / audio indicators, hover close, middle-click
+ * close, and a right-click menu (native OS menu in Helm Desktop, fixed popover otherwise — zero layout shift).
+ */
+export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelect, onClose, onToggleMute, onContext }: {
+  tab: PodBrowserTab;
+  active: boolean;
+  /** ⌘1–9 index while the Browser is the locked scope. */
+  badgeIndex?: number;
+  audible?: boolean;
+  muted?: boolean;
+  onSelect: () => void;
+  onClose: () => void;
+  onToggleMute: () => void;
+  /** Right-click: `point` in window coordinates, `anchor` the row's rect. */
+  onContext: (point: { x: number; y: number }, anchor: { x: number; y: number; width: number; height: number }) => void;
+}) {
+  const label = tab.title || urlHost(tab.url) || "New tab";
+  const showAudio = audible || muted;
+  return <div data-browser-tab={tab.tabId} data-pinned={tab.pinned || undefined}
+    onContextMenu={(event) => {
+      event.preventDefault();
+      const rect = event.currentTarget.getBoundingClientRect();
+      onContext({ x: event.clientX, y: event.clientY }, { x: rect.left, y: rect.top, width: rect.width, height: rect.height });
+    }}
+    // Middle-click closes a regular tab, like Chrome (mousedown is swallowed so it doesn't start autoscroll).
+    onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+    onAuxClick={(event) => { if (event.button === 1 && !tab.pinned) { event.preventDefault(); onClose(); } }}
+    className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
+    <button type="button" aria-current={active ? "page" : undefined}
+      onClick={(event) => { event.currentTarget.blur(); onSelect(); }}
+      title={`${label}\n${tab.url}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
+      className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pl-1.5 text-left text-xs transition-colors",
+        showAudio ? "pr-11" : "pr-6", active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
+      <SubTabFavicon tab={tab} />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
+      {tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
+      {badgeIndex !== undefined && <ScopeBadge index={badgeIndex} className="group-hover/sub:opacity-0" />}
+    </button>
+    {showAudio && <button type="button" className="icon-btn absolute right-6 size-5 text-fg-3 hover:text-fg"
+      title={muted ? "Unmute tab" : "Mute tab"} aria-label={muted ? `Unmute ${label}` : `Mute ${label}`} onClick={onToggleMute}>
+      {muted ? <VolumeX size={10} className="text-warn" /> : <Volume2 size={10} />}
+    </button>}
+    {!tab.pinned && <button type="button"
+      className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+      title={`Close ${label}`} aria-label={`Close ${label}`} onClick={onClose}>
+      <X size={10} />
+    </button>}
+  </div>;
 }
 
 /** Standalone Apps list (used in tests and focused views). */
@@ -418,8 +568,8 @@ export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: Agent
 
 /** Every agent, one click from its chat. */
 export function AgentsNav({ onCreate }: { onCreate: () => void }) {
-  const { roles, webAppsCount, defaultId, activeRoleId, liveAgents, decisions, secretRequests, unread, openAgent } = useHelmStore(useShallow((state) => ({
-    roles: state.roles, webAppsCount: state.webApps.length, defaultId: defaultRoleOf(state)?.id, decisions: state.decisions, secretRequests: state.secretRequests, openAgent: state.openAgent,
+  const { roles, primaryCount, scopeDisplay, defaultId, activeRoleId, liveAgents, decisions, secretRequests, unread, openAgent } = useHelmStore(useShallow((state) => ({
+    roles: state.roles, primaryCount: resolveSidebarItems(state.webApps, state.sidebarOrder).length, scopeDisplay: navScopeDisplay(state), defaultId: defaultRoleOf(state)?.id, decisions: state.decisions, secretRequests: state.secretRequests, openAgent: state.openAgent,
     activeRoleId: state.section === "agents"
       ? state.threads.find((thread) => thread.id === state.threadId)?.roleId ?? state.agentRoleId ?? defaultRoleOf(state)?.id : undefined,
     // Strings (not arrays) so unrelated store updates keep this selector shallow-equal.
@@ -429,7 +579,7 @@ export function AgentsNav({ onCreate }: { onCreate: () => void }) {
   const pending = { decisions, secretRequests };
   const unreadFor = (id: AgentRole["id"]) => unread.split(" ").filter((item) => item.startsWith(`${id}:`))
     .reduce((sum, item) => sum + Number(item.slice(id.length + 1)), 0);
-  return <nav aria-label="Agents" className="mt-4 flex flex-col gap-px px-2.5">
+  return <nav aria-label="Agents" data-nav-scope={scopeDisplay === "item" ? "item" : "global"} className="mt-4 flex flex-col gap-px px-1.5">
     <SectionHeader title="Agents" addLabel="New agent" onAdd={onCreate} />
     {sidebarAgents(roles, defaultId).map((role, index) => {
       const active = role.id === activeRoleId;
@@ -438,11 +588,12 @@ export function AgentsNav({ onCreate }: { onCreate: () => void }) {
       const live = liveAgents.split(" ").includes(role.id);
       const temp = role.kind !== "permanent";
       const count = unreadFor(role.id);
-      const shortcutNum = 4 + webAppsCount + index;
+      // Agents continue the top-level ⌘1–9 order right after Apps & Workspace.
+      const shortcutNum = primaryCount + index + 1;
       const shortcut = shortcutNum <= 9 ? `  ${modKey}${shortcutNum}` : "";
       return <button key={role.id} type="button" data-agent-id={role.id} data-waiting={blocked || undefined} data-temp={temp || undefined}
         aria-current={active ? "page" : undefined} onClick={() => openAgent(role.id)} title={`${role.description || role.name}${shortcut}`}
-        className={cx(row, active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+        className={cx(row, "pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
         <RoleAvatar slug={role.slug} size="sm" />
         <span className={cx("min-w-0 flex-1 truncate", temp && "text-fg-3 group-hover:text-fg-2")}>{role.name}</span>
         {role.id === defaultId && <Star size={10} className="shrink-0 fill-current text-fg-3" aria-label="Default agent" />}
@@ -450,6 +601,7 @@ export function AgentsNav({ onCreate }: { onCreate: () => void }) {
         {live && <span className="size-1.5 shrink-0 rounded-full bg-ok" role="img" aria-label="Running" title="Running" />}
         {blocked && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)} />}
         {count > 0 && !blocked && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
+        {scopeDisplay !== "item" && <ScopeBadge index={shortcutNum - 1} prominent={scopeDisplay === "stepped-up"} />}
       </button>;
     })}
     {!roles.length && <button type="button" onClick={onCreate} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
