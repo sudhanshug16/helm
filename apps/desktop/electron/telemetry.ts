@@ -48,6 +48,8 @@ export function writeTelemetryPref(userDataDir: string, enabled: boolean): void 
 export interface TelemetryControllerOptions {
   userDataDir: string;
   dsn: string | undefined;
+  /** Optional separate DSN for the bundled `helmd` sidecar (falls back to `dsn`). */
+  sidecarDsn?: string | undefined;
   release: string;
   environment: "development" | "production";
   /** Called when reporting becomes active mid-session (lazy SDK init). */
@@ -84,7 +86,8 @@ export class TelemetryController {
    * otherwise force `HELM_TELEMETRY=0` (overrides any inherited DSN).
    */
   sidecarEnv(): Record<string, string> {
-    return this.active && this.opts.dsn ? { HELM_SENTRY_DSN: this.opts.dsn, HELM_TELEMETRY: "1" } : { HELM_TELEMETRY: "0" };
+    const dsn = this.opts.sidecarDsn || this.opts.dsn;
+    return this.active && dsn ? { HELM_SENTRY_DSN: dsn, HELM_TELEMETRY: "1" } : { HELM_TELEMETRY: "0" };
   }
 }
 

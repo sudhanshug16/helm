@@ -23,7 +23,10 @@ export function stripBunDebugId(code: string): string {
 }
 
 export function mainBuildDefines(env: Record<string, string | undefined> = process.env): Record<string, string> {
-  return { __HELM_SENTRY_DSN__: JSON.stringify(env.HELM_SENTRY_DSN?.trim() ?? "") };
+  return {
+    __HELM_SENTRY_DSN__: JSON.stringify(env.HELM_SENTRY_DSN?.trim() ?? ""),
+    __HELM_BACKEND_SENTRY_DSN__: JSON.stringify(env.HELM_BACKEND_SENTRY_DSN?.trim() ?? ""),
+  };
 }
 
 if (import.meta.main) {

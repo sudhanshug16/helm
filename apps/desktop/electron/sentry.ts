@@ -15,9 +15,11 @@ import { createEventRateLimiter, resolveSentryDsn, scrubSentryEvent } from "@hel
 import { app } from "electron";
 import { TelemetryController } from "./telemetry";
 
-/** Replaced at bundle time by `scripts/build-electron.ts` with the release `HELM_SENTRY_DSN` (empty for local builds). */
+/** Replaced at bundle time by `scripts/build-electron-main.ts` with release DSNs (empty for local builds). */
 declare const __HELM_SENTRY_DSN__: string | undefined;
+declare const __HELM_BACKEND_SENTRY_DSN__: string | undefined;
 const BUILD_SENTRY_DSN = typeof __HELM_SENTRY_DSN__ === "string" ? __HELM_SENTRY_DSN__ : "";
+const BUILD_BACKEND_SENTRY_DSN = typeof __HELM_BACKEND_SENTRY_DSN__ === "string" ? __HELM_BACKEND_SENTRY_DSN__ : "";
 
 /**
  * Integrations dropped for privacy / stability:
@@ -106,6 +108,7 @@ export function initMainSentry(env: Record<string, string | undefined> = process
   const ctrl = new TelemetryController({
     userDataDir: app.getPath("userData"),
     dsn: resolveSentryDsn(env, BUILD_SENTRY_DSN),
+    sidecarDsn: resolveSentryDsn({ ...env, HELM_SENTRY_DSN: env.HELM_BACKEND_SENTRY_DSN, SENTRY_DSN: undefined }, BUILD_BACKEND_SENTRY_DSN),
     release: `helm@${app.getVersion()}`,
     environment: environment(),
     onActivate: () => init(ctrl),

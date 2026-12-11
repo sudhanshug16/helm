@@ -401,6 +401,7 @@ jobs:
       - name: Build renderer and Electron bundles
         env:
           HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
           VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
         run: bun run --cwd apps/desktop build
 
