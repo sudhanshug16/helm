@@ -150,6 +150,32 @@ CREATE TABLE hub_settings (
 );
 `,
   },
+  {
+    version: 3,
+    sql: `
+CREATE TABLE hub_clips (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  pod_clip_id TEXT,
+  device_id TEXT,
+  share_token TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  width INTEGER,
+  height INTEGER,
+  mime_type TEXT NOT NULL,
+  video_file TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  has_thumbnail INTEGER NOT NULL DEFAULT 0 CHECK (has_thumbnail IN (0, 1)),
+  trim_start_ms INTEGER NOT NULL DEFAULT 0,
+  trim_end_ms INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX hub_clips_user ON hub_clips(user_id, created_at DESC);
+CREATE UNIQUE INDEX hub_clips_pod_clip ON hub_clips(user_id, pod_clip_id) WHERE pod_clip_id IS NOT NULL;
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -181,6 +207,67 @@ export interface HubApiKey {
   lastUsedAt: string | null;
   createdAt: string;
 }
+
+/** A stored Hub clip (files live under `<dataDir>/clips/<id>/`). */
+export interface HubClipRecord {
+  id: string;
+  userId: string;
+  podClipId: string | null;
+  deviceId: string | null;
+  shareToken: string;
+  title: string;
+  durationMs: number;
+  width: number | null;
+  height: number | null;
+  mimeType: string;
+  videoFile: string;
+  sizeBytes: number;
+  hasThumbnail: boolean;
+  trimStartMs: number;
+  trimEndMs: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ClipRow {
+  id: string;
+  user_id: string;
+  pod_clip_id: string | null;
+  device_id: string | null;
+  share_token: string;
+  title: string;
+  duration_ms: number;
+  width: number | null;
+  height: number | null;
+  mime_type: string;
+  video_file: string;
+  size_bytes: number;
+  has_thumbnail: number;
+  trim_start_ms: number;
+  trim_end_ms: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const toClip = (r: ClipRow): HubClipRecord => ({
+  id: r.id,
+  userId: r.user_id,
+  podClipId: r.pod_clip_id,
+  deviceId: r.device_id,
+  shareToken: r.share_token,
+  title: r.title,
+  durationMs: r.duration_ms,
+  width: r.width,
+  height: r.height,
+  mimeType: r.mime_type,
+  videoFile: r.video_file,
+  sizeBytes: r.size_bytes,
+  hasThumbnail: r.has_thumbnail === 1,
+  trimStartMs: r.trim_start_ms,
+  trimEndMs: r.trim_end_ms,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
 
 interface UserRow {
   id: string;
@@ -400,6 +487,68 @@ export class HubStore {
 
   close(): void {
     this.raw.close();
+  }
+
+  // -- clips ---------------------------------------------------------------
+
+  /** Insert or replace a clip row (keyed by `id`); returns the stored record. */
+  upsertClip(clip: HubClipRecord): HubClipRecord {
+    this.raw
+      .query(
+        `INSERT INTO hub_clips (id, user_id, pod_clip_id, device_id, share_token, title, duration_ms, width, height, mime_type,
+           video_file, size_bytes, has_thumbnail, trim_start_ms, trim_end_ms, created_at, updated_at)
+         VALUES ($id, $user, $pod, $device, $token, $title, $duration, $width, $height, $mime, $file, $size, $thumb, $trimStart, $trimEnd, $created, $updated)
+         ON CONFLICT(id) DO UPDATE SET pod_clip_id = excluded.pod_clip_id, device_id = excluded.device_id, title = excluded.title,
+           duration_ms = excluded.duration_ms, width = excluded.width, height = excluded.height, mime_type = excluded.mime_type,
+           video_file = excluded.video_file, size_bytes = excluded.size_bytes, has_thumbnail = excluded.has_thumbnail,
+           trim_start_ms = excluded.trim_start_ms, trim_end_ms = excluded.trim_end_ms, updated_at = excluded.updated_at`,
+      )
+      .run({
+        id: clip.id,
+        user: clip.userId,
+        pod: clip.podClipId,
+        device: clip.deviceId,
+        token: clip.shareToken,
+        title: clip.title,
+        duration: clip.durationMs,
+        width: clip.width,
+        height: clip.height,
+        mime: clip.mimeType,
+        file: clip.videoFile,
+        size: clip.sizeBytes,
+        thumb: clip.hasThumbnail ? 1 : 0,
+        trimStart: clip.trimStartMs,
+        trimEnd: clip.trimEndMs,
+        created: clip.createdAt,
+        updated: clip.updatedAt,
+      });
+    return this.getClip(clip.id) as HubClipRecord;
+  }
+
+  getClip(id: string): HubClipRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_clips WHERE id = ?").get(id) as ClipRow | null;
+    return row ? toClip(row) : null;
+  }
+
+  getClipByShareToken(token: string): HubClipRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_clips WHERE share_token = ?").get(token) as ClipRow | null;
+    return row ? toClip(row) : null;
+  }
+
+  getClipByPodClipId(userId: string, podClipId: string): HubClipRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_clips WHERE user_id = ? AND pod_clip_id = ?").get(userId, podClipId) as ClipRow | null;
+    return row ? toClip(row) : null;
+  }
+
+  listClips(filter: { userId?: string | undefined; limit: number }): HubClipRecord[] {
+    const sql = `SELECT * FROM hub_clips ${filter.userId ? "WHERE user_id = $user" : ""} ORDER BY created_at DESC LIMIT $limit`;
+    const params: Record<string, string | number> = { limit: filter.limit };
+    if (filter.userId) params.user = filter.userId;
+    return (this.raw.query(sql).all(params) as ClipRow[]).map(toClip);
+  }
+
+  deleteClip(id: string): boolean {
+    return this.raw.query("DELETE FROM hub_clips WHERE id = ?").run(id).changes > 0;
   }
 
   // -- settings ------------------------------------------------------------

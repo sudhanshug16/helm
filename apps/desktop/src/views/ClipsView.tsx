@@ -8,6 +8,8 @@ import {
   CheckCircle2,
   Circle,
   Clock,
+  Cloud,
+  CloudOff,
   Copy,
   Download,
   ExternalLink,
@@ -30,11 +32,12 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import type { ClipRecord } from "@helm/protocol";
+import type { ClipRecord, HubStatus } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
 import {
   cancelClipRecording,
+  getClipPreviewStream,
   getClipRecorderState,
   restartClipRecording,
   startClipRecording,
@@ -45,6 +48,15 @@ import {
   type ClipCaptureMode,
   type ClipRecorderState,
 } from "../lib/clip-recorder";
+import {
+  hubHostLabel,
+  isHubConnected,
+  publishClipToHub,
+  readClipHubUploadPref,
+  resolveClipHubUpload,
+  saveClipHubUploadPref,
+  type ClipHubUploadPref,
+} from "../lib/clip-hub";
 import { getDesktopBridge, type DesktopClipSource, type DesktopClipSpool } from "../lib/desktop-bridge";
 import { formatBytes } from "../lib/browser-features";
 import type { OsPermissionsSnapshot } from "../lib/permissions";
@@ -102,6 +114,18 @@ export function ClipsView() {
   const [cams, setCams] = useState<MediaDeviceInfo[]>([]);
   const [micDeviceId, setMicDeviceId] = useState<string>("");
   const [camDeviceId, setCamDeviceId] = useState<string>("");
+  const [hubStatus, setHubStatus] = useState<HubStatus | null>(null);
+  const [hubPref, setHubPref] = useState<ClipHubUploadPref>(() => readClipHubUploadPref());
+  const hubConnected = isHubConnected(hubStatus);
+  const uploadToHub = resolveClipHubUpload({ hubConnected, pref: hubPref });
+
+  const loadHubStatus = useCallback(async () => {
+    try {
+      setHubStatus(await callSystem("hub.status", {}));
+    } catch {
+      setHubStatus(null); // older pods without Hub support → plain pod uploads
+    }
+  }, [callSystem]);
 
   const loadClips = useCallback(async () => {
     try {
@@ -161,6 +185,10 @@ export function ClipsView() {
     if (studioOpen) void loadStudioDevices();
   }, [studioOpen, loadStudioDevices]);
 
+  useEffect(() => {
+    void loadHubStatus();
+  }, [loadHubStatus, studioOpen]);
+
   // Listen to global hotkey / HUD commands forwarded from main process
   useEffect(() => {
     if (!clipsBridge?.onHudCommand) return;
@@ -205,6 +233,7 @@ export function ClipsView() {
         mode,
         sourceId: mode === "camera" ? undefined : selectedSourceId,
         sourceName: mode === "camera" ? "Camera" : chosen?.name,
+        ...(mode !== "camera" && chosen ? { sourceKind: chosen.kind, ...(chosen.displayId ? { sourceDisplayId: chosen.displayId } : {}) } : {}),
         micDeviceId: micDeviceId || undefined,
         camDeviceId: camDeviceId || undefined,
         includeMic,
@@ -212,6 +241,7 @@ export function ClipsView() {
         bubbleCorner,
         countdownSec,
         autoTranscribe,
+        uploadToHub,
         title: titleDraft.trim() || undefined,
       },
       handleClipReady,
@@ -222,10 +252,13 @@ export function ClipsView() {
   const fullVideoUrl = (clip: ClipRecord) => `${origin.replace(/\/+$/, "")}${clip.videoPath ?? `/clips/${clip.id}/video`}`;
   const fullThumbUrl = (clip: ClipRecord) => clip.thumbPath ? `${origin.replace(/\/+$/, "")}${clip.thumbPath}` : undefined;
 
+  /** The shareable link: the public Hub link once uploaded, otherwise the pod watch page. */
+  const shareUrl = (clip: ClipRecord) => clip.hubShare?.watchUrl || fullWatchUrl(clip);
+
   const copyWatchLink = async (clip: ClipRecord) => {
     try {
-      await navigator.clipboard.writeText(fullWatchUrl(clip));
-      notify("Copied clip watch link");
+      await navigator.clipboard.writeText(shareUrl(clip));
+      notify(clip.hubShare?.watchUrl ? "Copied Hub link" : "Copied clip watch link");
     } catch (e) {
       notify(errorText(e));
     }
@@ -262,6 +295,7 @@ export function ClipsView() {
         onUpdated={(next) => setClips((prev) => prev.map((c) => (c.id === next.id ? next : c)))}
         onDelete={() => deleteClip(selectedClip)}
         onCopyLink={() => void copyWatchLink(selectedClip)}
+        hubConnected={hubConnected}
         onSendToAgent={() => {
           toggleAgentDrawer(true);
           const snippet = [
@@ -311,13 +345,14 @@ export function ClipsView() {
           {isRecording && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-bad/40 bg-bad-soft/40 px-4 py-3" data-recording-banner>
               <div className="flex items-center gap-3">
+                <LiveCameraPreview recState={recState} />
                 <span className={cx("size-2.5 rounded-full", recState.phase === "paused" ? "bg-warn" : "animate-pulse bg-bad")} />
                 <div>
                   <div className="text-sm font-semibold text-fg">
                     {recState.phase === "countdown"
                       ? `Starting in ${recState.countdown}…`
                       : recState.phase === "finishing"
-                        ? "Saving & uploading clip…"
+                        ? recState.options?.uploadToHub ? "Saving to pod, then uploading to Hub…" : "Saving & uploading clip…"
                         : recState.phase === "paused"
                           ? `Paused · ${fmtClock(recState.durationMs)}`
                           : `Recording · ${fmtClock(recState.durationMs)}`}
@@ -496,6 +531,33 @@ export function ClipsView() {
                         <span className="text-fg-2">Auto-transcribe</span>
                         <Toggle checked={autoTranscribe} onChange={setAutoTranscribe} label="Auto-transcribe clip" />
                       </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-field/40 px-2.5 py-2 text-xs" data-clip-hub-toggle={hubConnected ? (uploadToHub ? "on" : "off") : "disconnected"}>
+                        {hubConnected ? (
+                          <>
+                            <span className="flex min-w-0 flex-col">
+                              <span className="flex items-center gap-1.5 text-fg-2"><Cloud size={12} className="text-ok" /> Upload to Hub</span>
+                              <span className="truncate text-2xs text-fg-3" title={hubStatus?.url}>Connected · {hubHostLabel(hubStatus?.url)}</span>
+                            </span>
+                            <Toggle
+                              checked={uploadToHub}
+                              onChange={(next) => {
+                                saveClipHubUploadPref(next);
+                                setHubPref(next ? "on" : "off");
+                              }}
+                              label="Upload clip to Helm Hub"
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <span className="flex min-w-0 flex-col">
+                              <span className="flex items-center gap-1.5 text-fg-3"><CloudOff size={12} /> Hub not connected</span>
+                              <span className="text-2xs text-fg-3">Clips save to your pod</span>
+                            </span>
+                            <button type="button" className="btn btn-sm" onClick={() => openSettings("hub")}>Set up</button>
+                          </>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
@@ -632,6 +694,9 @@ export function ClipsView() {
                         </div>
                       </button>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {clip.hubShare?.status === "uploaded" && <Pill tone="info">On Hub</Pill>}
+                        {clip.hubShare?.status === "uploading" && <Pill tone="info">Uploading to Hub…</Pill>}
+                        {clip.hubShare?.status === "error" && <Pill tone="bad">Hub upload failed</Pill>}
                         {clip.transcriptStatus === "ready" && <Pill tone="ok">Transcript</Pill>}
                         {clip.transcriptStatus === "transcribing" && <Pill tone="info">Transcribing…</Pill>}
                         {clip.summary && <Pill tone="quiet">Summary</Pill>}
@@ -675,6 +740,7 @@ function ClipDetailView({
   onDelete,
   onCopyLink,
   onSendToAgent,
+  hubConnected,
 }: {
   clip: ClipRecord;
   watchUrl: string;
@@ -686,6 +752,7 @@ function ClipDetailView({
   onDelete: () => void;
   onCopyLink: () => void;
   onSendToAgent: () => void;
+  hubConnected: boolean;
 }) {
   const { callSystem, notify, origin, podConfig } = useHelmStore(useShallow((s) => ({
     callSystem: s.callSystem,
@@ -827,7 +894,7 @@ function ClipDetailView({
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <button type="button" className="btn btn-primary btn-sm" onClick={onCopyLink}>
-            <Copy size={12} /> Copy Watch Link
+            <Copy size={12} /> {clip.hubShare?.watchUrl ? "Copy Hub Link" : "Copy Watch Link"}
           </button>
           <button
             type="button"
@@ -867,6 +934,7 @@ function ClipDetailView({
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-3">
         {/* Left 2 cols: Player + Trim Editor */}
         <div className="flex flex-col gap-4 lg:col-span-2">
+          <ClipHubShareBar clip={clip} hubConnected={hubConnected} onUpdated={onUpdated} />
           <div className="overflow-hidden rounded-xl border border-line bg-black shadow-lg">
             <video
               ref={videoRef}
@@ -1098,6 +1166,110 @@ function ClipDetailView({
             </div>
           )}
         </Panel>
+      </div>
+    </div>
+  );
+}
+
+/* ======================== Live preview & Hub sharing ======================== */
+
+/** Mirrored live camera preview of the active session (same stream the recorder uses — no second camera open). */
+function LiveCameraPreview({ recState }: { recState: ClipRecorderState }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const mode = recState.options?.mode;
+  const live = (recState.phase === "countdown" || recState.phase === "recording" || recState.phase === "paused") && mode !== "screen";
+  const stream = live ? getClipPreviewStream() : undefined;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (el.srcObject !== (stream ?? null)) el.srcObject = stream ?? null;
+    if (stream) void el.play().catch(() => {});
+  }, [stream]);
+  if (!stream) return null;
+  return (
+    <video
+      ref={ref}
+      muted
+      playsInline
+      autoPlay
+      data-clip-live-preview={mode}
+      aria-label="Live camera preview"
+      className={cx(
+        "shrink-0 -scale-x-100 bg-black object-cover ring-2 ring-white/80",
+        mode === "camera" ? "h-24 w-40 rounded-lg" : "size-14 rounded-full",
+      )}
+    />
+  );
+}
+
+/** Hub status for a finished clip: link + copy when uploaded, progress, or a clear Retry on failure. */
+export function ClipHubShareBar({ clip, hubConnected, onUpdated }: { clip: ClipRecord; hubConnected: boolean; onUpdated: (next: ClipRecord) => void }) {
+  const { callSystem, notify } = useHelmStore(useShallow((s) => ({ callSystem: s.callSystem, notify: s.notify })));
+  const [busy, setBusy] = useState(false);
+  const share = clip.hubShare;
+  if (!share && !hubConnected) return null;
+
+  const publish = () => {
+    setBusy(true);
+    void publishClipToHub(clip, { callSystem, notify })
+      .then((res) => { if (res.clip) onUpdated(res.clip); })
+      .finally(() => setBusy(false));
+  };
+  const copy = (url: string) => {
+    void navigator.clipboard.writeText(url).then(() => notify("Copied Hub link"), (e: unknown) => notify(errorText(e)));
+  };
+  const open = (url: string) => {
+    const bridge = getDesktopBridge();
+    if (bridge) void bridge.externalUrl(url, true);
+    else window.open(url, "_blank", "noopener");
+  };
+  const uploading = busy || share?.status === "uploading";
+  const watchUrl = share?.watchUrl;
+
+  return (
+    <div
+      className={cx(
+        "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs",
+        share?.status === "error" && !busy ? "border-bad/40 bg-bad-soft/30" : "border-line bg-surface",
+      )}
+      data-clip-hub-share={uploading ? "uploading" : share?.status ?? "none"}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        {uploading ? (
+          <><Spinner /> <span className="text-fg-2">Uploading to Hub…</span></>
+        ) : share?.status === "uploaded" && watchUrl ? (
+          <>
+            <Cloud size={14} className="shrink-0 text-ok" />
+            <span className="font-medium text-fg">Uploaded to Hub</span>
+            <span className="truncate text-fg-3" title={watchUrl}>{watchUrl}</span>
+          </>
+        ) : share?.status === "error" ? (
+          <>
+            <AlertTriangle size={14} className="shrink-0 text-bad" />
+            <span className="min-w-0 text-fg">
+              Hub upload failed — the clip is safe on your pod.
+              {share.error && <span className="block truncate text-fg-3" title={share.error}>{share.error}</span>}
+            </span>
+          </>
+        ) : (
+          <><Cloud size={14} className="shrink-0 text-fg-3" /> <span className="text-fg-2">Not on Hub yet</span></>
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        {watchUrl && !uploading && (
+          <>
+            <button type="button" className="btn btn-sm" onClick={() => copy(watchUrl)}><Copy size={11} /> Copy Hub link</button>
+            <button type="button" className="btn btn-sm" onClick={() => open(watchUrl)}><ExternalLink size={11} /> Open</button>
+          </>
+        )}
+        {share?.status === "error" && !uploading && (
+          <button type="button" className="btn btn-primary btn-sm" disabled={!hubConnected} title={hubConnected ? "Retry Hub upload" : "Connect Helm Hub first"} onClick={publish}>
+            <RefreshCw size={11} /> Retry
+          </button>
+        )}
+        {!share && hubConnected && !uploading && (
+          <button type="button" className="btn btn-primary btn-sm" onClick={publish}><Upload size={11} /> Upload to Hub</button>
+        )}
       </div>
     </div>
   );

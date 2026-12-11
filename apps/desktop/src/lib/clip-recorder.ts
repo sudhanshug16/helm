@@ -7,19 +7,26 @@
  *    to disk via `window.helmDesktop.clips.appendChunk` (zero lost recordings on crash!)
  *  - Drives the floating always-on-top Recording Controls HUD (Pause / Resume / Restart / Stop / Cancel)
  *  - Uploads directly from disk to the connected Helm pod (`POST /api/clips/upload`) and triggers auto-transcription
+ *  - Feeds a live floating webcam bubble (frames from the already-open camera, no second camera lock)
+ *  - Then, by default when a Helm Hub is connected, publishes the saved clip to Hub for a shareable link
  */
 import type { ClipRecord } from "@helm/protocol";
-import { getDesktopBridge, type DesktopClipHudState } from "./desktop-bridge";
+import { bubbleCircle, type CameraBubbleCorner } from "./clip-bubble-geometry";
+import { publishClipToHub } from "./clip-hub";
+import { getDesktopBridge, type DesktopCameraBubbleInput, type DesktopClipHudState } from "./desktop-bridge";
 import { tokenForPod } from "./pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 
 export type ClipCaptureMode = "screen-cam" | "screen" | "camera";
-export type CameraBubbleCorner = "bottom-left" | "bottom-right" | "top-left" | "top-right";
+export type { CameraBubbleCorner };
 
 export interface ClipRecordOptions {
   mode: ClipCaptureMode;
   sourceId?: string;
   sourceName?: string;
+  /** `display_id` of a whole-screen source, so the floating bubble lands on the recorded display. */
+  sourceDisplayId?: string;
+  sourceKind?: "screen" | "window";
   micDeviceId?: string;
   camDeviceId?: string;
   includeMic: boolean;
@@ -27,6 +34,8 @@ export interface ClipRecordOptions {
   bubbleCorner: CameraBubbleCorner;
   countdownSec: number;
   autoTranscribe: boolean;
+  /** After the pod upload, publish the clip to the connected Helm Hub (shareable link). */
+  uploadToHub?: boolean;
   title?: string;
 }
 
@@ -107,6 +116,74 @@ function pickVideoMimeType(): string {
   return "video/webm";
 }
 
+/** Live preview frame size pushed to the floating bubble (square, ~10–20 KB JPEG). */
+const BUBBLE_FRAME_PX = 240;
+const BUBBLE_FRAME_INTERVAL_MS = Math.round(1000 / 15);
+
+/** What the floating webcam bubble should show for these options; `undefined` when there is no camera. */
+export function cameraBubbleRequest(options: Pick<ClipRecordOptions, "mode" | "bubbleCorner" | "sourceDisplayId" | "sourceKind">): DesktopCameraBubbleInput | undefined {
+  if (options.mode !== "screen-cam" && options.mode !== "camera") return undefined;
+  return {
+    mode: options.mode,
+    corner: options.bubbleCorner,
+    ...(options.sourceDisplayId ? { displayId: options.sourceDisplayId } : {}),
+    ...(options.sourceKind ? { sourceKind: options.sourceKind } : {}),
+  };
+}
+
+interface BubbleFeed {
+  stop(): void;
+}
+
+/**
+ * Push small center-cropped JPEG frames of the recorder's own camera `<video>` to the floating
+ * bubble window (~15 fps, back-pressured: a frame is skipped while the previous one is in flight).
+ */
+function startBubbleFeed(camVideo: HTMLVideoElement, request: DesktopCameraBubbleInput): BubbleFeed | undefined {
+  const clips = getDesktopBridge()?.clips;
+  if (!clips?.showCameraBubble || !clips.pushCameraBubbleFrame) return undefined;
+  const push = clips.pushCameraBubbleFrame.bind(clips);
+  const canvas = document.createElement("canvas");
+  canvas.width = BUBBLE_FRAME_PX;
+  canvas.height = BUBBLE_FRAME_PX;
+  const ctx = canvas.getContext("2d");
+  let stopped = false;
+  let inFlight = false;
+  void clips.showCameraBubble(request).catch(() => {});
+  const timer = setInterval(() => {
+    if (stopped || inFlight || !ctx || camVideo.readyState < 2) return;
+    const vw = camVideo.videoWidth || BUBBLE_FRAME_PX;
+    const vh = camVideo.videoHeight || BUBBLE_FRAME_PX;
+    const side = Math.min(vw, vh);
+    ctx.drawImage(camVideo, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, BUBBLE_FRAME_PX, BUBBLE_FRAME_PX);
+    inFlight = true;
+    canvas.toBlob((blob) => {
+      if (!blob || stopped) {
+        inFlight = false;
+        return;
+      }
+      void blob.arrayBuffer()
+        .then((buf) => { if (!stopped) push(new Uint8Array(buf)); })
+        .catch(() => {})
+        .finally(() => { inFlight = false; });
+    }, "image/jpeg", 0.72);
+  }, BUBBLE_FRAME_INTERVAL_MS);
+  return {
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      try { clips.hideCameraBubble?.(); } catch { /* ignore */ }
+    },
+  };
+}
+
+/** The live camera stream of the current session (for the in-app preview), if any. */
+let previewStream: MediaStream | undefined;
+export function getClipPreviewStream(): MediaStream | undefined {
+  return previewStream;
+}
+
 interface ActiveSession {
   spoolId: string;
   options: ClipRecordOptions;
@@ -127,9 +204,11 @@ interface ActiveSession {
   discarded: boolean;
   restarting: boolean;
   thumbSaved: boolean;
+  bubbleFeed?: BubbleFeed;
 }
 
 let active: ActiveSession | undefined;
+let starting = false;
 let countdownTimer: ReturnType<typeof setInterval> | undefined;
 
 function syncHud(hud: DesktopClipHudState): void {
@@ -167,7 +246,7 @@ export async function startClipRecording(
   options: ClipRecordOptions,
   onClipReady?: (clip: ClipRecord) => void,
 ): Promise<void> {
-  if (state.phase !== "idle") return;
+  if (state.phase !== "idle" || starting) return;
   const bridge = getDesktopBridge()?.clips;
   if (!bridge) {
     setState({ error: "Screen recording is only available in Helm Desktop." });
@@ -175,46 +254,33 @@ export async function startClipRecording(
   }
 
   setState({ error: undefined, options });
-
-  // Optional 3-2-1 countdown before capture starts
-  if (options.countdownSec > 0) {
-    let remaining = Math.min(5, Math.max(1, Math.round(options.countdownSec)));
-    setState({ phase: "countdown", countdown: remaining, durationMs: 0, level: 0, bytesSpool: 0 });
-    syncHud({ phase: "countdown", countdown: remaining });
-    const completed = await new Promise<boolean>((resolve) => {
-      countdownTimer = setInterval(() => {
-        remaining -= 1;
-        if (remaining <= 0) {
-          clearInterval(countdownTimer);
-          countdownTimer = undefined;
-          resolve(true);
-          return;
-        }
-        setState({ countdown: remaining });
-        syncHud({ phase: "countdown", countdown: remaining });
-      }, 1000);
-      // Allow cancel during countdown by resolving false if phase flipped to idle
-      const checkCancel = () => {
-        if (state.phase === "idle" && countdownTimer) {
-          clearInterval(countdownTimer);
-          countdownTimer = undefined;
-          resolve(false);
-        }
-      };
-      listeners.add(checkCancel);
-      setTimeout(() => listeners.delete(checkCancel), (options.countdownSec + 1) * 1000);
-    });
-    if (!completed || state.phase === "idle") {
-      syncHud({ phase: "idle" });
-      return;
-    }
+  starting = true;
+  try {
+    await runClipRecording(options, bridge, onClipReady);
+  } finally {
+    starting = false;
   }
+}
 
+type ClipsBridge = NonNullable<NonNullable<ReturnType<typeof getDesktopBridge>>["clips"]>;
+
+async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge, onClipReady?: (clip: ClipRecord) => void): Promise<void> {
   const streams: MediaStream[] = [];
+  let bubbleFeed: BubbleFeed | undefined;
+  /** Undo everything opened before the session exists (cancelled countdown, device / setup errors). */
+  const cleanupStart = () => {
+    bubbleFeed?.stop();
+    bubbleFeed = undefined;
+    stopStreams(streams);
+    previewStream = undefined;
+  };
   try {
     let screenStream: MediaStream | undefined;
     let camStream: MediaStream | undefined;
     let micStream: MediaStream | undefined;
+
+    // Open every device *before* the countdown: permission errors surface immediately and the live
+    // face bubble is already on screen while counting down (like Loom).
 
     if (options.mode !== "camera") {
       if (!options.sourceId) throw new Error("Choose a screen or window to record.");
@@ -278,6 +344,56 @@ export async function startClipRecording(
       streams.push(micStream);
     }
 
+    // The camera <video> feeds both the composite and the live floating bubble (one camera open, total).
+    let camVideo: HTMLVideoElement | undefined;
+    if (camStream) {
+      previewStream = camStream;
+      camVideo = document.createElement("video");
+      camVideo.srcObject = camStream;
+      camVideo.muted = true;
+      camVideo.playsInline = true;
+      await camVideo.play();
+      const request = cameraBubbleRequest(options);
+      if (request) {
+        bubbleFeed = startBubbleFeed(camVideo, request);
+      }
+    }
+
+    // Optional 3-2-1 countdown before capture starts
+    if (options.countdownSec > 0) {
+      let remaining = Math.min(5, Math.max(1, Math.round(options.countdownSec)));
+      setState({ phase: "countdown", countdown: remaining, durationMs: 0, level: 0, bytesSpool: 0 });
+      syncHud({ phase: "countdown", countdown: remaining });
+      const completed = await new Promise<boolean>((resolve) => {
+        countdownTimer = setInterval(() => {
+          remaining -= 1;
+          if (remaining <= 0) {
+            clearInterval(countdownTimer);
+            countdownTimer = undefined;
+            resolve(true);
+            return;
+          }
+          setState({ countdown: remaining });
+          syncHud({ phase: "countdown", countdown: remaining });
+        }, 1000);
+        // Allow cancel during countdown by resolving false if phase flipped to idle
+        const checkCancel = () => {
+          if (state.phase === "idle" && countdownTimer) {
+            clearInterval(countdownTimer);
+            countdownTimer = undefined;
+            resolve(false);
+          }
+        };
+        listeners.add(checkCancel);
+        setTimeout(() => listeners.delete(checkCancel), (options.countdownSec + 1) * 1000);
+      });
+      if (!completed || state.phase === "idle") {
+        syncHud({ phase: "idle" });
+        cleanupStart();
+        return;
+      }
+    }
+
     // Build video stream (direct or canvas-composited with circular webcam bubble).
     let outputVideoStream: MediaStream;
     let canvasTimer: ReturnType<typeof setInterval> | undefined;
@@ -285,19 +401,14 @@ export async function startClipRecording(
     let height = 720;
     let captureThumbCanvas: (() => string | undefined) | undefined;
 
-    if (options.mode === "screen-cam" && screenStream && camStream) {
+    if (options.mode === "screen-cam" && screenStream && camVideo) {
       const screenVideo = document.createElement("video");
       screenVideo.srcObject = screenStream;
       screenVideo.muted = true;
       screenVideo.playsInline = true;
       await screenVideo.play();
 
-      const camVideo = document.createElement("video");
-      camVideo.srcObject = camStream;
-      camVideo.muted = true;
-      camVideo.playsInline = true;
-      await camVideo.play();
-
+      const cam = camVideo;
       const rawW = screenVideo.videoWidth || 1280;
       const rawH = screenVideo.videoHeight || 720;
       const scale = Math.min(1, 1920 / rawW, 1080 / rawH);
@@ -311,10 +422,8 @@ export async function startClipRecording(
 
       const drawFrame = () => {
         ctx.drawImage(screenVideo, 0, 0, width, height);
-        const radius = Math.round(Math.min(width, height) * 0.11);
-        const pad = Math.round(radius * 0.35);
-        const cx = options.bubbleCorner.endsWith("right") ? width - pad - radius : pad + radius;
-        const cy = options.bubbleCorner.startsWith("top") ? pad + radius : height - pad - radius;
+        // Same circle the floating bubble window sits inside (it covers the window where capture can't exclude it).
+        const { cx, cy, radius } = bubbleCircle(width, height, options.bubbleCorner);
 
         ctx.save();
         ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
@@ -329,15 +438,15 @@ export async function startClipRecording(
         ctx.beginPath();
         ctx.arc(cx, cy, radius, 0, Math.PI * 2);
         ctx.clip();
-        const cw = camVideo.videoWidth || 480;
-        const ch = camVideo.videoHeight || 480;
+        const cw = cam.videoWidth || 480;
+        const ch = cam.videoHeight || 480;
         const side = Math.min(cw, ch);
         const sx = (cw - side) / 2;
         const sy = (ch - side) / 2;
         // Mirror webcam horizontally for natural Loom feel
         ctx.translate(cx + radius, cy - radius);
         ctx.scale(-1, 1);
-        ctx.drawImage(camVideo, sx, sy, side, side, 0, 0, radius * 2, radius * 2);
+        ctx.drawImage(cam, sx, sy, side, side, 0, 0, radius * 2, radius * 2);
         ctx.restore();
 
         ctx.save();
@@ -463,6 +572,7 @@ export async function startClipRecording(
       discarded: false,
       restarting: false,
       thumbSaved: false,
+      bubbleFeed,
     };
     active = session;
 
@@ -526,7 +636,7 @@ export async function startClipRecording(
       syncHud({ phase: state.phase === "paused" ? "paused" : "recording", durationMs, level });
     }, 150);
   } catch (error) {
-    stopStreams(streams);
+    cleanupStart();
     syncHud({ phase: "idle" });
     const msg = error instanceof Error ? error.message : String(error);
     setState({ phase: "idle", error: msg });
@@ -539,7 +649,9 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
   if (session.canvasTimer) clearInterval(session.canvasTimer);
   try { session.pcmProcessor?.disconnect(); } catch { /* ignore */ }
   try { await session.audioCtx?.close(); } catch { /* ignore */ }
+  session.bubbleFeed?.stop();
   stopStreams(session.streams);
+  if (previewStream && session.streams.includes(previewStream)) previewStream = undefined;
   syncHud({ phase: "idle" });
 
   const bridge = getDesktopBridge()?.clips;
@@ -587,6 +699,14 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
         onClipReady?.(res.clip);
       }).catch(() => {
         /* user can retry transcription anytime from the clip view */
+      });
+    }
+
+    // Publish to Helm Hub (default when connected). The pod copy above is already durable; a Hub
+    // failure only marks `hubShare.status = "error"` so the clip view can offer Retry.
+    if (session.options.uploadToHub) {
+      void publishClipToHub(clip, { callSystem: store.callSystem, notify: store.notify }).then((res) => {
+        if (res.clip) onClipReady?.(res.clip);
       });
     }
   } catch (error) {

@@ -14,6 +14,27 @@ export const ClipChapter = z.object({
 });
 export type ClipChapter = z.infer<typeof ClipChapter>;
 
+/**
+ * Where this pod-stored clip stands on the connected Helm Hub. The pod copy stays the
+ * source of truth; the Hub copy is a shareable mirror (`<hub>/c/<shareToken>`).
+ */
+export const ClipHubShareStatus = z.enum(["uploading", "uploaded", "error"]);
+export type ClipHubShareStatus = z.infer<typeof ClipHubShareStatus>;
+
+export const ClipHubShare = z.object({
+  status: ClipHubShareStatus,
+  /** Hub-side clip id (`hcl_<ulid>`), once uploaded. */
+  hubClipId: z.string().optional(),
+  /** Absolute public watch URL on the Hub, once uploaded. */
+  watchUrl: z.string().optional(),
+  /** Hub base URL the clip was published to. */
+  hubUrl: z.string().optional(),
+  uploadedAt: z.string().optional(),
+  error: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type ClipHubShare = z.infer<typeof ClipHubShare>;
+
 export const ClipRecord = z.object({
   id: ClipId,
   title: z.string().trim().min(1).max(200),
@@ -42,6 +63,8 @@ export const ClipRecord = z.object({
   videoPath: z.string().optional(),
   /** Relative thumbnail URL served by the pod (`/clips/<id>/thumb`). */
   thumbPath: z.string().optional(),
+  /** Helm Hub share state (absent until the clip is published to a Hub). */
+  hubShare: ClipHubShare.optional(),
 });
 export type ClipRecord = z.infer<typeof ClipRecord>;
 
@@ -63,3 +86,6 @@ export const ClipTranscribeInput = z.object({
   language: z.string().max(16).optional(),
 });
 export type ClipTranscribeInput = z.infer<typeof ClipTranscribeInput>;
+
+export const ClipPublishToHubInput = z.object({ id: ClipId });
+export type ClipPublishToHubInput = z.infer<typeof ClipPublishToHubInput>;

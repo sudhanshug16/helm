@@ -8,7 +8,7 @@ import {
   DictationTranscribeInput,
   DictationTranscribeResult,
 } from "./dictation";
-import { ClipId, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
+import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import {
   HubConfigPatchSchema,
   HubIdentitySchema,
@@ -545,6 +545,11 @@ export const DaemonSystemMethods = {
     z.object({ id: ClipId }),
     z.object({ clip: ClipRecord }),
     "Generate a title, summary, and action items from a Clip's transcript.",
+  ),
+  "clips.publishToHub": method(
+    ClipPublishToHubInput,
+    z.object({ clip: ClipRecord }),
+    "Upload a pod-stored Clip to the connected Helm Hub and return its shareable Hub watch URL (pod copy is kept).",
   ),
   "hub.status": method(Empty, HubStatusSchema, "Read Helm Hub connection status, identity, and settings."),
   "hub.configure": method(

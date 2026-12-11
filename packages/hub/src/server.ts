@@ -8,6 +8,7 @@ import { HUB_VERSION, PROXY_PROVIDERS, type CliProxyConfig, type FetchLike, type
 import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
 import { adminRoutes } from "./routes/admin";
+import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
@@ -44,6 +45,8 @@ export interface HubServerOptions {
   orgRepoWritable?: boolean;
   /** Max webhook body size in bytes (default 1 MiB). */
   maxWebhookBytes?: number;
+  /** Max clip video upload in bytes (default 1 GiB, or `HELM_HUB_MAX_CLIP_BYTES`). */
+  maxClipBytes?: number;
   log?: (message: string) => void;
 }
 
@@ -97,6 +100,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     gitBinary: opts.gitBinary ?? "git",
     orgRepoWritable: opts.orgRepoWritable ?? true,
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
+    maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
     log,
   };
 
@@ -132,6 +136,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", telemetryRoutes(ctx));
   app.route("/", templateRoutes(ctx));
   app.route("/", gitRoutes(ctx));
+  app.route("/", clipRoutes(ctx));
 
   let server: Server<undefined> | null = null;
 
@@ -145,7 +150,8 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     adminKeyPath: admin.path,
     orgHookToken: orgHook.value,
     listen(port = 4343, hostname = "127.0.0.1") {
-      server = Bun.serve({ port, hostname, fetch: (req) => app.fetch(req), idleTimeout: 255 });
+      // Clip uploads are large multipart bodies; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
+      server = Bun.serve({ port, hostname, fetch: (req) => app.fetch(req), idleTimeout: 255, maxRequestBodySize: ctx.maxClipBytes + 16 * 1024 * 1024 });
       if (!publicUrlFixed) {
         const host = hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname.includes(":") ? `[${hostname}]` : hostname;
         ctx.publicUrl = `http://${host}:${server.port}`;

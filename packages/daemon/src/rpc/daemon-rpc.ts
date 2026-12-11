@@ -277,6 +277,7 @@ export const DaemonMethods = {
   "clips.delete": system(DaemonSystemMethods["clips.delete"], (p, d) => ({ deleted: d.clips.delete(p.id) })),
   "clips.transcribe": system(DaemonSystemMethods["clips.transcribe"], async (p, d) => ({ clip: await d.clips.transcribe(p) })),
   "clips.summarize": system(DaemonSystemMethods["clips.summarize"], async (p, d) => ({ clip: await d.clips.summarize(p.id) })),
+  "clips.publishToHub": system(DaemonSystemMethods["clips.publishToHub"], async (p, d) => ({ clip: await d.clips.publishToHub(p.id) })),
   "system.diagnostics": system(DaemonSystemMethods["system.diagnostics"], (_p, d) => d.diagnostics()),
   "secrets.requests.list": system(DaemonSystemMethods["secrets.requests.list"], (p, d) => ({ items: d.secretRequests.list(p) })),
   "secrets.requests.submit": system(DaemonSystemMethods["secrets.requests.submit"], (p, d) => {

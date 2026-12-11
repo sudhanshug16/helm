@@ -1,6 +1,7 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
   HUB_SETTING_KEY,
+  HubClipSchema,
   HubConfigSchema,
   HubEventClaimResponseSchema,
   HubIdentitySchema,
@@ -8,6 +9,8 @@ import {
   IssueReportInputSchema,
   mergeHubConfig,
   ulid,
+  type HubClip,
+  type HubClipUploadMeta,
   type HubConfig,
   type HubConfigPatch,
   type HubIdentity,
@@ -539,6 +542,43 @@ export class HubClient {
       }
     }
     return uploaded;
+  }
+
+  /* ------------------------------ clips ------------------------------ */
+
+  /**
+   * Publish a pod clip to the hub (`POST /api/clips`, multipart `meta` + `video` + optional `thumb`).
+   * Idempotent per `podClipId`: re-publishing replaces the hub copy and keeps its share link.
+   * Throws `unavailable` when the hub is not configured.
+   */
+  async publishClip(input: { meta: HubClipUploadMeta; video: Blob; thumb?: Blob; timeoutMs?: number }): Promise<{ clip: HubClip; hubUrl: string }> {
+    const base = this.active();
+    if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
+    const form = new FormData();
+    form.set("meta", JSON.stringify({ ...input.meta, deviceId: input.meta.deviceId ?? this.getConfig().deviceId }));
+    form.set("video", input.video, "video.webm");
+    if (input.thumb) form.set("thumb", input.thumb, "thumb.png");
+    const controller = new AbortController();
+    // Uploads scale with clip size; give them far longer than JSON calls (default 10 min).
+    const timer = setTimeout(() => controller.abort(new Error("hub clip upload timed out")), input.timeoutMs ?? 10 * 60_000);
+    try {
+      const res = await this.fetchImpl(`${base.url}/api/clips`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${base.apiKey}`, accept: "application/json" },
+        body: form,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
+        throw new Error(`hub POST /api/clips failed (${res.status})${detail ? `: ${detail}` : ""}`);
+      }
+      const body = (await res.json()) as { clip?: unknown };
+      return { clip: HubClipSchema.parse(body.clip), hubUrl: base.url };
+    } catch (e) {
+      throw new Error(redactSecrets(errorMessage(e)));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /* ------------------------------ proxies ------------------------------ */

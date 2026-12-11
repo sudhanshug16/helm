@@ -294,6 +294,13 @@ function registerIpc(): void {
   ipcMain.on(IPC.clipsUpdateHud, (event, state) => {
     if (fromShell(event) && state && typeof state === "object") clipsManager?.updateHud(state);
   });
+  handle(IPC.clipsShowBubble, (input: Parameters<ClipsManager["showCameraBubble"]>[0]) => clips().showCameraBubble(input));
+  ipcMain.on(IPC.clipsBubbleFrame, (event, frame) => {
+    if (fromShell(event)) clipsManager?.pushCameraBubbleFrame(frame);
+  });
+  ipcMain.on(IPC.clipsHideBubble, (event) => {
+    if (fromShell(event)) clipsManager?.hideCameraBubble();
+  });
 }
 
 let quitting = false;

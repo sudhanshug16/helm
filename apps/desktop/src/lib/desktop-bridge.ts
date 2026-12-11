@@ -249,6 +249,20 @@ export interface DesktopClipHudState {
   level?: number;
 }
 
+export interface DesktopCameraBubbleInput {
+  mode: "screen-cam" | "camera";
+  corner: "bottom-left" | "bottom-right" | "top-left" | "top-right";
+  displayId?: string;
+  sourceKind?: "screen" | "window";
+}
+
+export interface DesktopCameraBubbleResult {
+  ok: boolean;
+  contentProtected: boolean;
+  visible: boolean;
+  bounds?: { x: number; y: number; width: number; height: number };
+}
+
 export interface DesktopClipsApi {
   listSources(): Promise<{ sources: DesktopClipSource[]; ffmpegAvailable: boolean }>;
   startSpool(input: { id: string; title: string; mimeType: string; sourceName?: string; hasCamera?: boolean; hasAudio?: boolean }): Promise<DesktopClipSpool>;
@@ -269,6 +283,11 @@ export interface DesktopClipsApi {
     trimEndMs?: number;
   }): Promise<{ savedPath?: string; canceled?: boolean; usedFfmpeg?: boolean }>;
   updateHud(state: DesktopClipHudState): void;
+  /** Show the live floating webcam bubble (excluded from screen capture) for this recording session. */
+  showCameraBubble?(input: DesktopCameraBubbleInput): Promise<DesktopCameraBubbleResult>;
+  /** One small JPEG preview frame (from the recorder's open camera stream) for the floating bubble. */
+  pushCameraBubbleFrame?(frame: Uint8Array): void;
+  hideCameraBubble?(): void;
   onHudCommand(listener: (cmd: { action: string }) => void): () => void;
 }
 

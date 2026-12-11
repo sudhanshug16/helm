@@ -7,6 +7,7 @@
  *    `type: "panel"` + `skipTransformProcessType: true` + `setContentProtection(true)`
  *  - Native Save-As Export (`.webm` instant copy; `.mp4` and trimmed exports via `ffmpeg` when installed)
  *  - Global shortcut (`CommandOrControl+Shift+2`) to start/stop recording from anywhere
+ *  - Live floating webcam bubble while recording (`ClipCameraBubble`, excluded from capture)
  */
 import { execFile } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -14,6 +15,7 @@ import { join } from "node:path";
 import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
 import type { DesktopClipHudState, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
 import { EVENTS } from "./channels";
+import { ClipCameraBubble, type CameraBubbleShowInput, type CameraBubbleShowResult } from "./clip-camera-bubble";
 
 const MAX_SAVED_SPOOLS = 30;
 const DEFAULT_CLIP_SHORTCUT = "CommandOrControl+Shift+2";
@@ -143,6 +145,8 @@ export class ClipsManager {
   private pendingHud?: DesktopClipHudState;
   private shortcutRegistered = false;
   private disposed = false;
+  private throttlingDisabled = false;
+  readonly cameraBubble: ClipCameraBubble;
 
   constructor(
     userDataDir: string,
@@ -151,6 +155,66 @@ export class ClipsManager {
     this.spoolsDir = join(userDataDir, "clips", "spools");
     mkdirSync(this.spoolsDir, { recursive: true });
     this.registerDefaultShortcut();
+    this.cameraBubble = new ClipCameraBubble({
+      createWindow: () => new BrowserWindow({
+        width: 160,
+        height: 160,
+        show: false,
+        frame: false,
+        transparent: true,
+        resizable: false,
+        movable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        skipTaskbar: true,
+        alwaysOnTop: true,
+        focusable: false,
+        hasShadow: false,
+        backgroundColor: "#00000000",
+        ...(process.platform === "darwin" ? { type: "panel" as const } : process.platform === "linux" ? { type: "toolbar" as const } : {}),
+        webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
+      }),
+      screen,
+      getMainWindow: () => this.getMainWindow(),
+      platform: process.platform,
+    });
+    // A crashed shell renderer can't finish the session; don't leave its face bubble floating.
+    const main = this.getMainWindow();
+    main?.webContents.on("render-process-gone", () => {
+      this.cameraBubble.hide();
+      this.setRecordingThrottling(false);
+    });
+  }
+
+  /* ------------------------ live webcam bubble ------------------------- */
+
+  showCameraBubble(input: CameraBubbleShowInput): CameraBubbleShowResult {
+    if (this.disposed) return { ok: false, contentProtected: false, visible: false };
+    this.setRecordingThrottling(true);
+    return this.cameraBubble.show(input);
+  }
+
+  pushCameraBubbleFrame(frame: unknown): void {
+    if (!this.disposed) this.cameraBubble.pushFrame(frame);
+  }
+
+  hideCameraBubble(): void {
+    this.cameraBubble.hide();
+  }
+
+  /**
+   * While a Clip records, the shell renderer drives the canvas composite, MediaRecorder chunks, and
+   * bubble frames from timers; keep them at full rate even when Helm is minimized or occluded.
+   */
+  private setRecordingThrottling(recording: boolean): void {
+    if (recording === this.throttlingDisabled) return;
+    const win = this.getMainWindow();
+    if (!win || win.isDestroyed()) return;
+    try {
+      win.webContents.setBackgroundThrottling(!recording);
+      this.throttlingDisabled = recording;
+    } catch { /* ignore */ }
   }
 
   private registerDefaultShortcut(): void {
@@ -539,8 +603,12 @@ export class ClipsManager {
     if (state.phase === "idle") {
       this.pendingHud = undefined;
       if (this.hudWin && !this.hudWin.isDestroyed()) this.hudWin.hide();
+      // Session over (stop / cancel / error): the face bubble goes with the HUD.
+      this.cameraBubble.hide();
+      this.setRecordingThrottling(false);
       return;
     }
+    this.setRecordingThrottling(true);
     const win = this.ensureHudWindow();
     this.pendingHud = state;
     if (!win.isVisible()) {
@@ -552,6 +620,8 @@ export class ClipsManager {
 
   dispose(): void {
     this.disposed = true;
+    this.cameraBubble.dispose();
+    this.setRecordingThrottling(false);
     if (this.shortcutRegistered) {
       try { globalShortcut.unregister(DEFAULT_CLIP_SHORTCUT); } catch { /* ignore */ }
       this.shortcutRegistered = false;

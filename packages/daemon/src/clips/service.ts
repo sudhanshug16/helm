@@ -15,6 +15,9 @@ import {
   ClipRecord,
   ulid,
   type ClipChapter,
+  type ClipHubShare,
+  type HubClip,
+  type HubClipUploadMeta,
   type ClipTranscribeInput,
   type ClipUpdateInput,
 } from "@helm/protocol";
@@ -33,6 +36,11 @@ export interface ClipUploadMeta {
   sourceName?: string;
   trimStartMs?: number;
   trimEndMs?: number;
+}
+
+/** The slice of `HubClient` clip publishing needs (tests inject a fake). */
+export interface ClipsHubPublisher {
+  publishClip(input: { meta: HubClipUploadMeta; video: Blob; thumb?: Blob }): Promise<{ clip: HubClip; hubUrl: string }>;
 }
 
 export interface ClipUploadFiles {
@@ -116,6 +124,8 @@ export class ClipsService {
       dataDir: string;
       dictation: DictationService;
       logger: Logger;
+      /** Helm Hub publisher (`HubClient`); absent → `publishToHub` throws. */
+      hub?: ClipsHubPublisher;
     },
   ) {
     this.rootDir = join(opts.dataDir, "clips");
@@ -344,6 +354,57 @@ export class ClipsService {
       chapters,
       updatedAt: new Date().toISOString(),
     });
+  }
+
+  /**
+   * Upload this pod clip to the connected Helm Hub and record the shareable Hub watch URL on the
+   * clip (`hubShare`). The pod copy is never touched beyond its metadata; on failure `hubShare`
+   * records the error (so the UI can offer Retry) and the error is rethrown.
+   */
+  async publishToHub(id: string): Promise<ClipRecord> {
+    const hub = this.opts.hub;
+    if (!hub) throw new Error("Helm Hub is not available on this pod.");
+    const clip = this.get(id);
+    const video = this.videoFilePath(id);
+    const thumbPath = this.thumbFilePath(id);
+    const share = (patch: Omit<ClipHubShare, "updatedAt">): ClipRecord =>
+      this.writeMeta({ ...this.get(id), hubShare: { ...patch, updatedAt: new Date().toISOString() } });
+
+    share({ ...(clip.hubShare ?? {}), status: "uploading", error: undefined });
+    try {
+      const res = await hub.publishClip({
+        meta: {
+          podClipId: clip.id,
+          title: clip.title,
+          durationMs: clip.durationMs,
+          ...(clip.width ? { width: clip.width } : {}),
+          ...(clip.height ? { height: clip.height } : {}),
+          mimeType: clip.mimeType || video.mimeType,
+          trimStartMs: clip.trimStartMs ?? 0,
+          ...(clip.trimEndMs !== undefined ? { trimEndMs: clip.trimEndMs } : {}),
+        },
+        video: new Blob([readFileSync(video.path)], { type: video.mimeType }),
+        ...(thumbPath ? { thumb: new Blob([readFileSync(thumbPath)], { type: "image/png" }) } : {}),
+      });
+      return share({
+        status: "uploaded",
+        hubClipId: res.clip.id,
+        watchUrl: res.clip.watchUrl,
+        hubUrl: res.hubUrl,
+        uploadedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.opts.logger.warn("clip hub upload failed", { clipId: id, error: msg });
+      const prev = this.get(id).hubShare;
+      share({
+        status: "error",
+        error: msg,
+        // Keep a previous successful link visible (re-publish failed, old copy is still live).
+        ...(prev?.watchUrl ? { watchUrl: prev.watchUrl, hubClipId: prev.hubClipId, hubUrl: prev.hubUrl, uploadedAt: prev.uploadedAt } : {}),
+      });
+      throw error;
+    }
   }
 
   /* --------------------------- HTTP responses ----------------------------- */

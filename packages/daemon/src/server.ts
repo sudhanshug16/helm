@@ -448,6 +448,7 @@ export class HelmDaemon {
       dataDir: this.config.dataDir,
       dictation: this.dictation,
       logger: this.logger,
+      hub: this.hubClient,
     });
     registerClipsTools(this.tools, this.clips);
     registerT3CodeTools(this.tools, this.t3Code);
@@ -1288,6 +1289,7 @@ export class HelmDaemon {
         || call?.method === "dictation.retry"
         || call?.method === "clips.transcribe"
         || call?.method === "clips.summarize"
+        || call?.method === "clips.publishToHub"
       ) {
         c.env?.allowSecretWait?.();
       }

@@ -93,6 +93,44 @@ export const HubStatusSchema = z.object({
 });
 export type HubStatus = z.infer<typeof HubStatusSchema>;
 
+/** A clip a pod published to the Hub; `watchUrl` is a public, unguessable share link. */
+export const HubClipSchema = z.object({
+  id: z.string().min(1),
+  userId: z.string().min(1),
+  /** The originating pod clip id (`clp_<ulid>`), used to make re-uploads idempotent. */
+  podClipId: z.string().optional(),
+  deviceId: z.string().optional(),
+  title: z.string(),
+  durationMs: z.number().int().nonnegative(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  hasThumbnail: z.boolean(),
+  trimStartMs: z.number().int().nonnegative().default(0),
+  trimEndMs: z.number().int().nonnegative().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  watchUrl: z.string(),
+  videoUrl: z.string(),
+  thumbUrl: z.string().optional(),
+});
+export type HubClip = z.infer<typeof HubClipSchema>;
+
+/** `meta` form field of `POST /api/clips` (multipart: `meta`, `video`, optional `thumb`). */
+export const HubClipUploadMetaSchema = z.object({
+  podClipId: z.string().trim().min(1).max(100).optional(),
+  deviceId: z.string().trim().min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(200).default("Untitled clip"),
+  durationMs: z.number().int().nonnegative().default(0),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  mimeType: z.string().trim().min(1).max(100).default("video/webm"),
+  trimStartMs: z.number().int().nonnegative().default(0),
+  trimEndMs: z.number().int().nonnegative().optional(),
+});
+export type HubClipUploadMeta = z.infer<typeof HubClipUploadMetaSchema>;
+
 export const HubEventScopeSchema = z.enum(["personal", "shared"]);
 export type HubEventScope = z.infer<typeof HubEventScopeSchema>;
 

@@ -86,6 +86,9 @@ export const IPC = {
   clipsDeleteSpool: "helm:clips:delete-spool",
   clipsExport: "helm:clips:export",
   clipsUpdateHud: "helm:clips:update-hud",
+  clipsShowBubble: "helm:clips:show-bubble",
+  clipsBubbleFrame: "helm:clips:bubble-frame",
+  clipsHideBubble: "helm:clips:hide-bubble",
 } as const;
 
 /** Main → renderer events. */

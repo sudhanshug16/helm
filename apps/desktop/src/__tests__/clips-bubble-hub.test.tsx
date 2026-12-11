@@ -1,0 +1,428 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ClipRecord } from "@helm/protocol";
+import {
+  CAMERA_BUBBLE_HTML,
+  ClipCameraBubble,
+  type BubbleWindowLike,
+  type CameraBubbleDeps,
+  type DisplayLike,
+  type MainWindowLike,
+} from "../../electron/clip-camera-bubble";
+import { bubbleCircle, floatingBubbleBounds, type CameraBubbleCorner } from "../lib/clip-bubble-geometry";
+import {
+  CLIP_HUB_UPLOAD_PREF_KEY,
+  hubHostLabel,
+  isHubConnected,
+  publishClipToHub,
+  readClipHubUploadPref,
+  resolveClipHubUpload,
+  saveClipHubUploadPref,
+} from "../lib/clip-hub";
+import { cameraBubbleRequest } from "../lib/clip-recorder";
+import type { CallSystemFn } from "../lib/helm-client";
+import { ClipHubShareBar } from "../views/ClipsView";
+import { installMockElectron } from "./mock-electron";
+
+installMockElectron();
+// Imported after the shared `electron` mock is installed (static imports would load the real module first).
+const { ClipsManager } = await import("../../electron/clips");
+
+/* ------------------------------ fakes ------------------------------ */
+
+type Listener = () => void;
+
+class FakeBubbleWindow implements BubbleWindowLike {
+  destroyed = false;
+  visible = false;
+  bounds?: { x: number; y: number; width: number; height: number };
+  contentProtection: boolean | undefined;
+  alwaysOnTop: { flag: boolean; level?: string } | undefined;
+  allWorkspaces: { visible: boolean; options?: unknown } | undefined;
+  ignoreMouse: { ignore: boolean; options?: unknown } | undefined;
+  loadedUrl = "";
+  scripts: string[] = [];
+  pendingScripts: (() => void)[] = [];
+  /** When true, executeJavaScript stays pending until `flushScripts()` (to test frame back-pressure). */
+  holdScripts = false;
+  private finishLoad?: Listener;
+
+  isDestroyed() { return this.destroyed; }
+  isVisible() { return this.visible; }
+  setBounds(bounds: { x: number; y: number; width: number; height: number }) { this.bounds = bounds; }
+  setContentProtection(enable: boolean) { this.contentProtection = enable; }
+  setAlwaysOnTop(flag: boolean, level?: string) { this.alwaysOnTop = { flag, level }; }
+  setVisibleOnAllWorkspaces(visible: boolean, options?: unknown) { this.allWorkspaces = { visible, options }; }
+  setIgnoreMouseEvents(ignore: boolean, options?: unknown) { this.ignoreMouse = { ignore, options }; }
+  showInactive() { this.visible = true; }
+  hide() { this.visible = false; }
+  destroy() { this.destroyed = true; this.visible = false; }
+  async loadURL(url: string) { this.loadedUrl = url; }
+  webContents = {
+    executeJavaScript: (code: string) => {
+      this.scripts.push(code);
+      if (!this.holdScripts) return Promise.resolve(undefined);
+      return new Promise<unknown>((resolve) => this.pendingScripts.push(() => resolve(undefined)));
+    },
+    once: (_event: "did-finish-load", listener: Listener) => { this.finishLoad = listener; },
+  };
+  finishLoading() { this.finishLoad?.(); }
+  flushScripts() { for (const r of this.pendingScripts.splice(0)) r(); }
+}
+
+class FakeMainWindow implements MainWindowLike {
+  focused = true;
+  shown = true;
+  minimized = false;
+  listeners = new Map<string, Set<Listener>>();
+  isDestroyed() { return false; }
+  isFocused() { return this.focused; }
+  isVisible() { return this.shown; }
+  isMinimized() { return this.minimized; }
+  on(event: string, listener: Listener) {
+    if (!this.listeners.has(event)) this.listeners.set(event, new Set());
+    this.listeners.get(event)!.add(listener);
+  }
+  removeListener(event: string, listener: Listener) { this.listeners.get(event)?.delete(listener); }
+  emit(event: string) { for (const l of this.listeners.get(event) ?? []) l(); }
+  listenerCount() { let n = 0; for (const s of this.listeners.values()) n += s.size; return n; }
+}
+
+const PRIMARY: DisplayLike = { id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 25, width: 1440, height: 850 } };
+const SECOND: DisplayLike = { id: 2, bounds: { x: 1440, y: 0, width: 2560, height: 1440 }, workArea: { x: 1440, y: 0, width: 2560, height: 1400 } };
+
+function makeBubble(opts: { platform?: string; main?: FakeMainWindow } = {}) {
+  const windows: FakeBubbleWindow[] = [];
+  const deps: CameraBubbleDeps = {
+    createWindow: () => {
+      const w = new FakeBubbleWindow();
+      windows.push(w);
+      return w;
+    },
+    screen: {
+      getAllDisplays: () => [PRIMARY, SECOND],
+      getDisplayNearestPoint: () => PRIMARY,
+      getCursorScreenPoint: () => ({ x: 10, y: 10 }),
+    },
+    getMainWindow: () => opts.main,
+    platform: opts.platform ?? "darwin",
+  };
+  return { bubble: new ClipCameraBubble(deps), windows };
+}
+
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+
+/* ----------------------- 1. floating camera bubble ----------------------- */
+
+describe("Clips: live floating webcam bubble", () => {
+  test("recorder only requests a bubble when a camera is part of the recording", () => {
+    expect(cameraBubbleRequest({ mode: "screen", bubbleCorner: "bottom-left" })).toBeUndefined();
+    expect(cameraBubbleRequest({ mode: "screen-cam", bubbleCorner: "top-right", sourceDisplayId: "2", sourceKind: "screen" }))
+      .toEqual({ mode: "screen-cam", corner: "top-right", displayId: "2", sourceKind: "screen" });
+    expect(cameraBubbleRequest({ mode: "camera", bubbleCorner: "bottom-left" })).toEqual({ mode: "camera", corner: "bottom-left" });
+  });
+
+  test("screen+camera: opens a content-protected, click-through, always-on-top bubble at the recorded display's corner", () => {
+    const { bubble, windows } = makeBubble();
+    const res = bubble.show({ mode: "screen-cam", corner: "bottom-right", displayId: "2", sourceKind: "screen" });
+    expect(windows).toHaveLength(1);
+    const win = windows[0]!;
+    expect(win.contentProtection).toBe(true);
+    expect(win.alwaysOnTop).toEqual({ flag: true, level: "screen-saver" });
+    expect(win.allWorkspaces).toMatchObject({ visible: true, options: { visibleOnFullScreen: true } });
+    expect(win.ignoreMouse).toMatchObject({ ignore: true });
+    expect(win.loadedUrl.startsWith("data:text/html")).toBe(true);
+    expect(decodeURIComponent(win.loadedUrl)).toContain("scaleX(-1)");
+    expect(win.visible).toBe(true);
+    expect(res).toMatchObject({ ok: true, contentProtected: true, visible: true });
+    // Second display, bottom-right, matching the composited bubble on that display.
+    expect(res.bounds).toEqual(floatingBubbleBounds(SECOND.bounds, "bottom-right"));
+    expect(win.bounds).toEqual(res.bounds);
+    expect(win.bounds!.x).toBeGreaterThan(SECOND.bounds.x + SECOND.bounds.width / 2);
+    expect(win.bounds!.y).toBeGreaterThan(SECOND.bounds.height / 2);
+  });
+
+  test("falls back to the cursor display (work area for window sources) and sanitizes a bogus corner", () => {
+    const { bubble } = makeBubble();
+    const res = bubble.show({ mode: "screen-cam", corner: "middle" as CameraBubbleCorner, sourceKind: "window" });
+    expect(res.bounds).toEqual(floatingBubbleBounds(PRIMARY.workArea, "bottom-left"));
+    const unknownDisplay = bubble.show({ mode: "screen-cam", corner: "top-left", displayId: "99", sourceKind: "screen" });
+    expect(unknownDisplay.bounds).toEqual(floatingBubbleBounds(PRIMARY.bounds, "top-left"));
+    expect(bubble.show({ mode: "screen" as "camera", corner: "top-left" }).ok).toBe(false);
+  });
+
+  test("reports content protection as unsupported on Linux (composite covers the window instead)", () => {
+    const { bubble } = makeBubble({ platform: "linux" });
+    expect(bubble.show({ mode: "screen-cam", corner: "bottom-left" }).contentProtected).toBe(false);
+  });
+
+  test("floating bubble always sits concentric and strictly inside the composited circle (no double bubble on capture)", () => {
+    const corners: CameraBubbleCorner[] = ["bottom-left", "bottom-right", "top-left", "top-right"];
+    for (const area of [PRIMARY.bounds, SECOND.bounds, { x: -1920, y: 0, width: 1920, height: 1080 }, { x: 0, y: 0, width: 1280, height: 800 }]) {
+      for (const corner of corners) {
+        const { cx, cy, radius } = bubbleCircle(area.width, area.height, corner);
+        const b = floatingBubbleBounds(area, corner);
+        expect(b.width).toBe(b.height);
+        expect(b.width).toBeLessThan(radius * 2);
+        const centerX = b.x + b.width / 2 - area.x;
+        const centerY = b.y + b.height / 2 - area.y;
+        expect(Math.abs(centerX - cx)).toBeLessThanOrEqual(1);
+        expect(Math.abs(centerY - cy)).toBeLessThanOrEqual(1);
+        // Any point of the floating circle is within the composite circle (radius + center rounding slack).
+        expect(b.width / 2 + Math.hypot(centerX - cx, centerY - cy)).toBeLessThan(radius);
+      }
+    }
+  });
+
+  test("pushes JPEG preview frames once loaded, with back-pressure, and rejects non-frames", () => {
+    const { bubble, windows } = makeBubble();
+    expect(bubble.pushFrame(JPEG)).toBe(false); // no session yet
+    bubble.show({ mode: "screen-cam", corner: "bottom-left" });
+    const win = windows[0]!;
+    expect(bubble.pushFrame(JPEG)).toBe(false); // still loading
+    win.finishLoading();
+    win.holdScripts = true;
+    expect(bubble.pushFrame(JPEG)).toBe(true);
+    expect(win.scripts.at(-1)).toContain("__helmBubbleFrame");
+    expect(win.scripts.at(-1)).toContain(`data:image/jpeg;base64,${Buffer.from(JPEG).toString("base64")}`);
+    expect(bubble.pushFrame(JPEG)).toBe(false); // previous frame still painting → dropped
+    win.flushScripts();
+    return Promise.resolve().then(() => new Promise((r) => setTimeout(r, 0))).then(() => {
+      win.holdScripts = false;
+      expect(bubble.pushFrame(JPEG)).toBe(true);
+      expect(bubble.pushFrame(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false); // PNG, not ours
+      expect(bubble.pushFrame("nope")).toBe(false);
+      expect(bubble.pushFrame(new Uint8Array(600 * 1024).fill(0xff))).toBe(false); // too large
+    });
+  });
+
+  test("hide on stop/cancel/error drops frames and resets; next session reuses the window; dispose destroys it", async () => {
+    const { bubble, windows } = makeBubble();
+    bubble.show({ mode: "screen-cam", corner: "bottom-left" });
+    const win = windows[0]!;
+    win.finishLoading();
+    bubble.hide();
+    expect(win.visible).toBe(false);
+    expect(bubble.isActive).toBe(false);
+    expect(win.scripts.at(-1)).toContain("__helmBubbleReset");
+    expect(bubble.pushFrame(JPEG)).toBe(false);
+
+    bubble.show({ mode: "screen-cam", corner: "top-right" });
+    expect(windows).toHaveLength(1);
+    expect(win.visible).toBe(true);
+
+    bubble.dispose();
+    expect(win.destroyed).toBe(true);
+    expect(bubble.isVisible).toBe(false);
+  });
+
+  test("camera-only: hidden while Helm is focused, floats when the user leaves / minimizes Helm, listeners removed on hide", () => {
+    const main = new FakeMainWindow();
+    const { bubble, windows } = makeBubble({ main });
+    const res = bubble.show({ mode: "camera", corner: "bottom-left" });
+    const win = windows[0]!;
+    expect(res.visible).toBe(false);
+    expect(win.visible).toBe(false);
+
+    main.focused = false;
+    main.emit("blur");
+    expect(win.visible).toBe(true);
+
+    main.focused = true;
+    main.emit("focus");
+    expect(win.visible).toBe(false);
+
+    main.minimized = true;
+    main.emit("minimize");
+    expect(win.visible).toBe(true);
+
+    expect(main.listenerCount()).toBeGreaterThan(0);
+    bubble.hide();
+    expect(main.listenerCount()).toBe(0);
+    expect(win.visible).toBe(false);
+  });
+
+  test("screen+camera ignores Helm focus (always visible) and does not hook the main window", () => {
+    const main = new FakeMainWindow();
+    const { bubble, windows } = makeBubble({ main });
+    bubble.show({ mode: "screen-cam", corner: "bottom-left" });
+    expect(windows[0]!.visible).toBe(true);
+    expect(main.listenerCount()).toBe(0);
+  });
+
+  test("bubble page is self-contained (no remote resources) and mirrors the feed", () => {
+    expect(CAMERA_BUBBLE_HTML).not.toMatch(/https?:\/\//);
+    expect(CAMERA_BUBBLE_HTML).toContain("border-radius: 50%");
+  });
+});
+
+describe("ClipsManager wiring of the bubble", () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  function makeManager() {
+    const dir = mkdtempSync(join(tmpdir(), "helm-clips-mgr-"));
+    dirs.push(dir);
+    const throttling: boolean[] = [];
+    const mainWin = {
+      isDestroyed: () => false,
+      webContents: { on: () => {}, send: () => {}, setBackgroundThrottling: (v: boolean) => throttling.push(v) },
+    };
+    const manager = new ClipsManager(dir, () => mainWin as never);
+    const calls: string[] = [];
+    const bubble = manager.cameraBubble as unknown as Record<string, unknown>;
+    bubble.show = (input: unknown) => { calls.push(`show:${JSON.stringify(input)}`); return { ok: true, contentProtected: true, visible: true }; };
+    bubble.pushFrame = () => { calls.push("frame"); return true; };
+    bubble.hide = () => { calls.push("hide"); };
+    bubble.dispose = () => { calls.push("dispose"); };
+    return { manager, calls, throttling };
+  }
+
+  test("show keeps the recorder renderer unthrottled; HUD idle (stop / cancel / error) hides the bubble and restores throttling", () => {
+    const { manager, calls, throttling } = makeManager();
+    expect(manager.showCameraBubble({ mode: "screen-cam", corner: "bottom-left" })).toMatchObject({ ok: true });
+    expect(throttling).toEqual([false]);
+    manager.pushCameraBubbleFrame(JPEG);
+    manager.updateHud({ phase: "idle" });
+    expect(calls).toEqual([`show:${JSON.stringify({ mode: "screen-cam", corner: "bottom-left" })}`, "frame", "hide"]);
+    expect(throttling).toEqual([false, true]);
+    manager.dispose();
+    expect(calls.at(-2)).toBe("hide");
+    expect(calls.at(-1)).toBe("dispose");
+  });
+
+  test("dispose (app quit) tears the bubble down and refuses new sessions", () => {
+    const { manager, calls } = makeManager();
+    manager.dispose();
+    expect(calls).toContain("dispose");
+    expect(manager.showCameraBubble({ mode: "screen-cam", corner: "bottom-left" }).ok).toBe(false);
+  });
+});
+
+/* ------------------------ 2. Hub auto-upload ------------------------ */
+
+function memoryStorage(initial: Record<string, string> = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => { data.set(k, v); },
+    data,
+  };
+}
+
+const NOW = "2026-12-11T10:00:00.000Z";
+function clipRecord(patch: Partial<ClipRecord> = {}): ClipRecord {
+  return {
+    id: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA",
+    title: "Checkout bug",
+    createdAt: NOW,
+    updatedAt: NOW,
+    durationMs: 4000,
+    mimeType: "video/webm",
+    sizeBytes: 100,
+    hasAudio: false,
+    hasCamera: true,
+    hasThumbnail: false,
+    trimStartMs: 0,
+    transcriptStatus: "none",
+    actionItems: [],
+    chapters: [],
+    ...patch,
+  };
+}
+
+describe("Clips: default upload to Helm Hub", () => {
+  test("defaults ON when Hub is connected, respects explicit opt-out/in, and is OFF when Hub is disconnected", () => {
+    expect(resolveClipHubUpload({ hubConnected: true, pref: undefined })).toBe(true);
+    expect(resolveClipHubUpload({ hubConnected: true, pref: "on" })).toBe(true);
+    expect(resolveClipHubUpload({ hubConnected: true, pref: "off" })).toBe(false);
+    expect(resolveClipHubUpload({ hubConnected: false, pref: undefined })).toBe(false);
+    expect(resolveClipHubUpload({ hubConnected: false, pref: "on" })).toBe(false);
+    expect(isHubConnected({ connected: true })).toBe(true);
+    expect(isHubConnected({ connected: false })).toBe(false);
+    expect(isHubConnected(null)).toBe(false);
+    expect(hubHostLabel("https://hub.acme.dev/")).toBe("hub.acme.dev");
+  });
+
+  test("only an explicit toggle is persisted; garbage values read as unset", () => {
+    const storage = memoryStorage();
+    expect(readClipHubUploadPref(storage)).toBeUndefined();
+    saveClipHubUploadPref(false, storage);
+    expect(storage.data.get(CLIP_HUB_UPLOAD_PREF_KEY)).toBe("off");
+    expect(readClipHubUploadPref(storage)).toBe("off");
+    saveClipHubUploadPref(true, storage);
+    expect(readClipHubUploadPref(storage)).toBe("on");
+    expect(readClipHubUploadPref(memoryStorage({ [CLIP_HUB_UPLOAD_PREF_KEY]: "maybe" }))).toBeUndefined();
+    const throwing = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
+    expect(readClipHubUploadPref(throwing)).toBeUndefined();
+    expect(() => saveClipHubUploadPref(true, throwing)).not.toThrow();
+  });
+
+  test("publish uploads via the pod, returns the Hub link, and copies it", async () => {
+    const uploaded = clipRecord({ hubShare: { status: "uploaded", watchUrl: "https://hub.acme.dev/c/tok123", hubClipId: "hcl_1", updatedAt: NOW } });
+    const calls: { method: string; params: unknown }[] = [];
+    const callSystem = (async (method: string, params: unknown) => {
+      calls.push({ method, params });
+      return { clip: uploaded };
+    }) as unknown as CallSystemFn;
+    const notes: string[] = [];
+    const copied: string[] = [];
+    const res = await publishClipToHub(clipRecord(), { callSystem, notify: (m) => notes.push(m), copy: async (t) => { copied.push(t); } });
+    expect(calls).toEqual([{ method: "clips.publishToHub", params: { id: uploaded.id } }]);
+    expect(res).toMatchObject({ ok: true, clip: { hubShare: { watchUrl: "https://hub.acme.dev/c/tok123" } } });
+    expect(copied).toEqual(["https://hub.acme.dev/c/tok123"]);
+    expect(notes[0]).toContain("link copied");
+  });
+
+  test("a Hub failure never throws, keeps the pod clip, and surfaces the error state for Retry", async () => {
+    const errored = clipRecord({ hubShare: { status: "error", error: "hub POST /api/clips failed (413)", updatedAt: NOW } });
+    const callSystem = (async (method: string) => {
+      if (method === "clips.publishToHub") throw new Error("hub POST /api/clips failed (413)");
+      if (method === "clips.get") return { clip: errored };
+      throw new Error(`unexpected ${method}`);
+    }) as unknown as CallSystemFn;
+    const notes: string[] = [];
+    const copied: string[] = [];
+    const res = await publishClipToHub(clipRecord(), { callSystem, notify: (m) => notes.push(m), copy: async (t) => { copied.push(t); } });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("413");
+    expect(res.clip?.hubShare?.status).toBe("error");
+    expect(res.clip?.id).toBe(errored.id);
+    expect(copied).toEqual([]);
+    expect(notes[0]).toContain("still saved on your pod");
+  });
+
+  test("clipboard failure still reports a successful upload", async () => {
+    const uploaded = clipRecord({ hubShare: { status: "uploaded", watchUrl: "https://hub.acme.dev/c/x", updatedAt: NOW } });
+    const callSystem = (async () => ({ clip: uploaded })) as unknown as CallSystemFn;
+    const notes: string[] = [];
+    const res = await publishClipToHub(clipRecord(), { callSystem, notify: (m) => notes.push(m), copy: async () => { throw new Error("no focus"); } });
+    expect(res.ok).toBe(true);
+    expect(notes[0]).toBe(`Uploaded "${uploaded.title}" to Hub`);
+  });
+
+  test("finished clip shows Hub link + copy when uploaded, Retry on failure, Upload when connected, nothing when Hub is off", () => {
+    const uploaded = renderToStaticMarkup(
+      <ClipHubShareBar clip={clipRecord({ hubShare: { status: "uploaded", watchUrl: "https://hub.acme.dev/c/tok", updatedAt: NOW } })} hubConnected onUpdated={() => {}} />,
+    );
+    expect(uploaded).toContain("Uploaded to Hub");
+    expect(uploaded).toContain("https://hub.acme.dev/c/tok");
+    expect(uploaded).toContain("Copy Hub link");
+    expect(uploaded).toContain('data-clip-hub-share="uploaded"');
+
+    const failed = renderToStaticMarkup(
+      <ClipHubShareBar clip={clipRecord({ hubShare: { status: "error", error: "boom", updatedAt: NOW } })} hubConnected onUpdated={() => {}} />,
+    );
+    expect(failed).toContain("Hub upload failed");
+    expect(failed).toContain("safe on your pod");
+    expect(failed).toContain("Retry");
+
+    const notYet = renderToStaticMarkup(<ClipHubShareBar clip={clipRecord()} hubConnected onUpdated={() => {}} />);
+    expect(notYet).toContain("Upload to Hub");
+
+    expect(renderToStaticMarkup(<ClipHubShareBar clip={clipRecord()} hubConnected={false} onUpdated={() => {}} />)).toBe("");
+  });
+});

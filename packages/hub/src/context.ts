@@ -59,6 +59,8 @@ export interface HubContext {
   orgRepoWritable: boolean;
   /** Max accepted webhook body, bytes. */
   maxWebhookBytes: number;
+  /** Max accepted clip video upload (`POST /api/clips`), bytes. */
+  maxClipBytes: number;
   log: (message: string) => void;
 }
 
