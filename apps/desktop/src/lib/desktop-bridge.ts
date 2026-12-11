@@ -1,4 +1,4 @@
-import type { PodBrowserTab, WebApp } from "@helm/protocol";
+import type { DiagLogEntry, PodBrowserTab, WebApp } from "@helm/protocol";
 import type {
   BrowserBookmark,
   BrowserDownloadItem,
@@ -302,6 +302,28 @@ export interface DesktopClipsApi {
   onHudCommand(listener: (cmd: { action: string }) => void): () => void;
 }
 
+/** `helm:diagnostics:bundle`: the Electron main half of the 1-click Diagnostics bundle (already redacted). */
+export interface DesktopDiagnosticsBundle {
+  generatedAt: string;
+  appVersion: string;
+  electronVersion: string;
+  chromeVersion?: string;
+  platform: string;
+  arch: string;
+  osRelease?: string;
+  osPermissions: OsPermissionsSnapshot | null;
+  /** `<userData>/logs` with the user name stripped. */
+  logDir: string | null;
+  /** Newest lines of `main.jsonl` (+ `.prev`), oldest first. */
+  mainEntries: DiagLogEntry[];
+}
+
+export interface DesktopDiagnosticsApi {
+  bundle(): Promise<DesktopDiagnosticsBundle>;
+  /** Reveal `<userData>/logs` in Finder / Explorer / the file manager. */
+  openLogs(): Promise<{ ok: boolean; error?: string }>;
+}
+
 export interface HelmDesktopBridge {
   platform: string;
   window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
@@ -323,6 +345,8 @@ export interface HelmDesktopBridge {
   permissions?: DesktopPermissionsApi;
   /** Crash-safe local-first screen & camera Clip recorder (Loom alternative). */
   clips?: DesktopClipsApi;
+  /** Local rotating diagnostic logs + redacted Diagnostics bundle. */
+  diagnostics?: DesktopDiagnosticsApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
 }

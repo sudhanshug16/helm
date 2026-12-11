@@ -232,17 +232,19 @@ export interface IssueContext {
   run?: Pick<MacroRunRecord, "runId" | "macroId" | "macroName" | "status" | "durationMs" | "triggerKind" | "error"> & { logs?: MacroLogEntry[]; telemetry?: MacroRunTelemetry };
   telemetry?: MacroRunTelemetry;
   logs?: MacroLogEntry[];
+  /** Redacted Diagnostics bundle text (`formatDiagnosticsBundle`), for non-macro Helm bugs. */
+  diagnostics?: string;
   /** Which attachments start checked. */
-  attach?: { telemetry?: boolean; logs?: boolean };
+  attach?: { telemetry?: boolean; logs?: boolean; diagnostics?: boolean };
 }
 
-export interface AttachmentCandidate { key: "telemetry" | "logs"; label: string; attachment: IssueAttachment }
+export interface AttachmentCandidate { key: "telemetry" | "logs" | "diagnostics"; label: string; attachment: IssueAttachment }
 
 export const formatLogs = (logs: readonly MacroLogEntry[]) =>
   logs.map((entry) => `${entry.ts} ${entry.level.toUpperCase().padEnd(5)} ${entry.message}`).join("\n");
 
 /** Attachments the user can choose to share for this issue (nothing is attached unless selected). */
-export function attachmentCandidates(context: Pick<IssueContext, "run" | "telemetry" | "logs">): AttachmentCandidate[] {
+export function attachmentCandidates(context: Pick<IssueContext, "run" | "telemetry" | "logs" | "diagnostics">): AttachmentCandidate[] {
   const telemetry = context.telemetry ?? context.run?.telemetry;
   const logs = context.logs ?? context.run?.logs;
   const out: AttachmentCandidate[] = [];
@@ -254,6 +256,9 @@ export function attachmentCandidates(context: Pick<IssueContext, "run" | "teleme
   }
   if (logs?.length) {
     out.push({ key: "logs", label: "Attach run logs", attachment: { name: "run-logs.txt", contentType: "text/plain", content: formatLogs(logs) } });
+  }
+  if (context.diagnostics?.trim()) {
+    out.push({ key: "diagnostics", label: "Attach redacted diagnostics", attachment: { name: "helm-diagnostics.txt", contentType: "text/plain", content: context.diagnostics } });
   }
   return out;
 }

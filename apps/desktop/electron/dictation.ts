@@ -18,6 +18,7 @@ import type {
 } from "../src/lib/desktop-bridge";
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
+import { diag } from "./diagnostics";
 import {
   findModifierHotkeyBinary, ModifierHotkeyMonitor, modifierKeyCodeFor, type ModifierHotkeyAction,
 } from "./modifier-hotkey";
@@ -221,7 +222,10 @@ export class DictationManager {
     this.platform = opts.platform ?? process.platform;
     const monitor = (mode: DictationHotkeyMode) => new ModifierHotkeyMonitor({
       findBinary: () => findModifierHotkeyBinary(opts.appRoot),
-      onFailure: (code, error) => console.warn(`[dictation] ${mode} modifier hotkey stopped (${code}): ${error}`),
+      onFailure: (code, error) => {
+        console.warn(`[dictation] ${mode} modifier hotkey stopped (${code}): ${error}`);
+        diag.warn("dictation", "modifier hotkey stopped", { mode, code, error });
+      },
     });
     this.modifierMonitors = {
       dictate: opts.modifierMonitor ?? monitor("dictate"),
@@ -262,6 +266,10 @@ export class DictationManager {
       }
     }
 
+    diag[(!accel || primary.registered) && (!agentAccel || agent.registered) ? "info" : "warn"]("dictation", "hotkeys configured", {
+      shortcut: accel, registered: primary.registered, errorCode: primary.errorCode, error: primary.error,
+      agentShortcut: agentAccel, agentRegistered: agent.registered, agentErrorCode: agent.errorCode, agentError: agent.error,
+    });
     return {
       ok: (!accel || primary.registered) && (!agentAccel || agent.registered),
       registered: primary.registered,
@@ -454,6 +462,7 @@ export class DictationManager {
       updatedAt: now,
     };
     writeFileSync(this.metaPath(id), JSON.stringify(meta, null, 2));
+    diag.info("dictation", "recording started", { spoolId: id, mimeType: input.mimeType });
     return meta;
   }
 
@@ -481,6 +490,7 @@ export class DictationManager {
     meta.updatedAt = new Date().toISOString();
     writeFileSync(mp, JSON.stringify(meta, null, 2));
     const audioBase64 = existsSync(meta.audioPath) ? readFileSync(meta.audioPath).toString("base64") : "";
+    diag.info("dictation", "recording stopped", { spoolId: id, durationMs: meta.durationMs, audioBytes: meta.bytes, mimeType: meta.mimeType });
     return { spool: meta, audioBase64 };
   }
 
@@ -495,6 +505,11 @@ export class DictationManager {
     meta.error = input.error;
     meta.updatedAt = new Date().toISOString();
     writeFileSync(mp, JSON.stringify(meta, null, 2));
+    // Lengths only: transcript text never reaches the diagnostic log.
+    diag[input.error ? "warn" : "info"]("dictation", "recording status", {
+      spoolId: id, status: input.status, ...(input.error && { error: input.error }),
+      ...(input.text !== undefined && { textChars: input.text.length }), ...(input.rawText !== undefined && { rawChars: input.rawText.length }),
+    });
     if (input.status === "completed") this.pruneCompletedSpools();
     return meta;
   }
@@ -557,6 +572,7 @@ export class DictationManager {
       const targetWc = browserWc && !browserWc.isDestroyed() && browserWc.isFocused() ? browserWc : this.win.webContents;
       try {
         targetWc.paste();
+        diag.info("dictation", "insert text", { mode: "pasted", target: targetWc === this.win.webContents ? "shell" : "browser-tab", chars: text.length });
         if (input.restoreClipboard && previous !== undefined) {
           setTimeout(() => {
             void Promise.resolve(clipboard.readText()).then((cur) => { if (cur === text) clipboard.writeText(previous); }, () => {});
@@ -595,6 +611,9 @@ export class DictationManager {
       }, 280);
     }
 
+    diag[pasted ? "info" : "warn"]("dictation", "insert text", {
+      mode: pasted ? "pasted" : "copied", target: "os", platform: process.platform, chars: text.length, needsAccessibility,
+    });
     return pasted ? { mode: "pasted" } : { mode: "copied", ...(needsAccessibility && { needsAccessibility: true }) };
   }
 
@@ -616,6 +635,7 @@ export class DictationManager {
   }
 
   async requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions> {
+    diag.info("dictation", "permission requested", { kind });
     if (process.platform === "darwin") {
       if (kind === "microphone") {
         await systemPreferences.askForMediaAccess("microphone").catch(() => false);

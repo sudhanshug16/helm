@@ -1,6 +1,7 @@
 import type { AgentRole, DictationConfig, Thread, ThreadId } from "@helm/protocol";
 import { getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMode, type DesktopShortcutRegistration } from "./desktop-bridge";
 import { enumerateLiveAudioInputs, resolveActiveMic } from "./mic-profiles";
+import { noteDiagnostic } from "./renderer-diagnostics";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 /** `dictate` = Dictate & Paste at the cursor; `agent` = Talk to Agent (voice handoff to an agent thread). */
@@ -119,6 +120,9 @@ export const STOP_TAIL_DRAIN_MS = 380;
 interface StreamTranscriptResult {
   text: string;
   rawText: string;
+  provider?: string;
+  polished?: boolean;
+  latencyMs?: number;
 }
 
 interface ActiveSession {
@@ -547,6 +551,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
       emit({ phase: "idle", durationMs: 0, level: 0, partialText: undefined, streaming: false });
       return;
     }
+    const transcribeStartedAt = Date.now();
     const result: StreamTranscriptResult = await useHelmStore.getState().callSystem("dictation.transcribe", {
       entryId: session.id,
       audioBase64,
@@ -554,6 +559,11 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
       durationMs,
       ...(session.appName && { appName: session.appName }),
       ...(audioPath && { audioPath }),
+    });
+    // Metadata only: transcript text never reaches diagnostics.
+    noteDiagnostic("dictation", "transcribed", {
+      mode: session.mode, durationMs, audioBytes: Math.floor(audioBase64.length * 0.75), roundTripMs: Date.now() - transcribeStartedAt,
+      provider: result.provider, model: cachedConfig?.model, polished: result.polished, latencyMs: result.latencyMs, textChars: result.text.length,
     });
 
     if (session.mode === "agent") {
@@ -596,6 +606,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
     }
   } catch (error) {
     const message = errorText(error);
+    noteDiagnostic("dictation", "transcription failed", { mode: session.mode, durationMs, error: message }, "warn");
     if (session.spooled && desktop) {
       void desktop.markSpool({ id: session.id, status: "failed", error: message }).catch(() => {});
     }

@@ -42,6 +42,7 @@ import {
   type SiteCapability,
   type SitePermissionDecision,
 } from "../src/lib/permissions";
+import { diag, hostSummary } from "./diagnostics";
 import { PermissionsStore } from "./permissions-store";
 
 export { PermissionsStore };
@@ -257,6 +258,7 @@ export class PermissionsManager {
       await this.openOsPermissionSettings(kind);
     }
     const snap = this.snapshot();
+    diag.info("permissions", "OS permission requested", { kind, status: snap.os[kind] });
     this.hooks.onChanged?.(snap);
     return snap.os;
   }
@@ -270,8 +272,10 @@ export class PermissionsManager {
     if (!url) return false;
     try {
       await shell.openExternal(url);
+      diag.info("permissions", "opened OS privacy settings", { kind });
       return true;
-    } catch {
+    } catch (error) {
+      diag.warn("permissions", "could not open OS privacy settings", { kind, error });
       return false;
     }
   }
@@ -606,6 +610,9 @@ export class PermissionsManager {
     reason: string,
   ): PermissionActivityEntry {
     const entry = this.store.recordActivity({ origin, capability, rawPermission, osStatus, siteRule, outcome, reason });
+    diag[outcome === "allowed" || outcome === "prompted_allow" ? "info" : "warn"]("permissions", "web permission decision", {
+      host: hostSummary(origin), capability, permission: rawPermission, osStatus, siteRule, outcome,
+    });
     this.hooks.onChanged?.(this.snapshot());
     return entry;
   }

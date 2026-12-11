@@ -4,11 +4,13 @@
  * pod config, and the native self-updater.
  */
 import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEvent } from "electron";
+import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager } from "./browser-manager";
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { ClipsManager } from "./clips";
+import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlSummary } from "./diagnostics";
 import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
@@ -59,9 +61,24 @@ function createWindow(): BrowserWindow {
     },
   });
   win.once("ready-to-show", () => win.show());
+  win.on("focus", () => diag.info("focus", "main window focused"));
+  win.on("blur", () => diag.info("focus", "main window blurred"));
+  win.on("unresponsive", () => diag.warn("app", "main window unresponsive"));
+  win.on("responsive", () => diag.info("app", "main window responsive again"));
+  win.webContents.on("render-process-gone", (_event, details) => {
+    diag.error("renderer", "shell render process gone", { reason: details.reason, exitCode: details.exitCode });
+  });
+  win.webContents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+    if (isMainFrame) diag.error("renderer", "shell failed to load", { code, description, url: urlSummary(url) });
+  });
   // The shell never navigates away or opens windows itself: links go to the system browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    try { void shell.openExternal(validExternalUrl(url)); } catch { /* not a web URL */ }
+    try {
+      void shell.openExternal(validExternalUrl(url));
+      diag.info("browser", "shell link opened in system browser", { url: urlSummary(url) });
+    } catch {
+      diag.info("browser", "shell link blocked (not a web URL)", { url: urlSummary(url) });
+    }
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (event, url) => {
@@ -304,6 +321,23 @@ function registerIpc(): void {
   ipcMain.on(IPC.clipsUpdateHud, (event, state) => {
     if (fromShell(event) && state && typeof state === "object") clipsManager?.updateHud(state);
   });
+  handle(IPC.diagnosticsBundle, () => buildDesktopDiagnostics({
+    appVersion: app.getVersion(),
+    electronVersion: process.versions.electron ?? "unknown",
+    chromeVersion: process.versions.chrome,
+    platform: process.platform,
+    arch: process.arch,
+    osRelease: release(),
+    osPermissions: (() => { try { return permissionsManager?.getOsPermissions() ?? null; } catch { return null; } })(),
+  }));
+  handle(IPC.diagnosticsOpenLogs, async () => {
+    const dir = diagnosticsLogDir();
+    if (!dir) return { ok: false, error: "Diagnostic logs are not ready yet." };
+    const error = await shell.openPath(dir);
+    if (error) diag.warn("app", "could not open logs folder", { error });
+    return error ? { ok: false, error } : { ok: true };
+  });
+
   handle(IPC.clipsShowBubble, (input: Parameters<ClipsManager["showCameraBubble"]>[0]) => clips().showCameraBubble(input));
   ipcMain.on(IPC.clipsBubbleFrame, (event, frame) => {
     if (fromShell(event)) clipsManager?.pushCameraBubbleFrame(frame);
@@ -363,14 +397,29 @@ if (!app.requestSingleInstanceLock()) {
     if (quitting) return;
     event.preventDefault();
     quitting = true;
+    diag.info("app", "quitting", { uptimeMs: Math.round(process.uptime() * 1000) });
     void shutdown().finally(() => app.quit());
   });
 
   app.on("window-all-closed", () => app.quit());
 
+  app.on("child-process-gone", (_event, details) => {
+    if (details.reason === "clean-exit") return;
+    diag.error("app", "child process gone", { type: details.type, reason: details.reason, exitCode: details.exitCode, name: details.name, serviceName: details.serviceName });
+  });
+  app.on("render-process-gone", (_event, contents, details) => {
+    if (mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents) return; // logged by the window
+    diag.warn("browser", "tab render process gone", { reason: details.reason, exitCode: details.exitCode, url: urlSummary(contents.getURL()) });
+  });
+
   void app.whenReady().then(() => {
     // Scrub Electron/Helm tokens from the global fallback UA so OAuth popups, workers & subframes present a clean Chrome UA.
     app.userAgentFallback = scrubUserAgent(app.userAgentFallback);
+    try { initDiagnostics(app.getPath("userData")); } catch { /* memory-only diagnostics */ }
+    diag.info("app", "Helm Desktop launched", {
+      version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, osRelease: release(),
+      electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node,
+    });
     buildMenu();
     registerIpc();
     mainWindow = createWindow();

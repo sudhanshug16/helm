@@ -10,6 +10,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readSync, statSync, fstatSync, accessSync, constants } from "node:fs";
 import { request } from "node:http";
 import { delimiter, join, posix } from "node:path";
+import { diag } from "./diagnostics";
 import { dataDir } from "./pods";
 
 export const LOCAL_PORT = 4242;
@@ -161,6 +162,14 @@ export function openLog(path: string): number {
   return openSync(path, tooBig ? "w" : "a", 0o600);
 }
 
+/** Last few error-looking lines of helmd's stdout/stderr log (for the diagnostic log; redacted on write). */
+export function stderrErrorLines(tail: string | undefined, max = 5): string[] {
+  if (!tail) return [];
+  return tail.split("\n").map((line) => line.trim())
+    .filter((line) => line && /"lvl":"(error|warn)"|\b(error|panic|fatal|exception|EADDRINUSE|EACCES)\b/i.test(line))
+    .slice(-max).map((line) => line.slice(0, 400));
+}
+
 export function logTail(path: string): string | undefined {
   try {
     const fd = openSync(path, "r");
@@ -253,6 +262,7 @@ export class Sidecar {
         try {
           this.managed = this.spawn(binary);
         } catch (error) {
+          diag.error("sidecar", "helmd spawn failed", { error });
           return { bundled: true, running: false, managed: false, url: localUrl(this.port), binaryPath: binary, error: error instanceof Error ? error.message : String(error) };
         }
       }
@@ -265,12 +275,14 @@ export class Sidecar {
           const exit = managed.exited.signal ? `signal ${managed.exited.signal}` : `exit status: ${managed.exited.code}`;
           const path = logPath();
           const tail = path ? logTail(path) : undefined;
+          diag.error("sidecar", "helmd exited during startup", { code: managed.exited.code, signal: managed.exited.signal, stderr: stderrErrorLines(tail) });
           return {
             bundled: true, running: false, managed: false, url: localUrl(this.port), binaryPath: managed.binary,
             error: tail ? `helmd exited (${exit}).\n${tail}` : `helmd exited (${exit}).`,
           };
         }
         if (Date.now() >= deadline) {
+          diag.warn("sidecar", "helmd start timed out", { timeoutMs: this.startTimeoutMs, port: this.port });
           return { ...this.statusFor(false), error: `helmd did not answer on 127.0.0.1:${this.port} within ${Math.round(this.startTimeoutMs / 1000)}s.` };
         }
         await sleep(POLL_INTERVAL_MS);
@@ -284,7 +296,10 @@ export class Sidecar {
       this.reap();
       const managed = this.managed;
       this.managed = undefined;
-      if (managed) await terminate(managed);
+      if (managed) {
+        diag.info("sidecar", "stopping helmd", { pid: managed.child.pid });
+        await terminate(managed);
+      }
       return this.statusFor(await this.probe(this.port));
     });
   }
@@ -314,8 +329,19 @@ export class Sidecar {
       if (fd !== undefined) closeSync(fd);
     }
     const managed: Managed = { child, binary };
-    child.once("exit", (code, signal) => { managed.exited = { code, signal }; });
-    child.once("error", () => { managed.exited ??= { code: null, signal: null }; });
+    const startedAt = Date.now();
+    diag.info("sidecar", "helmd spawned", { pid: child.pid, port: this.port, binary });
+    child.once("exit", (code, signal) => {
+      managed.exited = { code, signal };
+      const clean = code === 0 || signal === "SIGTERM";
+      diag[clean ? "info" : "error"]("sidecar", "helmd exited", {
+        code, signal, uptimeMs: Date.now() - startedAt, ...(!clean && path ? { stderr: stderrErrorLines(logTail(path)) } : {}),
+      });
+    });
+    child.once("error", (error) => {
+      managed.exited ??= { code: null, signal: null };
+      diag.error("sidecar", "helmd process error", { error });
+    });
     return managed;
   }
 }

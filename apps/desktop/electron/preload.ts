@@ -145,6 +145,10 @@ const bridge: HelmDesktopBridge = {
     hideCameraBubble: () => ipcRenderer.send(IPC.clipsHideBubble),
     onHudCommand: (listener) => subscribe(EVENTS.clipHudCommand, listener),
   },
+  diagnostics: {
+    bundle: () => invoke(IPC.diagnosticsBundle),
+    openLogs: () => invoke(IPC.diagnosticsOpenLogs),
+  },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
 };
 

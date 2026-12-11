@@ -279,6 +279,7 @@ export const DaemonMethods = {
   "clips.summarize": system(DaemonSystemMethods["clips.summarize"], async (p, d) => ({ clip: await d.clips.summarize(p.id) })),
   "clips.publishToHub": system(DaemonSystemMethods["clips.publishToHub"], async (p, d) => ({ clip: await d.clips.publishToHub(p.id) })),
   "system.diagnostics": system(DaemonSystemMethods["system.diagnostics"], (_p, d) => d.diagnostics()),
+  "system.diagnostics_bundle": system(DaemonSystemMethods["system.diagnostics_bundle"], (p, d) => d.diagnosticsBundle(p.limit)),
   "secrets.requests.list": system(DaemonSystemMethods["secrets.requests.list"], (p, d) => ({ items: d.secretRequests.list(p) })),
   "secrets.requests.submit": system(DaemonSystemMethods["secrets.requests.submit"], (p, d) => {
     const request = d.secretRequests.submit(p.id, p.values);

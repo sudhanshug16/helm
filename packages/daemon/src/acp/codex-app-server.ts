@@ -1008,6 +1008,7 @@ export class CodexAppServerRunner {
     const env = this.env();
     const command = this.command(env);
     let conn!: Conn;
+    const spawnedAt = Date.now();
     const proc = new CodexAppServerProcess({
       command,
       ...(this.opts.args ? { args: this.opts.args } : {}),
@@ -1017,7 +1018,7 @@ export class CodexAppServerRunner {
       onNotification: (method, params) => this.onNotification(conn, method, params),
       onExit: ({ code, stderr }) => {
         if (conn) this.forgetConn(conn);
-        logger.info("codex app-server exited", { command, code, stderr: stderr.slice(-500) });
+        logger.info("codex app-server exited", { area: "harness", harness: "codex", command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
       },
     });
     conn = { proc, init: { userAgent: "", codexHome: "", platformFamily: "", platformOs: "" }, turns: new Map(), lastUsed: Date.now() };
@@ -1025,10 +1026,11 @@ export class CodexAppServerRunner {
       conn.init = await proc.initialize(clientVersion, this.timeout());
     } catch (e) {
       proc.kill();
+      logger.warn("codex app-server failed to initialize", { area: "harness", harness: "codex", command, error: errorMessage(e) });
       throw new Error(`Codex app-server failed to initialize: ${errorMessage(e)}`);
     }
     this.conn = conn;
-    logger.info("codex app-server started", { command, pid: proc.pid, userAgent: conn.init.userAgent });
+    logger.info("codex app-server started", { area: "harness", harness: "codex", command, pid: proc.pid, userAgent: conn.init.userAgent, startupMs: Date.now() - spawnedAt });
     return conn;
   }
 

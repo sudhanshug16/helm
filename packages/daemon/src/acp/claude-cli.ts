@@ -589,6 +589,8 @@ export class ClaudeCliRunner {
     });
     const prompt = buildClaudePrompt(input, fresh ? undefined : existing.lastMessageId);
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });
+    const spawnedAt = Date.now();
+    this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
     turn.child = child;
     let stderr = "";
     let result: Extract<ClaudeStreamEvent, { kind: "result" }> | undefined;
@@ -614,6 +616,7 @@ export class ClaudeCliRunner {
       child.on("error", (e) => {
         if (settled) return;
         settled = true;
+        this.opts.logger.warn("claude failed to start", { area: "harness", harness: "claude", command: l.command, error: errorMessage(e) });
         reject(new Error(`failed to start Claude Code (${l.command}): ${errorMessage(e)}`));
       });
       child.stderr?.on("data", (d: Buffer) => {
@@ -643,6 +646,10 @@ export class ClaudeCliRunner {
         if (turn.child === child) turn.child = undefined;
         if (settled) return;
         settled = true;
+        this.opts.logger[code === 0 || signal ? "info" : "warn"]("claude turn exited", {
+          area: "harness", harness: "claude", code, signal, durationMs: Date.now() - spawnedAt, gotResult: !!result,
+          ...(code !== 0 && !signal ? { stderr: stderr.slice(-500) } : {}),
+        });
         const resumeMissing = !fresh && !sawInit &&
           (result?.startupFailureReason === "resume_target_not_found" || /No conversation found/i.test(stderr) ||
             !!result?.errors.some((e) => /No conversation found/i.test(e)));

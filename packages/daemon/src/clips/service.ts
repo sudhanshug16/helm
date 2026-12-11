@@ -326,7 +326,7 @@ export class ClipsService {
       return updated;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.opts.logger.warn("clip transcription failed", { clipId: input.id, error: msg });
+      this.opts.logger.warn("clip transcription failed", { area: "clips", clipId: input.id, error: msg });
       this.writeMeta({
         ...this.get(input.id),
         transcriptStatus: "error",
@@ -386,6 +386,7 @@ export class ClipsService {
         video: new Blob([readFileSync(video.path)], { type: video.mimeType }),
         ...(thumbPath ? { thumb: new Blob([readFileSync(thumbPath)], { type: "image/png" }) } : {}),
       });
+      this.opts.logger.info("clip uploaded to hub", { area: "clips", clipId: id, durationMs: clip.durationMs });
       return share({
         status: "uploaded",
         hubClipId: res.clip.id,
@@ -395,7 +396,7 @@ export class ClipsService {
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.opts.logger.warn("clip hub upload failed", { clipId: id, error: msg });
+      this.opts.logger.warn("clip hub upload failed", { area: "clips", clipId: id, error: msg });
       const prev = this.get(id).hubShare;
       share({
         status: "error",

@@ -33,6 +33,7 @@ import {
   MacroUiRenderResultSchema,
 } from "./macros";
 import { DiagnosticsResult } from "./diagnostics";
+import { PodDiagnosticsBundle } from "./diag-log";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
 import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
 import { SecretRequestCreatedEvent, SecretRequestResolvedEvent, UpdateClientCommandEvent, UpdateStatusEvent } from "./stream";
@@ -223,6 +224,11 @@ const optionalText = z.string().trim().min(1).optional();
 /** Owner-facing system operations backed by the daemon runtime. */
 export const DaemonSystemMethods = {
   "system.diagnostics": method(Empty, DiagnosticsResult, "Check pod health and configuration."),
+  "system.diagnostics_bundle": method(
+    z.object({ limit: z.number().int().min(1).max(1_000).default(200) }).default({ limit: 200 }),
+    PodDiagnosticsBundle,
+    "This pod's runtime facts plus the newest redacted lines of its local rotating diagnostic log (helmd.jsonl).",
+  ),
   "secrets.requests.list": method(z.object({ status: z.array(SecretRequestStatus).optional(), threadId: ThreadId.optional() }).default({}), z.object({ items: z.array(SecretRequest) }), "List pod-local secret input cards."),
   "secrets.requests.submit": method(z.object({ id: z.string().min(1), values: z.record(z.string(), z.string()) }), z.object({ request: SecretRequest }), "Submit values privately to a secret input card."),
   "secrets.requests.cancel": method(z.object({ id: z.string().min(1), reason: z.string().optional() }), z.object({ request: SecretRequest }), "Cancel a secret input card."),

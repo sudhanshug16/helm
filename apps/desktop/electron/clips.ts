@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
 import type { DesktopClipHudState, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
 import { EVENTS } from "./channels";
+import { diag, urlSummary } from "./diagnostics";
 import { ClipCameraBubble, type CameraBubbleShowInput, type CameraBubbleShowResult } from "./clip-camera-bubble";
 
 const MAX_SAVED_SPOOLS = 30;
@@ -192,7 +193,14 @@ export class ClipsManager {
   showCameraBubble(input: CameraBubbleShowInput): CameraBubbleShowResult {
     if (this.disposed) return { ok: false, contentProtected: false, visible: false };
     this.setRecordingThrottling(true);
-    return this.cameraBubble.show(input);
+    try {
+      const result = this.cameraBubble.show(input);
+      diag[result.ok ? "info" : "warn"]("clips", "camera bubble shown", { ok: result.ok, visible: result.visible, contentProtected: result.contentProtected });
+      return result;
+    } catch (error) {
+      diag.error("clips", "camera bubble failed to show", { error });
+      throw error;
+    }
   }
 
   pushCameraBubbleFrame(frame: unknown): void {
@@ -200,6 +208,7 @@ export class ClipsManager {
   }
 
   hideCameraBubble(): void {
+    diag.info("clips", "camera bubble hidden");
     this.cameraBubble.hide();
   }
 
@@ -226,8 +235,10 @@ export class ClipsManager {
         }
       });
       this.shortcutRegistered = ok;
-    } catch {
+      if (!ok) diag.warn("clips", "clip shortcut already claimed", { shortcut: DEFAULT_CLIP_SHORTCUT });
+    } catch (error) {
       this.shortcutRegistered = false;
+      diag.warn("clips", "clip shortcut registration failed", { shortcut: DEFAULT_CLIP_SHORTCUT, error });
     }
   }
 
@@ -308,6 +319,7 @@ export class ClipsManager {
       videoPath,
     };
     this.writeSpoolMeta(meta);
+    diag.info("clips", "recording started", { spoolId: input.id, mimeType: meta.mimeType, hasCamera: meta.hasCamera, hasAudio: meta.hasAudio });
     return meta;
   }
 
@@ -362,6 +374,9 @@ export class ClipsManager {
     meta.height = input.height;
     meta.status = "saved";
     this.writeSpoolMeta(meta);
+    diag.info("clips", "recording stopped", {
+      spoolId: input.id, durationMs: meta.durationMs, videoBytes: meta.bytes, width: meta.width, height: meta.height, hasAudio: meta.hasAudio, hasCamera: meta.hasCamera,
+    });
     this.pruneOldSpools();
     return meta;
   }
@@ -373,6 +388,7 @@ export class ClipsManager {
     if (input.clipId) meta.clipId = input.clipId;
     if (input.error !== undefined) meta.error = input.error;
     this.writeSpoolMeta(meta);
+    diag[input.error ? "warn" : "info"]("clips", "clip status", { spoolId: input.id, status: input.status, ...(input.error && { error: input.error }) });
     return meta;
   }
 
@@ -430,12 +446,21 @@ export class ClipsManager {
     const uploadUrl = `${input.origin.replace(/\/+$/, "")}/api/clips/upload`;
     const headers: Record<string, string> = {};
     if (input.token) headers.authorization = `Bearer ${input.token}`;
-    const res = await fetch(uploadUrl, { method: "POST", headers, body: form });
+    const startedAt = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(uploadUrl, { method: "POST", headers, body: form });
+    } catch (error) {
+      diag.error("clips", "pod upload failed", { spoolId: input.id, pod: urlSummary(input.origin), error });
+      throw error;
+    }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
+      diag.error("clips", "pod upload failed", { spoolId: input.id, pod: urlSummary(input.origin), status: res.status, error: text.slice(0, 300) });
       throw new Error(`Pod upload failed (${res.status}): ${text || res.statusText}`);
     }
     const data = (await res.json()) as { clip: { id?: string } };
+    diag.info("clips", "pod upload succeeded", { spoolId: input.id, pod: urlSummary(input.origin), clipId: data.clip?.id, latencyMs: Date.now() - startedAt, videoBytes: meta.bytes });
     this.markSpool({ id: input.id, status: "uploaded", clipId: data.clip?.id });
     return data;
   }

@@ -51,6 +51,7 @@ import { DialogPendingError, DriverUnavailableError, PlaywrightDesktopDriver } f
 import type { RelayDebugger } from "./cdp-relay";
 import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
+import { diag, urlSummary } from "./diagnostics";
 import { FocusController } from "./focus-controller";
 import { ChromeOverlays, type OverlayView } from "./chrome-overlay";
 import { chromeOverlayUrl } from "./chrome-overlay-html";
@@ -189,7 +190,10 @@ export class BrowserManager {
         return tab && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
       },
       focusShell: () => this.focusShellContents(),
-      log: (message) => console.info(`[helm-browser] ${message}`),
+      log: (message) => {
+        console.info(`[helm-browser] ${message}`);
+        diag.info("focus", message);
+      },
     });
     this.overlays = this.createOverlays(opts.overlayPreloadPath);
     // Suggestions must appear while typing with no load delay: load the Omnibox overlay (detached) up front.
@@ -413,7 +417,10 @@ export class BrowserManager {
       isWindowFocused: () => !popWin.isDestroyed() && popWin.isFocused(),
       isShellFocused: () => !popWin.isDestroyed() && !popWin.webContents.isDestroyed() && popWin.webContents.isFocused(),
       visibleTab: () => (this.tabs.has(tabId) && !tab!.view.webContents.isDestroyed() ? tab!.view.webContents : undefined),
-      log: (message) => console.info(`[helm-browser] pop-out ${appId}: ${message}`),
+      log: (message) => {
+        console.info(`[helm-browser] pop-out ${appId}: ${message}`);
+        diag.info("focus", `pop-out: ${message}`, { appId });
+      },
     }, { tabOwnsFocus: true });
     const onPopTabFocus = () => popFocus.tabFocused(true);
     popWin.on("focus", () => popFocus.windowFocused());
@@ -1007,7 +1014,12 @@ export class BrowserManager {
   /** Show / move / update / hide a floating chrome overlay for the shell (Omnibox, Find, agent status). */
   setOverlay(input: DesktopOverlayInput): void {
     if (this.disposed || this.win.isDestroyed()) return;
-    this.overlays.update(input);
+    try {
+      this.overlays.update(input);
+    } catch (error) {
+      diag.error("browser", "overlay update failed", { slot: (input as { slot?: unknown }).slot, error });
+      throw error;
+    }
   }
 
   /**
@@ -1074,6 +1086,8 @@ export class BrowserManager {
         if (FOCUSABLE_OVERLAY_SLOTS.has(slot)) {
           contents.on("focus", () => this.focus.overlayFocused(contents));
         }
+        contents.on("did-fail-load", (_event, code, description) => diag.warn("browser", "overlay failed to load", { slot, code, description }));
+        contents.on("render-process-gone", (_event, details) => diag.error("browser", "overlay render process gone", { slot, reason: details.reason }));
         void contents.loadURL(chromeOverlayUrl()).catch(() => { /* torn down while loading */ });
         return view as unknown as OverlayView;
       },
@@ -1639,10 +1653,12 @@ export class BrowserManager {
 
   private handleWindowOpen(details: Electron.HandlerDetails, sourceTab?: Tab): Electron.WindowOpenHandlerResponse {
     if (/^slack:\/\//i.test(details.url)) {
-      this.routeUrl(details.url, { sourceTab, background: details.disposition === "background-tab", allowSameAppNewTab: false });
+      const routed = this.routeUrl(details.url, { sourceTab, background: details.disposition === "background-tab", allowSameAppNewTab: false });
+      diag.info("browser", "link routed", { decision: routed ? "web-app" : "dropped", url: urlSummary(details.url), disposition: details.disposition });
       return { action: "deny" };
     }
     const kind = windowOpenKind(details);
+    diag.info("browser", "window.open", { kind, disposition: details.disposition, url: urlSummary(details.url), fromApp: sourceTab?.info.appId });
     if (kind === "popup") {
       return {
         action: "allow",
@@ -1655,10 +1671,14 @@ export class BrowserManager {
     if (kind === "tab") {
       const background = details.disposition === "background-tab";
       if (!this.routeUrl(details.url, { sourceTab, background, allowSameAppNewTab: true })) {
-        this.openLinkTab(details.url, background);
+        const opened = this.openLinkTab(details.url, background);
+        diag.info("browser", "link routed", { decision: opened ? "browser-tab" : "unsupported", background, url: urlSummary(details.url) });
+      } else {
+        diag.info("browser", "link routed", { decision: "web-app", background, url: urlSummary(details.url) });
       }
     } else if (/^mailto:/i.test(details.url)) {
-      void shell.openExternal(details.url);
+      diag.info("browser", "link routed", { decision: "external", url: "mailto:" });
+      void shell.openExternal(details.url).catch((error) => diag.warn("browser", "external link failed", { url: "mailto:", error }));
     }
     return { action: "deny" };
   }
@@ -1748,7 +1768,10 @@ export class BrowserManager {
             }
           },
         },
-        { label: "Open Link in External Browser", click: () => void shell.openExternal(link) },
+        { label: "Open Link in External Browser", click: () => {
+          diag.info("browser", "link routed", { decision: "external", url: urlSummary(link) });
+          void shell.openExternal(link).catch((error) => diag.warn("browser", "external link failed", { url: urlSummary(link), error }));
+        } },
         { label: "Copy Link Address", click: () => clipboard.writeText(link) },
         { type: "separator" },
       );

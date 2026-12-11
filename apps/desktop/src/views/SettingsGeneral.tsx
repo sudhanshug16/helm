@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check, Gauge, Globe, Laptop, LogOut, Monitor, Moon, Pin, Plug, Sun, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { DiagnosticsSection } from "../components/DiagnosticsSection";
 import { Dot, Pill, Segmented, Toggle } from "../components/ui";
 import { useInputPrefs } from "../lib/input-prefs";
 import { activePodName, hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, removePodFromConfig, type PodChoice } from "../lib/pod-config";
@@ -132,11 +133,12 @@ function PodConnectionSettings() {
   </SettingsGroup>;
 }
 
-/** Settings → General: appearance, typing, pod connection. */
+/** Settings → General: appearance, typing, pod connection, diagnostics. */
 export function GeneralSettings() {
   return <div className="flex flex-col gap-8">
     <AppearanceSettings />
     <TypingSettings />
     <PodConnectionSettings />
+    <DiagnosticsSection />
   </div>;
 }

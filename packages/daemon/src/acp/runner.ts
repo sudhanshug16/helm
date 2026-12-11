@@ -617,6 +617,7 @@ export class AcpRunner {
   private async spawn(key: string, launch: AcpLaunch, env: Env): Promise<Conn> {
     const { logger, clientVersion } = this.opts;
     let conn!: Conn;
+    const spawnedAt = Date.now();
     const proc = new AcpProcess({
       command: launch.command,
       args: launch.args,
@@ -631,7 +632,7 @@ export class AcpRunner {
       onExit: ({ code, stderr }) => {
         if (this.conns.get(key) === conn) this.conns.delete(key);
         for (const [threadId, s] of this.sessions) if (s.conn === conn) this.sessions.delete(threadId);
-        logger.info("acp agent exited", { command: launch.command, code, stderr: stderr.slice(-500) });
+        logger.info("acp agent exited", { area: "harness", harness: "acp", command: launch.command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
       },
     });
     conn = { key, launch, proc, init: { protocolVersion: 0 }, sessions: new Set(), turns: new Map(), lastUsed: Date.now() };
@@ -639,6 +640,7 @@ export class AcpRunner {
       conn.init = await acp.initialize(proc, clientVersion);
     } catch (e) {
       proc.kill();
+      logger.warn("acp agent failed to initialize", { area: "harness", harness: "acp", command: launch.command, error: errorMessage(e) });
       throw new Error(`${launch.label} failed to initialize over ACP: ${errorMessage(e)}`);
     }
     if (conn.init.protocolVersion !== 1) {
@@ -646,7 +648,7 @@ export class AcpRunner {
       throw new Error(`${launch.label} speaks ACP protocol ${conn.init.protocolVersion}; Helm supports 1`);
     }
     this.conns.set(key, conn);
-    logger.info("acp agent started", { command: launch.command, pid: proc.pid, agent: conn.init.agentInfo?.name });
+    logger.info("acp agent started", { area: "harness", harness: "acp", command: launch.command, pid: proc.pid, agent: conn.init.agentInfo?.name, startupMs: Date.now() - spawnedAt });
     return conn;
   }
 

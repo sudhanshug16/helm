@@ -154,6 +154,11 @@ function errorMessage(e: unknown): string {
  * poller that fans hub webhook events out to macro triggers, telemetry and issue upload,
  * git sync of the macro workspace, and LLM / dictation proxy overrides.
  */
+
+/** Host only (never a path or query) for diagnostic logs. */
+const hostOf = (url: string): string => {
+  try { return new URL(url).host; } catch { return "(invalid url)"; }
+};
 export class HubClient {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -318,13 +323,17 @@ export class HubClient {
       this.connected = false;
       return null;
     }
+    const wasConnected = this.connected;
     try {
       this.identityCache = this.parseIdentity(await this.request<unknown>(base, "/api/me"));
       this.connected = true;
       this.lastError = null;
+      if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
     } catch (e) {
       this.connected = false;
-      this.lastError = redactSecrets(errorMessage(e));
+      const error = redactSecrets(errorMessage(e));
+      if (wasConnected || this.lastError !== error) this.deps.logger?.warn(wasConnected ? "hub disconnected" : "hub connect failed", { area: "hub", host: hostOf(base.url), error });
+      this.lastError = error;
     }
     return this.identityCache;
   }
@@ -431,7 +440,9 @@ export class HubClient {
       this.lastEventPollAt = this.deps.core.clock().toISOString();
       this.connected = true;
     } catch (e) {
-      this.lastError = redactSecrets(errorMessage(e));
+      const error = redactSecrets(errorMessage(e));
+      if (this.lastError !== error) this.deps.logger?.warn("hub event poll failed", { area: "hub", error });
+      this.lastError = error;
       return 0;
     }
     if (!events.length) return 0;

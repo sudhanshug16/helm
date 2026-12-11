@@ -45,7 +45,7 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
   const [mcpTool, setMcpTool] = useState(draft.mcpTool ?? "");
   const candidates = useMemo(() => attachmentCandidates(context ?? {}), [context]);
   const [selected, setSelected] = useState<Partial<Record<AttachKey, boolean>>>(() => ({
-    telemetry: !!context?.attach?.telemetry, logs: !!context?.attach?.logs,
+    telemetry: !!context?.attach?.telemetry, logs: !!context?.attach?.logs, diagnostics: !!context?.attach?.diagnostics,
   }));
   const [edits, setEdits] = useState<Partial<Record<AttachKey, string>>>({});
   const [preview, setPreview] = useState<AttachKey>();

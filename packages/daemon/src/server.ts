@@ -82,6 +82,8 @@ import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
 import { createLogger, errorMessage, type Logger } from "./util/log";
+import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-log";
+import { redactDiagText, type PodDiagnosticsBundle, type RotatingDiagLog } from "@helm/protocol";
 import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
@@ -156,6 +158,8 @@ const HEARTBEAT_MS = 25_000;
 export class HelmDaemon {
   readonly config: DaemonConfig;
   readonly logger: Logger;
+  /** Local rotating, redacted diagnostic log (`<dataDir>/logs/helmd.jsonl`); `logger` info+ lines are teed into it. */
+  readonly diag: RotatingDiagLog;
   readonly core: HelmCore;
   readonly hub: EventHub;
   readonly secrets: SecretStore;
@@ -222,9 +226,10 @@ export class HelmDaemon {
 
   constructor(private readonly opts: HelmDaemonOptions = {}) {
     this.config = resolveConfig(opts.config, opts.env ?? process.env);
-    this.logger = opts.logger ?? createLogger(this.config.logLevel);
     const persistent = this.config.dbPath !== ":memory:";
     if (persistent || !opts.core) mkdirSync(this.config.dataDir, { recursive: true, mode: 0o700 });
+    this.diag = createDaemonDiagLog(persistent ? this.config.dataDir : undefined);
+    this.logger = teeDiagLogger(opts.logger ?? createLogger(this.config.logLevel), this.diag);
     this.ownsCore = !opts.core;
     this.core = opts.core ?? new HelmCore({ ...opts.coreOptions, path: this.config.dbPath });
     this.hub = new EventHub();
@@ -247,7 +252,7 @@ export class HelmDaemon {
       now: () => this.core.clock().getTime(),
       logger: this.logger,
     });
-    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch, this.mcpOAuth);
+    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch, this.mcpOAuth, this.logger);
     this.macroStore = new MacroStore({
       dataDir: this.config.dataDir,
       logger: this.logger,
@@ -843,6 +848,20 @@ export class HelmDaemon {
     return applyHubMasterTemplate(template, this.hubTemplateDeps(), opts);
   }
 
+  /** `system.diagnostics_bundle`: runtime facts + the newest redacted diagnostic log lines. */
+  diagnosticsBundle(limit = 200): PodDiagnosticsBundle {
+    return {
+      podId: this.core.podId,
+      version: HELMD_VERSION,
+      uptimeMs: Date.now() - this.startedAt,
+      platform: process.platform,
+      arch: process.arch,
+      runtime: runtimeLabel(),
+      logDir: this.diag.dir === null ? null : redactDiagText(this.diag.dir),
+      entries: this.diag.tail(limit),
+    };
+  }
+
   diagnostics() {
     return diagnostics({
       core: this.core,
@@ -914,7 +933,10 @@ export class HelmDaemon {
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
-    this.logger.info("helmd listening", { urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode });
+    this.logger.info("helmd listening", {
+      area: "app", urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode,
+      version: HELMD_VERSION, platform: process.platform, arch: process.arch, runtime: runtimeLabel(),
+    });
     return this;
   }
 
@@ -933,6 +955,7 @@ export class HelmDaemon {
   }
 
   async stop(): Promise<void> {
+    if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();

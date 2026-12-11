@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { SecretStore } from "../secrets";
 import { childEnv } from "../util/child-path";
+import { errorMessage, type Logger } from "../util/log";
 import { parseSse } from "../util/sse";
 import { McpOAuthError, type McpOAuthManager } from "./mcp-oauth";
 
@@ -311,6 +312,8 @@ export class McpClientManager {
     private readonly fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
     /** Per-user OAuth 2.1 tokens for HTTP servers. */
     readonly oauth?: McpOAuthManager,
+    /** Connection / tool failures go here (`area: "mcp"`, never arguments or results). */
+    private readonly logger?: Logger,
   ) {
     oauth?.attach({ get: (id) => this.get(id), list: () => this.list(), resetConnection: (id) => this.disconnect(id) });
     if (file && existsSync(file)) {
@@ -418,7 +421,14 @@ export class McpClientManager {
       return conn;
     })();
     this.connections.set(id, p);
-    p.catch(() => this.connections.delete(id));
+    const startedAt = Date.now();
+    p.then(
+      () => this.logger?.info("mcp server connected", { area: "mcp", serverId: id, transport: cfg.transport, latencyMs: Date.now() - startedAt }),
+      (e) => {
+        this.connections.delete(id);
+        this.logger?.warn("mcp server connect failed", { area: "mcp", serverId: id, transport: cfg.transport, error: errorMessage(e) });
+      },
+    );
     return p;
   }
 
@@ -445,7 +455,15 @@ export class McpClientManager {
     const conn = await this.connect(id);
     const params: Record<string, unknown> = { name: tool, arguments: args };
     if (opts.meta) params._meta = opts.meta;
-    const raw = (await conn.request("tools/call", params, { timeoutMs: opts.timeoutMs, signal: opts.signal })) as McpCallResult | undefined;
+    const startedAt = Date.now();
+    let raw: McpCallResult | undefined;
+    try {
+      raw = (await conn.request("tools/call", params, { timeoutMs: opts.timeoutMs, signal: opts.signal })) as McpCallResult | undefined;
+    } catch (e) {
+      if (!opts.signal?.aborted) this.logger?.warn("mcp tool call failed", { area: "mcp", serverId: id, tool, durationMs: Date.now() - startedAt, error: errorMessage(e) });
+      throw e;
+    }
+    if (raw && typeof raw === "object" && raw.isError) this.logger?.info("mcp tool returned an error result", { area: "mcp", serverId: id, tool, durationMs: Date.now() - startedAt });
     const result: McpCallResult = raw && typeof raw === "object" ? raw : { content: [] };
     if (!Array.isArray(result.content)) result.content = [];
     const meta = result._meta;
