@@ -407,7 +407,7 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     bound.get("Alt+Space")!();
     await flush();
     expect(sent.map((s) => s.payload)).toEqual([
-      { appName: "Helm", helmFocused: true, action: "toggle", mode: "agent" },
+      { appName: "Helm", helmFocused: true, action: "toggle", mode: "agent", view: { helmFocused: true } },
       { appName: "Helm", helmFocused: true, action: "toggle", mode: "dictate" },
     ]);
 
@@ -423,6 +423,27 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     manager.focusMainWindow();
     expect(focused()).toBe(1);
     manager.dispose();
+  });
+
+  test("Talk to Agent captures OS focus at hotkey time; dictate toggles stay unchanged", async () => {
+    const { DictationManager, parseFrontmostWindowOutput } = await import("../../electron/dictation");
+    const { win, sent } = fakeWindow();
+    win.isFocused = () => false;
+    // win32: no OS introspection helper, so the capture degrades to just "Helm is not focused".
+    const manager = new DictationManager(win as never, { platform: "win32", spoolDir: "/nonexistent" });
+    await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space", agentShortcut: "CommandOrControl+Shift+Space" });
+    bound.get("CommandOrControl+Shift+Space")!();
+    await flush();
+    expect(sent.at(-1)!.payload).toMatchObject({ helmFocused: false, mode: "agent", view: { helmFocused: false } });
+    expect(await manager.captureViewInfo()).toEqual({ helmFocused: false });
+    manager.dispose();
+
+    expect(parseFrontmostWindowOutput("Google Chrome\nPR #123 · helm")).toEqual({ appName: "Google Chrome", windowTitle: "PR #123 · helm" });
+    // No Accessibility: the title query fails inside `try`, the app name still arrives.
+    expect(parseFrontmostWindowOutput("Code\n")).toEqual({ appName: "Code" });
+    expect(parseFrontmostWindowOutput("Finder\nmissing value")).toEqual({ appName: "Finder" });
+    expect(parseFrontmostWindowOutput("Slack\nSlack")).toEqual({ appName: "Slack" });
+    expect(parseFrontmostWindowOutput("")).toEqual({});
   });
 
   test("supports a bare single-modifier Talk to Agent hotkey on macOS via its own monitor", async () => {
@@ -490,6 +511,9 @@ describe("Talk to Agent settings & dispatch", () => {
       expect(html).toContain("Default agent (Main)");
       expect(html).toContain(">Builder</option>");
       expect(html).toContain("Open Helm &amp; show thread after sending");
+      expect(html).toContain("Share screen &amp; navigation context with agents");
+      expect(html).toContain("data-clear-activity");
+      expect(html).toContain("Clear activity history");
       expect(html).toContain("Test Voice Handoff");
       expect(html).toContain("Test Dictation");
       expect(html.indexOf("Voice Dictation (System-Wide)")).toBeLessThan(html.indexOf("Talk to Agent (Voice Handoff)"));

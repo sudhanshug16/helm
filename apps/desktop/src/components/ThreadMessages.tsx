@@ -1,9 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw } from "lucide-react";
+import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, Eye, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw } from "lucide-react";
 import type { AgentRun, ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, latestRun, shortTime } from "../lib/presentation";
+import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { markThreadRead, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { cx, EmptyState, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction } from "./ui";
 
@@ -150,6 +151,23 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
   return out;
 }
 
+/** Talk to Agent view context, folded into one quiet line that expands to the full block the agent saw. */
+export function ViewContextChip({ context }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> }) {
+  const [open, setOpen] = useState(false);
+  return <div className="mt-2" data-view-context>
+    <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
+      title="What you were looking at when you started talking (shared with the agent)"
+      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-surface px-1.5 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
+      <Eye size={11} className="shrink-0 text-fg-3" />
+      <span className="shrink-0 text-fg-3">Viewing</span>
+      <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
+      {open ? <ChevronDown size={11} className="shrink-0 text-fg-3" /> : <ChevronRight size={11} className="shrink-0 text-fg-3" />}
+    </button>
+    {open && <pre className="selectable mt-1.5 overflow-x-auto rounded-md border border-line bg-field/40 px-2.5 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-fg-2">
+      {context.context.join("\n")}</pre>}
+  </div>;
+}
+
 /** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that jumps to the tab when it is still open. */
 export function TabRefChip({ tabRef }: { tabRef: MessageTabRef }) {
   const { appId, open } = useHelmStore(useShallow((state) => {
@@ -179,8 +197,12 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
-  const { tabRef, body } = useMemo(() => owner ? parseMessageTabContext(message.content) : { tabRef: undefined, body: message.content },
-    [owner, message.content]);
+  const { tabRef, body, viewContext } = useMemo(() => {
+    if (!owner) return { tabRef: undefined, body: message.content, viewContext: undefined };
+    const talk = parseTalkToAgentContext(message.content);
+    const parsed = parseMessageTabContext(talk.body);
+    return { ...parsed, viewContext: talk.context ? { context: talk.context, summary: talk.summary } : undefined };
+  }, [owner, message.content]);
   return <article id={message.id}
     className={cx("group relative flex gap-3", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
     {isAgent ? <RoleAvatar slug={slug} /> : <Initial name={message.authorName || "System"} />}
@@ -195,6 +217,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
       <div className={cx("min-w-0", owner && chat && "mt-1 rounded-lg border border-line bg-surface px-3.5 py-2.5")}>
         {tabRef && <TabRefChip tabRef={tabRef} />}
         <Markdown content={body} />
+        {viewContext && <ViewContextChip context={viewContext} />}
       </div>
       {!hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />}
       {message.attachments.length > 0 && <div className="mt-2 flex flex-wrap gap-1">{message.attachments.map((item) =>

@@ -589,6 +589,33 @@ CREATE INDEX IF NOT EXISTS idx_issue_reports_created ON issue_reports(created_at
 CREATE INDEX IF NOT EXISTS idx_issue_reports_unsynced ON issue_reports(created_at) WHERE synced_to_hub = 0;
 `;
 
+/**
+ * v8 — Pod-local Helm navigation history (`helm_user_activity`). Never
+ * replicated; bounded (2,000 rows / 14 days) by the repository on write. The
+ * owner's latest view snapshot lives in `local_meta`.
+ */
+const M008_USER_ACTIVITY = /* sql */ `
+CREATE TABLE IF NOT EXISTS user_activity (
+  id TEXT PRIMARY KEY,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  section TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  subtitle TEXT,
+  url TEXT,
+  tab_id INTEGER,
+  app_id TEXT,
+  app_name TEXT,
+  entity_id TEXT,
+  project_id TEXT,
+  dwell_ms INTEGER,
+  source TEXT,
+  target_key TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_activity_ts ON user_activity(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_user_activity_kind ON user_activity(kind, ts DESC);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -635,6 +662,7 @@ export const MIGRATIONS: readonly Migration[] = [
     `,
   },
   { version: 7, name: "macros and issue reports", sql: M007_MACROS_ISSUES },
+  { version: 8, name: "user activity history", sql: M008_USER_ACTIVITY },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

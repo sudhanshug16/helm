@@ -321,6 +321,15 @@ export const DaemonMethods = {
     if (res.error) d.logger.warn("macro publish push failed; will retry on next hub sync", { macroId: p.id, error: res.error });
     return { manifest: res.manifest, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
   }),
+  "activity.record": system(DaemonSystemMethods["activity.record"], (p, d) => ({
+    ok: true as const,
+    ...d.core.activity.record(p.entries, p.current),
+  })),
+  "activity.list": system(DaemonSystemMethods["activity.list"], (p, d) => {
+    const current = d.core.activity.current();
+    return { ...(current ? { current } : {}), entries: d.core.activity.list(p) };
+  }),
+  "activity.clear": system(DaemonSystemMethods["activity.clear"], (_p, d) => ({ ok: true as const, cleared: d.core.activity.clear() })),
   "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names() })),
   "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {
     const existed = d.secrets.names().includes(p.name);

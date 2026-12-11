@@ -83,7 +83,7 @@ describe("migration v1 → v7", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(7);
+    expect(LATEST_SCHEMA_VERSION).toBe(8);
     expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
     expect(migrated.oplog.count()).toBe(opsBefore);

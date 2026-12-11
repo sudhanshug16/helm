@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
+import { startActivityTracking } from "../lib/activity-sharing";
 import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
@@ -322,6 +323,8 @@ export function AppShell() {
   try { quietActive = isQuietTime(quiet, clock); } catch { /* The Quiet Time settings can correct an invalid timezone. */ }
 
   useEffect(() => { void start(); return stop; }, [start, stop]);
+  // Unified navigation history for agents (helm_user_activity) + Talk to Agent view context.
+  useEffect(() => startActivityTracking(), []);
   useThemeEffect();
   useAutocorrectPreference();
   useEffect(() => {
@@ -405,8 +408,8 @@ export function AppShell() {
     if (!dictation || mode !== "live") return;
     void syncDictationShortcut();
     // `mode: "agent"` comes from the Talk to Agent hotkey: same capture pipeline, transcript goes to an agent thread.
-    const unsubToggle = dictation.onToggle(({ appName, action, mode: voiceMode }) => {
-      void handleDictationHotkey(action, { appName, mode: voiceMode });
+    const unsubToggle = dictation.onToggle(({ appName, action, mode: voiceMode, view }) => {
+      void handleDictationHotkey(action, { appName, mode: voiceMode, ...(view && { osContext: view }) });
     });
     const unsubCancel = dictation.onCancel(() => {
       void cancelDictation();

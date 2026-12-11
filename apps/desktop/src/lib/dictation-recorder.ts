@@ -1,7 +1,10 @@
 import type { AgentRole, DictationConfig, Thread, ThreadId } from "@helm/protocol";
 import { getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMode, type DesktopShortcutRegistration } from "./desktop-bridge";
+import { captureTalkContext, type TalkContextSnapshot } from "./activity-sharing";
+import type { OsFocusInfo } from "./activity-tracker";
 import { enumerateLiveAudioInputs, resolveActiveMic } from "./mic-profiles";
 import { noteDiagnostic } from "./renderer-diagnostics";
+import { formatTalkToAgentMessage } from "./talk-context";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 /** `dictate` = Dictate & Paste at the cursor; `agent` = Talk to Agent (voice handoff to an agent thread). */
@@ -12,7 +15,7 @@ export interface DictationErrorInfo {
   message: string;
   at: string;
   spoolId?: string;
-  /** Transcript of a Talk to Agent handoff that failed to send (offer "Send again" without re-recording). */
+  /** Message (transcript + view context) of a Talk to Agent handoff that failed to send (offer "Send again" without re-recording). */
   agentText?: string;
 }
 
@@ -133,6 +136,8 @@ interface ActiveSession {
   mimeType: string;
   startedAt: number;
   appName?: string;
+  /** Talk to Agent: what the owner was looking at when recording started (sharing on). */
+  talkContext?: TalkContextSnapshot;
   audioPath?: string;
   onText?: (text: string) => void;
   recorder: MediaRecorder;
@@ -261,6 +266,8 @@ export interface DictationStartOptions {
   onText?: (text: string) => void;
   /** `dictate` (default) pastes at the cursor; `agent` sends the transcript to an agent thread. */
   mode?: DictationMode;
+  /** Talk to Agent: OS focus at hotkey time (from Electron). Omitted = Helm itself was focused. */
+  osContext?: OsFocusInfo;
 }
 
 export async function toggleDictation(options: DictationStartOptions & { action?: DictationHotkeyAction } = {}): Promise<void> {
@@ -289,7 +296,7 @@ export function isDictationRecording(): boolean {
  */
 export async function handleDictationHotkey(
   action: DictationHotkeyAction = "toggle",
-  options: { appName?: string; mode?: DictationMode } = {},
+  options: { appName?: string; mode?: DictationMode; osContext?: OsFocusInfo } = {},
 ): Promise<void> {
   return toggleDictation({ ...options, action });
 }
@@ -299,6 +306,8 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
   const mode: DictationMode = options.mode === "agent" ? "agent" : "dictate";
   const target = mode === "agent" ? (resolveVoiceAgent(useHelmStore.getState(), cachedConfig?.agentRoleId)?.name ?? "agent") : undefined;
   const tag = { mode, target };
+  // Snapshot the view now (hotkey time), before mic setup: that is what the owner means by "this".
+  const talkContext = mode === "agent" ? captureTalkContext(options.osContext) : undefined;
   const listeningDetail = mode === "agent" ? `Listening for ${target}…` : "Listening";
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
     const message = "Microphone recording is not available in this environment.";
@@ -408,6 +417,7 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
     mimeType: recorder.mimeType || mimeType,
     startedAt,
     appName: options.appName,
+    ...(talkContext && { talkContext }),
     audioPath,
     onText: options.onText,
     recorder,
@@ -646,8 +656,9 @@ async function handoffToAgent(session: ActiveSession, result: StreamTranscriptRe
   }
   const target = session.target ?? "agent";
   emit({ ...idle, phase: "transcribing", durationMs, level: 0, target, detail: `Sending to ${target}…` });
+  const content = formatTalkToAgentMessage(result.text, session.talkContext?.view, session.talkContext?.recent);
   try {
-    const sent = await sendVoiceToAgent(result.text, { agentRoleId: cachedConfig?.agentRoleId, openOnSend: cachedConfig?.agentOpenOnSend });
+    const sent = await sendVoiceToAgent(content, { agentRoleId: cachedConfig?.agentRoleId, openOnSend: cachedConfig?.agentOpenOnSend });
     markSpool("completed");
     emit({ ...idle, phase: "done", durationMs, level: 0, target: sent.role.name, detail: `Sent to ${sent.role.name} ✓`, lastError: undefined });
     useHelmStore.getState().notify(`Voice message sent to ${sent.role.name}`);
@@ -660,7 +671,7 @@ async function handoffToAgent(session: ActiveSession, result: StreamTranscriptRe
       durationMs,
       level: 0,
       detail: "Not sent · saved in Dictation",
-      lastError: { message, at: new Date().toISOString(), agentText: result.text },
+      lastError: { message, at: new Date().toISOString(), agentText: content },
     });
     useHelmStore.getState().notify(`${message}. Your recording and transcript are saved in Settings → Dictation.`);
   }

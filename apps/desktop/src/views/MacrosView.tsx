@@ -539,6 +539,12 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
     setSelectedId((current) => current && items.some((item) => item.manifest.id === current) ? current : items[0]?.manifest.id);
   }, [api]);
 
+  // Activity context: the selected macro is what "this macro" means to Talk to Agent / helm_user_activity.
+  const selectedName = manifest?.name;
+  useEffect(() => {
+    useHelmStore.getState().setViewDetail(selectedId ? { section: "macros", entityId: selectedId, ...(selectedName && { title: selectedName }) } : undefined);
+  }, [selectedId, selectedName]);
+
   const preloadedList = !!initial?.macros;
   useEffect(() => {
     if (preloadedList) return;

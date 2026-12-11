@@ -210,6 +210,11 @@ export function ClipsView() {
   }, [clipsBridge]);
 
   const selectedClip = useMemo(() => clips.find((c) => c.id === selectedId), [clips, selectedId]);
+  // Activity context: the clip on screen is what "this clip" means to Talk to Agent / helm_user_activity.
+  useEffect(() => {
+    const { setViewDetail } = useHelmStore.getState();
+    setViewDetail(selectedClip ? { section: "clips", entityId: selectedClip.id, title: selectedClip.title } : undefined);
+  }, [selectedClip]);
 
   const handleClipReady = useCallback((clip: ClipRecord) => {
     setClips((prev) => {

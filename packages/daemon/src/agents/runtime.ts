@@ -346,6 +346,7 @@ export class AgentRuntime {
         "Messages in history are prefixed with [message id] author (type). Cite message ids as provenance when recording facts or proposing boundaries.",
         "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. Browser automation is slower and uses more tokens. If the user wants help with a service and no structured integration is configured, use helm_browser_* as needed and briefly suggest setting up the integration for faster, cheaper runs.",
         "When a message references an attached browser tab or sidebar Web App, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
+        "When the user refers to what they are looking at or something they checked recently (\"this order\", \"the thread I just had open\", \"the page from a minute ago\"), call helm_user_activity to see their current Helm view and recent navigation (Web Apps, Browser tabs, Board tasks, threads, Macros, Clips) before asking.",
         "Reply with your final answer as plain text when you are done.",
       ].join("\n"),
     ];

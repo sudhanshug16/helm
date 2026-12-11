@@ -33,3 +33,4 @@ export * from "./hub";
 export * from "./macros";
 export * from "./observability";
 export * from "./sentry-envelope";
+export * from "./activity";

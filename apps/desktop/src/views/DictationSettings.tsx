@@ -39,6 +39,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "../components/ui";
+import { clearActivityHistory, setActivitySharingEnabled, useActivitySharing } from "../lib/activity-sharing";
 import { getDesktopBridge, type DesktopDictationSpool } from "../lib/desktop-bridge";
 import { classifyDictationIssue } from "../lib/dictation-issues";
 import {
@@ -336,6 +337,8 @@ export function DictationSettings() {
     defaultRoleId: s.defaultRoleId,
   })));
   const action = useAction();
+  const shareContext = useActivitySharing();
+  const clearActivity = useAction();
 
   const [config, setConfig] = useState<DictationConfig>(() => DictationConfig.parse({}));
   const [status, setStatus] = useState<DictationStatus | null>(null);
@@ -863,6 +866,34 @@ export function DictationSettings() {
               label="Open Helm & show thread after sending"
               description="Off: stay in your current app; the floating pill confirms when it's sent"
             />
+          </div>
+
+          <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/40 px-3 py-2.5" data-activity-sharing>
+            <Toggle
+              name="share-activity-context"
+              checked={shareContext}
+              onChange={(enabled) => {
+                setActivitySharingEnabled(enabled);
+                notify(enabled ? "Agents will see what you're looking at" : "Stopped sharing screen & navigation context");
+              }}
+              label="Share screen & navigation context with agents"
+              description="Talk to Agent includes what you were looking at (Web App, tab, task, thread, or frontmost app), and agents can check your recent Helm navigation with helm_user_activity. Stored only on your pod, 14 days max; credentials in URLs are stripped."
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                data-clear-activity
+                disabled={clearActivity.busy}
+                onClick={() => void clearActivity.run(async () => {
+                  const cleared = await clearActivityHistory();
+                  notify(`Cleared activity history${cleared ? ` (${cleared} ${cleared === 1 ? "entry" : "entries"})` : ""}`);
+                })}
+              >
+                {clearActivity.busy ? <Spinner /> : <Trash2 size={11} />} Clear activity history
+              </button>
+              {!shareContext && <span className="text-2xs text-fg-3">Off: nothing new is recorded on this device.</span>}
+            </div>
           </div>
         </div>
       </Panel>
