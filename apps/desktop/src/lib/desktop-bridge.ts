@@ -60,7 +60,11 @@ export type DesktopBridgeStatus = {
   error?: string;
 };
 
-export interface DesktopShortcut { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean }
+export interface DesktopShortcut {
+  key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
+  /** `"keyup"` for a released ⌘ / Ctrl forwarded from a native tab; absent = `"keydown"`. */
+  kind?: "keydown" | "keyup";
+}
 
 /** `dictate` pastes at the cursor; `agent` (Talk to Agent) sends the transcript to an agent thread. */
 export type DesktopDictationMode = "dictate" | "agent";

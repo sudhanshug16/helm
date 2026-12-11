@@ -1,21 +1,52 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type WebApp } from "@helm/protocol";
-import { handleScopeStepUpShortcut, handleSectionNumberShortcut } from "../components/AppShell";
+import { handleScopeStepUpShortcut, handleSectionNumberShortcut, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
 import { browserTabMenuEntries, runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { AgentsNav, NavScopeFrame, PrimaryNav } from "../components/SidebarNav";
 import { isShellShortcut } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import {
-  effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, navScopeDisplay, resolveScopedNumber, scopeItemOf, shortcutBadge, stepUpLabel,
+  effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, navModifierHeldAfter, navScopeDisplay, NavScopeLockScheduler, resolveScopedNumber,
+  SCOPE_LOCK_DEBOUNCE_MS, scopeItemOf, shortcutBadge, shortcutKeycap, stepUpLabel, type NavScopeLockTimers,
 } from "../lib/nav-scope";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { modKey } from "../lib/presentation";
+import { navScopeLock, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
 import { installMockElectron } from "./mock-electron";
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
+
+/** Deterministic clock for the debounced ⌘1–9 lock. */
+function fakeClock(): NavScopeLockTimers & { advance(ms: number): void; size(): number } {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    setTimer: (fn, ms) => { timers.set(++seq, { at: now + ms, fn }); return seq; },
+    clearTimer: (handle) => { timers.delete(handle as number); },
+    advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers.entries()].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        timers.delete(next[0]);
+        now = next[1].at;
+        next[1].fn();
+      }
+      now = end;
+    },
+    size: () => timers.size,
+  };
+}
+let clock = fakeClock();
+beforeEach(() => {
+  clock = fakeClock();
+  navScopeLock.useTimers(clock);
+});
 afterEach(() => {
+  navScopeLock.useTimers();
   Object.assign(serverState, initial);
   useHelmStore.setState(initial, true);
 });
@@ -52,6 +83,10 @@ function liveShell(patch: Partial<HelmState> = {}) {
   const run = (key: string) => handleSectionNumberShortcut(key, useHelmStore.getState());
   return { run, activated, get: () => useHelmStore.getState() };
 }
+
+/** Physical ⌘ (macOS) / Ctrl (Linux) presses and releases as the shell sees them. */
+const cmdDown = () => trackNavModifier({ type: "keydown", key: "Meta", metaKey: true, ctrlKey: false }, useHelmStore.getState(), true);
+const cmdUp = () => trackNavModifier({ type: "keyup", key: "Meta", metaKey: false, ctrlKey: false }, useHelmStore.getState(), true);
 
 const cmdEsc = { key: "Escape", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
 const ctrlEsc = { key: "Escape", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false };
@@ -194,9 +229,11 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
     installMockElectron();
     type Handler = (this: unknown, tab: unknown, event: { preventDefault(): void }, input: Record<string, unknown>) => void;
     let handleInput: Handler;
+    let proto: object;
     const realPlatform = process.platform;
     beforeAll(async () => {
-      handleInput = ((await import("../../electron/browser-manager")).BrowserManager.prototype as unknown as { handleInput: Handler }).handleInput;
+      proto = (await import("../../electron/browser-manager")).BrowserManager.prototype;
+      handleInput = (proto as unknown as { handleInput: Handler }).handleInput;
     });
     afterAll(() => { Object.defineProperty(process, "platform", { value: realPlatform }); });
 
@@ -209,18 +246,18 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
         info: { tabId: 7, url: "https://example.com/" },
         view: { webContents: { isDestroyed: () => false, getURL: () => "https://example.com/", isLoading: () => true, stop: () => { stopped++; } } },
       };
-      const self = {
+      const self = Object.assign(Object.create(proto), {
         disposed: false, visibleId: 7, popouts: new Map(),
         win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
         focusShell: () => { shellFocused++; },
-      };
+      });
       const press = (input: Record<string, unknown>) => {
         let prevented = false;
         handleInput.call(self, page, { preventDefault: () => { prevented = true; } },
           { type: "keyDown", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false, ...input });
         return prevented;
       };
-      return { press, sent, shellFocused: () => shellFocused, stopped: () => stopped };
+      return { press, sent, self, shellFocused: () => shellFocused, stopped: () => stopped };
     }
 
     test("macOS ⌘Esc is swallowed and forwarded to the shell without stealing focus from the page", () => {
@@ -247,6 +284,53 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
       const { get } = liveShell({ section: "browser" });
       expect(handleScopeStepUpShortcut(h.sent[0]!.payload as typeof plainEsc, get(), true)).toBe(false);
     });
+
+    test("macOS: bare ⌘ keyDown (non-repeat) and keyUp are mirrored to the shell, never prevented, focus untouched", () => {
+      const h = harness("darwin");
+      expect(h.press({ key: "Meta", meta: true })).toBe(false);
+      expect(h.press({ key: "Meta", meta: true, isAutoRepeat: true })).toBe(false); // auto-repeat: not re-sent
+      expect(h.press({ type: "keyUp", key: "Meta", meta: false })).toBe(false);
+      expect(h.sent).toEqual([
+        { channel: "helm-shell-shortcut", payload: { key: "Meta", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, kind: "keydown" } },
+        { channel: "helm-shell-shortcut", payload: { key: "Meta", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, kind: "keyup" } },
+      ]);
+      expect(h.shellFocused()).toBe(0);
+      // Ctrl is not the ⌘1–9 modifier on macOS.
+      expect(h.press({ key: "Control", control: true })).toBe(false);
+      expect(h.sent).toHaveLength(2);
+    });
+
+    test("Linux: bare Ctrl keyDown / keyUp are mirrored the same way; Meta is ignored", () => {
+      const h = harness("linux");
+      expect(h.press({ key: "Control", control: true })).toBe(false);
+      expect(h.press({ key: "Control", control: true, isAutoRepeat: true })).toBe(false);
+      expect(h.press({ type: "keyUp", key: "Control", control: false })).toBe(false);
+      expect(h.press({ key: "Meta", meta: true })).toBe(false);
+      expect(h.sent).toEqual([
+        { channel: "helm-shell-shortcut", payload: { key: "Control", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, kind: "keydown" } },
+        { channel: "helm-shell-shortcut", payload: { key: "Control", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, kind: "keyup" } },
+      ]);
+      expect(h.shellFocused()).toBe(0);
+    });
+
+    test("a hidden / popped-out tab forwards only releases (a release can only clear the held state)", () => {
+      const h = harness("darwin");
+      h.self.visibleId = 8;
+      h.press({ key: "Meta", meta: true });
+      h.press({ type: "keyUp", key: "Meta" });
+      expect(h.sent.map((item) => (item.payload as { kind: string }).kind)).toEqual(["keyup"]);
+    });
+
+    test("forwarded ⌘ press / release drive the shell's held state", () => {
+      const h = harness("darwin");
+      const { get } = liveShell({ section: "browser" });
+      h.press({ key: "Meta", meta: true });
+      trackNavModifier({ type: "keydown", ...(h.sent[0]!.payload as { key: string; metaKey: boolean; ctrlKey: boolean }) }, get(), true);
+      expect(get().navModHeld).toBe(true);
+      h.press({ type: "keyUp", key: "Meta" });
+      trackNavModifier({ type: "keyup", ...(h.sent[1]!.payload as { key: string; metaKey: boolean; ctrlKey: boolean }) }, get(), true);
+      expect(get().navModHeld).toBe(false);
+    });
   });
 });
 
@@ -255,11 +339,13 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("global scope: ⌘1–9 targets top-level items and re-locks", () => {
-  test("after ⌘Esc, ⌘1 opens Slack and locks onto its 2 tabs", () => {
+  test("after ⌘Esc, ⌘1 opens Slack and locks onto its 2 tabs once the debounce elapses", () => {
     const { run, get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
     handleScopeStepUpShortcut(cmdEsc, get(), true);
     expect(run("1")).toBe(true);
-    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack", navScope: "item" });
+    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack", navScope: "global", navScopeLockPending: true });
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack", navScope: "item", navScopeLockPending: false });
     expect(effectiveNavScope(get())).toBe("item");
     // Now locked: ⌘3 does nothing inside 2-tab Slack.
     expect(run("3")).toBe(true);
@@ -271,6 +357,7 @@ describe("global scope: ⌘1–9 targets top-level items and re-locks", () => {
     handleScopeStepUpShortcut(cmdEsc, get(), true);
     expect(effectiveNavScope(get())).toBe("global");
     expect(run("3")).toBe(true); // Browser is the 3rd top-level item
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
     expect(get()).toMatchObject({ section: "browser", activeBrowserTabId: 31, navScope: "item" });
     expect(effectiveNavScope(get())).toBe("item");
   });
@@ -361,45 +448,286 @@ describe("Arc-style Browser tabs in the sidebar", () => {
 });
 
 /* ------------------------------------------------------------------------ */
-/* 6. Visual scope attributes & badges                                       */
+/* 6. Debounced lock + ⌘ / Ctrl held                                         */
+/* ------------------------------------------------------------------------ */
+
+describe("⌘ / Ctrl held state", () => {
+  test("modifier tracking: press, release, re-sync from any event's flag; platform-specific key", () => {
+    const meta = (type: string, key: string, metaKey: boolean) => ({ type, key, metaKey, ctrlKey: false });
+    expect(navModifierHeldAfter(meta("keydown", "Meta", true), true)).toBe(true);
+    expect(navModifierHeldAfter(meta("keyup", "Meta", false), true)).toBe(false);
+    expect(navModifierHeldAfter(meta("keyup", "4", true), true)).toBe(true);
+    expect(navModifierHeldAfter(meta("keydown", "a", false), true)).toBe(false); // missed keyup: re-synced
+    expect(navModifierHeldAfter({ type: "keydown", key: "Control", metaKey: false, ctrlKey: true }, true)).toBe(false);
+    expect(navModifierHeldAfter({ type: "keydown", key: "Control", metaKey: false, ctrlKey: true }, false)).toBe(true);
+    expect(navModifierHeldAfter({ type: "keyup", key: "Control", metaKey: false, ctrlKey: true }, false)).toBe(false);
+    expect(navModifierHeldAfter({ type: "keydown", key: "Meta", metaKey: true, ctrlKey: false }, false)).toBe(false);
+  });
+
+  test("store: in-memory flag, default false; a ⌘-shortcut keydown also counts as held", () => {
+    const { get } = liveShell({ section: "board" });
+    expect(get().navModHeld).toBe(false);
+    expect(trackNavModifier({ type: "keydown", key: "Meta", metaKey: true, ctrlKey: false }, get(), true)).toBe(true);
+    expect(get().navModHeld).toBe(true);
+    cmdUp();
+    expect(get().navModHeld).toBe(false);
+    expect(trackNavModifier({ type: "keydown", key: "5", metaKey: true, ctrlKey: false }, get(), true)).toBe(false);
+    expect(get().navModHeld).toBe(true);
+  });
+
+  test("shell blur releases ⌘ unless focus just moved into the native tab on screen", () => {
+    const native = {} as DesktopBrowserApi;
+    expect(shellBlurKeepsNavModifier({ nativeBrowser: undefined, section: "browser", overlayModalCount: 0 })).toBe(false);
+    expect(shellBlurKeepsNavModifier({ nativeBrowser: native, section: "board", overlayModalCount: 0 })).toBe(false);
+    expect(shellBlurKeepsNavModifier({ nativeBrowser: native, section: "app", overlayModalCount: 1 })).toBe(false);
+    expect(shellBlurKeepsNavModifier({ nativeBrowser: native, section: "app", overlayModalCount: 0 })).toBe(true);
+  });
+});
+
+describe("NavScopeLockScheduler", () => {
+  function scheduler() {
+    const timers = fakeClock();
+    let commits = 0;
+    const lock = new NavScopeLockScheduler({ commit: () => { commits++; }, ...timers });
+    return { lock, timers, commits: () => commits };
+  }
+
+  test("released: commits SCOPE_LOCK_DEBOUNCE_MS after the request", () => {
+    const { lock, timers, commits } = scheduler();
+    expect(SCOPE_LOCK_DEBOUNCE_MS).toBe(650);
+    lock.request(false);
+    timers.advance(649);
+    expect(commits()).toBe(0);
+    timers.advance(1);
+    expect(commits()).toBe(1);
+    expect(lock.isPending).toBe(false);
+  });
+
+  test("held: no timer at all until release; re-press pauses the countdown", () => {
+    const { lock, timers, commits } = scheduler();
+    lock.request(true);
+    expect(lock.isCountingDown).toBe(false);
+    timers.advance(5000);
+    expect(commits()).toBe(0);
+    lock.setModHeld(false);
+    timers.advance(400);
+    lock.setModHeld(true); // pressed ⌘ again before the debounce
+    timers.advance(5000);
+    expect(commits()).toBe(0);
+    lock.setModHeld(false);
+    timers.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(commits()).toBe(1);
+  });
+
+  test("a new request restarts the debounce; cancel drops it", () => {
+    const { lock, timers, commits } = scheduler();
+    lock.request(false);
+    timers.advance(500);
+    lock.request(false);
+    timers.advance(500);
+    expect(commits()).toBe(0);
+    lock.cancel();
+    timers.advance(5000);
+    expect(commits()).toBe(0);
+    expect(timers.size()).toBe(0);
+  });
+});
+
+describe("debounced ⌘1–9 lock", () => {
+  // Slack (1, 2 tabs), Gmail (2), Board (3), Browser (4, 3 tabs), Inbox (5), Macros (6).
+  const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:inbox", "section:macros"] as const;
+  const shell = (patch: Partial<HelmState> = {}) => liveShell({ section: "board", navScope: "global", sidebarOrder: [...order], ...patch });
+
+  test("holding ⌘ and tapping 1 → 2 → 3 → 4 → 5 zips past the multi-tab Slack and Browser to Inbox", () => {
+    const { run, get } = shell();
+    cmdDown();
+    for (const key of ["1", "2", "3", "4"]) {
+      expect(run(key)).toBe(true);
+      clock.advance(300);
+      expect(effectiveNavScope(get())).toBe("global");
+    }
+    expect(get()).toMatchObject({ section: "browser", navScope: "global", navScopeLockPending: true });
+    expect(navScopeDisplay(get())).toBe("global"); // pending: top-level keycaps, not the stepped-up frame
+    expect(run("5")).toBe(true);
+    expect(get()).toMatchObject({ section: "inbox", navScope: "global", navScopeLockPending: false });
+    cmdUp();
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS * 3);
+    expect(get()).toMatchObject({ section: "inbox", navScope: "global" });
+  });
+
+  test("holding ⌘ on Browser for 2000ms does not lock; it locks 650ms after ⌘ is released", () => {
+    const { run, get } = shell();
+    cmdDown();
+    run("4");
+    clock.advance(2000);
+    expect(get()).toMatchObject({ section: "browser", navScope: "global", navScopeLockPending: true });
+    cmdUp();
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS - 1);
+    expect(effectiveNavScope(get())).toBe("global");
+    clock.advance(1);
+    expect(get()).toMatchObject({ section: "browser", navScope: "item", navScopeLockPending: false });
+    expect(effectiveNavScope(get())).toBe("item");
+  });
+
+  test("tap ⌘4, release, ⌘5 250ms later (within the debounce): still global, lands on Inbox", () => {
+    const { run, get } = shell();
+    cmdDown();
+    run("4");
+    cmdUp();
+    clock.advance(250);
+    cmdDown();
+    expect(run("5")).toBe(true);
+    cmdUp();
+    expect(get()).toMatchObject({ section: "inbox", navScope: "global" });
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(get()).toMatchObject({ section: "inbox", navScope: "global" });
+  });
+
+  test("tap ⌘4, release, wait 650ms: locked onto the Browser's tabs, so ⌘2 picks its 2nd tab", () => {
+    const { run, get, activated } = shell({ activeBrowserTabId: 30 });
+    cmdDown();
+    run("4");
+    cmdUp();
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(effectiveNavScope(get())).toBe("item");
+    cmdDown();
+    expect(run("2")).toBe(true);
+    // Browser tabs in sidebar order: Pinned mail (32), Docs (30), News (31).
+    expect(get()).toMatchObject({ section: "browser", activeBrowserTabId: 30, navScope: "item" });
+    expect(activated).toEqual([30]);
+  });
+
+  test("window blur while ⌘ is held clears it and starts the normal debounce", () => {
+    const { run, get } = shell();
+    cmdDown();
+    run("4");
+    get().setNavModHeld(false); // window blur / hidden
+    expect(get().navModHeld).toBe(false);
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(get().navScope).toBe("item");
+  });
+
+  test("clicking a multi-tab item in the sidebar locks immediately and cancels any pending lock", () => {
+    const { run, get } = shell();
+    run("4");
+    expect(get().navScopeLockPending).toBe(true);
+    get().openWebApp("app_slack"); // pointer click on the Slack row
+    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack", navScope: "item", navScopeLockPending: false });
+    expect(clock.size()).toBe(0);
+    get().openBrowser(31); // click a Browser tab row
+    expect(get()).toMatchObject({ section: "browser", navScope: "item", navScopeLockPending: false });
+  });
+
+  test("⌘Esc cancels a pending lock and stays global", () => {
+    const { run, get } = shell();
+    run("4");
+    expect(handleScopeStepUpShortcut(cmdEsc, get(), true)).toBe(true);
+    expect(get()).toMatchObject({ navScope: "global", navScopeLockPending: false });
+    expect(clock.size()).toBe(0);
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS * 2);
+    expect(get().navScope).toBe("global");
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+  });
+
+  test("a pending lock never fires after moving to a section without tabs by other means", () => {
+    const { run, get } = shell();
+    run("4");
+    get().openAgent(orchestrator.id);
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(get()).toMatchObject({ section: "agents", navScope: "global", navScopeLockPending: false });
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* 7. Visual scope attributes & keycaps                                      */
 /* ------------------------------------------------------------------------ */
 
 describe("visual scope highlighting", () => {
   const badges = (html: string) => [...html.matchAll(/data-scope-badge="(\d)"/g)].map((match) => match[1]);
+  const keycaps = (html: string) => [...html.matchAll(/data-scope-keycap="([^"]+)"/g)].map((match) => match[1]);
+  const slackOf = (html: string) => html.slice(html.indexOf('data-app-id="app_slack"'), html.indexOf('data-app-id="app_gmail"'));
+  const browserOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:browser"'), html.indexOf('data-sidebar-key="section:board"'));
+  const inboxOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:inbox"'), html.indexOf('data-sidebar-key="section:macros"'));
+  const unreadSlack = { appUnread: { app_slack: 7 } };
+  const inbox = 3;
 
-  test("item scope (2-tab Slack): Slack group ringed with 1, 2 on its tabs; no top-level badges; workspace edge lit", () => {
-    liveShell({ section: "app", activeAppId: "app_slack", activeAppTabs: { app_slack: 11 } });
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+  test("keycap text: ⌘N on macOS, Ctrl+N elsewhere, nothing past 9", () => {
+    expect(shortcutKeycap(0, "⌘")).toBe("⌘1");
+    expect(shortcutKeycap(8, "⌘")).toBe("⌘9");
+    expect(shortcutKeycap(3, "Ctrl")).toBe("Ctrl+4");
+    expect(shortcutKeycap(9, "⌘")).toBeUndefined();
+  });
+
+  test("⌘ not held: zero keycaps in item, global and stepped-up states; counts stay visible", () => {
+    // item
+    liveShell({ section: "app", activeAppId: "app_slack", activeAppTabs: { app_slack: 11 }, ...unreadSlack });
+    let html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    expect(navScopeDisplay(useHelmStore.getState())).toBe("item");
+    expect(badges(html)).toEqual([]);
+    expect(html).toContain('data-browser-tab-count'); // Browser's "3"
+    expect(inboxOf(html)).toContain(`>${inbox}</span>`);
+    // global
+    liveShell({ section: "board", ...unreadSlack });
+    html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    expect(badges(html)).toEqual([]);
+    expect(slackOf(html)).toContain('aria-label="7 unread notifications"');
+    expect(browserOf(html)).toContain('aria-label="3 open browser tabs"');
+    expect(renderToStaticMarkup(<AgentsNav onCreate={() => {}} />)).not.toContain("data-scope-badge");
+    // stepped-up
+    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
+    handleScopeStepUpShortcut(cmdEsc, get(), true);
+    Object.assign(serverState, { navScope: "global" });
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+    html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    expect(badges(html)).toEqual([]);
+    expect(browserOf(html)).toContain("data-browser-tab-count");
+  });
+
+  test("⌘ held, item scope (2-tab Slack): ⌘1, ⌘2 on its tabs replace the unread badge; workspace edge lit", () => {
+    liveShell({ section: "app", activeAppId: "app_slack", activeAppTabs: { app_slack: 11 }, navModHeld: true, ...unreadSlack });
+    const html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
     expect(html).toContain('data-nav-scope="item"');
-    const slack = html.slice(html.indexOf('data-app-id="app_slack"'), html.indexOf('data-app-id="app_gmail"'));
+    const slack = slackOf(html);
     expect(slack).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 ring-\[color-mix\(in_srgb,var\(--c-fg\)_18%,transparent\)\] bg-hover\/40/);
     expect(badges(slack)).toEqual(["1", "2"]);
+    expect(keycaps(slack)).toEqual([`${modKey === "⌘" ? "⌘" : `${modKey}+`}1`, `${modKey === "⌘" ? "⌘" : `${modKey}+`}2`]);
+    expect(slack).not.toContain("unread notifications"); // ⌘1 took the unread badge's place
     expect(slack).toContain("Esc for global sidebar");
     expect(badges(html)).toEqual(["1", "2"]); // nothing else numbered
+    expect(browserOf(html)).toContain("data-browser-tab-count"); // not a keycap row: count stays
     expect(renderToStaticMarkup(<AgentsNav onCreate={() => {}} />)).not.toContain("data-scope-badge");
+    // Hover-only + / × step aside while ⌘ is held.
+    expect(slack).toMatch(/class="icon-btn size-5 pointer-events-none opacity-0"[^>]*aria-label="New tab in Slack"/);
     const view = renderToStaticMarkup(<BrowserView />);
     expect(view).toContain('data-nav-scope="item"');
     expect(view).toMatch(/data-scope-edge="true" class="h-px shrink-0 transition-colors bg-\[color-mix/);
   });
 
-  test("item scope (3-tab Browser): badges 1–3 on the Browser tabs in sidebar order", () => {
-    liveShell({ section: "browser", activeBrowserTabId: 30 });
+  test("⌘ held, item scope (3-tab Browser): keycaps 1–3 on the Browser tabs in sidebar order; close buttons step aside", () => {
+    liveShell({ section: "browser", activeBrowserTabId: 30, navModHeld: true });
     const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
-    const browser = html.slice(html.indexOf('data-sidebar-key="section:browser"'), html.indexOf('data-sidebar-key="section:board"'));
+    const browser = browserOf(html);
     expect(browser).toContain('data-scope-locked="true"');
     expect(badges(browser)).toEqual(["1", "2", "3"]);
     expect(browser.indexOf('data-scope-badge="1"')).toBeGreaterThan(browser.indexOf('data-browser-tab="32"'));
+    expect(browser).toMatch(/class="icon-btn absolute right-0\.5 size-5 pointer-events-none opacity-0"[^>]*aria-label="Close Docs"/);
     expect(renderToStaticMarkup(<BrowserView />)).toMatch(/data-browser-chrome="true" class="[^"]*shadow-\[inset_0_1px_0_color-mix/);
   });
 
-  test("global scope: quiet 1…9 badges on top-level items and agents, no locked group", () => {
-    liveShell({ section: "board" });
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+  test("⌘ held, global scope: crisp keycaps on top-level items and agents replace their counts", () => {
+    liveShell({ section: "board", navModHeld: true, ...unreadSlack });
+    const html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
     expect(html).toContain('data-nav-scope="global"');
     expect(html).not.toContain("data-scope-locked");
     expect(badges(html)).toEqual(["1", "2", "3", "4", "5", "6"]);
-    // Quiet keycap (reads as a shortcut, never as a count) at reduced opacity while nothing was stepped out of.
-    expect(html).toMatch(/data-scope-badge="1" class="[^"]*rounded-\[4px\] border border-line font-mono text-2xs[^"]*text-fg-3[^"]*opacity-60/);
+    expect(html).toMatch(/data-scope-badge="1" data-scope-keycap="[^"]+1" class="[^"]*rounded-\[4px\] border border-line-2 bg-raised px-1 font-mono text-2xs/);
+    expect(html).not.toMatch(/data-scope-badge="\d" [^>]*opacity-60/);
+    // Swapped, never side by side: no "7 ⌘1", "3 ⌘3", "3 ⌘5".
+    expect(slackOf(html)).not.toContain("unread notifications");
+    expect(browserOf(html)).not.toContain("data-browser-tab-count");
+    expect(badges(browserOf(html))).toEqual(["3"]);
+    expect(inboxOf(html)).not.toContain(`>${inbox}</span>`);
+    expect(badges(inboxOf(html))).toEqual(["5"]);
     const agents = renderToStaticMarkup(<AgentsNav onCreate={() => {}} />);
     expect(badges(agents)).toEqual(["7"]);
     // Agent tooltips continue the top-level order (Apps & Workspace has 6 items here, so the first agent is 7).
@@ -410,8 +738,19 @@ describe("visual scope highlighting", () => {
     expect(frame).not.toContain("ring-1");
   });
 
-  test("stepped up from a multi-tab item: the whole top-level sidebar lights up with prominent badges", () => {
-    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
+  test("⌘ held during a pending lock (zipping through Browser): top-level keycaps, quiet frame", () => {
+    const { run, get } = liveShell({ section: "board", navScope: "global" });
+    cmdDown();
+    run("3"); // Browser, 3 tabs
+    Object.assign(serverState, { section: get().section, navScope: get().navScope, navScopeLockPending: get().navScopeLockPending, navModHeld: get().navModHeld });
+    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    expect(html).not.toContain("data-scope-locked");
+    expect(badges(html)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(renderToStaticMarkup(<NavScopeFrame><span /></NavScopeFrame>)).not.toContain("data-nav-stepped-up");
+  });
+
+  test("stepped up from a multi-tab item: the whole top-level sidebar lights up; keycaps while ⌘ is held", () => {
+    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30, navModHeld: true });
     handleScopeStepUpShortcut(cmdEsc, get(), true);
     Object.assign(serverState, { navScope: "global" });
     const frame = renderToStaticMarkup(<NavScopeFrame><span /></NavScopeFrame>);
@@ -420,7 +759,6 @@ describe("visual scope highlighting", () => {
     const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
     expect(html).not.toContain("data-scope-locked");
     expect(badges(html)).toEqual(["1", "2", "3", "4", "5", "6"]);
-    expect(html).not.toMatch(/data-scope-badge="\d" class="[^"]*opacity-60/);
     const view = renderToStaticMarkup(<BrowserView />);
     expect(view).toContain('data-nav-scope="global"');
     expect(view).not.toContain("shadow-[inset_0_1px_0");

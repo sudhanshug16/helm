@@ -61,6 +61,29 @@ export const BROWSER_PARTITION = "persist:helm-browser";
 const SHELL_SHORTCUT = /^[pj,1-9]$/i;
 /** Chrome-style browser shortcuts forwarded to the shell: ⌘T/W/L/F/D/Y and Shift combos (⇧⌘T reopen, ⇧⌘B bookmarks, ⇧⌘J downloads, ⇧⌘G find prev). */
 const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;
+
+/** The ⌘1–9 modifier's `Input.key`: ⌘ (`Meta`) on macOS, `Control` elsewhere. */
+const navModifierKeyName = () => (process.platform === "darwin" ? "Meta" : "Control");
+
+const isNavModifierInput = (input: Pick<Electron.Input, "key">): boolean => input.key === navModifierKeyName();
+
+/** Shell shortcut payload for the ⌘1–9 modifier going down / up (`kind` tells the shell which key event to replay). */
+function navModifierShortcut(kind: "keydown" | "keyup") {
+  const mac = process.platform === "darwin";
+  const down = kind === "keydown";
+  return { key: navModifierKeyName(), metaKey: mac && down, ctrlKey: !mac && down, altKey: false, shiftKey: false, kind };
+}
+
+/**
+ * A bare ⌘ (macOS) / Ctrl (elsewhere) press or release inside a focused page, mirrored to the shell so the sidebar
+ * shows ⌘1–9 keycaps while it is held. The caller never prevents it (the page still sees it) and never moves focus.
+ * Presses are sent only when `forwardDown` (non-repeat); releases always, since a release can only clear the held state.
+ */
+function navModifierForward(input: Pick<Electron.Input, "type" | "isAutoRepeat">, forwardDown: boolean) {
+  if (input.type === "keyUp") return navModifierShortcut("keyup");
+  if (input.type === "keyDown" && !input.isAutoRepeat && forwardDown) return navModifierShortcut("keydown");
+  return undefined;
+}
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 3.0;
 const ZOOM_STEP = 0.1;
@@ -165,7 +188,11 @@ export class BrowserManager {
   private readonly icons: AppIconCache;
   readonly bridge: PodBridge;
 
-  private readonly onWinBlur = () => this.focus.windowBlurred();
+  private readonly onWinBlur = () => {
+    this.focus.windowBlurred();
+    // ⌘Tab away eats the modifier's keyup: tell the shell ⌘ / Ctrl is no longer held (keycaps off, lock debounce starts).
+    if (!this.disposed && !this.win.isDestroyed()) this.win.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup"));
+  };
   private readonly onWinFocus = () => this.focus.windowFocused();
   private readonly onShellFocus = () => this.focus.shellFocused();
   /** Pointer input on the shell (`input-event` carries no key, so keys come from `onShellKey`). */
@@ -1129,6 +1156,11 @@ export class BrowserManager {
 
   /** Helm shortcuts typed while an overlay (the Find input) has focus still reach the shell. */
   private forwardOverlayShortcut(event: Electron.Event, input: Electron.Input): void {
+    if (isNavModifierInput(input)) {
+      const shortcut = navModifierForward(input, true);
+      if (shortcut) this.win.webContents.send(EVENTS.shortcut, shortcut);
+      return;
+    }
     if (input.type !== "keyDown") return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     if (!mod || input.alt) return;
@@ -1714,6 +1746,14 @@ export class BrowserManager {
   }
 
   private handleInput(tab: Tab, event: Electron.Event, input: Electron.Input): void {
+    // Presses only from the tab docked on screen (a popped-out window's keys don't drive the main sidebar);
+    // releases from anywhere, since a release can only clear the held state.
+    if (isNavModifierInput(input)) {
+      const docked = this.visibleId === tab.info.tabId && ![...this.popouts.values()].some((pop) => pop.tabId === tab.info.tabId);
+      const shortcut = navModifierForward(input, docked);
+      if (shortcut) this.win.webContents.send(EVENTS.shortcut, shortcut);
+      return;
+    }
     if (input.type !== "keyDown") return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     const contents = tab.view.webContents;

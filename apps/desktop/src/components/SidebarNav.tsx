@@ -4,7 +4,7 @@ import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } 
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
 import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
-import { navScopeDisplay, shortcutBadge, stepUpLabel } from "../lib/nav-scope";
+import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
@@ -83,16 +83,23 @@ export function BrowserTabCount({ count }: { count: number }) {
 }
 
 /**
- * Quiet ⌘1–9 index badge on the rows the number keys currently target (top-level items in global scope,
- * the locked item's tabs in item scope). Decorative: the row's tooltip already names the shortcut.
+ * `⌘1`…`⌘9` / `Ctrl+1`…`Ctrl+9` keycap on the rows the number keys currently target (top-level items in global
+ * scope, the locked item's tabs in item scope). Rendered only while ⌘ / Ctrl is held, in place of the row's
+ * trailing count, so the sidebar stays quiet otherwise. Decorative: the row's tooltip already names the shortcut.
  */
-export function ScopeBadge({ index, prominent = true, className }: { index: number; prominent?: boolean; className?: string }) {
-  const label = shortcutBadge(index);
-  if (!label) return null;
-  return <span aria-hidden data-scope-badge={label}
-    className={cx("grid h-4 min-w-4 shrink-0 place-items-center rounded-[4px] border border-line font-mono text-2xs leading-none tabular-nums text-fg-3 transition-opacity",
-      !prominent && "opacity-60", className)}>{label}</span>;
+export function ScopeBadge({ index, className }: { index: number; className?: string }) {
+  const number = shortcutBadge(index);
+  const label = shortcutKeycap(index, modKey);
+  if (!number || !label) return null;
+  return <span aria-hidden data-scope-badge={number} data-scope-keycap={label}
+    className={cx("inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg-2 shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in",
+      className)}>{label}</span>;
 }
+
+/** Hover-only row actions (+ / ×) step aside while ⌘ / Ctrl is held, so they never crowd the keycaps. */
+const hoverAction = (keysShown: boolean, group: "group" | "group/sub") => keysShown
+  ? "pointer-events-none opacity-0"
+  : cx("opacity-0 focus-visible:opacity-100", group === "group" ? "group-hover:opacity-100" : "group-hover/sub:opacity-100");
 
 /** Crisp, quiet container highlight on the sidebar group ⌘1–9 is locked onto (box-shadow ring: zero layout shift). */
 const scopeGroupRing = "ring-1 ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)] bg-hover/40";
@@ -129,7 +136,7 @@ const SECTION_META = {
 export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaiting: boolean }) {
   const {
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
-    activeBrowserId, browserTabMeta, scopeDisplay,
+    activeBrowserId, browserTabMeta, scopeDisplay, modHeld,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
     popOutWebApp, dockWebApp, upsertWebApp, openWebAppModal, setSidebarOrder, notify,
     openBrowser, openBrowserTab, updateBrowserTab, toggleTabMute,
@@ -148,6 +155,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     activeBrowserId: state.section === "browser" ? currentTab(state)?.tabId : undefined,
     browserTabMeta: state.browserTabMeta,
     scopeDisplay: navScopeDisplay(state),
+    modHeld: state.navModHeld,
     navigate: state.navigate,
     openWebApp: state.openWebApp,
     newWebAppTab: state.newWebAppTab,
@@ -199,8 +207,10 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
   const currentKeys = items.map((item) => item.key);
   const fail = (error: unknown) => notify(errorText(error));
 
-  const globalBadges = scopeDisplay !== "item";
   const itemLocked = scopeDisplay === "item";
+  // Keycaps only while ⌘ / Ctrl is held: on the top-level items, or on the locked item's tabs.
+  const globalBadges = modHeld && !itemLocked;
+  const itemBadges = modHeld && itemLocked;
   const browserTabsOrdered = sortTabs(browserTabs.filter((tab) => !tab.appId));
   const newBrowserTab = () => void openBrowserTab({ activate: true }).then((opened) => {
     useHelmStore.getState().openBrowser(opened.tabId);
@@ -233,7 +243,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         onDrop: (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); onDropOn(entry.key); },
         onDragEnd: () => { setDraggingKey(undefined); setDragOverKey(undefined); },
       };
-      const badge = globalBadges && <ScopeBadge index={index} prominent={scopeDisplay === "stepped-up"} />;
+      const badge = globalBadges ? <ScopeBadge index={index} /> : undefined;
 
       if (entry.kind === "section" && entry.sectionId === "browser") {
         const meta = SECTION_META.browser;
@@ -249,11 +259,10 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
               className={cx(row, "pr-7 font-medium", section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
               <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
               <span className="flex-1 text-left">{meta.label}</span>
-              <BrowserTabCount count={browserTabCount} />
-              {badge}
+              {badge ?? <BrowserTabCount count={browserTabCount} />}
             </button>
             <div className="absolute right-1 flex items-center gap-0.5">
-              <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              <button type="button" className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
                 title={`New browser tab  ${modKey}T`} aria-label="New browser tab" onClick={newBrowserTab}>
                 <Plus size={11} />
               </button>
@@ -262,7 +271,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           {browserTabsOrdered.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
             className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
             {browserTabsOrdered.map((tab, tabIndex) => <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
-              badgeIndex={locked ? tabIndex : undefined} audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
+              badgeIndex={itemBadges && locked ? tabIndex : undefined} audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
               onSelect={() => selectBrowserTab(tab.tabId)}
               onClose={() => void closeBrowserTab(tab.tabId).catch(fail)}
               onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
@@ -283,7 +292,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             className={cx(row, "pr-7 font-medium", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
             <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
             <span className="flex-1 text-left">{meta.label}</span>
-            {entry.sectionId === "inbox" && count > 0 && <span className="tnum rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
+            {!badge && entry.sectionId === "inbox" && count > 0 && <span className="tnum rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
             {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
             {badge}
           </button>
@@ -302,6 +311,8 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
       const hasDot = unread === 0 && !!liveBadge?.hasDot;
       const poppedOut = poppedOutApps.includes(app.id);
       const locked = itemLocked && app.id === activeAppId;
+      // The keycap takes the unread badge's place (never both).
+      const appKeycap = globalBadges || (itemBadges && locked);
       const inTray = !!app.showInTray;
       const toggleTray = () => void upsertWebApp({
         id: app.id,
@@ -327,17 +338,16 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {poppedOut && <ExternalLink size={11} className="shrink-0 text-fg-3 group-hover:opacity-0" aria-label="Open in separate window" />}
-            {unread > 0
+            {appKeycap ? <ScopeBadge index={locked ? 0 : index} /> : unread > 0
               ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
               : hasDot
                 ? <span className="size-1.5 shrink-0 rounded-full bg-info group-hover:opacity-0" role="img" aria-label="Unread activity" title="Unread activity" />
                 : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
                   aria-label="An agent is using this app" title="An agent is using this app" />}
-            {(globalBadges || locked) && <ScopeBadge index={locked ? 0 : index} prominent={locked || scopeDisplay === "stepped-up"} className="group-hover:opacity-0" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
             <button type="button"
-              className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
               title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
               onClick={() => void newWebAppTab(app.id).catch(fail)}>
               <Plus size={11} />
@@ -397,10 +407,10 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                     subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
                   <SubTabFavicon tab={subTab} />
                   <span className="min-w-0 flex-1 truncate">{subLabel}</span>
-                  {locked && <ScopeBadge index={subIndex + 1} className="group-hover/sub:opacity-0" />}
+                  {itemBadges && locked && <ScopeBadge index={subIndex + 1} />}
                 </button>
                 <button type="button"
-                  className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+                  className={cx("icon-btn absolute right-0.5 size-5", hoverAction(modHeld, "group/sub"))}
                   title={`Close ${subLabel}`} aria-label={`Close ${subLabel}`}
                   onClick={() => void closeBrowserTab(subTab.tabId).catch(fail)}>
                   <X size={10} />
@@ -442,7 +452,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
 export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelect, onClose, onToggleMute, onContext }: {
   tab: PodBrowserTab;
   active: boolean;
-  /** ⌘1–9 index while the Browser is the locked scope. */
+  /** ⌘1–9 index while the Browser is the locked scope and ⌘ / Ctrl is held (shows the keycap, hides the hover close). */
   badgeIndex?: number;
   audible?: boolean;
   muted?: boolean;
@@ -473,14 +483,14 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelec
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
       {tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
-      {badgeIndex !== undefined && <ScopeBadge index={badgeIndex} className="group-hover/sub:opacity-0" />}
+      {badgeIndex !== undefined && <ScopeBadge index={badgeIndex} />}
     </button>
     {showAudio && <button type="button" className="icon-btn absolute right-6 size-5 text-fg-3 hover:text-fg"
       title={muted ? "Unmute tab" : "Mute tab"} aria-label={muted ? `Unmute ${label}` : `Mute ${label}`} onClick={onToggleMute}>
       {muted ? <VolumeX size={10} className="text-warn" /> : <Volume2 size={10} />}
     </button>}
     {!tab.pinned && <button type="button"
-      className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+      className={cx("icon-btn absolute right-0.5 size-5", hoverAction(badgeIndex !== undefined, "group/sub"))}
       title={`Close ${label}`} aria-label={`Close ${label}`} onClick={onClose}>
       <X size={10} />
     </button>}
@@ -568,8 +578,8 @@ export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: Agent
 
 /** Every agent, one click from its chat. */
 export function AgentsNav({ onCreate }: { onCreate: () => void }) {
-  const { roles, primaryCount, scopeDisplay, defaultId, activeRoleId, liveAgents, decisions, secretRequests, unread, openAgent } = useHelmStore(useShallow((state) => ({
-    roles: state.roles, primaryCount: resolveSidebarItems(state.webApps, state.sidebarOrder).length, scopeDisplay: navScopeDisplay(state), defaultId: defaultRoleOf(state)?.id, decisions: state.decisions, secretRequests: state.secretRequests, openAgent: state.openAgent,
+  const { roles, primaryCount, scopeDisplay, modHeld, defaultId, activeRoleId, liveAgents, decisions, secretRequests, unread, openAgent } = useHelmStore(useShallow((state) => ({
+    roles: state.roles, primaryCount: resolveSidebarItems(state.webApps, state.sidebarOrder).length, scopeDisplay: navScopeDisplay(state), modHeld: state.navModHeld, defaultId: defaultRoleOf(state)?.id, decisions: state.decisions, secretRequests: state.secretRequests, openAgent: state.openAgent,
     activeRoleId: state.section === "agents"
       ? state.threads.find((thread) => thread.id === state.threadId)?.roleId ?? state.agentRoleId ?? defaultRoleOf(state)?.id : undefined,
     // Strings (not arrays) so unrelated store updates keep this selector shallow-equal.
@@ -591,6 +601,7 @@ export function AgentsNav({ onCreate }: { onCreate: () => void }) {
       // Agents continue the top-level ⌘1–9 order right after Apps & Workspace.
       const shortcutNum = primaryCount + index + 1;
       const shortcut = shortcutNum <= 9 ? `  ${modKey}${shortcutNum}` : "";
+      const keycap = modHeld && scopeDisplay !== "item" && shortcutNum <= 9;
       return <button key={role.id} type="button" data-agent-id={role.id} data-waiting={blocked || undefined} data-temp={temp || undefined}
         aria-current={active ? "page" : undefined} onClick={() => openAgent(role.id)} title={`${role.description || role.name}${shortcut}`}
         className={cx(row, "pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
@@ -600,8 +611,8 @@ export function AgentsNav({ onCreate }: { onCreate: () => void }) {
         {temp && <span className="pill h-4 shrink-0 px-1 text-2xs" title="Temporary agent">temp</span>}
         {live && <span className="size-1.5 shrink-0 rounded-full bg-ok" role="img" aria-label="Running" title="Running" />}
         {blocked && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)} />}
-        {count > 0 && !blocked && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
-        {scopeDisplay !== "item" && <ScopeBadge index={shortcutNum - 1} prominent={scopeDisplay === "stepped-up"} />}
+        {keycap ? <ScopeBadge index={shortcutNum - 1} />
+          : count > 0 && !blocked && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
       </button>;
     })}
     {!roles.length && <button type="button" onClick={onCreate} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>

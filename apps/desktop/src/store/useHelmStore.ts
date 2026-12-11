@@ -29,7 +29,7 @@ import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
-import type { NavScope } from "../lib/nav-scope";
+import { NavScopeLockScheduler, type NavScope } from "../lib/nav-scope";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -278,7 +278,18 @@ interface HelmStore extends Snapshot {
    * ⌘Esc / Ctrl+Esc and top-level sections request `"global"`. The effective scope also needs ≥ 2 tabs.
    */
   navScope: NavScope;
+  /** Set the requested scope right now (⌘Esc / Ctrl+Esc); drops any pending debounced lock. */
   setNavScope(scope: NavScope): void;
+  /**
+   * A ⌘1–9 jump just landed on a Web App / Browser: stay global and lock onto its tabs only once ⌘ / Ctrl is
+   * released and `SCOPE_LOCK_DEBOUNCE_MS` passes without another jump (see `navScopeLock`).
+   */
+  requestNavScopeLock(): void;
+  /** That debounced lock is waiting (⌘1–9 still targets the top-level items). In-memory only. */
+  navScopeLockPending: boolean;
+  /** ⌘ (macOS) / Ctrl (elsewhere) is held right now, in the shell or a focused native tab. In-memory only, never persisted. */
+  navModHeld: boolean;
+  setNavModHeld(held: boolean): void;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
   /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
@@ -566,6 +577,27 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
   }
 }
 
+/**
+ * Debounced ⌘1–9 `"item"` lock (see `NavScopeLockScheduler`). Commits only while the jump's lock is still pending
+ * and a Web App / Browser is on screen; any navigation in between cancels it.
+ */
+export const navScopeLock = new NavScopeLockScheduler({
+  commit: () => {
+    const state = useHelmStore.getState();
+    if (!state.navScopeLockPending) return;
+    useHelmStore.setState({
+      navScopeLockPending: false,
+      ...((state.section === "browser" || state.section === "app") && { navScope: "item" as const }),
+    });
+  },
+});
+
+/** Store patch for a deliberate scope change (click, ⌘Esc, section change): cancels the pending debounced lock. */
+const settleNavScope = (navScope: NavScope) => {
+  navScopeLock.cancel();
+  return { navScope, navScopeLockPending: false };
+};
+
 export const useHelmStore = create<HelmStore>()((set, get) => {
   let syncRefresh: ReturnType<typeof setTimeout> | undefined;
   const seenUpdateCommands = new Set<string>();
@@ -646,7 +678,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
     navScope: "item",
-    setNavScope: (navScope) => set({ navScope }),
+    navScopeLockPending: false,
+    navModHeld: false,
+    setNavScope: (navScope) => set(settleNavScope(navScope)),
+    requestNavScopeLock: () => {
+      set({ navScope: "global", navScopeLockPending: true });
+      navScopeLock.request(get().navModHeld);
+    },
+    setNavModHeld: (held) => {
+      if (get().navModHeld !== held) set({ navModHeld: held });
+      navScopeLock.setModHeld(held);
+    },
     activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
     browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
@@ -808,11 +850,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { poppedOut } = await native.dockApp(appId);
       set({ poppedOutApps: poppedOut });
     },
-    navigate: (section) => set({ section, taskId: undefined, navScope: section === "browser" || section === "app" ? "item" : "global" }),
+    navigate: (section) => set({ section, taskId: undefined, ...settleNavScope(section === "browser" || section === "app" ? "item" : "global") }),
     openBrowser: (tabId) => set((state) => ({
       section: "browser",
       taskId: undefined,
-      navScope: "item",
+      ...settleNavScope("item"),
       activeBrowserTabId: tabId ?? state.activeBrowserTabId,
     })),
     openWebApp: (activeAppId, tabId) => {
@@ -827,7 +869,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (alreadyViewing) {
         // Re-selecting the Web App on screen: hand keyboard focus back to its page, not the sidebar.
         // `focusTab` is a pure focus move (no activate / route echo), so this can't ping-pong with main.
-        if (state.navScope !== "item") set({ navScope: "item" });
+        if (state.navScope !== "item" || state.navScopeLockPending) set(settleNavScope("item"));
         if (targetTabId !== undefined) state.nativeBrowser?.focusTab?.(targetTabId);
         return;
       }
@@ -837,7 +879,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         section: "app",
         activeAppId,
         taskId: undefined,
-        navScope: "item",
+        ...settleNavScope("item"),
         appUnread: nextUnread,
         ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
       });
@@ -855,7 +897,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         section: "app",
         activeAppId: appId,
         taskId: undefined,
-        navScope: "item",
+        ...settleNavScope("item"),
         appUnread: nextUnread,
         activeAppTabs: { ...state.activeAppTabs, [appId]: tab.tabId },
       }));
@@ -939,7 +981,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         browserAvailable: true,
         ...(!input.appId && { activeBrowserTabId: tab.tabId }),
         // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
-        ...(!input.appId && input.activate !== false && state.section === "browser" && { navScope: "item" as const }),
+        ...(!input.appId && input.activate !== false && state.section === "browser" && settleNavScope("item")),
         ...(input.appId && { activeAppTabs: appTabsAfterOpen(state.activeAppTabs, input, tab, tabs) }),
       }));
       return tab;

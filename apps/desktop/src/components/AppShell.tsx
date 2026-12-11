@@ -18,7 +18,7 @@ import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
 import { copyableTabUrl, currentTab, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
-import { isScopeStepUpShortcut, resolveScopedNumber } from "../lib/nav-scope";
+import { isScopeStepUpShortcut, navModifierHeldAfter, navModifierKey, resolveScopedNumber } from "../lib/nav-scope";
 import { defaultRoleOf, errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
@@ -188,8 +188,9 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
  * Locked onto a multi-tab Web App / Browser (`"item"` scope), the number selects that item's n-th tab in
  * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first).
  * In `"global"` scope it follows the user's exact top-to-bottom sidebar order (Web Apps + Browser /
- * Board / Inbox / Macros in their custom order, followed by Agents); landing on an item with ≥ 2 tabs
- * re-locks onto it.
+ * Board / Inbox / Macros in their custom order, followed by Agents). Landing on a Web App / Browser does not
+ * lock onto its tabs right away: the lock waits until ⌘ / Ctrl is released and `SCOPE_LOCK_DEBOUNCE_MS`
+ * passes without another jump, so holding ⌘ and tapping 1 → 2 → 3… zips past multi-tab items.
  */
 export function handleSectionNumberShortcut(key: string, state: HelmState): boolean {
   if (state.mode !== "live" || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return false;
@@ -211,6 +212,7 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
     if (target.kind === "app") state.openWebApp(target.app.id);
     else if (target.sectionId === "browser") state.openBrowser();
     else state.navigate(target.sectionId);
+    if (target.kind === "app" || target.sectionId === "browser") state.requestNavScopeLock();
     return true;
   }
   const agents = sidebarAgents(state.roles, defaultRoleOf(state)?.id);
@@ -230,6 +232,25 @@ export function handleScopeStepUpShortcut(event: { key: string; metaKey: boolean
   if (state.mode !== "live" || !isScopeStepUpShortcut(event, mac)) return false;
   state.setNavScope("global");
   return true;
+}
+
+/**
+ * Track whether the ⌘1–9 modifier (⌘ on macOS, Ctrl elsewhere) is held, for the sidebar's keycaps and the
+ * debounced lock. Fed by the shell's own key events and by native tabs' forwarded modifier presses / releases.
+ * Returns true for a bare modifier key (nothing else to handle).
+ */
+export function trackNavModifier(event: { type: string; key: string; metaKey: boolean; ctrlKey: boolean }, state: HelmState, mac = macKeys): boolean {
+  state.setNavModHeld(navModifierHeldAfter(event, mac));
+  return event.key === navModifierKey(mac);
+}
+
+/**
+ * The shell's `blur` while a native Web App / Browser tab is on screen usually means focus moved *into* that tab
+ * (⌘1 onto Slack with ⌘ still down), not that the window lost focus — the tab's own ⌘ release is forwarded, and
+ * the main process forwards a release when the OS window really blurs. Everywhere else a shell blur releases ⌘.
+ */
+export function shellBlurKeepsNavModifier(state: Pick<HelmState, "nativeBrowser" | "section" | "overlayModalCount">): boolean {
+  return !!state.nativeBrowser && (state.section === "browser" || state.section === "app") && state.overlayModalCount === 0;
 }
 
 /**
@@ -372,7 +393,31 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", keydown);
   }, []);
   useEffect(() => {
+    // ⌘ / Ctrl released, or the window lost focus / got hidden (⌘Tab away eats the keyup): never stuck "held".
+    const keyup = (event: KeyboardEvent) => { trackNavModifier(event, useHelmStore.getState()); };
+    const release = () => useHelmStore.getState().setNavModHeld(false);
+    const blur = () => { if (!shellBlurKeepsNavModifier(useHelmStore.getState())) release(); };
+    const visibility = () => { if (document.visibilityState === "hidden") release(); };
+    // A pointer over the shell with the modifier up re-syncs a held state whose keyup went missing.
+    const pointer = (event: PointerEvent) => {
+      if (useHelmStore.getState().navModHeld && !(macKeys ? event.metaKey : event.ctrlKey)) release();
+    };
+    window.addEventListener("keyup", keyup);
+    window.addEventListener("blur", blur);
+    window.addEventListener("pointermove", pointer);
+    window.addEventListener("pointerdown", pointer);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      window.removeEventListener("keyup", keyup);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("pointermove", pointer);
+      window.removeEventListener("pointerdown", pointer);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, []);
+  useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
+      if (trackNavModifier(event, useHelmStore.getState())) return;
       if (handleScopeStepUpShortcut(event, useHelmStore.getState())) {
         event.preventDefault();
         return;
@@ -429,9 +474,9 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", keydown);
   }, []);
   useEffect(() => {
-    // ⌘P / ⌘J / ⌘1… pressed while a native browser tab had focus: replay them to the shell's handlers.
-    return getDesktopBridge()?.onShortcut((shortcut) => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { ...shortcut, bubbles: true, cancelable: true }));
+    // ⌘P / ⌘J / ⌘1… (and bare ⌘ / Ctrl presses + releases) while a native browser tab had focus: replay them to the shell.
+    return getDesktopBridge()?.onShortcut(({ kind, ...shortcut }) => {
+      window.dispatchEvent(new KeyboardEvent(kind === "keyup" ? "keyup" : "keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
   }, []);
   useEffect(() => {

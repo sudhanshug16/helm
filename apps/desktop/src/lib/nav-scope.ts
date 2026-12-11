@@ -11,6 +11,9 @@ import { sortTabs } from "./browser";
  * `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
  * really has ≥ 2 tabs — a single-tab app, Board, Inbox, Agents… always resolve to `"global"`, so the
  * lock can never trap you somewhere there is nothing to switch between.
+ *
+ * A click locks right away; a ⌘1–9 *jump* onto a Web App / Browser locks only once ⌘ / Ctrl is released and
+ * `SCOPE_LOCK_DEBOUNCE_MS` passes without another jump (`NavScopeLockScheduler`), so ⌘1 → 2 → 3… never gets stuck.
  */
 export type NavScope = "global" | "item";
 
@@ -24,6 +27,8 @@ export interface NavScopeState {
   activeAppId?: string;
   browserTabs: readonly PodBrowserTab[];
   navScope: NavScope;
+  /** A ⌘1–9 jump landed on a Web App / Browser and the `"item"` lock is waiting on the debounce (see `NavScopeLockScheduler`). */
+  navScopeLockPending?: boolean;
 }
 
 /** Fewest tabs an item needs before ⌘1–9 locks onto it. */
@@ -85,19 +90,126 @@ export function shortcutBadge(index: number): string | undefined {
   return index >= 0 && index < MAX_SHORTCUT_INDEX ? String(index + 1) : undefined;
 }
 
+/** Keycap text for the n-th (0-based) row: `⌘1`…`⌘9` on macOS, `Ctrl+1`…`Ctrl+9` elsewhere (like `stepUpLabel`). */
+export function shortcutKeycap(index: number, mod: string): string | undefined {
+  const badge = shortcutBadge(index);
+  if (!badge) return undefined;
+  return mod === "⌘" ? `⌘${badge}` : `${mod}+${badge}`;
+}
+
+/** `KeyboardEvent.key` of the ⌘1–9 modifier: `Meta` (⌘) on macOS, `Control` elsewhere. */
+export const navModifierKey = (mac: boolean): "Meta" | "Control" => (mac ? "Meta" : "Control");
+
+/**
+ * Is the ⌘1–9 modifier held after this key event? Releasing the modifier itself is always `false`; every
+ * other event re-syncs from its modifier flag, so a missed keyup can never leave it stuck `true`.
+ */
+export function navModifierHeldAfter(
+  event: { type: string; key: string; metaKey: boolean; ctrlKey: boolean },
+  mac: boolean,
+): boolean {
+  const name = navModifierKey(mac);
+  if (event.type === "keyup" && event.key === name) return false;
+  return (event.type === "keydown" && event.key === name) || (mac ? event.metaKey : event.ctrlKey);
+}
+
+/** How long after ⌘ / Ctrl is released a ⌘1–9 jump onto a multi-tab item waits before locking onto its tabs. */
+export const SCOPE_LOCK_DEBOUNCE_MS = 650;
+
+export interface NavScopeLockTimers {
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
+}
+
+const realTimers: NavScopeLockTimers = {
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * Debounced `"item"` lock after a ⌘1–9 jump, so holding ⌘ and tapping 1 → 2 → 3 → 4 → 5 zips right past a
+ * multi-tab Web App / Browser instead of getting trapped in its tabs:
+ *
+ * - `request()`: a ⌘1–9 jump landed on a Web App / Browser — the scope stays global and the lock is pending.
+ * - While the modifier is held the timer never runs; releasing it starts the `SCOPE_LOCK_DEBOUNCE_MS` countdown.
+ * - Re-pressing the modifier pauses the countdown; another ⌘1–9 before it fires is a global jump.
+ * - `cancel()`: a click (immediate lock), ⌘Esc (stay global) or a jump elsewhere drops the pending lock.
+ * - When the countdown elapses with the lock still pending, `commit()` locks onto the item.
+ */
+export class NavScopeLockScheduler {
+  private pending = false;
+  private held = false;
+  private timer: unknown = undefined;
+  private timers: NavScopeLockTimers;
+  private readonly delayMs: number;
+  private readonly commit: () => void;
+
+  constructor(options: { commit: () => void; delayMs?: number } & Partial<NavScopeLockTimers>) {
+    this.commit = options.commit;
+    this.delayMs = options.delayMs ?? SCOPE_LOCK_DEBOUNCE_MS;
+    this.timers = { setTimer: options.setTimer ?? realTimers.setTimer, clearTimer: options.clearTimer ?? realTimers.clearTimer };
+  }
+
+  /** Swap the clock (tests); `undefined` restores real timers. Drops any pending lock. */
+  useTimers(timers?: NavScopeLockTimers): void {
+    this.cancel();
+    this.timers = timers ?? realTimers;
+  }
+
+  get isPending(): boolean { return this.pending; }
+  get isCountingDown(): boolean { return this.timer !== undefined; }
+
+  /** A ⌘1–9 jump landed on a Web App / Browser: lock once the modifier is up and the debounce elapses. */
+  request(modHeld: boolean = this.held): void {
+    this.held = modHeld;
+    this.pending = true;
+    this.stopTimer();
+    if (!modHeld) this.startTimer();
+  }
+
+  /** The ⌘ / Ctrl modifier went down (pause) or up (start the countdown if a lock is pending). */
+  setModHeld(held: boolean): void {
+    this.held = held;
+    if (held) this.stopTimer();
+    else if (this.pending && this.timer === undefined) this.startTimer();
+  }
+
+  /** Drop the pending lock (click, ⌘Esc, jump elsewhere). */
+  cancel(): void {
+    this.pending = false;
+    this.stopTimer();
+  }
+
+  private startTimer(): void {
+    this.timer = this.timers.setTimer(() => {
+      this.timer = undefined;
+      if (!this.pending || this.held) return;
+      this.pending = false;
+      this.commit();
+    }, this.delayMs);
+  }
+
+  private stopTimer(): void {
+    if (this.timer === undefined) return;
+    this.timers.clearTimer(this.timer);
+    this.timer = undefined;
+  }
+}
+
 /**
  * What the shell highlights:
  * - `"item"`: locked onto a multi-tab item (its sidebar group + the workspace edge light up, its tabs get 1…9).
  * - `"stepped-up"`: ⌘Esc lifted the lock off the multi-tab item still on screen — the whole top-level
  *   sidebar lights up with 1…9, unmistakably.
- * - `"global"`: nothing to lock onto (Board, Inbox, a single-tab app…) — quiet 1…9 hints on top-level items.
+ * - `"global"`: nothing to lock onto (Board, Inbox, a single-tab app…), or a ⌘1–9 jump's lock is still pending —
+ *   1…9 targets the top-level items.
  */
 export type NavScopeDisplay = "item" | "stepped-up" | "global";
 
 export function navScopeDisplay(state: NavScopeState): NavScopeDisplay {
   if (effectiveNavScope(state) === "item") return "item";
   const item = scopeItemOf(state);
-  return state.navScope === "global" && item && item.tabs.length >= MIN_SCOPED_TABS ? "stepped-up" : "global";
+  return state.navScope === "global" && !state.navScopeLockPending && item && item.tabs.length >= MIN_SCOPED_TABS ? "stepped-up" : "global";
 }
 
 /** `⌘Esc` on macOS, `Ctrl+Esc` elsewhere. */
