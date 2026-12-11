@@ -439,4 +439,11 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
     const nav = read("src/components/SidebarNav.tsx");
     expect(nav).not.toContain("onClick={() => openWebApp(");
   });
+
+  test("hiding a visible Web App / Browser tab hands keyboard focus back to the shell when the window is focused", () => {
+    const manager = read("electron/browser-manager.ts");
+    // Switching from Slack/Admin → Board / Inbox / Macros / Settings hides the focused WebContentsView.
+    // Explicitly calling focusShell() (only while win.isFocused()) ensures ⌘1–9 keep working immediately.
+    expect(manager).toMatch(/if \(prev && !this\.disposed && !this\.win\.isDestroyed\(\) && this\.win\.isFocused\(\)\) this\.focusShell\(\);\s*else this\.focus\.releaseToShell\(\);/);
+  });
 });

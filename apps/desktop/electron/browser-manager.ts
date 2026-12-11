@@ -996,10 +996,17 @@ export class BrowserManager {
           this.focus.focusTab();
         } else if (!shown || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
           // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
-          this.focus.releaseToShell();
+          // Hand focus back to the shell explicitly when we just hid another focused tab so macOS
+          // doesn't strand keyboard focus on the hidden WebContentsView.
+          if (prev && !this.disposed && !this.win.isDestroyed() && this.win.isFocused()) this.focusShell();
+          else this.focus.releaseToShell();
         }
       } else {
-        this.focus.releaseToShell();
+        // Switching from a Web App / Browser tab to a shell view (Board, Inbox, Macros, Agents, Settings…)
+        // hides the focused WebContentsView; hand keyboard focus explicitly back to the shell so
+        // ⌘1–9, ⌘P, C, / etc. keep working immediately without requiring a click.
+        if (prev && !this.disposed && !this.win.isDestroyed() && this.win.isFocused()) this.focusShell();
+        else this.focus.releaseToShell();
       }
     }
   }
