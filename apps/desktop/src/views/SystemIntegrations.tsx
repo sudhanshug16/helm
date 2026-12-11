@@ -10,7 +10,9 @@ import {
 } from "@helm/protocol";
 import { McpOAuthControls, parseScopes, showsMcpOAuth, useMcpOAuthSignIn } from "../components/McpOAuth";
 import { mcpOAuthApi } from "../lib/helm-client";
-import { agentsWithMcpAccess, grantMcpServerToAgents, isDefaultAgent } from "../lib/mcp-access";
+import {
+  agentsWithMcpAccess, grantMcpServerToAgents, isDefaultAgent, roleCanUseMcpServer, setAgentMcpServerAccess, syncMcpServerAgentAccess,
+} from "../lib/mcp-access";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
@@ -54,15 +56,20 @@ const argsText = (args: string[]) => args.map((arg) => (/[\s"'\\]/.test(arg) ? J
 
 /** Register a new MCP server, or edit `server` (same id). HTTP servers can sign in with OAuth 2.1 instead of a static key. */
 export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServerConfig; close: () => void; onSaved: (server: McpServerConfig) => void }) {
-  const { callSystem, call, roles, defaultRoleId } = useHelmStore(useShallow((state) => ({
-    callSystem: state.callSystem, call: state.call, roles: state.roles, defaultRoleId: state.defaultRoleId,
+  const { callSystem, call, roles, defaultRoleId, mcpServers } = useHelmStore(useShallow((state) => ({
+    callSystem: state.callSystem, call: state.call, roles: state.roles, defaultRoleId: state.defaultRoleId, mcpServers: state.mcpServers,
   })));
   const [transport, setTransport] = useState<"http" | "stdio">(server?.transport ?? "http");
   const [enabled, setEnabled] = useState(server?.enabled ?? true);
   const [oauth, setOAuth] = useState(!!server?.oauth?.enabled);
-  const [grantDefaults, setGrantDefaults] = useState(true);
-  const action = useAction();
   const editing = !!server;
+  const [selectedAgents, setSelectedAgents] = useState<string[]>(() =>
+    editing
+      ? roles.filter((role) => roleCanUseMcpServer(role, server.id)).map((role) => role.id)
+      : roles.filter((role) => isDefaultAgent(role, defaultRoleId)).map((role) => role.id),
+  );
+  const action = useAction();
+  const toggleAgent = (roleId: string, on: boolean) => setSelectedAgents((prev) => on ? (prev.includes(roleId) ? prev : [...prev, roleId]) : prev.filter((id) => id !== roleId));
   return <Modal title={editing ? `Edit ${server.name || server.id}` : "Register MCP server"} description="Expose an MCP server's tools to agents. Every call still passes through policy." onClose={close} width={520}>
     <form className="flex flex-col gap-4" onSubmit={(event) => {
       event.preventDefault();
@@ -80,9 +87,9 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
         });
         const { server: saved } = await callSystem("mcp.servers.register", config);
         onSaved(saved);
-        if (!editing && grantDefaults) {
-          // Older pods seeded Main with `allowedMcpServers: []`; make the new server usable in chat right away.
-          const updated = await grantMcpServerToAgents((input) => call("agents.upsert", input), roles.filter((role) => isDefaultAgent(role, defaultRoleId)), saved.id);
+        if (roles.length) {
+          const allIds = [...new Set([...mcpServers.map((item) => item.id), saved.id])];
+          const updated = await syncMcpServerAgentAccess((input) => call("agents.upsert", input), roles, saved.id, new Set(selectedAgents), allIds);
           if (updated.length) useHelmStore.setState((state) => ({ roles: updated.reduce(upsert, state.roles) }));
         }
         close();
@@ -112,11 +119,32 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
           placeholder={transport === "http" ? oauth ? "X-Workspace=acme" : "Authorization=secret:linear_token" : "API_KEY=env:ACME_API_KEY"} /></label>
       <p className="-mt-2 text-xs text-fg-3">One <span className="font-mono">KEY=value</span> per line. Reference credentials with <span className="font-mono">env:</span> or <span className="font-mono">secret:</span> — never paste raw secrets.</p>
       <Toggle checked={enabled} onChange={setEnabled} label="Enabled" description="Disabled servers stay registered but expose no tools." />
-      {!editing && <label className="flex items-start gap-2 text-sm">
-        <input type="checkbox" name="grantDefaults" className="mt-0.5 size-3.5 accent-[var(--c-fg-2)]" checked={grantDefaults} onChange={(e) => setGrantDefaults(e.target.checked)} />
-        <span>Allow default agents (<span className="font-mono">Main</span> / <span className="font-mono">Orchestrator</span>) to use this server
-          <span className="block text-xs text-fg-3">Adds it to their MCP servers (and MCP tools) so they can use it in chat right away.</span></span>
-      </label>}
+      {roles.length > 0 && <div className="flex flex-col gap-2 rounded-lg border border-line bg-field p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-medium text-fg">Agent access</p>
+            <p className="text-2xs text-fg-3">Choose which agents can call this server (adds MCP tools automatically when enabled).</p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button type="button" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => setSelectedAgents(roles.map((role) => role.id))}>All</button>
+            <button type="button" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => setSelectedAgents([])}>None</button>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {roles.map((role) => {
+            const checked = selectedAgents.includes(role.id);
+            return <label key={role.id} className={cx(
+              "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition",
+              checked ? "border-ok/40 bg-ok-soft text-fg" : "border-line bg-panel text-fg-2 hover:text-fg",
+            )}>
+              <input type="checkbox" name={`agentAccess-${role.id}`} className="size-3.5 accent-[var(--c-fg-2)]" checked={checked}
+                onChange={(e) => toggleAgent(role.id, e.target.checked)} />
+              <span>{role.name}</span>
+              <span className="font-mono text-2xs text-fg-3">@{role.slug}</span>
+            </label>;
+          })}
+        </div>
+      </div>}
       <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy}>{editing ? "Save server" : "Register server"}</button></div>
     </form>
@@ -547,38 +575,70 @@ export function IntegrationsSettings() {
 
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
       <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
-        {servers ? servers.length ? servers.map((server) => <Row key={server.id} icon={Braces} title={server.name || server.id} mono
-          detail={server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}>
-          <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}
-          <McpAgentAccess serverId={server.id} serverName={server.name || server.id} roles={roles} busy={grantAll.busy}
-            onAllowAll={() => void grantAll.run(async () => {
-              const updated = await grantMcpServerToAgents((input) => call("agents.upsert", input), roles, server.id);
-              useHelmStore.setState((state) => ({ roles: updated.reduce(upsert, state.roles) }));
-              notify(`${server.name || server.id} is now available to ${updated.length} more ${updated.length === 1 ? "agent" : "agents"}`);
-            })} />
-          {showsMcpOAuth(server, oauthStatuses[server.id]) && <McpOAuthControls serverId={server.id} serverName={server.name} status={oauthStatuses[server.id]}
-            signingIn={oauthFlow.busyId === server.id}
-            onSignIn={() => void oauthFlow.signIn(server.id)}
-            onRefresh={async () => {
-              const { status } = await oauthApi.mcpOAuthRefresh(server.id);
-              putStatus(status);
-              notify(status.state === "authorized" ? `Refreshed ${server.name || server.id} token` : `${server.name || server.id}: ${status.lastError ?? "sign in again"}`);
-            }}
-            onDisconnect={async () => {
-              await oauthApi.mcpOAuthDisconnect(server.id);
-              notify(`Signed out of ${server.name || server.id}`);
-              await reloadMcp();
-            }} />}
-          <button className="btn btn-ghost h-6 px-2 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
-          {removing === server.id
-            ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
-              setRemoving(undefined);
-              const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
-              useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
-              notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
-            })}>Remove?</button>
-            : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
-        </Row>)
+        {servers ? servers.length ? servers.map((server) => <div key={server.id} className="border-b border-line last:border-0">
+          <div className="flex min-h-11 items-center gap-3 px-4 py-2">
+            <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line bg-field text-fg-2"><Braces size={13} /></span>
+            <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium text-fg">{server.name || server.id}</p>
+              <p className="truncate font-mono text-2xs text-fg-3" title={server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}>
+                {server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}</p></div>
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+              <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}
+              <McpAgentAccess serverId={server.id} serverName={server.name || server.id} roles={roles} busy={grantAll.busy}
+                onAllowAll={() => void grantAll.run(async () => {
+                  const updated = await grantMcpServerToAgents((input) => call("agents.upsert", input), roles, server.id);
+                  useHelmStore.setState((state) => ({ roles: updated.reduce(upsert, state.roles) }));
+                  notify(`${server.name || server.id} is now available to ${updated.length} more ${updated.length === 1 ? "agent" : "agents"}`);
+                })} />
+              {showsMcpOAuth(server, oauthStatuses[server.id]) && <McpOAuthControls serverId={server.id} serverName={server.name} status={oauthStatuses[server.id]}
+                signingIn={oauthFlow.busyId === server.id}
+                onSignIn={() => void oauthFlow.signIn(server.id)}
+                onRefresh={async () => {
+                  const { status } = await oauthApi.mcpOAuthRefresh(server.id);
+                  putStatus(status);
+                  notify(status.state === "authorized" ? `Refreshed ${server.name || server.id} token` : `${server.name || server.id}: ${status.lastError ?? "sign in again"}`);
+                }}
+                onDisconnect={async () => {
+                  await oauthApi.mcpOAuthDisconnect(server.id);
+                  notify(`Signed out of ${server.name || server.id}`);
+                  await reloadMcp();
+                }} />}
+              <button className="btn btn-ghost h-6 px-2 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
+              {removing === server.id
+                ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
+                  setRemoving(undefined);
+                  const { ok } = await callSystem("mcp.servers.remove", { id: server.id });
+                  useHelmStore.setState((state) => ({ mcpServers: state.mcpServers.filter((item) => item.id !== server.id) }));
+                  notify(ok ? `Removed ${server.name || server.id}` : `${server.name || server.id} was already removed`);
+                })}>Remove?</button>
+                : <button className="icon-btn size-6 hover:text-bad" title="Remove server" aria-label={`Remove ${server.name || server.id}`} onClick={() => setRemoving(server.id)}><Trash2 size={12} /></button>}
+            </div>
+          </div>
+          {roles.length > 0 && <div className="flex flex-wrap items-center gap-1.5 pb-2.5 pl-14 pr-4">
+            <span className="text-2xs text-fg-3">Agents:</span>
+            {roles.map((role) => {
+              const allowed = roleCanUseMcpServer(role, server.id);
+              return <button key={role.id} type="button" disabled={grantAll.busy}
+                aria-pressed={allowed}
+                aria-label={`${allowed ? "Revoke" : "Allow"} ${server.name || server.id} for ${role.name}`}
+                title={allowed ? `Click to revoke ${server.id} from ${role.name}` : `Click to grant ${server.id} to ${role.name}`}
+                className={cx(
+                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-2xs transition",
+                  allowed ? "border-ok/35 bg-ok-soft text-fg hover:border-line" : "border-line bg-field text-fg-3 hover:text-fg",
+                )}
+                onClick={() => void grantAll.run(async () => {
+                  const allIds = servers.map((item) => item.id);
+                  const updated = await setAgentMcpServerAccess((input) => call("agents.upsert", input), role, server.id, !allowed, allIds);
+                  if (updated) {
+                    useHelmStore.setState((state) => ({ roles: upsert(state.roles, updated) }));
+                    notify(allowed ? `Revoked ${server.name || server.id} from ${role.name}` : `Granted ${server.name || server.id} to ${role.name}`);
+                  }
+                })}>
+                {allowed && <Check size={10} className="text-ok" />}
+                <span>{role.name}</span>
+              </button>;
+            })}
+          </div>}
+        </div>)
           : <EmptyState compact icon={Braces} title="No MCP servers">Register one to give agents new tools.</EmptyState>
           : mcpError ? <EmptyState compact title="Couldn’t load servers">{mcpError}</EmptyState> : loading}
       </Panel>

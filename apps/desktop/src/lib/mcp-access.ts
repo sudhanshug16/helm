@@ -54,6 +54,44 @@ export async function grantMcpServerToAgents(upsertAgent: UpsertAgent, roles: re
   return updated;
 }
 
+/**
+ * The template that revokes `serverId` from `role`. If `role` currently uses the `"*"`
+ * wildcard, expand it to the other known servers so revoking one server doesn't cut off the rest.
+ */
+export function revokeMcpServerTemplate(role: AgentRole, serverId: string, allServerIds: readonly string[]): AgentRoleTemplate | undefined {
+  if (!roleCanUseMcpServer(role, serverId)) return undefined;
+  const template = roleTemplate(role);
+  const next = new Set<string>();
+  for (const pattern of template.allowedMcpServers) {
+    if (pattern === ALL_MCP_SERVERS) {
+      for (const id of allServerIds) if (id !== serverId) next.add(id);
+    } else if (!globMatch(pattern, serverId)) {
+      next.add(pattern);
+    }
+  }
+  return { ...template, allowedMcpServers: [...next] };
+}
+
+/** Toggle a single agent's access to `serverId` (grants `mcp.*` tools automatically when enabling). */
+export async function setAgentMcpServerAccess(
+  upsertAgent: UpsertAgent, role: AgentRole, serverId: string, allow: boolean, allServerIds: readonly string[],
+): Promise<AgentRole | undefined> {
+  const template = allow ? grantMcpServerTemplate(role, serverId) : revokeMcpServerTemplate(role, serverId, allServerIds);
+  return template ? (await upsertAgent({ id: role.id, role: template })).role : undefined;
+}
+
+/** Sync all agents so exactly `allowedRoleIds` have access to `serverId`. */
+export async function syncMcpServerAgentAccess(
+  upsertAgent: UpsertAgent, roles: readonly AgentRole[], serverId: string, allowedRoleIds: ReadonlySet<string>, allServerIds: readonly string[],
+): Promise<AgentRole[]> {
+  const updated: AgentRole[] = [];
+  for (const role of roles) {
+    const next = await setAgentMcpServerAccess(upsertAgent, role, serverId, allowedRoleIds.has(role.id), allServerIds);
+    if (next) updated.push(next);
+  }
+  return updated;
+}
+
 /* --------------------------- Agent form selection -------------------------- */
 
 export function allowsAllMcpServers(value: readonly string[]): boolean {

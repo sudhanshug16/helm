@@ -16,7 +16,9 @@ import {
   BUILDER_ROLE, DEFAULT_MAIN_AGENT_ID, instantiateRole, mainAgentTemplate, McpServerConfig, ORCHESTRATOR_ROLE, type AgentRole, type AgentRoleTemplate, type McpOAuthStatus,
 } from "@helm/protocol";
 import { AgentForm, McpServerAccessPicker } from "../components/AgentForm";
-import { agentsWithMcpAccess, grantMcpServerTemplate, grantMcpServerToAgents, setAllMcpServers, toggleMcpServer } from "../lib/mcp-access";
+import {
+  agentsWithMcpAccess, grantMcpServerTemplate, grantMcpServerToAgents, revokeMcpServerTemplate, setAllMcpServers, syncMcpServerAgentAccess, toggleMcpServer,
+} from "../lib/mcp-access";
 import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
 import {
   attachmentCandidates, buildIssueInput, dispatchUiAction, filterMacros, lintMacroCode, MACRO_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
@@ -753,14 +755,26 @@ describe("agent MCP access", () => {
     const panel = renderToStaticMarkup(<IntegrationsSettings />);
     expect(panel).toContain("No agents have access");
     expect(panel).toContain('aria-label="Allow NoScrubs for all agents"');
+    // Inline per-agent toggle chips right on each MCP server card.
+    expect(panel).toContain('aria-label="Allow NoScrubs for Main"');
+    expect(panel).toContain('aria-label="Allow NoScrubs for Builder"');
+    Object.assign(serverState, { mcpServers: servers, roles: [orchestrator, builder] });
+    const partial = renderToStaticMarkup(<IntegrationsSettings />);
+    expect(partial).toContain('aria-label="Revoke NoScrubs for Orchestrator"');
+    expect(partial).toContain('aria-label="Allow NoScrubs for Builder"');
   });
 
-  test("granting adds the server (and mcp.* tools) only where missing", async () => {
+  test("granting adds the server (and mcp.* tools) only where missing; revoking expands wildcard cleanly", async () => {
     const granted = grantMcpServerTemplate(legacyMain, "noscrubs")!;
     expect(granted.allowedMcpServers).toEqual(["noscrubs"]);
     expect(granted.allowedTools).toEqual(["helm.*", "memory.*", "mcp.*"]);
     expect("id" in granted).toBe(false);
     expect(grantMcpServerTemplate(orchestrator, "noscrubs")).toBeUndefined();
+
+    // Revoking one server from a wildcard (`*`) agent keeps its other servers intact.
+    const revokedWildcard = revokeMcpServerTemplate(orchestrator, "noscrubs", ["noscrubs", "crm"])!;
+    expect(revokedWildcard.allowedMcpServers).toEqual(["crm"]);
+    expect(revokeMcpServerTemplate(builder, "noscrubs", ["noscrubs", "crm"])).toBeUndefined();
 
     const calls: { id: string; role: AgentRoleTemplate }[] = [];
     const updated = await grantMcpServerToAgents(async (input) => {
@@ -769,12 +783,31 @@ describe("agent MCP access", () => {
     }, [legacyMain, orchestrator, builder], "noscrubs");
     expect(calls.map((c) => c.id)).toEqual([legacyMain.id, builder.id]);
     expect(agentsWithMcpAccess([...updated, orchestrator], "noscrubs")).toHaveLength(3);
+
+    // Syncing per-agent access grants selected and revokes unselected in one pass.
+    const syncCalls: { id: string; allowedMcpServers: string[] }[] = [];
+    await syncMcpServerAgentAccess(async (input) => {
+      syncCalls.push({ id: input.id, allowedMcpServers: input.role.allowedMcpServers });
+      return { role: { ...(input.id === orchestrator.id ? orchestrator : builder), ...input.role } as AgentRole };
+    }, [orchestrator, builder], "noscrubs", new Set([builder.id]), ["noscrubs", "crm"]);
+    expect(syncCalls).toEqual([
+      { id: orchestrator.id, allowedMcpServers: ["crm"] },
+      { id: builder.id, allowedMcpServers: ["noscrubs"] },
+    ]);
   });
 
-  test("Register MCP dialog offers a checked-by-default grant for Main / Orchestrator (new servers only)", () => {
+  test("Register / Edit MCP dialog includes per-agent access checkboxes (defaults pre-checked for new, current access for edit)", () => {
+    Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, orchestrator, builder] });
     const fresh = renderToStaticMarkup(<RegisterMcpDialog close={noop} onSaved={noop} />);
-    expect(fresh).toContain("Allow default agents (");
-    expect(inputTag(fresh, "grantDefaults")).toContain("checked");
-    expect(renderToStaticMarkup(<RegisterMcpDialog server={servers[0]} close={noop} onSaved={noop} />)).not.toContain("grantDefaults");
+    expect(fresh).toContain("Agent access");
+    expect(inputTag(fresh, `agentAccess-${legacyMain.id}`)).toContain("checked");
+    expect(inputTag(fresh, `agentAccess-${orchestrator.id}`)).toContain("checked");
+    expect(inputTag(fresh, `agentAccess-${builder.id}`)).not.toContain("checked");
+
+    const editing = renderToStaticMarkup(<RegisterMcpDialog server={servers[0]} close={noop} onSaved={noop} />);
+    expect(editing).toContain("Agent access");
+    expect(inputTag(editing, `agentAccess-${legacyMain.id}`)).not.toContain("checked");
+    expect(inputTag(editing, `agentAccess-${orchestrator.id}`)).toContain("checked");
+    expect(inputTag(editing, `agentAccess-${builder.id}`)).not.toContain("checked");
   });
 });
