@@ -440,12 +440,14 @@ describe.skipIf(!executable)("CdpRelay with real playwright-core and Chromium", 
   let server: Server;
   let origin: string;
   let crossOrigin: string;
+  let onFrameServed: (() => void) | undefined;
 
   beforeAll(async () => {
     chrome = await TestChromium.launch(executable!);
     server = createServer((req, res) => {
       res.setHeader("content-type", "text/html");
       if (req.url === "/frame") {
+        res.once("finish", () => onFrameServed?.());
         res.end(`<button onclick="document.body.dataset.clicked='yes'">Inside OOPIF</button>`);
         return;
       }
@@ -464,7 +466,17 @@ describe.skipIf(!executable)("CdpRelay with real playwright-core and Chromium", 
   });
 
   test("connectOverCDP handshake, page actions, cross-origin iframe, and the cookie block", async () => {
+    const frameServed = new Promise<void>((resolve) => { onFrameServed = resolve; });
     const dbg = await chrome.newPage(`${origin}/`);
+    // Wait for both the top page and the cross-origin OOPIF (`localhost` can fall back IPv6→IPv4 on CI)
+    // to finish loading before Playwright attaches, so Playwright never attaches mid-OOPIF-navigation.
+    await frameServed;
+    for (let i = 0; i < 100; i++) {
+      const list = await fetch(`http://${new URL(dbg.wsUrl).host}/json/list`).then((r) => r.json()) as { id: string; title: string }[];
+      if (list.find((t) => t.id === dbg.targetId)?.title === "Relay page") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await new Promise((r) => setTimeout(r, 150));
     const browserLevel: string[] = [];
     const relay = new CdpRelay({
       chromeVersion: "140.0.0.0", userAgent: "Mozilla/5.0 Chrome/140.0.0.0",
