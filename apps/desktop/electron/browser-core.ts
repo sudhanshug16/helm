@@ -17,6 +17,7 @@ import {
   type BrowserTabInfo,
   type PodBrowserTab,
 } from "@helm/protocol";
+import type { Referrer } from "electron";
 import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
 import {
   CLICK_POINT_BODY, DOM_CLICK_BODY, DOM_HOVER_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody, findRef,
@@ -35,22 +36,160 @@ export function scrubUserAgent(ua: string): string {
     .trim();
 }
 
-/** Build standard Chrome `Sec-CH-UA` Client Hint headers matching the scrubbed Chrome version. */
-export function chromeClientHintHeaders(ua: string, platform: NodeJS.Platform = process.platform): {
-  secChUa?: string;
-  secChUaFullVersionList?: string;
-  secChUaPlatform: string;
-} {
-  const match = /\bChrome\/(\d+)(\.\d+\.\d+\.\d+)?/.exec(ua);
-  const secChUaPlatform = platform === "darwin" ? '"macOS"' : platform === "win32" ? '"Windows"' : '"Linux"';
-  if (!match) return { secChUaPlatform };
-  const major = match[1]!;
-  const full = `${major}${match[2] ?? ".0.0.0"}`;
-  return {
-    secChUa: `"Google Chrome";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
-    secChUaFullVersionList: `"Google Chrome";v="${full}", "Chromium";v="${full}", "Not_A Brand";v="24.0.0.0"`,
-    secChUaPlatform,
+/* ------------------------------------------------------------------------ */
+/* Google sign-in identity                                                   */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * The two User-Agents a Helm tab can present:
+ *
+ * - `chrome`: the scrubbed, Chrome-shaped UA every site sees (Gmail, Meet, Docs, Slack, GitHub...).
+ * - `signIn`: Electron's own, unmodified UA, used only on Google's sign-in hosts.
+ *
+ * Why: Google's sign-in risk check (`GlifWebSignIn`) cross-checks the UA against what the page can
+ * see. A Chrome UA from Electron is a contradiction it rejects ("This browser or app may not be
+ * secure"): `navigator.userAgentData.brands` lists only `Chromium` (Electron cannot add the
+ * `Google Chrome` brand), and `window.chrome` is empty. An honest Electron UA, header and JS
+ * alike, gets Google's embedded-browser sign-in flow (`WebLiteSignIn`), which accepts it.
+ * Client hints are never rewritten, so `Sec-CH-UA*` always matches `navigator.userAgentData`.
+ */
+export interface BrowserIdentity {
+  chrome: string;
+  signIn: string;
+}
+
+/** Google account hosts that run the sign-in risk check (and its cookie-setting hops). */
+const GOOGLE_SIGN_IN_HOST = /^accounts\.(?:google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})|youtube\.com)$/i;
+
+/** True for `https://accounts.google.com/...` (and `accounts.google.<cctld>`, `accounts.youtube.com`). Never for Gmail/Docs/Meet. */
+export function isGoogleSignInUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && GOOGLE_SIGN_IN_HOST.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Both identities from the process's native UA (`app.userAgentFallback` read before it is scrubbed).
+ * If the native UA was already scrubbed, rebuild Electron's shape: `... Chrome/x Electron/y Safari/537.36`.
+ */
+export function browserIdentity(nativeUa: string, electronVersion: string): BrowserIdentity {
+  const chrome = scrubUserAgent(nativeUa);
+  if (/\bElectron\/\S+/.test(nativeUa)) return { chrome, signIn: nativeUa };
+  const signIn = /\sSafari\/\S+$/.test(chrome)
+    ? chrome.replace(/(\sSafari\/\S+)$/, ` Electron/${electronVersion}$1`)
+    : `${chrome} Electron/${electronVersion}`;
+  return { chrome, signIn };
+}
+
+/** The User-Agent a top-level document at `url` should present. */
+export function userAgentForUrl(url: string, identity: BrowserIdentity): string {
+  return isGoogleSignInUrl(url) ? identity.signIn : identity.chrome;
+}
+
+/**
+ * `User-Agent` header for a request, or undefined to keep Chromium's own header. Only main-frame
+ * navigations are pinned by URL (their document's JS UA is switched to match by
+ * `attachSignInIdentity`). Every other request already carries its tab's current UA, which is
+ * exactly what that page's `navigator.userAgent` reports.
+ */
+export function requestUserAgent(details: { url: string; resourceType: string }, identity: BrowserIdentity): string | undefined {
+  return details.resourceType === "mainFrame" ? userAgentForUrl(details.url, identity) : undefined;
+}
+
+/** The slice of Electron's `WebContents` that `attachSignInIdentity` drives (injectable in tests). */
+export interface IdentityContents {
+  getUserAgent(): string;
+  setUserAgent(userAgent: string): void;
+  getURL(): string;
+  isDestroyed(): boolean;
+  loadURL(url: string, options?: { userAgent?: string; httpReferrer?: string | Referrer }): Promise<void>;
+  on(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+/** What Helm knows about a `window.open` popup from `did-create-window`. */
+export interface PopupIdentityOptions {
+  /** The URL the popup was opened with (`""` / `about:blank` for a blank popup a script or form fills later). */
+  url?: string;
+  /** The opener's referrer for the popup's first load (kept when that load is re-issued). */
+  referrer?: Referrer;
+  /** The popup was opened by a form POST (`<form target=_blank>`). */
+  hasPostBody?: boolean;
+}
+
+interface NavigationDetails {
+  url: string;
+  isMainFrame?: boolean;
+  isSameDocument?: boolean;
+  preventDefault(): void;
+}
+
+/**
+ * Keep one webContents' HTTP `User-Agent` and JS `navigator.userAgent` in lockstep with the
+ * identity its top-level URL needs (verified on Electron 45 / Chromium 156):
+ *
+ * - `did-start-navigation`: switch the UA before the new document commits. This covers typed URLs,
+ *   links, form POSTs (body kept) and history navigation, and the new page's JS sees the new UA.
+ *   It only reaches documents of a webContents whose history came from `loadURL()` (Electron marks
+ *   those entries "overriding UA" and renderer-initiated navigations inherit that). Helm tabs always do.
+ * - `will-redirect` across identities (e.g. `slack.com/oauth/google` 302 to `accounts.google.com`,
+ *   or the sign-in redirect back to the app): the redirect target's document would keep the old JS
+ *   UA, and switching the UA mid-redirect crashes Electron. So cancel the redirect and re-issue it as
+ *   a GET with the right UA. Cookies set by the 302 are already stored at that point.
+ * - `popup`: a `window.open` popup was never `loadURL`ed, so its documents ignore `setUserAgent`. Its
+ *   first web navigation is re-issued from `will-navigate` with `loadURL({ userAgent })`, which puts
+ *   it on the same footing as a tab. That must happen before it commits a page: re-issuing later
+ *   drops `window.opener`, which OAuth popups (Google Identity Services, Firebase `signInWithPopup`)
+ *   need to hand the result back. A re-issue is a GET, so it is forced only for `window.open(url)`
+ *   (always a GET). Blank popups that a form POSTs into, and POST-opened popups, are re-issued only
+ *   when they must switch to the sign-in UA.
+ */
+export function attachSignInIdentity(
+  contents: IdentityContents,
+  identity: BrowserIdentity,
+  opts: { popup?: PopupIdentityOptions | boolean; defer?: (fn: () => void) => void } = {},
+): void {
+  const defer = opts.defer ?? ((fn: () => void) => { setTimeout(fn, 0); });
+  const popup = opts.popup === true ? {} : opts.popup || undefined;
+  const forceFirstReissue = !!popup && /^https?:/i.test(popup.url ?? "") && !popup.hasPostBody;
+  // Whether `setUserAgent` reaches this webContents' documents (see above): tabs yes, popups once re-issued.
+  let overriding = !popup;
+  const effectiveUserAgent = () => (overriding ? contents.getUserAgent() : identity.chrome);
+  const currentReferrer = () => {
+    const url = contents.getURL();
+    return /^https?:/i.test(url) ? url : undefined;
   };
+  const reissue = (details: NavigationDetails, userAgent: string, referrer: string | Referrer | undefined) => {
+    details.preventDefault();
+    overriding = true;
+    defer(() => {
+      if (contents.isDestroyed()) return;
+      void contents.loadURL(details.url, { userAgent, ...(referrer ? { httpReferrer: referrer } : {}) })
+        .catch(() => { /* navigation errors surface as page state */ });
+    });
+  };
+  contents.on("did-start-navigation", (details: NavigationDetails) => {
+    if (!overriding || !details.isMainFrame || details.isSameDocument || contents.isDestroyed()) return;
+    const userAgent = userAgentForUrl(details.url, identity);
+    if (contents.getUserAgent() !== userAgent) contents.setUserAgent(userAgent);
+  });
+  contents.on("will-redirect", (details: NavigationDetails) => {
+    if (details.isMainFrame === false || contents.isDestroyed()) return;
+    const userAgent = userAgentForUrl(details.url, identity);
+    if (effectiveUserAgent() !== userAgent) reissue(details, userAgent, currentReferrer());
+  });
+  if (popup) {
+    contents.on("will-navigate", (details: NavigationDetails) => {
+      if (overriding || details.isMainFrame === false || details.isSameDocument || contents.isDestroyed()) return;
+      if (!/^https?:/i.test(details.url)) return;
+      const userAgent = userAgentForUrl(details.url, identity);
+      if (!forceFirstReissue && userAgent === identity.chrome) return;
+      const referrer = popup.referrer?.url && popup.referrer.policy !== "no-referrer" ? popup.referrer : currentReferrer();
+      reissue(details, userAgent, referrer);
+    });
+  }
 }
 
 /** URL a Helm tab may load: http(s) without embedded credentials, or `about:blank`. Undefined otherwise. */

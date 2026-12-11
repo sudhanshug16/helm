@@ -37,8 +37,8 @@ import {
   type DesktopOverlayInput, type OverlaySlot, type TabMenuAction,
 } from "../src/lib/browser-overlays";
 import {
-  PodBridge, TakeoverError, chromeClientHintHeaders, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
-  type BridgeSocket,
+  PodBridge, TakeoverError, attachSignInIdentity, browserIdentity, guardedCdp, isLoopbackOrigin, normalizeTabUrl, requestUserAgent, runBrowserAction,
+  userAgentForUrl, windowOpenKind, type BridgeSocket, type BrowserIdentity,
 } from "./browser-core";
 import { BrowserStorage } from "./browser-storage";
 import { EVENTS } from "./channels";
@@ -101,6 +101,11 @@ export interface BrowserManagerOptions {
   appRoot?: string;
   /** Persistent OS + per-site permissions manager (fixes looping permission prompts & powers Settings → Permissions). */
   permissions?: PermissionsManager;
+  /**
+   * The process's native UA (`app.userAgentFallback` read before main.ts scrubs it). Google sign-in
+   * pages get this honest Electron UA; every other page gets the scrubbed Chrome UA.
+   */
+  nativeUserAgent?: string;
 }
 
 function uniqueDownloadPath(dir: string, rawName: string): string {
@@ -148,6 +153,8 @@ export class BrowserManager {
   private warnedPlaywrightFallback = false;
   private readonly ses: Session;
   private readonly tabPreloadPath?: string;
+  /** Chrome UA for every site, Electron's own UA for Google sign-in (see `attachSignInIdentity`). */
+  private readonly identity: BrowserIdentity;
   private readonly storage: BrowserStorage;
   private readonly extensions: ExtensionManager;
   private readonly tray: TrayManager;
@@ -248,28 +255,23 @@ export class BrowserManager {
       isPoppedOut: (appId) => this.popouts.has(appId),
       fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
     }, this.icons);
-    const chromeUa = scrubUserAgent(this.ses.getUserAgent());
-    this.ses.setUserAgent(chromeUa);
+    this.identity = browserIdentity(opts.nativeUserAgent ?? this.ses.getUserAgent(), process.versions.electron);
+    this.ses.setUserAgent(this.identity.chrome);
     this.driver = new PlaywrightDesktopDriver({
-      relayOptions: { chromeVersion: process.versions.chrome, userAgent: chromeUa },
+      relayOptions: { chromeVersion: process.versions.chrome, userAgent: this.identity.chrome },
       load: () => loadPlaywrightCore(undefined, playwrightCandidates(opts.appRoot)),
       log: (message) => console.info(`[helm-browser] ${message}`),
     });
-    const hints = chromeClientHintHeaders(chromeUa);
+    // Pin each top-level navigation's User-Agent to its URL's identity. Client hints (`Sec-CH-UA*`) are
+    // left to Chromium so they always match the page's `navigator.userAgentData`: spoofing a
+    // "Google Chrome" brand only in HTTP is a header/JS contradiction Google's sign-in rejects.
     this.ses.webRequest.onBeforeSendHeaders({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
+      const userAgent = requestUserAgent(details, this.identity);
       const headers = details.requestHeaders;
-      headers["User-Agent"] = chromeUa;
-      if (hints.secChUa) {
-        const hasChUa = Object.keys(headers).find((k) => k.toLowerCase() === "sec-ch-ua");
-        if (hasChUa) headers[hasChUa] = hints.secChUa;
-        else headers["Sec-CH-UA"] = hints.secChUa;
+      if (userAgent) {
+        for (const key of Object.keys(headers)) if (key.toLowerCase() === "user-agent") delete headers[key];
+        headers["User-Agent"] = userAgent;
       }
-      if (hints.secChUaFullVersionList) {
-        const hasFull = Object.keys(headers).find((k) => k.toLowerCase() === "sec-ch-ua-full-version-list");
-        if (hasFull) headers[hasFull] = hints.secChUaFullVersionList;
-      }
-      const hasPlatform = Object.keys(headers).find((k) => k.toLowerCase() === "sec-ch-ua-platform");
-      if (hasPlatform) headers[hasPlatform] = hints.secChUaPlatform;
       callback({ requestHeaders: headers });
     });
     this.wireDownloads();
@@ -576,7 +578,7 @@ export class BrowserManager {
     this.extensions.addTab(view.webContents, this.win);
     this.wire(tab);
     if (input.activate !== false) this.activate(tabId);
-    void view.webContents.loadURL(url).catch(() => { /* reported via did-fail-load / title */ });
+    void view.webContents.loadURL(url, { userAgent: userAgentForUrl(url, this.identity) }).catch(() => { /* reported via did-fail-load / title */ });
     this.changed();
     this.emitTabMeta();
     return { tab: { ...tab.info }, tabs: this.list() };
@@ -657,7 +659,7 @@ export class BrowserManager {
       const url = this.resolveNavigableUrl(input.url);
       if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
       tab.info.url = url;
-      void contents.loadURL(url).catch(() => { /* navigation errors surface as page state */ });
+      void contents.loadURL(url, { userAgent: userAgentForUrl(url, this.identity) }).catch(() => { /* navigation errors surface as page state */ });
     } else {
       throw new Error("A URL or navigation action is required");
     }
@@ -1418,10 +1420,9 @@ export class BrowserManager {
         }
       }
     });
+    attachSignInIdentity(contents, this.identity);
     contents.setWindowOpenHandler((details) => this.handleWindowOpen(details, tab));
-    contents.on("did-create-window", (child) => {
-      child.webContents.setWindowOpenHandler((details) => this.handleWindowOpen(details, tab));
-    });
+    contents.on("did-create-window", (child, details) => this.wirePopup(child, details, tab));
     contents.on("before-input-event", (event, input) => this.handleInput(tab, event, input));
     contents.on("context-menu", (_event, params) => this.contextMenu(tab, params));
   }
@@ -1649,6 +1650,19 @@ export class BrowserManager {
     } else {
       void this.icons.resolve(iconPlan, NOTIFICATION_ICON_BUDGET_MS).then(notify, () => notify());
     }
+  }
+
+  /**
+   * A `window.open` popup (OAuth / SSO, e.g. "Continue with Google"): same session and the same
+   * Google sign-in identity rules as tabs, recursively for popups it opens itself.
+   */
+  private wirePopup(child: BrowserWindow, details: Electron.DidCreateWindowDetails, sourceTab: Tab): void {
+    const contents = child.webContents;
+    attachSignInIdentity(contents, this.identity, {
+      popup: { url: details.url, referrer: details.referrer, hasPostBody: !!details.postBody },
+    });
+    contents.setWindowOpenHandler((openDetails) => this.handleWindowOpen(openDetails, sourceTab));
+    contents.on("did-create-window", (grandchild, grandDetails) => this.wirePopup(grandchild, grandDetails, sourceTab));
   }
 
   private handleWindowOpen(details: Electron.HandlerDetails, sourceTab?: Tab): Electron.WindowOpenHandlerResponse {

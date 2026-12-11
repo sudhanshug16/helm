@@ -422,7 +422,9 @@ if (!app.requestSingleInstanceLock()) {
 
   void app.whenReady().then(() => {
     // Scrub Electron/Helm tokens from the global fallback UA so OAuth popups, workers & subframes present a clean Chrome UA.
-    app.userAgentFallback = scrubUserAgent(app.userAgentFallback);
+    // Keep the native UA: Google's sign-in pages get it (see `attachSignInIdentity` in browser-core).
+    const nativeUserAgent = app.userAgentFallback;
+    app.userAgentFallback = scrubUserAgent(nativeUserAgent);
     try { initDiagnostics(app.getPath("userData")); } catch { /* memory-only diagnostics */ }
     diag.info("app", "Helm Desktop launched", {
       version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, osRelease: release(),
@@ -462,6 +464,7 @@ if (!app.requestSingleInstanceLock()) {
       overlayPreloadPath: join(appRoot(), "dist-electron/overlay-preload.cjs"),
       appRoot: appRoot(),
       permissions: permissionsManager,
+      nativeUserAgent,
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),
