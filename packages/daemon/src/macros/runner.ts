@@ -81,8 +81,15 @@ export interface MacroTriggerInput {
   event?: Record<string, unknown>;
 }
 
-/** Restricts which MCP servers a run may call (e.g. an agent's `allowedMcpServers`). */
-export type MacroServerGuard = (serverId: string) => boolean;
+/**
+ * Restricts which MCP servers a run may call (e.g. an agent's `allowedMcpServers`). `deniedMessage`
+ * words the failure for the caller (e.g. naming the agent and where to grant access).
+ */
+export type MacroServerGuard = ((serverId: string) => boolean) & { deniedMessage?: (serverIds: string[]) => string };
+
+function serverDeniedMessage(guard: MacroServerGuard, serverIds: string[]): string {
+  return guard.deniedMessage?.(serverIds) ?? `MCP server(s) not allowed for this run: ${serverIds.join(", ")}`;
+}
 
 interface ExecuteOptions {
   allowServer?: MacroServerGuard;
@@ -230,19 +237,24 @@ export class MacroRunner {
     return (await this.execute(source, { ...opts, entry: "run" })).record;
   }
 
-  async renderUi(id: string, params: Record<string, unknown> = {}): Promise<MacroUiRenderResult> {
+  /** Render a UI macro. `allowServer` restricts MCP servers (agent renders honor `allowedMcpServers`). */
+  async renderUi(id: string, params: Record<string, unknown> = {}, opts: { allowServer?: MacroServerGuard } = {}): Promise<MacroUiRenderResult> {
     const source = this.requireUi(id);
-    const res = await this.execute(source, { trigger: { kind: "ui_render" }, input: params, entry: "render" });
+    const res = await this.execute(source, { trigger: { kind: "ui_render" }, input: params, entry: "render", allowServer: opts.allowServer });
     return this.uiResult(source, res, res.value);
   }
 
-  async runUiAction(id: string, action: string, payload: Record<string, unknown> = {}, params: Record<string, unknown> = {}): Promise<MacroUiRenderResult> {
+  async runUiAction(
+    id: string, action: string, payload: Record<string, unknown> = {}, params: Record<string, unknown> = {},
+    opts: { allowServer?: MacroServerGuard } = {},
+  ): Promise<MacroUiRenderResult> {
     const source = this.requireUi(id);
     const res = await this.execute(source, {
       trigger: { kind: "ui_action" },
       input: params,
       entry: "onAction",
       action: { name: action, payload },
+      allowServer: opts.allowServer,
     });
     return this.uiResult(source, res, res.rendered, res.value);
   }
@@ -331,7 +343,7 @@ export class MacroRunner {
 
     const callRaw = async (serverId: string, tool: string, args: Record<string, unknown> = {}): Promise<{ result: McpCallResult; value: unknown }> => {
       if (typeof serverId !== "string" || typeof tool !== "string") throw new TypeError("ctx.mcp.call(serverId, toolName, args)");
-      if (opts.allowServer && !opts.allowServer(serverId)) throw new Error(`MCP server ${serverId} is not allowed for this run`);
+      if (opts.allowServer && !opts.allowServer(serverId)) throw new Error(serverDeniedMessage(opts.allowServer, [serverId]));
       if (controller.signal.aborted) throw budgetError ?? new Error("macro run aborted");
       const remainingMs = deadline - this.now();
       if (remainingMs <= 0) fail(new MacroBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`, "maxDurationMs"));
@@ -466,7 +478,7 @@ export class MacroRunner {
       const missing = manifest.requiredMcps.filter((id) => !this.deps.mcp.get(id));
       if (missing.length) throw new Error(`required MCP server(s) not registered: ${missing.join(", ")}`);
       const denied = opts.allowServer ? manifest.requiredMcps.filter((id) => !opts.allowServer!(id)) : [];
-      if (denied.length) throw new Error(`required MCP server(s) not allowed for this run: ${denied.join(", ")}`);
+      if (denied.length) throw new Error(serverDeniedMessage(opts.allowServer!, denied));
       const factory = compileMacro(source.code, manifest.entryFile);
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {

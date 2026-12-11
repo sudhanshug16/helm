@@ -29,6 +29,7 @@ import { BrowserMode, type BrowserRouter } from "../browser/router";
 import type { SlackConnector } from "../events/connectors/slack";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpClientManager } from "../tools/mcp-client";
+import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
 import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface ToolServices {
@@ -746,17 +747,24 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "mcp_list_tools",
     title: "List MCP tools",
-    description: "List registered MCP servers and the tools they expose.",
+    description:
+      "List enabled MCP servers and the tools they expose. Servers you may not call are listed with error \"not_allowed_for_agent\" (an agent setting the owner changes in Edit Agent → MCP servers — not a sign-in problem).",
     input: z.object({ server: z.string().optional() }),
     policyName: "mcp.list",
     riskClass: "read",
     readOnly: true,
-    visibleTo: (role) => role.allowedMcpServers.length > 0 || role.allowedTools.some((p) => globMatch(p, "mcp.x.y")),
     run: async (i, ctx) => {
       const role = ctx.roleId ? core.getRole(ctx.roleId) : undefined;
-      const servers = s.mcp.list().filter((m) => m.enabled && (!i.server || m.id === i.server) && (!role || role.allowedMcpServers.some((p) => globMatch(p, m.id))));
+      const servers = s.mcp.list().filter((m) => m.enabled && (!i.server || m.id === i.server));
       const out: Record<string, unknown> = {};
+      if (i.server && !servers.length) {
+        out[i.server] = { error: "not_registered", message: `No enabled MCP server ${i.server} is registered. Registered: ${s.mcp.list().filter((m) => m.enabled).map((m) => m.id).join(", ") || "none"}.` };
+      }
       for (const m of servers) {
+        if (ctx.roleId && !(role && roleAllowsMcpServer(role, m.id))) {
+          out[m.id] = { error: "not_allowed_for_agent", message: mcpAccessDeniedMessage(role?.slug ?? String(ctx.roleId), [m.id]) };
+          continue;
+        }
         try {
           out[m.id] = (await s.mcp.discoverTools(m.id)).map((x) => ({ name: x.name, description: x.description, inputSchema: x.inputSchema }));
         } catch (e) {
@@ -770,16 +778,16 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "mcp_call",
     title: "Call MCP tool",
-    description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>).",
+    description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>; the server must be in this agent's allowedMcpServers).",
     input: z.object({ server: z.string().min(1), tool: z.string().min(1), arguments: z.record(z.string(), z.unknown()).default({}) }),
     policyName: (i) => `mcp.${i.server}.${i.tool}`,
     policyProbe: "mcp.x.y",
-    visibleTo: (role) => role.allowedMcpServers.length > 0 && role.allowedTools.some((p) => globMatch(p, "mcp.x.y")),
+    visibleTo: (role) => role.allowedTools.some((p) => globMatch(p, "mcp.x.y")),
     target: (i) => i.server,
     run: async (i, ctx) => {
       if (ctx.roleId) {
         const role = core.getRole(ctx.roleId);
-        if (!role?.allowedMcpServers.some((p) => globMatch(p, i.server))) throw new Error(`MCP server ${i.server} is not in this agent's allowedMcpServers`);
+        if (!(role && roleAllowsMcpServer(role, i.server))) throw new Error(mcpAccessDeniedMessage(role?.slug ?? String(ctx.roleId), [i.server]));
       }
       return s.mcp.callTool(i.server, i.tool, i.arguments);
     },

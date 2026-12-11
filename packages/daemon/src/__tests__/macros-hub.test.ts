@@ -1,9 +1,14 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, type HubIdentity, type HubQueuedEvent, type MacroManifestInput } from "@helm/protocol";
+import {
+  BUILDER_ROLE, DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, McpServerConfig, mainAgentTemplate, ORCHESTRATOR_ROLE,
+  type HubIdentity, type HubQueuedEvent, type MacroManifestInput,
+} from "@helm/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { macroPromptSection, serverGuardFor } from "../agents/macro-tools";
+import { mcpAccessDeniedMessage, mcpServerInventory } from "../agents/mcp-access";
 import { DictationService } from "../dictation/service";
 import { HubClient, redactSecrets, TokenBucket, topicMatches } from "../hub/client";
 import { LlmRouter, MockLlmProvider, type LlmRequest, type ProviderContext } from "../llm/router";
@@ -82,6 +87,75 @@ function runnerSetup(tools: Record<string, ToolImpl>) {
   });
   return { core, store, mcp, runner, notes, reports };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Agent MCP access + UI macro guidance                                         */
+/* -------------------------------------------------------------------------- */
+
+describe("agent MCP access", () => {
+  const servers = [
+    McpServerConfig.parse({ id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp", oauth: { enabled: true } }),
+    McpServerConfig.parse({ id: "crm", name: "CRM", transport: "http", url: "https://crm.test/mcp" }),
+    McpServerConfig.parse({ id: "local", transport: "stdio", command: "local-mcp" }),
+    McpServerConfig.parse({ id: "off", transport: "stdio", command: "off-mcp", enabled: false }),
+  ];
+
+  test("general-purpose defaults allow every MCP server via \"*\"; specialists start empty", () => {
+    expect(mainAgentTemplate().allowedMcpServers).toEqual(["*"]);
+    expect(ORCHESTRATOR_ROLE.allowedMcpServers).toEqual(["*"]);
+    expect(BUILDER_ROLE.allowedMcpServers).toEqual([]);
+    const core = newCore();
+    const main = core.upsertRole({ role: mainAgentTemplate() }).role;
+    const guard = serverGuardFor(core, { roleId: main.id, requester: { type: "owner", id: "owner", name: "Owner" } } as never)!;
+    expect(["noscrubs", "crm", "anything-else"].every((id) => guard(id))).toBe(true);
+  });
+
+  test("inventory reports OAuth status and per-agent access; disabled servers are omitted", () => {
+    const status = (id: string) => (id === "noscrubs" ? { state: "authorized" as const } : undefined);
+    const inv = mcpServerInventory(servers, status, { allowedMcpServers: ["noscrubs"] });
+    expect(inv).toEqual([
+      { id: "noscrubs", name: "NoScrubs", transport: "http", auth: "authorized", oauthState: "authorized", access: "allowed" },
+      { id: "crm", name: "CRM", transport: "http", auth: "static auth", access: "not_allowed" },
+      { id: "local", name: "local", transport: "stdio", auth: "static auth", access: "not_allowed" },
+    ]);
+    expect(mcpServerInventory(servers, () => ({ state: "expired" }))[0]).toMatchObject({ auth: "sign-in required", oauthState: "expired", access: "owner" });
+  });
+
+  test("prompt section steers dashboards to UI macros and lists live MCP servers with auth + access", () => {
+    const mcp = mcpServerInventory(servers, () => undefined, { allowedMcpServers: ["crm"] });
+    const prompt = macroPromptSection({ mcpServers: mcp, canCallMcpTools: true });
+    expect(prompt).toContain("Helm UI Macro");
+    expect(prompt).toContain("helm_macro_render");
+    expect(prompt).toContain("Macros sidebar tab");
+    expect(prompt).toContain("Do not propose standalone backend endpoints or static snapshots");
+    expect(prompt).toContain("call mcp_list_tools");
+    expect(prompt).toContain("schema_describe");
+    expect(prompt).toContain("- noscrubs (NoScrubs, http): auth sign-in required [disconnected]; agent access not in allowedMcpServers — ask owner to enable in Edit Agent → MCP servers");
+    expect(prompt).toContain("- crm (CRM, http): auth static auth; agent access allowed");
+    expect(prompt).not.toContain("off-mcp");
+    expect(macroPromptSection({ canCallMcpTools: false })).toContain("cannot call mcp_list_tools / mcp_call directly");
+    expect(macroPromptSection()).toContain("None enabled");
+  });
+
+  test("denied MCP servers fail with an actionable agent-access message (run, render, and ctx.mcp.call)", async () => {
+    const { core, store, runner } = runnerSetup({ "crm:list": () => json([{ id: "a" }]) });
+    const scoped = core.upsertRole({ role: { ...BUILDER_ROLE, slug: "scoped", name: "Scoped", allowedMcpServers: ["db"] } }).role;
+    const ctx = { roleId: scoped.id, requester: { type: "owner", id: "owner", name: "Owner" } } as never;
+    const expected = mcpAccessDeniedMessage("scoped", ["crm"]);
+    expect(expected).toBe('MCP server(s) not allowed for agent @scoped: crm. Grant access in Edit Agent → MCP servers (or allow "*").');
+
+    store.save({ manifest: manifest({ id: "req", requiredMcps: ["crm"] }), code: "export async function run(ctx) { return 1 }" });
+    expect((await runner.run("req", { allowServer: serverGuardFor(core, ctx) })).error).toBe(expected);
+
+    store.save({ manifest: manifest({ id: "dyn", kind: "ui" }), code: `export async function render(ctx) { return { title: "Dyn", blocks: [{ type: "table", columns: [], rows: await ctx.mcp.call("crm", "list") }] } }` });
+    const denied = await runner.renderUi("dyn", {}, { allowServer: serverGuardFor(core, ctx) });
+    expect(denied.error).toContain(expected);
+    expect(denied.spec).toBeUndefined();
+    const owner = await runner.renderUi("dyn");
+    expect(owner.error ?? null).toBeNull();
+    expect(owner.spec?.blocks[0]).toMatchObject({ type: "table", rows: [{ id: "a" }] });
+  });
+});
 
 /* -------------------------------------------------------------------------- */
 /* MacroStore + lint                                                            */
@@ -688,6 +762,63 @@ describe("daemon RPC", () => {
       expect(system).toContain("## Macros & Anti-N+1 Guidelines");
       expect(system).toContain("https://hub.test/hooks/wh_tok/<topic>");
       expect(run.id).toBeTruthy();
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("agents see MCP inventory in the prompt, get clear access errors, and verify UI macros with helm_macro_render", async () => {
+    const t = await startDaemon();
+    try {
+      await t.rpc("mcp.servers.register", { id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp", oauth: { enabled: true } });
+      const mainId = t.daemon.core.getDefaultRoleId()!;
+      const main = t.daemon.core.getRole(mainId)!;
+      expect(main.allowedMcpServers).toEqual(["*"]);
+
+      // Main sees the server (sign-in required) and may call it.
+      const info = await t.rpc("tools.call", { name: "helm_hub_info", arguments: {}, asRole: mainId });
+      expect(info.output.mcpServers).toEqual([
+        { id: "noscrubs", name: "NoScrubs", transport: "http", auth: "sign-in required", oauthState: "disconnected", access: "allowed" },
+      ]);
+      expect(info.output.canCallMcpTools).toBe(true);
+
+      const thread = t.daemon.core.ensureRoleMainThread(mainId);
+      t.daemon.core.replyToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "build me an orders dashboard" });
+      t.daemon.core.startRun({ agentId: mainId, threadId: thread.id });
+      for (let i = 0; i < 100 && t.llm.requests.length === 0; i++) await Bun.sleep(10);
+      const system = t.llm.requests[0]?.system ?? "";
+      expect(system).toContain("Helm UI Macro");
+      expect(system).toContain("- noscrubs (NoScrubs, http): auth sign-in required [disconnected]; agent access allowed");
+      expect(t.daemon.tools.forRole(main).map((x) => x.name)).toEqual(expect.arrayContaining(["mcp_list_tools", "mcp_call", "helm_macro_render"]));
+
+      // An agent without the server gets a direct diagnosis, not an auth error.
+      const scoped = t.daemon.core.upsertRole({ role: { ...mainAgentTemplate(), slug: "scoped", name: "Scoped", allowedMcpServers: [] } }).role;
+      const listed = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: {}, asRole: scoped.id });
+      expect(listed.output.servers.noscrubs).toEqual({ error: "not_allowed_for_agent", message: mcpAccessDeniedMessage("scoped", ["noscrubs"]) });
+      const called = await t.rpc("tools.call", { name: "mcp_call", arguments: { server: "noscrubs", tool: "orders_list" }, asRole: scoped.id });
+      expect(called).toMatchObject({ status: "error", error: mcpAccessDeniedMessage("scoped", ["noscrubs"]) });
+
+      // helm_macro_render: live render with real rows, honoring allowedMcpServers.
+      (t.daemon.mcpClients as unknown as { callTool: () => Promise<McpCallResult> }).callTool = async () => json([{ id: "o1", total: 42 }]);
+      await t.rpc("tools.call", {
+        name: "helm_macro_save",
+        asRole: mainId,
+        arguments: {
+          manifest: { id: "orders", name: "Orders", kind: "ui", uiMode: "structured", requiredMcps: ["noscrubs"] },
+          code: `export async function render(ctx) {
+            const rows = await ctx.mcp.call("noscrubs", "orders_list", { limit: ctx.input.limit ?? 10 });
+            return { title: "Orders", blocks: [{ type: "table", columns: [{ key: "id", label: "Order" }], rows }] };
+          }`,
+        },
+      });
+      const rendered = await t.rpc("tools.call", { name: "helm_macro_render", arguments: { id: "orders", params: { limit: 5 } }, asRole: mainId });
+      expect(rendered.status).toBe("ok");
+      expect(rendered.output).toMatchObject({ mode: "structured", error: null, spec: { title: "Orders", blocks: [{ type: "table", rows: [{ id: "o1", total: 42 }] }] } });
+      expect(rendered.output.telemetry.mcpCalls).toBe(1);
+      expect(rendered.output.runId).toBeTruthy();
+
+      const blocked = await t.rpc("tools.call", { name: "helm_macro_render", arguments: { id: "orders" }, asRole: scoped.id });
+      expect(blocked.output.error).toBe(mcpAccessDeniedMessage("scoped", ["noscrubs"]));
     } finally {
       await t.stop();
     }

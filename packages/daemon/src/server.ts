@@ -1,5 +1,6 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerMacroAndHubTools } from "./agents/macro-tools";
+import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, fetchHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
 import { MacroCronRunner } from "./macros/cron";
@@ -474,6 +475,7 @@ export class HelmDaemon {
       runner: this.macroRunner,
       hub: this.hubClient,
       mcpClients: this.mcpClients,
+      mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
     });
     this.runtime = new AgentRuntime({
       core: this.core,
@@ -484,6 +486,7 @@ export class HelmDaemon {
       maxTurns: this.config.maxAgentTurns,
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
+      mcpInventory: (role) => mcpServerInventory(this.mcpClients.list(), (serverId) => this.mcpOAuth.status(serverId), role),
       acp: {
         mcpUrl: () => `${this.url}/mcp`,
         ownerToken: this.config.ownerToken,

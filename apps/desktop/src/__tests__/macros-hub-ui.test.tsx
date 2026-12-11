@@ -11,8 +11,12 @@ import { buildSandboxDocument, createSandboxBridge, MacroSandboxFrame, SANDBOX_C
 import { IssueFiledNotice, IssueReportModal } from "../components/IssueReportModal";
 import { hubMacrosApi, mcpOAuthApi, type CallSystemFn, type HubMacrosApi } from "../lib/helm-client";
 import { mcpOAuthBadge, McpOAuthControls, parseScopes, pollMcpOAuth, showsMcpOAuth, signInMcpOAuth } from "../components/McpOAuth";
-import { IntegrationsSettings, RegisterMcpDialog } from "../views/SystemIntegrations";
-import { McpServerConfig, type McpOAuthStatus } from "@helm/protocol";
+import { IntegrationsSettings, McpAgentAccess, RegisterMcpDialog } from "../views/SystemIntegrations";
+import {
+  BUILDER_ROLE, DEFAULT_MAIN_AGENT_ID, instantiateRole, mainAgentTemplate, McpServerConfig, ORCHESTRATOR_ROLE, type AgentRole, type AgentRoleTemplate, type McpOAuthStatus,
+} from "@helm/protocol";
+import { AgentForm, McpServerAccessPicker } from "../components/AgentForm";
+import { agentsWithMcpAccess, grantMcpServerTemplate, grantMcpServerToAgents, setAllMcpServers, toggleMcpServer } from "../lib/mcp-access";
 import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
 import {
   attachmentCandidates, buildIssueInput, dispatchUiAction, filterMacros, lintMacroCode, MACRO_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
@@ -693,3 +697,84 @@ describe("MCP OAuth 2.1 sign-in UI", () => {
   });
 });
 
+describe("agent MCP access", () => {
+  const servers = [
+    McpServerConfig.parse({ id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp", oauth: {} }),
+    McpServerConfig.parse({ id: "crm", name: "CRM", transport: "http", url: "https://crm.test/mcp" }),
+  ];
+  // An older pod: Main seeded before MCP defaults existed (no servers, no mcp.* tools).
+  const legacyMain = { ...instantiateRole(mainAgentTemplate()), id: DEFAULT_MAIN_AGENT_ID, allowedMcpServers: [], allowedTools: ["helm.*", "memory.*"] } as AgentRole;
+  const orchestrator = instantiateRole(ORCHESTRATOR_ROLE);
+  const builder = instantiateRole(BUILDER_ROLE);
+  const checkbox = (html: string, label: string) => html.match(new RegExp(`<label[^>]*><input[^>]*>(?:(?!</label>).)*?<span>${label}</span>`))?.[0] ?? "";
+
+  test("wildcard toggle: \"*\" ⇄ individual picks", () => {
+    expect(setAllMcpServers(["crm"], true)).toEqual(["*"]);
+    expect(setAllMcpServers(["*"], false)).toEqual([]);
+    expect(toggleMcpServer([], "crm", true)).toEqual(["crm"]);
+    expect(toggleMcpServer(["crm", "noscrubs"], "crm", false)).toEqual(["noscrubs"]);
+
+    const all = renderToStaticMarkup(<McpServerAccessPicker value={["*"]} onChange={noop} servers={servers} />);
+    expect(all).toContain("All enabled MCP servers (");
+    expect(inputTag(all, "mcpAll")).toContain("checked");
+    expect(checkbox(all, "NoScrubs")).toContain("disabled");
+    expect(checkbox(all, "NoScrubs")).toContain("checked");
+    expect(all).not.toContain("not registered");
+
+    const picked = renderToStaticMarkup(<McpServerAccessPicker value={["crm"]} onChange={noop} servers={servers} hasMcpTools={false} />);
+    expect(inputTag(picked, "mcpAll")).not.toContain("checked");
+    expect(checkbox(picked, "CRM")).toContain("checked");
+    expect(checkbox(picked, "NoScrubs")).toContain("<input");
+    expect(checkbox(picked, "NoScrubs")).not.toContain("checked");
+    expect(checkbox(picked, "NoScrubs")).not.toContain("disabled");
+    expect(picked).toContain("Add <span class=\"font-mono\">mcp.*</span> to Allowed tools");
+  });
+
+  test("AgentForm: new agents default to all MCP servers; existing agents keep their selection", () => {
+    useHelmStore.setState({ mcpServers: servers });
+    Object.assign(serverState, { mcpServers: servers });
+    expect(inputTag(renderToStaticMarkup(<AgentForm close={noop} />), "mcpAll")).toContain("checked");
+    expect(inputTag(renderToStaticMarkup(<AgentForm role={builder} close={noop} />), "mcpAll")).not.toContain("checked");
+    expect(inputTag(renderToStaticMarkup(<AgentForm role={orchestrator} close={noop} />), "mcpAll")).toContain("checked");
+  });
+
+  test("Integrations: agent access indicator + Allow for all agents", () => {
+    const none = renderToStaticMarkup(<McpAgentAccess serverId="noscrubs" serverName="NoScrubs" roles={[legacyMain, builder]} onAllowAll={noop} />);
+    expect(none).toContain("No agents have access");
+    expect(none).toContain('aria-label="Allow NoScrubs for all agents"');
+    const some = renderToStaticMarkup(<McpAgentAccess serverId="noscrubs" serverName="NoScrubs" roles={[orchestrator, builder]} onAllowAll={noop} />);
+    expect(some).toContain("1 of 2 agents");
+    expect(some).toContain("Allow for all agents");
+    const all = renderToStaticMarkup(<McpAgentAccess serverId="noscrubs" serverName="NoScrubs" roles={[orchestrator]} onAllowAll={noop} />);
+    expect(all).toContain("All agents");
+    expect(all).not.toContain("Allow for all agents");
+
+    Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, builder], callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
+    const panel = renderToStaticMarkup(<IntegrationsSettings />);
+    expect(panel).toContain("No agents have access");
+    expect(panel).toContain('aria-label="Allow NoScrubs for all agents"');
+  });
+
+  test("granting adds the server (and mcp.* tools) only where missing", async () => {
+    const granted = grantMcpServerTemplate(legacyMain, "noscrubs")!;
+    expect(granted.allowedMcpServers).toEqual(["noscrubs"]);
+    expect(granted.allowedTools).toEqual(["helm.*", "memory.*", "mcp.*"]);
+    expect("id" in granted).toBe(false);
+    expect(grantMcpServerTemplate(orchestrator, "noscrubs")).toBeUndefined();
+
+    const calls: { id: string; role: AgentRoleTemplate }[] = [];
+    const updated = await grantMcpServerToAgents(async (input) => {
+      calls.push(input);
+      return { role: { ...(input.id === builder.id ? builder : legacyMain), ...input.role } as AgentRole };
+    }, [legacyMain, orchestrator, builder], "noscrubs");
+    expect(calls.map((c) => c.id)).toEqual([legacyMain.id, builder.id]);
+    expect(agentsWithMcpAccess([...updated, orchestrator], "noscrubs")).toHaveLength(3);
+  });
+
+  test("Register MCP dialog offers a checked-by-default grant for Main / Orchestrator (new servers only)", () => {
+    const fresh = renderToStaticMarkup(<RegisterMcpDialog close={noop} onSaved={noop} />);
+    expect(fresh).toContain("Allow default agents (");
+    expect(inputTag(fresh, "grantDefaults")).toContain("checked");
+    expect(renderToStaticMarkup(<RegisterMcpDialog server={servers[0]} close={noop} onSaved={noop} />)).not.toContain("grantDefaults");
+  });
+});

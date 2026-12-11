@@ -36,6 +36,13 @@ const SELF_CONFIGURATION = `
 - Whenever you need an API key, token, or password, call helm_request_secret and include the setup page URL when you know it. Never ask anyone to paste credentials into chat.
 - When something fails or does not trigger, start with helm_diagnostics and helm_event_list. Fix safe issues directly and explain what happened in plain English.`.trim();
 
+/**
+ * `allowedMcpServers` entry granting every registered MCP server (glob over the server id).
+ * General-purpose defaults (Main, Orchestrator) use it so a newly registered server works in chat
+ * immediately; specialist roles start with `[]` and are granted servers explicitly.
+ */
+export const ALL_MCP_SERVERS = "*";
+
 const rule = (r: PolicyRule): PolicyRule => r;
 
 const profile = (name: string, overrides: Partial<PolicyProfile["defaults"]>, rules: PolicyRule[]): PolicyProfile => ({
@@ -62,8 +69,9 @@ ${SELF_CONFIGURATION}
 
 ${SHARED_OPERATING_RULES}`,
   modelConfig: model("high"),
-  allowedTools: ["helm.*", "memory.*", "slack.read_*", "github.read_*", "web.search", "web.fetch"],
-  allowedMcpServers: [],
+  allowedTools: ["helm.*", "memory.*", "mcp.*", "slack.read_*", "github.read_*", "web.search", "web.fetch"],
+  // General-purpose default: every enabled MCP server the owner registers is usable right away.
+  allowedMcpServers: [ALL_MCP_SERVERS],
   policyProfile: profile("orchestrator", {}, [
     rule({ id: "orch-helm-internal", description: "Manage tasks, threads, and memory freely.", toolPattern: "helm.*", verdict: "allow" }),
     rule({ id: "orch-no-merge", description: "The orchestrator never merges code.", toolPattern: "github.merge*", verdict: "deny" }),
@@ -187,7 +195,7 @@ export const DEFAULT_ROLE_PACKS = [ORCHESTRATOR_ROLE, BUILDER_ROLE, SUPPORT_ROLE
 export type DefaultRoleSlug = "orchestrator" | "builder" | "support" | "bizops" | "growth";
 
 /** Tools the seeded Main agent starts with (policy-name globs). */
-export const MAIN_AGENT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*", "slack.*", "github.*", "browser.*"];
+export const MAIN_AGENT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*", "mcp.*", "slack.*", "github.*", "browser.*"];
 
 /**
  * The single general-purpose agent a fresh pod starts with (seeded under
@@ -215,7 +223,7 @@ ${SELF_CONFIGURATION}
 ${SHARED_OPERATING_RULES}`,
     modelConfig,
     allowedTools: acp ? [...MAIN_AGENT_ALLOWED_TOOLS, ...ACP_DEFAULT_ALLOWED_TOOLS.filter((t) => !MAIN_AGENT_ALLOWED_TOOLS.includes(t))] : [...MAIN_AGENT_ALLOWED_TOOLS],
-    allowedMcpServers: [],
+    allowedMcpServers: [ALL_MCP_SERVERS],
     policyProfile: profile("standard", {}, acp ? [...ACP_DEFAULT_POLICY_RULES] : []),
     autoArchiveSideChats: true,
     isDefaultPack: false,

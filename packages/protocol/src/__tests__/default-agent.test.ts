@@ -1,18 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import {
   ACP_DEFAULT_MODEL,
+  ALL_MCP_SERVERS,
   AgentRoleTemplate,
   DEFAULT_CATCH_ALL_PRIORITY,
   DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_FLAGSHIP_MODEL,
   DEFAULT_MAIN_AGENT_ID,
   DEFAULT_RISK_VERDICTS,
+  DEFAULT_ROLE_PACKS,
   EventRoutingRule,
   EventSource,
+  globMatch,
   HelmStreamEvent,
   mainAgentTemplate,
   matchRoutingRule,
   newId,
+  ORCHESTRATOR_ROLE,
   parseRpcParams,
   routeEvent,
   RoutingSource,
@@ -97,7 +101,10 @@ describe("Main agent template", () => {
     const main = mainAgentTemplate();
     expect(main).toMatchObject({ slug: "main", name: "Main", kind: "permanent", isDefaultPack: false });
     expect(main.modelConfig).toEqual(DEFAULT_FLAGSHIP_MODEL);
-    expect(main.allowedTools).toEqual(["helm.*", "memory.*", "slack.*", "github.*", "browser.*"]);
+    expect(main.allowedTools).toEqual(["helm.*", "memory.*", "mcp.*", "slack.*", "github.*", "browser.*"]);
+    // Every registered MCP server works in chat immediately (owner narrows it in Edit Agent).
+    expect(main.allowedMcpServers).toEqual([ALL_MCP_SERVERS]);
+    expect(ALL_MCP_SERVERS).toBe("*");
     expect(main.policyProfile).toEqual({ name: "standard", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] });
   });
 
@@ -105,6 +112,21 @@ describe("Main agent template", () => {
     const main = mainAgentTemplate({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" });
     expect(main.allowedTools).toContain("acp.*");
     expect(main.policyProfile.rules).toEqual([]);
+  });
+});
+
+describe("default MCP access", () => {
+  test("\"*\" matches any MCP server id", () => {
+    for (const id of ["noscrubs", "linear", "crm_v2", "a-b-c"]) expect(globMatch(ALL_MCP_SERVERS, id)).toBe(true);
+  });
+
+  test("general-purpose roles (Main, Orchestrator) get every server; specialists start empty", () => {
+    expect(ORCHESTRATOR_ROLE.allowedMcpServers).toEqual(["*"]);
+    expect(ORCHESTRATOR_ROLE.allowedTools).toContain("mcp.*");
+    for (const r of DEFAULT_ROLE_PACKS.filter((p) => p.slug !== "orchestrator")) {
+      expect(r.allowedMcpServers).toEqual([]);
+      expect(r.allowedTools).not.toContain("mcp.*");
+    }
   });
 });
 

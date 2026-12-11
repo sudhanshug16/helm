@@ -21,6 +21,7 @@ import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { postAgentMessage } from "./messages";
 import { macroPromptSection } from "./macro-tools";
+import { roleHasMcpTools, type McpServerAccessInfo } from "./mcp-access";
 import { toolJsonSchema, type ToolContext, type ToolRegistry } from "./tool-registry";
 
 type ToolUse = Extract<LlmBlock, { type: "tool_use" }>;
@@ -102,6 +103,8 @@ export class AgentRuntime {
       promptAugment?: (role: AgentRole, thread: Thread) => string | undefined;
       /** Helm Hub universal webhook URL template (`<webhookBaseUrl>/<topic>`) when connected. */
       hubWebhookUrl?: () => string | undefined;
+      /** Enabled MCP servers with OAuth status and whether `role` may call each one (prompt inventory). */
+      mcpInventory?: (role: AgentRole) => McpServerAccessInfo[];
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger">;
     },
   ) {
@@ -379,7 +382,13 @@ export class AgentRuntime {
     } catch {
       webhookUrl = undefined;
     }
-    parts.push(macroPromptSection(webhookUrl));
+    let mcpServers: McpServerAccessInfo[] = [];
+    try {
+      mcpServers = this.deps.mcpInventory?.(role) ?? [];
+    } catch {
+      mcpServers = [];
+    }
+    parts.push(macroPromptSection({ webhookUrlTemplate: webhookUrl, mcpServers, canCallMcpTools: roleHasMcpTools(role) }));
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();
     if (augmentation) parts.push(augmentation);
     return parts.join("\n\n");

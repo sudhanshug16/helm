@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, Cpu, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, X } from "lucide-react";
 import {
-  ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
+  ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ALL_MCP_SERVERS, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, AcpPreset, AgentKind,
   DEFAULT_RISK_VERDICTS, DEFAULT_ROLE_PACKS, DIRECT_PROVIDER_MODELS, ModelProvider, OPEN_RISK_VERDICTS, ReasoningEffort, RiskClass,
-  type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type ModelConfig, type PolicyVerdict,
+  type AcpAgentInfo, type AgentRole, type AgentRoleTemplate, type McpServerConfig, type ModelConfig, type PolicyVerdict,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, Modal, Segmented, Spinner, useAction, type Tone } from "./ui";
 import { effortsForModel, ModelPicker, useAcpModels } from "./ModelPicker";
 import { textLabel } from "../lib/presentation";
+import { allowsAllMcpServers, roleHasMcpTools, setAllMcpServers, toggleMcpServer } from "../lib/mcp-access";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
@@ -39,7 +40,9 @@ export function harnessStatus(agent?: AcpAgentInfo): { tone: Tone; text: string 
 /** Tools a blank agent starts with: the Helm work graph and memory, nothing outward-facing. */
 export const BLANK_AGENT_TOOLS = ["helm.*", "memory.*"] as const;
 /** One-click tool families offered in the agent form. */
-export const TOOL_PRESETS = ["helm.*", "memory.*", "browser.*", "shell.*", "github.*", "slack.*"] as const;
+export const TOOL_PRESETS = ["helm.*", "memory.*", "mcp.*", "browser.*", "shell.*", "github.*", "slack.*"] as const;
+/** MCP servers a blank agent starts with: every enabled server (`*`). */
+export const BLANK_AGENT_MCP_SERVERS = [ALL_MCP_SERVERS] as const;
 
 type Verdicts = Record<RiskClass, PolicyVerdict>;
 export const POLICY_PRESETS = {
@@ -177,13 +180,13 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
   const call = useHelmStore((state) => state.call);
   const mcpServers = useHelmStore((state) => state.mcpServers);
   const [tools, setTools] = useState<string[]>(() => role ? role.allowedTools : [...BLANK_AGENT_TOOLS]);
-  const [mcp, setMcp] = useState<string[]>(() => role?.allowedMcpServers ?? []);
+  const [mcp, setMcp] = useState<string[]>(() => role ? role.allowedMcpServers : [...BLANK_AGENT_MCP_SERVERS]);
   const [policy, setPolicy] = useState<PolicyPreset | "custom">(() => role ? policyPresetOf(role.policyProfile.defaults) : DEFAULT_POLICY_PRESET);
   useEffect(() => { void useHelmStore.getState().loadMcpServers().catch(() => {}); }, []);
   const choosePack = (item?: AgentRoleTemplate) => {
     setPack(item);
     setTools(item ? item.allowedTools : [...BLANK_AGENT_TOOLS]);
-    setMcp(item?.allowedMcpServers ?? []);
+    setMcp(item ? item.allowedMcpServers : [...BLANK_AGENT_MCP_SERVERS]);
     setPolicy(newAgentPolicyPreset(item?.policyProfile.defaults));
   };
   const starter = role ?? pack;
@@ -360,16 +363,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         </div>
         <div className="flex flex-col gap-2">
           <p className="text-sm font-medium">MCP servers</p>
-          {mcpServers.length ? <div className="flex flex-wrap gap-x-4 gap-y-1.5" role="group" aria-label="Allowed MCP servers">
-            {mcpServers.map((server) => <label key={server.id} className="flex items-center gap-2 text-sm">
-              <input type="checkbox" className="size-3.5 accent-[var(--c-fg-2)]" checked={mcp.includes(server.id)}
-                onChange={(e) => setMcp(e.target.checked ? [...mcp, server.id] : mcp.filter((id) => id !== server.id))} />
-              <span>{server.name || server.id}</span>{!server.enabled && <span className="text-2xs text-fg-3">disabled</span>}
-            </label>)}
-            {mcp.filter((id) => !mcpServers.some((server) => server.id === id)).map((id) => <label key={id} className="flex items-center gap-2 text-sm text-fg-3">
-              <input type="checkbox" className="size-3.5" checked onChange={() => setMcp(mcp.filter((item) => item !== id))} /><span className="font-mono">{id}</span> (not registered)
-            </label>)}
-          </div> : <p className="text-xs text-fg-3">No MCP servers registered on this pod. Register one in Settings → Integrations → MCP servers.</p>}
+          <McpServerAccessPicker value={mcp} onChange={setMcp} servers={mcpServers} hasMcpTools={roleHasMcpTools({ allowedTools: tools })} />
         </div>
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3"><p className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck size={13} className="text-fg-3" /> Policy profile</p>
@@ -390,4 +384,33 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
       </div>
     </form>
   </Modal>;
+}
+
+/**
+ * `allowedMcpServers` editor: a top "All enabled MCP servers (`*`)" switch, or individual picks
+ * among registered servers. Patterns that match no registered server stay listed so they can be removed.
+ */
+export function McpServerAccessPicker({ value, onChange, servers, hasMcpTools = true }: {
+  value: string[]; onChange: (next: string[]) => void; servers: readonly McpServerConfig[]; hasMcpTools?: boolean;
+}) {
+  const all = allowsAllMcpServers(value);
+  const unregistered = value.filter((id) => id !== ALL_MCP_SERVERS && !servers.some((server) => server.id === id));
+  const granted = all || value.length > 0;
+  return <div className="flex flex-col gap-2">
+    <label className="flex items-center gap-2 text-sm">
+      <input type="checkbox" name="mcpAll" className="size-3.5 accent-[var(--c-fg-2)]" checked={all} onChange={(e) => onChange(setAllMcpServers(value, e.target.checked))} />
+      <span>All enabled MCP servers (<span className="font-mono">*</span>)</span>
+    </label>
+    {servers.length ? <div className="flex flex-wrap gap-x-4 gap-y-1.5 pl-5" role="group" aria-label="Allowed MCP servers">
+      {servers.map((server) => <label key={server.id} className={cx("flex items-center gap-2 text-sm", all && "text-fg-3")}>
+        <input type="checkbox" className="size-3.5 accent-[var(--c-fg-2)]" disabled={all} checked={all || value.includes(server.id)}
+          onChange={(e) => onChange(toggleMcpServer(value, server.id, e.target.checked))} />
+        <span>{server.name || server.id}</span>{!server.enabled && <span className="text-2xs text-fg-3">disabled</span>}
+      </label>)}
+      {unregistered.map((id) => <label key={id} className="flex items-center gap-2 text-sm text-fg-3">
+        <input type="checkbox" className="size-3.5" checked onChange={() => onChange(value.filter((item) => item !== id))} /><span className="font-mono">{id}</span> (not registered)
+      </label>)}
+    </div> : <p className="text-xs text-fg-3">No MCP servers registered on this pod yet{all ? " — servers you register later are allowed automatically" : ""}. Register one in Settings → Integrations → MCP servers.</p>}
+    {granted && !hasMcpTools && <p className="text-xs text-fg-3">Macros can use these servers. Add <span className="font-mono">mcp.*</span> to Allowed tools so the agent can also list and call their tools from chat.</p>}
+  </div>;
 }
