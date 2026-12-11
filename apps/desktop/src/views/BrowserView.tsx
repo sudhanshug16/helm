@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, Sparkles, SquareTerminal, Star, Volume2, VolumeX, X,
+  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, Sparkles, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -12,25 +12,16 @@ import {
 import { WebAppIcon } from "../components/WebAppIcon";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
 import { nativeViewportHidden, useElementRect, useNativeOverlay, useNativeOverlaySupport } from "../components/NativeOverlay";
-import { currentTab, sortTabs, urlHost, webAppNeedsTab } from "../lib/browser";
-import {
-  omniboxOverlayBounds, statusOverlayBounds, tabContextMenuItems, type OmniboxOverlayItem, type TabMenuAction, type TabMenuEntry,
-} from "../lib/browser-overlays";
+import { currentTab, urlHost, webAppNeedsTab } from "../lib/browser";
+import { effectiveNavScope } from "../lib/nav-scope";
+import { omniboxOverlayBounds, statusOverlayBounds, type OmniboxOverlayItem } from "../lib/browser-overlays";
 import {
   formatZoomPercent, normalizeAddressWithPrefs, rankOmniboxSuggestions, searchEngineOf,
-  type BrowserHistoryEntry, type BrowserTabMeta, type OmniboxSuggestion,
+  type BrowserHistoryEntry, type OmniboxSuggestion,
 } from "../lib/browser-features";
 import { activePodName } from "../lib/pod-config";
 import { modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
-
-function TabFavicon({ tab, size = 13 }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading">; size?: number }) {
-  if (tab.loading) return <Spinner size={size - 1} />;
-  if (tab.favIconUrl && /^(https?:|data:image\/(png|x-icon|vnd\.microsoft\.icon|jpeg|gif|webp);)/.test(tab.favIconUrl)) {
-    return <img src={tab.favIconUrl} alt="" width={size} height={size} draggable={false} className="shrink-0 rounded-[3px]" />;
-  }
-  return <Globe size={size} strokeWidth={1.75} className="shrink-0 text-fg-3" />;
-}
 
 function ChromeButton({ label, onClick, disabled, active, children }: { label: string; onClick: (event: React.MouseEvent<HTMLButtonElement>) => void; disabled?: boolean; active?: boolean; children: ReactNode }) {
   return <button type="button" className={cx("icon-btn relative size-7", active && "bg-active text-fg")} title={label} aria-label={label} aria-pressed={active}
@@ -412,113 +403,6 @@ export function OmniboxSuggestions({ anchorRef, items, selected, onPick, onHover
   </div>;
 }
 
-/** Pinned tabs, a divider, then regular tabs, audio mute toggles, close buttons, `+`, and right-click menu trigger. */
-export function TabStrip({ tabs, activeId, tabMeta, onSelect, onNew, onClose, onTogglePin, onToggleMute, onTabContext }: {
-  tabs: readonly PodBrowserTab[];
-  activeId?: number;
-  tabMeta?: Readonly<Record<number, BrowserTabMeta>>;
-  onSelect: (tabId: number) => void;
-  onNew: () => void;
-  onClose: (tabId: number) => void;
-  onTogglePin: (tab: PodBrowserTab) => void;
-  onToggleMute?: (tabId: number) => void;
-  /** Right-click on a tab: `point` is in window coordinates, `anchor` the tab's rect. */
-  onTabContext?: (tab: PodBrowserTab, point: { x: number; y: number }, anchor: { x: number; y: number; width: number; height: number }) => void;
-}) {
-  const ordered = sortTabs(tabs);
-  const pinned = ordered.filter((tab) => tab.pinned);
-  const regular = ordered.filter((tab) => !tab.pinned);
-  const item = (tab: PodBrowserTab) => {
-    const active = tab.tabId === activeId;
-    const meta = tabMeta?.[tab.tabId];
-    const showAudio = !!(meta?.audible || meta?.muted);
-    return <div key={tab.tabId} role="tab" aria-selected={active} data-tab-id={tab.tabId} data-pinned={tab.pinned || undefined}
-      onContextMenu={(event) => {
-        event.preventDefault();
-        const rect = event.currentTarget.getBoundingClientRect();
-        if (onTabContext) {
-          onTabContext(tab, { x: event.clientX, y: event.clientY }, { x: rect.left, y: rect.top, width: rect.width, height: rect.height });
-        } else onTogglePin(tab);
-      }}
-      // Middle-click closes a regular tab, like Chrome (mousedown is swallowed so it doesn't start autoscroll).
-      onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
-      onAuxClick={(event) => { if (event.button === 1 && !tab.pinned) { event.preventDefault(); onClose(tab.tabId); } }}
-      className={cx("group relative flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors",
-        tab.pinned ? "max-w-[44px]" : "w-[180px]",
-        active ? "border-line-2 bg-surface text-fg" : "border-transparent text-fg-2 hover:bg-hover hover:text-fg")}>
-      <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={() => onSelect(tab.tabId)}
-        title={`${tab.title || tab.url}\n${tab.url}${tab.pinned ? "\nRight-click to unpin or manage tab" : "\nRight-click for tab options"}`}>
-        <TabFavicon tab={tab} />
-        {tab.pinned ? <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" /> : <span className="min-w-0 flex-1 truncate">{tab.title || urlHost(tab.url) || "New tab"}</span>}
-        {tab.agentActive && <Bot size={11} className="shrink-0 text-info" aria-label="Agent active" />}
-      </button>
-      {showAudio && onToggleMute && <button type="button"
-        className="icon-btn size-5 shrink-0 text-fg-2 hover:text-fg"
-        title={meta?.muted ? "Unmute tab" : "Mute tab"}
-        aria-label={meta?.muted ? "Unmute tab" : "Mute tab"}
-        onClick={(event) => { event.stopPropagation(); onToggleMute(tab.tabId); }}>
-        {meta?.muted ? <VolumeX size={11} className="text-warn" /> : <Volume2 size={11} />}
-      </button>}
-      {!tab.pinned && <>
-        <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title="Pin tab" aria-label={`Pin ${tab.title || "tab"}`}
-          onClick={() => onTogglePin(tab)}><Pin size={10} /></button>
-        <button type="button" className="icon-btn size-5" title="Close tab" aria-label={`Close ${tab.title || "tab"}`} onClick={() => onClose(tab.tabId)}><X size={11} /></button>
-      </>}
-    </div>;
-  };
-  return <div role="tablist" aria-label="Browser tabs" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-    {pinned.map(item)}
-    {pinned.length > 0 && regular.length > 0 && <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-line" />}
-    {regular.map(item)}
-    <button type="button" className="icon-btn size-7 shrink-0" title={`New tab (${modKey}T)`} aria-label="New tab" onClick={onNew}><Plus size={14} /></button>
-  </div>;
-}
-
-/**
- * Tab right-click menu (DOM fallback; Helm Desktop pops up a native OS menu instead). A fixed-position
- * popover anchored below the tab: it never pushes the Address Bar or page down.
- */
-export function TabContextMenu({ tab, entries, anchor, onClose, onAction }: {
-  tab: PodBrowserTab;
-  entries: readonly TabMenuEntry[];
-  anchor: { x: number; y: number };
-  onClose: () => void;
-  onAction: (action: TabMenuAction) => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState(anchor);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || typeof window === "undefined") return;
-    const { width, height } = el.getBoundingClientRect();
-    setPos({
-      x: Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8)),
-      y: Math.max(8, Math.min(anchor.y, window.innerHeight - height - 8)),
-    });
-  }, [anchor.x, anchor.y]);
-  useEffect(() => {
-    const onDown = (event: MouseEvent) => { if (ref.current && !ref.current.contains(event.target as Node)) onClose(); };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey, true);
-    };
-  }, [onClose]);
-  return <div ref={ref} role="menu" aria-label={`${tab.title || urlHost(tab.url) || "Tab"} options`} data-tab-context-menu
-    style={{ left: pos.x, top: pos.y }}
-    className="fixed z-50 flex w-[220px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">
-    {entries.map((entry, idx) => entry.type === "separator"
-      ? <div key={`sep-${idx}`} role="separator" className="my-0.5 h-px bg-line" />
-      : <button key={entry.action} type="button" role="menuitem" disabled={!entry.enabled}
-        onClick={() => { onClose(); onAction(entry.action); }}
-        className="flex h-7 items-center rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent">
-        {entry.label}
-      </button>)}
-  </div>;
-}
-
 function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly WebApp[]; onOpen: (url: string) => Promise<unknown> }) {
   const { openWebApp, openWebAppModal, browserError, native, bookmarks, prefs } = useHelmStore(useShallow((state) => ({
     openWebApp: state.openWebApp,
@@ -566,37 +450,30 @@ function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly 
   </div>;
 }
 
+/** Subtle 1px top-edge light on the workspace while ⌘1–9 is locked onto it (box-shadow: zero layout shift). */
+const scopeEdge = "shadow-[inset_0_1px_0_color-mix(in_srgb,var(--c-fg)_22%,transparent)]";
+
 function BrowserMode() {
   const state = useHelmStore(useShallow((store) => ({
     tabs: store.browserTabs,
     activeBrowserTabId: store.activeBrowserTabId,
     webApps: store.webApps,
     podName: activePodName(store),
-    tabMeta: store.browserTabMeta,
-    native: store.nativeBrowser,
     openBrowser: store.openBrowser,
     openBrowserTab: store.openBrowserTab,
-    closeBrowserTab: store.closeBrowserTab,
     updateBrowserTab: store.updateBrowserTab,
     navigateBrowserTab: store.navigateBrowserTab,
-    duplicateBrowserTab: store.duplicateBrowserTab,
-    reopenClosedBrowserTab: store.reopenClosedBrowserTab,
-    toggleTabMute: store.toggleTabMute,
     notify: store.notify,
+    scope: effectiveNavScope(store),
   })));
   const {
-    tabs: allTabs, activeBrowserTabId, webApps, podName, tabMeta, native,
-    openBrowser, openBrowserTab, closeBrowserTab, updateBrowserTab, navigateBrowserTab,
-    duplicateBrowserTab, reopenClosedBrowserTab, toggleTabMute, notify,
+    tabs: allTabs, activeBrowserTabId, webApps, podName,
+    openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope,
   } = state;
   const action = useAction();
-  const [contextMenu, setContextMenu] = useState<{ tabId: number; x: number; y: number }>();
-  const closeContextMenu = useCallback(() => setContextMenu(undefined), []);
 
-  // Web App tabs live behind their sidebar entries; the strip holds everything else.
-  const tabs = allTabs.filter((tab) => !tab.appId);
+  // Tabs are listed in the sidebar under Browser (Arc-style); Web App tabs live under their own entries.
   const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
-  const contextTab = contextMenu ? tabs.find((t) => t.tabId === contextMenu.tabId) : undefined;
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string, background = false) => openBrowserTab({ ...(url && { url }), activate: !background });
 
@@ -608,81 +485,38 @@ function BrowserMode() {
     }
   };
 
-  const runTabContextAction = (kind: TabMenuAction, target: PodBrowserTab) => {
-    const fail = (err: unknown) => notify(errorText(err));
-    if (kind === "reload") void navigateBrowserTab({ tabId: target.tabId, action: "reload" }).catch(fail);
-    else if (kind === "duplicate") void duplicateBrowserTab(target.tabId).catch(fail);
-    else if (kind === "pin") pin(target);
-    else if (kind === "mute") void toggleTabMute(target.tabId).catch(fail);
-    else if (kind === "copy") void navigator.clipboard?.writeText(target.url).then(() => notify("Copied tab URL"), () => {});
-    else if (kind === "close") void closeBrowserTab(target.tabId).catch(fail);
-    else if (kind === "close-others") void native?.closeOtherTabs?.(target.tabId);
-    else if (kind === "close-right") void native?.closeTabsToRight?.(target.tabId);
-    else if (kind === "reopen") void reopenClosedBrowserTab().catch(fail);
-  };
-  // Items picked from the native tab menu come back here, so both menus share one implementation.
-  const runRef = useRef(runTabContextAction);
-  runRef.current = runTabContextAction;
-  useEffect(() => native?.onTabContextAction?.(({ tabId, action: kind }) => {
-    const target = useHelmStore.getState().browserTabs.find((item) => item.tabId === tabId && !item.appId);
-    if (target) runRef.current(kind, target);
-  }), [native]);
-  const openTabContext = (tab: PodBrowserTab, point: { x: number; y: number }, anchor: { x: number; y: number; height: number }) => {
-    if (native?.showTabContextMenu) {
-      native.showTabContextMenu({ tabId: tab.tabId, x: point.x, y: point.y });
-      return;
-    }
-    setContextMenu((cur) => (cur?.tabId === tab.tabId ? undefined : { tabId: tab.tabId, x: anchor.x, y: anchor.y + anchor.height + 4 }));
-  };
-  const contextEntries = (target: PodBrowserTab): TabMenuEntry[] => {
-    const ordered = sortTabs(tabs);
-    const index = ordered.findIndex((item) => item.tabId === target.tabId);
-    return tabContextMenuItems({
-      pinned: target.pinned,
-      muted: !!tabMeta[target.tabId]?.muted,
-      url: target.url,
-      hasOthers: ordered.some((item) => item.tabId !== target.tabId && !item.pinned),
-      hasRight: ordered.slice(index + 1).some((item) => !item.pinned),
-      canReopen: !!native?.reopenClosedTab,
-    });
-  };
-
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
-      <TabStrip
-        tabs={tabs}
-        activeId={active?.tabId}
-        tabMeta={tabMeta}
-        onSelect={(tabId) => { setContextMenu(undefined); openBrowser(tabId); void updateBrowserTab({ tabId, active: true }).catch(() => {}); }}
-        onNew={() => void action.run(() => open())}
-        onClose={(tabId) => void action.run(() => closeBrowserTab(tabId))}
-        onTogglePin={pin}
-        onToggleMute={(tabId) => void toggleTabMute(tabId)}
-        onTabContext={openTabContext}
-      />
-    </header>
-    {contextTab && contextMenu && <TabContextMenu tab={contextTab} entries={contextEntries(contextTab)} anchor={contextMenu}
-      onClose={closeContextMenu} onAction={(kind) => runTabContextAction(kind, contextTab)} />}
-    {active && <div className="relative flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-3">
-      <NavButtons tab={active} />
-      <AddressBar key={active.tabId} tab={active} />
-      <ExtensionActionButtons tab={active} />
-      <BrowserPanelButtons />
-      <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
-        {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
-      <InspectButton tab={active} />
-      <ExternalButton tab={active} />
-      <TakeoverButton tab={active} />
-      <AskAgentButton />
-      <LoadingStrip loading={active.loading} />
-    </div>}
+  return <div className="flex min-h-0 flex-1 flex-col" data-nav-scope={scope}>
+    {active
+      ? <header data-drag-region data-browser-chrome
+        className={cx("relative flex h-[52px] shrink-0 items-center gap-1.5 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3",
+          scope === "item" && scopeEdge)}>
+        <NavButtons tab={active} />
+        <AddressBar key={active.tabId} tab={active} />
+        <ExtensionActionButtons tab={active} />
+        <BrowserPanelButtons />
+        <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
+          {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
+        <InspectButton tab={active} />
+        <ExternalButton tab={active} />
+        <TakeoverButton tab={active} />
+        <AskAgentButton />
+        <LoadingStrip loading={active.loading} />
+      </header>
+      // Start page: a minimal draggable header so the window still moves and the window controls keep their space.
+      : <header data-drag-region data-browser-chrome="empty"
+        className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
+        <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
+          disabled={action.busy} onClick={() => void action.run(async () => { const opened = await open(); openBrowser(opened.tabId); })}>
+          <Plus size={12} /> New tab
+        </button>
+      </header>}
     <BookmarksBar onOpen={openUrlFromChrome} />
     <Stage tab={active} onOpenUrl={openUrlFromChrome} empty={<StartPage podName={podName} apps={webApps} onOpen={(url) => open(url)} />} />
   </div>;
 }
 
 function WebAppMode() {
-  const { app, tab, needsTab, session, poppedOut, openBrowserTab, openWebAppModal, popOutWebApp, dockWebApp } = useHelmStore(useShallow((state) => {
+  const { app, tab, needsTab, session, poppedOut, openBrowserTab, openWebAppModal, popOutWebApp, dockWebApp, scope } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
     const tab = app ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: app.id, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
@@ -691,6 +525,7 @@ function WebAppMode() {
       poppedOut: !!app && state.poppedOutApps.includes(app.id),
       openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
       popOutWebApp: state.popOutWebApp, dockWebApp: state.dockWebApp,
+      scope: effectiveNavScope(state),
     };
   }));
   const [error, setError] = useState<string>();
@@ -721,7 +556,10 @@ function WebAppMode() {
     </EmptyState>
   </div>;
 
-  return <div className="flex min-h-0 flex-1 flex-col" data-webapp-frameless={app.id}>
+  return <div className="flex min-h-0 flex-1 flex-col" data-webapp-frameless={app.id} data-nav-scope={scope}>
+    {/* Always-present hairline (zero layout shift) that lights up while ⌘1–9 is locked onto this app's tabs. */}
+    <div aria-hidden data-scope-edge className={cx("h-px shrink-0 transition-colors",
+      scope === "item" ? "bg-[color-mix(in_srgb,var(--c-fg)_22%,transparent)]" : "bg-transparent")} />
     <Stage frameless tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>
         : <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Opening {app.name}…</div>}
@@ -729,7 +567,7 @@ function WebAppMode() {
   </div>;
 }
 
-/** Browser (tab strip + address bar + bookmarks + extensions + panels) or a focused Web App, each with the docked Agent Drawer. */
+/** Browser (address bar + bookmarks + extensions + panels; its tabs live in the sidebar) or a focused Web App, each with the docked Agent Drawer. */
 export function BrowserView() {
   const { section, refreshBrowserState, session } = useHelmStore(useShallow((state) => ({
     section: state.section, refreshBrowserState: state.refreshBrowserState, session: state.session,

@@ -29,6 +29,7 @@ import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing
 import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
+import type { NavScope } from "../lib/nav-scope";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -272,6 +273,12 @@ interface HelmStore extends Snapshot {
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
+  /**
+   * Requested ⌘1–9 scope (see `lib/nav-scope.ts`): entering a Web App / Browser requests `"item"`,
+   * ⌘Esc / Ctrl+Esc and top-level sections request `"global"`. The effective scope also needs ≥ 2 tabs.
+   */
+  navScope: NavScope;
+  setNavScope(scope: NavScope): void;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
   /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
@@ -638,6 +645,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
+    navScope: "item",
+    setNavScope: (navScope) => set({ navScope }),
     activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
     browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
@@ -799,10 +808,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { poppedOut } = await native.dockApp(appId);
       set({ poppedOutApps: poppedOut });
     },
-    navigate: (section) => set({ section, taskId: undefined }),
+    navigate: (section) => set({ section, taskId: undefined, navScope: section === "browser" || section === "app" ? "item" : "global" }),
     openBrowser: (tabId) => set((state) => ({
       section: "browser",
       taskId: undefined,
+      navScope: "item",
       activeBrowserTabId: tabId ?? state.activeBrowserTabId,
     })),
     openWebApp: (activeAppId, tabId) => {
@@ -817,6 +827,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (alreadyViewing) {
         // Re-selecting the Web App on screen: hand keyboard focus back to its page, not the sidebar.
         // `focusTab` is a pure focus move (no activate / route echo), so this can't ping-pong with main.
+        if (state.navScope !== "item") set({ navScope: "item" });
         if (targetTabId !== undefined) state.nativeBrowser?.focusTab?.(targetTabId);
         return;
       }
@@ -826,6 +837,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         section: "app",
         activeAppId,
         taskId: undefined,
+        navScope: "item",
         appUnread: nextUnread,
         ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
       });
@@ -843,6 +855,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         section: "app",
         activeAppId: appId,
         taskId: undefined,
+        navScope: "item",
         appUnread: nextUnread,
         activeAppTabs: { ...state.activeAppTabs, [appId]: tab.tabId },
       }));
@@ -925,6 +938,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         browserTabs: tabs,
         browserAvailable: true,
         ...(!input.appId && { activeBrowserTabId: tab.tabId }),
+        // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
+        ...(!input.appId && input.activate !== false && state.section === "browser" && { navScope: "item" as const }),
         ...(input.appId && { activeAppTabs: appTabsAfterOpen(state.activeAppTabs, input, tab, tabs) }),
       }));
       return tab;

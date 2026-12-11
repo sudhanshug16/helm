@@ -12,7 +12,8 @@ import {
 } from "../lib/browser-overlays";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { BrowserView, OmniboxSuggestions, TabContextMenu } from "../views/BrowserView";
+import { BrowserView, OmniboxSuggestions } from "../views/BrowserView";
+import { TabContextMenu } from "../components/BrowserTabMenu";
 import { ChromeOverlays, type OverlayView } from "../../electron/chrome-overlay";
 import { buildChromeOverlayHtml } from "../../electron/chrome-overlay-html";
 import { FocusController } from "../../electron/focus-controller";

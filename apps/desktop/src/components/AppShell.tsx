@@ -17,11 +17,12 @@ import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
 import { copyableTabUrl, currentTab, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
+import { isScopeStepUpShortcut, resolveScopedNumber } from "../lib/nav-scope";
 import { defaultRoleOf, errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
-import { AgentsNav, PrimaryNav, sidebarAgents } from "./SidebarNav";
+import { AgentsNav, NavScopeFrame, PrimaryNav, sidebarAgents } from "./SidebarNav";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
@@ -181,17 +182,33 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
 }
 
 /**
- * Hierarchical ⌘1…⌘9 sidebar navigation matching the user's exact top-to-bottom sidebar order
- * (Web Apps + Browser / Board / Inbox in their custom order, followed by Agents).
+ * Hierarchical ⌘1…⌘9 navigation (see `lib/nav-scope.ts`).
+ *
+ * Locked onto a multi-tab Web App / Browser (`"item"` scope), the number selects that item's n-th tab in
+ * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first).
+ * In `"global"` scope it follows the user's exact top-to-bottom sidebar order (Web Apps + Browser /
+ * Board / Inbox / Macros in their custom order, followed by Agents); landing on an item with ≥ 2 tabs
+ * re-locks onto it.
  */
 export function handleSectionNumberShortcut(key: string, state: HelmState): boolean {
   if (state.mode !== "live" || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return false;
   const index = Number(key) - 1;
   if (!Number.isInteger(index) || index < 0 || index > 8) return false;
+  const scoped = resolveScopedNumber(key, state);
+  if (scoped === "noop") return true;
+  if (scoped) {
+    if (scoped.appId) state.openWebApp(scoped.appId, scoped.tabId);
+    else {
+      state.openBrowser(scoped.tabId);
+      void state.updateBrowserTab({ tabId: scoped.tabId, active: true }).catch(() => {});
+    }
+    return true;
+  }
   const primary = resolveSidebarItems(state.webApps, state.sidebarOrder);
   if (index < primary.length) {
     const target = primary[index]!;
     if (target.kind === "app") state.openWebApp(target.app.id);
+    else if (target.sectionId === "browser") state.openBrowser();
     else state.navigate(target.sectionId);
     return true;
   }
@@ -202,6 +219,16 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
     return true;
   }
   return false;
+}
+
+/**
+ * ⌘Escape (macOS) / Ctrl+Escape (elsewhere): step ⌘1–9 up from a locked Web App / Browser to the global
+ * sidebar. Plain Escape never matches, so pages, modals, Find and the Command Palette keep it.
+ */
+export function handleScopeStepUpShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }, state: HelmState, mac = macKeys): boolean {
+  if (state.mode !== "live" || !isScopeStepUpShortcut(event, mac)) return false;
+  state.setNavScope("global");
+  return true;
 }
 
 /**
@@ -345,6 +372,10 @@ export function AppShell() {
   }, []);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
+      if (handleScopeStepUpShortcut(event, useHelmStore.getState())) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         const st = useHelmStore.getState();
         if (st.browserFindOpen) {
@@ -486,8 +517,10 @@ export function AppShell() {
         </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
-        <PrimaryNav count={count} boardWaiting={boardWaiting} />
-        <AgentsNav onCreate={() => setNewAgent(true)} />
+        <NavScopeFrame>
+          <PrimaryNav count={count} boardWaiting={boardWaiting} />
+          <AgentsNav onCreate={() => setNewAgent(true)} />
+        </NavScopeFrame>
       </div>
       <UpdatePill />
       <SyncProgressPill />
