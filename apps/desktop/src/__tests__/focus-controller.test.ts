@@ -414,10 +414,13 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
     expect(manager).toContain('this.win.webContents.removeListener("input-event", this.onShellInput)');
     expect(manager).toContain('this.win.webContents.on("before-input-event", this.onShellKey)');
     expect(manager).toContain('this.win.webContents.removeListener("before-input-event", this.onShellKey)');
-    expect(manager).toContain('contents.on("focus", () => this.focus.tabFocused(this.visibleId === tab.info.tabId))');
+    expect(manager).toContain('contents.on("focus", () => this.onTabFocus(tab));');
+    // The on-screen tab claims focus; a hidden (non-popped-out) tab that grabbed it hands it straight back.
+    expect(manager).toMatch(/if \(this\.visibleId === tab\.info\.tabId\) \{\s*this\.focus\.tabFocused\(true\);\s*return;\s*\}\s*if \(\[\.\.\.this\.popouts\.values\(\)\]\.some\(\(pop\) => pop\.tabId === tab\.info\.tabId\)\) return;\s*this\.focus\.focusStolen\(\);/);
     // ⌘P / ⌘J / ⌘L / ⌘F / ⌘Y and "Site Permissions…" are explicit, intentional shell hand-offs.
     expect(manager).toContain('if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") this.focusShell();');
-    // The only direct shell focus is inside focusShell(), which records the intent first.
+    // The only direct shell focus is one helper, used by focusShell() (which records the intent first)
+    // and by FocusController restoring a shell owner whose focus a hidden view grabbed.
     expect(manager.match(/this\.win\.webContents\.focus\(\)/g)?.length).toBe(1);
     expect(manager).toContain("this.focus.dispose();");
     expect(manager).toContain("{ tabOwnsFocus: true }"); // pop-outs

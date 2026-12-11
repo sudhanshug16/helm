@@ -25,6 +25,8 @@ export const mockDialog: {
 export const mockSystemPreferences: Record<string, unknown> = {};
 /** Every `clipboard.writeText` call, in order (tests may clear it). */
 export const mockClipboardWrites: string[] = [];
+/** Every `Menu.buildFromTemplate(...).popup(...)`: the template and popup options (tests may clear it). */
+export const mockMenuPopups: { template: Array<Record<string, unknown>>; options?: Record<string, unknown> }[] = [];
 
 let installed = false;
 
@@ -57,7 +59,11 @@ export function installMockElectron(): void {
     },
     screen: {},
     // Inert stand-ins so modules like `browser-manager.ts` can be imported (only their pure methods are exercised).
-    Menu: class { static buildFromTemplate() { return { popup: () => {} }; } },
+    Menu: class {
+      static buildFromTemplate(template: Array<Record<string, unknown>> = []) {
+        return { popup: (options?: Record<string, unknown>) => { mockMenuPopups.push({ template, options }); }, append: () => {}, items: [{}] };
+      }
+    },
     WebContentsView: class {},
     MenuItem: class {},
     protocol: { handle: () => {}, registerSchemesAsPrivileged: () => {} },

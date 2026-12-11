@@ -255,6 +255,16 @@ function registerIpc(): void {
   handle(IPC.browserExtensionsOpenPopup, (input: Parameters<BrowserManager["openExtensionPopup"]>[0]) => browser().openExtensionPopup(input));
   handle(IPC.browserExtensionsOpenOptions, (input: { id: string; page?: string }) => browser().openExtensionOptions(input));
   handle(IPC.browserExtensionsOpenMenu, (input: Parameters<BrowserManager["openExtensionMenu"]>[0]) => browser().openExtensionMenu(input));
+  ipcMain.on(IPC.browserOverlay, (event, input) => {
+    if (fromShell(event) && input && typeof input === "object") browserManager?.setOverlay(input);
+  });
+  ipcMain.on(IPC.browserTabContextMenu, (event, input) => {
+    if (fromShell(event) && input && typeof input === "object" && Number.isInteger(input.tabId)) browserManager?.showTabContextMenu(input);
+  });
+  // Sent by an overlay page (not the shell): BrowserManager only accepts it from its own overlay views.
+  ipcMain.on(IPC.overlayAction, (event, action) => {
+    browserManager?.handleOverlayAction(event.sender, action);
+  });
 
   handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
   ipcMain.on(IPC.dictationUpdateHud, (event, state) => {
@@ -392,6 +402,7 @@ if (!app.requestSingleInstanceLock()) {
       version: app.getVersion(),
       loopbackToken: () => readOwnerToken(),
       tabPreloadPath: join(appRoot(), "dist-electron/tab-preload.cjs"),
+      overlayPreloadPath: join(appRoot(), "dist-electron/overlay-preload.cjs"),
       appRoot: appRoot(),
       permissions: permissionsManager,
     });

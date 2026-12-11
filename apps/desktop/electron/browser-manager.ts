@@ -33,6 +33,10 @@ import {
 import { planNotificationIcon } from "../src/lib/notification-icons";
 import { copyableTabUrl, isCopyUrlShortcut } from "../src/lib/browser";
 import {
+  FOCUSABLE_OVERLAY_SLOTS, parseOverlayAction, tabContextMenuItems,
+  type DesktopOverlayInput, type OverlaySlot, type TabMenuAction,
+} from "../src/lib/browser-overlays";
+import {
   PodBridge, TakeoverError, chromeClientHintHeaders, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
 } from "./browser-core";
@@ -48,6 +52,8 @@ import type { RelayDebugger } from "./cdp-relay";
 import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
 import { FocusController } from "./focus-controller";
+import { ChromeOverlays, type OverlayView } from "./chrome-overlay";
+import { chromeOverlayUrl } from "./chrome-overlay-html";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
@@ -58,6 +64,8 @@ const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 3.0;
 const ZOOM_STEP = 0.1;
 const MAX_CLOSED_TABS = 25;
+/** How long a foreground link tab waits to be shown before it stops claiming keyboard focus. */
+const LINK_TAB_FOCUS_MS = 4_000;
 /** Approximate shell sidebar width, used to size tabs before the renderer reports the stage. */
 const SIDEBAR_WIDTH = 260;
 /** Desktop viewport for background tabs when the window has no usable size yet. */
@@ -86,6 +94,8 @@ export interface BrowserManagerOptions {
   loopbackToken(): string | undefined;
   /** Sandboxed preload script attached to embedded tabs (notification capture + click routing). */
   tabPreloadPath?: string;
+  /** Sandboxed preload for the floating chrome overlays (Omnibox / Find / status pill). */
+  overlayPreloadPath?: string;
   /** App root directory (used to locate bundled extensions like uBlock Origin in dev builds). */
   appRoot?: string;
   /** Persistent OS + per-site permissions manager (fixes looping permission prompts & powers Settings → Permissions). */
@@ -122,6 +132,10 @@ export class BrowserManager {
   private lastStageBounds?: { x: number; y: number; width: number; height: number };
   /** Who owns keyboard focus between the shell and the visible tab, restored across OS app switches. */
   private readonly focus: FocusController;
+  /** Floating Omnibox / Find / status overlays stacked above every tab view (zero layout shift). */
+  private readonly overlays: ChromeOverlays;
+  /** A foreground Browser tab opened from a link: give its page keyboard focus once it is on screen. */
+  private linkTabFocus?: { tabId: number; until: number };
   private emitTimer?: ReturnType<typeof setTimeout>;
   private metaTimer?: ReturnType<typeof setTimeout>;
   private sessionTimer?: ReturnType<typeof setTimeout>;
@@ -151,12 +165,19 @@ export class BrowserManager {
   private readonly onShellKey = (_event: Electron.Event, input: Electron.Input) => {
     this.focus.shellInput({ type: input.type, key: input.key });
   };
+  /** The shell reloaded (dev reload / crash recovery): drop overlays it can no longer drive. */
+  private readonly onShellNavigate = () => this.overlays.hideAll();
 
   /** Hand keyboard focus to the shell on purpose (palette / drawer / address bar / find / settings). */
   private focusShell(): void {
     if (this.disposed || this.win.isDestroyed()) return;
     this.focus.focusShell();
-    this.win.webContents.focus();
+    this.focusShellContents();
+  }
+
+  /** The one place the shell webContents is focused directly (hand-offs above, owner restores from FocusController). */
+  private focusShellContents(): void {
+    if (!this.win.isDestroyed() && !this.win.webContents.isDestroyed()) this.win.webContents.focus();
   }
 
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
@@ -167,8 +188,13 @@ export class BrowserManager {
         const tab = this.visibleId !== undefined ? this.tabs.get(this.visibleId) : undefined;
         return tab && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
       },
+      focusShell: () => this.focusShellContents(),
       log: (message) => console.info(`[helm-browser] ${message}`),
     });
+    this.overlays = this.createOverlays(opts.overlayPreloadPath);
+    // Suggestions must appear while typing with no load delay: load the Omnibox overlay (detached) up front.
+    // Find / status load on first use (each overlay view costs a renderer process).
+    this.overlays.prewarm(["omnibox"]);
     this.ses = session.fromPartition(BROWSER_PARTITION);
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
     // Remove any leftover per-app Dock shim bundles from older Helm builds.
@@ -178,9 +204,7 @@ export class BrowserManager {
       openExtensionTab: (url, activate) => {
         const opened = this.openTab({ url, activate });
         const tab = this.tabs.get(opened.tab.tabId)!;
-        if (activate && !this.disposed && !this.win.isDestroyed()) {
-          this.win.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId: opened.tab.tabId });
-        }
+        if (activate) this.revealBrowserTab(opened.tab.tabId);
         return { webContents: tab.view.webContents, window: this.win };
       },
       selectTabByWebContents: (wc) => {
@@ -256,6 +280,7 @@ export class BrowserManager {
     this.win.webContents.on("focus", this.onShellFocus);
     this.win.webContents.on("input-event", this.onShellInput);
     this.win.webContents.on("before-input-event", this.onShellKey);
+    this.win.webContents.on("did-navigate", this.onShellNavigate);
     this.bridge = new PodBridge({
       version: opts.version,
       host: {
@@ -405,6 +430,7 @@ export class BrowserManager {
       if (!this.disposed && !this.win.isDestroyed() && this.tabs.has(tabId)) {
         tab!.view.setVisible(false);
         this.win.contentView.addChildView(tab!.view);
+        this.overlays.raise();
       }
       this.emitPopoutChanged();
       this.tray.refreshAppMenu(appId);
@@ -538,6 +564,8 @@ export class BrowserManager {
       title: () => (contents.isDestroyed() ? "" : contents.getTitle()),
     });
     this.win.contentView.addChildView(view);
+    // A new child view stacks on top: keep the floating chrome overlays above it.
+    this.overlays.raise();
     this.extensions.addTab(view.webContents, this.win);
     this.wire(tab);
     if (input.activate !== false) this.activate(tabId);
@@ -947,8 +975,12 @@ export class BrowserManager {
       if (next !== undefined) {
         this.activate(next);
         const shown = this.tabs.get(next);
-        if (shown?.info.appId) {
-          // Web Apps take keyboard focus when shown (no address bar to type into).
+        const linkFocus = this.linkTabFocus;
+        const openedFromLink = !!linkFocus && linkFocus.tabId === next && Date.now() <= linkFocus.until;
+        if (openedFromLink || (linkFocus && Date.now() > linkFocus.until)) this.linkTabFocus = undefined;
+        if (shown?.info.appId || openedFromLink) {
+          // Web Apps take keyboard focus when shown (no address bar to type into), and so does a
+          // page the user just opened from a link (blank ⌘T tabs keep the address bar focused).
           this.focus.focusTab();
         } else if (!shown || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
           // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
@@ -968,6 +1000,124 @@ export class BrowserManager {
 
   openDevTools(tabId: number): void {
     this.require(tabId).view.webContents.openDevTools({ mode: "detach" });
+  }
+
+  /* ------------------------ floating chrome overlays ----------------------- */
+
+  /** Show / move / update / hide a floating chrome overlay for the shell (Omnibox, Find, agent status). */
+  setOverlay(input: DesktopOverlayInput): void {
+    if (this.disposed || this.win.isDestroyed()) return;
+    this.overlays.update(input);
+  }
+
+  /**
+   * A user action from an overlay page. Only an overlay's own webContents may report actions for
+   * its slot; valid actions are relayed to the shell, which owns the state behind every overlay.
+   */
+  handleOverlayAction(sender: WebContents, raw: unknown): void {
+    const slot = this.overlays.slotFor(sender);
+    if (!slot || this.disposed || this.win.isDestroyed()) return;
+    const action = parseOverlayAction(slot, raw);
+    if (!action) return;
+    this.win.webContents.send(EVENTS.browserOverlayAction, { slot, action });
+    // Omnibox / status overlays never keep keyboard focus: a click there hands it back to the page.
+    if (!FOCUSABLE_OVERLAY_SLOTS.has(slot) && !sender.isDestroyed() && sender.isFocused()) this.returnFocusFromOverlay();
+  }
+
+  /** Native tab right-click menu: zero layout shift and drawn above every `WebContentsView`. */
+  showTabContextMenu(input: { tabId: number; x?: number; y?: number }): void {
+    const tab = this.tabs.get(input.tabId);
+    if (!tab || this.disposed || this.win.isDestroyed()) return;
+    const group = [...this.tabs.values()].filter((item) => item.info.appId === tab.info.appId);
+    const index = group.indexOf(tab);
+    const entries = tabContextMenuItems({
+      pinned: tab.info.pinned,
+      muted: tab.meta.muted,
+      url: tab.info.url,
+      hasOthers: group.some((item) => item !== tab && !item.info.pinned),
+      hasRight: group.slice(index + 1).some((item) => !item.info.pinned),
+      canReopen: this.closedTabs.length > 0,
+    });
+    const send = (action: TabMenuAction) => {
+      if (!this.disposed && !this.win.isDestroyed()) {
+        this.win.webContents.send(EVENTS.browserTabContextAction, { tabId: input.tabId, action });
+      }
+    };
+    const template: Electron.MenuItemConstructorOptions[] = entries.map((entry) => entry.type === "separator"
+      ? { type: "separator" }
+      : { label: entry.label, enabled: entry.enabled, click: () => send(entry.action) });
+    const at = Number.isFinite(input.x) && Number.isFinite(input.y) ? { x: Math.round(input.x!), y: Math.round(input.y!) } : {};
+    Menu.buildFromTemplate(template).popup({ window: this.win, ...at });
+  }
+
+  private createOverlays(preloadPath?: string): ChromeOverlays {
+    const preload = preloadPath && existsSync(preloadPath) ? preloadPath : undefined;
+    return new ChromeOverlays({
+      stateChannel: EVENTS.overlayState,
+      createView: (slot, onLoaded) => {
+        const view = new WebContentsView({
+          webPreferences: {
+            ...(preload ? { preload } : {}),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            spellcheck: false,
+            backgroundThrottling: false,
+          },
+        });
+        view.setBackgroundColor("#00000000");
+        const contents = view.webContents;
+        contents.on("did-finish-load", onLoaded);
+        contents.on("will-navigate", (event) => event.preventDefault());
+        contents.setWindowOpenHandler(() => ({ action: "deny" }));
+        contents.on("before-input-event", (event, input) => this.forwardOverlayShortcut(event, input));
+        if (FOCUSABLE_OVERLAY_SLOTS.has(slot)) {
+          contents.on("focus", () => this.focus.overlayFocused(contents));
+        }
+        void contents.loadURL(chromeOverlayUrl()).catch(() => { /* torn down while loading */ });
+        return view as unknown as OverlayView;
+      },
+      attach: (view) => { if (!this.win.isDestroyed()) this.win.contentView.addChildView(view as unknown as WebContentsView); },
+      detach: (view) => { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(view as unknown as WebContentsView); },
+      windowSize: () => {
+        try {
+          if (this.win.isDestroyed()) return undefined;
+          const [width, height] = this.win.getContentSize();
+          return width && height ? { width, height } : undefined;
+        } catch { return undefined; }
+      },
+      onFocusRequested: (_slot, view) => this.focus.overlayFocused(view.webContents),
+      onFocusedHide: (_slot, view) => {
+        this.focus.overlayClosed(view.webContents);
+        this.returnFocusFromOverlay();
+      },
+    });
+  }
+
+  /** Focus leaves an overlay: back to the on-screen page if there is one, else the shell. */
+  private returnFocusFromOverlay(): void {
+    if (this.disposed || this.win.isDestroyed()) return;
+    if (this.visibleId !== undefined && this.tabs.has(this.visibleId)) this.focus.focusTab();
+    else this.focusShell();
+  }
+
+  /** Helm shortcuts typed while an overlay (the Find input) has focus still reach the shell. */
+  private forwardOverlayShortcut(event: Electron.Event, input: Electron.Input): void {
+    if (input.type !== "keyDown") return;
+    const mod = process.platform === "darwin" ? input.meta : input.control;
+    if (!mod || input.alt) return;
+    const key = input.key.toLowerCase();
+    if (!SHELL_SHORTCUT.test(input.key) && !BROWSER_SHELL_SHORTCUT.test(input.key)) return;
+    // ⌘G / ⇧⌘G / ⌘F stay with the focused Find card; everything else moves to the shell.
+    if (key === "g") {
+      event.preventDefault();
+      this.win.webContents.send(EVENTS.browserOverlayAction, { slot: "find" satisfies OverlaySlot, action: { type: input.shift ? "prev" : "next" } });
+      return;
+    }
+    if (key === "f") { event.preventDefault(); return; }
+    event.preventDefault();
+    if (key === "p" || key === "j" || key === "l" || key === "y") this.focusShell();
+    this.win.webContents.send(EVENTS.shortcut, { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
   }
 
   /** Pair the tabs with a pod's agents. Loopback pods without a token use helmd's owner token. */
@@ -992,6 +1142,7 @@ export class BrowserManager {
     clearTimeout(this.metaTimer);
     clearTimeout(this.sessionTimer);
     this.focus.dispose();
+    this.overlays.dispose();
     this.banners.dispose();
     // Persist the current Browser tabs synchronously before tearing them down.
     const browserTabs = [...this.tabs.values()]
@@ -1006,6 +1157,7 @@ export class BrowserManager {
         this.win.webContents.removeListener("focus", this.onShellFocus);
         this.win.webContents.removeListener("input-event", this.onShellInput);
         this.win.webContents.removeListener("before-input-event", this.onShellKey);
+        this.win.webContents.removeListener("did-navigate", this.onShellNavigate);
       }
     }
     for (const timer of this.preloadTimers) clearTimeout(timer);
@@ -1153,7 +1305,7 @@ export class BrowserManager {
     const syncFramelessLoading = () => {
       if (tab.info.appId) this.sendTabOverlay(tab, EVENTS.tabLoading, !contents.isDestroyed() && contents.isLoading());
     };
-    contents.on("focus", () => this.focus.tabFocused(this.visibleId === tab.info.tabId));
+    contents.on("focus", () => this.onTabFocus(tab));
     contents.on("did-start-loading", () => {
       refresh();
       syncFramelessLoading();
@@ -1260,13 +1412,29 @@ export class BrowserManager {
     contents.on("context-menu", (_event, params) => this.contextMenu(tab, params));
   }
 
+  /**
+   * A tab's page gained keyboard focus. The on-screen tab: the user (or Helm) focused it. A hidden
+   * tab: Electron focuses any attached view that loads a page — a background link tab, a preloaded
+   * Web App, a re-navigated hidden tab — so give focus straight back instead of stranding the user's
+   * keystrokes in an invisible page. Popped-out tabs live in their own window and are left alone.
+   */
+  private onTabFocus(tab: Tab): void {
+    if (this.disposed) return;
+    if (this.visibleId === tab.info.tabId) {
+      this.focus.tabFocused(true);
+      return;
+    }
+    if ([...this.popouts.values()].some((pop) => pop.tabId === tab.info.tabId)) return;
+    this.focus.focusStolen();
+  }
+
   /** Route a clicked URL or deep link into a matching Helm Web App (returns true when handled). */
   routeUrl(rawUrl: string, options: { sourceTab?: Tab; background?: boolean; allowSameAppNewTab?: boolean } = {}): boolean {
     const matched = matchWebAppForUrl(rawUrl, this.webApps);
     if (!matched) {
       const convertedSlack = convertSlackDeepLink(rawUrl);
       if (convertedSlack) {
-        try { this.openTab({ url: convertedSlack, activate: !options.background }); } catch { /* ignore */ }
+        this.openLinkTab(convertedSlack, !!options.background);
         return true;
       }
       return false;
@@ -1318,6 +1486,29 @@ export class BrowserManager {
     this.activate(targetTab.info.tabId);
     this.emitAppRoute(matched.appId, targetTab.info.tabId);
     return true;
+  }
+
+  /**
+   * Open a regular Browser tab for a link (window.open / target=_blank / context menu / deep link).
+   * A foreground tab switches Helm to the Browser on that tab and focuses the page once shown;
+   * a background tab (⌘/Ctrl+click, middle-click, "Open Link in New Tab") leaves everything as is.
+   */
+  private openLinkTab(url: string, background: boolean): PodBrowserTab | undefined {
+    let opened: { tab: PodBrowserTab };
+    try { opened = this.openTab({ url, activate: !background }); } catch { return undefined; /* unsupported URL */ }
+    if (!background) this.revealBrowserTab(opened.tab.tabId);
+    return opened.tab;
+  }
+
+  /** Switch the shell to the Browser section on `tabId`; a real page (not `about:blank`) gets keyboard focus when shown. */
+  private revealBrowserTab(tabId: number): void {
+    if (this.disposed || this.win.isDestroyed()) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    this.linkTabFocus = tab.info.url && tab.info.url !== "about:blank" ? { tabId, until: Date.now() + LINK_TAB_FOCUS_MS } : undefined;
+    // Send the tab list first so the shell already knows the tab when it switches to it.
+    this.win.webContents.send(EVENTS.tabsChanged, this.list());
+    this.win.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId });
   }
 
   private emitAppRoute(appId: string, tabId?: number): void {
@@ -1464,7 +1655,7 @@ export class BrowserManager {
     if (kind === "tab") {
       const background = details.disposition === "background-tab";
       if (!this.routeUrl(details.url, { sourceTab, background, allowSameAppNewTab: true })) {
-        try { this.openTab({ url: details.url, activate: !background }); } catch { /* unsupported URL */ }
+        this.openLinkTab(details.url, background);
       }
     } else if (/^mailto:/i.test(details.url)) {
       void shell.openExternal(details.url);
@@ -1553,7 +1744,7 @@ export class BrowserManager {
           label: "Open Link in New Tab",
           click: () => {
             if (!this.routeUrl(params.linkURL || link, { sourceTab: tab, background: true, allowSameAppNewTab: true })) {
-              try { this.openTab({ url: link, activate: false }); } catch { /* ignore */ }
+              this.openLinkTab(link, true);
             }
           },
         },
@@ -1565,7 +1756,7 @@ export class BrowserManager {
     if (params.mediaType === "image" && params.srcURL) {
       const imgUrl = normalizeTabUrl(params.srcURL);
       items.push(
-        ...(imgUrl ? [{ label: "Open Image in New Tab", click: () => { try { this.openTab({ url: imgUrl, activate: false }); } catch { /* ignore */ } } }] : []),
+        ...(imgUrl ? [{ label: "Open Image in New Tab", click: () => { this.openLinkTab(imgUrl, true); } }] : []),
         { label: "Save Image As…", click: () => contents.downloadURL(params.srcURL) },
         { label: "Copy Image", click: () => contents.copyImageAt(params.x, params.y) },
         ...(imgUrl ? [{ label: "Copy Image Address", click: () => clipboard.writeText(imgUrl) }] : []),
@@ -1582,13 +1773,7 @@ export class BrowserManager {
         { role: "copy" },
         {
           label: `Search ${searchEngineOf(prefs).label} for “${preview}”`,
-          click: () => {
-            const url = buildSearchUrl(selected, prefs);
-            const opened = this.openTab({ url, activate: true });
-            if (!this.disposed && !this.win.isDestroyed()) {
-              this.win.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId: opened.tab.tabId });
-            }
-          },
+          click: () => { this.openLinkTab(buildSearchUrl(selected, prefs), false); },
         },
       );
     }

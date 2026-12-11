@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   ChevronDown, ChevronUp, Clock, Download, ExternalLink, FolderOpen, Globe, Pause, Play, Plus, Puzzle, Search, Settings2, Shield, ShieldCheck, ShieldOff, Star, Trash2, X,
 } from "lucide-react";
 import type { PodBrowserTab } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { urlHost } from "../lib/browser";
+import { findOverlayBounds } from "../lib/browser-overlays";
 import { formatBytes, type BrowserBookmark, type BrowserExtensionInfo, type BrowserHistoryEntry } from "../lib/browser-features";
 import { age, modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
+import { useElementRect, useNativeOverlay, useNativeOverlaySupport } from "./NativeOverlay";
 import { cx, Toggle, useAction } from "./ui";
 
 function SmallFavicon({ url, size = 12 }: { url?: string; size?: number }) {
@@ -110,12 +112,15 @@ export function BookmarksBar({ onOpen }: { onOpen: (url: string, background?: bo
 }
 
 /**
- * In-flow Find in Page bar (⌘F / ⌘G / ⇧⌘G / Esc). Placed above `NativeBrowserViewport`
- * so Chromium's native view never paints over it. Works in both Browser and Web App modes.
+ * Chrome-style Find in Page card (⌘F / ⌘G / ⇧⌘G / Enter / Shift+Enter / Esc), floating at the top-right
+ * of the page viewport with zero layout shift. In Helm Desktop it renders into a focusable overlay
+ * `WebContentsView` stacked above the tab (a shell DOM node there would be painted over); otherwise
+ * it is an absolutely positioned card over the stage. Works in both Browser and Web App modes.
  */
-export function FindBar({ tabId }: { tabId?: number }) {
-  const { open, result, native, setOpen } = useHelmStore(useShallow((state) => ({
+export function FindBar({ tabId, stageRef }: { tabId?: number; stageRef: RefObject<HTMLElement | null> }) {
+  const { open, seq, result, native, setOpen } = useHelmStore(useShallow((state) => ({
     open: state.browserFindOpen,
+    seq: state.browserFindSeq,
     result: state.browserFindResult,
     native: state.nativeBrowser,
     setOpen: state.setBrowserFindOpen,
@@ -123,9 +128,24 @@ export function FindBar({ tabId }: { tabId?: number }) {
   const [query, setQuery] = useState("");
   const [matchCase, setMatchCase] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const overlay = useNativeOverlaySupport();
+  const shown = open && tabId !== undefined;
+  const stage = useElementRect(stageRef, shown && overlay);
+
+  const runFind = (text: string, opts: { forward?: boolean; findNext?: boolean; matchCase?: boolean } = {}) => {
+    if (tabId === undefined || !native?.findInPage) return;
+    void native.findInPage({ tabId, text, forward: opts.forward ?? true, findNext: opts.findNext ?? false, matchCase: opts.matchCase ?? matchCase });
+  };
+  const close = () => {
+    if (tabId !== undefined) void native?.stopFindInPage?.(tabId);
+    setOpen(false);
+  };
+  const changeQuery = (next: string) => { setQuery(next); runFind(next, { findNext: false }); };
+  const toggleCase = () => { const next = !matchCase; setMatchCase(next); if (query) runFind(query, { findNext: false, matchCase: next }); };
 
   useEffect(() => {
     if (open) {
+      if (overlay) return; // The overlay focuses its own input on every new `seq`.
       requestAnimationFrame(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -133,19 +153,7 @@ export function FindBar({ tabId }: { tabId?: number }) {
     } else if (tabId !== undefined) {
       void native?.stopFindInPage?.(tabId);
     }
-  }, [open, tabId, native]);
-
-  const runFind = (text: string, opts: { forward?: boolean; findNext?: boolean; matchCase?: boolean } = {}) => {
-    if (tabId === undefined || !native?.findInPage) return;
-    void native.findInPage({ tabId, text, forward: opts.forward ?? true, findNext: opts.findNext ?? false, matchCase: opts.matchCase ?? matchCase });
-  };
-
-  const close = () => {
-    if (tabId !== undefined) void native?.stopFindInPage?.(tabId);
-    setOpen(false);
-  };
-
-  if (!open || tabId === undefined) return null;
+  }, [open, seq, tabId, native, overlay]);
 
   const activeResult = result?.tabId === tabId ? result : undefined;
   const countText = activeResult
@@ -153,31 +161,40 @@ export function FindBar({ tabId }: { tabId?: number }) {
       ? `${activeResult.activeMatchOrdinal} / ${activeResult.matches}`
       : query ? "No matches" : ""
     : "";
+  const noMatches = activeResult?.matches === 0 && !!query;
+
+  useNativeOverlay("find", shown && stage ? {
+    bounds: findOverlayBounds(stage),
+    focusToken: seq,
+    state: { kind: "find", query, matchCase, count: countText, noMatches, mod: modKey },
+  } : undefined, (action) => {
+    if (action.type === "query") changeQuery(action.value);
+    else if (action.type === "next" || action.type === "prev") { if (query) runFind(query, { forward: action.type === "next", findNext: true }); }
+    else if (action.type === "match-case") toggleCase();
+    else if (action.type === "close") close();
+  });
+
+  if (!shown || overlay) return null;
 
   return <div role="search" aria-label="Find in page" data-find-bar
-    className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 text-xs">
+    className="absolute top-2.5 right-3 z-20 flex h-[42px] w-[392px] max-w-[calc(100%-24px)] items-center gap-1.5 rounded-[10px] border border-line-2 bg-raised pr-1.5 pl-2.5 text-xs shadow-pop animate-pop-in">
     <Search size={13} className="shrink-0 text-fg-3" />
     <input ref={inputRef} aria-label="Find in page" value={query} placeholder="Find in page…"
-      onChange={(event) => {
-        const next = event.target.value;
-        setQuery(next);
-        runFind(next, { findNext: false });
-      }}
+      onChange={(event) => changeQuery(event.target.value)}
       onKeyDown={(event) => {
         if (event.key === "Escape") { event.preventDefault(); close(); }
         else if (event.key === "Enter") { event.preventDefault(); runFind(query, { forward: !event.shiftKey, findNext: true }); }
       }}
-      className="field h-7 w-64 text-xs" />
-    {countText && <span className={cx("tnum text-2xs", activeResult?.matches === 0 ? "text-bad" : "text-fg-3")}>{countText}</span>}
-    <button type="button" aria-pressed={matchCase} title="Match case"
-      onClick={() => { const next = !matchCase; setMatchCase(next); if (query) runFind(query, { findNext: false, matchCase: next }); }}
-      className={cx("icon-btn h-7 px-1.5 font-mono text-2xs", matchCase && "bg-active text-fg")}>Aa</button>
-    <button type="button" className="icon-btn size-7" title={`Previous match (⇧${modKey}G)`} aria-label="Previous match" disabled={!query}
+      className="field h-[26px] min-w-0 flex-1 text-xs" />
+    {countText && <span className={cx("tnum shrink-0 text-2xs", noMatches ? "text-bad" : "text-fg-3")}>{countText}</span>}
+    <button type="button" aria-pressed={matchCase} title="Match case" onClick={toggleCase}
+      className={cx("icon-btn h-[26px] shrink-0 px-1.5 font-mono text-2xs", matchCase && "bg-active text-fg")}>Aa</button>
+    <span aria-hidden className="h-4 w-px shrink-0 bg-line-2" />
+    <button type="button" className="icon-btn size-[26px] shrink-0" title={`Previous match (⇧${modKey}G)`} aria-label="Previous match" disabled={!query}
       onClick={() => runFind(query, { forward: false, findNext: true })}><ChevronUp size={14} /></button>
-    <button type="button" className="icon-btn size-7" title={`Next match (${modKey}G)`} aria-label="Next match" disabled={!query}
+    <button type="button" className="icon-btn size-[26px] shrink-0" title={`Next match (${modKey}G)`} aria-label="Next match" disabled={!query}
       onClick={() => runFind(query, { forward: true, findNext: true })}><ChevronDown size={14} /></button>
-    <span className="flex-1" />
-    <button type="button" className="icon-btn size-7" title="Close find (Esc)" aria-label="Close find" onClick={close}><X size={13} /></button>
+    <button type="button" className="icon-btn size-[26px] shrink-0" title="Close find (Esc)" aria-label="Close find" onClick={close}><X size={13} /></button>
   </div>;
 }
 

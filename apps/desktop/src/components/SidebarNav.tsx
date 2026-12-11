@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AppWindow, Bell, BellOff, Blocks, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Plus, RotateCcw, RotateCw, Star, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -20,9 +20,45 @@ function SectionHeader({ title, addLabel, onAdd }: { title: string; addLabel: st
   </div>;
 }
 
+/** Where a sidebar context menu anchors: the right-clicked row's rect (viewport coordinates). */
+interface MenuAnchor { top: number; bottom: number; left: number; width: number }
+
 type AppContextMenuState =
-  | { kind: "app"; app: WebApp; mainTab?: PodBrowserTab }
-  | { kind: "tab"; app: WebApp; tab: PodBrowserTab };
+  | { kind: "app"; app: WebApp; mainTab?: PodBrowserTab; anchor: MenuAnchor }
+  | { kind: "tab"; app: WebApp; tab: PodBrowserTab; anchor: MenuAnchor };
+
+const anchorOf = (element: Element): MenuAnchor => {
+  const rect = element.getBoundingClientRect();
+  return { top: rect.top, bottom: rect.bottom, left: rect.left, width: rect.width };
+};
+
+/**
+ * Floating sidebar context menu: `position: fixed` under the right-clicked row (flipped above it near
+ * the window bottom), exactly as wide as the row so it stays inside the sidebar column — it never
+ * pushes the rows below it down and can never slide under a native browser tab view.
+ */
+const SidebarMenu = forwardRef<HTMLDivElement, { anchor: MenuAnchor; label: string; children: ReactNode }>(
+  function SidebarMenu({ anchor, label, children }, forwarded) {
+    const local = useRef<HTMLDivElement | null>(null);
+    const [top, setTop] = useState(anchor.bottom + 4);
+    useLayoutEffect(() => {
+      const height = local.current?.getBoundingClientRect().height ?? 0;
+      const below = anchor.bottom + 4;
+      const fits = typeof window === "undefined" || below + height <= window.innerHeight - 8;
+      setTop(fits ? below : Math.max(8, anchor.top - height - 4));
+    }, [anchor.top, anchor.bottom]);
+    return <div role="menu" aria-label={label} data-sidebar-menu
+      ref={(node) => {
+        local.current = node;
+        if (typeof forwarded === "function") forwarded(node);
+        else if (forwarded) forwarded.current = node;
+      }}
+      style={{ top, left: anchor.left, width: anchor.width }}
+      className="fixed z-50 flex flex-col gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-fade-in">
+      {children}
+    </div>;
+  },
+);
 
 function SubTabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading"> }) {
   if (tab.loading) return <Spinner size={11} className="shrink-0" />;
@@ -30,6 +66,18 @@ function SubTabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loadi
     return <img src={tab.favIconUrl} alt="" width={12} height={12} draggable={false} className="shrink-0 rounded-[3px]" />;
   }
   return <Globe size={12} strokeWidth={1.75} className="shrink-0 text-fg-3" />;
+}
+
+/** Open regular Browser tabs (Web App tabs live under their own sidebar entries). */
+export const browserTabCountOf = (tabs: readonly Pick<PodBrowserTab, "appId">[]): number =>
+  tabs.filter((tab) => !tab.appId).length;
+
+/** Muted open-tab count beside the Browser entry (informational, not an unread alert). */
+export function BrowserTabCount({ count }: { count: number }) {
+  if (count <= 0) return null;
+  const label = `${count} open browser ${count === 1 ? "tab" : "tabs"}`;
+  return <span data-browser-tab-count aria-label={label} title={label}
+    className="tnum shrink-0 text-2xs text-fg-3 tabular-nums">{count}</span>;
 }
 
 const SECTION_META = {
@@ -46,13 +94,14 @@ const SECTION_META = {
  */
 export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaiting: boolean }) {
   const {
-    section, webApps, browserTabs, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
+    section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
     popOutWebApp, dockWebApp, upsertWebApp, openWebAppModal, setSidebarOrder, notify,
   } = useHelmStore(useShallow((state) => ({
     section: state.section,
     webApps: state.webApps,
     browserTabs: state.browserTabs,
+    browserTabCount: browserTabCountOf(state.browserTabs),
     activeAppId: state.section === "app" ? state.activeAppId : undefined,
     activeAppTabs: state.activeAppTabs,
     appUnread: state.appUnread,
@@ -86,11 +135,19 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.stopPropagation(); setMenu(undefined); }
     };
+    // A fixed menu would drift away from its row: close it when the sidebar scrolls or the window resizes.
+    const onMove = (event: Event) => {
+      if (!(event.target instanceof Node) || !menuRef.current?.contains(event.target)) setMenu(undefined);
+    };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
+    document.addEventListener("scroll", onMove, true);
+    window.addEventListener("resize", onMove);
     return () => {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
+      document.removeEventListener("scroll", onMove, true);
+      window.removeEventListener("resize", onMove);
     };
   }, [menu]);
 
@@ -128,6 +185,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             className={cx(row, "font-medium", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
             <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
             <span className="flex-1 text-left">{meta.label}</span>
+            {entry.sectionId === "browser" && <BrowserTabCount count={browserTabCount} />}
             {entry.sectionId === "inbox" && count > 0 && <span className="tnum rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
             {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
           </button>
@@ -166,7 +224,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         onDragEnd={() => { setDraggingKey(undefined); setDragOverKey(undefined); }}
         className={cx("flex flex-col rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
         <div
-          onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "app", app, mainTab }); }}
+          onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "app", app, mainTab, anchor: anchorOf(event.currentTarget) }); }}
           className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
@@ -192,8 +250,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           </div>
         </div>
 
-        {menu?.kind === "app" && menu.app.id === app.id && <div ref={menuRef} role="menu" aria-label={`${app.name} options`}
-          className="z-30 mt-1 mb-1 flex flex-col gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-fade-in">
+        {menu?.kind === "app" && menu.app.id === app.id && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${app.name} options`}>
           <button type="button" role="menuitem" disabled={!mainTab || !away}
             onClick={() => { setMenu(undefined); if (mainTab) void revertWebAppTab(app.id, mainTab.tabId).catch(fail); }}
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40">
@@ -225,7 +282,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
             <Pencil size={12} /> Edit {app.name}
           </button>
-        </div>}
+        </SidebarMenu>}
 
         {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
           className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
@@ -234,7 +291,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             const subLabel = subTab.title || urlHost(subTab.url) || app.name;
             return <div key={subTab.tabId} data-app-subtab={subTab.tabId} className="flex flex-col">
               <div
-                onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "tab", app, tab: subTab }); }}
+                onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "tab", app, tab: subTab, anchor: anchorOf(event.currentTarget) }); }}
                 onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
                 onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); void closeBrowserTab(subTab.tabId).catch(fail); } }}
                 className={cx("group/sub relative flex items-center rounded-md", subActive ? "bg-active" : "hover:bg-hover")}>
@@ -253,8 +310,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                   <X size={10} />
                 </button>
               </div>
-              {menu?.kind === "tab" && menu.tab.tabId === subTab.tabId && <div ref={menuRef} role="menu" aria-label={`${subLabel} options`}
-                className="z-30 mt-1 mb-1 flex flex-col gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-fade-in">
+              {menu?.kind === "tab" && menu.tab.tabId === subTab.tabId && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${subLabel} options`}>
                 <button type="button" role="menuitem"
                   onClick={() => { setMenu(undefined); void navigateBrowserTab({ tabId: subTab.tabId, action: "reload" }).catch(fail); }}
                   className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
@@ -270,7 +326,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                   className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
                   <X size={12} /> Close tab
                 </button>
-              </div>}
+              </SidebarMenu>}
             </div>;
           })}
         </div>}

@@ -100,12 +100,14 @@ describe("browser shortcuts and tab helpers", () => {
 });
 
 describe("browser chrome polish", () => {
-  test("native tabs show the takeover banner above the viewport, not over it", () => {
+  test("native tabs show the takeover status as a floating pill over the viewport (never in-flow above it)", () => {
     renderState({ mode: "live", section: "browser", nativeBrowser: fakeNative, browserTabs: [tab({ tabId: 1, paused: true })] });
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).toContain("Human takeover active — agent actions are paused on this tab.");
     expect(html).toContain("Resume agent");
-    expect(html.indexOf('data-tab-status="paused"')).toBeLessThan(html.indexOf('data-native-tab="1"'));
+    // Without a native overlay API (this fake), the pill is an absolute DOM overlay after the viewport placeholder.
+    expect(html.indexOf('data-tab-status="paused"')).toBeGreaterThan(html.indexOf('data-native-tab="1"'));
+    expect(html).toMatch(/data-tab-status="paused" class="absolute top-2 left-1\/2 /);
     expect(html).toContain('aria-label="Open in external browser"');
   });
 
@@ -113,7 +115,7 @@ describe("browser chrome polish", () => {
     renderState({ mode: "live", section: "browser", nativeBrowser: fakeNative, browserTabs: [tab({ tabId: 1, agentActive: true, loading: true })] });
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).toContain("Agent is acting on this tab…");
-    expect(html.indexOf('data-tab-status="agent"')).toBeLessThan(html.indexOf('data-native-tab="1"'));
+    expect(html).toMatch(/data-tab-status="agent" class="absolute /);
     expect(html).toContain("data-loading-strip");
     expect(renderToStaticMarkup(<LoadingStrip loading={false} />)).toBe("");
   });
