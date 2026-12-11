@@ -131,10 +131,16 @@ describe("renderer Sentry options", () => {
 });
 
 describe("main bundle build", () => {
-  test("bakes HELM_SENTRY_DSN and strips Bun's debug id so sentry-cli can inject one", async () => {
+  test("bakes HELM_SENTRY_DSN / HELM_BACKEND_SENTRY_DSN and strips Bun's debug id so sentry-cli can inject one", async () => {
     const { mainBuildDefines, stripBunDebugId } = await import("../../scripts/build-electron-main");
-    expect(mainBuildDefines({})).toEqual({ __HELM_SENTRY_DSN__: '""' });
-    expect(mainBuildDefines({ HELM_SENTRY_DSN: " https://k@o1.ingest.sentry.io/2 " })).toEqual({ __HELM_SENTRY_DSN__: '"https://k@o1.ingest.sentry.io/2"' });
+    expect(mainBuildDefines({})).toEqual({ __HELM_SENTRY_DSN__: '""', __HELM_BACKEND_SENTRY_DSN__: '""' });
+    expect(mainBuildDefines({
+      HELM_SENTRY_DSN: " https://k@o1.ingest.sentry.io/2 ",
+      HELM_BACKEND_SENTRY_DSN: " https://b@o1.ingest.sentry.io/3 ",
+    })).toEqual({
+      __HELM_SENTRY_DSN__: '"https://k@o1.ingest.sentry.io/2"',
+      __HELM_BACKEND_SENTRY_DSN__: '"https://b@o1.ingest.sentry.io/3"',
+    });
     expect(stripBunDebugId("code();\n\n//# debugId=6E0A7EC6B68C26FE64756E2164756E21\n")).toBe("code();\n\n");
     expect(stripBunDebugId("code();\n")).toBe("code();\n");
   });
