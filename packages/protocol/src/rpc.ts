@@ -116,6 +116,16 @@ export const RunDispatchInput = z.object({
   targetPodId: PodId.optional(),
 });
 
+export const McpServerOAuthConfig = z.object({
+  enabled: z.boolean().default(true),
+  /** Scopes to request (default: the server's advertised `scopes_supported`). */
+  scopes: z.array(z.string().trim().min(1)).default([]),
+  /** Pre-registered client id; omitted → RFC 7591 dynamic client registration. */
+  clientId: z.string().trim().min(1).optional(),
+  clientName: z.string().trim().min(1).default("Helm"),
+});
+export type McpServerOAuthConfig = z.infer<typeof McpServerOAuthConfig>;
+
 export const McpServerConfig = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
   name: z.string().default(""),
@@ -128,10 +138,34 @@ export const McpServerConfig = z.object({
   headers: z.record(z.string(), z.string()).default({}),
   enabled: z.boolean().default(true),
   registeredBy: z.string().default("owner"),
+  /**
+   * Per-user OAuth 2.1 sign-in for HTTP servers (RFC 9728 discovery, RFC 8414 metadata, RFC 7591
+   * dynamic client registration, PKCE S256). Tokens live in `<dataDir>/mcp-oauth-tokens.json`
+   * (0600), never in this config.
+   */
+  oauth: McpServerOAuthConfig.optional(),
 }).refine((config) => config.transport === "stdio" ? !!config.command : !!config.url, {
   message: "stdio servers need command; http servers need url",
 });
 export type McpServerConfig = z.infer<typeof McpServerConfig>;
+
+/** Where an MCP server's OAuth sign-in stands (`disconnected` = no tokens yet). */
+export const McpOAuthStateSchema = z.enum(["disconnected", "pending", "authorized", "expired", "error"]);
+export type McpOAuthState = z.infer<typeof McpOAuthStateSchema>;
+
+/** OAuth status for one MCP server. Never carries access / refresh tokens or client secrets. */
+export const McpOAuthStatusSchema = z.object({
+  serverId: z.string(),
+  enabled: z.boolean(),
+  state: McpOAuthStateSchema,
+  scopes: z.array(z.string()),
+  expiresAt: z.string().nullable(),
+  hasRefreshToken: z.boolean(),
+  /** Issuer of the authorization server that granted the tokens (or is being signed in to). */
+  authorizationServer: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+export type McpOAuthStatus = z.infer<typeof McpOAuthStatusSchema>;
 
 const ImportCount = z.object({ imported: z.number().int(), skipped: z.number().int() });
 const ImportReport = z.object({
@@ -288,6 +322,20 @@ export const DaemonSystemMethods = {
   "mcp.servers.list": method(Empty, z.object({ servers: z.array(McpServerConfig) }), "Registered MCP servers."),
   "mcp.servers.register": method(McpServerConfig, z.object({ server: McpServerConfig }), "Register a stdio or HTTP MCP server."),
   "mcp.servers.remove": method(z.object({ id: z.string().min(1) }), z.object({ ok: z.boolean() }), "Remove an MCP server."),
+  "mcp.oauth.start": method(
+    z.object({ serverId: z.string().min(1), scopes: z.array(z.string().trim().min(1)).optional() }),
+    z.object({ authorizeUrl: z.url(), state: z.string(), redirectUri: z.string(), expiresAt: z.string() }),
+    "Start OAuth 2.1 sign-in for an HTTP MCP server: discovers its authorization server, registers a client if needed, and returns the URL to open in a browser.",
+  ),
+  "mcp.oauth.status": method(
+    z.object({ serverId: z.string().min(1).optional() }).default({}),
+    z.object({ statuses: z.array(McpOAuthStatusSchema) }),
+    "OAuth sign-in status for MCP servers (never returns tokens).",
+  ),
+  "mcp.oauth.refresh": method(z.object({ serverId: z.string().min(1) }), z.object({ status: McpOAuthStatusSchema }),
+    "Refresh an MCP server's OAuth access token now."),
+  "mcp.oauth.disconnect": method(z.object({ serverId: z.string().min(1) }), Ok,
+    "Sign out of an MCP server: revoke (best effort) and delete its OAuth tokens and registered client."),
   "secrets.list": method(Empty, z.object({ names: z.array(z.string()) }), "Names of local secrets (never values)."),
   "secrets.set": method(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), z.object({ ref: z.string() }),
     "Store a local secret (referenced as secret:<name>)."),

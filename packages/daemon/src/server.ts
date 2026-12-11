@@ -78,6 +78,7 @@ import { handleRpc } from "./rpc/daemon-rpc";
 import { SecretStore } from "./secrets";
 import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
+import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
@@ -187,6 +188,8 @@ export class HelmDaemon {
   readonly secretRequests: SecretRequestManager;
   readonly autoCorrector: AutoCorrector;
   readonly mcpClients: McpClientManager;
+  /** OAuth 2.1 sign-in + token store for remote MCP servers. */
+  readonly mcpOAuth: McpOAuthManager;
   readonly cli: CliRunner;
   readonly mcpServer: McpServer;
   /** Git-backed Deterministic Macros workspace (`<dataDir>/workspace`). */
@@ -234,7 +237,16 @@ export class HelmDaemon {
       secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
       getHubProxyOverride: (provider) => this.hubClient?.getLlmProxyOverride(provider),
     });
-    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch);
+    this.mcpOAuth = new McpOAuthManager({
+      // Ephemeral pods that still own a data dir (tests) keep tokens there too; it is 0600 either way.
+      file: persistent || !opts.core ? join(this.config.dataDir, "mcp-oauth-tokens.json") : undefined,
+      fetch: opts.fetch,
+      // Resolved per flow, so an ephemeral port (0) is the bound one. The browser redirects here.
+      redirectBaseUrl: () => httpUrl(localConnectHost(this.config.host), this.port),
+      now: () => this.core.clock().getTime(),
+      logger: this.logger,
+    });
+    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch, this.mcpOAuth);
     this.macroStore = new MacroStore({
       dataDir: this.config.dataDir,
       logger: this.logger,
@@ -799,6 +811,7 @@ export class HelmDaemon {
       core: this.core,
       webApps: this.webApps,
       mcp: this.mcpClients,
+      mcpOAuthState: (serverId) => this.mcpOAuth.status(serverId).state,
       secrets: this.secrets,
       dictation: this.dictation,
       hub: this.hubClient,
@@ -933,6 +946,7 @@ export class HelmDaemon {
     this.decisionGate.stop();
     this.extHub.shutdown();
     this.mcpClients.close();
+    this.mcpOAuth.close();
     await Promise.all([this.cdpBrowser.stop(), this.playwright.close()]);
     for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
@@ -1237,6 +1251,22 @@ export class HelmDaemon {
       } catch {
         return c.text("Thumbnail not found", 404);
       }
+    });
+
+    /* --------------------------- MCP OAuth callback ------------------------- */
+    // The user's browser lands here after signing in, without the owner bearer token: the
+    // one-time, 256-bit `state` from `mcp.oauth.start` is what authorizes the exchange.
+    app.get(MCP_OAUTH_CALLBACK_PATH, async (c) => {
+      const result = await this.mcpOAuth.handleCallback(new URL(c.req.url).searchParams);
+      if (result.ok) this.logger.info("MCP OAuth callback succeeded", { serverId: result.serverId });
+      else this.logger.warn("MCP OAuth callback failed", { serverId: result.serverId, error: result.error });
+      return c.body(oauthCallbackPage(result), result.ok ? 200 : 400, {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+      });
     });
 
     /* --------------------------------- RPC -------------------------------- */
@@ -1556,4 +1586,18 @@ function safeUrl(raw: string): string {
 export async function createHelmDaemon(opts: HelmDaemonOptions = {}): Promise<HelmDaemon> {
   const d = new HelmDaemon(opts);
   return d.start();
+}
+
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+
+/** Minimal static page shown in the browser after an MCP OAuth redirect (no scripts). */
+export function oauthCallbackPage(result: { ok: boolean; serverName?: string; error?: string }): string {
+  const name = escapeHtml(result.serverName ?? "the MCP server");
+  const title = result.ok ? `Signed in to ${name}` : "Sign-in failed";
+  const body = result.ok
+    ? `<p>Helm can now use ${name} on your behalf. You can close this tab and return to Helm.</p>`
+    : `<p>${name === "the MCP server" ? "" : `${name}: `}${escapeHtml(result.error ?? "Unknown error")}</p><p>Return to Helm and try signing in again.</p>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Helm</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#0f1115;color:#e6e8ee}main{max-width:440px;padding:32px;border:1px solid #2a2f3a;border-radius:12px;background:#161a22}h1{font-size:18px;margin:0 0 8px;color:${result.ok ? "#4ade80" : "#f87171"}}p{margin:8px 0;color:#b6bcc8}</style></head>
+<body><main><h1>${title}</h1>${body}</main></body></html>`;
 }

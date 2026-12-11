@@ -9,7 +9,10 @@ import {
 import { ConfirmActionModal, MacroUiRenderer, TelemetryStrip } from "../components/MacroUiRenderer";
 import { buildSandboxDocument, createSandboxBridge, MacroSandboxFrame, SANDBOX_CSP } from "../components/MacroSandboxFrame";
 import { IssueFiledNotice, IssueReportModal } from "../components/IssueReportModal";
-import { hubMacrosApi, type CallSystemFn, type HubMacrosApi } from "../lib/helm-client";
+import { hubMacrosApi, mcpOAuthApi, type CallSystemFn, type HubMacrosApi } from "../lib/helm-client";
+import { mcpOAuthBadge, McpOAuthControls, parseScopes, pollMcpOAuth, showsMcpOAuth, signInMcpOAuth } from "../components/McpOAuth";
+import { IntegrationsSettings, RegisterMcpDialog } from "../views/SystemIntegrations";
+import { McpServerConfig, type McpOAuthStatus } from "@helm/protocol";
 import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
 import {
   attachmentCandidates, buildIssueInput, dispatchUiAction, filterMacros, lintMacroCode, MACRO_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
@@ -552,3 +555,141 @@ describe("MacrosView", () => {
     expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:inbox", "section:macros"]);
   });
 });
+
+const oauthStatus = (patch: Partial<McpOAuthStatus> = {}): McpOAuthStatus => ({
+  serverId: "backend", enabled: true, state: "authorized", scopes: ["mcp:read", "mcp:write"], expiresAt: "2026-12-11T12:00:00.000Z",
+  hasRefreshToken: true, authorizationServer: "https://app.example.com", lastError: null, ...patch,
+});
+
+describe("MCP OAuth 2.1 sign-in UI", () => {
+  test("API helpers call mcp.oauth.start / status / refresh / disconnect (also exposed on hubMacrosApi)", async () => {
+    const { calls, callSystem } = fakeCallSystem((method) => method === "mcp.oauth.status" ? { statuses: [] } : {});
+    const api = mcpOAuthApi(callSystem);
+    await api.mcpOAuthStart("backend", ["mcp:read"]);
+    await api.mcpOAuthStart("backend");
+    await api.mcpOAuthStatus();
+    await api.mcpOAuthStatus("backend");
+    await api.mcpOAuthRefresh("backend");
+    await hubMacrosApi(callSystem).mcpOAuthDisconnect("backend");
+    expect(calls).toEqual([
+      { method: "mcp.oauth.start", input: { serverId: "backend", scopes: ["mcp:read"] } },
+      { method: "mcp.oauth.start", input: { serverId: "backend" } },
+      { method: "mcp.oauth.status", input: {} },
+      { method: "mcp.oauth.status", input: { serverId: "backend" } },
+      { method: "mcp.oauth.refresh", input: { serverId: "backend" } },
+      { method: "mcp.oauth.disconnect", input: { serverId: "backend" } },
+    ]);
+  });
+
+  test("badges, scope parsing, and which servers get OAuth controls", () => {
+    expect(mcpOAuthBadge(oauthStatus())).toEqual({ label: "Authorized", tone: "ok" });
+    expect(mcpOAuthBadge(undefined)).toEqual({ label: "Sign in required", tone: "warn" });
+    expect(mcpOAuthBadge({ state: "disconnected" }).label).toBe("Sign in required");
+    expect(mcpOAuthBadge({ state: "expired" }).label).toBe("Expired");
+    expect(mcpOAuthBadge({ state: "pending" }).label).toBe("Pending");
+    expect(mcpOAuthBadge({ state: "error" })).toEqual({ label: "Error", tone: "bad" });
+    expect(parseScopes(" mcp:read,mcp:write  mcp:read ")).toEqual(["mcp:read", "mcp:write"]);
+    expect(parseScopes("")).toEqual([]);
+    const http = McpServerConfig.parse({ id: "a", transport: "http", url: "https://a.example.com/mcp" });
+    expect(showsMcpOAuth(http)).toBe(false);
+    expect(showsMcpOAuth({ ...http, oauth: { enabled: true, scopes: [], clientName: "Helm" } })).toBe(true);
+    expect(showsMcpOAuth(http, oauthStatus())).toBe(true);
+    expect(showsMcpOAuth({ ...http, oauth: { enabled: false, scopes: [], clientName: "Helm" } }, oauthStatus())).toBe(false);
+    expect(showsMcpOAuth(McpServerConfig.parse({ id: "s", transport: "stdio", command: "x" }))).toBe(false);
+  });
+
+  test("sign-in opens the authorize URL, then polls until authorized; polling stops on error, abort, or timeout", async () => {
+    const states: McpOAuthStatus["state"][] = ["pending", "pending", "authorized"];
+    const opened: string[] = [];
+    const seen: string[] = [];
+    const api = {
+      mcpOAuthStart: async () => ({ authorizeUrl: "https://app.example.com/oauth/authorize?state=s", state: "s", redirectUri: "http://127.0.0.1:4242/api/mcp/oauth/callback", expiresAt: "x" }),
+      mcpOAuthStatus: async () => ({ statuses: [oauthStatus({ state: states.shift() ?? "authorized" })] }),
+    } as unknown as Parameters<typeof signInMcpOAuth>[0]["api"];
+    const final = await signInMcpOAuth({ api, serverId: "backend", open: async (url) => { opened.push(url); }, wait: async () => {}, onStatus: (s) => seen.push(s.state) });
+    expect(opened).toEqual(["https://app.example.com/oauth/authorize?state=s"]);
+    expect(seen).toEqual(["pending", "pending", "authorized"]);
+    expect(final?.state).toBe("authorized");
+
+    let polls = 0;
+    const errorApi = { mcpOAuthStatus: async () => { polls++; return { statuses: [oauthStatus({ state: "error", lastError: "access_denied" })] }; } };
+    expect((await pollMcpOAuth({ api: errorApi as never, serverId: "backend", wait: async () => {} }))?.lastError).toBe("access_denied");
+    expect(polls).toBe(1);
+
+    let clock = 0;
+    const pendingApi = { mcpOAuthStatus: async () => ({ statuses: [oauthStatus({ state: "pending" })] }) };
+    const timedOut = await pollMcpOAuth({ api: pendingApi as never, serverId: "backend", intervalMs: 1500, timeoutMs: 120_000, now: () => clock, wait: async (ms) => { clock += ms; } });
+    expect(timedOut?.state).toBe("pending");
+    expect(clock).toBe(120_000);
+
+    const controller = new AbortController();
+    controller.abort();
+    expect(await pollMcpOAuth({ api: pendingApi as never, serverId: "backend", signal: controller.signal })).toBeUndefined();
+  });
+
+  test("status pill, scopes, and Sign in / Refresh / Disconnect controls", () => {
+    const props = { serverId: "backend", serverName: "Backend", onSignIn: noop, onRefresh: async () => {}, onDisconnect: async () => {} };
+    const authorized = renderToStaticMarkup(<McpOAuthControls {...props} status={oauthStatus()} />);
+    expect(authorized).toContain("Authorized");
+    expect(authorized).toContain("mcp:read mcp:write");
+    expect(authorized).toContain('aria-label="Refresh OAuth token for Backend"');
+    expect(authorized).toContain("Disconnect");
+    expect(authorized).not.toContain("Sign in to Backend");
+
+    const none = renderToStaticMarkup(<McpOAuthControls {...props} />);
+    expect(none).toContain("Sign in required");
+    expect(none).toContain('aria-label="Sign in to Backend"');
+    expect(none).toContain("> Sign in</button>");
+    expect(none).not.toContain("Disconnect");
+
+    const expired = renderToStaticMarkup(<McpOAuthControls {...props} status={oauthStatus({ state: "expired", lastError: "Refresh failed (invalid_grant)" })} />);
+    expect(expired).toContain("Expired");
+    expect(expired).toContain("Re-sign in");
+    expect(expired).toContain("invalid_grant");
+    expect(renderToStaticMarkup(<McpOAuthControls {...props} status={oauthStatus({ state: "error" })} />)).toContain("Error");
+    expect(renderToStaticMarkup(<McpOAuthControls {...props} status={oauthStatus({ state: "pending" })} signingIn />)).toContain("Waiting for browser…");
+  });
+
+  test("MCP servers panel shows OAuth controls for OAuth servers and an OAuth toggle + scopes in the editor", () => {
+    const servers = [
+      McpServerConfig.parse({ id: "backend", name: "Backend", transport: "http", url: "https://app.example.com/mcp", oauth: { scopes: ["mcp:read", "mcp:write"] } }),
+      McpServerConfig.parse({ id: "plain", name: "Plain", transport: "http", url: "https://plain.example.com/mcp" }),
+    ];
+    Object.assign(serverState, { mcpServers: servers, callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
+    const html = renderToStaticMarkup(<IntegrationsSettings />);
+    expect(html).toContain('aria-label="Sign in to Backend"');
+    expect(html).toContain("Sign in required");
+    expect(html).not.toContain('aria-label="Sign in to Plain"');
+    expect(html).toContain('aria-label="Edit Backend"');
+
+    const editor = renderToStaticMarkup(<RegisterMcpDialog server={servers[0]} close={noop} onSaved={noop} />);
+    expect(editor).toContain("OAuth 2.1 (Sign in with browser)");
+    expect(inputTag(editor, "scopes")).toContain('value="mcp:read mcp:write"');
+    expect(editor).toContain("Save server");
+    const fresh = renderToStaticMarkup(<RegisterMcpDialog close={noop} onSaved={noop} />);
+    expect(fresh).toContain("OAuth 2.1 (Sign in with browser)");
+    expect(inputTag(fresh, "scopes")).toBe("");
+  });
+
+  test("Hub checklist offers an inline Sign in for OAuth MCP servers that are not signed in yet", () => {
+    const template = HubMasterTemplateSchema.parse({
+      ...masterTemplate,
+      mcpServers: [...masterTemplate.mcpServers, { id: "backend", name: "Backend", transport: "http", url: "https://app.example.com/mcp", oauth: { scopes: ["mcp:read"] } }],
+    });
+    const items = [
+      ...checklist,
+      { id: "mcp-oauth:backend", title: "Sign in to Backend", kind: "mcp", refId: "backend", done: false, detail: "Sign in with your browser (OAuth 2.1)" },
+      { id: "mcp-step", title: "Tracker MCP", kind: "mcp", refId: "tracker", done: false, detail: "Missing secret:tracker_token" },
+    ];
+    const { callSystem } = fakeCallSystem(() => ({}));
+    const html = renderToStaticMarkup(<HubTemplatePanel api={hubMacrosApi(callSystem)} initial={{ ...templateState, template, checklist: items }} />);
+    expect(html).toContain("Sign in to Backend");
+    expect(html).toContain('aria-label="Sign in to backend"');
+    expect(html).not.toContain('aria-label="Sign in to tracker"');
+    const done = renderToStaticMarkup(<HubTemplatePanel api={hubMacrosApi(callSystem)}
+      initial={{ ...templateState, template, checklist: items.map((i) => i.refId === "backend" ? { ...i, done: true, detail: "Signed in with OAuth" } : i) }} />);
+    expect(done).not.toContain('aria-label="Sign in to backend"');
+    expect(done).toContain("Signed in with OAuth");
+  });
+});
+

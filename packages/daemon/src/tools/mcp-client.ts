@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { SecretStore } from "../secrets";
 import { childEnv } from "../util/child-path";
 import { parseSse } from "../util/sse";
+import { McpOAuthError, type McpOAuthManager } from "./mcp-oauth";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 
@@ -82,27 +83,65 @@ async function withDeadline<T>(method: string, opts: RequestOptions, fn: (signal
   }
 }
 
+/** Dynamic `Authorization` for an HTTP MCP connection (OAuth). */
+export interface HttpConnectionAuth {
+  /** Current `Authorization` header value (e.g. `Bearer …`), or undefined to send none. */
+  getAuthHeader?: () => Promise<string | undefined>;
+  /**
+   * Called once when the server answers 401, with the header that was rejected. Returns a new
+   * header to retry with once, or undefined to give up.
+   */
+  onUnauthorized?: (rejected: string | undefined) => Promise<string | undefined>;
+  /** Appended to the 401 error, e.g. `OAuth sign-in required for 'linear'`. */
+  unauthorizedHint?: () => string | undefined;
+}
+
 class HttpConnection implements Connection {
   private sessionId?: string;
   private nextId = 1;
+  private lastAuth?: string;
 
   constructor(
     private readonly url: string,
     private readonly headers: Record<string, string>,
     private readonly fetchImpl: typeof fetch,
+    private readonly auth: HttpConnectionAuth = {},
   ) {}
 
-  private async post(message: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
-    const headers: Record<string, string> = {
+  /** Static headers plus the dynamic `Authorization` (which replaces a static one, without mutating it). */
+  private headersWith(auth: string | undefined, extra: Record<string, string> = {}): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    for (const [k, v] of Object.entries(this.headers)) if (!(auth && k.toLowerCase() === "authorization")) headers[k] = v;
+    if (auth) headers.authorization = auth;
+    if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
+    return headers;
+  }
+
+  private async post(message: Record<string, unknown>, signal?: AbortSignal, auth?: string): Promise<Response> {
+    const headers = this.headersWith(auth, {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       "mcp-protocol-version": MCP_PROTOCOL_VERSION,
-      ...this.headers,
-    };
-    if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
+    });
     const res = await this.fetchImpl(this.url, { method: "POST", headers, body: JSON.stringify(message), ...(signal ? { signal } : {}) });
     const sid = res.headers.get("mcp-session-id");
     if (sid) this.sessionId = sid;
+    return res;
+  }
+
+  /** POST with the current auth; on 401, ask `onUnauthorized` once for a new header and retry once. */
+  private async postAuthed(message: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+    let auth = await this.auth.getAuthHeader?.();
+    let res = await this.post(message, signal, auth);
+    if (res.status === 401 && this.auth.onUnauthorized) {
+      await res.body?.cancel().catch(() => undefined);
+      const next = await this.auth.onUnauthorized(auth);
+      if (next) {
+        auth = next;
+        res = await this.post(message, signal, auth);
+      }
+    }
+    this.lastAuth = auth;
     return res;
   }
 
@@ -112,7 +151,12 @@ class HttpConnection implements Connection {
 
   private async send(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown> {
     const id = this.nextId++;
-    const res = await this.post({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }, signal);
+    const res = await this.postAuthed({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }, signal);
+    if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined);
+      const hint = this.auth.unauthorizedHint?.();
+      throw new Error(`MCP HTTP 401${hint ? ` (${hint})` : ""} for ${method}`);
+    }
     if (!res.ok) throw new Error(`MCP HTTP ${res.status} for ${method}`);
     const type = res.headers.get("content-type") ?? "";
     let msg: JsonRpcResponse | undefined;
@@ -136,13 +180,13 @@ class HttpConnection implements Connection {
   }
 
   async notify(method: string, params?: unknown): Promise<void> {
-    await this.post({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
+    const res = await this.postAuthed({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
+    await res.body?.cancel().catch(() => undefined);
   }
 
   close(): void {
     if (!this.sessionId) return;
-    const headers: Record<string, string> = { ...this.headers, "mcp-session-id": this.sessionId };
-    void this.fetchImpl(this.url, { method: "DELETE", headers }).catch(() => undefined);
+    void this.fetchImpl(this.url, { method: "DELETE", headers: this.headersWith(this.lastAuth) }).catch(() => undefined);
   }
 }
 
@@ -265,7 +309,10 @@ export class McpClientManager {
     private readonly secrets: SecretStore,
     private readonly file?: string,
     private readonly fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+    /** Per-user OAuth 2.1 tokens for HTTP servers. */
+    readonly oauth?: McpOAuthManager,
   ) {
+    oauth?.attach({ get: (id) => this.get(id), list: () => this.list(), resetConnection: (id) => this.disconnect(id) });
     if (file && existsSync(file)) {
       try {
         for (const raw of JSON.parse(readFileSync(file, "utf8")) as unknown[]) {
@@ -299,7 +346,10 @@ export class McpClientManager {
         throw new Error(`${k} must be an env:VAR or secret:name reference (or embed one, e.g. "Bearer \${secret:name}")`);
       }
     }
+    const previous = this.servers.get(cfg.id);
     this.disconnect(cfg.id);
+    // Tokens were issued for the old URL; a different server (or OAuth switched off) signs out.
+    if (previous && (previous.url !== cfg.url || (previous.oauth?.enabled && cfg.oauth?.enabled === false))) this.forgetOAuth(cfg.id);
     this.servers.set(cfg.id, cfg.name ? cfg : { ...cfg, name: cfg.id });
     this.persist();
     return this.servers.get(cfg.id)!;
@@ -307,9 +357,38 @@ export class McpClientManager {
 
   remove(id: string): boolean {
     this.disconnect(id);
+    this.forgetOAuth(id);
     const ok = this.servers.delete(id);
     this.persist();
     return ok;
+  }
+
+  private forgetOAuth(id: string): void {
+    if (this.oauth?.hasTokens(id) || this.oauth?.statuses().some((s) => s.serverId === id)) void this.oauth.disconnect(id).catch(() => undefined);
+  }
+
+  /** Drop a cached connection + tool list so the next call reconnects (e.g. after new OAuth tokens). */
+  resetConnection(id: string): void {
+    this.disconnect(id);
+  }
+
+  private httpAuth(cfg: McpServerConfig): HttpConnectionAuth {
+    const oauth = this.oauth;
+    if (!oauth || cfg.transport !== "http" || cfg.oauth?.enabled === false) return {};
+    const bearer = (token: string | undefined) => (token ? `Bearer ${token}` : undefined);
+    const expiredIsNone = (e: unknown) => {
+      if (e instanceof McpOAuthError && e.code === "expired") return undefined;
+      throw e;
+    };
+    return {
+      getAuthHeader: () => oauth.getValidAccessToken(cfg.id).then(bearer, expiredIsNone),
+      onUnauthorized: (rejected) => {
+        const rejectedToken = rejected?.replace(/^Bearer\s+/i, "");
+        if (!rejectedToken && !oauth.hasTokens(cfg.id)) return Promise.resolve(undefined);
+        return oauth.getValidAccessToken(cfg.id, { forceRefresh: true, ...(rejectedToken ? { rejectedToken } : {}) }).then(bearer, expiredIsNone);
+      },
+      unauthorizedHint: () => (cfg.oauth?.enabled || oauth.statuses().some((s) => s.serverId === cfg.id) ? `OAuth sign-in required for '${cfg.id}'` : undefined),
+    };
   }
 
   private disconnect(id: string): void {
@@ -328,7 +407,7 @@ export class McpClientManager {
     const p = (async () => {
       const conn: Connection =
         cfg.transport === "http"
-          ? new HttpConnection(cfg.url as string, this.secrets.resolveRecord(cfg.headers), this.fetchImpl)
+          ? new HttpConnection(cfg.url as string, this.secrets.resolveRecord(cfg.headers), this.fetchImpl, this.httpAuth(cfg))
           : new StdioConnection(cfg, this.secrets.resolveRecord(cfg.env));
       await conn.request("initialize", {
         protocolVersion: MCP_PROTOCOL_VERSION,

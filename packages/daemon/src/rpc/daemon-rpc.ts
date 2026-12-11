@@ -14,6 +14,7 @@ import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { macroSummary } from "../agents/macro-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
+import { McpOAuthError } from "../tools/mcp-oauth";
 
 type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
 
@@ -25,6 +26,24 @@ interface DaemonMethod<I extends z.ZodType = z.ZodType> {
 
 const m = <I extends z.ZodType>(input: I, description: string, handler: DaemonMethod<I>["handler"]): DaemonMethod<I> => ({ input, description, handler });
 const Empty = z.object({}).default({});
+
+/** The registered MCP server `id`, or a `not_found` error. */
+const mcpServer = (d: HelmDaemon, id: string) => {
+  const cfg = d.mcpClients.get(id);
+  if (!cfg) throw new HelmError("not_found", `unknown MCP server ${id}`);
+  return cfg;
+};
+/** Map OAuth failures to RPC errors (discovery / token endpoint trouble is `unavailable`). */
+const oauthRpc = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof McpOAuthError) {
+      throw new HelmError(e.code === "discovery" || e.code === "registration" || e.code === "token" ? "unavailable" : "bad_request", e.message);
+    }
+    throw e;
+  }
+};
 const system = <I extends z.ZodType, O extends z.ZodType>(
   spec: { input: I; output: O; description: string },
   handler: (params: z.output<I>, daemon: HelmDaemon, ctx: DaemonRpcContext) => z.output<O> | Promise<z.output<O>>,
@@ -130,6 +149,19 @@ export const DaemonMethods = {
   "mcp.servers.list": system(DaemonSystemMethods["mcp.servers.list"], (_p, d) => ({ servers: d.mcpClients.list() })),
   "mcp.servers.register": system(DaemonSystemMethods["mcp.servers.register"], (p, d) => ({ server: d.mcpClients.register(p) })),
   "mcp.servers.remove": system(DaemonSystemMethods["mcp.servers.remove"], (p, d) => ({ ok: d.mcpClients.remove(p.id) })),
+  "mcp.oauth.start": system(DaemonSystemMethods["mcp.oauth.start"], (p, d) => oauthRpc(() => d.mcpOAuth.startAuth(mcpServer(d, p.serverId), p.scopes))),
+  "mcp.oauth.status": system(DaemonSystemMethods["mcp.oauth.status"], (p, d) => {
+    if (p.serverId) mcpServer(d, p.serverId);
+    return { statuses: d.mcpOAuth.statuses(p.serverId) };
+  }),
+  "mcp.oauth.refresh": system(DaemonSystemMethods["mcp.oauth.refresh"], (p, d) => oauthRpc(async () => {
+    mcpServer(d, p.serverId);
+    return { status: await d.mcpOAuth.refreshNow(p.serverId) };
+  })),
+  "mcp.oauth.disconnect": system(DaemonSystemMethods["mcp.oauth.disconnect"], (p, d) => oauthRpc(async () => {
+    await d.mcpOAuth.disconnect(p.serverId);
+    return { ok: true as const };
+  })),
   "mcp.tools.list": m(z.object({ server: z.string(), refresh: z.boolean().default(false) }), "Discover an MCP server's tools.", async (p, d) => ({
     tools: await d.mcpClients.discoverTools(p.server, { refresh: p.refresh }),
   })),

@@ -93,6 +93,19 @@ export type CallSystemFn = <M extends DaemonSystemMethod>(
 
 type Params<M extends DaemonSystemMethod> = DaemonSystemInput<M>;
 
+/** Typed helpers for per-user OAuth 2.1 sign-in to remote MCP servers (`mcp.oauth.*`). Tokens never cross RPC. */
+export function mcpOAuthApi(callSystem: CallSystemFn) {
+  return {
+    /** Start sign-in: returns the authorization URL to open in the system browser. */
+    mcpOAuthStart: (serverId: string, scopes?: string[], signal?: AbortSignal) =>
+      callSystem("mcp.oauth.start", { serverId, ...(scopes?.length ? { scopes } : {}) }, signal),
+    mcpOAuthStatus: (serverId?: string, signal?: AbortSignal) => callSystem("mcp.oauth.status", serverId ? { serverId } : {}, signal),
+    mcpOAuthRefresh: (serverId: string, signal?: AbortSignal) => callSystem("mcp.oauth.refresh", { serverId }, signal),
+    mcpOAuthDisconnect: (serverId: string, signal?: AbortSignal) => callSystem("mcp.oauth.disconnect", { serverId }, signal),
+  };
+}
+export type McpOAuthApi = ReturnType<typeof mcpOAuthApi>;
+
 /**
  * Typed helpers for Helm Hub, issue reports, and Deterministic Macros (`hub.*`, `issues.*`, `macros.*`).
  * Views build one from the store's `callSystem`; `HelmClient` exposes the same helpers directly.
@@ -110,6 +123,7 @@ export function hubMacrosApi(callSystem: CallSystemFn) {
       callSystem("hub.template.apply", dryRun === undefined ? {} : { dryRun }, signal),
     /** Store a secret value write-only in the pod's secret store; returns its `secret:` reference. */
     secretsSet: (name: string, value: string, signal?: AbortSignal) => callSystem("secrets.set", { name, value }, signal),
+    ...mcpOAuthApi(callSystem),
     issuesList: (params: Params<"issues.list"> = {}, signal?: AbortSignal) => callSystem("issues.list", params, signal),
     issuesCreate: (input: Params<"issues.create">, signal?: AbortSignal) => callSystem("issues.create", input, signal),
     issuesUpdateStatus: (id: string, status: Params<"issues.updateStatus">["status"], signal?: AbortSignal) =>
@@ -187,6 +201,10 @@ export class HelmClient implements HelmTransport {
   hubTemplateGet(...args: Parameters<HubMacrosApi["hubTemplateGet"]>) { return this.hubMacros.hubTemplateGet(...args); }
   hubTemplateApply(...args: Parameters<HubMacrosApi["hubTemplateApply"]>) { return this.hubMacros.hubTemplateApply(...args); }
   secretsSet(...args: Parameters<HubMacrosApi["secretsSet"]>) { return this.hubMacros.secretsSet(...args); }
+  mcpOAuthStart(...args: Parameters<HubMacrosApi["mcpOAuthStart"]>) { return this.hubMacros.mcpOAuthStart(...args); }
+  mcpOAuthStatus(...args: Parameters<HubMacrosApi["mcpOAuthStatus"]>) { return this.hubMacros.mcpOAuthStatus(...args); }
+  mcpOAuthRefresh(...args: Parameters<HubMacrosApi["mcpOAuthRefresh"]>) { return this.hubMacros.mcpOAuthRefresh(...args); }
+  mcpOAuthDisconnect(...args: Parameters<HubMacrosApi["mcpOAuthDisconnect"]>) { return this.hubMacros.mcpOAuthDisconnect(...args); }
   issuesList(...args: Parameters<HubMacrosApi["issuesList"]>) { return this.hubMacros.issuesList(...args); }
   issuesCreate(...args: Parameters<HubMacrosApi["issuesCreate"]>) { return this.hubMacros.issuesCreate(...args); }
   issuesUpdateStatus(...args: Parameters<HubMacrosApi["issuesUpdateStatus"]>) { return this.hubMacros.issuesUpdateStatus(...args); }
@@ -210,6 +228,7 @@ export class HelmClient implements HelmTransport {
       : method === "acp.models" ? 30_000
       : method === "macros.run" || method === "macros.renderUi" || method === "macros.runUiAction" || method === "macros.publish" ? 90_000
       : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" ? 30_000
+      : method === "mcp.oauth.start" || method === "mcp.oauth.refresh" || method === "mcp.oauth.disconnect" ? 30_000
       : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }

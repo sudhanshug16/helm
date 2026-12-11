@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity, ArrowDownToLine, Bot, Braces, Cable, Check, Chrome, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
   Smartphone, Sparkles, Terminal, Timer, Trash2, Webhook,
@@ -6,8 +6,10 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import {
   EventSource, McpServerConfig, RoutingAction, RoutingSource,
-  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent, type ProjectId,
+  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent, type McpOAuthStatus, type ProjectId,
 } from "@helm/protocol";
+import { McpOAuthControls, parseScopes, showsMcpOAuth, useMcpOAuthSignIn } from "../components/McpOAuth";
+import { mcpOAuthApi } from "../lib/helm-client";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
@@ -46,45 +48,63 @@ function parsePairs(text: string, field: string) {
   return out;
 }
 
-function RegisterMcpDialog({ close, onSaved }: { close: () => void; onSaved: (server: McpServerConfig) => void }) {
+const pairsText = (pairs: Record<string, string>) => Object.entries(pairs).map(([key, value]) => `${key}=${value}`).join("\n");
+const argsText = (args: string[]) => args.map((arg) => (/[\s"'\\]/.test(arg) ? JSON.stringify(arg) : arg)).join(" ");
+
+/** Register a new MCP server, or edit `server` (same id). HTTP servers can sign in with OAuth 2.1 instead of a static key. */
+export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServerConfig; close: () => void; onSaved: (server: McpServerConfig) => void }) {
   const callSystem = useHelmStore((state) => state.callSystem);
-  const [transport, setTransport] = useState<"http" | "stdio">("http");
-  const [enabled, setEnabled] = useState(true);
+  const [transport, setTransport] = useState<"http" | "stdio">(server?.transport ?? "http");
+  const [enabled, setEnabled] = useState(server?.enabled ?? true);
+  const [oauth, setOAuth] = useState(!!server?.oauth?.enabled);
   const action = useAction();
-  return <Modal title="Register MCP server" description="Expose an MCP server's tools to agents. Every call still passes through policy." onClose={close} width={520}>
+  const editing = !!server;
+  return <Modal title={editing ? `Edit ${server.name || server.id}` : "Register MCP server"} description="Expose an MCP server's tools to agents. Every call still passes through policy." onClose={close} width={520}>
     <form className="flex flex-col gap-4" onSubmit={(event) => {
       event.preventDefault();
       const form = new FormData(event.currentTarget);
       const get = (field: string) => String(form.get(field) ?? "").trim();
       void action.run(async () => {
         const config = McpServerConfig.parse({
-          id: get("id"), name: get("name"), transport, enabled,
-          ...(transport === "http" ? { url: get("url"), headers: parsePairs(get("pairs"), "Headers") }
-            : { command: get("command"), args: splitArgs(get("args")), env: parsePairs(get("pairs"), "Environment") }),
+          id: editing ? server.id : get("id"), name: get("name"), transport, enabled,
+          ...(server ? { registeredBy: server.registeredBy } : {}),
+          ...(transport === "http" ? {
+            url: get("url"), headers: parsePairs(get("pairs"), "Headers"),
+            ...(oauth ? { oauth: { ...server?.oauth, enabled: true, scopes: parseScopes(get("scopes")) } }
+              : server?.oauth ? { oauth: { ...server.oauth, enabled: false } } : {}),
+          } : { command: get("command"), args: splitArgs(get("args")), env: parsePairs(get("pairs"), "Environment") }),
         });
-        const { server } = await callSystem("mcp.servers.register", config);
-        onSaved(server);
+        const { server: saved } = await callSystem("mcp.servers.register", config);
+        onSaved(saved);
         close();
       });
     }}>
       <div className="grid grid-cols-2 gap-3">
-        <label className="label">ID<input className="field font-mono text-sm" name="id" required pattern="[a-z0-9][a-z0-9_\-]{0,47}" placeholder="linear" autoFocus /></label>
-        <label className="label">Display name<input className="field" name="name" placeholder="Linear" /></label>
+        <label className="label">ID<input className="field font-mono text-sm" name="id" required pattern="[a-z0-9][a-z0-9_\-]{0,47}" placeholder="linear"
+          defaultValue={server?.id} readOnly={editing} autoFocus={!editing} /></label>
+        <label className="label">Display name<input className="field" name="name" placeholder="Linear" defaultValue={server?.name} /></label>
       </div>
       <Segmented label="Transport" value={transport} onChange={setTransport} options={[{ value: "http", label: "HTTP" }, { value: "stdio", label: "stdio" }]} />
       {transport === "http"
-        ? <label className="label">URL<input className="field font-mono text-sm" name="url" type="url" required placeholder="https://mcp.example.com/mcp" /></label>
+        ? <label className="label">URL<input className="field font-mono text-sm" name="url" type="url" required placeholder="https://mcp.example.com/mcp" defaultValue={server?.url} /></label>
         : <div className="grid grid-cols-2 gap-3">
-          <label className="label">Command<input className="field font-mono text-sm" name="command" required placeholder="npx" /></label>
+          <label className="label">Command<input className="field font-mono text-sm" name="command" required placeholder="npx" defaultValue={server?.command} /></label>
           <label className="label">Arguments<input className="field font-mono text-sm" name="args" placeholder={'-y @acme/mcp-server --root "/My Docs"'}
-            title="Quote arguments that contain spaces" /></label>
+            defaultValue={server ? argsText(server.args) : undefined} title="Quote arguments that contain spaces" /></label>
         </div>}
-      <label className="label">{transport === "http" ? "Headers" : "Environment"}
-        <textarea className="field font-mono text-sm" name="pairs" rows={3} placeholder={transport === "http" ? "Authorization=secret:linear_token" : "API_KEY=env:ACME_API_KEY"} /></label>
+      {transport === "http" && <div className="flex flex-col gap-2 rounded-lg border border-line bg-field p-3">
+        <Toggle checked={oauth} onChange={setOAuth} name="oauth" label="OAuth 2.1 (Sign in with browser)"
+          description="Each person signs in with their own account. Helm discovers the server's authorization server, registers itself, and keeps tokens on this pod — no static API key." />
+        {oauth && <label className="label">Scopes (optional)<input className="field font-mono text-sm" name="scopes" placeholder="mcp:read mcp:write" spellCheck={false}
+          defaultValue={server?.oauth?.scopes.join(" ")} title="Comma or space separated. Leave empty to request the server's advertised scopes." /></label>}
+      </div>}
+      <label className="label">{transport === "http" ? oauth ? "Extra headers (optional)" : "Headers" : "Environment"}
+        <textarea className="field font-mono text-sm" name="pairs" rows={3} defaultValue={server ? pairsText(transport === "http" ? server.headers : server.env) : undefined}
+          placeholder={transport === "http" ? oauth ? "X-Workspace=acme" : "Authorization=secret:linear_token" : "API_KEY=env:ACME_API_KEY"} /></label>
       <p className="-mt-2 text-xs text-fg-3">One <span className="font-mono">KEY=value</span> per line. Reference credentials with <span className="font-mono">env:</span> or <span className="font-mono">secret:</span> — never paste raw secrets.</p>
       <Toggle checked={enabled} onChange={setEnabled} label="Enabled" description="Disabled servers stay registered but expose no tools." />
       <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy}>Register server</button></div>
+        <button className="btn btn-primary" disabled={action.busy}>{editing ? "Save server" : "Register server"}</button></div>
     </form>
   </Modal>;
 }
@@ -423,21 +443,40 @@ export function IntegrationsSettings() {
   const [removing, setRemoving] = useState<string>();
   const mcpAction = useAction();
   const [mcpError, setMcpError] = useState<string>();
-  const [registering, setRegistering] = useState(false);
+  const [registering, setRegistering] = useState<McpServerConfig | true>();
+  const [oauthStatuses, setOAuthStatuses] = useState<Record<string, McpOAuthStatus>>({});
+  const oauthApi = useMemo(() => mcpOAuthApi(callSystem), [callSystem]);
+  const putStatus = useCallback((status: McpOAuthStatus) => setOAuthStatuses((prev) => ({ ...prev, [status.serverId]: status })), []);
+  const reloadMcp = useCallback(async (signal?: AbortSignal) => {
+    const [list, oauth] = await Promise.all([
+      callSystem("mcp.servers.list", {}, signal),
+      // Older pods have no `mcp.oauth.*`; OAuth controls just stay hidden there.
+      oauthApi.mcpOAuthStatus(undefined, signal).catch(() => ({ statuses: [] as McpOAuthStatus[] })),
+    ]);
+    if (signal?.aborted) return;
+    useHelmStore.setState({ mcpServers: list.servers });
+    setOAuthStatuses(Object.fromEntries(oauth.statuses.map((status) => [status.serverId, status])));
+    setServersLoaded(true);
+    setMcpError(undefined);
+  }, [callSystem, oauthApi]);
+  const oauthFlow = useMcpOAuthSignIn(oauthApi, {
+    onStatus: putStatus,
+    onDone: async (serverId, status) => {
+      const name = mcpServers.find((item) => item.id === serverId)?.name || serverId;
+      notify(status?.state === "authorized" ? `Signed in to ${name}` : status?.state === "error" ? `Sign-in to ${name} failed: ${status.lastError ?? "unknown error"}` : `Sign-in to ${name} timed out — try again`);
+      await reloadMcp().catch(() => undefined);
+    },
+    onError: (error) => notify(errorText(error)),
+  });
   const [editRule, setEditRule] = useState<EventRoutingRule | { draft: RuleDraft }>();
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
   const learner = useAction();
 
   useEffect(() => {
     const controller = new AbortController();
-    callSystem("mcp.servers.list", {}, controller.signal).then((result) => {
-      if (controller.signal.aborted) return;
-      useHelmStore.setState({ mcpServers: result.servers });
-      setServersLoaded(true);
-      setMcpError(undefined);
-    }, (reason: unknown) => { if (!controller.signal.aborted) setMcpError(errorText(reason)); });
+    reloadMcp(controller.signal).catch((reason: unknown) => { if (!controller.signal.aborted) setMcpError(errorText(reason)); });
     return () => controller.abort();
-  }, [callSystem]);
+  }, [reloadMcp]);
 
   const pending = events.filter((event) => event.status === "pending").length;
   return <div className="flex flex-col gap-4">
@@ -481,6 +520,20 @@ export function IntegrationsSettings() {
         {servers ? servers.length ? servers.map((server) => <Row key={server.id} icon={Braces} title={server.name || server.id} mono
           detail={server.transport === "http" ? server.url : [server.command, ...server.args].join(" ")}>
           <Pill>{server.transport}</Pill>{!server.enabled && <Pill>Disabled</Pill>}
+          {showsMcpOAuth(server, oauthStatuses[server.id]) && <McpOAuthControls serverId={server.id} serverName={server.name} status={oauthStatuses[server.id]}
+            signingIn={oauthFlow.busyId === server.id}
+            onSignIn={() => void oauthFlow.signIn(server.id)}
+            onRefresh={async () => {
+              const { status } = await oauthApi.mcpOAuthRefresh(server.id);
+              putStatus(status);
+              notify(status.state === "authorized" ? `Refreshed ${server.name || server.id} token` : `${server.name || server.id}: ${status.lastError ?? "sign in again"}`);
+            }}
+            onDisconnect={async () => {
+              await oauthApi.mcpOAuthDisconnect(server.id);
+              notify(`Signed out of ${server.name || server.id}`);
+              await reloadMcp();
+            }} />}
+          <button className="btn btn-ghost h-6 px-2 text-xs" aria-label={`Edit ${server.name || server.id}`} onClick={() => setRegistering(server)}>Edit</button>
           {removing === server.id
             ? <button className="btn btn-danger h-6 px-2 text-xs" autoFocus disabled={mcpAction.busy} onBlur={() => setRemoving(undefined)} onClick={() => void mcpAction.run(async () => {
               setRemoving(undefined);
@@ -503,9 +556,10 @@ export function IntegrationsSettings() {
       </Panel>
     </div>
 
-    {registering && <RegisterMcpDialog close={() => setRegistering(false)} onSaved={(server) => {
+    {registering && <RegisterMcpDialog server={registering === true ? undefined : registering} close={() => setRegistering(undefined)} onSaved={(server) => {
       useHelmStore.setState((state) => ({ mcpServers: upsert(state.mcpServers, server) }));
       setServersLoaded(true);
+      void oauthApi.mcpOAuthStatus().then((result) => setOAuthStatuses(Object.fromEntries(result.statuses.map((status) => [status.serverId, status]))), () => undefined);
     }} />}
     {editRule && <RoutingEditor {...("draft" in editRule ? { draft: editRule.draft } : { rule: editRule })} close={() => setEditRule(undefined)} />}
     {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}

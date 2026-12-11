@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, Check, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, GitBranch, KeyRound, LayoutTemplate, Plus, PlugZap, RefreshCw, Route,
+  ArrowUpRight, Check, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, GitBranch, KeyRound, LayoutTemplate, LogIn, Plus, PlugZap, RefreshCw, Route,
   TriangleAlert, WandSparkles, Webhook,
 } from "lucide-react";
 import type {
@@ -8,6 +8,7 @@ import type {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
+import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openExternal, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { hubMacrosApi, type HubMacrosApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
@@ -153,8 +154,15 @@ const checklistKindLabel: Record<string, string> = {
   web_app: "Web app", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", macro: "Macro", error: "Error",
 };
 
-function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret }: {
+/** Template MCP servers each teammate signs in to with OAuth 2.1 (HTTP + `oauth` not disabled). */
+export function templateOAuthServerIds(template: HubMasterTemplate | null | undefined): Set<string> {
+  return new Set((template?.mcpServers ?? []).filter((s) => s.transport === "http" && s.oauth && s.oauth.enabled !== false).map((s) => s.id));
+}
+
+function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret, oauth }: {
   item: HubTemplateChecklistItem; draft: string; saving: boolean; onDraft: (value: string) => void; onSaveSecret: () => void;
+  /** Present for a not-yet-done MCP item whose server uses OAuth sign-in. */
+  oauth?: { signingIn: boolean; onSignIn: () => void };
 }) {
   const isError = item.kind === "error";
   const needsSecret = item.kind === "secret" && !item.done && !!item.refId;
@@ -178,6 +186,8 @@ function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret }: {
         <button type="submit" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={saving || !draft.trim()}>
           {saving ? <Spinner size={11} /> : <KeyRound size={11} />} Save secret</button>
       </form>}
+      {oauth && <button type="button" className="btn mt-0.5 h-7 w-fit px-2.5 text-xs" disabled={oauth.signingIn} aria-label={`Sign in to ${item.refId}`} onClick={oauth.onSignIn}>
+        {oauth.signingIn ? <><Spinner size={11} /> Waiting for browser…</> : <><LogIn size={11} /> Sign in</>}</button>}
     </div>
   </li>;
 }
@@ -195,6 +205,13 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
   const applying = useAction();
   const previewing = useAction();
   const refreshing = useAction();
+  const oauthFlow = useMcpOAuthSignIn(api, {
+    onDone: async (serverId, status) => {
+      notify(status?.state === "authorized" ? `Signed in to ${serverId}` : status?.state === "error" ? `Sign-in failed: ${status.lastError ?? "unknown error"}` : "Sign-in timed out — try again");
+      await load().catch((reason) => setError(errorText(reason)));
+    },
+    onError: (reason) => notify(errorText(reason)),
+  });
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const next = await api.hubTemplateGet(signal);
@@ -235,6 +252,7 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
   }
 
   const template = state?.template ?? null;
+  const oauthServers = useMemo(() => templateOAuthServerIds(template), [template]);
   const checklist = state?.checklist ?? [];
   const done = checklist.filter((item) => item.done).length;
   const outdated = !!template && state?.appliedVersion !== template.version;
@@ -284,7 +302,9 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
                 {checklist.map((item) => <ChecklistRow key={item.id} item={item} draft={item.refId ? drafts[item.refId] ?? "" : ""}
                   saving={!!item.refId && savingKey === item.refId}
                   onDraft={(value) => item.refId && setDrafts((prev) => ({ ...prev, [item.refId as string]: value }))}
-                  onSaveSecret={() => item.refId && void saveSecret(item.refId)} />)}
+                  onSaveSecret={() => item.refId && void saveSecret(item.refId)}
+                  oauth={item.kind === "mcp" && !item.done && item.refId && oauthServers.has(item.refId)
+                    ? { signingIn: oauthFlow.busyId === item.refId, onSignIn: () => void oauthFlow.signIn(item.refId as string) } : undefined} />)}
               </ul>
             : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing to set up — this template has no onboarding steps.</p>}
         </div>}

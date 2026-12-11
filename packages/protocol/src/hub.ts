@@ -307,6 +307,11 @@ export const HubTemplateMcpServerSchema = z.object({
   command: z.string().trim().min(1).optional(),
   args: z.array(z.string()).optional(),
   requiredSecrets: z.array(HubTemplateMcpSecretSchema).optional(),
+  /** Each teammate signs in with their own account (OAuth 2.1); no shared API keys. HTTP servers only. */
+  oauth: z.object({
+    enabled: z.boolean().optional(),
+    scopes: z.array(z.string().trim().min(1)).optional(),
+  }).optional(),
 }).refine((s) => (s.transport === "http" ? !!s.url : !!s.command), {
   message: "http MCP servers need url; stdio servers need command",
 });

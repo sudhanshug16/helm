@@ -20,6 +20,7 @@ import {
   type HubTemplateApplyResult,
   type HubTemplateChecklistItem,
   type HubTemplateMcpServer,
+  type McpOAuthState,
   type McpServerConfig,
   type WebApp,
   type WebAppUpsertInput,
@@ -49,6 +50,8 @@ export interface HubTemplateDeps {
   core: Pick<HelmCore, "settings" | "roles" | "memory" | "clock" | "upsertRole" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId" | "getConfiguredDefaultRoleId" | "setDefaultAgent">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
+  /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
+  mcpOAuthState?: (serverId: string) => McpOAuthState | undefined;
   secrets: { has(name: string): boolean };
   dictation: { getConfig(): DictationConfig; setConfig(patch: DictationConfigPatch): unknown };
   /** Hub settings, for `dictation.proxyViaHub`. */
@@ -81,6 +84,17 @@ const which = (deps: HubTemplateDeps, command: string): boolean => {
 };
 
 const secretTargets = (server: HubTemplateMcpServer) => server.requiredSecrets ?? [];
+/** The template wants each teammate to sign in to this (HTTP) server with OAuth 2.1. */
+export const templateUsesOAuth = (server: HubTemplateMcpServer | undefined): boolean =>
+  !!server && server.transport === "http" && !!server.oauth && server.oauth.enabled !== false;
+
+const oauthDetail: Record<McpOAuthState, string> = {
+  authorized: "Signed in with OAuth",
+  disconnected: "Sign in with your browser (OAuth 2.1)",
+  pending: "Finish signing in in your browser",
+  expired: "OAuth session expired — sign in again",
+  error: "OAuth sign-in failed — try again",
+};
 
 /**
  * Live onboarding checklist: every `onboardingSteps` item, plus auto-generated
@@ -99,6 +113,10 @@ export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: Hub
     const done = deps.secrets.has(key);
     const hint = secretByKey.get(key)?.hint;
     return { done, detail: done ? `Saved as secret:${key}` : `Missing secret:${key}${hint ? ` — ${hint}` : ""}` };
+  };
+  const oauthStatus = (serverId: string) => {
+    const state = deps.mcpOAuthState?.(serverId) ?? "disconnected";
+    return { done: state === "authorized", detail: oauthDetail[state] };
   };
   const harnessStatus = (command: string, installHint?: string) => {
     const done = which(deps, command);
@@ -130,13 +148,17 @@ export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: Hub
       case "mcp": {
         const registered = ref ? deps.mcp.get(ref) : undefined;
         const missing = ref ? secretTargets(serverById.get(ref) ?? ({} as HubTemplateMcpServer)).filter((s) => !deps.secrets.has(s.key)) : [];
+        const oauth = !!ref && templateUsesOAuth(serverById.get(ref));
+        if (oauth) covered.add(`mcp-oauth:${ref}`);
         status = !ref
           ? { done: false, detail: "Manual step" }
           : !registered
             ? { done: false, detail: "Apply the template to register this MCP server" }
             : missing.length
               ? { done: false, detail: `Missing ${missing.map((s) => `secret:${s.key}`).join(", ")}` }
-              : { done: true, detail: "Registered and credentialed" };
+              : oauth
+                ? oauthStatus(ref)
+                : { done: true, detail: "Registered and credentialed" };
         break;
       }
       default:
@@ -155,6 +177,20 @@ export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: Hub
       kind: "secret",
       refId: key,
       ...status,
+    });
+  }
+
+  for (const server of template.mcpServers) {
+    if (!templateUsesOAuth(server) || covered.has(`mcp-oauth:${server.id}`)) continue;
+    const registered = !!deps.mcp.get(server.id);
+    const scopes = server.oauth?.scopes?.length ? ` · scopes ${server.oauth.scopes.join(" ")}` : "";
+    items.push({
+      id: `mcp-oauth:${server.id}`,
+      title: `Sign in to ${server.name}`,
+      description: `Connect your own ${server.name} account (OAuth 2.1) — no shared API keys${scopes}`,
+      kind: "mcp",
+      refId: server.id,
+      ...(registered ? oauthStatus(server.id) : { done: false, detail: "Apply the template to register this MCP server, then sign in" }),
     });
   }
 
@@ -366,6 +402,9 @@ export async function applyHubMasterTemplate(
         env,
         enabled: true,
         registeredBy: TEMPLATE_AUTHOR,
+        ...(server.oauth && server.transport === "http"
+          ? { oauth: { enabled: server.oauth.enabled ?? true, scopes: server.oauth.scopes ?? [] } }
+          : {}),
       });
     });
     if (ok) counts.addedMcpServers++;
