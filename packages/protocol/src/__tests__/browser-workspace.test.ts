@@ -43,6 +43,8 @@ describe("browser workspace protocol contract", () => {
 
   test("validates extended BrowserAction kinds", () => {
     expect(BrowserAction.parse({ kind: "press", key: "Enter" })).toEqual({ kind: "press", key: "Enter" });
+    expect(BrowserAction.parse({ kind: "press", key: "Enter", ref: "e12" })).toEqual({ kind: "press", key: "Enter", ref: "e12" });
+    expect(BrowserAction.safeParse({ kind: "press", key: "Enter", ref: "" }).success).toBe(false);
     expect(BrowserAction.parse({ kind: "scroll", direction: "down" })).toEqual({ kind: "scroll", direction: "down", amount: 500 });
     expect(BrowserAction.parse({ kind: "wait", ms: 500 })).toEqual({ kind: "wait", ms: 500 });
     expect(BrowserAction.parse({ kind: "go_back" })).toEqual({ kind: "go_back" });

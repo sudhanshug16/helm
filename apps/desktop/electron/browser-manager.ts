@@ -52,6 +52,10 @@ const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 3.0;
 const ZOOM_STEP = 0.1;
 const MAX_CLOSED_TABS = 25;
+/** Approximate shell sidebar width, used to size tabs before the renderer reports the stage. */
+const SIDEBAR_WIDTH = 260;
+/** Desktop viewport for background tabs when the window has no usable size yet. */
+const FALLBACK_TAB_BOUNDS = { width: 1280, height: 800 } as const;
 
 interface ClosedTabRecord {
   url: string;
@@ -108,6 +112,8 @@ export class BrowserManager {
   private webApps: WebApp[] = [];
   private nextId = 1;
   private visibleId?: number;
+  /** Last stage rect the renderer gave a visible tab; new background tabs start at this size. */
+  private lastStageBounds?: { x: number; y: number; width: number; height: number };
   private tabHadFocus = false;
   private lastWinTransitionAt = 0;
   private restoreFocusTimer?: ReturnType<typeof setTimeout>;
@@ -482,6 +488,8 @@ export class BrowserManager {
     });
     view.setBackgroundColor("#ffffff");
     view.setVisible(false);
+    // Preloaded / background tabs never get stage bounds until shown; give them a desktop viewport now.
+    view.setBounds(this.initialTabBounds());
     const tabId = this.nextId++;
     const tab: Tab = {
       view,
@@ -502,6 +510,17 @@ export class BrowserManager {
     this.changed();
     this.emitTabMeta();
     return { tab: { ...tab.info }, tabs: this.list() };
+  }
+
+  /** Bounds for a newly created (hidden) tab: the last stage rect, else the window minus the sidebar, else 1280x800. */
+  private initialTabBounds(): { x: number; y: number; width: number; height: number } {
+    if (this.lastStageBounds) return { ...this.lastStageBounds };
+    let content: { width: number; height: number } | undefined;
+    try { content = this.win.isDestroyed() ? undefined : this.win.getContentBounds(); } catch { content = undefined; }
+    const width = (content?.width ?? 0) - SIDEBAR_WIDTH;
+    const height = content?.height ?? 0;
+    if (width < 640 || height < 400) return { x: SIDEBAR_WIDTH, y: 0, ...FALLBACK_TAB_BOUNDS };
+    return { x: SIDEBAR_WIDTH, y: 0, width, height };
   }
 
   closeTab(tabId: number): { tabs: PodBrowserTab[] } {
@@ -875,9 +894,11 @@ export class BrowserManager {
       if (poppedTabIds.has(tabId)) continue;
       const visible = show && tabId === bounds.tabId;
       if (visible) {
-        tab.view.setBounds({
+        const rect = {
           x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.max(1, Math.round(bounds.width)), height: Math.max(1, Math.round(bounds.height)),
-        });
+        };
+        tab.view.setBounds(rect);
+        this.lastStageBounds = rect;
       }
       if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
     }
@@ -990,12 +1011,18 @@ export class BrowserManager {
       await sleep(50);
       while (contents.isLoading() && Date.now() < deadline) { check(); await sleep(100); }
     };
+    const isVisible = () => {
+      try { return tab.view.getVisible(); } catch { return true; }
+    };
+    // Hidden / background tabs are throttled (timers, rAF); keep them live while the agent drives them.
+    const throttleToggle = typeof contents.setBackgroundThrottling === "function";
+    if (throttleToggle) contents.setBackgroundThrottling(false);
     tab.info.agentActive = true;
     this.changed();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
-        runBrowserAction({ send, check, sleep, waitForLoad }, request.action),
+        runBrowserAction({ send, check, sleep, waitForLoad, isVisible }, request.action),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("Browser action timed out")), Math.max(0, request.timeoutMs - (Date.now() - started)));
         }),
@@ -1006,6 +1033,7 @@ export class BrowserManager {
       return { ...base, ok: false, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - started };
     } finally {
       clearTimeout(timer);
+      if (throttleToggle && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
       tab.info.agentActive = false;
       if (this.tabs.has(request.tabId)) this.changed();
     }

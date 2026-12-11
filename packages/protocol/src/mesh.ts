@@ -242,7 +242,13 @@ export const BrowserAction = z.discriminatedUnion("kind", [
     text: z.string(),
     submit: z.boolean().default(false),
   }),
-  z.object({ kind: z.literal("press"), key: z.string().min(1), modifiers: z.number().int().nonnegative().optional() }),
+  z.object({
+    kind: z.literal("press"),
+    key: z.string().min(1),
+    modifiers: z.number().int().nonnegative().optional(),
+    /** Focus this snapshot ref before pressing. */
+    ref: z.string().min(1).optional(),
+  }),
   z.object({
     kind: z.literal("scroll"),
     direction: z.enum(["up", "down", "left", "right"]).default("down"),

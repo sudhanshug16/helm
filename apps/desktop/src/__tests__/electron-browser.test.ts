@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { newId, type BrowserAction, type BrowserActionRequest, type BrowserActionResult, type ChromeExtMessage, type PodBrowserTab } from "@helm/protocol";
 import { ExtensionHub, type HubSocket } from "../../../../packages/daemon/src/browser/extension-hub";
 import { SNAPSHOT_SCRIPT } from "../../../../packages/daemon/src/browser/aria-snapshot";
+import { DOM_CLICK_BODY, domPressScript, domTypeFallbackBody } from "../../../../packages/daemon/src/browser/action-scripts";
 import { createLogger } from "../../../../packages/daemon/src/util/log";
 import {
   ALLOWED_CDP_METHODS, BRIDGE_BROWSER, PodBridge, bridgeUrl, chromeClientHintHeaders, guardedCdp, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
@@ -103,13 +104,115 @@ describe("CDP action runner", () => {
     expect(dbg.calls).toEqual([{ method: "Runtime.evaluate", params: { expression: SNAPSHOT_SCRIPT, returnByValue: true, awaitPromise: true } }]);
   });
 
-  test("click resolves the ref, then presses and releases at its centre", async () => {
+  test("click on a visible tab resolves the ref, then moves, presses and releases at its centre", async () => {
     const dbg = mockDebugger((method) => method === "Runtime.evaluate" ? { result: { value: { x: 40, y: 12 } } } : {});
-    await runBrowserAction(context(guardedCdp(dbg.target)), { kind: "click", ref: "e3" });
-    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]);
-    expect(String(dbg.calls[0]!.params!.expression)).toContain("data-helm-ref");
-    expect(dbg.calls[1]!.params).toMatchObject({ type: "mousePressed", x: 40, y: 12, button: "left" });
-    expect(dbg.calls[2]!.params).toMatchObject({ type: "mouseReleased", x: 40, y: 12 });
+    await runBrowserAction({ ...context(guardedCdp(dbg.target)), isVisible: () => true }, { kind: "click", ref: "e3" });
+    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]);
+    const expression = String(dbg.calls[0]!.params!.expression);
+    expect(expression).toContain("data-helm-ref");
+    expect(expression).toContain("outside the viewport");
+    expect(dbg.calls[1]!.params).toMatchObject({ type: "mouseMoved", x: 40, y: 12 });
+    expect(dbg.calls[2]!.params).toMatchObject({ type: "mousePressed", x: 40, y: 12, button: "left" });
+    expect(dbg.calls[3]!.params).toMatchObject({ type: "mouseReleased", x: 40, y: 12 });
+  });
+
+  test("click on a hidden tab dispatches DOM events in the page instead of CDP mouse input", async () => {
+    const dbg = mockDebugger(() => ({ result: { value: { x: 40, y: 12 } } }));
+    await runBrowserAction({ ...context(guardedCdp(dbg.target)), isVisible: () => false }, { kind: "click", ref: "e3" });
+    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate"]);
+    const expression = String(dbg.calls[0]!.params!.expression);
+    expect(expression).toContain('"e3"');
+    expect(expression).toContain("pointerdown");
+    expect(expression).toContain("el.click()");
+  });
+
+  test("hidden-tab DOM click fires a realistic sequence, focuses, and clicks exactly once", () => {
+    const events: string[] = [];
+    class FakeMouseEvent { constructor(readonly type: string, readonly init: Record<string, unknown>) {} }
+    class FakePointerEvent extends FakeMouseEvent {}
+    const el = {
+      tabIndex: 0, isContentEditable: false,
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ left: 1100, right: 1300, top: 100, bottom: 140, width: 200, height: 40 }),
+      dispatchEvent: (event: FakeMouseEvent) => { events.push(event.type); return true; },
+      focus: () => { events.push("focus"); },
+      click: () => { events.push("click"); },
+    };
+    const run = new Function("el", "innerWidth", "innerHeight", "window", "PointerEvent", "MouseEvent", DOM_CLICK_BODY);
+    const point = run(el, 1280, 800, {}, FakePointerEvent, FakeMouseEvent) as { x: number; y: number };
+    expect(events).toEqual([
+      "pointerover", "mouseover", "pointerenter", "mouseenter", "pointerdown", "mousedown", "focus", "pointerup", "mouseup", "click",
+    ]);
+    expect(point.x).toBeGreaterThan(1100);
+    expect(point.x).toBeLessThan(1280);
+    el.getBoundingClientRect = () => ({ left: 1400, right: 1600, top: 100, bottom: 140, width: 200, height: 40 });
+    expect(() => run(el, 1280, 800, {}, FakePointerEvent, FakeMouseEvent)).toThrow("outside the viewport");
+  });
+
+  test("press with a ref focuses the element first; hidden tabs press via DOM key events", async () => {
+    const dbg = mockDebugger(() => ({ result: { value: true } }));
+    await runBrowserAction(context(guardedCdp(dbg.target)), { kind: "press", key: "Enter", ref: "e5" });
+    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Input.dispatchKeyEvent", "Input.dispatchKeyEvent"]);
+    expect(String(dbg.calls[0]!.params!.expression)).toContain("el.focus()");
+    expect(String(dbg.calls[0]!.params!.expression)).toContain('"e5"');
+
+    const hidden = mockDebugger(() => ({ result: { value: true } }));
+    await runBrowserAction({ ...context(guardedCdp(hidden.target)), isVisible: () => false }, { kind: "press", key: "Enter", ref: "e5" });
+    expect(hidden.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Runtime.evaluate"]);
+    expect(String(hidden.calls[1]!.params!.expression)).toContain("KeyboardEvent('keydown'");
+  });
+
+  test("hidden-tab DOM Enter activates buttons, submits forms, and honours preventDefault", () => {
+    class FakeKeyboardEvent { constructor(readonly type: string, readonly init: Record<string, unknown>) {} }
+    const run = (target: Record<string, unknown>, prevent = false) => {
+      const seen: string[] = [];
+      Object.assign(target, {
+        dispatchEvent: (event: FakeKeyboardEvent) => { seen.push(`${event.type}:${event.init.key}`); return !(prevent && event.type === "keydown"); },
+        click: () => { seen.push("click"); },
+      });
+      const document = { activeElement: target, body: target };
+      new Function("document", "KeyboardEvent", `return ${domPressScript("Enter")};`)(document, FakeKeyboardEvent);
+      return seen;
+    };
+    expect(run({ tagName: "BUTTON" })).toEqual(["keydown:Enter", "click", "keyup:Enter"]);
+    expect(run({ tagName: "A", hasAttribute: () => true })).toEqual(["keydown:Enter", "click", "keyup:Enter"]);
+    const submitted: string[] = [];
+    expect(run({ tagName: "INPUT", type: "text", form: { requestSubmit: () => { submitted.push("submit"); } } })).toEqual(["keydown:Enter", "keyup:Enter"]);
+    expect(submitted).toEqual(["submit"]);
+    expect(run({ tagName: "BUTTON" }, true)).toEqual(["keydown:Enter", "keyup:Enter"]);
+    expect(domPressScript("Control+a")).toContain('"ctrlKey":true');
+  });
+
+  test("type on a hidden tab falls back to the native value setter when insertText did not land", async () => {
+    const dbg = mockDebugger(() => ({ result: { value: true } }));
+    await runBrowserAction({ ...context(guardedCdp(dbg.target)), isVisible: () => false }, { kind: "type", ref: "e2", text: "hello", submit: false });
+    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Input.insertText", "Runtime.evaluate"]);
+    expect(String(dbg.calls[2]!.params!.expression)).toContain("Object.getOwnPropertyDescriptor(proto, 'value')");
+
+    class FakeInput { declare value: string; isContentEditable = false; events: string[] = []; dispatchEvent(event: { type: string }) { this.events.push(event.type); return true; } }
+    Object.defineProperty(FakeInput.prototype, "value", {
+      configurable: true,
+      get(this: { _v?: string }) { return this._v ?? ""; },
+      set(this: { _v?: string; setterHits?: number }, v: string) { this._v = v; this.setterHits = (this.setterHits ?? 0) + 1; },
+    });
+    class FakeTextArea {}
+    class FakeEvent { constructor(readonly type: string, readonly init: unknown) {} }
+    const fallback = new Function("el", "HTMLInputElement", "HTMLTextAreaElement", "Event", domTypeFallbackBody("hello"));
+    const stale = new FakeInput() as FakeInput & { setterHits?: number };
+    expect(fallback(stale, FakeInput, FakeTextArea, FakeEvent)).toBe(true);
+    expect(stale.value).toBe("hello");
+    expect(stale.setterHits).toBe(1);
+    expect(stale.events).toEqual(["input", "change"]);
+    const landed = new FakeInput();
+    landed.value = "hello";
+    expect(fallback(landed, FakeInput, FakeTextArea, FakeEvent)).toBe(false);
+    expect(landed.events).toEqual([]);
+  });
+
+  test("type on a visible tab never runs the DOM fallback", async () => {
+    const dbg = mockDebugger(() => ({ result: {} }));
+    await runBrowserAction({ ...context(guardedCdp(dbg.target)), isVisible: () => true }, { kind: "type", ref: "e2", text: "hi", submit: false });
+    expect(dbg.calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Input.insertText"]);
   });
 
   test("type inserts text and submits with Enter", async () => {
@@ -166,6 +269,28 @@ describe("CDP action runner", () => {
     ];
     for (const action of actions) await runBrowserAction(context(guardedCdp(dbg.target)), action);
     for (const method of seen) expect(ALLOWED_CDP_METHODS.has(method)).toBe(true);
+  });
+});
+
+describe("BrowserManager agent actions on background tabs", () => {
+  const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
+
+  test("new hidden tabs get a desktop-sized viewport before they are ever shown", () => {
+    const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
+    expect(open).toContain("view.setVisible(false);");
+    expect(open).toContain("view.setBounds(this.initialTabBounds());");
+    expect(manager).toContain("const FALLBACK_TAB_BOUNDS = { width: 1280, height: 800 }");
+    expect(manager).toContain("this.win.getContentBounds()");
+    expect(manager).toContain("this.lastStageBounds = rect;");
+  });
+
+  test("runAction keeps the tab unthrottled while acting and tells the runner whether the view is visible", () => {
+    const run = manager.slice(manager.indexOf("  async runAction("), manager.indexOf("  private activate("));
+    expect(run).toContain('typeof contents.setBackgroundThrottling === "function"');
+    expect(run).toContain("contents.setBackgroundThrottling(false)");
+    expect(run).toMatch(/finally \{[\s\S]*!contents\.isDestroyed\(\)\) contents\.setBackgroundThrottling\(true\)/);
+    expect(run).toContain("tab.view.getVisible()");
+    expect(run).toContain("runBrowserAction({ send, check, sleep, waitForLoad, isVisible }");
   });
 });
 

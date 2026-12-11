@@ -124,6 +124,17 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
     return done("end_turn");
   }
 
+  if (text.includes("PARAGRAPHS")) {
+    chunk(sid, "Checking the page.");
+    update(sid, { sessionUpdate: "tool_call", toolCallId: `para-a-${s.turns}`, title: "Snapshot", kind: "fetch", status: "in_progress" });
+    update(sid, { sessionUpdate: "tool_call_update", toolCallId: `para-a-${s.turns}`, status: "completed" });
+    chunk(sid, "Found the order.");
+    chunk(sid, " Opening it.");
+    update(sid, { sessionUpdate: "tool_call", toolCallId: `para-b-${s.turns}`, title: "Click", kind: "fetch", status: "completed" });
+    chunk(sid, "\nDone.");
+    return done("end_turn");
+  }
+
   if (text.includes("SLOW")) {
     chunk(sid, "working…");
     await new Promise<void>((r) => {

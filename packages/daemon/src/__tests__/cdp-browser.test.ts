@@ -7,6 +7,9 @@ import { join } from "node:path";
 import {
   CdpBrowserPod, chromiumArgs, detectChromiumBinary, type BrowserStreamViewer, type CdpEvent, type CdpTransport,
 } from "../browser/cdp-browser";
+import { CLICK_POINT_BODY } from "../browser/action-scripts";
+import { SNAPSHOT_SCRIPT } from "../browser/aria-snapshot";
+import { PlaywrightPod } from "../browser/playwright-pod";
 import { WebAppsStore } from "../browser/web-apps";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -235,7 +238,8 @@ test("CDP actions use refs, dispatch input, honor takeover and deadlines, and re
   ]) {
     expect(await action(input)).toMatchObject({ ok: true });
   }
-  expect(transport.commands("Input.dispatchMouseEvent").map(({ params }) => params.type)).toEqual(["mousePressed", "mouseReleased"]);
+  expect(transport.commands("Input.dispatchMouseEvent").map(({ params }) => params.type)).toEqual(["mouseMoved", "mousePressed", "mouseReleased"]);
+  expect(transport.commands("Input.dispatchMouseEvent")[0]?.params).toMatchObject({ x: 20, y: 40, button: "none" });
   expect(transport.commands("Input.insertText")[0]?.params).toEqual({ text: "hello" });
   const keys = transport.commands("Input.dispatchKeyEvent").map(({ params }) => params);
   expect(keys).toContainEqual(expect.objectContaining({ type: "rawKeyDown", key: "a", modifiers: 2, windowsVirtualKeyCode: 65 }));
@@ -423,4 +427,138 @@ test("managed routing falls back to Playwright on Chromium startup failure and r
   expect(first).toMatchObject({ via: "managed_playwright", ok: true, ariaSnapshot: "Playwright" });
   expect(await t.rpc("browser.action", { mode: "auto", tabId: first.tabId, action })).toMatchObject({ tabId: first.tabId, ok: true });
   expect(started).toBe(1);
+});
+
+test("press with a ref focuses that element before dispatching the key", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
+  const result = await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "press", key: "Enter", ref: "e7" }) });
+  expect(result).toMatchObject({ ok: true });
+  const focusAt = transport.calls.findIndex(({ method, params }) => method === "Runtime.evaluate" && String(params.expression).includes("e7"));
+  const keyAt = transport.calls.findIndex(({ method }) => method === "Input.dispatchKeyEvent");
+  expect(focusAt).toBeGreaterThanOrEqual(0);
+  expect(String(transport.calls[focusAt]!.params.expression)).toContain("el.focus()");
+  expect(keyAt).toBeGreaterThan(focusAt);
+  expect(transport.calls[keyAt]!.params).toMatchObject({ key: "Enter" });
+});
+
+/* In-page scripts, run against a tiny fake DOM. */
+
+type FakeRect = { left: number; top: number; width: number; height: number };
+const domRect = ({ left, top, width, height }: FakeRect) => ({ left, top, width, height, right: left + width, bottom: top + height });
+
+test("click point is clamped inside the viewport and off-screen elements are refused", () => {
+  const point = (rect: FakeRect, vw = 1000, vh = 800) => {
+    const el = { scrollIntoView() {}, getBoundingClientRect: () => domRect(rect) };
+    return new Function("el", "innerWidth", "innerHeight", CLICK_POINT_BODY)(el, vw, vh) as { x: number; y: number };
+  };
+  expect(point({ left: 100, top: 100, width: 40, height: 20 })).toEqual({ x: 120, y: 110 });
+  // Wider than the viewport on both sides: centre of the visible part.
+  expect(point({ left: -500, top: 10, width: 2000, height: 20 })).toEqual({ x: 500, y: 20 });
+  // Hanging off the bottom-right edge: still strictly inside.
+  const edge = point({ left: 990, top: 795, width: 400, height: 400 });
+  expect(edge.x).toBeLessThan(1000);
+  expect(edge.y).toBeLessThan(800);
+  expect(() => point({ left: 1200, top: 10, width: 50, height: 20 })).toThrow("outside the viewport");
+  expect(() => point({ left: -300, top: 10, width: 100, height: 20 })).toThrow("outside the viewport");
+  expect(() => point({ left: 10, top: 10, width: 0, height: 20 })).toThrow("not visible");
+});
+
+interface FakeNode {
+  tagName: string;
+  attrs?: Record<string, string>;
+  rect?: FakeRect;
+  style?: Record<string, string>;
+  text?: string;
+  children?: FakeNode[];
+}
+
+function runSnapshot(tree: FakeNode[], origin = "https://shop.example") {
+  const root = { tagName: "HTML" };
+  const all: any[] = [];
+  const build = (node: FakeNode, parent: any) => {
+    const attrs = { ...node.attrs };
+    const el: any = {
+      tagName: node.tagName, parentElement: parent, innerText: node.text ?? "", labels: null,
+      style: { position: "static", visibility: "visible", display: "block", opacity: "1", ...node.style },
+      getBoundingClientRect: () => domRect(node.rect ?? { left: 10, top: 10, width: 100, height: 20 }),
+      getAttribute: (name: string) => attrs[name] ?? null,
+      hasAttribute: (name: string) => name in attrs,
+      setAttribute: (name: string, value: string) => { attrs[name] = value; },
+      removeAttribute: (name: string) => { delete attrs[name]; },
+      matches: () => (node.tagName === "A" && "href" in attrs) || node.tagName === "BUTTON",
+      closest: (selector: string) => {
+        expect(selector).toBe('[inert], [aria-hidden="true"], dialog:not([open])');
+        for (let n = el; n && n !== root; n = n.parentElement) {
+          if ("inert" in n.attrs || n.attrs["aria-hidden"] === "true" || (n.tagName === "DIALOG" && !("open" in n.attrs))) return n;
+        }
+        return null;
+      },
+      attrs,
+    };
+    if ("href" in attrs) el.href = new URL(attrs.href!, `${origin}/current`).href;
+    all.push(el);
+    for (const child of node.children ?? []) build(child, el);
+  };
+  for (const node of tree) build(node, root);
+  const document = {
+    documentElement: root,
+    querySelectorAll: (selector: string) => (selector === "[data-helm-ref]" ? [] : all.filter((el) => el.matches() || el.innerText)),
+  };
+  const run = new Function("document", "getComputedStyle", "innerWidth", "innerHeight", "location", `return ${SNAPSHOT_SCRIPT};`);
+  return run(document, (el: any) => el.style, 1000, 800, { origin }) as string;
+}
+
+test("ARIA snapshot drops inert, hidden, closed and off-screen fixed UI, and emits compact hrefs", () => {
+  const snapshot = runSnapshot([
+    { tagName: "A", attrs: { href: "/admin/orders/123?tab=items" }, text: "Order 123" },
+    { tagName: "A", attrs: { href: "https://docs.other.example/guide" }, text: "Docs" },
+    { tagName: "A", attrs: { href: "#" }, text: "Top" },
+    { tagName: "A", attrs: { href: "javascript:void(0)" }, text: "Menu" },
+    { tagName: "DIV", attrs: { inert: "" }, children: [{ tagName: "BUTTON", text: "Inert button" }] },
+    { tagName: "DIV", attrs: { "aria-hidden": "true" }, children: [{ tagName: "BUTTON", text: "Hidden button" }] },
+    { tagName: "DIALOG", children: [{ tagName: "BUTTON", text: "Closed dialog button" }] },
+    { tagName: "DIALOG", attrs: { open: "" }, children: [{ tagName: "BUTTON", text: "Open dialog button" }] },
+    {
+      tagName: "NAV", style: { position: "fixed" }, rect: { left: -300, top: 0, width: 280, height: 800 },
+      children: [{ tagName: "BUTTON", text: "Drawer button", rect: { left: -290, top: 10, width: 100, height: 20 } }],
+    },
+    { tagName: "BUTTON", text: "Transparent", style: { opacity: "0" } },
+    { tagName: "BUTTON", text: "Below the fold", rect: { left: 10, top: 2400, width: 100, height: 20 } },
+    { tagName: "BUTTON", text: "Wide table cell", rect: { left: 1600, top: 100, width: 100, height: 20 } },
+  ]);
+  const lines = snapshot.split("\n");
+  expect(lines).toContain('- link "Order 123" [ref=e1] [href="/admin/orders/123?tab=items"]');
+  expect(lines).toContain('- link "Docs" [ref=e2] [href="https://docs.other.example/guide"]');
+  expect(lines).toContain('- link "Top" [ref=e3]');
+  expect(lines).toContain('- link "Menu" [ref=e4]');
+  expect(snapshot).toContain("Open dialog button");
+  expect(snapshot).toContain("Below the fold");
+  expect(snapshot).toContain("Wide table cell");
+  for (const hidden of ["Inert button", "Hidden button", "Closed dialog button", "Drawer button", "Transparent"]) expect(snapshot).not.toContain(hidden);
+});
+
+test("Playwright press targets a ref via locator.press, or the page keyboard without one", async () => {
+  const pressed: string[] = [];
+  const page = {
+    url: () => "https://example.com/", title: async () => "Example", isClosed: () => false,
+    keyboard: { press: async (key: string) => { pressed.push(`page:${key}`); } },
+    locator: (selector: string) => ({
+      count: async () => (selector.includes("e4") ? 1 : 0),
+      press: async (key: string) => { pressed.push(`${selector}:${key}`); },
+    }),
+  };
+  const silent = { debug() {}, info() {}, warn() {}, error() {} };
+  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
+  const pod = new PlaywrightPod({
+    profileDir, headless: true, enabled: true, logger: silent,
+    loader: async () => ({ chromium: { launchPersistentContext: async () => ({ newPage: async () => page, pages: () => [page], close: async () => {} }) } }),
+  });
+  const run = (action: Record<string, unknown>) => pod.action({ requestId: newId("browserAction"), action: BrowserAction.parse(action) });
+  expect(await run({ kind: "press", key: "Enter", ref: "e4" })).toMatchObject({ ok: true });
+  expect(await run({ kind: "press", key: "a", modifiers: 2 })).toMatchObject({ ok: true });
+  expect(await run({ kind: "press", key: "Enter", ref: "e9" })).toMatchObject({ ok: false, error: "Unknown ref. Take a fresh ARIA snapshot." });
+  expect(pressed).toEqual(['[data-helm-ref="e4"]:Enter', "page:Control+a"]);
+  await pod.close();
+  rmSync(profileDir, { recursive: true, force: true });
 });

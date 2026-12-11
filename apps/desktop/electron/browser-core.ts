@@ -18,6 +18,9 @@ import {
   type PodBrowserTab,
 } from "@helm/protocol";
 import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
+import {
+  CLICK_POINT_BODY, DOM_CLICK_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domTypeFallbackBody, findRef,
+} from "../../../packages/daemon/src/browser/action-scripts";
 import { keyChord } from "../../../packages/daemon/src/browser/cdp-input";
 
 /* ------------------------------------------------------------------------ */
@@ -160,6 +163,11 @@ export interface ActionContext {
   sleep(ms: number): Promise<void>;
   /** Resolves once the page finished loading (or the deadline passed). */
   waitForLoad?(): Promise<void>;
+  /**
+   * Whether the tab's view is on screen. Chromium drops synthesized CDP mouse
+   * input on hidden views, so `false` switches click/type/press to DOM events.
+   */
+  isVisible?(): boolean;
 }
 
 async function evaluate<T>(ctx: ActionContext, expression: string): Promise<T> {
@@ -170,12 +178,6 @@ async function evaluate<T>(ctx: ActionContext, expression: string): Promise<T> {
   return reply.result?.value as T;
 }
 
-const findRef = (ref: string, body: string) => `(() => {
-  const el = document.querySelector('[data-helm-ref=' + CSS.escape(${JSON.stringify(ref)}) + ']');
-  if (!el) throw new Error('Unknown ref. Take a fresh ARIA snapshot.');
-  ${body}
-})()`;
-
 async function historyStep(ctx: ActionContext, delta: -1 | 1) {
   const { currentIndex, entries } = await ctx.send<{ currentIndex: number; entries: { id: number }[] }>("Page.getNavigationHistory");
   const entry = entries[currentIndex + delta];
@@ -185,43 +187,43 @@ async function historyStep(ctx: ActionContext, delta: -1 | 1) {
 
 /** Port of helmd's CDP `performAction` (same ref-tagging snapshot script), run over Electron's debugger. */
 export async function runBrowserAction(ctx: ActionContext, action: BrowserAction): Promise<Partial<BrowserActionResult>> {
+  const hidden = ctx.isVisible?.() === false;
   const press = async (key: string, modifiers?: number) => {
+    if (hidden) {
+      await evaluate(ctx, domPressScript(key, modifiers));
+      return;
+    }
     for (const event of keyChord(key, modifiers)) await ctx.send("Input.dispatchKeyEvent", event);
   };
   switch (action.kind) {
     case "snapshot_aria":
       return { ariaSnapshot: await evaluate<string>(ctx, SNAPSHOT_SCRIPT) };
     case "click": {
-      const point = await evaluate<{ x: number; y: number }>(ctx, findRef(action.ref, `
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        const rect = el.getBoundingClientRect();
-        if (!rect.width || !rect.height) throw new Error('Element is not visible.');
-        const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
-        return { x: (left + Math.min(innerWidth, rect.right)) / 2, y: (top + Math.min(innerHeight, rect.bottom)) / 2 };
-      `));
+      if (hidden) {
+        await evaluate(ctx, findRef(action.ref, DOM_CLICK_BODY));
+        return {};
+      }
+      const point = await evaluate<{ x: number; y: number }>(ctx, findRef(action.ref, CLICK_POINT_BODY));
       const button = { ...point, button: "left", clickCount: 1 };
+      await ctx.send("Input.dispatchMouseEvent", { ...point, type: "mouseMoved", button: "none", buttons: 0 });
       await ctx.send("Input.dispatchMouseEvent", { ...button, type: "mousePressed", buttons: 1 });
       await ctx.send("Input.dispatchMouseEvent", { ...button, type: "mouseReleased", buttons: 0 });
       return {};
     }
     case "type":
-      await evaluate(ctx, findRef(action.ref, `
-        el.focus();
-        if (document.activeElement !== el) throw new Error('Element cannot be focused.');
-        if (el.isContentEditable) {
-          getSelection().selectAllChildren(el);
-        } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-          if (el.disabled || el.readOnly) throw new Error('Element is read-only.');
-          el.select();
-        } else {
-          throw new Error('Element is not editable.');
-        }
-      `));
-      if (action.text) await ctx.send("Input.insertText", { text: action.text });
-      else await press("Backspace");
+      await evaluate(ctx, findRef(action.ref, TYPE_PREPARE_BODY));
+      if (action.text) {
+        await ctx.send("Input.insertText", { text: action.text });
+        if (hidden) await evaluate(ctx, findRef(action.ref, domTypeFallbackBody(action.text)));
+      } else if (hidden) {
+        await evaluate(ctx, findRef(action.ref, domTypeFallbackBody("")));
+      } else {
+        await press("Backspace");
+      }
       if (action.submit) await press("Enter");
       return {};
     case "press":
+      if (action.ref) await evaluate(ctx, findRef(action.ref, FOCUS_REF_BODY));
       await press(action.key, action.modifiers);
       return {};
     case "scroll": {

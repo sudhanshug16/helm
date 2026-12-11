@@ -134,7 +134,7 @@ export class McpServer {
           const inv = await this.tools.invoke(name, args, ctx);
           const result =
             inv.status === "ok"
-              ? { content: [{ type: "text", text: typeof inv.output === "string" ? inv.output : JSON.stringify(inv.output) }], structuredContent: wrap(inv.output), isError: false }
+              ? okResult(inv.output)
               : inv.status === "needs_approval"
                 ? {
                     content: [{ type: "text", text: `Needs owner approval: decision ${inv.decision.id} (${inv.decision.summary}). Retry after it is approved.` }],
@@ -153,6 +153,37 @@ export class McpServer {
       return isNotification ? undefined : rpcError(id, -32603, (e as Error).message);
     }
   }
+}
+
+interface Screenshot {
+  mimeType: string;
+  base64: string;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const isScreenshot = (v: unknown): v is Screenshot => isRecord(v) && typeof v.mimeType === "string" && typeof v.base64 === "string";
+
+/**
+ * `tools/call` result for a tool that ran. Outputs reporting `ok: false` (e.g.
+ * a failed browser action) are tool errors; a `screenshot` becomes a real MCP
+ * image block next to the metadata instead of base64 inside JSON text.
+ */
+export function okResult(output: unknown): { content: Record<string, unknown>[]; structuredContent: Record<string, unknown>; isError: boolean } {
+  const isError = isRecord(output) && output.ok === false;
+  if (isRecord(output) && isScreenshot(output.screenshot)) {
+    const { mimeType, base64 } = output.screenshot;
+    const meta = { ...output, screenshot: { mimeType, bytes: Math.floor((base64.length * 3) / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0) } };
+    return {
+      content: [{ type: "text", text: JSON.stringify(meta) }, { type: "image", data: base64, mimeType }],
+      structuredContent: meta,
+      isError,
+    };
+  }
+  return {
+    content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }],
+    structuredContent: wrap(output),
+    isError,
+  };
 }
 
 const wrap = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : { result: v });

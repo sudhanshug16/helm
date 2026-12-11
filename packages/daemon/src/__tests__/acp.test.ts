@@ -280,6 +280,20 @@ describe("ACP agent runs inside Helm", () => {
     expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 0/1: Greet", "⚙ Read README.md"]));
   });
 
+  test("commentary separated by a tool_call starts a new paragraph in deltas and the final message", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "paragraphs" });
+    const runId = await send(thread.id, "PARAGRAPHS please");
+    expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+    const created = await stream.waitEvent("message.created", (e) => e.message.runId === runId);
+    const deltas = stream.frames
+      .filter((f): f is Extract<typeof f, { kind: "event" }> => f.kind === "event" && f.event.type === "message.delta")
+      .map((f) => (f.event as Extract<HelmStreamEvent, { type: "message.delta" }>))
+      .filter((e) => e.runId === runId)
+      .map((e) => e.delta);
+    expect(deltas).toEqual(["Checking the page.", "\n\nFound the order.", " Opening it.", "\nDone."]);
+    expect(created.message.content).toBe("Checking the page.\n\nFound the order. Opening it.\nDone.");
+  });
+
   test("request_permission needing approval parks the run; owner approves with an allowance → allow_always", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "perm" });
     const runId = await send(thread.id, "PERMISSION:execute");

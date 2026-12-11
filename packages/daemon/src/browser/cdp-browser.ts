@@ -1,6 +1,7 @@
 import type {
   BrowserAction, BrowserActionResult, BrowserStreamClientMessage, BrowserStreamServerMessage, PodBrowserTab,
 } from "@helm/protocol";
+import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, findRef } from "./action-scripts";
 import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
 import { keyChord, keyEvent } from "./cdp-input";
 import { detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport } from "./cdp-transport";
@@ -513,47 +514,25 @@ export class CdpBrowserPod {
     const press = async (key: string, modifiers?: number) => {
       for (const event of keyChord(key, modifiers)) await send("Input.dispatchKeyEvent", event);
     };
-    const findRef = (ref: string, body: string) => `(() => {
-      const el = document.querySelector('[data-helm-ref=' + CSS.escape(${JSON.stringify(ref)}) + ']');
-      if (!el) throw new Error('Unknown ref. Take a fresh ARIA snapshot.');
-      ${body}
-    })()`;
-
     switch (action.kind) {
       case "snapshot_aria":
         return { ariaSnapshot: await evaluate<string>(SNAPSHOT_SCRIPT) };
       case "click": {
-        const point = await evaluate<{ x: number; y: number }>(findRef(action.ref, `
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const rect = el.getBoundingClientRect();
-          if (!rect.width || !rect.height) throw new Error('Element is not visible.');
-          const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
-          return { x: (left + Math.min(innerWidth, rect.right)) / 2, y: (top + Math.min(innerHeight, rect.bottom)) / 2 };
-        `));
+        const point = await evaluate<{ x: number; y: number }>(findRef(action.ref, CLICK_POINT_BODY));
         const button = { ...point, button: "left", clickCount: 1 };
+        await send("Input.dispatchMouseEvent", { ...point, type: "mouseMoved", button: "none", buttons: 0 });
         await send("Input.dispatchMouseEvent", { ...button, type: "mousePressed", buttons: 1 });
         await send("Input.dispatchMouseEvent", { ...button, type: "mouseReleased", buttons: 0 });
         break;
       }
       case "type":
-        await evaluate(findRef(action.ref, `
-          el.focus();
-          if (document.activeElement !== el) throw new Error('Element cannot be focused.');
-          if (el.isContentEditable) {
-            const selection = getSelection();
-            selection.selectAllChildren(el);
-          } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-            if (el.disabled || el.readOnly) throw new Error('Element is read-only.');
-            el.select();
-          } else {
-            throw new Error('Element is not editable.');
-          }
-        `));
+        await evaluate(findRef(action.ref, TYPE_PREPARE_BODY));
         if (action.text) await send("Input.insertText", { text: action.text });
         else await press("Backspace");
         if (action.submit) await press("Enter");
         break;
       case "press":
+        if (action.ref) await evaluate(findRef(action.ref, FOCUS_REF_BODY));
         await press(action.key, action.modifiers);
         break;
       case "scroll": {

@@ -123,6 +123,8 @@ interface Turn {
   costUsd: number;
   lastSummaryAt: number;
   thinking: boolean;
+  /** A tool call happened since the last text chunk: the next chunk starts a new paragraph. */
+  hadToolSinceText: boolean;
 }
 
 type GateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string; decisionId?: string };
@@ -374,6 +376,7 @@ export class AcpRunner {
       costUsd: 0,
       lastSummaryAt: 0,
       thinking: false,
+      hadToolSinceText: false,
     };
     const latest = core.runs.get(input.run.id);
     if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
@@ -685,8 +688,11 @@ export class AcpRunner {
         turn.thinking = false;
         const text = u.content?.type === "text" ? String(u.content.text ?? "") : "";
         if (!text) return;
-        turn.text += text;
-        this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: text });
+        let out = text;
+        if (turn.hadToolSinceText && turn.text && !turn.text.endsWith("\n") && !text.startsWith("\n")) out = `\n\n${text}`;
+        turn.hadToolSinceText = false;
+        turn.text += out;
+        this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: out });
         return;
       }
       case "agent_thought_chunk":
@@ -698,6 +704,7 @@ export class AcpRunner {
       case "tool_call":
       case "tool_call_update": {
         turn.thinking = false;
+        if (u.sessionUpdate === "tool_call" && turn.text) turn.hadToolSinceText = true;
         const id = String(u.toolCallId ?? "");
         if (!id) return;
         const prevMeta = turn.toolMeta.get(id);

@@ -11,7 +11,11 @@ interface PwLocator {
   press(k: string, o?: { timeout?: number }): Promise<void>;
   count(): Promise<number>;
 }
+interface PwKeyboard {
+  press(k: string): Promise<void>;
+}
 interface PwPage {
+  keyboard: PwKeyboard;
   goto(url: string, o?: { timeout?: number; waitUntil?: string }): Promise<unknown>;
   url(): string;
   title(): Promise<string>;
@@ -28,6 +32,13 @@ interface PwContext {
 }
 interface PwModule {
   chromium: { launchPersistentContext(dir: string, o: Record<string, unknown>): Promise<PwContext> };
+}
+
+/** Fold CDP modifier bits (Alt=1, Control=2, Meta=4, Shift=8) into a Playwright chord. */
+function withModifiers(key: string, modifiers: number): string {
+  const names = (["Alt", "Control", "Meta", "Shift"] as const).filter((_, i) => modifiers & (1 << i));
+  const present = new Set(key.split("+").slice(0, -1).map((part) => part === "Ctrl" ? "Control" : part));
+  return [...names.filter((name) => !present.has(name)), key].join("+");
 }
 
 /**
@@ -143,6 +154,17 @@ export class PlaywrightPod {
           if ((await loc.count()) === 0) throw new Error("Unknown ref. Take a fresh ARIA snapshot.");
           await loc.fill(a.text, { timeout });
           if (a.submit) await loc.press("Enter", { timeout });
+          break;
+        }
+        case "press": {
+          const key = a.modifiers ? withModifiers(a.key, a.modifiers) : a.key;
+          if (a.ref) {
+            const loc = page.locator(`[data-helm-ref="${a.ref.replace(/"/g, "")}"]`);
+            if ((await loc.count()) === 0) throw new Error("Unknown ref. Take a fresh ARIA snapshot.");
+            await loc.press(key, { timeout });
+          } else {
+            await page.keyboard.press(key);
+          }
           break;
         }
         case "screenshot": {
