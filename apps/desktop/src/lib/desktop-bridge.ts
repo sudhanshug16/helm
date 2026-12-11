@@ -159,6 +159,8 @@ export interface DesktopBrowserApi {
   onAppBadge?(listener: (badge: DesktopAppBadgeEvent) => void): () => void;
   /** Emitted when Web Apps are popped out into standalone windows or docked back. */
   onPopoutChanged?(listener: (appIds: string[]) => void): () => void;
+  /** Emitted after ⇧⌘C / Ctrl+Shift+C in a focused main-window tab copied its URL (the main process owns the clipboard write). */
+  onUrlCopied?(listener: (event: { url: string }) => void): () => void;
   /** Emitted when the user chooses "Hide from status bar" from a menu bar icon's right-click menu. */
   onTrayDisabled?(listener: (appId: string) => void): () => void;
 

@@ -657,6 +657,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           appBadges: { ...state.appBadges, [badge.appId]: { count: badge.count, hasDot: badge.hasDot } },
         })));
         const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set({ poppedOutApps }));
+        const unsubUrlCopied = api.onUrlCopied?.(() => get().notify("Copied URL"));
         const unsubTrayDisabled = api.onTrayDisabled?.((appId) => {
           const app = get().webApps.find((item) => item.id === appId);
           if (!app) return;
@@ -690,6 +691,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           unsubNotif?.();
           unsubBadge?.();
           unsubPopout?.();
+          unsubUrlCopied?.();
           unsubTrayDisabled?.();
           unsubFind?.();
           unsubMeta?.();

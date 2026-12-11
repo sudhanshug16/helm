@@ -133,8 +133,28 @@ export function modifierMask(event: { altKey: boolean; ctrlKey: boolean; metaKey
 export function isShellShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
   if (/^[pj,1-9]$/i.test(event.key)) return true;
+  // ⇧⌘C / Ctrl+Shift+C copies the current URL (bare ⌘C stays the page's text copy).
+  if (event.shiftKey && event.key.toLowerCase() === "c") return true;
   // ⌘T new tab / ⌘W close tab / ⌘L address bar, like Chrome.
   return /^[twl]$/i.test(event.key) && !event.shiftKey;
+}
+
+/**
+ * ⇧⌘C on macOS / Ctrl+Shift+C elsewhere: copy the current tab's URL, like Arc / Dia.
+ * Exactly the platform modifier + Shift (no Alt, no other modifier), so bare ⌘C / Ctrl+C keeps copying selected text.
+ */
+export function isCopyUrlShortcut(
+  event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean },
+  mac: boolean,
+): boolean {
+  if (!event.shiftKey || event.altKey || event.key.toLowerCase() !== "c") return false;
+  return mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+}
+
+/** The URL a "copy current URL" action should put on the clipboard: none for blank / `about:blank` pages. */
+export function copyableTabUrl(url: string | undefined | null): string | undefined {
+  const trimmed = url?.trim();
+  return trimmed && trimmed !== "about:blank" ? trimmed : undefined;
 }
 
 /** Map a pointer position (CSS px within the element) to logical viewport coordinates. */

@@ -14,7 +14,7 @@ import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
-import { currentTab, focusAddressBar } from "../lib/browser";
+import { copyableTabUrl, currentTab, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import { defaultRoleOf, errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
@@ -45,6 +45,8 @@ export const sections = [
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
 const platform = desktopPlatform();
+/** ⌘-based shortcuts on macOS (Helm Desktop, or a Mac browser in web mode); Ctrl-based elsewhere. */
+const macKeys = platform === "mac" || (platform === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
 
 function WindowControls() {
   const action = useAction();
@@ -162,6 +164,19 @@ async function copyUrl(url: string) {
   } catch (error) {
     notify(errorText(error));
   }
+}
+
+/**
+ * ⇧⌘C / Ctrl+Shift+C with the shell focused: copy the visible Web App / Browser tab's URL (with a toast).
+ * Other sections have no page on screen, so the clipboard is left alone (never a hidden tab's URL).
+ * A focused native page handles this in the main process instead (`BrowserManager.copyTabUrl`), without moving focus.
+ */
+export function handleCopyUrlShortcut(state: HelmState): boolean {
+  if (state.mode !== "live") return false;
+  const url = copyableTabUrl(currentTab(state)?.url);
+  if (!url) return false;
+  void copyUrl(url);
+  return true;
 }
 
 /**
@@ -345,6 +360,10 @@ export function AppShell() {
       }
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const key = event.key.toLowerCase();
+      if (isCopyUrlShortcut(event, macKeys)) {
+        if (!event.repeat && handleCopyUrlShortcut(useHelmStore.getState())) event.preventDefault();
+        return;
+      }
       if (key === "p" && !event.shiftKey) {
         event.preventDefault();
         if (useHelmStore.getState().mode === "live") setPalette((value) => !value);

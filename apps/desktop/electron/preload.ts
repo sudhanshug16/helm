@@ -57,6 +57,7 @@ const bridge: HelmDesktopBridge = {
     onNotification: (listener) => subscribe(EVENTS.notification, listener),
     onAppBadge: (listener) => subscribe(EVENTS.appBadgeChanged, listener),
     onPopoutChanged: (listener) => subscribe(EVENTS.appPopoutChanged, listener),
+    onUrlCopied: (listener) => subscribe(EVENTS.browserUrlCopied, listener),
     onTrayDisabled: (listener) => subscribe(EVENTS.appTrayDisabled, listener),
     findInPage: (input) => invoke(IPC.browserFind, input),
     stopFindInPage: (tabId) => invoke(IPC.browserStopFind, tabId),

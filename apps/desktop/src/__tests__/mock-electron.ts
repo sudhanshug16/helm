@@ -23,6 +23,8 @@ export const mockDialog: {
   showMessageBox: async () => ({ response: 2 }),
 };
 export const mockSystemPreferences: Record<string, unknown> = {};
+/** Every `clipboard.writeText` call, in order (tests may clear it). */
+export const mockClipboardWrites: string[] = [];
 
 let installed = false;
 
@@ -44,7 +46,7 @@ export function installMockElectron(): void {
     dialog: {
       showMessageBox: (...args: unknown[]) => mockDialog.showMessageBox(...args),
     },
-    clipboard: { readText: () => "", writeText: () => {} },
+    clipboard: { readText: () => "", writeText: (text: string) => { mockClipboardWrites.push(text); } },
     globalShortcut: {
       register: (accel: string, cb: () => void) => {
         if (mockGlobalShortcuts.has(accel)) return false;
@@ -54,6 +56,20 @@ export function installMockElectron(): void {
       unregister: (accel: string) => { mockGlobalShortcuts.delete(accel); },
     },
     screen: {},
+    // Inert stand-ins so modules like `browser-manager.ts` can be imported (only their pure methods are exercised).
+    Menu: class { static buildFromTemplate() { return { popup: () => {} }; } },
+    WebContentsView: class {},
+    MenuItem: class {},
+    protocol: { handle: () => {}, registerSchemesAsPrivileged: () => {} },
+    net: { fetch: async () => new Response("") },
+    nativeTheme: { shouldUseDarkColors: false, on: () => {} },
+    BaseWindow: class {},
+    powerMonitor: { on: () => {} },
+    Tray: class {},
+    app: { getPath: () => "/tmp", getVersion: () => "0.0.0", isPackaged: false, isReady: () => false, whenReady: () => new Promise(() => {}), on: () => {}, once: () => {} },
+    session: { fromPartition: () => ({}) },
+    ipcMain: { handle: () => {}, on: () => {} },
+    webContents: { fromId: () => undefined },
     shell: {},
     systemPreferences: mockSystemPreferences,
     nativeImage: {

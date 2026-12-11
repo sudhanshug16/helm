@@ -104,6 +104,8 @@ export const EVENTS = {
   browserExtensionsChanged: "helm-browser-extensions-changed",
   browserTargetUrl: "helm-browser-target-url",
   browserOpenSection: "helm-browser-open-section",
+  /** ⇧⌘C / Ctrl+Shift+C copied a focused main-window tab's URL in the main process: show the "Copied URL" toast. */
+  browserUrlCopied: "helm-browser-url-copied",
   tabNotificationClick: "helm-tab-notification-click",
   tabTargetUrl: "helm-tab-target-url",
   tabLoading: "helm-tab-loading",

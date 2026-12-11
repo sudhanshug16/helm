@@ -31,6 +31,7 @@ import {
   type RawWebNotification, type WebAppBadge,
 } from "../src/lib/web-app-routing";
 import { planNotificationIcon } from "../src/lib/notification-icons";
+import { copyableTabUrl, isCopyUrlShortcut } from "../src/lib/browser";
 import {
   PodBridge, TakeoverError, chromeClientHintHeaders, guardedCdp, isLoopbackOrigin, normalizeTabUrl, runBrowserAction, scrubUserAgent, windowOpenKind,
   type BridgeSocket,
@@ -1480,6 +1481,13 @@ export class BrowserManager {
       contents.openDevTools({ mode: "detach" });
       return;
     }
+    // ⇧⌘C / Ctrl+Shift+C: copy this page's URL right here. Focus stays on the page (no `focusShell()`),
+    // and it works the same in a popped-out Web App window, whose keys never reach the shell.
+    if (isCopyUrlShortcut({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift }, process.platform === "darwin")) {
+      event.preventDefault();
+      if (!input.isAutoRepeat) this.copyTabUrl(tab);
+      return;
+    }
     if (input.key === "Escape" && !mod && !input.alt && !input.control && !input.shift) {
       if (contents.isLoading()) contents.stop();
       this.win.webContents.send(EVENTS.shortcut, { key: "Escape", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false });
@@ -1522,6 +1530,17 @@ export class BrowserManager {
       if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") this.focusShell();
       this.win.webContents.send(EVENTS.shortcut, { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
     }
+  }
+
+  /** Copy an on-screen (or popped-out) tab's live URL to the OS clipboard; the main window shows the "Copied URL" toast. */
+  private copyTabUrl(tab: Tab): void {
+    const contents = tab.view.webContents;
+    const url = copyableTabUrl((!contents.isDestroyed() && contents.getURL()) || tab.info.url);
+    const poppedOut = [...this.popouts.values()].some((pop) => pop.tabId === tab.info.tabId);
+    // A hidden tab never overwrites the clipboard (it should not hold focus anyway).
+    if (!url || (!poppedOut && this.visibleId !== tab.info.tabId)) return;
+    clipboard.writeText(url);
+    if (!poppedOut && !this.disposed && !this.win.isDestroyed()) this.win.webContents.send(EVENTS.browserUrlCopied, { url });
   }
 
   private contextMenu(tab: Tab, params: Electron.ContextMenuParams): void {

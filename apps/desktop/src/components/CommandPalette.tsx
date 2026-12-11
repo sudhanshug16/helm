@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Blocks, Boxes, Brain, Clock, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
+import { Blocks, Boxes, Brain, Clock, Copy, CornerDownLeft, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
+import { copyableTabUrl, currentTab } from "../lib/browser";
 import { ProjectDot } from "./ProjectPicker";
 import { defaultRoleOf, useHelmStore, type Section, type SettingsTab } from "../store/useHelmStore";
 import { sidebarAgents } from "./SidebarNav";
@@ -38,8 +39,10 @@ const settingsItems: { id: SettingsTab; label: string }[] = [
 export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
   const {
     call, tasks, threads, history, facts, quiet, projects, activeProjectId, setActiveProject, openProjectModal, openTask, openThread, openFact, navigate, openSettings,
-    webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal, toggleAgentDrawer, inboxWaiting,
+    webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal, toggleAgentDrawer, inboxWaiting, currentUrl,
   } = useHelmStore(useShallow((state) => ({
+    // The on-screen Web App / Browser tab's URL (none on Board, Inbox, Settings, …), for "Copy current URL".
+    currentUrl: copyableTabUrl(currentTab(state)?.url),
     toggleAgentDrawer: state.toggleAgentDrawer,
     inboxWaiting: state.decisions.filter((item) => item.status === "pending").length + state.secretRequests.filter((item) => item.status === "pending").length,
     webApps: state.webApps, roles: state.roles, defaultId: defaultRoleOf(state)?.id, openWebApp: state.openWebApp, openAgent: state.openAgent,
@@ -86,6 +89,10 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       { key: "new-project", group: "Commands", title: "New project", icon: <FolderPlus size={15} />, run: () => openProjectModal({ mode: "create" }) },
       { key: "new-tab", group: "Commands", title: "New browser tab", meta: `${modKey}T`, icon: <Globe size={15} />, run: async () => { const tab = await openBrowserTab({ activate: true }); openBrowser(tab.tabId); } },
       { key: "reopen-tab", group: "Commands", title: "Reopen closed browser tab", meta: `⇧${modKey}T`, icon: <Undo2 size={15} />, run: () => useHelmStore.getState().reopenClosedBrowserTab() },
+      ...(currentUrl ? [{
+        key: "copy-url", group: "Commands", title: "Copy current URL", meta: `⇧${modKey}C`, icon: <Copy size={15} />,
+        run: () => navigator.clipboard.writeText(currentUrl).then(() => useHelmStore.getState().notify("Copied URL")),
+      }] : []),
       { key: "browser-history", group: "Commands", title: "Browser: History", meta: `${modKey}Y`, icon: <Clock size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("history"); } },
       { key: "browser-downloads", group: "Commands", title: "Browser: Downloads", meta: `⇧${modKey}J`, icon: <Download size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("downloads"); } },
       { key: "browser-extensions", group: "Commands", title: "Browser: Extensions", icon: <Puzzle size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("extensions"); } },
@@ -142,7 +149,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       ...commands,
     ];
   }, [term, tasks, history, remoteTasks, facts, remoteFacts, threads, newTask, call, quiet, navigate, projects, activeProjectId, setActiveProject,
-    openProjectModal, openTask, openThread, openFact, openSettings, webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal, toggleAgentDrawer, inboxWaiting]);
+    openProjectModal, openTask, openThread, openFact, openSettings, webApps, roles, defaultId, openWebApp, openAgent, openBrowserTab, openBrowser, openWebAppModal, toggleAgentDrawer, inboxWaiting, currentUrl]);
   const index = Math.min(selected, items.length - 1);
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }); }, [index]);
   const activate = (item?: Item) => {
