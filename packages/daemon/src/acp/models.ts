@@ -10,8 +10,10 @@ import {
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { probeClaudeCliModels } from "./claude-cli";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp, type AcpConfigOption, type AcpNewSessionResult } from "./client";
-import { resolveAcpLaunch, type Env } from "./presets";
+import { probeCodexAppServerModels } from "./codex-app-server";
+import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 
 export interface AcpModelsQuery {
   preset: AcpPreset;
@@ -120,11 +122,37 @@ const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : S
 /**
  * Launch a harness in an empty temp dir with no MCP servers and Helm
  * credentials stripped, read what `session/new` advertises, and kill it.
+ * `codex-acp` / `claude-acp` without a custom command ask the installed native
+ * CLI instead (`codex app-server` `model/list`, `claude --help`), matching the
+ * backend `AcpRunner` actually runs them on.
  * Throws on any failure (missing binary, sign-in needed, timeout).
  */
 export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegistryOptions): Promise<Parsed & { label: string }> {
   const env: Env = { ...opts.env };
   for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
+  const timeoutMs = opts.timeoutMs ?? 20_000;
+  if (!query.command) {
+    if (query.preset === "codex-acp") {
+      const codex = findExecutable("codex", env);
+      // Live `model/list` metadata from the installed binary: no CODEX_KNOWN_MODELS guesses appended.
+      if (codex) {
+        return probeCodexAppServerModels({
+          command: codex.path,
+          env,
+          timeoutMs,
+          clientVersion: opts.clientVersion,
+          ...(opts.probeCwd ? { cwd: opts.probeCwd } : {}),
+        });
+      }
+    } else if (query.preset === "claude-acp") {
+      const claude = findExecutable("claude", env);
+      if (claude) {
+        // Synchronous (`--version` + `--help`): cap each call so a wedged CLI can't stall the daemon for long.
+        const { version: _version, ...parsed } = probeClaudeCliModels({ command: claude.path, env, timeoutMs: Math.min(timeoutMs, 10_000) });
+        return parsed;
+      }
+    }
+  }
   const cwd = opts.probeCwd ?? join(tmpdir(), "helm-acp-probe");
   mkdirSync(cwd, { recursive: true });
   const launch = resolveAcpLaunch(
@@ -139,7 +167,6 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
     env,
     cwd,
   );
-  const timeoutMs = opts.timeoutMs ?? 20_000;
   let proc: AcpProcess | undefined;
   try {
     proc = new AcpProcess({

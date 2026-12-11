@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { AcpModelsResult, CODEX_KNOWN_MODELS, DaemonSystemMethods } from "@helm/protocol";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpModelRegistry, parseAcpModels, toReasoningEffort, type AcpModelRegistryOptions } from "../acp/models";
@@ -168,6 +168,57 @@ describe("AcpModelRegistry", () => {
     expect(reg.probes).toBe(1);
     await reg.get({ ...q, refresh: true });
     expect(reg.probes).toBe(2);
+  });
+});
+
+describe("native CLI model discovery", () => {
+  const MOCK_CODEX = join(import.meta.dir, "fixtures", "mock-codex-app-server.ts");
+  const bin = join(work, "native-bin");
+  const codexLog = join(work, "native-codex.log");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${MOCK_CODEX}" "$@"\n`);
+  writeFileSync(
+    join(bin, "claude"),
+    `#!/bin/sh\ncase "$1" in\n  --version) echo "2.1.341 (Claude Code)";;\n  --help) printf 'Options:\\n  --effort <level>  Effort level (low, medium, high)\\n';;\n  *) exit 1;;\nesac\n`,
+  );
+  chmodSync(join(bin, "codex"), 0o755);
+  chmodSync(join(bin, "claude"), 0o755);
+  const env = { PATH: bin, MOCK_CODEX_LOG: codexLog };
+
+  test("codex-acp → installed `codex app-server` model/list, live models only (no stale catalog guesses)", async () => {
+    const { reg } = registry(env);
+    const r = await reg.get({ preset: "codex-acp" });
+    expect(r.source).toBe("acp_probe");
+    expect(r.models.map((m) => m.id)).toEqual(["mock-large", "mock-small", "mock-xl"]);
+    expect(r.models.some((m) => CODEX_KNOWN_MODELS.some((k) => k.id === m.id))).toBe(false);
+    expect(r).toMatchObject({ defaultModelId: "mock-large", defaultEffort: "high" });
+    const methods = readFileSync(codexLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((f) => f.dir === "in").map((f) => f.m.method);
+    expect(methods).toContain("model/list");
+    expect(methods).not.toContain("session/new");
+  });
+
+  test("claude-acp → installed `claude` CLI (aliases + Anthropic models, efforts from --help)", async () => {
+    const { reg, spawns } = registry({ ...env, MOCK_MODELS_MODE: "codex-old" });
+    const r = await reg.get({ preset: "claude-acp" });
+    expect(r.source).toBe("acp_probe");
+    expect(r.models.map((m) => m.id)).toEqual(expect.arrayContaining(["opus", "sonnet", "claude-opus-5-5"]));
+    expect(r.efforts).toEqual(["low", "medium", "high"]);
+    expect(spawns()).toEqual([]);
+  });
+
+  test("an explicit custom command still probes over ACP session/new, even with the native CLI installed", async () => {
+    const { reg, spawns } = registry({ ...env, MOCK_MODELS_MODE: "codex-old" });
+    const r = await reg.get({ preset: "codex-acp", command: process.execPath, args: [AGENT] });
+    expect(spawns().length).toBe(1);
+    expect(r.models.map((m) => m.id)).toEqual(["gpt-5-codex", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]);
+  });
+
+  test("a failing native probe falls back to the catalog with a note", async () => {
+    writeFileSync(join(bin, "codex"), "#!/bin/sh\nexit 3\n");
+    const codex = await registry({ PATH: bin }).reg.get({ preset: "codex-acp" });
+    expect(codex.source).toBe("catalog");
+    expect(codex.note).toBeTruthy();
+    expect(codex.models.map((m) => m.id)).toContain("gpt-6.2-sol");
   });
 });
 

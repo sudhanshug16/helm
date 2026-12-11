@@ -35,7 +35,9 @@ import {
   type AcpStopReason,
   type AcpToolCallFields,
 } from "./client";
-import { resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
+import { ClaudeCliRunner } from "./claude-cli";
+import { CodexAppServerRunner } from "./codex-app-server";
+import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
 import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
@@ -136,6 +138,13 @@ const READ_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
  * `/mcp` passed into every session, streamed chunks mirrored as
  * `message.delta`, and every `session/request_permission` routed through the
  * owner's policy engine and Decision Inbox.
+ *
+ * `codex-acp` / `claude-acp` roles without a custom `acpCommand` run on the
+ * installed first-party CLI instead (`CodexAppServerRunner` over
+ * `codex app-server`, `ClaudeCliRunner` over `claude -p` stream-json); the
+ * Zed ACP adapters are only used when that CLI is not installed. `AcpRunner`
+ * stays the single entry point: it serializes turns per thread across all
+ * three backends and owns follow-up wakes / archive-time session drops.
  */
 export class AcpRunner {
   private readonly conns = new Map<string, Conn>();
@@ -149,10 +158,19 @@ export class AcpRunner {
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
   private sweepTimer?: ReturnType<typeof setInterval>;
+  /** Native `codex app-server` backend for `codex-acp` roles. */
+  private readonly codex: CodexAppServerRunner;
+  /** Native `claude` CLI backend for `claude-acp` roles. */
+  private readonly claude: ClaudeCliRunner;
 
-  constructor(private readonly opts: AcpRunnerOptions) {}
+  constructor(private readonly opts: AcpRunnerOptions) {
+    this.codex = new CodexAppServerRunner(opts);
+    this.claude = new ClaudeCliRunner(opts);
+  }
 
   start(): void {
+    this.codex.start();
+    this.claude.start();
     this.unsubscribe = this.opts.core.subscribe((e) => {
       if (e.type === "decision.resolved") {
         const waiters = this.decisionWaiters.get(e.decision.id);
@@ -173,6 +191,8 @@ export class AcpRunner {
   }
 
   stop(): void {
+    this.codex.stop();
+    this.claude.stop();
     this.unsubscribe?.();
     clearInterval(this.sweepTimer);
     for (const turn of this.turnsByRun.values()) this.releaseTurn(turn);
@@ -183,11 +203,25 @@ export class AcpRunner {
 
   /** Decisions opened by ACP permission requests (resolved in-band, not by the runtime's resume path). */
   ownsDecision(id: string): boolean {
-    return this.ownedDecisions.has(id);
+    return this.ownedDecisions.has(id) || this.codex.ownsDecision(id) || this.claude.ownsDecision(id);
   }
 
   busy(threadId: string): boolean {
-    return this.threadLocks.has(threadId);
+    return this.threadLocks.has(threadId) || this.codex.busy(threadId) || this.claude.busy(threadId);
+  }
+
+  /**
+   * The native backend for a role, when one applies: `codex-acp` → `codex`,
+   * `claude-acp` → `claude`, only with no custom `acpCommand` (pod overrides
+   * included) and only when the CLI is installed. Otherwise generic ACP.
+   */
+  private nativeRunnerFor(role: AgentRole): CodexAppServerRunner | ClaudeCliRunner | undefined {
+    const config = { ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] };
+    if (config.provider !== "acp" || config.acpCommand) return undefined;
+    const env = this.opts.env ?? process.env;
+    if (config.acpPreset === "codex-acp" && findExecutable("codex", env)) return this.codex;
+    if (config.acpPreset === "claude-acp" && findExecutable("claude", env)) return this.claude;
+    return undefined;
   }
 
   /** Start another run on the thread once its current ACP turn finishes. */
@@ -196,19 +230,30 @@ export class AcpRunner {
   }
 
   hasSession(threadId: string): boolean {
-    return this.sessions.has(threadId);
+    return this.sessions.has(threadId) || this.codex.hasSession(threadId) || this.claude.hasSession(threadId);
   }
 
   sessionInfo(threadId: string): { sessionId: string; pid: number } | undefined {
     const s = this.sessions.get(threadId);
-    return s ? { sessionId: s.sessionId, pid: s.conn.proc.pid } : undefined;
+    if (s) return { sessionId: s.sessionId, pid: s.conn.proc.pid };
+    return this.codex.sessionInfo(threadId) ?? this.claude.sessionInfo(threadId);
   }
 
-  /** Tool context for MCP calls the agent makes back into helmd (`X-Helm-Thread`). */
+  /**
+   * Tool context for MCP calls the agent makes back into helmd (`X-Helm-Role`
+   * + `X-Helm-Thread`): the active turn's run / requester from whichever
+   * backend is running the thread, else just the thread / task.
+   */
   toolContextFor(roleId: string, threadId: string): Partial<ToolContext> | undefined {
     const thread = this.opts.core.getThread(threadId);
     if (!thread || thread.roleId !== roleId) return undefined;
     const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
+    if (!turn) {
+      const native = this.codex.toolContextFor(roleId, threadId);
+      if (native?.runId) return native;
+      const claude = this.claude.toolContextFor(roleId, threadId);
+      if (claude?.runId) return claude;
+    }
     return {
       threadId: thread.id,
       ...(thread.taskId ? { taskId: thread.taskId } : {}),
@@ -216,13 +261,25 @@ export class AcpRunner {
     };
   }
 
-  /** Cancel the ACP turn for a Helm run: `session/cancel`, release pending permission waits, hard-kill after a grace period. */
-  cancel(runId: string): void {
+  /** Forget a thread's session on every backend (generic ACP, Codex, Claude). */
+  dropSession(threadId: string): void {
+    this.dropAcpSession(threadId);
+    this.codex.dropSession(threadId);
+    this.claude.dropSession(threadId);
+  }
+
+  /**
+   * Cancel the turn for a Helm run on whichever backend runs it. Generic ACP:
+   * `session/cancel`, release pending permission waits, hard-kill after a
+   * grace period. Returns true when a live turn was found.
+   */
+  cancel(runId: string): boolean {
+    if (this.codex.cancel(runId) || this.claude.cancel(runId)) return true;
     const turn = this.turnsByRun.get(runId);
-    if (!turn || turn.cancelled) return;
+    if (!turn || turn.cancelled) return false;
     this.releaseTurn(turn);
     const session = this.sessions.get(turn.thread.id);
-    if (!session) return;
+    if (!session) return true;
     acp.cancel(session.conn.proc, session.sessionId);
     const timer = setTimeout(() => {
       if (this.turnsByRun.get(runId) === turn) {
@@ -231,6 +288,7 @@ export class AcpRunner {
       }
     }, this.opts.cancelGraceMs ?? 10_000);
     (timer as { unref?: () => void }).unref?.();
+    return true;
   }
 
   /* --------------------------------- turns --------------------------------- */
@@ -244,7 +302,7 @@ export class AcpRunner {
     this.threadLocks.set(threadId, chained);
     await prev;
     try {
-      return await this.turnLocked(input);
+      return await this.dispatch(input);
     } finally {
       unlock();
       if (this.threadLocks.get(threadId) === chained) {
@@ -252,6 +310,23 @@ export class AcpRunner {
         this.afterThreadIdle(input);
       }
     }
+  }
+
+  /**
+   * Route a turn (already serialized by this runner's thread lock) to its
+   * backend. The native runners take their own per-thread lock too; it is
+   * always uncontended here, and since `requestWake` only ever reaches this
+   * runner, follow-up wakes fire exactly once, from `afterThreadIdle` below.
+   * A thread whose role switched backends drops its stale sessions elsewhere,
+   * so switching back starts fresh instead of resuming a gapped history.
+   */
+  private dispatch(input: AcpTurnInput): Promise<AcpTurnResult> {
+    const threadId = input.thread.id;
+    const native = this.nativeRunnerFor(input.role);
+    for (const other of [this.codex, this.claude]) if (other !== native && other.hasSession(threadId)) other.dropSession(threadId);
+    if (!native) return this.turnLocked(input);
+    this.dropAcpSession(threadId);
+    return native.runTurn(input);
   }
 
   private afterThreadIdle(input: AcpTurnInput): void {
@@ -325,7 +400,7 @@ export class AcpRunner {
       return { text: turn.text.trim(), messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
     } catch (e) {
       if (turn.cancelled) return { ...cancelled(), toolCalls: [...turn.toolCalls.values()] };
-      if (!conn.proc.alive) this.dropSession(input.thread.id);
+      if (!conn.proc.alive) this.dropAcpSession(input.thread.id);
       throw e;
     } finally {
       turn.abort.abort();
@@ -397,7 +472,7 @@ export class AcpRunner {
       if (existing.model === input.role.modelConfig.model && existing.effort === input.role.modelConfig.effort) return existing;
       if (await this.trySwitchSessionModel(existing, input.role)) return existing;
     }
-    if (existing) this.dropSession(input.thread.id);
+    if (existing) this.dropAcpSession(input.thread.id);
 
     const conn = await this.connection(launch, env);
     let res: AcpNewSessionResult;
@@ -572,7 +647,7 @@ export class AcpRunner {
     return conn;
   }
 
-  private dropSession(threadId: string): void {
+  private dropAcpSession(threadId: string): void {
     const s = this.sessions.get(threadId);
     if (!s) return;
     this.sessions.delete(threadId);
@@ -582,7 +657,7 @@ export class AcpRunner {
   private sweep(): void {
     const idleMs = this.opts.idleMs ?? 15 * 60_000;
     const now = Date.now();
-    for (const [threadId, s] of this.sessions) if (!this.busy(threadId) && now - s.lastUsed > idleMs) this.dropSession(threadId);
+    for (const [threadId, s] of this.sessions) if (!this.busy(threadId) && now - s.lastUsed > idleMs) this.dropAcpSession(threadId);
     for (const [key, c] of this.conns) {
       if (!c.sessions.size && !c.turns.size && now - c.lastUsed > idleMs) {
         this.conns.delete(key);

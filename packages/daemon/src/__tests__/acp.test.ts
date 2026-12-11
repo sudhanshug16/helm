@@ -484,6 +484,32 @@ describe("ACP agent runs inside Helm", () => {
     expect(direct.find((a) => a.preset === "opencode")?.version).toBeUndefined();
   });
 
+  test("acp.discover prefers the native `codex` / `claude` CLIs over the ACP adapters and npx", async () => {
+    const bin = join(work, "native-bin");
+    mkdirSync(bin, { recursive: true });
+    for (const [name, out] of [["codex", "codex-cli 0.176.0"], ["claude", "2.1.341 (Claude Code)"], ["npx", "11.0.0"], ["codex-acp", "codex-acp 0.9.0"]] as const) {
+      writeFileSync(join(bin, name), `#!/bin/sh\necho '${out}'\n`);
+      chmodSync(join(bin, name), 0o755);
+    }
+    const by = Object.fromEntries((await discoverAcpAgents({ env: { PATH: bin, HOME } })).map((a) => [a.preset, a]));
+    // Native wins even over an installed `codex-acp` adapter binary.
+    expect(by["codex-acp"]).toMatchObject({
+      installed: true, available: true, source: "path", command: join(bin, "codex"), path: join(bin, "codex"),
+      args: ["app-server", "--stdio"], version: "0.176.0", note: expect.stringContaining("Native Codex CLI"),
+    });
+    expect(by["claude-acp"]).toMatchObject({
+      installed: true, available: true, source: "path", command: join(bin, "claude"), path: join(bin, "claude"),
+      args: ["-p", "--output-format", "stream-json"], version: "2.1.341", note: expect.stringContaining("Native Claude Code CLI"),
+    });
+    // Without the native CLIs: the installed adapter binary, else npx.
+    rmSync(join(bin, "codex"));
+    rmSync(join(bin, "claude"));
+    const fallback = Object.fromEntries((await discoverAcpAgents({ env: { PATH: bin, HOME }, probeVersions: false })).map((a) => [a.preset, a]));
+    expect(fallback["codex-acp"]).toMatchObject({ installed: true, command: join(bin, "codex-acp"), args: [] });
+    expect(fallback["codex-acp"]?.note).toBeUndefined();
+    expect(fallback["claude-acp"]).toMatchObject({ installed: false, available: true, source: "npx", command: join(bin, "npx"), args: ["-y", "@zed-industries/claude-agent-acp"] });
+  });
+
   test("direct-API providers are untouched and ACP roles never reach the LLM router", async () => {
     await expect(t.daemon.llm.complete({ config: role.modelConfig, system: "", messages: [], tools: [] })).rejects.toThrow(/ACP runner/);
     const builder = t.daemon.core.upsertRole({
