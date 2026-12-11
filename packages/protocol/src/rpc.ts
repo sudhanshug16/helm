@@ -32,6 +32,7 @@ import {
   MacroSummarySchema,
   MacroUiRenderResultSchema,
 } from "./macros";
+import { ActivityListInput, ActivityListResult, ActivityRecordInput } from "./activity";
 import { DiagnosticsResult } from "./diagnostics";
 import { PodDiagnosticsBundle } from "./diag-log";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
@@ -671,6 +672,21 @@ export const DaemonSystemMethods = {
     z.object({ id: MacroIdSchema, message: z.string().trim().min(1).optional() }),
     z.object({ manifest: MacroManifestSchema, commitSha: z.string().optional() }),
     "Publish a personal macro to the org's shared macros repo via Helm Hub.",
+  ),
+  "activity.record": method(
+    ActivityRecordInput,
+    z.object({ ok: z.literal(true), recorded: z.number().int().nonnegative() }),
+    "Record a batch of Helm navigation visits (and the owner's current view) for agent context. Pod-local; URLs are sanitized.",
+  ),
+  "activity.list": method(
+    ActivityListInput.default({ limit: 25, kind: "all" }),
+    ActivityListResult,
+    "What the owner is looking at now plus their recent navigation across Helm (Web Apps, Browser tabs, Board tasks, threads, Macros, Clips, …), newest first.",
+  ),
+  "activity.clear": method(
+    z.object({}).default({}),
+    z.object({ ok: z.literal(true), cleared: z.number().int().nonnegative() }),
+    "Delete all recorded navigation history and the current-view snapshot on this pod.",
   ),
 };
 export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;

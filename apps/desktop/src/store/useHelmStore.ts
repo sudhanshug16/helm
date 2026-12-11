@@ -198,6 +198,9 @@ interface HelmStore extends Snapshot {
   memoryEntity?: string;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
+  /** Selection a section view reports for activity context (selected macro / clip). */
+  viewDetail?: { section: Section; entityId: string; title?: string };
+  setViewDetail(detail?: { section: Section; entityId: string; title?: string }): void;
   updateClient?: ClientUpdateRegistration;
   clientUpdating?: string;
   clientUpdateProgress?: ClientUpdateProgress;
@@ -1003,6 +1006,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
     openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
+    setViewDetail: (viewDetail) => {
+      const current = get().viewDetail;
+      if (current?.section === viewDetail?.section && current?.entityId === viewDetail?.entityId && current?.title === viewDetail?.title) return;
+      set({ viewDetail });
+    },
     openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, taskId: undefined })),
     openPods: () => set({ section: "settings", settingsTab: "pods", taskId: undefined }),
     openUpdates: () => set({ section: "settings", settingsTab: "updates", taskId: undefined }),

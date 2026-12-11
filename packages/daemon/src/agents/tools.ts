@@ -1,5 +1,9 @@
 import type { HelmCore } from "@helm/core";
 import {
+  ActivityKindFilter,
+  ACTIVITY_LIST_DEFAULT_LIMIT,
+  ACTIVITY_LIST_MAX_LIMIT,
+  activityLabel,
   AgentId,
   AgentKind,
   BrowserAction,
@@ -90,6 +94,25 @@ const compactTask = (t: Task) => ({
   pr: t.pr ? { repo: t.pr.repo, number: t.pr.number, ciStatus: t.pr.ciStatus, codexClean: t.pr.codexClean, headSha: t.pr.headSha } : undefined,
   updatedAt: t.updatedAt,
 });
+
+/** `helm_user_activity` output: current view + newest-first visits with readable ages and follow-up handles. */
+export function userActivityView(core: HelmCore, q: { limit?: number; sinceMinutes?: number; kind?: ActivityKindFilter; query?: string }) {
+  const nowMs = core.clock().getTime();
+  const agoSec = (ts: string) => Math.max(0, Math.round((nowMs - Date.parse(ts)) / 1000));
+  const current = core.activity.current();
+  const entries = core.activity.list(q).map(({ source: _source, section: _section, ...entry }) => ({
+    agoSec: agoSec(entry.ts),
+    label: activityLabel(entry),
+    ...entry,
+  }));
+  return {
+    ...(current ? { current: { ...current, agoSec: agoSec(current.capturedAt) } } : {}),
+    entries,
+    ...(!current && !entries.length
+      ? { note: "No activity recorded yet (the user may have turned off sharing navigation context in Helm Settings → Dictation)." }
+      : {}),
+  };
+}
 
 /** Register Helm's canonical tool surface (tasks, threads, agents, memory, decisions, browser, MCP, CLIs, Slack, Android). */
 export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
@@ -740,6 +763,25 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       s.browser.requestTakeover(i.tabId, i.reason);
       return { ok: true, paused: true };
     },
+  });
+
+  /* ---------------------------- user activity ---------------------------- */
+
+  t({
+    name: "helm_user_activity",
+    title: "User's current view & recent Helm activity",
+    description:
+      "Inspect what the user is currently looking at in Helm (active Web App, Browser tab, Board task, Agent thread, Macro, Clip, or frontmost OS app) and their recent navigation history across all of Helm — not just web pages, including every Helm section, task, thread, macro, and clip they visited. Use it when the user says \"what I'm looking at\", \"this page/order/task\", or \"the thing I checked a minute ago\". Entries are newest first with `agoSec`; follow up with helm_browser_action(tabId), helm_thread_read(entityId), or helm_task_get(entityId).",
+    input: z.object({
+      limit: z.number().int().min(1).max(ACTIVITY_LIST_MAX_LIMIT).default(ACTIVITY_LIST_DEFAULT_LIMIT).describe("Max history entries (default 25, max 100)"),
+      sinceMinutes: z.number().positive().max(20_160).optional().describe("Only visits from the last N minutes"),
+      kind: ActivityKindFilter.default("all").describe("all | web (Web Apps + Browser tabs) | helm (Helm sections) | one kind: web_app, browser_tab, board, task, agent, thread, inbox, macro, clip, memory, settings, os_app"),
+      query: z.string().trim().max(200).optional().describe("Case-insensitive match on title, URL, app name, or entity id"),
+    }),
+    policyName: "helm.activity.read",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i) => userActivityView(core, i),
   });
 
   /* ------------------------------ MCP & CLIs ----------------------------- */

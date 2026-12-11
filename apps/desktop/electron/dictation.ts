@@ -59,6 +59,70 @@ async function detectFrontmostAppName(): Promise<string | undefined> {
   return undefined;
 }
 
+/** Frontmost OS app + window title (Talk to Agent context). Every field is best-effort. */
+export interface FrontmostWindowInfo {
+  appName?: string;
+  windowTitle?: string;
+}
+
+/**
+ * The window title needs Accessibility on macOS; without it System Events throws, which the
+ * `try` swallows so the app name still comes back. One osascript round-trip, short timeout.
+ */
+const FRONTMOST_WINDOW_SCRIPT = [
+  'tell application "System Events"',
+  "set p to first application process whose frontmost is true",
+  "set n to name of p",
+  'set t to ""',
+  "try",
+  "set t to name of front window of p",
+  "end try",
+  "end tell",
+  "return n & linefeed & t",
+];
+
+/** Parse `name\ntitle` printed by {@link FRONTMOST_WINDOW_SCRIPT} (missing value / empty → undefined). */
+export function parseFrontmostWindowOutput(stdout: string): FrontmostWindowInfo {
+  const [rawName = "", ...rest] = stdout.split(/\r?\n/);
+  const clean = (value: string, max: number) => {
+    const text = value.trim();
+    return text && text !== "missing value" ? text.slice(0, max) : undefined;
+  };
+  const appName = clean(rawName, 200);
+  const windowTitle = clean(rest.join(" "), 500);
+  return { ...(appName && { appName }), ...(windowTitle && windowTitle !== appName && { windowTitle }) };
+}
+
+async function detectFrontmostWindow(platform: NodeJS.Platform): Promise<FrontmostWindowInfo> {
+  try {
+    if (platform === "darwin") {
+      const res = await runCommand("osascript", FRONTMOST_WINDOW_SCRIPT.flatMap((line) => ["-e", line]), 1200);
+      return res.ok && res.stdout ? parseFrontmostWindowOutput(res.stdout) : {};
+    }
+    if (platform === "linux") {
+      const [title, pid] = await Promise.all([
+        runCommand("xdotool", ["getactivewindow", "getwindowname"], 800),
+        runCommand("xdotool", ["getactivewindow", "getwindowpid"], 800),
+      ]);
+      let appName: string | undefined;
+      if (pid.ok && /^\d+$/.test(pid.stdout)) {
+        try { appName = readFileSync(`/proc/${pid.stdout}/comm`, "utf8").trim() || undefined; } catch { /* best effort */ }
+      }
+      const windowTitle = title.ok && title.stdout ? title.stdout.slice(0, 500) : undefined;
+      return { ...(appName && { appName }), ...(windowTitle && { windowTitle }) };
+    }
+  } catch { /* never block Talk to Agent on OS introspection */ }
+  return {};
+}
+
+/** What the owner was looking at when Talk to Agent started (sent with `mode: "agent"` toggles). */
+export interface DictationViewInfo {
+  /** Any Helm window (main or a popped-out Web App) is focused. */
+  helmFocused: boolean;
+  focusedOsApp?: string;
+  focusedOsWindowTitle?: string;
+}
+
 const HUD_HTML = `<!doctype html>
 <html>
 <head>
@@ -348,14 +412,41 @@ export class DictationManager {
     }
   }
 
-  private async triggerToggle(action: ModifierHotkeyAction = "toggle", mode: DictationHotkeyMode = "dictate"): Promise<void> {
-    if (this.disposed || this.win.isDestroyed()) return;
+  /** Toggle IPC sends, in hotkey order (an agent start's OS capture must never land after its stop). */
+  private toggleQueue: Promise<unknown> = Promise.resolve();
+
+  private triggerToggle(action: ModifierHotkeyAction = "toggle", mode: DictationHotkeyMode = "dictate"): Promise<void> {
+    if (this.disposed || this.win.isDestroyed()) return Promise.resolve();
     const helmFocused = this.win.isFocused();
-    // Stopping needs no target app; skip the osascript round-trip so push-to-talk release is instant.
-    const appName = helmFocused ? "Helm" : action === "stop" ? undefined : await detectFrontmostAppName();
-    if (!this.win.isDestroyed()) {
-      this.win.webContents.send(EVENTS.dictationToggle, { appName, helmFocused, action, mode });
-    }
+    // Captured now (in parallel), delivered in order.
+    const payload = (async () => {
+      if (mode === "agent" && action !== "stop") {
+        // Recording start: what the owner was looking at when they pressed the hotkey.
+        const view = await this.captureViewInfo();
+        return { appName: helmFocused ? "Helm" : view.focusedOsApp, helmFocused, action, mode, view };
+      }
+      // Stopping needs no target app; skip the osascript round-trip so push-to-talk release is instant.
+      const appName = helmFocused ? "Helm" : action === "stop" ? undefined : await detectFrontmostAppName();
+      return { appName, helmFocused, action, mode };
+    })();
+    const send = this.toggleQueue.then(() => payload).then((message) => {
+      if (!this.win.isDestroyed()) this.win.webContents.send(EVENTS.dictationToggle, message);
+    });
+    this.toggleQueue = send.catch(() => {});
+    return send;
+  }
+
+  /** Helm focus (main or popped-out window) and, when another app is in front, its name + window title. */
+  async captureViewInfo(): Promise<DictationViewInfo> {
+    const focused = typeof BrowserWindow.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() : null;
+    const helmFocused = this.win.isFocused() || Boolean(focused && !focused.isDestroyed() && focused !== this.hud);
+    if (helmFocused) return { helmFocused };
+    const front = await detectFrontmostWindow(this.platform);
+    return {
+      helmFocused: false,
+      ...(front.appName && { focusedOsApp: front.appName }),
+      ...(front.windowTitle && { focusedOsWindowTitle: front.windowTitle }),
+    };
   }
 
   /* ---------------------------- floating HUD ---------------------------- */

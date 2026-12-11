@@ -111,6 +111,13 @@ export interface DesktopShortcutRegistration {
   agentErrorCode?: string;
 }
 
+/** Talk to Agent: whether any Helm window had focus, else the frontmost OS app + window title (best-effort). */
+export interface DesktopDictationViewInfo {
+  helmFocused: boolean;
+  focusedOsApp?: string;
+  focusedOsWindowTitle?: string;
+}
+
 export interface DesktopDictationApi {
   /** `shortcut` is an Electron accelerator or a single-modifier token like `RightOption` (macOS). */
   configureShortcut(input: { enabled: boolean; shortcut: string; agentShortcut?: string; agentName?: string }): Promise<DesktopShortcutRegistration>;
@@ -128,7 +135,11 @@ export interface DesktopDictationApi {
   /** Bring Helm's main window to the front (optional: older builds lack it). */
   focusMainWindow?(): Promise<void>;
   /** `action`: `toggle` (default), or `start` / `stop` for push-to-talk holds of a single-modifier hotkey. */
-  onToggle(listener: (payload: { appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop"; mode?: DesktopDictationMode }) => void): () => void;
+  onToggle(listener: (payload: {
+    appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop"; mode?: DesktopDictationMode;
+    /** Talk to Agent only: focus + frontmost OS window at the moment the hotkey was pressed. */
+    view?: DesktopDictationViewInfo;
+  }) => void): () => void;
   onCancel(listener: () => void): () => void;
 }
 
