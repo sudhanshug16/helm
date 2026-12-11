@@ -17,6 +17,7 @@ import {
   formatPointMessage,
   parsePointContext,
   pointAppLabel,
+  pointToolStatus,
   readPointAskConfig,
   type PointAgentOption,
   type PointAskConfig,
@@ -131,7 +132,7 @@ export function buildPointChatSnapshot(input: {
   }
   if (latest?.status === "failed") return { ...base, phase: "error", error: latest.error ?? "The agent run failed.", messages };
   if (latest && ACTIVE_RUN.has(latest.status)) {
-    const status = runningTool ? `Running ${runningTool.tool}…` : streams.length ? undefined : "Thinking…";
+    const status = runningTool ? pointToolStatus(runningTool.tool) : streams.length ? undefined : "Thinking…";
     return { ...base, phase: "working", ...(status && { status }), messages };
   }
   // Woken but the run hasn't been reported yet.

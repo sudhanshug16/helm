@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Crosshair, ShieldCheck, X } from "lucide-react";
+import { Crosshair, MousePointerClick, ShieldCheck, SquareDashedMousePointer, X } from "lucide-react";
 import type { DictationConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { Panel, Toggle, useAction } from "../components/ui";
+import { Kbd, Panel, Toggle, useAction } from "../components/ui";
 import { getDesktopBridge } from "../lib/desktop-bridge";
 import { resolveVoiceAgent } from "../lib/dictation-recorder";
 import { getLastPointAskRegistration, reservedHotkeys, startPointAsk, syncPointAsk } from "../lib/point-ask";
@@ -35,6 +35,7 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
   const reserved = reservedHotkeys(dictation);
   const talkAgent = resolveVoiceAgent(store, dictation.agentRoleId);
   const roleExists = Boolean(config.agentRoleId && roles.some((role) => role.id === config.agentRoleId));
+  const hotkeyLabel = config.enabled && config.shortcut ? formatAcceleratorLabel(config.shortcut, isMac) : undefined;
 
   const commit = async (patch: Partial<PointAskConfig>, toast?: string) => {
     const next = { ...config, ...patch };
@@ -50,18 +51,28 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
     <Panel
       title="Point & Ask"
       icon={Crosshair}
-      actions={desktop ? (
-        <button type="button" className="btn btn-sm" data-point-ask-try
-          onClick={() => void action.run(() => startPointAsk())}>
-          <Crosshair size={12} /> Try it
-        </button>
-      ) : undefined}
+      actions={<>
+        {hotkeyLabel && <span className="hidden sm:inline-flex" data-point-ask-hotkey-badge title="Point & Ask hotkey"><Kbd>{hotkeyLabel}</Kbd></span>}
+        {desktop && (
+          <button type="button" className="btn btn-sm" data-point-ask-try
+            onClick={() => void action.run(() => startPointAsk())}>
+            <Crosshair size={12} /> Try it
+          </button>
+        )}
+      </>}
     >
       <div className="flex flex-col gap-4 p-4" data-point-ask-settings>
-        <p className="text-xs text-fg-2">
-          Press the hotkey over any app, click an element (or drag a region) and ask an agent about it in a floating chat —
-          without switching apps. Also in the Command Palette and the menu bar.
-        </p>
+        <div className="flex flex-col gap-2.5">
+          <p className="text-xs leading-relaxed text-fg-2">
+            Point at anything on screen and ask an agent about it in a floating chat — without switching apps.
+            Also in the Command Palette and the menu bar.
+          </p>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-2xs text-fg-3">
+            <span className="inline-flex items-center gap-1.5"><MousePointerClick size={12} className="text-fg-2" /> Click to snap to an element</span>
+            <span className="inline-flex items-center gap-1.5"><SquareDashedMousePointer size={12} className="text-fg-2" /> Drag to capture a region</span>
+            <span className="inline-flex items-center gap-1.5"><Kbd>esc</Kbd> cancels</span>
+          </div>
+        </div>
         {!desktop && <p className="text-2xs text-fg-3">Available in Helm Desktop.</p>}
         <Toggle
           name="point-ask-enabled"
@@ -120,13 +131,14 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
           </label>
         </div>
         {isMac && (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-field/40 px-3 py-2.5 text-2xs text-fg-3">
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-field px-3 py-2.5 text-2xs leading-relaxed text-fg-3">
+            <ShieldCheck size={14} className="shrink-0 text-fg-3" />
             <span className="min-w-0 flex-1">
               Snapping to elements in other apps uses macOS Accessibility. Without it you can still drag to select a region,
               and snapping inside Helm's own tabs always works. Region screenshots need Screen Recording.
             </span>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => openSettings("permissions")}>
-              <ShieldCheck size={11} /> Permissions
+              Open Permissions
             </button>
           </div>
         )}

@@ -31,11 +31,14 @@ import type {
   DesktopPointAskConfigureInput, DesktopPointAskRegistration, DesktopReservedShortcut,
 } from "../src/lib/desktop-bridge";
 import {
-  pointAppLabel, pointSummary,
+  pointAppLabel, pointIconKind, pointSummary,
   type PointAgentOption, type PointChatMessage, type PointChatSnapshot, type PointHoverResult, type PointOverlayState,
   type PointPopoverState, type PointRect, type PointScreenshot, type PointTarget,
 } from "../src/lib/point-context";
-import { intersectRect, placePopover, rectContains, resizePopover, toLocalRect, type PopoverPlacement } from "../src/lib/point-geometry";
+import {
+  composeCardHeight, intersectRect, placePopover, POINT_CHAT_CARD, POINT_COMPOSE_CARD, POINT_POPOVER_GAP, popoverWindowSize,
+  rectContains, resizePopover, toLocalRect, type PopoverPlacement,
+} from "../src/lib/point-geometry";
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
@@ -45,9 +48,9 @@ import { normalizeBounds, ScreenPointHelper, ScreenPointHelperError, findScreenP
 /** Isolated JS world for DOM hit-tests inside web pages (page scripts cannot see or spoof it). */
 const POINT_WORLD_ID = 1999;
 const DOM_HIT_TIMEOUT_MS = 450;
-/** Popover sizes include the page's 8px transparent padding around the card (room for its shadow). */
-export const COMPOSE_SIZE = { width: 476, height: 112 } as const;
-export const CHAT_SIZE = { width: 456, height: 380 } as const;
+/** Popover window sizes: the card plus the page's transparent shadow pad (`point-geometry.ts`). */
+export const COMPOSE_SIZE = popoverWindowSize(POINT_COMPOSE_CARD);
+export const CHAT_SIZE = popoverWindowSize(POINT_CHAT_CARD);
 const MAX_SCREENSHOT_EDGE = 1600;
 const KEEP_SCREENSHOTS = 40;
 const ACCESSIBILITY_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
@@ -90,6 +93,17 @@ const text = (value: unknown, max = 600): string | undefined => {
 
 function hostOf(url: string | undefined): string | undefined {
   try { return url ? new URL(url).hostname.replace(/^www\./, "") || undefined : undefined; } catch { return undefined; }
+}
+
+/** Links from the mini-chat open in the default browser only when they are plain web / mail URLs. */
+export function safeExternalUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 2000) return undefined;
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === "https:" || url.protocol === "http:" || url.protocol === "mailto:" ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** DOM hit-test result (viewport CSS px) → screen-space target, clipped to the surface. */
@@ -482,6 +496,13 @@ export class ScreenPointManager {
         return { ok: true };
       case "send":
         return fromPopover ? this.send(session, payload.text, payload.agentRoleId) : undefined;
+      case "fit":
+        return fromPopover ? this.fitPopover(session, payload.height) : undefined;
+      case "open-link": {
+        const url = fromPopover ? safeExternalUrl(payload.url) : undefined;
+        if (url) await shell.openExternal(url).catch(() => {});
+        return { ok: Boolean(url) };
+      }
       case "copy":
         if (fromPopover && typeof payload.text === "string") clipboard.writeText(payload.text.slice(0, 200_000));
         return { ok: true };
@@ -534,6 +555,7 @@ export class ScreenPointManager {
       token,
       local: toLocalRect(visible, origin),
       appLabel: pointAppLabel(found.target),
+      icon: pointIconKind(found.target),
       ...(snippet && { snippet: snippet.length > 60 ? `${snippet.slice(0, 59)}…` : snippet }),
       ...(found.hint && { hint: found.hint }),
     };
@@ -666,7 +688,7 @@ export class ScreenPointManager {
     if (this.session !== session) return;
     if (screenshot) session.selected.screenshot = screenshot;
 
-    const placed = placePopover(target.bounds, COMPOSE_SIZE, session.display.workArea, { gap: 4, margin: 4 });
+    const placed = placePopover(target.bounds, COMPOSE_SIZE, session.display.workArea, { gap: POINT_POPOVER_GAP, margin: 0 });
     session.placement = placed.placement;
     const agentRoleId = this.config.agentRoleId && this.config.agents.some((a) => a.id === this.config.agentRoleId)
       ? this.config.agentRoleId : this.config.agents[0]?.id;
@@ -679,6 +701,8 @@ export class ScreenPointManager {
       summary: pointSummary(target),
       snippet: (target.snippet || target.title || "").replace(/\s+/g, " ").trim().slice(0, 90),
       ...(screenshot?.thumbDataUrl && { thumb: screenshot.thumbDataUrl }),
+      icon: pointIconKind(target),
+      growUp: placed.placement === "above",
       agents: this.config.agents,
       ...(agentRoleId && { agentRoleId }),
       dictationAvailable: this.config.dictationAvailable,
@@ -727,7 +751,7 @@ export class ScreenPointManager {
       state.phase = "chat";
       const popover = session.popover;
       if (popover && !popover.isDestroyed()) {
-        const next = resizePopover(popover.getBounds(), CHAT_SIZE, session.display.workArea, { keepBottom: session.placement === "above", margin: 4 });
+        const next = resizePopover(popover.getBounds(), CHAT_SIZE, session.display.workArea, { keepBottom: session.placement === "above", margin: 0 });
         popover.setResizable(true);
         popover.setBounds(next);
         popover.setResizable(false);
@@ -741,6 +765,20 @@ export class ScreenPointManager {
       }
     }
     this.pushPopover(session);
+    return { ok: true };
+  }
+
+  /** Composer only: grow / shrink the window to the card's natural height (auto-growing input, agent menu). */
+  private fitPopover(session: PointSession, rawHeight: unknown): { ok: boolean } {
+    const popover = session.popover;
+    if (!popover || popover.isDestroyed() || session.popoverState?.phase !== "compose") return { ok: false };
+    const size = popoverWindowSize({ width: POINT_COMPOSE_CARD.width, height: composeCardHeight(rawHeight) });
+    const current = popover.getBounds();
+    if (current.width === size.width && current.height === size.height) return { ok: true };
+    const next = resizePopover(current, size, session.display.workArea, { keepBottom: session.placement === "above", margin: 0 });
+    popover.setResizable(true);
+    popover.setBounds(next);
+    popover.setResizable(false);
     return { ok: true };
   }
 
