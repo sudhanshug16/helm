@@ -96,7 +96,7 @@ describe("groupTranscriptItems", () => {
 });
 
 describe("ToolCallsGroup", () => {
-  test("collapsed by default: quiet link text, no bright pill badges, hides individual calls", () => {
+  test("collapsed by default: one calm disclosure chip, no bright pill badges, hides individual calls", () => {
     const calls = [
       call(1, { tool: "acp.read", input: { Path: "/etc/secret" } }),
       call(2, { tool: "acp.execute", status: "failed", error: "denied" }),
@@ -104,8 +104,9 @@ describe("ToolCallsGroup", () => {
     const html = renderToStaticMarkup(<ToolCallsGroup calls={calls} between />);
     expect(html).toContain("2 tool calls · 1 failed");
     expect(html).toContain('aria-expanded="false"');
-    expect(html).toContain("text-fg-3");
-    expect(html).toContain("hover:underline");
+    expect(html).toContain('data-tool-calls-group="2"');
+    expect(html).toMatch(/<button type="button" aria-expanded="false" class="[^"]*rounded-lg border/);
+    expect(html).toContain("text-bad"); // the wrench glyph flags the failure quietly
     expect(html).not.toContain("pill-ok");
     expect(html).not.toContain("pill-bad");
     expect(html).not.toContain("acp.read");
@@ -121,14 +122,16 @@ describe("ToolCallsGroup", () => {
     expect(multi).toContain("acp.read");
     expect(multi).toContain("src/app.ts");
     expect(multi).toContain("acp.execute");
-    expect(multi).toContain("· failed");
+    expect(multi).toContain(">failed</span>");
+    expect(multi).toContain('data-tool-call="failed"');
 
     const single = renderToStaticMarkup(<ToolCallsGroup defaultExpanded calls={[
       call(1, { tool: "helm.task.update", input: { title: "Short title" }, output: { ok: true } }),
     ]} />);
     expect(single).toContain("helm.task.update");
     expect(single).toContain("Short title");
-    expect(single).toContain("output");
+    expect(single).toContain("Input");
+    expect(single).toContain("Output");
   });
 
   test("ThreadMessages renders grouped tool-call links between messages", () => {

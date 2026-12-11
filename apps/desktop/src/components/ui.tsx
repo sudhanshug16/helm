@@ -1,6 +1,6 @@
-import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, Code2, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
-import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
+import { memo, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
+import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
+import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
@@ -26,6 +26,23 @@ export function useAction() {
     }
   }
   return { busy, run };
+}
+
+/** Copy text to the clipboard; `copied` flips on for a moment so the button can show a check. */
+export function useCopy(resetMs = 1600) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = (text: string) => {
+    void Promise.resolve()
+      .then(() => navigator.clipboard.writeText(text))
+      .then(() => {
+        setCopied(true);
+        clearTimeout(timer.current);
+        timer.current = setTimeout(() => setCopied(false), resetMs);
+      }, () => useHelmStore.getState().notify("Couldn’t copy to the clipboard"));
+  };
+  return { copied, copy };
 }
 
 export type Tone = "ok" | "warn" | "bad" | "info" | "quiet";
@@ -151,7 +168,40 @@ export function safeImageSource(src: unknown): { kind: "inline"; src: string } |
   return url ? { kind: "link", url } : undefined;
 }
 
+/** `language-ts` → `ts`; anything else (no class, `hljs`, …) → `code`. */
+export function codeLanguage(className: unknown): string {
+  const match = typeof className === "string" ? /(?:^|\s)language-([\w#+.-]+)/.exec(className) : null;
+  return match?.[1]?.toLowerCase() || "code";
+}
+
+type HastLike = { type?: string; value?: string; tagName?: string; properties?: Record<string, unknown>; children?: HastLike[] };
+const hastText = (node: HastLike | undefined): string =>
+  !node ? "" : node.type === "text" ? node.value ?? "" : (node.children ?? []).map(hastText).join("");
+
+/** A fenced code block as a card: language on the left, one-click Copy on the right. */
+export function CodeBlock({ language, code, children }: { language: string; code: string; children: ReactNode }) {
+  const { copied, copy } = useCopy();
+  return <div className="code-card" data-code-block={language}>
+    <div className="code-card-bar">
+      <span className="code-card-lang">{language}</span>
+      <button type="button" className="code-card-copy" data-copied={copied || undefined} aria-label={copied ? "Copied code" : "Copy code"}
+        title="Copy code" onClick={() => copy(code)}>
+        {copied ? <Check size={12} strokeWidth={2.2} /> : <Copy size={12} />}{copied ? "Copied" : "Copy"}
+      </button>
+    </div>
+    <pre>{children}</pre>
+  </div>;
+}
+
+function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
+  const code = (node?.children as HastLike[] | undefined)?.find((child) => child.type === "element" && child.tagName === "code");
+  const className = code?.properties?.className;
+  const language = codeLanguage(Array.isArray(className) ? className.join(" ") : className);
+  return <CodeBlock language={language} code={hastText(code ?? (node as HastLike | undefined)).replace(/\n$/, "")}>{children}</CodeBlock>;
+}
+
 const markdownComponents: Components = {
+  pre: MarkdownPre,
   a: ({ href, children }) => {
     const url = href && validWebUrl(href);
     return url ? <ExternalLink url={url}>{children}</ExternalLink> : <span>{children}</span>;
@@ -222,9 +272,18 @@ export function Initial({ name }: { name: string }) {
   </span>;
 }
 
-/** Rounded floating composer: Enter sends, Shift+Enter inserts a newline. */
-export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false }: {
+/** Text a starter chip drops into a composer; bump `nonce` to re-apply the same text. */
+export type ComposerSeed = { text: string; nonce: number };
+
+/**
+ * Floating composer card: an auto-growing borderless field on top, a control row below
+ * (context chips on the left; model, voice, and a round Send on the right).
+ * Enter sends, Shift+Enter inserts a newline.
+ */
+export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed }: {
   placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
+  /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
+  seed?: ComposerSeed;
 }) {
   const [value, setValue] = useState("");
   const [dictatingHere, setDictatingHere] = useState(false);
@@ -241,6 +300,19 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     node.style.height = "auto";
     node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
   }, [value]);
+  // Only seeds that arrive after mount apply, so a remount (new thread, new agent) never re-applies a stale one.
+  const seenSeed = useRef(seed?.nonce);
+  useEffect(() => {
+    if (!seed || seed.nonce === seenSeed.current) return;
+    seenSeed.current = seed.nonce;
+    setValue(seed.text);
+    requestAnimationFrame(() => {
+      const node = area.current;
+      if (!node) return;
+      node.focus();
+      node.setSelectionRange(node.value.length, node.value.length);
+    });
+  }, [seed]);
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
     const text = value.trim();
@@ -260,8 +332,10 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   };
   const listeningHere = dictatingHere && dictationPhase === "listening";
   const transcribingHere = dictatingHere && (dictationPhase === "transcribing" || dictationPhase === "polishing");
-  return <form onSubmit={submit}
-    className={cx("rounded-xl border border-line-2 bg-raised shadow-card transition-[border-color,box-shadow] focus-within:border-[color-mix(in_srgb,var(--c-fg)_22%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-card)]",
+  const ready = !!value.trim() && !disabled && !action.busy;
+  return <form onSubmit={submit} data-composer
+    className={cx("rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
+      "focus-within:border-[color-mix(in_srgb,var(--c-fg)_24%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-composer)]",
       disabled && "opacity-60")}>
     <textarea ref={area} aria-label={placeholder} placeholder={placeholder} rows={1} value={value} autoFocus={autoFocus}
       onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
@@ -271,22 +345,22 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
         if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) submit(e);
         else if (e.key === "Escape") e.currentTarget.blur();
       }}
-      className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-base text-fg outline-none placeholder:text-fg-3" />
-    <footer className="flex items-center gap-2 px-2.5 pb-2">
+      className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
+    <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
       <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         {actions}
         <button type="button" aria-label={listeningHere ? "Stop dictation" : "Dictate message"}
           aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere}
           title={listeningHere ? "Stop dictating" : "Dictate with voice"}
           onClick={onMicClick}
-          className={cx("icon-btn size-7", listeningHere && "bg-bad-soft text-bad")}>
-          {transcribingHere ? <LoaderCircle size={13} className="animate-spin" />
-            : listeningHere ? <Square size={11} className="fill-current" /> : <Mic size={13} />}
+          className={cx("icon-btn size-8 rounded-full", listeningHere && "bg-bad-soft text-bad hover:bg-bad-soft hover:text-bad")}>
+          {transcribingHere ? <LoaderCircle size={14} className="animate-spin" />
+            : listeningHere ? <Square size={11} className="fill-current" /> : <Mic size={15} />}
         </button>
-        <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={disabled || !value.trim() || action.busy}
-          className="grid size-7 place-items-center rounded-lg bg-primary text-primary-ink transition-opacity disabled:opacity-25">
-          {action.busy ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
+        <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={!ready} data-ready={ready || undefined}
+          className="grid size-8 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_1px_2px_rgb(0_0_0/0.25)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-primary-hover active:scale-95 disabled:bg-active disabled:text-fg-3 disabled:shadow-none">
+          {action.busy ? <LoaderCircle size={15} className="animate-spin" /> : <ArrowUp size={16} strokeWidth={2.3} />}
         </button>
       </div>
     </footer>

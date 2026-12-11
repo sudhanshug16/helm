@@ -15,7 +15,7 @@ import {
 } from "../lib/browser";
 import { AppShell } from "../components/AppShell";
 import { AgentsNav, AppsNav, BrowserTabRow, PrimaryNav, sidebarAgents } from "../components/SidebarNav";
-import { AgentDrawer, resolveTabContext } from "../components/AgentDrawer";
+import { AgentDrawer, AgentSwitcher, resolveTabContext } from "../components/AgentDrawer";
 import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
 
@@ -370,9 +370,15 @@ describe("BrowserView", () => {
   test("AgentDrawer defaults to the default agent and lists every agent", () => {
     renderState({ mode: "live", roles: [builder, orchestrator, temp], defaultRoleId: orchestrator.id });
     const html = renderToStaticMarkup(<AgentDrawer />);
-    expect(html).toMatch(new RegExp(`<option value="${orchestrator.id}" selected="">`));
-    expect(html).toContain(`${temp.name} (temp)`);
+    expect(html).toContain("data-agent-switcher");
+    expect(html).toContain(`title="${orchestrator.name} — switch agent"`);
+    expect(html).not.toContain("<select");
     expect(html).toContain(`Ask ${orchestrator.name}`);
+    const list = renderToStaticMarkup(<AgentSwitcher roles={[builder, orchestrator, temp]} role={orchestrator} onPick={() => {}} defaultOpen />);
+    expect(list).toContain('role="listbox"');
+    expect(list.match(/role="option"/g)).toHaveLength(3);
+    expect(list).toContain(`aria-label="${temp.name} (temp)"`);
+    expect(list).toMatch(new RegExp(`aria-selected="true"[^>]*aria-label="${orchestrator.name}"`));
   });
 });
 

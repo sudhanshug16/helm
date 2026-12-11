@@ -6,7 +6,7 @@ import { runDuration, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { DecisionCard } from "./DecisionCard";
 import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
-import { Dot, Pill, Spinner, useAction, type Tone } from "./ui";
+import { Dot, Spinner, useAction, type Tone } from "./ui";
 
 const runTone: Partial<Record<AgentRun["status"], Tone>> = { queued: "quiet", running: "info", waiting_decision: "warn", waiting_input: "warn" };
 const idleSummary: Partial<Record<AgentRun["status"], string>> = {
@@ -62,16 +62,18 @@ export function ActiveRunBar({ threadId, taskId }: { threadId?: ThreadId; taskId
     </div>}
     {more.length > 0 && <button type="button" className="self-start text-xs text-fg-3 hover:text-fg-2" onClick={() => useHelmStore.getState().navigate("inbox")}>
       +{more.length} more pending {more.length === 1 ? "decision" : "decisions"} in Inbox</button>}
-    {run && <div role="status" aria-live="polite" className="flex h-9 items-center gap-2.5 rounded-lg border border-line bg-surface px-3 shadow-card">
+    {run && <div role="status" aria-live="polite" data-run-bar={run.status}
+      className="flex h-9 min-w-0 items-center gap-2.5 mx-2 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
       <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
-      <Pill tone={runTone[run.status] ?? "quiet"}>{textLabel(run.status)}</Pill>
-      <span className="min-w-0 flex-1 truncate text-sm text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+      {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
+      <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
       <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
-      <button type="button" className="btn btn-danger h-6 shrink-0 px-2 text-xs" disabled={stop.busy} title="Stop this run"
+      <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
+        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
         onClick={() => void stop.run(async () => {
           const result = await call("runs.cancel", { runId: run.id });
           useHelmStore.setState((state) => ({ runs: upsert(state.runs, result.run) }));
-        })}>{stop.busy ? <Spinner size={10} /> : <Square size={9} fill="currentColor" />} Stop</button>
+        })}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
     </div>}
   </div>;
 }

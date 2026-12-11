@@ -1,5 +1,6 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, Crosshair, Eye, GitBranch, Globe, History, MessageSquare, Paperclip, RotateCcw } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { LucideIcon } from "lucide-react";
+import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, Eye, GitBranch, Globe, History, Paperclip, RotateCcw, Sparkles, Wrench } from "lucide-react";
 import type { AgentRun, ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
@@ -7,7 +8,7 @@ import { dateTime, latestRun, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { markThreadRead, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { cx, EmptyState, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction } from "./ui";
+import { cx, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
   const unreadCount = useHelmStore((state) => id ? state.threads.find((item) => item.id === id)?.unreadCount ?? 0 : 0);
@@ -55,47 +56,62 @@ export function toolCallsSummary(calls: readonly ToolCall[]): string {
 }
 
 const toolDotClass: Record<ToolCall["status"], string> = {
-  pending: "bg-fg-3/50",
+  pending: "bg-fg-3/60",
   running: "bg-info",
-  succeeded: "bg-fg-3/50",
+  succeeded: "bg-ok/80",
   blocked: "bg-warn",
-  failed: "bg-bad/80",
+  failed: "bg-bad",
 };
+const toolStatusTone: Record<ToolCall["status"], Tone> = { pending: "quiet", running: "info", succeeded: "quiet", blocked: "warn", failed: "bad" };
+const toolStatusLabel: Record<ToolCall["status"], string> = { pending: "pending", running: "running", succeeded: "done", blocked: "needs decision", failed: "failed" };
+
+function ToolStatusMark({ status }: { status: ToolCall["status"] }) {
+  return status === "running"
+    ? <Spinner size={11} className="shrink-0 text-info" />
+    : <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", toolDotClass[status])} />;
+}
+
+function InspectorBlock({ label, children, tone }: { label: string; children: ReactNode; tone?: "bad" }) {
+  return <div className="flex min-w-0 flex-col gap-1">
+    <span className={cx("font-sans text-[10px] font-semibold tracking-[0.06em] uppercase", tone === "bad" ? "text-bad" : "text-fg-3")}>{label}</span>
+    {children}
+  </div>;
+}
 
 function ToolCallRow({ call, defaultOpen = false }: { call: ToolCall; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const preview = toolArgsPreview(call.input);
-  return <div className="flex min-w-0 max-w-full flex-col">
+  return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       title={call.error ?? `${call.tool} · ${call.status}`}
-      className="group flex min-w-0 max-w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs transition-colors hover:bg-hover">
-      {call.status === "running"
-        ? <Spinner size={10} className="shrink-0 text-fg-3" />
-        : <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", toolDotClass[call.status])} />}
-      <span className="shrink-0 font-mono text-fg-2 group-hover:text-fg">{call.tool}</span>
-      {preview && <span className="min-w-0 truncate font-mono text-2xs text-fg-3">{preview}</span>}
-      {call.status === "blocked" && <span className="shrink-0 text-2xs text-warn">· needs decision</span>}
-      {call.status === "failed" && <span className="shrink-0 text-2xs text-bad">· failed</span>}
-      <ChevronDown size={10} className={cx("ml-auto shrink-0 text-fg-3 opacity-60 transition-transform", open && "rotate-180")} />
+      className="group/tool flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-hover">
+      <ToolStatusMark status={call.status} />
+      <span className="shrink-0 font-mono text-[11.5px] text-fg-2 group-hover/tool:text-fg">{call.tool}</span>
+      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{preview}</span>
+      {call.status !== "succeeded" && <Pill tone={toolStatusTone[call.status]} className="h-[18px] px-1.5">{toolStatusLabel[call.status]}</Pill>}
+      <ChevronRight size={11} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-90")} />
     </button>
-    {open && <div className="mt-1 mb-1 flex flex-col gap-1.5 rounded-lg border border-line bg-canvas p-2.5 font-mono text-2xs leading-4 animate-fade-in">
-      <p className="text-fg-3">{call.status}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
-      {call.input !== undefined && <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.input)}</pre>}
-      {call.output !== undefined && <><p className="text-fg-3">output</p>
-        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.output)}</pre></>}
-      {call.error && <p className="whitespace-pre-wrap text-bad selectable">{call.error}</p>}
+    {open && <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
+      <p className="font-sans text-2xs text-fg-3">{toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
+      {call.input !== undefined && <InspectorBlock label="Input">
+        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.input)}</pre></InspectorBlock>}
+      {call.output !== undefined && <InspectorBlock label="Output">
+        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.output)}</pre></InspectorBlock>}
+      {call.error && <InspectorBlock label="Error" tone="bad"><p className="whitespace-pre-wrap text-bad selectable">{call.error}</p></InspectorBlock>}
     </div>}
   </div>;
 }
 
 /**
- * Grouped, collapsed-by-default link text for tool calls so transcripts stay focused on conversation.
- * Clicking expands the quiet list of individual calls; clicking a call reveals its input/output.
+ * Tool activity as one calm, collapsed-by-default disclosure chip so transcripts stay focused on
+ * conversation. Expanding lists each call; clicking a call reveals its input/output inspector.
  */
-export function ToolCallsGroup({ calls, between = false, compact = false, defaultExpanded = false, anchorIds }: {
+export function ToolCallsGroup({ calls, between = false, flush = false, compact = false, defaultExpanded = false, anchorIds }: {
   calls: readonly ToolCall[];
-  /** Align with the message text column (`pl-9`) when rendered between messages in the timeline. */
+  /** Rendered between messages in the timeline (its own row) rather than under a message. */
   between?: boolean;
+  /** No top margin (sits right under the turn's identity line). */
+  flush?: boolean;
   compact?: boolean;
   defaultExpanded?: boolean;
   anchorIds?: readonly string[];
@@ -103,17 +119,22 @@ export function ToolCallsGroup({ calls, between = false, compact = false, defaul
   const [expanded, setExpanded] = useState(defaultExpanded);
   if (!calls.length) return null;
   const running = calls.some((call) => call.status === "running");
+  const failed = calls.some((call) => call.status === "failed");
+  const blocked = calls.some((call) => call.status === "blocked");
   const summary = toolCallsSummary(calls);
   return <div data-tool-calls-group={calls.length}
-    className={cx("flex min-w-0 max-w-full flex-col", between ? (compact ? "-my-2 pl-9" : "-my-3 pl-9") : "mt-2")}>
+    className={cx("flex min-w-0 max-w-full flex-col", between ? (compact ? "-mt-1" : "-mt-1.5") : !flush && "mt-2")}>
     {anchorIds?.map((id) => <span key={id} id={id} aria-hidden className="sr-only" />)}
     <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}
-      className="inline-flex max-w-full items-center gap-1 self-start text-left text-xs text-fg-3 transition-colors hover:text-fg-2 hover:underline underline-offset-2 focus-visible:text-fg-2 focus-visible:underline">
-      {running && <Spinner size={10} className="shrink-0 text-fg-3" />}
+      className={cx("inline-flex h-7 max-w-full items-center gap-2 self-start rounded-lg border bg-field pr-2 pl-2.5 text-left text-xs text-fg-2 transition-colors",
+        "hover:border-line-2 hover:bg-hover hover:text-fg focus-visible:border-line-2",
+        expanded ? "border-line-2" : "border-line")}>
+      {running ? <Spinner size={11} className="shrink-0 text-info" />
+        : <Wrench size={11} strokeWidth={2} className={cx("shrink-0", failed ? "text-bad" : blocked ? "text-warn" : "text-fg-3")} />}
       <span className="truncate">{summary}</span>
-      <ChevronRight size={11} className={cx("shrink-0 opacity-60 transition-transform", expanded && "rotate-90")} />
+      <ChevronRight size={12} className={cx("shrink-0 text-fg-3 transition-transform duration-150", expanded && "rotate-90")} />
     </button>
-    {expanded && <div className="mt-1.5 flex min-w-0 max-w-full flex-col gap-0.5 border-l border-line pl-2.5 animate-fade-in">
+    {expanded && <div className="mt-1.5 ml-3 flex min-w-0 max-w-full flex-col gap-px border-l border-line pl-2 animate-fade-in">
       {calls.map((call) => <ToolCallRow key={call.id} call={call} defaultOpen={calls.length === 1} />)}
     </div>}
   </div>;
@@ -153,12 +174,12 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
 }
 
 /** Talk to Agent view context, folded into one quiet line that expands to the full block the agent saw. */
-export function ViewContextChip({ context }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> }) {
+export function ViewContextChip({ context, className = "mt-2" }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary">; className?: string }) {
   const [open, setOpen] = useState(false);
-  return <div className="mt-2" data-view-context>
+  return <div className={cx("min-w-0 max-w-full", className)} data-view-context>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       title="What you were looking at when you started talking (shared with the agent)"
-      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-surface px-1.5 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
+      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
       <Eye size={11} className="shrink-0 text-fg-3" />
       <span className="shrink-0 text-fg-3">Viewing</span>
       <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
@@ -170,12 +191,12 @@ export function ViewContextChip({ context }: { context: Required<Pick<ParsedTalk
 }
 
 /** Point & Ask: what the owner pointed at on screen, folded into one quiet "Pointed at …" line. */
-export function PointContextChip({ context }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> }) {
+export function PointContextChip({ context, className = "mt-2" }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary">; className?: string }) {
   const [open, setOpen] = useState(false);
-  return <div className="mt-2" data-point-context>
+  return <div className={cx("min-w-0 max-w-full", className)} data-point-context>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       title="What you pointed at on screen (shared with the agent)"
-      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-surface px-1.5 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
+      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
       <Crosshair size={11} className="shrink-0 text-info" />
       <span className="shrink-0 text-fg-3">Pointed at</span>
       <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
@@ -187,7 +208,7 @@ export function PointContextChip({ context }: { context: Required<Pick<ParsedTal
 }
 
 /** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that jumps to the tab when it is still open. */
-export function TabRefChip({ tabRef }: { tabRef: MessageTabRef }) {
+export function TabRefChip({ tabRef, className = "mb-1.5" }: { tabRef: MessageTabRef; className?: string }) {
   const { appId, open } = useHelmStore(useShallow((state) => {
     const tab = state.browserTabs.find((item) => item.tabId === tabRef.tabId);
     return { open: !!tab, appId: tab?.appId };
@@ -200,17 +221,57 @@ export function TabRefChip({ tabRef }: { tabRef: MessageTabRef }) {
   };
   return <button type="button" disabled={!open} onClick={go} data-tab-ref={tabRef.tabId}
     title={`${tabRef.url}${open ? "\nOpen this tab" : "\nThis tab is no longer open"}`}
-    className="mb-1.5 inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-surface px-1.5 text-2xs text-fg-2 transition-colors enabled:hover:border-line-2 enabled:hover:text-fg disabled:opacity-60">
+    className={cx("inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors enabled:hover:border-line-2 enabled:hover:text-fg disabled:opacity-60", className)}>
     <Globe size={11} className="shrink-0 text-fg-3" />
     <span className="min-w-0 truncate font-medium">{tabRef.label}</span>
     <span className="max-w-[140px] shrink-0 truncate text-fg-3">{urlHost(tabRef.url)}</span>
   </button>;
 }
 
-export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, onFork, hideToolCalls = false }: {
-  message: ThreadMessage; fallbackSlug?: string; focused: boolean; chat: boolean; onFork?: (message: ThreadMessage) => Promise<unknown>;
-  hideToolCalls?: boolean;
+export type TranscriptVariant = "chat" | "drawer" | "document";
+
+const actionButton = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
+
+/** Quiet per-message actions (Copy, Branch, time). Always laid out so revealing them on hover never shifts the transcript. */
+export function MessageActions({ copyText, createdAt, onFork, forking = false, align = "start", className }: {
+  copyText: string; createdAt: string; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string;
 }) {
+  const { copied, copy } = useCopy();
+  const time = <time className="px-1 text-2xs text-fg-3 tnum" dateTime={createdAt} title={dateTime(createdAt)}>{shortTime(createdAt)}</time>;
+  return <div data-message-actions
+    className={cx("flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
+      align === "end" ? "justify-end" : "-ml-1.5", copied && "opacity-100", className)}>
+    {align === "end" && time}
+    <button type="button" className={cx(actionButton, copied && "text-ok hover:text-ok")} aria-label={copied ? "Copied message" : "Copy message"}
+      title="Copy message" onClick={() => copy(copyText)}>
+      {copied ? <><Check size={12} strokeWidth={2.2} /><span>Copied</span></> : <Copy size={12} />}
+    </button>
+    {onFork && <button type="button" className={actionButton} title="Branch a side chat from here" aria-label="Branch from this message"
+      disabled={forking} onClick={onFork}>{forking ? <Spinner size={11} /> : <GitBranch size={12} />}</button>}
+    {align === "start" && time}
+  </div>;
+}
+
+/** Small identity line above agent prose: avatar + name, no bold header noise. */
+function AuthorLine({ slug, name, system = false, live = false }: { slug?: string; name: string; system?: boolean; live?: boolean }) {
+  return <header className="mb-1.5 flex h-5 min-w-0 items-center gap-2">
+    <RoleAvatar slug={slug} size="sm" live={live} />
+    <span className="truncate text-xs font-medium text-fg-2">{name}</span>
+    {system && <Pill className="h-4 px-1">system</Pill>}
+  </header>;
+}
+
+export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, variant, onFork, hideToolCalls = false, continued = false }: {
+  message: ThreadMessage; fallbackSlug?: string; focused: boolean;
+  /** Legacy switch: `true` = chat transcript, `false` = document. `variant` wins when given. */
+  chat?: boolean;
+  variant?: TranscriptVariant;
+  onFork?: (message: ThreadMessage) => Promise<unknown>;
+  hideToolCalls?: boolean;
+  /** Same author as the previous message: skip the identity line. */
+  continued?: boolean;
+}) {
+  const layout: TranscriptVariant = variant ?? (chat ? "chat" : "document");
   const isAgent = message.authorType === "agent";
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const owner = message.authorType === "owner" || message.authorType === "team_member";
@@ -226,44 +287,112 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
       pointContext: point.context ? { context: point.context, summary: point.summary } : undefined,
     };
   }, [owner, message.content]);
-  return <article id={message.id}
-    className={cx("group relative flex gap-3", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
-    {isAgent ? <RoleAvatar slug={slug} /> : <Initial name={message.authorName || "System"} />}
-    <div className="min-w-0 flex-1">
-      <header className="flex h-6 items-center gap-2">
-        <strong className="text-sm font-semibold text-fg">{message.authorName || (message.authorType === "system" ? "Helm" : "Unknown")}</strong>
-        {message.authorType === "system" && <Pill>system</Pill>}
-        <time className="text-2xs text-fg-3 tnum" title={dateTime(message.createdAt)}>{shortTime(message.createdAt)}</time>
-        {onFork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" type="button" title="Branch a side chat from here"
-          aria-label="Branch from this message" disabled={action.busy} onClick={() => void action.run(() => onFork(message))}><GitBranch size={12} /></button>}
-      </header>
-      <div className={cx("min-w-0", owner && chat && "mt-1 rounded-lg border border-line bg-surface px-3.5 py-2.5")}>
-        {tabRef && <TabRefChip tabRef={tabRef} />}
-        <Markdown content={body} />
-        {pointContext && <PointContextChip context={pointContext} />}
-        {viewContext && <ViewContextChip context={viewContext} />}
+  const authorName = message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
+  const fork = onFork ? () => void action.run(() => onFork(message)) : undefined;
+  const attachments = message.attachments.length > 0 && <div className={cx("mt-2 flex flex-wrap gap-1", owner && layout !== "document" && "justify-end")}>
+    {message.attachments.map((item) => <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>;
+  const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />;
+
+  if (layout === "document") {
+    // Task Inspector: compact, left-aligned, no bubbles.
+    return <article id={message.id} data-message-role={message.authorType}
+      className={cx("group/msg relative flex gap-3", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
+      {isAgent ? <RoleAvatar slug={slug} /> : <Initial name={message.authorName || "System"} />}
+      <div className="min-w-0 flex-1">
+        <header className="flex h-6 items-center gap-2">
+          <strong className="truncate text-sm font-semibold text-fg">{authorName}</strong>
+          {message.authorType === "system" && <Pill>system</Pill>}
+          <time className="text-2xs text-fg-3 tnum" title={dateTime(message.createdAt)}>{shortTime(message.createdAt)}</time>
+          {fork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100" type="button" title="Branch a side chat from here"
+            aria-label="Branch from this message" disabled={action.busy} onClick={fork}><GitBranch size={12} /></button>}
+        </header>
+        <div className="min-w-0">
+          {tabRef && <TabRefChip tabRef={tabRef} />}
+          <Markdown content={body} />
+          {pointContext && <PointContextChip context={pointContext} />}
+          {viewContext && <ViewContextChip context={viewContext} />}
+        </div>
+        {toolCalls}
+        {attachments}
       </div>
-      {!hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />}
-      {message.attachments.length > 0 && <div className="mt-2 flex flex-wrap gap-1">{message.attachments.map((item) =>
-        <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>}
-    </div>
+    </article>;
+  }
+
+  if (owner) {
+    // Owner turns: a soft right-aligned bubble; context rides along as small pills.
+    return <article id={message.id} data-message-role="owner"
+      className={cx("group/msg flex min-w-0 flex-col items-end", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
+      <div className={cx("flex min-w-0 flex-col items-end gap-1.5", layout === "drawer" ? "max-w-[88%]" : "max-w-[82%]")}>
+        {message.authorType === "team_member" && <span className="px-1 text-2xs font-medium text-fg-3">{authorName}</span>}
+        {tabRef && <TabRefChip tabRef={tabRef} className="" />}
+        {body.trim() && <div data-owner-bubble
+          className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-4 py-2.5 text-fg">
+          <Markdown content={body} className="markdown-chat" />
+        </div>}
+        {pointContext && <PointContextChip context={pointContext} className="flex flex-col items-end" />}
+        {viewContext && <ViewContextChip context={viewContext} className="flex flex-col items-end" />}
+        {attachments}
+      </div>
+      {toolCalls}
+      <MessageActions align="end" className="mt-1" copyText={body} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
+    </article>;
+  }
+
+  // Agent / system turns: editorial full-width prose, no bubble.
+  return <article id={message.id} data-message-role={message.authorType}
+    className={cx("group/msg flex min-w-0 flex-col", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
+    {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
+    <Markdown content={body} className="markdown-chat" />
+    {toolCalls}
+    {attachments}
+    <MessageActions className="mt-1" copyText={message.content} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
   </article>;
 });
 
-const StreamingRow = memo(function StreamingRow({ id, slug, name }: { id: string; slug?: string; name?: string }) {
+/** Shimmering "Thinking…" pill shown before the first token arrives. */
+export function ThinkingIndicator() {
+  return <span data-thinking className="inline-flex h-7 items-center gap-2 self-start rounded-full border border-line bg-field pr-3 pl-2.5">
+    <Sparkles size={12} className="shrink-0 text-fg-3 animate-pulse-dot" />
+    <span className="text-shimmer text-xs font-medium">Thinking…</span>
+  </span>;
+}
+
+const StreamingRow = memo(function StreamingRow({ id, slug, name, continued = false }: { id: string; slug?: string; name?: string; continued?: boolean }) {
   const text = useHelmStore((state) => state.streaming[id]?.text ?? "");
-  return <article aria-live="polite" className="flex gap-3">
-    <RoleAvatar slug={slug} live />
-    <div className="min-w-0 flex-1">
-      <header className="flex h-6 items-center gap-2"><strong className="text-sm font-semibold text-fg">{name ?? "Agent"}</strong>
-        <span className="flex items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Streaming</span></header>
-      <div className="relative">
-        <Markdown content={text || "…"} />
-        <span aria-hidden className="ml-0.5 inline-block h-4 w-[2px] translate-y-0.5 animate-pulse bg-fg-2" />
-      </div>
-    </div>
+  return <article aria-live="polite" aria-busy="true" data-streaming className="flex min-w-0 flex-col">
+    {!continued && <AuthorLine slug={slug} name={name ?? "Agent"} live />}
+    {text
+      ? <div className="streaming-caret min-w-0"><Markdown content={text} className="markdown-chat" /></div>
+      : <ThinkingIndicator />}
   </article>;
 });
+
+export type StarterPrompt = { label: string; prompt?: string; icon?: LucideIcon };
+
+/** Inviting empty conversation: agent emblem, a short greeting, and optional starter prompt chips. */
+export function ChatWelcome({ slug, title, children, prompts, onPrompt, compact = false, footer }: {
+  slug?: string; title: string; children?: ReactNode; prompts?: readonly StarterPrompt[]; onPrompt?: (prompt: string) => void;
+  compact?: boolean; footer?: ReactNode;
+}) {
+  return <div data-chat-welcome className={cx("flex w-full flex-col items-center text-center animate-rise-in", compact ? "gap-3 px-5 py-8" : "gap-4 px-6 py-14")}>
+    <span className="rounded-2xl border border-line bg-surface p-1.5 shadow-card"><RoleAvatar slug={slug} size="lg" /></span>
+    <div className="flex max-w-[380px] flex-col gap-1">
+      <p className={cx("font-semibold tracking-[-0.01em] text-fg", compact ? "text-[14px]" : "text-[16px]")}>{title}</p>
+      {children && <div className="text-sm leading-[19px] text-fg-3">{children}</div>}
+    </div>
+    {!!prompts?.length && onPrompt && <div role="group" aria-label="Starter prompts"
+      className={cx("mt-1 flex", compact ? "w-full max-w-[320px] flex-col gap-1.5" : "max-w-[560px] flex-wrap justify-center gap-2")}>
+      {prompts.map(({ label, prompt, icon: Icon = Sparkles }) => <button key={label} type="button" data-starter-prompt
+        onClick={() => onPrompt(prompt ?? label)}
+        className={cx("inline-flex items-center gap-2 border border-line bg-surface text-xs text-fg-2 shadow-card transition-[background-color,border-color,color] duration-100 hover:border-line-2 hover:bg-hover hover:text-fg",
+          compact ? "h-9 rounded-xl px-3 text-left" : "h-8 rounded-full px-3.5")}>
+        <Icon size={12} className="shrink-0 text-fg-3" />
+        <span className="min-w-0 truncate">{label}</span>
+      </button>)}
+    </div>}
+    {footer}
+  </div>;
+}
 
 /** Clean error banner + Retry when the thread's most recent run failed. */
 export function FailedRunBanner({ run }: { run: AgentRun }) {
@@ -309,13 +438,16 @@ export function selectStreamSignal(threadId?: ThreadId) {
 }
 
 /**
- * Thread transcript. `chat` is the roomy agent canvas; `document` is the compact
- * inline form used inside the task inspector. Neither uses chat bubbles for agents.
+ * Thread transcript. `chat` is the roomy agent canvas (owner bubbles on the right, agent prose
+ * full-width); `drawer` is the same at narrow width; `document` is the compact inline form used
+ * inside the task inspector. Agent replies never sit in bubbles.
  */
-export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "chat" }: {
+export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "chat", emptyState }: {
   threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
   /** `drawer` is the chat transcript with compact padding, for the narrow Agent Drawer. */
-  variant?: "chat" | "drawer" | "document";
+  variant?: TranscriptVariant;
+  /** Replaces the default welcome when the thread has no messages yet (chat/drawer only). */
+  emptyState?: ReactNode;
 }) {
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
@@ -358,19 +490,38 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
     node?.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
   };
 
-  const list = <div className={cx("flex flex-col", compact ? "w-full gap-4 px-4 py-4" : chat ? "mx-auto w-full max-w-[760px] gap-6 px-8 py-8" : "gap-5")}>
+  // Show the agent's identity once per turn: at the turn's first tool group or message, not on every row.
+  let lastAuthor: string | undefined;
+  const authorKey = (message: ThreadMessage) => `${message.authorType}:${message.authorId}`;
+  const AGENT_TURN = "agent:*";
+  const rows = timelineItems.map((entry) => {
+    if (entry.kind === "tools") {
+      const opensTurn = chat && !lastAuthor?.startsWith("agent:");
+      if (opensTurn) lastAuthor = AGENT_TURN;
+      const group = <ToolCallsGroup key={entry.key} calls={entry.calls} between={!opensTurn} flush={opensTurn} compact={compact || !chat} anchorIds={entry.anchorIds} />;
+      return opensTurn
+        ? <div key={entry.key} className="flex min-w-0 flex-col"><AuthorLine slug={agentSlug} name={agentName ?? "Agent"} />{group}</div>
+        : group;
+    }
+    const { message } = entry;
+    const key = authorKey(message);
+    const continued = message.authorType !== "owner" && (lastAuthor === key || (lastAuthor === AGENT_TURN && message.authorType === "agent"));
+    lastAuthor = key;
+    return <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
+      variant={variant} onFork={onFork} hideToolCalls continued={continued} />;
+  });
+  const streamingContinues = !!lastAuthor?.startsWith("agent:");
+
+  const list = <div className={cx("flex flex-col", compact ? "w-full gap-3 px-4 py-4" : chat ? "mx-auto w-full max-w-[788px] gap-4 px-6 pt-8 pb-6" : "gap-5")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
     {!items.length && !pending.length && !showFailure && (chat
-      ? <EmptyState icon={MessageSquare} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
-        Ask a question, hand off work, or paste context. Replies stream in live.</EmptyState>
+      ? emptyState ?? <ChatWelcome compact={compact} slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
+        Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>
       : <p className="text-sm text-fg-3">{threadId ? "No messages yet. Reply below to brief the agent." : "No thread yet. Your first reply creates one and dispatches the owner role."}</p>)}
-    {timelineItems.map((entry) => entry.kind === "tools"
-      ? <ToolCallsGroup key={entry.key} calls={entry.calls} between compact={compact || !chat} anchorIds={entry.anchorIds} />
-      : <MessageRow key={entry.message.id} message={entry.message} fallbackSlug={agentSlug} focused={entry.message.id === focusMessageId}
-        chat={chat} onFork={onFork} hideToolCalls />)}
-    {pending.map((id) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} />)}
+    {rows}
+    {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} />)}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;
 
@@ -383,7 +534,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
         if (nearBottom.current !== atBottom) setAtBottom(nearBottom.current);
       }}>{list}</div>
     {!atBottom && <button type="button" onClick={jumpToLatest} aria-label="Jump to latest message"
-      className="absolute bottom-3 left-1/2 z-10 flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised px-3 text-xs text-fg-2 shadow-pop transition-colors animate-fade-in hover:text-fg">
-      <ArrowDown size={12} /> Jump to latest</button>}
+      className="absolute bottom-3 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised/80 pr-3.5 pl-3 text-xs font-medium text-fg-2 shadow-pop backdrop-blur-md transition-colors animate-rise-in hover:text-fg">
+      <ArrowDown size={13} /> Jump to latest</button>}
   </div>;
 }

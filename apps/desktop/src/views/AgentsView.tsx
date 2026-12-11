@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Archive, ArrowUpRight, Boxes, GitBranch, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Star, Trash2 } from "lucide-react";
+import { Activity, Archive, ArrowUpRight, Boxes, Cpu, GitBranch, Inbox, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Sparkles, Star, Trash2 } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ModelSwitcher } from "../components/ModelSwitcher";
-import { ThreadMessages, useThreadRead } from "../components/ThreadMessages";
-import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader } from "../components/ui";
+import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
+import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
 import { resolveTabContext, TabContextChip, type TabContextChoice } from "../components/AgentDrawer";
 import { isWaiting, threadWaiting } from "../lib/attention";
@@ -38,6 +38,14 @@ export function useSetDefaultAgent() {
   };
 }
 
+/** Starter chips for an agent conversation with no messages yet. */
+export const agentStarterPrompts: readonly StarterPrompt[] = [
+  { label: "What needs my attention?", icon: Inbox },
+  { label: "Give me a status update", prompt: "Give me a quick status update on what you’re working on.", icon: Activity },
+  { label: "Review my open tasks", prompt: "Review my open tasks and suggest what to tackle next.", icon: ListTodo },
+  { label: "What can you help me with?", icon: Sparkles },
+];
+
 function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, onEdit, onDelete, isMain, onNewChat, onStarted }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
   /** Fork the whole (archived) thread into a fresh active side chat. */
@@ -52,6 +60,7 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
   // An attached tab belongs to one conversation; drop it when switching agent or thread.
   useEffect(() => { setTabChoice(null); }, [thread?.id, role?.id]);
   const forking = useAction();
+  const [seed, setSeed] = useState<ComposerSeed>();
   const withTab = (content: string) => {
     const { browserTabs, webApps } = useHelmStore.getState();
     const { tab, app } = resolveTabContext(tabChoice, undefined, browserTabs, webApps);
@@ -70,34 +79,47 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
   };
+  const welcome = role && <ChatWelcome slug={role.slug} title={thread ? `Start a conversation with ${role.name}` : `Chat with ${role.name}`}
+    prompts={thread?.status === "archived" ? undefined : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
+    footer={!thread && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New side chat</button>}>
+    {role.description?.trim() || "Brief this agent, explore an idea, or hand off work. Your first message opens its main thread and wakes it."}
+  </ChatWelcome>;
+  const context = !thread ? undefined : isMain ? "Main thread" : thread.kind === "task_thread" ? "Task thread" : "Side chat";
   return <section className="flex min-w-0 flex-1 flex-col">
-    <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-3 border-b border-line pl-5", showSide ? "pr-5" : "pr-[calc(1.25rem+var(--wc-pad,0px))]")}>
+    <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2 border-b border-line pl-5", showSide ? "pr-3" : "pr-[calc(0.75rem+var(--wc-pad,0px))]")}>
       <RoleAvatar slug={role?.slug} live={running} />
-      <div className="min-w-0 flex-1">
-        <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-fg">
+      <div data-drag-region className="flex min-w-0 flex-1 items-baseline gap-2">
+        <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
           <span className="truncate">{isMain || !thread ? role?.name ?? "Agent" : thread.title || "Side chat"}</span>
           {isDefault && <DefaultPill />}
         </h2>
-        <p className="truncate text-2xs text-fg-3">{!thread ? role?.description || "Agent" : isMain ? "Main thread" : thread.kind === "task_thread" ? "Task thread" : "Side chat"}{role ? ` · ${modelSummary(role.modelConfig)}` : ""}</p>
+        {context && <span className="hidden shrink-0 text-xs text-fg-3 sm:inline">{isMain ? context : `${context} · ${role?.name ?? "Agent"}`}</span>}
       </div>
-      {running && <Pill tone="info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
-      {role?.modelConfig.provider === "acp" && <Pill>ACP</Pill>}
+      {running && <Pill tone="info" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
+      {role && <span title={modelSummary(role.modelConfig)}
+        className="hidden h-6 max-w-[240px] min-w-0 shrink items-center gap-1.5 rounded-full border border-line bg-field px-2.5 text-2xs font-medium text-fg-2 md:inline-flex">
+        <Cpu size={11} className="shrink-0 text-fg-3" /><span className="truncate">{modelSummary(role.modelConfig)}</span>
+        {role.modelConfig.provider === "acp" && <span className="shrink-0 text-fg-3">ACP</span>}
+      </span>}
       {thread?.status === "archived" && <button type="button" className="btn h-7 px-2 text-xs" disabled={forking.busy}
         title="Continue in a new side chat branched from this one" onClick={() => void forking.run(() => onForkThread(thread))}><GitBranch size={12} /> Fork to new chat</button>}
-      {role && !isDefault && <button className="btn btn-ghost h-7 px-2 text-xs" disabled={makeDefault.busy} onClick={() => void makeDefault.run(role)}
-        title="Send Quick Add tasks and unrouted events to this agent"><Star size={12} /> Set as default</button>}
-      {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
-      {role && <button className="icon-btn hover:text-bad" onClick={onDelete} title="Delete agent" aria-label="Delete agent"><Trash2 size={14} /></button>}
-      <button className="icon-btn" onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
-        {showSide ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-      </button>
+      <div className="ml-1 flex shrink-0 items-center gap-0.5">
+        {role && !isDefault && <button className="icon-btn" disabled={makeDefault.busy} onClick={() => void makeDefault.run(role)}
+          title="Set as default — send Quick Add tasks and unrouted events to this agent" aria-label="Set as default"><Star size={14} /></button>}
+        {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
+        {role && <button className="icon-btn hover:text-bad" onClick={onDelete} title="Delete agent" aria-label="Delete agent"><Trash2 size={14} /></button>}
+        <span aria-hidden className="mx-1 h-4 w-px bg-line" />
+        <button className={cx("icon-btn", showSide && "text-fg-2")} onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
+          {showSide ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+        </button>
+      </div>
     </header>
     {thread ? <>
-      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} />
-      <div className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
+      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} emptyState={welcome} />
+      <div className="shrink-0 px-6 pb-5"><div className="mx-auto flex max-w-[740px] flex-col">
         <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
-        <Composer key={thread.id} autoFocus placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
+        <Composer key={thread.id} autoFocus seed={seed} placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
           disabled={thread.status === "archived"} hint={tabHint}
           actions={role && <ModelSwitcher role={role} disabled={thread.status === "archived"} />}
           send={async (content) => {
@@ -107,17 +129,10 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
       </div></div>
     </> : <>
       <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
-        <EmptyState icon={MessageSquare} title={role ? `No conversation with ${role.name} yet` : "Pick an agent"}
-          action={role && <>
-            <button className="btn btn-primary" onClick={() => document.querySelector<HTMLTextAreaElement>("[data-start-chat] textarea")?.focus()}>
-              <Plus size={13} /> Start a chat</button>
-            <button className="btn btn-ghost" onClick={onNewChat}>New side chat</button>
-          </>}>
-          {role ? "Brief this agent, explore an idea, or hand off work. Your first message opens its main thread and wakes it." : "Choose an agent in the sidebar, or create a new one."}
-        </EmptyState>
+        {welcome || <EmptyState icon={MessageSquare} title="Pick an agent">Choose an agent in the sidebar, or create a new one.</EmptyState>}
       </div>
-      {role && <div data-start-chat className="shrink-0 px-8 pb-5"><div className="mx-auto max-w-[760px]">
-        <Composer key={role.id} autoFocus placeholder={`Message ${role.name}…`} hint={tabHint}
+      {role && <div data-start-chat className="shrink-0 px-6 pb-5"><div className="mx-auto max-w-[740px]">
+        <Composer key={role.id} autoFocus seed={seed} placeholder={`Message ${role.name}…`} hint={tabHint}
           actions={<ModelSwitcher role={role} />} send={startChat} />
       </div></div>}
     </>}
