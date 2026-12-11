@@ -196,6 +196,8 @@ export interface SidecarOptions {
   findBinary?: () => string | undefined;
   probe?: (port: number) => Promise<boolean>;
   startTimeoutMs?: number;
+  /** Extra env for the helmd child, read at spawn time (crash-reporting DSN / `HELM_TELEMETRY=0`). */
+  env?: () => Record<string, string>;
 }
 
 export class Sidecar {
@@ -205,12 +207,14 @@ export class Sidecar {
   private readonly findBinary: () => string | undefined;
   private readonly probe: (port: number) => Promise<boolean>;
   private readonly startTimeoutMs: number;
+  private readonly extraEnv: () => Record<string, string>;
 
   constructor(opts: SidecarOptions = {}) {
     this.port = opts.port ?? LOCAL_PORT;
     this.findBinary = opts.findBinary ?? findHelmdBinary;
     this.probe = opts.probe ?? ((port) => probeLocalHealth(port));
     this.startTimeoutMs = opts.startTimeoutMs ?? START_TIMEOUT_MS;
+    this.extraEnv = opts.env ?? (() => ({}));
   }
 
   /** One operation at a time (status / ensure / stop never interleave). */
@@ -303,7 +307,7 @@ export class Sidecar {
     let child: ChildProcess;
     try {
       child = spawn(binary, [], {
-        env: sidecarEnv(this.port),
+        env: { ...sidecarEnv(this.port), ...this.extraEnv() },
         stdio: ["ignore", fd ?? "ignore", fd ?? "ignore"],
         windowsHide: true,
         detached: false,

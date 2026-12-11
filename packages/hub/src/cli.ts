@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayCliProxyUrl } from "./cliproxy";
 import { delegatesToCliProxy, HUB_VERSION, PROXY_PROVIDERS } from "./context";
+import { installHubErrorReporting } from "./observability";
 import { createHubServer } from "./server";
 
 const HELP = `helm-hub ${HUB_VERSION} — Helm's self-hosted team server
@@ -23,6 +24,9 @@ Environment:
   HELM_HUB_CLIPROXY_MANAGEMENT_KEY  plaintext management key (status checks via /v0/management)
   HELM_HUB_CLIPROXY_PROVIDERS       LLM providers to delegate (default anthropic,openai,gemini);
                                     the rest, and all dictation, use the vendor keys above
+
+  Crash & error reporting (optional; events are scrubbed and rate-limited):
+  HELM_SENTRY_DSN / SENTRY_DSN      Sentry / Bugsink DSN    HELM_TELEMETRY=0  opt out
 `;
 
 const args = process.argv.slice(2);
@@ -52,8 +56,12 @@ const host = flag("--host") ?? process.env.HELM_HUB_HOST ?? "127.0.0.1";
 const dataDir = resolve(expandHome(flag("--data-dir") ?? process.env.HELM_HUB_DATA_DIR ?? "~/.helm-hub"));
 const publicUrl = flag("--public-url") ?? process.env.HELM_HUB_PUBLIC_URL;
 
+const reporter = installHubErrorReporting();
 const hub = createHubServer({
   dataDir,
+  ...(reporter.active ? { reportError: (error: unknown, context: { method: string; path: string }) => {
+    reporter.captureException(error, { tags: { kind: "http_5xx", method: context.method }, extra: { path: context.path } });
+  } } : {}),
   ...(publicUrl ? { publicUrl } : {}),
   ...(process.env.HELM_HUB_ADMIN_KEY ? { adminKey: process.env.HELM_HUB_ADMIN_KEY } : {}),
   ...(process.env.HELM_HUB_ORG_HOOK_TOKEN ? { orgHookToken: process.env.HELM_HUB_ORG_HOOK_TOKEN } : {}),
@@ -80,6 +88,7 @@ process.stdout.write(`${lines.join("\n")}\n`);
 
 const shutdown = async () => {
   await hub.close();
+  await reporter.flush(1000);
   process.exit(0);
 };
 process.on("SIGINT", shutdown);

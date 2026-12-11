@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && bun run build:electron",
-    "build:electron": "bun build electron/main.ts --target=node --external=electron --external=playwright-core --outfile=dist-electron/main.cjs --format=cjs && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs && bun build electron/tab-preload.ts --target=node --external=electron --outfile=dist-electron/tab-preload.cjs --format=cjs && bun build electron/overlay-preload.ts --target=node --external=electron --outfile=dist-electron/overlay-preload.cjs --format=cjs && bun scripts/prepare-extension-preload.ts && bun scripts/prepare-playwright-core.ts",
+    "build:electron": "bun scripts/build-electron-main.ts && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs && bun build electron/tab-preload.ts --target=node --external=electron --outfile=dist-electron/tab-preload.cjs --format=cjs && bun build electron/overlay-preload.ts --target=node --external=electron --outfile=dist-electron/overlay-preload.cjs --format=cjs && bun scripts/prepare-extension-preload.ts && bun scripts/prepare-playwright-core.ts",
     "electron:dev": "bun scripts/electron-dev.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json",
     "prepare:extensions": "bun scripts/prepare-extensions.ts",
@@ -20,6 +20,8 @@
   },
   "dependencies": {
     "@helm/protocol": "workspace:*",
+    "@sentry/browser": "11.16.0",
+    "@sentry/electron": "8.5.0",
     "electron-chrome-extensions": "^4.10.0",
     "lucide-react": "^0.468.0",
     "playwright-core": "^1.66.0",

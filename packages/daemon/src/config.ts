@@ -9,6 +9,8 @@ import pkg from "../package.json" with { type: "json" };
 declare const __HELM_VERSION__: string | undefined;
 
 export const HELMD_VERSION: string = typeof __HELM_VERSION__ === "string" ? __HELM_VERSION__ : pkg.version;
+/** True for release binaries built by `scripts/build-binary.ts` (vs. running from source). */
+export const HELMD_RELEASE_BUILD: boolean = typeof __HELM_VERSION__ === "string";
 export const DEFAULT_PORT = 4242;
 
 /**

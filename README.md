@@ -60,6 +60,22 @@ app with `open -a Helm` on macOS or `~/.local/bin/Helm.AppImage` on Linux.
 Download the Windows installer, Android APK, and Chrome extension ZIP from the
 [latest Helm release](https://github.com/sudhanshug16/helm/releases/latest).
 
+### Crash & error reporting
+
+Release builds report crashes and errors to Sentry when the `SENTRY_DSN` repository secret is
+set. This covers native Crashpad minidumps, main-process and renderer errors, `helmd`, and Hub.
+Before an event leaves the machine, Helm strips tokens, transcripts, prompts, clipboard
+contents, request bodies, URL query strings, IP addresses, and home-directory usernames. Session
+Replay is never enabled. Each process sends at most 3 events per distinct error and 30 events per
+session, which protects the Free Tier quota. Users can turn reporting off in **Settings → General →
+Privacy**. The change takes effect immediately and also sets `HELM_TELEMETRY=0` for the bundled
+`helmd`.
+
+Standalone `helmd` and `helm-hub` report only when `HELM_SENTRY_DSN` or `SENTRY_DSN` is set.
+`HELM_TELEMETRY=0` or `DO_NOT_TRACK=1` turns reporting off. To upload source maps, set the
+`SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, and `SENTRY_PROJECT` secrets. Without all three, the release
+workflow skips the upload. Source maps are removed before the installers are packaged.
+
 ## Quickstart
 
 ```sh

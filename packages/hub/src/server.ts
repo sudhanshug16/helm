@@ -48,6 +48,8 @@ export interface HubServerOptions {
   /** Max clip video upload in bytes (default 1 GiB, or `HELM_HUB_MAX_CLIP_BYTES`). */
   maxClipBytes?: number;
   log?: (message: string) => void;
+  /** Report an unhandled route error (HTTP 500) to crash reporting (`observability.ts`). */
+  reportError?: (error: unknown, context: { method: string; path: string }) => void;
 }
 
 export interface HubServer {
@@ -112,7 +114,9 @@ export function createHubServer(opts: HubServerOptions): HubServer {
 
   const app = new Hono<HubEnv>();
   app.onError((err, c) => {
-    ctx.log(`unhandled error on ${c.req.method} ${new URL(c.req.url).pathname}: ${err.stack ?? err.message}`);
+    const path = new URL(c.req.url).pathname;
+    ctx.log(`unhandled error on ${c.req.method} ${path}: ${err.stack ?? err.message}`);
+    try { opts.reportError?.(err, { method: c.req.method, path }); } catch { /* reporting must never fail a request */ }
     return c.json({ error: "internal error" }, 500);
   });
   app.notFound((c) => c.json({ error: "not found" }, 404));

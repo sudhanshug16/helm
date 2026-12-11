@@ -2,6 +2,7 @@
 import { createHelmDaemon } from "./server";
 import { HELMD_VERSION, resolveConfig } from "./config";
 import { JOIN_USAGE, runJoin } from "./mesh/join-cli";
+import { installDaemonErrorReporting } from "./observability";
 
 const HELP = `helmd ${HELMD_VERSION} — Helm's local-first daemon
 
@@ -17,6 +18,7 @@ Environment:
   HELM_GITHUB_TOKEN / GITHUB_TOKEN (optional GitHub Releases authentication)
   SLACK_SIGNING_SECRET SLACK_BOT_TOKEN SLACK_APP_TOKEN HELM_SLACK_OWNER_ID  GITHUB_WEBHOOK_SECRET
   ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY (referenced by role modelConfig)
+  HELM_SENTRY_DSN / SENTRY_DSN (optional crash & error reporting; scrubbed, rate-limited)  HELM_TELEMETRY=0 (opt out)
 `;
 
 const args = process.argv.slice(2);
@@ -75,7 +77,21 @@ if (args.includes("--print-token")) {
   process.exit(0);
 }
 
-const daemon = await createHelmDaemon({ config: overrides });
+const reporter = installDaemonErrorReporting();
+let daemon: Awaited<ReturnType<typeof createHelmDaemon>>;
+try {
+  daemon = await createHelmDaemon({
+    config: overrides,
+    ...(reporter.active ? { reportError: (error: unknown, context: { method: string; path: string }) => {
+      reporter.captureException(error, { tags: { kind: "http_5xx", method: context.method }, extra: { path: context.path } });
+    } } : {}),
+  });
+} catch (error) {
+  reporter.captureException(error, { level: "fatal", tags: { kind: "startup" }, mechanism: { type: "helmd.startup", handled: false } });
+  await reporter.flush(2000);
+  console.error(`helmd: failed to start: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+  process.exit(1);
+}
 console.log(`helmd ${HELMD_VERSION} listening on ${daemon.listenSummary} (pod ${daemon.core.podId}); pairing tokens in ${daemon.config.dataDir}/credentials.json`);
 
 let stopping = false;
@@ -84,6 +100,7 @@ const shutdown = async (signal: string) => {
   stopping = true;
   console.log(`helmd: ${signal}, shutting down`);
   await daemon.stop();
+  await reporter.flush(1000);
   process.exit(0);
 };
 process.on("SIGINT", () => void shutdown("SIGINT"));

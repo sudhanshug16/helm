@@ -302,6 +302,23 @@ export interface DesktopClipsApi {
   onHudCommand(listener: (cmd: { action: string }) => void): () => void;
 }
 
+/** Crash & error reporting state (`electron/telemetry.ts`). */
+export interface DesktopTelemetryStatus {
+  /** This build has a Sentry DSN. */
+  configured: boolean;
+  /** The user's preference (default on). */
+  enabled: boolean;
+  /** `configured && enabled`. */
+  active: boolean;
+  environment: "development" | "production";
+  release: string;
+}
+
+export interface DesktopTelemetryApi {
+  get(): Promise<DesktopTelemetryStatus>;
+  set(enabled: boolean): Promise<DesktopTelemetryStatus>;
+}
+
 export interface HelmDesktopBridge {
   platform: string;
   window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
@@ -323,6 +340,8 @@ export interface HelmDesktopBridge {
   permissions?: DesktopPermissionsApi;
   /** Crash-safe local-first screen & camera Clip recorder (Loom alternative). */
   clips?: DesktopClipsApi;
+  /** Crash & error reporting opt-in / opt-out. */
+  telemetry?: DesktopTelemetryApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
 }

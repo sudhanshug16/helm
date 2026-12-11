@@ -14,6 +14,13 @@ const contentSecurityPolicy = (): Plugin => ({
   transformIndexHtml: () => [{ tag: "meta", attrs: { "http-equiv": "Content-Security-Policy", content: CSP }, injectTo: "head-prepend" }],
 });
 
+/**
+ * Hidden source maps only when they will be uploaded to Sentry (release builds with
+ * `SENTRY_AUTH_TOKEN`): `.map` files are written without a `//# sourceMappingURL`
+ * comment and the release workflow deletes them before packaging.
+ */
+const sourcemap = process.env.SENTRY_AUTH_TOKEN?.trim() ? "hidden" as const : false;
+
 export default defineConfig({
   // Relative asset URLs so the packaged Electron app loads `dist/index.html` from `file://`.
   base: "./",
@@ -27,6 +34,7 @@ export default defineConfig({
   },
   build: {
     target: ["es2022", "chrome120"],
+    sourcemap,
     rollupOptions: {
       output: {
         manualChunks(id) {

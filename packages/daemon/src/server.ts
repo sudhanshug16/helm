@@ -127,6 +127,8 @@ export interface HelmDaemonOptions {
   mainAgentModel?: ModelConfig;
   /** PATH lookup used for Hub Master Template harness checks (default `Bun.which`; tests inject). */
   which?: (command: string) => string | null | undefined;
+  /** Report an unhandled HTTP handler error (5xx) to crash reporting (`observability.ts`). */
+  reportError?: (error: unknown, context: { method: string; path: string }) => void;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -1572,6 +1574,7 @@ export class HelmDaemon {
     app.notFound((c) => c.json({ error: "not found" }, 404));
     app.onError((e, c) => {
       this.logger.error("request failed", { path: c.req.path, error: errorMessage(e) });
+      try { this.opts.reportError?.(e, { method: c.req.method, path: c.req.path }); } catch { /* reporting must never fail a request */ }
       return c.json({ error: "internal error" }, 500);
     });
     return app;

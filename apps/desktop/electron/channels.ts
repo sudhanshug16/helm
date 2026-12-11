@@ -95,6 +95,8 @@ export const IPC = {
   clipsShowBubble: "helm:clips:show-bubble",
   clipsBubbleFrame: "helm:clips:bubble-frame",
   clipsHideBubble: "helm:clips:hide-bubble",
+  telemetryGet: "helm:telemetry:get",
+  telemetrySet: "helm:telemetry:set",
 } as const;
 
 /** Main → renderer events. */
