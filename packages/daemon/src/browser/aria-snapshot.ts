@@ -5,7 +5,8 @@
  * Skips content a user cannot see or reach: inert / aria-hidden subtrees,
  * closed `<dialog>`s, transparent elements, and fixed-position UI (slide-out
  * drawers) translated fully outside the viewport. Links carry a compact
- * `[href=...]` (relative for same-origin).
+ * `[href=...]` (relative for same-origin). Native `<select>`s carry their
+ * current `[value=...]` and a capped `[options=...]` list for the `select` action.
  */
 export const SNAPSHOT_SCRIPT = `(() => {
   const interactive = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox],[contenteditable=true]';
@@ -28,7 +29,21 @@ export const SNAPSHOT_SCRIPT = `(() => {
     return (same ? u.pathname + u.search : u.href).slice(0, 120);
   };
   const buttonLabel = (el) => el.tagName === 'INPUT' && ['submit', 'reset', 'button'].includes(el.type) ? el.value : '';
-  const nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || (el.labels && el.labels[0] && el.labels[0].innerText) || el.innerText || buttonLabel(el) || '').replace(/\\s+/g,' ').trim().slice(0,120);
+  const nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || (el.labels && el.labels[0] && el.labels[0].innerText) || (el.tagName === 'SELECT' ? '' : el.innerText) || buttonLabel(el) || '').replace(/\\s+/g,' ').trim().slice(0,120);
+  const optionText = (o) => ((o.label || o.textContent || '') + '').replace(/\s+/g,' ').trim();
+  const selectInfo = (el) => {
+    let out = '';
+    const all = Array.from(el.options || []);
+    const current = all.find((o) => o.selected);
+    if (current) { const v = optionText(current) || current.value; if (v) out += ' [value=' + JSON.stringify(v.slice(0, 120)) + ']'; }
+    const seen = new Set(), names = [];
+    for (const o of all) { if (o.disabled) continue; const t = (optionText(o) || o.value || '').slice(0, 80); if (t && !seen.has(t)) { seen.add(t); names.push(t); } }
+    if (!names.length) return out;
+    let shown = [], len = 0;
+    for (const t of names) { if (shown.length >= 20 || (shown.length && len + t.length + 2 > 280)) break; shown.push(t); len += t.length + 2; }
+    const rest = names.length - shown.length;
+    return out + ' [options=' + JSON.stringify(shown.join(', ') + (rest ? ', … (+' + rest + ' more)' : '')) + ']';
+  };
   document.querySelectorAll('[data-helm-ref]').forEach(e => e.removeAttribute('data-helm-ref'));
   const lines = []; let n = 0;
   for (const el of document.querySelectorAll(interactive + ',' + structural)) {
@@ -40,6 +55,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
     if (isInteractive) { const ref = 'e' + (++n); el.setAttribute('data-helm-ref', ref); line += ' [ref=' + ref + ']'; }
     const href = hrefOf(el);
     if (href) line += ' [href=' + JSON.stringify(href) + ']';
+    if (el.tagName === 'SELECT') line += selectInfo(el);
     if (el.tagName.match(/^H[1-6]$/)) line += ' [level=' + el.tagName[1] + ']';
     if (el.checked) line += ' [checked]';
     if (el.disabled) line += ' [disabled]';

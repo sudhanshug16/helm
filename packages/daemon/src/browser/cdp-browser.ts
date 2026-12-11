@@ -1,7 +1,7 @@
 import type {
   BrowserAction, BrowserActionResult, BrowserStreamClientMessage, BrowserStreamServerMessage, PodBrowserTab,
 } from "@helm/protocol";
-import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, findRef } from "./action-scripts";
+import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domSelectBody, findRef } from "./action-scripts";
 import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
 import { keyChord, keyEvent } from "./cdp-input";
 import { detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport } from "./cdp-transport";
@@ -530,6 +530,9 @@ export class CdpBrowserPod {
         if (action.text) await send("Input.insertText", { text: action.text });
         else await press("Backspace");
         if (action.submit) await press("Enter");
+        break;
+      case "select":
+        await evaluate(findRef(action.ref, domSelectBody(action.value)));
         break;
       case "press":
         if (action.ref) await evaluate(findRef(action.ref, FOCUS_REF_BODY));

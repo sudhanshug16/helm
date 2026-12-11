@@ -50,6 +50,9 @@ describe("browser workspace protocol contract", () => {
     expect(BrowserAction.parse({ kind: "go_back" })).toEqual({ kind: "go_back" });
     expect(BrowserAction.parse({ kind: "go_forward" })).toEqual({ kind: "go_forward" });
     expect(BrowserAction.parse({ kind: "reload" })).toEqual({ kind: "reload" });
+    expect(BrowserAction.parse({ kind: "select", ref: "e1", value: "Canceled" })).toEqual({ kind: "select", ref: "e1", value: "Canceled" });
+    expect(BrowserAction.safeParse({ kind: "select", ref: "", value: "Canceled" }).success).toBe(false);
+    expect(BrowserAction.safeParse({ kind: "select", ref: "e1" }).success).toBe(false);
   });
 
   test("validates browser stream client and server frames", () => {

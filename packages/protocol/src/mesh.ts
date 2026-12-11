@@ -242,6 +242,8 @@ export const BrowserAction = z.discriminatedUnion("kind", [
     text: z.string(),
     submit: z.boolean().default(false),
   }),
+  /** Choose an option in a native `<select>` by value or visible label. */
+  z.object({ kind: z.literal("select"), ref: z.string().min(1), value: z.string() }),
   z.object({
     kind: z.literal("press"),
     key: z.string().min(1),

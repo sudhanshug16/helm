@@ -60,6 +60,7 @@ export const FOCUS_REF_BODY = `
 
 /** Focus and select an editable `el` before text insertion. */
 export const TYPE_PREPARE_BODY = `
+  if (el instanceof HTMLSelectElement) throw new Error('Element is a <select> dropdown. Use action kind "select" instead of "type".');
   el.focus();
   if (document.activeElement !== el) throw new Error('Element cannot be focused.');
   if (el.isContentEditable) {
@@ -70,6 +71,43 @@ export const TYPE_PREPARE_BODY = `
   } else {
     throw new Error('Element is not editable.');
   }
+`;
+
+/**
+ * Choose an option in a native `<select>` without opening its OS popup (which
+ * CDP / DOM input cannot drive). Matches enabled options by exact value, then
+ * exact trimmed label, then case-insensitive value / label, sets it through the
+ * native setter (so React/Vue trackers notice) and fires bubbling `input` +
+ * `change`. Works the same for visible and hidden views. Returns the chosen
+ * option's value and label.
+ */
+export const domSelectBody = (value: string) => `
+  if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a select dropdown.');
+  if (el.disabled) throw new Error('Select element is disabled.');
+  const wanted = ${JSON.stringify(value)};
+  const trimmed = wanted.trim(), lower = trimmed.toLowerCase();
+  const options = Array.from(el.options).filter((o) => !o.disabled);
+  const text = (o) => (o.textContent || '').replace(/\s+/g, ' ').trim();
+  const label = (o) => (o.label || '').replace(/\s+/g, ' ').trim();
+  const match = options.find((o) => o.value === wanted)
+    || options.find((o) => text(o) === trimmed || label(o) === trimmed)
+    || options.find((o) => [o.value.trim(), text(o), label(o)].some((s) => s.toLowerCase() === lower));
+  if (!match) {
+    const names = options.slice(0, 25).map((o) => {
+      const name = label(o) || text(o);
+      return JSON.stringify(name) + (o.value !== name ? ' (value ' + JSON.stringify(o.value) + ')' : '');
+    });
+    const more = options.length > 25 ? ', … (+' + (options.length - 25) + ' more)' : '';
+    throw new Error('No enabled option matches ' + JSON.stringify(wanted) + '. Available options: ' + (names.join(', ') || '(none)') + more + '.');
+  }
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  el.focus({ preventScroll: true });
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  if (setter) setter.call(el, match.value); else el.value = match.value;
+  match.selected = true;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return { value: match.value, label: label(match) || text(match) };
 `;
 
 /**

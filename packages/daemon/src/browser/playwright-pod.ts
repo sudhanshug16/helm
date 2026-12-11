@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import type { BrowserAction, BrowserActionResult, BrowserTabInfo } from "@helm/protocol";
 import type { Logger } from "../util/log";
+import { domSelectBody, findRef } from "./action-scripts";
 import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
 import { BrowserError } from "./extension-hub";
 
@@ -156,6 +157,12 @@ export class PlaywrightPod {
           if (a.submit) await loc.press("Enter", { timeout });
           break;
         }
+        case "select":
+          // Same in-page matcher as the CDP / Electron runners (exact value, exact label, then
+          // case-insensitive) with an options-listing error; `locator.selectOption` would instead
+          // wait out the whole timeout on a near-miss like "Cancelled" vs "Canceled".
+          await page.evaluate(findRef(a.ref, domSelectBody(a.value)));
+          break;
         case "press": {
           const key = a.modifiers ? withModifiers(a.key, a.modifiers) : a.key;
           if (a.ref) {

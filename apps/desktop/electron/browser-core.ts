@@ -19,7 +19,7 @@ import {
 } from "@helm/protocol";
 import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
 import {
-  CLICK_POINT_BODY, DOM_CLICK_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domTypeFallbackBody, findRef,
+  CLICK_POINT_BODY, DOM_CLICK_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody, findRef,
 } from "../../../packages/daemon/src/browser/action-scripts";
 import { keyChord } from "../../../packages/daemon/src/browser/cdp-input";
 
@@ -221,6 +221,9 @@ export async function runBrowserAction(ctx: ActionContext, action: BrowserAction
         await press("Backspace");
       }
       if (action.submit) await press("Enter");
+      return {};
+    case "select":
+      await evaluate(ctx, findRef(action.ref, domSelectBody(action.value)));
       return {};
     case "press":
       if (action.ref) await evaluate(ctx, findRef(action.ref, FOCUS_REF_BODY));

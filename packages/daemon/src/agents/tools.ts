@@ -710,7 +710,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_action",
     title: "Browser action",
     description:
-      "Act in a browser: snapshot_aria (returns [ref=...] handles), click/type by ref, navigate, screenshot. mode: user-chrome (owner's delegated tabs), managed-pod (isolated Chromium), auto. Fails over to peer pods.",
+      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list [value=...] and [options=...]), click/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot. mode: user-chrome (owner's delegated tabs), managed-pod (isolated Chromium), auto. Fails over to peer pods.",
     input: z.object({
       mode: BrowserMode.default("auto"),
       affinityPodId: z.string().optional(),

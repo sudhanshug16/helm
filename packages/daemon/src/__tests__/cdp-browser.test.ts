@@ -442,6 +442,19 @@ test("press with a ref focuses that element before dispatching the key", async (
   expect(transport.calls[keyAt]!.params).toMatchObject({ key: "Enter" });
 });
 
+test("select resolves the ref and sets the option in-page, without CDP mouse or key input", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
+  const result = await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "select", ref: "e3", value: "Canceled" }) });
+  expect(result).toMatchObject({ ok: true });
+  const evaluation = transport.calls.find(({ method, params }) => method === "Runtime.evaluate" && String(params.expression).includes("HTMLSelectElement"));
+  expect(String(evaluation?.params.expression)).toContain('"e3"');
+  expect(String(evaluation?.params.expression)).toContain('"Canceled"');
+  expect(String(evaluation?.params.expression)).toContain("new Event('change', { bubbles: true })");
+  expect(transport.commands("Input.dispatchMouseEvent")).toEqual([]);
+  expect(transport.commands("Input.dispatchKeyEvent")).toEqual([]);
+});
+
 /* In-page scripts, run against a tiny fake DOM. */
 
 type FakeRect = { left: number; top: number; width: number; height: number };
@@ -471,6 +484,7 @@ interface FakeNode {
   style?: Record<string, string>;
   text?: string;
   children?: FakeNode[];
+  options?: { value: string; text: string; selected?: boolean; disabled?: boolean }[];
 }
 
 function runSnapshot(tree: FakeNode[], origin = "https://shop.example") {
@@ -486,7 +500,8 @@ function runSnapshot(tree: FakeNode[], origin = "https://shop.example") {
       hasAttribute: (name: string) => name in attrs,
       setAttribute: (name: string, value: string) => { attrs[name] = value; },
       removeAttribute: (name: string) => { delete attrs[name]; },
-      matches: () => (node.tagName === "A" && "href" in attrs) || node.tagName === "BUTTON",
+      matches: () => (node.tagName === "A" && "href" in attrs) || node.tagName === "BUTTON" || node.tagName === "SELECT",
+      options: node.options?.map((o) => ({ value: o.value, label: o.text, textContent: o.text, selected: !!o.selected, disabled: !!o.disabled })),
       closest: (selector: string) => {
         expect(selector).toBe('[inert], [aria-hidden="true"], dialog:not([open])');
         for (let n = el; n && n !== root; n = n.parentElement) {
@@ -536,6 +551,63 @@ test("ARIA snapshot drops inert, hidden, closed and off-screen fixed UI, and emi
   expect(snapshot).toContain("Below the fold");
   expect(snapshot).toContain("Wide table cell");
   for (const hidden of ["Inert button", "Hidden button", "Closed dialog button", "Drawer button", "Transparent"]) expect(snapshot).not.toContain(hidden);
+});
+
+test("ARIA snapshot lists a <select>'s current value and its enabled options, capped for long lists", () => {
+  const statuses = ["Open", "Pickup Bag Scan", "Delivered", "Canceled"];
+  const snapshot = runSnapshot([
+    {
+      tagName: "SELECT", attrs: { "aria-label": "Status" }, text: "Choose… Open Pickup Bag Scan Delivered Canceled Archived",
+      options: [
+        { value: "", text: "Choose…", disabled: true },
+        ...statuses.map((text) => ({ value: text.toLowerCase(), text, selected: text === "Pickup Bag Scan" })),
+        { value: "archived", text: "Archived", disabled: true },
+      ],
+    },
+    {
+      tagName: "SELECT", attrs: { "aria-label": "Time zone" },
+      options: Array.from({ length: 30 }, (_, i) => ({ value: `tz${i}`, text: `UTC+${i}`, selected: i === 0 })),
+    },
+    { tagName: "SELECT", attrs: { "aria-label": "Empty" }, options: [] },
+  ]);
+  const lines = snapshot.split("\n");
+  expect(lines[0]).toBe('- combobox "Status" [ref=e1] [value="Pickup Bag Scan"] [options="Open, Pickup Bag Scan, Delivered, Canceled"]');
+  const shown = Array.from({ length: 20 }, (_, i) => `UTC+${i}`).join(", ");
+  expect(lines[1]).toBe(`- combobox "Time zone" [ref=e2] [value="UTC+0"] [options=${JSON.stringify(`${shown}, … (+10 more)`)}]`);
+  expect(lines[2]).toBe('- combobox "Empty" [ref=e3]');
+  expect(snapshot).not.toContain("Archived");
+});
+
+test("ARIA snapshot caps a <select>'s options list at about 280 characters", () => {
+  const long = Array.from({ length: 12 }, (_, i) => ({ value: `${i}`, text: `${"Very long option label ".repeat(2).trim()} ${i}` }));
+  const line = runSnapshot([{ tagName: "SELECT", attrs: { "aria-label": "Long" }, options: long }]);
+  const options = JSON.parse(line.match(/\[options=(".*")\]$/)![1]!) as string;
+  expect(options.length).toBeLessThanOrEqual(300);
+  expect(options).toMatch(/, … \(\+\d+ more\)$/);
+  expect(options.startsWith("Very long option label Very long option label 0, ")).toBe(true);
+});
+
+test("Playwright select runs the shared in-page matcher on the ref", async () => {
+  const evaluated: string[] = [];
+  const page = {
+    url: () => "https://example.com/", title: async () => "Example", isClosed: () => false,
+    keyboard: { press: async () => {} },
+    locator: () => ({ count: async () => 1 }),
+    evaluate: async (expression: string) => { evaluated.push(expression); return { value: "canceled", label: "Canceled" }; },
+  };
+  const silent = { debug() {}, info() {}, warn() {}, error() {} };
+  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
+  const pod = new PlaywrightPod({
+    profileDir, headless: true, enabled: true, logger: silent,
+    loader: async () => ({ chromium: { launchPersistentContext: async () => ({ newPage: async () => page, pages: () => [page], close: async () => {} }) } }),
+  });
+  const result = await pod.action({ requestId: newId("browserAction"), action: BrowserAction.parse({ kind: "select", ref: "e2", value: "Canceled" }) });
+  expect(result).toMatchObject({ ok: true });
+  expect(evaluated).toHaveLength(1);
+  expect(evaluated[0]).toContain('"e2"');
+  expect(evaluated[0]).toContain("HTMLSelectElement");
+  await pod.close();
+  rmSync(profileDir, { recursive: true, force: true });
 });
 
 test("Playwright press targets a ref via locator.press, or the page keyboard without one", async () => {

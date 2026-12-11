@@ -119,6 +119,13 @@ export async function runBrowserAction(
       }
       return {};
     }
+    case "select":
+      // Choosing a native <select> option needs an in-page script, and this extension's CDP
+      // policy deliberately forbids Runtime.evaluate. Fail clearly rather than open the OS popup.
+      throw new Error(
+        'Action "select" is not supported in delegated Chrome tabs (page scripts are blocked). ' +
+        'Use Helm\'s pod or desktop browser, or ask the user to pick the option.',
+      );
     case "screenshot": {
       const { root } = await cdp<{ root: { nodeId: number } }>("DOM.getDocument");
       const { nodeId } = await cdp<{ nodeId: number }>("DOM.querySelector", { nodeId: root.nodeId, selector: sensitiveFields });
