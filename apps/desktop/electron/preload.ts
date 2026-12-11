@@ -45,6 +45,7 @@ const bridge: HelmDesktopBridge = {
     updateTab: (input) => invoke(IPC.browserUpdate, input),
     navigateTab: (input) => invoke(IPC.browserNavigate, input),
     setBounds: (bounds) => ipcRenderer.send(IPC.browserBounds, bounds),
+    focusTab: (tabId) => ipcRenderer.send(IPC.browserFocusTab, tabId),
     openDevTools: (tabId) => invoke(IPC.browserDevTools, tabId),
     setWebApps: (apps) => ipcRenderer.send(IPC.browserSetApps, apps),
     popOutApp: (appId) => invoke(IPC.browserPopOut, appId),

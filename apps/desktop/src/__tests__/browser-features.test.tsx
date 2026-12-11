@@ -400,6 +400,7 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(bmSrc).toContain("if (!tab || tab.info.active) return;");
 
     let updateCalls = 0;
+    const focusCalls: number[] = [];
     useHelmStore.setState({
       section: "board",
       activeAppId: undefined,
@@ -411,17 +412,23 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
       ],
       nativeBrowser: {
         updateTab: async () => { updateCalls++; return { tab: useHelmStore.getState().browserTabs[0]!, tabs: useHelmStore.getState().browserTabs }; },
+        focusTab: (tabId: number) => { focusCalls.push(tabId); },
       } as unknown as ReturnType<typeof useHelmStore.getState>["nativeBrowser"],
     });
     useHelmStore.getState().openWebApp("app_slack", 1);
     expect(updateCalls).toBe(1);
-    // Repeated openWebApp for the already-active app & tab must be a no-op (no IPC echo).
+    expect(focusCalls).toEqual([]);
+    // Repeated openWebApp for the already-active app & tab must not re-activate (no IPC echo)…
     useHelmStore.getState().openWebApp("app_slack", 1);
     expect(updateCalls).toBe(1);
+    // …but it hands keyboard focus to the page so it isn't stranded on the sidebar button.
+    expect(focusCalls).toEqual([1]);
     // Switching to another app still fires once.
     useHelmStore.getState().openWebApp("app_admin", 2);
     expect(updateCalls).toBe(2);
+    expect(focusCalls).toEqual([1]);
     useHelmStore.getState().openWebApp("app_admin", 2);
     expect(updateCalls).toBe(2);
+    expect(focusCalls).toEqual([1, 2]);
   });
 });

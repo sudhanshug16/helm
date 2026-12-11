@@ -138,6 +138,8 @@ export interface DesktopBrowserApi {
   updateTab(input: DesktopTabUpdateInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
   navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;
   setBounds(bounds: DesktopTabBounds): void;
+  /** Give the on-screen tab keyboard focus (e.g. re-clicking the active Web App). No-op for hidden tabs; never re-routes. */
+  focusTab?(tabId: number): void;
   openDevTools(tabId: number): Promise<void>;
   /** Sync the user's configured Web Apps so link clicks and background preloading stay up to date. */
   setWebApps?(apps: readonly WebApp[]): void;

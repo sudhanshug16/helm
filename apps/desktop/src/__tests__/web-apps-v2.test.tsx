@@ -358,7 +358,9 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(manager).toContain("popOutApp(");
     expect(manager).toContain("dockApp(");
     expect(manager).toContain("handleTabBadge(");
-    expect(manager).toContain("restoreVisibleTabFocus");
+    expect(manager).toContain("new FocusController(");
+    expect(manager).toContain('this.win.webContents.on("input-event", this.onShellInput)');
+    expect(manager).toContain('this.win.webContents.on("focus", this.onShellFocus)');
     expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
     expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
     expect(manager).not.toContain("DockManager");

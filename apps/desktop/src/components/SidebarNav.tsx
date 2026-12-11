@@ -313,7 +313,7 @@ export function AppsNav() {
 
       return <div key={app.id} data-app-id={app.id} className="flex flex-col">
         <div className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
-          <button type="button" aria-current={mainActive ? "page" : undefined} onClick={() => openWebApp(app.id, mainTab?.tabId)}
+          <button type="button" aria-current={mainActive ? "page" : undefined} onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
             className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
@@ -335,7 +335,7 @@ export function AppsNav() {
             const subLabel = subTab.title || urlHost(subTab.url) || app.name;
             return <div key={subTab.tabId} data-app-subtab={subTab.tabId}
               className={cx("group/sub relative flex items-center rounded-md", subActive ? "bg-active" : "hover:bg-hover")}>
-              <button type="button" aria-current={subActive ? "page" : undefined} onClick={() => openWebApp(app.id, subTab.tabId)}
+              <button type="button" aria-current={subActive ? "page" : undefined} onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, subTab.tabId); }}
                 className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-6 pl-1.5 text-left text-xs transition-colors",
                   subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
                 <SubTabFavicon tab={subTab} />

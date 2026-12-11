@@ -46,6 +46,7 @@ import { DialogPendingError, DriverUnavailableError, PlaywrightDesktopDriver } f
 import type { RelayDebugger } from "./cdp-relay";
 import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
+import { FocusController } from "./focus-controller";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
@@ -118,9 +119,8 @@ export class BrowserManager {
   private visibleId?: number;
   /** Last stage rect the renderer gave a visible tab; new background tabs start at this size. */
   private lastStageBounds?: { x: number; y: number; width: number; height: number };
-  private tabHadFocus = false;
-  private lastWinTransitionAt = 0;
-  private restoreFocusTimer?: ReturnType<typeof setTimeout>;
+  /** Who owns keyboard focus between the shell and the visible tab, restored across OS app switches. */
+  private readonly focus: FocusController;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private metaTimer?: ReturnType<typeof setTimeout>;
   private sessionTimer?: ReturnType<typeof setTimeout>;
@@ -140,37 +140,34 @@ export class BrowserManager {
   private readonly icons: AppIconCache;
   readonly bridge: PodBridge;
 
-  private readonly onWinBlur = () => {
-    this.lastWinTransitionAt = Date.now();
+  private readonly onWinBlur = () => this.focus.windowBlurred();
+  private readonly onWinFocus = () => this.focus.windowFocused();
+  private readonly onShellFocus = () => this.focus.shellFocused();
+  /** Pointer input on the shell (`input-event` carries no key, so keys come from `onShellKey`). */
+  private readonly onShellInput = (_event: Electron.Event, input: Electron.InputEvent) => {
+    this.focus.shellInput({ type: input.type });
+  };
+  private readonly onShellKey = (_event: Electron.Event, input: Electron.Input) => {
+    this.focus.shellInput({ type: input.type, key: input.key });
   };
 
-  private readonly onWinFocus = () => {
-    this.lastWinTransitionAt = Date.now();
-    if (!this.tabHadFocus || this.visibleId === undefined) return;
-    this.restoreVisibleTabFocus();
-  };
-
-  private readonly onShellFocus = () => {
-    // Only treat shell focus as an intentional user click into Helm UI (e.g. Agent Drawer / Search)
-    // when Helm was already focused — never during OS app-switch activation/blur transitions.
-    if (!this.win.isDestroyed() && this.win.isFocused() && Date.now() - this.lastWinTransitionAt > 250) {
-      this.tabHadFocus = false;
-    }
-  };
-
-  private restoreVisibleTabFocus(): void {
-    clearTimeout(this.restoreFocusTimer);
-    const focusNow = () => {
-      if (this.disposed || this.win.isDestroyed() || !this.win.isFocused() || !this.tabHadFocus || this.visibleId === undefined) return;
-      const tab = this.tabs.get(this.visibleId);
-      if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
-    };
-    focusNow();
-    // Re-apply after Chromium's post-activation responder pass so focus stays inside the embedded browser.
-    this.restoreFocusTimer = setTimeout(focusNow, 16);
+  /** Hand keyboard focus to the shell on purpose (palette / drawer / address bar / find / settings). */
+  private focusShell(): void {
+    if (this.disposed || this.win.isDestroyed()) return;
+    this.focus.focusShell();
+    this.win.webContents.focus();
   }
 
   constructor(private readonly win: BrowserWindow, private readonly opts: BrowserManagerOptions) {
+    this.focus = new FocusController({
+      isWindowFocused: () => !this.win.isDestroyed() && this.win.isFocused(),
+      isShellFocused: () => !this.win.isDestroyed() && !this.win.webContents.isDestroyed() && this.win.webContents.isFocused(),
+      visibleTab: () => {
+        const tab = this.visibleId !== undefined ? this.tabs.get(this.visibleId) : undefined;
+        return tab && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
+      },
+      log: (message) => console.info(`[helm-browser] ${message}`),
+    });
     this.ses = session.fromPartition(BROWSER_PARTITION);
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
     // Remove any leftover per-app Dock shim bundles from older Helm builds.
@@ -256,6 +253,8 @@ export class BrowserManager {
     this.win.on("blur", this.onWinBlur);
     this.win.on("focus", this.onWinFocus);
     this.win.webContents.on("focus", this.onShellFocus);
+    this.win.webContents.on("input-event", this.onShellInput);
+    this.win.webContents.on("before-input-event", this.onShellKey);
     this.bridge = new PodBridge({
       version: opts.version,
       host: {
@@ -324,7 +323,8 @@ export class BrowserManager {
       if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
       return;
     }
-    this.tabHadFocus = true;
+    // Claim before activating so the window's `focus` restores into the app, not the shell.
+    this.focus.claimForTab();
     if (!this.win.isDestroyed()) {
       electronApp.focus({ steal: true });
       if (this.win.isMinimized()) this.win.restore();
@@ -335,7 +335,7 @@ export class BrowserManager {
     const tabId = existing ? existing.info.tabId : this.openTab({ appId, activate: true }).tab.tabId;
     this.activate(tabId);
     this.emitAppRoute(appId, tabId);
-    if (this.visibleId === tabId) this.restoreVisibleTabFocus();
+    if (this.visibleId === tabId) this.focus.focusTab();
   }
 
   /** Move a Web App's live WebContentsView into a standalone OS window (keeping login & scroll state). */
@@ -357,7 +357,10 @@ export class BrowserManager {
     if (!tab) return { poppedOut: [...this.popouts.keys()] };
 
     const tabId = tab.info.tabId;
-    if (this.visibleId === tabId) this.visibleId = undefined;
+    if (this.visibleId === tabId) {
+      this.visibleId = undefined;
+      this.focus.releaseToShell();
+    }
     try { if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
 
     const popWin = new BrowserWindow({
@@ -379,12 +382,22 @@ export class BrowserManager {
     };
     syncPopBounds();
     popWin.on("resize", syncPopBounds);
-    popWin.on("focus", () => {
-      if (this.tabs.has(tabId) && !tab!.view.webContents.isDestroyed()) {
-        tab!.view.webContents.focus();
-      }
-    });
+    // A pop-out has no UI of its own: its blank webContents must never keep focus after activation.
+    const popFocus = new FocusController({
+      isWindowFocused: () => !popWin.isDestroyed() && popWin.isFocused(),
+      isShellFocused: () => !popWin.isDestroyed() && !popWin.webContents.isDestroyed() && popWin.webContents.isFocused(),
+      visibleTab: () => (this.tabs.has(tabId) && !tab!.view.webContents.isDestroyed() ? tab!.view.webContents : undefined),
+      log: (message) => console.info(`[helm-browser] pop-out ${appId}: ${message}`),
+    }, { tabOwnsFocus: true });
+    const onPopTabFocus = () => popFocus.tabFocused(true);
+    popWin.on("focus", () => popFocus.windowFocused());
+    popWin.on("blur", () => popFocus.windowBlurred());
+    popWin.webContents.on("focus", () => popFocus.shellFocused());
+    tab.view.webContents.on("focus", onPopTabFocus);
+    popWin.on("closed", () => popFocus.dispose());
     popWin.on("close", () => {
+      popFocus.dispose();
+      if (!tab!.view.webContents.isDestroyed()) tab!.view.webContents.removeListener("focus", onPopTabFocus);
       if (!this.popouts.has(appId)) return;
       this.popouts.delete(appId);
       try { popWin.contentView.removeChildView(tab!.view); } catch { /* ignore */ }
@@ -583,10 +596,8 @@ export class BrowserManager {
     if (input.pinned !== undefined) tab.info.pinned = input.pinned;
     if (input.active) {
       this.activate(input.tabId);
-      if (tab.info.appId && this.visibleId === input.tabId && !this.win.isDestroyed() && this.win.isFocused() && !tab.view.webContents.isDestroyed()) {
-        this.tabHadFocus = true;
-        tab.view.webContents.focus();
-      }
+      // Activating the visible Web App (incl. re-clicking it in the sidebar) hands it keyboard focus.
+      if (tab.info.appId && this.visibleId === input.tabId) this.focus.focusTab();
     }
     if (input.paused !== undefined && input.paused !== tab.info.paused) {
       tab.info.paused = input.paused;
@@ -935,14 +946,23 @@ export class BrowserManager {
       if (next !== undefined) {
         this.activate(next);
         const shown = this.tabs.get(next);
-        if (shown?.info.appId && !this.win.isDestroyed() && this.win.isFocused() && !shown.view.webContents.isDestroyed()) {
-          this.tabHadFocus = true;
-          shown.view.webContents.focus();
+        if (shown?.info.appId) {
+          // Web Apps take keyboard focus when shown (no address bar to type into).
+          this.focus.focusTab();
+        } else if (!shown || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
+          // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
+          this.focus.releaseToShell();
         }
       } else {
-        this.tabHadFocus = false;
+        this.focus.releaseToShell();
       }
     }
+  }
+
+  /** Hand keyboard focus to the on-screen tab. Pure focus move: no activation, routing or renderer echo. */
+  focusTab(tabId: number): void {
+    if (this.disposed || tabId !== this.visibleId) return;
+    this.focus.focusTab();
   }
 
   openDevTools(tabId: number): void {
@@ -970,7 +990,7 @@ export class BrowserManager {
     clearTimeout(this.emitTimer);
     clearTimeout(this.metaTimer);
     clearTimeout(this.sessionTimer);
-    clearTimeout(this.restoreFocusTimer);
+    this.focus.dispose();
     this.banners.dispose();
     // Persist the current Browser tabs synchronously before tearing them down.
     const browserTabs = [...this.tabs.values()]
@@ -983,6 +1003,8 @@ export class BrowserManager {
       this.win.removeListener("focus", this.onWinFocus);
       if (!this.win.webContents.isDestroyed()) {
         this.win.webContents.removeListener("focus", this.onShellFocus);
+        this.win.webContents.removeListener("input-event", this.onShellInput);
+        this.win.webContents.removeListener("before-input-event", this.onShellKey);
       }
     }
     for (const timer of this.preloadTimers) clearTimeout(timer);
@@ -1130,9 +1152,7 @@ export class BrowserManager {
     const syncFramelessLoading = () => {
       if (tab.info.appId) this.sendTabOverlay(tab, EVENTS.tabLoading, !contents.isDestroyed() && contents.isLoading());
     };
-    contents.on("focus", () => {
-      if (this.visibleId === tab.info.tabId) this.tabHadFocus = true;
-    });
+    contents.on("focus", () => this.focus.tabFocused(this.visibleId === tab.info.tabId));
     contents.on("did-start-loading", () => {
       refresh();
       syncFramelessLoading();
@@ -1499,9 +1519,7 @@ export class BrowserManager {
     ) {
       event.preventDefault();
       // Return focus to the shell for palette / drawer / address bar / find / bookmarks / history.
-      if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") {
-        this.win.webContents.focus();
-      }
+      if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") this.focusShell();
       this.win.webContents.send(EVENTS.shortcut, { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
     }
   }
@@ -1594,7 +1612,7 @@ export class BrowserManager {
           click: () => {
             if (!this.disposed && !this.win.isDestroyed()) {
               this.win.webContents.send(EVENTS.browserOpenSection, { section: "settings-permissions" });
-              this.win.webContents.focus();
+              this.focusShell();
             }
           },
         },

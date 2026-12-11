@@ -186,11 +186,30 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
   return <div ref={ref} data-native-tab={tabId} className="min-h-0 min-w-0 flex-1 bg-canvas" />;
 }
 
+/**
+ * When a shell overlay that took keyboard focus from the page (Find bar, docked Agent Drawer) closes,
+ * hand focus back to the on-screen tab — only on a real open → closed transition, never on mount
+ * (a fresh Browser tab keeps its autofocused address bar).
+ */
+export function useRefocusTabOnClose(open: boolean, tabId: number | undefined): void {
+  const native = useHelmStore((state) => state.nativeBrowser);
+  const wasOpen = useRef(open);
+  useEffect(() => {
+    const closed = wasOpen.current && !open;
+    wasOpen.current = open;
+    if (closed && tabId !== undefined) native?.focusTab?.(tabId);
+  }, [open, tabId, native]);
+}
+
 /** Main stage + optional FindBar + BrowserSidePanel + docked Agent Drawer + TargetUrlBar. */
 function Stage({ tab, empty, frameless = false, onOpenUrl }: {
   tab?: PodBrowserTab; empty: ReactNode; frameless?: boolean; onOpenUrl?: (url: string, background?: boolean) => void;
 }) {
-  const { drawerOpen, native } = useHelmStore(useShallow((state) => ({ drawerOpen: state.agentDrawerOpen, native: !!state.nativeBrowser })));
+  const { drawerOpen, findOpen, native } = useHelmStore(useShallow((state) => ({
+    drawerOpen: state.agentDrawerOpen, findOpen: state.browserFindOpen, native: !!state.nativeBrowser,
+  })));
+  useRefocusTabOnClose(drawerOpen, native ? tab?.tabId : undefined);
+  useRefocusTabOnClose(findOpen, native ? tab?.tabId : undefined);
   const view = tab && (native
     ? <><TabStatusBanner tab={tab} /><FindBar tabId={tab.tabId} /><NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /><TargetUrlBar /></>
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);

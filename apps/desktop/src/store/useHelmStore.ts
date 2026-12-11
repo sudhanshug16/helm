@@ -805,7 +805,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         && !state.taskId
         && !state.appUnread[activeAppId]
         && (targetTabId === undefined || state.activeAppTabs[activeAppId] === targetTabId);
-      if (alreadyViewing) return;
+      if (alreadyViewing) {
+        // Re-selecting the Web App on screen: hand keyboard focus back to its page, not the sidebar.
+        // `focusTab` is a pure focus move (no activate / route echo), so this can't ping-pong with main.
+        if (targetTabId !== undefined) state.nativeBrowser?.focusTab?.(targetTabId);
+        return;
+      }
       const nextUnread = { ...state.appUnread };
       delete nextUnread[activeAppId];
       set({

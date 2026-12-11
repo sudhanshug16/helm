@@ -212,6 +212,9 @@ function registerIpc(): void {
   ipcMain.on(IPC.browserBounds, (event, bounds) => {
     if (fromShell(event) && bounds && typeof bounds === "object") browserManager?.setBounds(bounds);
   });
+  ipcMain.on(IPC.browserFocusTab, (event, tabId) => {
+    if (fromShell(event) && Number.isInteger(tabId)) browserManager?.focusTab(Number(tabId));
+  });
   ipcMain.on(IPC.browserSetApps, (event, apps) => {
     if (fromShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);
   });
