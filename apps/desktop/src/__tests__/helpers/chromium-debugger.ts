@@ -108,7 +108,8 @@ export class TestChromium {
     const dataDir = mkdtempSync(join(tmpdir(), "helm-relay-test-"));
     const proc = spawn(executable, [
       "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${dataDir}`, "--no-first-run",
-      "--no-default-browser-check", "--disable-gpu", "--no-sandbox", "about:blank",
+      "--no-default-browser-check", "--disable-gpu", "--disable-dev-shm-usage", "--window-size=1280,720",
+      "--no-sandbox", "about:blank",
     ], { stdio: ["ignore", "ignore", "pipe"] });
     const wsUrl = await new Promise<string>((resolve, reject) => {
       let buffer = "";

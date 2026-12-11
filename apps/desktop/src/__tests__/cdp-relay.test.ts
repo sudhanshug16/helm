@@ -480,15 +480,21 @@ describe.skipIf(!executable)("CdpRelay with real playwright-core and Chromium", 
       expect(context!.pages()).toHaveLength(1);
       const page = context!.pages()[0]!;
       expect(page.url()).toBe(`${origin}/`);
+      await page.waitForLoadState("load");
 
       const snapshot = await page.ariaSnapshot({ mode: "ai" });
       expect(snapshot).toContain('button "Go" [ref=e2]');
       expect(snapshot).toMatch(/button "Inside OOPIF" \[ref=f\d+e\d+\]/);
       await page.locator("aria-ref=e2").click();
       expect(await page.title()).toBe("clicked");
+      const frame = page.frames().find((f) => f.url().endsWith("/frame"))!;
+      expect(frame).toBeDefined();
+      // Let the OOPIF commit its first compositor frame so Viz hit-testing routes the click into it.
+      await frame.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
       const frameRef = /button "Inside OOPIF" \[ref=(f\d+e\d+)\]/.exec(snapshot)![1]!;
       await page.locator(`aria-ref=${frameRef}`).click();
-      expect(await page.frames()[1]!.evaluate(() => document.body.dataset.clicked)).toBe("yes");
+      await frame.waitForFunction(() => document.body.dataset.clicked === "yes", null, { timeout: 5_000 });
+      expect(await frame.evaluate(() => document.body.dataset.clicked)).toBe("yes");
       // The iframe is out-of-process: its commands went over a flat child session.
       expect(dbg.methods.length).toBeGreaterThan(10);
 
