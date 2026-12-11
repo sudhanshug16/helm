@@ -13,7 +13,7 @@ import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
-import { buildBrowserStreamUrl, buildDictationStreamUrl, sortTabs } from "../lib/browser";
+import { appTabsAfterOpen, buildBrowserStreamUrl, buildDictationStreamUrl, sortTabs } from "../lib/browser";
 import {
   DEFAULT_BROWSER_PREFS,
   type BrowserBookmark,
@@ -292,6 +292,8 @@ interface HelmStore extends Snapshot {
   browserExtensions: BrowserExtensionInfo[];
   browserTabMeta: Record<number, BrowserTabMeta>;
   browserFindOpen: boolean;
+  /** Bumped on every Find request (⌘F), so an already-open Find bar re-focuses and selects its query. */
+  browserFindSeq: number;
   browserFindResult?: BrowserFindResult;
   browserPanel?: "history" | "downloads" | "extensions";
   browserTargetUrl: string;
@@ -635,7 +637,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
     activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
     browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
-    browserFindOpen: false, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
+    browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
     bindNativeBrowser: (api) => {
@@ -714,7 +716,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ nativeBrowser: api });
       if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set(browserFields(result)); });
     },
-    setBrowserFindOpen: (browserFindOpen) => set(browserFindOpen ? { browserFindOpen } : { browserFindOpen: false, browserFindResult: undefined }),
+    setBrowserFindOpen: (browserFindOpen) => set((state) => (browserFindOpen
+      ? { browserFindOpen, browserFindSeq: state.browserFindSeq + 1 }
+      : { browserFindOpen: false, browserFindResult: undefined })),
     setBrowserPanel: (browserPanel) => set({ browserPanel }),
     toggleBrowserPanel: (panel) => set((state) => ({ browserPanel: state.browserPanel === panel ? undefined : panel })),
     toggleCurrentBookmark: async (tab) => {
@@ -918,7 +922,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         browserTabs: tabs,
         browserAvailable: true,
         ...(!input.appId && { activeBrowserTabId: tab.tabId }),
-        ...(input.appId && input.activate !== false && { activeAppTabs: { ...state.activeAppTabs, [input.appId]: tab.tabId } }),
+        ...(input.appId && { activeAppTabs: appTabsAfterOpen(state.activeAppTabs, input, tab, tabs) }),
       }));
       return tab;
     },

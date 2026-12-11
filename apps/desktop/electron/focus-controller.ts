@@ -33,6 +33,8 @@ export interface FocusControllerPorts {
   isShellFocused(): boolean;
   /** The tab currently laid over the shell, if any. */
   visibleTab(): FocusTarget | undefined;
+  /** Give the shell (the window's own webContents) keyboard focus. */
+  focusShell?(): void;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -70,10 +72,16 @@ export function isShellIntentInput(input: { type?: string; key?: string }): bool
   return false;
 }
 
+/** Who keyboard focus belongs to (and is restored to on window activation). */
+export type FocusOwner = "shell" | "tab" | "overlay";
+
 export class FocusController {
-  private owned: boolean;
+  private owner: FocusOwner;
+  /** Focused floating chrome overlay (e.g. the Find card `WebContentsView`) while it owns focus. */
+  private overlay?: FocusTarget;
   private intentUntil = 0;
   private pendingRestore?: unknown;
+  private stolenTimer?: unknown;
   private readonly settleTimers = new Set<unknown>();
   private restoreLog: number[] = [];
   private disposed = false;
@@ -95,12 +103,21 @@ export class FocusController {
     this.settleChecksMs = opts.settleChecksMs ?? [50, 250];
     this.maxRestores = opts.maxRestores ?? 4;
     this.restoreWindowMs = opts.restoreWindowMs ?? 1000;
-    this.owned = opts.tabOwnsFocus ?? false;
+    this.owner = opts.tabOwnsFocus ? "tab" : "shell";
   }
 
   /** Whether keyboard focus belongs to the visible tab (restored on window activation). */
   get tabOwnsFocus(): boolean {
-    return this.owned;
+    return this.owner === "tab";
+  }
+
+  /** Current focus owner: the shell, the visible tab, or a floating chrome overlay. */
+  get focusOwner(): FocusOwner {
+    return this.owner;
+  }
+
+  private get owned(): boolean {
+    return this.owner !== "shell";
   }
 
   /* ------------------------------ OS / window ------------------------------ */
@@ -116,7 +133,7 @@ export class FocusController {
     this.cancelPending();
     this.restoreLog = [];
     if (!this.owned) return;
-    this.focusVisibleTab();
+    this.focusOwnerTarget();
     for (const ms of this.settleChecksMs) {
       const timer = this.setTimer(() => {
         this.settleTimers.delete(timer);
@@ -133,7 +150,7 @@ export class FocusController {
       this.releaseToShell();
       return;
     }
-    if (!this.owned || !this.ports.isWindowFocused() || !this.ports.visibleTab()) return;
+    if (!this.owned || !this.ports.isWindowFocused() || !this.ownerTarget()) return;
     // Unexplained: OS activation / responder restore. Revert unless shell input shows up right after.
     this.cancelPending();
     this.pendingRestore = this.setTimer(() => {
@@ -153,9 +170,33 @@ export class FocusController {
   /** The visible tab's webContents gained focus (a click into the page, or our own `focus()`). */
   tabFocused(isVisibleTab: boolean): void {
     if (this.disposed || !isVisibleTab) return;
-    this.owned = true;
+    this.owner = "tab";
+    this.overlay = undefined;
     this.intentUntil = 0;
     this.cancelPending();
+  }
+
+  /**
+   * A focusable floating chrome overlay (Find card) took keyboard focus. It owns focus until the
+   * user clicks the page / shell or Helm moves focus elsewhere, so window re-activation restores
+   * it instead of pulling focus back to the tab (or leaving it in the shell).
+   */
+  overlayFocused(target: FocusTarget): void {
+    if (this.disposed) return;
+    this.owner = "overlay";
+    this.overlay = target;
+    this.intentUntil = 0;
+    this.cancelPending();
+  }
+
+  /** The overlay closed / hid: it can no longer own focus. Callers decide where focus goes next. */
+  overlayClosed(target?: FocusTarget): void {
+    if (target && this.overlay !== target) return;
+    this.overlay = undefined;
+    if (this.owner === "overlay") {
+      this.owner = "shell";
+      this.cancelPending();
+    }
   }
 
   /* --------------------------- Helm-driven moves --------------------------- */
@@ -170,7 +211,8 @@ export class FocusController {
   /** Give the visible tab keyboard focus now (if the window is focused) and on every later activation. */
   focusTab(): void {
     if (this.disposed) return;
-    this.owned = true;
+    this.owner = "tab";
+    this.overlay = undefined;
     this.intentUntil = 0;
     this.cancelPending();
     this.focusVisibleTab();
@@ -179,19 +221,48 @@ export class FocusController {
   /** Mark the tab as owning focus without focusing it yet (e.g. before `win.focus()` activates the window). */
   claimForTab(): void {
     if (this.disposed) return;
-    this.owned = true;
+    this.owner = "tab";
+    this.overlay = undefined;
     this.intentUntil = 0;
   }
 
   /** The visible tab was hidden / replaced by a shell view: the shell owns focus from now on. */
   releaseToShell(): void {
-    this.owned = false;
+    this.owner = "shell";
+    this.overlay = undefined;
     this.cancelPending();
+  }
+
+  /**
+   * A view that should not have focus grabbed it — Electron focuses any view attached to the
+   * window when it loads a page, even a hidden background tab. Hand focus back to its owner
+   * (visible tab, focused overlay, or the shell), loop-guarded like every other restore.
+   */
+  focusStolen(): void {
+    // Runs one turn later: moving focus from inside the stealing view's own `focus` notification is
+    // overridden by the focus change still in flight (verified in Electron 45).
+    if (this.disposed || this.stolenTimer !== undefined) return;
+    this.stolenTimer = this.setTimer(() => {
+      this.stolenTimer = undefined;
+      this.reclaimStolenFocus();
+    }, 0);
+  }
+
+  private reclaimStolenFocus(): void {
+    if (this.disposed || !this.ports.isWindowFocused()) return;
+    if (this.owner !== "shell") {
+      this.restore("a hidden view took focus");
+      return;
+    }
+    if (this.ports.isShellFocused() || !this.allowRestore("a hidden view took focus from the shell")) return;
+    this.ports.focusShell?.();
   }
 
   dispose(): void {
     this.disposed = true;
     this.cancelPending();
+    if (this.stolenTimer !== undefined) this.clearTimer(this.stolenTimer);
+    this.stolenTimer = undefined;
   }
 
   /* -------------------------------- internals ------------------------------- */
@@ -210,21 +281,39 @@ export class FocusController {
   /** Post-activation check: the tab should hold focus unless the user clearly moved to the shell. */
   private settle(): void {
     if (this.disposed || !this.owned || this.hasIntent()) return;
-    const tab = this.ports.visibleTab();
-    if (!tab || tab.isDestroyed() || !this.ports.isWindowFocused()) return;
-    if (tab.isFocused() && !this.ports.isShellFocused()) return;
+    const target = this.ownerTarget();
+    if (!target || target.isDestroyed() || !this.ports.isWindowFocused()) return;
+    if (target.isFocused() && !this.ports.isShellFocused()) return;
     this.restore("post-activation settle");
   }
 
   private restore(reason: string): void {
+    if (this.allowRestore(reason)) this.focusOwnerTarget();
+  }
+
+  /** Loop guard: at most `maxRestores` automatic focus moves per `restoreWindowMs`. */
+  private allowRestore(reason: string): boolean {
     const now = this.now();
     this.restoreLog = this.restoreLog.filter((at) => now - at < this.restoreWindowMs);
     if (this.restoreLog.length >= this.maxRestores) {
       this.ports.log?.(`focus restore suppressed (${reason}): ${this.restoreLog.length} restores in ${this.restoreWindowMs}ms`);
-      return;
+      return false;
     }
     this.restoreLog.push(now);
-    this.focusVisibleTab();
+    return true;
+  }
+
+  /** The webContents that should hold focus for the current owner (undefined for the shell). */
+  private ownerTarget(): FocusTarget | undefined {
+    if (this.owner === "overlay") return this.overlay && !this.overlay.isDestroyed() ? this.overlay : undefined;
+    if (this.owner === "tab") return this.ports.visibleTab();
+    return undefined;
+  }
+
+  private focusOwnerTarget(): void {
+    if (this.disposed || !this.ports.isWindowFocused()) return;
+    const target = this.ownerTarget();
+    if (target && !target.isDestroyed()) target.focus();
   }
 
   private focusVisibleTab(): void {

@@ -95,6 +95,10 @@ const bridge: HelmDesktopBridge = {
     onExtensionsChanged: (listener) => subscribe(EVENTS.browserExtensionsChanged, listener),
     onTargetUrl: (listener) => subscribe(EVENTS.browserTargetUrl, listener),
     onOpenSection: (listener) => subscribe(EVENTS.browserOpenSection, listener),
+    setOverlay: (input) => ipcRenderer.send(IPC.browserOverlay, input),
+    onOverlayAction: (listener) => subscribe(EVENTS.browserOverlayAction, listener),
+    showTabContextMenu: (input) => ipcRenderer.send(IPC.browserTabContextMenu, input),
+    onTabContextAction: (listener) => subscribe(EVENTS.browserTabContextAction, listener),
   },
   dictation: {
     configureShortcut: (input) => invoke(IPC.dictationConfigureShortcut, input),

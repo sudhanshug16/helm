@@ -8,6 +8,7 @@ import type {
   BrowserPrefs,
   BrowserTabMeta,
 } from "./browser-features";
+import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
 import type {
   OsPermissionKey,
@@ -201,6 +202,16 @@ export interface DesktopBrowserApi {
   onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
   onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
   onOpenSection?(listener: (target: { section: "browser" | "settings-browser" | "settings-permissions"; tabId?: number }) => void): () => void;
+
+  /* --- floating chrome overlays over the native viewport (zero layout shift; see `lib/browser-overlays.ts`) --- */
+  /** Show / move / update / hide a floating Omnibox / Find / status overlay `WebContentsView` above the tabs. */
+  setOverlay?(input: DesktopOverlayInput): void;
+  /** A user action inside an overlay (pick a suggestion, type in Find, Take over…). */
+  onOverlayAction?(listener: (event: DesktopOverlayActionEvent) => void): () => void;
+  /** Pop up the native tab right-click menu at window coordinates. */
+  showTabContextMenu?(input: { tabId: number; x: number; y: number }): void;
+  /** An item chosen from the native tab right-click menu. */
+  onTabContextAction?(listener: (event: { tabId: number; action: TabMenuAction }) => void): () => void;
 }
 
 export interface DesktopPermissionsApi {

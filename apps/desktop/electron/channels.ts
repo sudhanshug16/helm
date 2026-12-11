@@ -52,6 +52,12 @@ export const IPC = {
   browserExtensionsOpenPopup: "helm:browser:extensions:open-popup",
   browserExtensionsOpenOptions: "helm:browser:extensions:open-options",
   browserExtensionsOpenMenu: "helm:browser:extensions:open-menu",
+  /** Shell → main: show / hide / update a floating chrome overlay (Omnibox, Find, status pill). */
+  browserOverlay: "helm:browser:overlay",
+  /** Shell → main: pop up the native tab right-click menu. */
+  browserTabContextMenu: "helm:browser:tab-context-menu",
+  /** Overlay page → main: a user action inside a chrome overlay (validated against the overlay's slot). */
+  overlayAction: "helm:overlay:action",
   tabNotification: "helm:tab:notification",
   tabBadge: "helm:tab:badge",
   appBadge: "helm:app:badge",
@@ -106,6 +112,12 @@ export const EVENTS = {
   browserOpenSection: "helm-browser-open-section",
   /** ⇧⌘C / Ctrl+Shift+C copied a focused main-window tab's URL in the main process: show the "Copied URL" toast. */
   browserUrlCopied: "helm-browser-url-copied",
+  /** A user action inside a floating chrome overlay, relayed to the shell that owns its state. */
+  browserOverlayAction: "helm-browser-overlay-action",
+  /** An item picked from the native tab right-click menu. */
+  browserTabContextAction: "helm-browser-tab-context-action",
+  /** Main → overlay page: the latest render state. */
+  overlayState: "helm-overlay-state",
   tabNotificationClick: "helm-tab-notification-click",
   tabTargetUrl: "helm-tab-target-url",
   tabLoading: "helm-tab-loading",

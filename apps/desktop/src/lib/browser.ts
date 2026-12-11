@@ -107,6 +107,32 @@ export function currentTab(state: {
   return tabs.find((tab) => tab.tabId === state.activeBrowserTabId) ?? sortTabs(tabs)[0];
 }
 
+/** Whether a Web App has no live tab yet (only then may opening the app auto-create / resolve one). */
+export function webAppNeedsTab(tabs: readonly Pick<PodBrowserTab, "appId">[], appId: string): boolean {
+  return !tabs.some((tab) => tab.appId === appId);
+}
+
+/**
+ * `activeAppTabs` after `openBrowserTab` resolved a Web App tab.
+ *
+ * Opening an app without `newTab` resolves to its existing *main* tab, so it must never replace an
+ * explicit choice of another live tab of that app (e.g. the sub-tab the user just clicked in the
+ * sidebar). A brand-new tab (`newTab`), or an app with no valid current tab, selects the result.
+ */
+export function appTabsAfterOpen(
+  activeAppTabs: Readonly<Record<string, number>>,
+  input: { appId?: string; newTab?: boolean; activate?: boolean },
+  tab: Pick<PodBrowserTab, "tabId">,
+  tabs: readonly Pick<PodBrowserTab, "tabId" | "appId">[],
+): Record<string, number> {
+  const appId = input.appId;
+  if (!appId || input.activate === false) return { ...activeAppTabs };
+  const current = activeAppTabs[appId];
+  const currentIsLive = current !== undefined && tabs.some((item) => item.tabId === current && item.appId === appId);
+  if (!input.newTab && currentIsLive) return { ...activeAppTabs };
+  return { ...activeAppTabs, [appId]: tab.tabId };
+}
+
 /** Focus and select the Browser address bar once it is on screen (it may mount a frame or two later). */
 export function focusAddressBar(attempts = 10): void {
   if (typeof document === "undefined") return;

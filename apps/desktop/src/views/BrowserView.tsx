@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Copy, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, Sparkles, SquareTerminal, Star, Undo2, Volume2, VolumeX, X,
+  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, Sparkles, SquareTerminal, Star, Volume2, VolumeX, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -11,7 +11,11 @@ import {
 } from "../components/BrowserChrome";
 import { WebAppIcon } from "../components/WebAppIcon";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
-import { currentTab, sortTabs, urlHost } from "../lib/browser";
+import { nativeViewportHidden, useElementRect, useNativeOverlay, useNativeOverlaySupport } from "../components/NativeOverlay";
+import { currentTab, sortTabs, urlHost, webAppNeedsTab } from "../lib/browser";
+import {
+  omniboxOverlayBounds, statusOverlayBounds, tabContextMenuItems, type OmniboxOverlayItem, type TabMenuAction, type TabMenuEntry,
+} from "../lib/browser-overlays";
 import {
   formatZoomPercent, normalizeAddressWithPrefs, rankOmniboxSuggestions, searchEngineOf,
   type BrowserHistoryEntry, type BrowserTabMeta, type OmniboxSuggestion,
@@ -125,22 +129,30 @@ export function LoadingStrip({ loading, edge = "bottom" }: { loading?: boolean; 
 }
 
 /**
- * Agent / takeover status, laid out above the native viewport (never over it: a `WebContentsView` would paint on top).
- * The remote-stream canvas renders its own banner.
+ * Agent / takeover status: a compact pill floating at the top-center of the page viewport (never
+ * in-flow, so the page never shifts when an agent starts or a takeover begins). In Helm Desktop it
+ * renders into an overlay `WebContentsView` above the tab; otherwise it is an absolute pill over the
+ * stage. The remote-stream canvas renders its own banner.
  */
-export function TabStatusBanner({ tab }: { tab: PodBrowserTab }) {
+export function TabStatusBanner({ tab, stageRef }: { tab: PodBrowserTab; stageRef: RefObject<HTMLElement | null> }) {
   const updateBrowserTab = useHelmStore((state) => state.updateBrowserTab);
   const action = useAction();
-  if (!tab.paused && !tab.agentActive) return null;
+  const overlay = useNativeOverlaySupport();
+  const shown = tab.paused || tab.agentActive;
   const paused = tab.paused;
+  const stage = useElementRect(stageRef, shown && overlay);
+  const toggle = () => { if (!action.busy) void action.run(() => updateBrowserTab({ tabId: tab.tabId, paused: !paused })); };
+  useNativeOverlay("status", shown && stage
+    ? { bounds: statusOverlayBounds(stage), state: { kind: "status", paused, busy: action.busy } }
+    : undefined, (event) => { if (event.type === "toggle") toggle(); });
+  if (!shown || overlay) return null;
   return <div role="status" data-tab-status={paused ? "paused" : "agent"}
-    className={cx("flex h-9 shrink-0 items-center gap-2.5 border-b px-3 text-xs",
-      paused ? "border-[color-mix(in_srgb,var(--c-warn)_30%,transparent)] bg-warn-soft text-fg" : "border-line bg-info-soft text-fg")}>
+    className={cx("absolute top-2 left-1/2 z-20 flex h-9 w-[440px] max-w-[calc(100%-16px)] -translate-x-1/2 items-center gap-2 rounded-full border bg-raised pr-1.5 pl-3 text-xs text-fg shadow-pop animate-pop-in",
+      paused ? "border-[color-mix(in_srgb,var(--c-warn)_40%,transparent)]" : "border-[color-mix(in_srgb,var(--c-info)_35%,transparent)]")}>
     {paused ? <Hand size={13} className="shrink-0 text-warn" /> : <Bot size={13} className="shrink-0 text-info" />}
     <span className="min-w-0 flex-1 truncate">
       {paused ? "Human takeover active — agent actions are paused on this tab." : "Agent is acting on this tab…"}</span>
-    <button type="button" className="btn btn-ghost h-6 shrink-0 px-2 text-xs" disabled={action.busy}
-      onClick={() => void action.run(() => updateBrowserTab({ tabId: tab.tabId, paused: !paused }))}>
+    <button type="button" className="btn btn-ghost h-6 shrink-0 rounded-full px-2.5 text-xs" disabled={action.busy} onClick={toggle}>
       {paused ? <><Play size={12} /> Resume agent</> : <><Hand size={12} /> Take over</>}
     </button>
   </div>;
@@ -157,7 +169,7 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
   const ref = useRef<HTMLDivElement>(null);
   const { native, hidden } = useHelmStore(useShallow((state) => ({
     native: state.nativeBrowser,
-    hidden: state.overlayModalCount > 0 || (state.section !== "browser" && state.section !== "app") || state.mode !== "live",
+    hidden: nativeViewportHidden(state),
   })));
   useLayoutEffect(() => {
     const element = ref.current;
@@ -201,7 +213,11 @@ export function useRefocusTabOnClose(open: boolean, tabId: number | undefined): 
   }, [open, tabId, native]);
 }
 
-/** Main stage + optional FindBar + BrowserSidePanel + docked Agent Drawer + TargetUrlBar. */
+/**
+ * Main stage: the page viewport with its floating chrome (Find card, agent status pill, hover-link
+ * preview, frameless loading bar) — none of them in-flow, so the viewport never moves or resizes
+ * when they appear — plus the docked BrowserSidePanel and Agent Drawer beside it.
+ */
 function Stage({ tab, empty, frameless = false, onOpenUrl }: {
   tab?: PodBrowserTab; empty: ReactNode; frameless?: boolean; onOpenUrl?: (url: string, background?: boolean) => void;
 }) {
@@ -210,11 +226,17 @@ function Stage({ tab, empty, frameless = false, onOpenUrl }: {
   })));
   useRefocusTabOnClose(drawerOpen, native ? tab?.tabId : undefined);
   useRefocusTabOnClose(findOpen, native ? tab?.tabId : undefined);
+  const stageRef = useRef<HTMLDivElement>(null);
   const view = tab && (native
-    ? <><TabStatusBanner tab={tab} /><FindBar tabId={tab.tabId} /><NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} /><TargetUrlBar /></>
+    ? <>
+      <NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} />
+      <TabStatusBanner tab={tab} stageRef={stageRef} />
+      <FindBar tabId={tab.tabId} stageRef={stageRef} />
+      <TargetUrlBar />
+    </>
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="relative flex min-h-0 flex-1">
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <div ref={stageRef} data-browser-stage className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {frameless && <LoadingStrip loading={tab?.loading} edge="top" />}
       {view ?? empty}
     </div>
@@ -238,10 +260,7 @@ function SecurityIndicator({ url }: { url: string }) {
   return <span title="Not secure (HTTP)" className="shrink-0 text-warn"><ShieldAlert size={12} /></span>;
 }
 
-function AddressBar({ tab, onSuggestionsChange }: {
-  tab: PodBrowserTab;
-  onSuggestionsChange: (state: { items: OmniboxSuggestion[]; selected: number; onPick: (item: OmniboxSuggestion) => void } | undefined) => void;
-}) {
+function AddressBar({ tab }: { tab: PodBrowserTab }) {
   const { navigateBrowserTab, openBrowser, updateBrowserTab, prefs, bookmarks, tabs, meta, setTabZoom, native } = useHelmStore(useShallow((state) => ({
     navigateBrowserTab: state.navigateBrowserTab,
     openBrowser: state.openBrowser,
@@ -259,6 +278,7 @@ function AddressBar({ tab, onSuggestionsChange }: {
   const [editing, setEditing] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [history, setHistory] = useState<BrowserHistoryEntry[]>([]);
+  const formRef = useRef<HTMLFormElement>(null);
   const action = useAction();
 
   useEffect(() => { if (!editing) setValue(shown); }, [shown, editing]);
@@ -293,16 +313,6 @@ function AddressBar({ tab, onSuggestionsChange }: {
     setSelectedIdx(0);
   }, [value, editing]);
 
-  useEffect(() => {
-    if (editing && suggestions.length > 0) {
-      onSuggestionsChange({ items: suggestions, selected: Math.min(selectedIdx, suggestions.length - 1), onPick: pickSuggestion });
-    } else {
-      onSuggestionsChange(undefined);
-    }
-  }, [editing, suggestions, selectedIdx]);
-
-  useEffect(() => () => onSuggestionsChange(undefined), []);
-
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const picked = suggestions[selectedIdx];
@@ -320,7 +330,7 @@ function AddressBar({ tab, onSuggestionsChange }: {
   const zoom = meta?.zoomFactor ?? 1;
   const zoomed = Math.abs(zoom - 1) > 0.01;
 
-  return <form onSubmit={submit} className="field flex h-7 min-w-0 flex-1 items-center gap-1.5 px-2 focus-within:border-line-2">
+  return <form ref={formRef} onSubmit={submit} className="field relative flex h-7 min-w-0 flex-1 items-center gap-1.5 px-2 focus-within:border-line-2">
     <SecurityIndicator url={tab.url} />
     <input aria-label="Address" spellCheck={false} value={value} placeholder={searchEngineOf(prefs).placeholder} autoFocus={!shown}
       onFocus={(event) => { setEditing(true); event.currentTarget.select(); }}
@@ -345,27 +355,56 @@ function AddressBar({ tab, onSuggestionsChange }: {
       {formatZoomPercent(zoom)}
     </button>}
     <BookmarkStarButton tab={tab} />
+    <OmniboxSuggestions anchorRef={formRef} items={editing ? suggestions : []}
+      selected={Math.min(selectedIdx, Math.max(0, suggestions.length - 1))} onPick={pickSuggestion} onHover={setSelectedIdx} />
   </form>;
 }
 
-/** In-flow Omnibox suggestions list rendered between the Address Bar and the native viewport (zero WebContentsView occlusion). */
-function OmniboxSuggestionsStrip({ state }: {
-  state?: { items: OmniboxSuggestion[]; selected: number; onPick: (item: OmniboxSuggestion) => void };
+const toOverlayItem = (item: OmniboxSuggestion): OmniboxOverlayItem => ({
+  kind: item.kind === "search" || item.kind === "bookmark" || item.kind === "history" || item.kind === "tab" ? item.kind : "url",
+  title: item.title, url: item.url,
+});
+
+/**
+ * Omnibox suggestions dropdown, floating directly beneath the Address Bar over the page (zero layout
+ * shift: the viewport never moves). In Helm Desktop it is drawn by an overlay `WebContentsView`
+ * stacked above the tab that never takes focus, so typing / arrows / Enter / Esc stay in the field;
+ * otherwise it is an absolutely positioned DOM listbox anchored to the field.
+ */
+export function OmniboxSuggestions({ anchorRef, items, selected, onPick, onHover }: {
+  anchorRef: RefObject<HTMLElement | null>;
+  items: readonly OmniboxSuggestion[];
+  selected: number;
+  onPick: (item: OmniboxSuggestion) => void;
+  onHover: (index: number) => void;
 }) {
-  if (!state || state.items.length === 0) return null;
+  const overlay = useNativeOverlaySupport();
+  const open = items.length > 0;
+  const anchor = useElementRect(anchorRef, open && overlay);
+  useNativeOverlay("omnibox", open && anchor ? {
+    bounds: omniboxOverlayBounds(anchor, items.length),
+    state: { kind: "omnibox", items: items.map(toOverlayItem), selected },
+  } : undefined, (action) => {
+    const item = "index" in action ? items[action.index] : undefined;
+    if (!item) return;
+    if (action.type === "pick") onPick(item);
+    else if (action.type === "hover") onHover(action.index);
+  });
+  if (!open || overlay) return null;
   return <div role="listbox" aria-label="Address suggestions" data-omnibox-suggestions
-    className="flex shrink-0 flex-col border-b border-line bg-surface px-3 py-1 text-xs">
-    {state.items.map((item, idx) => (
+    className="absolute top-[calc(100%+4px)] right-0 left-0 z-30 flex flex-col rounded-[10px] border border-line-2 bg-raised p-1 text-xs shadow-pop">
+    {items.map((item, idx) => (
       <button key={`${item.kind}:${item.tabId ?? ""}:${item.url}:${idx}`} type="button" role="option"
-        aria-selected={idx === state.selected}
-        onMouseDown={(event) => { event.preventDefault(); state.onPick(item); }}
-        className={cx("flex h-7 items-center gap-2 rounded-md px-2 text-left transition-colors",
-          idx === state.selected ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+        aria-selected={idx === selected}
+        onMouseDown={(event) => { event.preventDefault(); onPick(item); }}
+        onMouseEnter={() => onHover(idx)}
+        className={cx("flex h-[30px] shrink-0 items-center gap-2 rounded-md px-2 text-left transition-colors",
+          idx === selected ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
         {item.kind === "search" ? <Search size={12} className="shrink-0 text-fg-3" />
           : item.kind === "bookmark" ? <Star size={12} className="shrink-0 text-warn" />
             : item.kind === "history" ? <Clock size={12} className="shrink-0 text-fg-3" />
               : <Globe size={12} className="shrink-0 text-fg-3" />}
-        <span className="truncate font-medium">{item.title}</span>
+        <span className="max-w-[55%] shrink-0 truncate font-medium">{item.title}</span>
         {item.kind !== "search" && <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{item.url}</span>}
         {item.kind === "tab" && <span className="shrink-0 rounded bg-info-soft px-1.5 py-px text-[10px] font-medium text-info">Switch to tab</span>}
       </button>
@@ -383,7 +422,8 @@ export function TabStrip({ tabs, activeId, tabMeta, onSelect, onNew, onClose, on
   onClose: (tabId: number) => void;
   onTogglePin: (tab: PodBrowserTab) => void;
   onToggleMute?: (tabId: number) => void;
-  onTabContext?: (tab: PodBrowserTab) => void;
+  /** Right-click on a tab: `point` is in window coordinates, `anchor` the tab's rect. */
+  onTabContext?: (tab: PodBrowserTab, point: { x: number; y: number }, anchor: { x: number; y: number; width: number; height: number }) => void;
 }) {
   const ordered = sortTabs(tabs);
   const pinned = ordered.filter((tab) => tab.pinned);
@@ -395,8 +435,10 @@ export function TabStrip({ tabs, activeId, tabMeta, onSelect, onNew, onClose, on
     return <div key={tab.tabId} role="tab" aria-selected={active} data-tab-id={tab.tabId} data-pinned={tab.pinned || undefined}
       onContextMenu={(event) => {
         event.preventDefault();
-        if (onTabContext) onTabContext(tab);
-        else onTogglePin(tab);
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (onTabContext) {
+          onTabContext(tab, { x: event.clientX, y: event.clientY }, { x: rect.left, y: rect.top, width: rect.width, height: rect.height });
+        } else onTogglePin(tab);
       }}
       // Middle-click closes a regular tab, like Chrome (mousedown is swallowed so it doesn't start autoscroll).
       onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
@@ -432,33 +474,48 @@ export function TabStrip({ tabs, activeId, tabMeta, onSelect, onNew, onClose, on
   </div>;
 }
 
-/** In-flow tab actions strip opened on tab right-click (never covered by WebContentsView). */
-function TabContextBar({ tab, muted, onCloseMenu, onAction }: {
-  tab?: PodBrowserTab;
-  muted: boolean;
-  onCloseMenu: () => void;
-  onAction: (kind: "reload" | "duplicate" | "pin" | "mute" | "copy" | "close" | "close-others" | "close-right" | "reopen") => void;
+/**
+ * Tab right-click menu (DOM fallback; Helm Desktop pops up a native OS menu instead). A fixed-position
+ * popover anchored below the tab: it never pushes the Address Bar or page down.
+ */
+export function TabContextMenu({ tab, entries, anchor, onClose, onAction }: {
+  tab: PodBrowserTab;
+  entries: readonly TabMenuEntry[];
+  anchor: { x: number; y: number };
+  onClose: () => void;
+  onAction: (action: TabMenuAction) => void;
 }) {
-  if (!tab) return null;
-  const run = (kind: Parameters<typeof onAction>[0]) => { onCloseMenu(); onAction(kind); };
-  return <div role="menu" aria-label="Tab options" data-tab-context-bar
-    className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-raised px-3 text-xs">
-    <span className="max-w-[140px] truncate pr-1 font-medium text-fg-3">{tab.title || urlHost(tab.url) || "Tab"}</span>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("reload")}><RotateCw size={11} /> Reload</button>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("duplicate")}><Copy size={11} /> Duplicate</button>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("pin")}>
-      {tab.pinned ? <><PinOff size={11} /> Unpin</> : <><Pin size={11} /> Pin</>}
-    </button>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("mute")}>
-      {muted ? <><Volume2 size={11} /> Unmute</> : <><VolumeX size={11} /> Mute</>}
-    </button>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("copy")}>Copy URL</button>
-    <span className="mx-0.5 h-3.5 w-px bg-line" />
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("close-others")}>Close others</button>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("close-right")}>Close to right</button>
-    <button type="button" role="menuitem" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => run("reopen")}><Undo2 size={11} /> Reopen closed</button>
-    <span className="flex-1" />
-    <button type="button" className="icon-btn size-6" aria-label="Close tab menu" onClick={onCloseMenu}><X size={12} /></button>
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState(anchor);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof window === "undefined") return;
+    const { width, height } = el.getBoundingClientRect();
+    setPos({
+      x: Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8)),
+      y: Math.max(8, Math.min(anchor.y, window.innerHeight - height - 8)),
+    });
+  }, [anchor.x, anchor.y]);
+  useEffect(() => {
+    const onDown = (event: MouseEvent) => { if (ref.current && !ref.current.contains(event.target as Node)) onClose(); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [onClose]);
+  return <div ref={ref} role="menu" aria-label={`${tab.title || urlHost(tab.url) || "Tab"} options`} data-tab-context-menu
+    style={{ left: pos.x, top: pos.y }}
+    className="fixed z-50 flex w-[220px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">
+    {entries.map((entry, idx) => entry.type === "separator"
+      ? <div key={`sep-${idx}`} role="separator" className="my-0.5 h-px bg-line" />
+      : <button key={entry.action} type="button" role="menuitem" disabled={!entry.enabled}
+        onClick={() => { onClose(); onAction(entry.action); }}
+        className="flex h-7 items-center rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent">
+        {entry.label}
+      </button>)}
   </div>;
 }
 
@@ -533,13 +590,13 @@ function BrowserMode() {
     duplicateBrowserTab, reopenClosedBrowserTab, toggleTabMute, notify,
   } = state;
   const action = useAction();
-  const [omnibox, setOmnibox] = useState<{ items: OmniboxSuggestion[]; selected: number; onPick: (item: OmniboxSuggestion) => void }>();
-  const [contextTabId, setContextTabId] = useState<number>();
+  const [contextMenu, setContextMenu] = useState<{ tabId: number; x: number; y: number }>();
+  const closeContextMenu = useCallback(() => setContextMenu(undefined), []);
 
   // Web App tabs live behind their sidebar entries; the strip holds everything else.
   const tabs = allTabs.filter((tab) => !tab.appId);
   const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
-  const contextTab = contextTabId !== undefined ? tabs.find((t) => t.tabId === contextTabId) : undefined;
+  const contextTab = contextMenu ? tabs.find((t) => t.tabId === contextMenu.tabId) : undefined;
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string, background = false) => openBrowserTab({ ...(url && { url }), activate: !background });
 
@@ -551,17 +608,43 @@ function BrowserMode() {
     }
   };
 
-  const runTabContextAction = (kind: "reload" | "duplicate" | "pin" | "mute" | "copy" | "close" | "close-others" | "close-right" | "reopen") => {
-    if (!contextTab) return;
-    if (kind === "reload") void navigateBrowserTab({ tabId: contextTab.tabId, action: "reload" });
-    else if (kind === "duplicate") void duplicateBrowserTab(contextTab.tabId);
-    else if (kind === "pin") pin(contextTab);
-    else if (kind === "mute") void toggleTabMute(contextTab.tabId);
-    else if (kind === "copy") void navigator.clipboard?.writeText(contextTab.url).then(() => notify("Copied tab URL"), () => {});
-    else if (kind === "close") void closeBrowserTab(contextTab.tabId);
-    else if (kind === "close-others") void native?.closeOtherTabs?.(contextTab.tabId);
-    else if (kind === "close-right") void native?.closeTabsToRight?.(contextTab.tabId);
-    else if (kind === "reopen") void reopenClosedBrowserTab();
+  const runTabContextAction = (kind: TabMenuAction, target: PodBrowserTab) => {
+    const fail = (err: unknown) => notify(errorText(err));
+    if (kind === "reload") void navigateBrowserTab({ tabId: target.tabId, action: "reload" }).catch(fail);
+    else if (kind === "duplicate") void duplicateBrowserTab(target.tabId).catch(fail);
+    else if (kind === "pin") pin(target);
+    else if (kind === "mute") void toggleTabMute(target.tabId).catch(fail);
+    else if (kind === "copy") void navigator.clipboard?.writeText(target.url).then(() => notify("Copied tab URL"), () => {});
+    else if (kind === "close") void closeBrowserTab(target.tabId).catch(fail);
+    else if (kind === "close-others") void native?.closeOtherTabs?.(target.tabId);
+    else if (kind === "close-right") void native?.closeTabsToRight?.(target.tabId);
+    else if (kind === "reopen") void reopenClosedBrowserTab().catch(fail);
+  };
+  // Items picked from the native tab menu come back here, so both menus share one implementation.
+  const runRef = useRef(runTabContextAction);
+  runRef.current = runTabContextAction;
+  useEffect(() => native?.onTabContextAction?.(({ tabId, action: kind }) => {
+    const target = useHelmStore.getState().browserTabs.find((item) => item.tabId === tabId && !item.appId);
+    if (target) runRef.current(kind, target);
+  }), [native]);
+  const openTabContext = (tab: PodBrowserTab, point: { x: number; y: number }, anchor: { x: number; y: number; height: number }) => {
+    if (native?.showTabContextMenu) {
+      native.showTabContextMenu({ tabId: tab.tabId, x: point.x, y: point.y });
+      return;
+    }
+    setContextMenu((cur) => (cur?.tabId === tab.tabId ? undefined : { tabId: tab.tabId, x: anchor.x, y: anchor.y + anchor.height + 4 }));
+  };
+  const contextEntries = (target: PodBrowserTab): TabMenuEntry[] => {
+    const ordered = sortTabs(tabs);
+    const index = ordered.findIndex((item) => item.tabId === target.tabId);
+    return tabContextMenuItems({
+      pinned: target.pinned,
+      muted: !!tabMeta[target.tabId]?.muted,
+      url: target.url,
+      hasOthers: ordered.some((item) => item.tabId !== target.tabId && !item.pinned),
+      hasRight: ordered.slice(index + 1).some((item) => !item.pinned),
+      canReopen: !!native?.reopenClosedTab,
+    });
   };
 
   return <div className="flex min-h-0 flex-1 flex-col">
@@ -570,23 +653,19 @@ function BrowserMode() {
         tabs={tabs}
         activeId={active?.tabId}
         tabMeta={tabMeta}
-        onSelect={(tabId) => { setContextTabId(undefined); openBrowser(tabId); void updateBrowserTab({ tabId, active: true }).catch(() => {}); }}
+        onSelect={(tabId) => { setContextMenu(undefined); openBrowser(tabId); void updateBrowserTab({ tabId, active: true }).catch(() => {}); }}
         onNew={() => void action.run(() => open())}
         onClose={(tabId) => void action.run(() => closeBrowserTab(tabId))}
         onTogglePin={pin}
         onToggleMute={(tabId) => void toggleTabMute(tabId)}
-        onTabContext={(tab) => setContextTabId((cur) => (cur === tab.tabId ? undefined : tab.tabId))}
+        onTabContext={openTabContext}
       />
     </header>
-    <TabContextBar
-      tab={contextTab}
-      muted={!!(contextTab && tabMeta[contextTab.tabId]?.muted)}
-      onCloseMenu={() => setContextTabId(undefined)}
-      onAction={runTabContextAction}
-    />
+    {contextTab && contextMenu && <TabContextMenu tab={contextTab} entries={contextEntries(contextTab)} anchor={contextMenu}
+      onClose={closeContextMenu} onAction={(kind) => runTabContextAction(kind, contextTab)} />}
     {active && <div className="relative flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-3">
       <NavButtons tab={active} />
-      <AddressBar key={active.tabId} tab={active} onSuggestionsChange={setOmnibox} />
+      <AddressBar key={active.tabId} tab={active} />
       <ExtensionActionButtons tab={active} />
       <BrowserPanelButtons />
       <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
@@ -597,18 +676,18 @@ function BrowserMode() {
       <AskAgentButton />
       <LoadingStrip loading={active.loading} />
     </div>}
-    <OmniboxSuggestionsStrip state={omnibox} />
     <BookmarksBar onOpen={openUrlFromChrome} />
     <Stage tab={active} onOpenUrl={openUrlFromChrome} empty={<StartPage podName={podName} apps={webApps} onOpen={(url) => open(url)} />} />
   </div>;
 }
 
 function WebAppMode() {
-  const { app, tab, session, poppedOut, openBrowserTab, openWebAppModal, popOutWebApp, dockWebApp } = useHelmStore(useShallow((state) => {
+  const { app, tab, needsTab, session, poppedOut, openBrowserTab, openWebAppModal, popOutWebApp, dockWebApp } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
     const tab = app ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: app.id, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
       app, tab, session: state.session,
+      needsTab: !!app && webAppNeedsTab(state.browserTabs, app.id),
       poppedOut: !!app && state.poppedOutApps.includes(app.id),
       openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
       popOutWebApp: state.popOutWebApp, dockWebApp: state.dockWebApp,
@@ -616,14 +695,16 @@ function WebAppMode() {
   }));
   const [error, setError] = useState<string>();
   const appId = app?.id;
-  // Open (or focus) the app's persistent pod tab, so leaving and coming back keeps you signed in.
+  // Open the app's persistent tab only when it has none yet (leaving and coming back keeps you signed in).
+  // An app that already has tabs shows exactly the one chosen in `activeAppTabs` — e.g. a sub-tab
+  // clicked in the sidebar — and must never be bounced back to its main tab.
   useEffect(() => {
-    if (!appId || poppedOut) return;
+    if (!appId || poppedOut || !needsTab) return;
     let cancelled = false;
     setError(undefined);
     openBrowserTab({ appId, activate: true }).catch((reason: unknown) => { if (!cancelled) setError(errorText(reason)); });
     return () => { cancelled = true; };
-  }, [appId, poppedOut, session, openBrowserTab]);
+  }, [appId, poppedOut, needsTab, session, openBrowserTab]);
 
   if (!app) return <div className="grid min-h-0 flex-1 place-items-center">
     <EmptyState icon={Globe} title="Web app not found" action={<button className="btn btn-primary" onClick={() => openWebAppModal({})}><Plus size={13} /> Add web app</button>}>
