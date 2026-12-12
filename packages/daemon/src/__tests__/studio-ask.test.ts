@@ -70,7 +70,7 @@ describe("studio.ask and studio.chat", () => {
     expect(get().draft.components.cmp_title).toMatchObject({ text: "FIRST" });
     expect(get().published?.components.cmp_title).toMatchObject({ text: "Untitled" });
     const ctx = context(t.llm.requests[1]!);
-    expect(ctx.previous).toEqual([{ prompt: job.prompt, status: "applied", summary: "Updated the heading.", revision: 2 }]);
+    expect(ctx.previous).toEqual([{ anchor, prompt: job.prompt, status: "applied", summary: "Updated the heading.", revision: 2 }]);
     expect(ctx.app.components.cmp_title.text).toBe("First");
     const dataDir = t.daemon.config.dataDir;
     await t.stop();
@@ -82,6 +82,55 @@ describe("studio.ask and studio.chat", () => {
     t.llm.setScript([reply("Renamed.", { op: "setApp", name: "New name" })]);
     expect((await wait((await ask("Rename the app", app)).id)).status).toBe("applied");
     expect(context(t.llm.requests[0]!).previous).toEqual([]);
+  });
+
+  test("one page shares follow-ups across targets without granting edits to the previous target or mixing pages", async () => {
+    const { appId, pageId, add, save, ask, wait, get } = await setup();
+    const page = { kind: "page", pageId } as const;
+    const other = { kind: "page", pageId: "pg_other" } as const;
+    const footer = { kind: "component", componentId: "cmp_footer" } as const;
+    save(add("cmp_title"), add("cmp_footer"), { op: "addPage", pageId: other.pageId, name: "Other" });
+    t.llm.setScript([
+      reply("Title edited", change("Blue")),
+      reply("Other page edited", { op: "updatePage", pageId: other.pageId, name: "Elsewhere" }),
+      reply("Out of scope", change("Forbidden")),
+      reply("Page edited", { op: "updatePage", pageId, name: "Summary" }),
+    ]);
+    const first = await ask("Make the title blue");
+    expect(first.pageId).toBe(pageId);
+    expect(await wait(first.id)).toMatchObject({ status: "applied" });
+    expect(await wait((await ask("Rename this other page", other)).id)).toMatchObject({ status: "applied" });
+    expect(context(t.llm.requests[1]!).previous).toEqual([]);
+    const second = await ask("Do the same here", footer);
+    expect(await wait(second.id)).toMatchObject({ status: "failed" });
+    const ctx = context(t.llm.requests[2]!);
+    expect(ctx.anchor).toMatchObject({ ...footer, pageId });
+    expect(ctx.previous.map((m: StudioAskTurn) => m.anchor)).toEqual([anchor]);
+    expect(get().draft.components.cmp_title).toMatchObject({ text: "Blue" });
+    expect(save({ op: "removeComponent", componentId: anchor.componentId }).ok).toBe(true);
+    const third = await ask("Rename this page", page);
+    expect(await wait(third.id)).toMatchObject({ status: "applied" });
+    expect(context(t.llm.requests[3]!).previous.map((m: StudioAskTurn) => m.anchor)).toEqual([anchor, footer]);
+    const thread = await t.rpc("studio.chat", { appId, anchor: page });
+    expect(thread.items.map((m: StudioAskTurn) => m.id)).toEqual([first.id, second.id, third.id]);
+  });
+
+  test("recovers the page of a legacy message after the component was deleted and the pod restarted", async () => {
+    const { appId, pageId, add, save } = await setup();
+    save(add("cmp_title"));
+    const now = new Date().toISOString();
+    t.daemon.studio.store.putTurn({
+      id: "legacy", appId, anchor, baseRevision: 1, prompt: "Edit title", status: "applied",
+      createdAt: now, updatedAt: now,
+    });
+    expect(save({ op: "removeComponent", componentId: anchor.componentId }).ok).toBe(true);
+    const dataDir = t.daemon.config.dataDir;
+    await t.stop();
+    t = await startDaemon({ config: { dataDir } });
+    const { items } = await t.rpc("studio.chat", { appId, anchor: { kind: "page", pageId } });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ id: "legacy", pageId, anchor, prompt: "Edit title" });
+    expect(t.llm.requests).toHaveLength(0);
   });
 
   test("keeps disjoint drops, refuses to overwrite a concurrent edit to the same component, and allows retry", async () => {
@@ -153,7 +202,7 @@ describe("studio.ask and studio.chat", () => {
     expect(t.llm.callCount).toBe(2);
   });
 
-  test("supports custom definition edits and limits the model to six recent turns on the anchor", async () => {
+  test("supports custom definition edits and limits the model to six recent turns on the page", async () => {
     const { add, save, ask, wait, get } = await setup();
     save(add("cmp_title"));
     const definitionId = "def_example";

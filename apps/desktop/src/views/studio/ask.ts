@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { type AppId, type StudioAskTurn, type StudioSuggestAnchor, StudioSuggestAnchorSchema } from "@helm/protocol";
+import { type AppDoc, type AppId, type PageId, studioAskPage, type StudioAskTurn, type StudioSuggestAnchor, StudioSuggestAnchorSchema } from "@helm/protocol";
 import type { StudioApi } from "./api";
 import type { DraftController } from "./draft";
 
@@ -7,7 +7,7 @@ export type Anchor = StudioSuggestAnchor;
 export const anchorKey = (anchor: Anchor) => anchor.kind === "app" ? "app" : anchor.kind === "component" ? anchor.componentId : anchor.pageId;
 export const working = (turn?: StudioAskTurn) => turn?.status === "queued" || turn?.status === "running";
 
-type Message = { anchor: Anchor; prompt: string };
+type Message = { anchor: Anchor; prompt: string; pageId?: PageId };
 type AskState = {
   turns: StudioAskTurn[];
   // A Publish error can open Ask while the author is partway through another request.
@@ -16,6 +16,18 @@ type AskState = {
   failed?: Message & { error: string };
   syncError?: string;
 };
+
+/** Older turns and local drafts may predate the page id. Keep old App messages readable on Home. */
+export function pageChat(doc: AppDoc, pageId: PageId, ask: AskState) {
+  const here = (m: Message) => (m.pageId ?? studioAskPage(doc, m.anchor) ?? doc.homePageId) === pageId;
+  const turns = ask.turns.filter(here);
+  const drafts = Object.values(ask.drafts).filter(here);
+  return {
+    turns, drafts,
+    sending: ask.sending && here(ask.sending) ? ask.sending : undefined,
+    failed: ask.failed && here(ask.failed) ? ask.failed : undefined,
+  };
+}
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const draftKey = (pod: string, id: AppId) => `helm.studio.ask.${pod}.${id}`;
@@ -31,6 +43,7 @@ function readDrafts(key: string): AskState["drafts"] {
       const a = StudioSuggestAnchorSchema.safeParse(item?.anchor);
       if (a.success && typeof item.prompt === "string") drafts[anchorKey(a.data)] = {
         anchor: a.data, prompt: item.prompt, ...(typeof item.publish === "string" ? { publish: item.publish } : {}),
+        ...(typeof item.pageId === "string" ? { pageId: item.pageId as PageId } : {}),
       };
     }
   } catch { /* Unavailable storage or a damaged cache. */ }
@@ -66,12 +79,29 @@ export class AskStore {
     for (const listener of this.listeners) listener();
   }
 
-  write(anchor: Anchor, text: string, slot: "prompt" | "publish" = "prompt") {
+  write(anchor: Anchor, text: string, slot: "prompt" | "publish" = "prompt", pageId?: PageId) {
     const drafts = { ...this.state.drafts };
     const key = anchorKey(anchor);
-    const next = { ...(drafts[key] ?? { anchor, prompt: "" }), [slot]: text };
+    const next = { ...(drafts[key] ?? { anchor, prompt: "" }), [slot]: text, ...(pageId ? { pageId } : {}) };
     if (next.prompt || next.publish) drafts[key] = next;
     else delete drafts[key];
+    this.saveDrafts(drafts);
+  }
+
+  /** Picking another target changes the attachment on the unsent message.
+   * Preserve separate unsent messages saved by older versions, and in-flight sends. */
+  retarget(from: Anchor, to: Anchor, pageId: PageId) {
+    const drafts = { ...this.state.drafts };
+    const source = drafts[anchorKey(from)];
+    if (!source?.prompt || drafts[anchorKey(to)]?.prompt) return;
+    if (this.state.sending && anchorKey(this.state.sending.anchor) === anchorKey(from) && this.state.sending.prompt === source.prompt.trim()) return;
+    drafts[anchorKey(to)] = { ...drafts[anchorKey(to)], anchor: to, prompt: source.prompt, pageId };
+    if (source.publish) drafts[anchorKey(from)] = { ...source, prompt: "" };
+    else delete drafts[anchorKey(from)];
+    this.saveDrafts(drafts);
+  }
+
+  private saveDrafts(drafts: AskState["drafts"]) {
     try {
       if (Object.keys(drafts).length) localStorage.setItem(this.key, JSON.stringify(Object.values(drafts)));
       else localStorage.removeItem(this.key);
@@ -146,7 +176,9 @@ export function useAsk(pod: string, api: StudioApi, controller: DraftController,
   }, [api, store, controller, busy, editing]);
   return {
     ...state, busy,
-    write: (anchor: Anchor, text: string, slot?: "prompt" | "publish") => store.write(anchor, text, slot),
+    write: (anchor: Anchor, text: string, slot?: "prompt" | "publish") =>
+      store.write(anchor, text, slot, studioAskPage(controller.getSnapshot().draft, anchor)),
+    retarget: (from: Anchor, to: Anchor, pageId: PageId) => store.retarget(from, to, pageId),
     send: (anchor: Anchor, text: string, retry?: boolean, slot?: "prompt" | "publish") => store.send(api, controller, anchor, text, retry, slot),
     refresh: () => store.refresh(api, controller),
   };

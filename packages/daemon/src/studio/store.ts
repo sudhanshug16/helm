@@ -5,6 +5,7 @@ import {
   AppIdSchema,
   type StudioAskTurn,
   StudioAskTurnSchema,
+  studioAskPage,
   type StudioConnectionMetadata,
   StudioConnectionIdSchema,
   StudioConnectionMetadataSchema,
@@ -407,6 +408,16 @@ export class StudioStore {
     // Interrupted model calls cannot be resumed safely. Applied turns were
     // committed atomically with their drafts and must never be run again.
     for (const record of records.values()) {
+      // Older turns stored only the edit target. Recover the original page
+      // from the saved revision when that component has since been removed.
+      for (const turn of record.turns) {
+        if (turn.pageId || turn.anchor.kind === "app") continue;
+        turn.pageId = studioAskPage(record.draft, turn.anchor);
+        if (!turn.pageId) {
+          const original = this.revision(record.id, turn.baseRevision);
+          if (original) turn.pageId = studioAskPage(original, turn.anchor);
+        }
+      }
       const interrupted = record.turns.filter((t) => t.status === "queued" || t.status === "running");
       if (!interrupted.length) continue;
       for (const turn of interrupted) {

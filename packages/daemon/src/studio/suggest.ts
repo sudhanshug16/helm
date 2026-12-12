@@ -329,7 +329,7 @@ function checkGrants(doc: AppDoc, ops: readonly StudioOp[], ctx: ProposalCheckCo
         return { opIndex: i, message: "The edit tried to switch an existing query to a different MCP server. Keep its current connection." };
       }
       if (ctx.automatic && !prev && ctx.metadata.filter((m) => m.resources.some((r) => r.resource === op.query.resource)).length > 1) {
-        return { opIndex: i, message: `Several MCP servers have ${op.query.resource}. Name the server to use in Ask.` };
+        return { opIndex: i, message: `Several MCP servers have ${op.query.resource}. Name the server to use in Chat.` };
       }
       queries.set(op.queryId, op.query);
     }
@@ -492,7 +492,7 @@ function buildUserMessage(input: {
   const validation = validateApp(doc, { metadata: input.metadata });
   const context = {
     app: doc,
-    previous: input.previous?.map((t) => ({ prompt: t.prompt.slice(0, 800), status: t.status, summary: t.summary, revision: t.revision })),
+    previous: input.previous?.map((t) => ({ anchor: t.anchor, prompt: t.prompt.slice(0, 800), status: t.status, summary: t.summary, revision: t.revision })),
     anchor: anchorContext(doc, input.anchor),
     pages: Object.entries(doc.pages).map(([id, p]) => ({
       id,
@@ -526,7 +526,7 @@ function buildUserMessage(input: {
 // ---------------------------------------------------------------------------
 
 const L = STUDIO_LIMITS;
-const SYSTEM_PROMPT = `You are Helm's App Builder. You edit one Helm Studio App, a declarative JSON document, using typed ops. You never run tools, never fetch data and never see live rows. A validated edit may automatically save the draft. Never publish. Use context.previous only to interpret follow-ups on this anchor, including requests that clarify a failed request. Failed requests did not change the App.
+const SYSTEM_PROMPT = `You are Helm's App Builder. You edit one Helm Studio App, a declarative JSON document, using typed ops. You never run tools, never fetch data and never see live rows. A validated edit may automatically save the draft. Never publish. context.previous contains recent messages from this page, each with its own anchor. Use them only to interpret follow-ups. "This" refers to the current context.anchor. Only that current anchor authorizes edits. Failed requests did not change the App.
 
 Reply with exactly one JSON object and nothing else:
 {"summary": "<one or two plain sentences on what changes>", "ops": [<one or more ops>]}

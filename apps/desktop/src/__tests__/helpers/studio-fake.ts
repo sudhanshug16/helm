@@ -11,6 +11,7 @@ import {
   planPageQueries,
   type QueryId,
   resolvePageParams,
+  studioAskPage,
   type StudioActionAvailability,
   type StudioAppSummary,
   type StudioConnectionMetadata,
@@ -269,7 +270,7 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
       const s = must(input.appId);
       if (input.baseRevision !== s.draft.revision) throw new Error("Draft moved on.");
       const createdAt = tick();
-      const turn: StudioAskTurn = { ...input, id: String(s.turns.length + 1), status: "queued", createdAt, updatedAt: createdAt };
+      const turn: StudioAskTurn = { ...input, pageId: studioAskPage(s.draft, input.anchor), id: String(s.turns.length + 1), status: "queued", createdAt, updatedAt: createdAt };
       s.turns.push(turn);
       const accepted = structuredClone(turn);
       void (async () => {

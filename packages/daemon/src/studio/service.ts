@@ -61,7 +61,7 @@ import { decodeMcpResult } from "../macros/runner";
 import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from "../tools/mcp-client";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { errorMessage, type Logger } from "../util/log";
-import { type StudioAppRecord, StudioNotFoundError, StudioStaleError, StudioStore } from "./store";
+import { sameAnchor, type StudioAppRecord, StudioNotFoundError, StudioStaleError, StudioStore } from "./store";
 import { StudioAskJobs, type StudioAssistant, type StudioConnection } from "./ask";
 import { ambiguous, bindingOnly, bindSample, designOnly, matchingResources, namedConnections, SAMPLE_CONNECTION } from "./connections";
 import { checkStudioOps } from "./suggest";
@@ -274,23 +274,24 @@ export class StudioService {
     }
     const usable = candidates.filter((c): c is Source => c !== null);
     if (required && !usable.length) {
-      throw new HelmError("unavailable", `No matching MCP server offers ${required} for this data. Name a server and resource in Ask or check the App Builder’s access.`);
+      throw new HelmError("unavailable", `No matching MCP server offers ${required} for this data. Name a server and resource in Chat or check the App Builder’s access.`);
     }
     if (sample || !bound.length) {
       const best = Math.max(0, ...usable.map((c) => c.score));
       const matches = sample ? usable : usable.filter((c) => c.score === best);
       if (matches.length > 1) throw new HelmError("bad_request", ambiguous(matches.map((c) => c.server)));
       if (!matches.length && (!prompt || named.length)) {
-        throw new HelmError("unavailable", "No compatible MCP server is available. Check sign-in, App Builder access and the required resources and actions, then retry in Ask.");
+        throw new HelmError("unavailable", "No compatible MCP server is available. Check sign-in, App Builder access and the required resources and actions, then retry in Chat.");
       }
       return matches;
     }
-    if (usable.length > 10) throw new HelmError("bad_request", "Name the MCP server to use for this edit in Ask.");
+    if (usable.length > 10) throw new HelmError("bad_request", "Name the MCP server to use for this edit in Chat.");
     return usable;
   }
 
   private async buildAsk(doc: AppDoc, input: StudioAskInput, previous: StudioAskTurn[], signal: AbortSignal) {
-    const last = previous.at(-1);
+    // A failed request on a sibling component must not redirect a server choice.
+    const last = previous.findLast((turn) => sameAnchor(turn.anchor, input.anchor));
     const id = input.anchor.kind === "component" ? input.anchor.componentId : undefined;
     const component = id && doc.components[id];
     const needsData = component && !designOnly(input.prompt) && (component.type === "table" || component.type === "detail") && !component.query;
@@ -326,7 +327,7 @@ export class StudioService {
       if (!applied.ok) throw new HelmError("bad_request", applied.message);
       const target = id && applied.doc.components[id];
       if (required && (!target || !("query" in target) || !target.query || applied.validation.issues.some((i) => i.componentId === id && i.severity === "blocker"))) {
-        throw new HelmError("bad_request", "The edit didn’t connect this component to a usable query. Specify the resource and fields in Ask, then try again.");
+        throw new HelmError("bad_request", "The edit didn’t connect this component to a usable query. Specify the resource and fields in Chat, then try again.");
       }
       if (canonicalJson({ ...applied.doc, revision: current.revision }) === canonicalJson(current)) {
         throw new HelmError("bad_request", "The proposed edit left the draft unchanged. Describe what should change and try again.");

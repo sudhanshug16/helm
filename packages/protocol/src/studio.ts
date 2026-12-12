@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
 import {
+  type AppDoc,
   AppDocSchema,
   AppIdSchema,
   ComponentIdSchema,
@@ -11,7 +12,8 @@ import {
   StudioConnectionMetadataSchema,
   StudioIssueSchema,
 } from "./apps";
-import { StudioEditSchema, StudioOpSchema, StudioSuggestAnchorSchema } from "./apps-ops";
+import { StudioEditSchema, StudioOpSchema, type StudioSuggestAnchor, StudioSuggestAnchorSchema } from "./apps-ops";
+import { pageOfComponent } from "./apps-validate";
 import { StudioActionAvailabilitySchema, StudioPageStateSchema, StudioQueryResultSchema } from "./apps-runtime";
 
 /**
@@ -162,8 +164,16 @@ export type StudioSuggestInput = z.input<typeof StudioSuggestInputSchema>;
 export const StudioAskInputSchema = StudioSuggestInputSchema.omit({ metadata: true });
 export type StudioAskInput = z.input<typeof StudioAskInputSchema>;
 
+/** A thread belongs to a page. The anchor independently limits what one message may change. */
+export function studioAskPage(doc: AppDoc, anchor: StudioSuggestAnchor) {
+  return anchor.kind === "component" ? pageOfComponent(doc, anchor.componentId) ?? undefined
+    : anchor.kind === "page" ? anchor.pageId : undefined;
+}
+
 export const StudioAskTurnSchema = StudioAskInputSchema.extend({
   id: z.string().min(1),
+  /** Derived by the daemon at acceptance, so removing a component preserves its messages. */
+  pageId: PageIdSchema.optional(),
   status: z.enum(["queued", "running", "applied", "failed"]),
   createdAt: Timestamp,
   updatedAt: Timestamp,

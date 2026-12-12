@@ -20,7 +20,7 @@ import {
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { Builder } from "../views/studio/Builder";
 import { duplicateOps, duplicateReason } from "../views/studio/duplicate";
-import { AskStore } from "../views/studio/ask";
+import { AskStore, pageChat } from "../views/studio/ask";
 import { InsertPalette, insertOps } from "../views/studio/InsertPalette";
 import { DraftController } from "../views/studio/draft";
 import {
@@ -325,6 +325,23 @@ describe("Studio Ask", () => {
     }
   });
 
+  test("changing or clearing an attachment keeps the same unsent message on its page", async () => {
+    const doc = createOrientationsApp();
+    const { home, sessions, filters, rollCall } = parts(doc);
+    const page = { kind: "page", pageId: home } as const;
+    const first = { kind: "component", componentId: sessions } as const;
+    const second = { kind: "component", componentId: filters } as const;
+    const store = AskStore.open("test", doc.id);
+    store.write(page, "Edit this");
+    store.retarget(page, first, home);
+    store.retarget(first, second, home);
+    expect(pageChat(doc, home, store.snapshot()).drafts).toEqual([{ anchor: second, prompt: "Edit this", pageId: home }]);
+    expect(pageChat(doc, rollCall, store.snapshot()).drafts).toEqual([]);
+    store.retarget(second, page, home);
+    expect(store.snapshot().drafts[home]?.prompt).toBe("Edit this");
+    expect(store.snapshot().drafts[filters]).toBeUndefined();
+  });
+
   test("publish diagnostics and server suggestions never become requests or displace unsent work", async () => {
     const fake = fakeStudio({ now: NOW });
     const doc = await createStarter(fake);
@@ -335,6 +352,7 @@ describe("Studio Ask", () => {
     const ask = {
       ...store.snapshot(), busy: false,
       write: store.write.bind(store),
+      retarget: store.retarget.bind(store),
       send: store.send.bind(store, fake.api, controller),
       refresh: store.refresh.bind(store, fake.api, controller),
     };
@@ -858,11 +876,11 @@ describe("Studio rendering", () => {
     expect(roll).toMatch(/<button [^>]*disabled="">Simulate “Mark attended”<\/button>/);
   });
 
-  test("Ask is a chronological thread with a persistent composer and retry, scoped to one component", async () => {
+  test("one non-modal page chat combines component messages with their own context and retry", async () => {
     const fake = fakeStudio({ now: NOW });
     const doc = await createStarter(fake);
     const open = await fake.api.get(doc.id);
-    const { sessions } = parts(doc);
+    const { sessions, filters, rollCall, roster } = parts(doc);
     const anchor = { kind: "component" as const, componentId: sessions };
     const at = new Date(NOW).toISOString();
     const common = { baseRevision: doc.revision, appId: doc.id, createdAt: at, updatedAt: at };
@@ -870,15 +888,26 @@ describe("Studio rendering", () => {
       selected: sessions,
       builder: anchor,
       turns: [
-        { ...common, anchor: { kind: "page", pageId: doc.homePageId }, status: "applied", id: "0", prompt: "Other page request" },
+        { ...common, anchor: { kind: "page", pageId: doc.homePageId }, status: "applied", id: "0", prompt: "Same page request" },
+        { ...common, anchor: { kind: "component", componentId: filters }, status: "applied", id: "01", prompt: "Add city filter" },
+        { ...common, anchor: { kind: "component", componentId: roster }, pageId: rollCall, status: "applied", id: "02", prompt: "Other page request" },
+        { ...common, anchor: { kind: "component", componentId: "cmp_gone" }, pageId: doc.homePageId, status: "applied", id: "03", prompt: "Old message" },
         { ...common, anchor, status: "applied", id: "1", prompt: "Rename it", summary: "Renamed table", revision: doc.revision },
         { ...common, anchor, status: "failed", id: "2", prompt: "Include another column", error: "No such column" },
         { ...common, anchor, status: "running", id: "3", prompt: "Use lead name" },
       ],
     } }} />);
     expect(html).toContain('aria-label="Search components"');
-    expect(html).toContain('aria-label="Ask history"');
+    expect(html).toContain('aria-label="Chat"');
+    expect(html).toContain("data-attach-component");
+    expect(html).not.toMatch(/Ask history|Ask page|Ask App|Ask about this page|role="dialog"/);
     const thread = html.split("data-studio-builder")[1]!;
+    expect(thread).toContain("Same page request");
+    expect(thread).toContain("Old message");
+    expect(thread).toContain("Removed component");
+    expect(thread).toContain("Add city filter");
+    expect(thread).toContain(`data-chat-context="${filters}"`);
+    expect(thread).toContain('aria-label="Remove component context"');
     expect(thread).not.toContain("Other page request");
     expect(thread.indexOf("Rename it")).toBeLessThan(thread.indexOf("Renamed table"));
     expect(thread.indexOf("Renamed table")).toBeLessThan(thread.indexOf("Include another column"));

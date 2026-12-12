@@ -9,6 +9,7 @@ import {
   type StudioProposal,
   type StudioSuggestAnchor,
   pageOfComponent,
+  studioAskPage,
   ulid,
 } from "@helm/protocol";
 import type { Logger } from "../util/log";
@@ -72,7 +73,9 @@ export class StudioAskJobs {
   chat({ appId, anchor }: StudioChatInput) {
     const record = this.store.get(appId);
     if (!record) throw new HelmError("not_found", `App not found: ${appId}`);
-    return { items: record.turns.filter((t) => !anchor || sameAnchor(t.anchor, anchor)), revision: record.draft.revision };
+    const items = record.turns.filter((t) => !anchor || (anchor.kind === "page"
+      ? t.pageId === anchor.pageId : sameAnchor(t.anchor, anchor)));
+    return { items, revision: record.draft.revision };
   }
 
   ask(input: StudioAskInput): StudioAskTurn {
@@ -85,7 +88,8 @@ export class StudioAskJobs {
       throw new HelmError("unavailable", "This App has ten pending edits. Wait for one to finish, then retry.");
     }
     const now = this.clock().toISOString();
-    const turn: StudioAskTurn = { ...input, id: ulid(), status: "queued", createdAt: now, updatedAt: now };
+    const pageId = studioAskPage(record.draft, input.anchor);
+    const turn: StudioAskTurn = { ...input, pageId, id: ulid(), status: "queued", createdAt: now, updatedAt: now };
     this.store.putTurn(turn);
     if (!this.workers.has(input.appId)) {
       const controller = new AbortController();
@@ -122,8 +126,9 @@ export class StudioAskJobs {
             throw new HelmError("conflict", STALE);
           }
           checkAnchor(record.draft, anchor);
-          const previous = record.turns
-            .filter((t) => (t.status === "applied" || t.status === "failed") && sameAnchor(t.anchor, anchor))
+          const previous = record.turns.slice(0, record.turns.indexOf(turn))
+            .filter((t) => (t.status === "applied" || t.status === "failed") &&
+              (turn.pageId ? t.pageId === turn.pageId : sameAnchor(t.anchor, anchor)))
             .slice(-MAX_CONTEXT_TURNS);
           const apply = await this.build(record.draft, { appId, anchor, prompt, baseRevision: record.draft.revision }, previous, signal);
           if (signal.aborted) return;

@@ -31,12 +31,12 @@ export function PublishError({ result, onAsk, onRetry, onClose }: {
     {!singleAppIssue && issues.length > 0 && <ul className="mb-4 divide-y divide-line">
       {issues.map((issue, index) => <li key={index} className="flex items-center gap-2 py-2 text-sm text-fg-2">
         <span className="min-w-0 flex-1 wrap-anywhere">{issue.message}</span>
-        <button type="button" className="btn h-7" onClick={() => onAsk(issue)}><Sparkles size={12} /> Ask</button>
+        <button type="button" className="btn h-7" onClick={() => onAsk(issue)}><Sparkles size={12} /> Chat</button>
       </li>)}
     </ul>}
     <div className="flex flex-wrap justify-end gap-2">
       <button type="button" className="btn btn-ghost" onClick={onClose}>Close</button>
-      {result.reason !== "stale_revision" && <button type="button" className="btn" onClick={() => onAsk()}><Sparkles size={12} /> Ask about this App</button>}
+      {result.reason !== "stale_revision" && <button type="button" className="btn" onClick={() => onAsk()}><Sparkles size={12} /> Open chat</button>}
       {result.reason === "error" && <button type="button" className="btn btn-primary" onClick={onRetry}>Retry publish</button>}
     </div>
   </Modal>;

@@ -57,7 +57,7 @@ export function insertOps(doc: AppDoc, pageId: PageId, item: InsertItem, index: 
 
 export function NameDefinition({ onCreate, onClose }: { onCreate(name: string): void; onClose(): void }) {
   const [name, setName] = useState("");
-  return <Modal title="New custom component" width={420} description="Name this reusable layout. Use Ask to change its parts and data, then add more instances from Insert." onClose={onClose}>
+  return <Modal title="New custom component" width={420} description="Name this reusable layout. Describe its parts and data in Chat, then add more instances from Insert." onClose={onClose}>
     <form onSubmit={(e) => { e.preventDefault(); if (name.trim()) onCreate(name.trim()); }}>
       <label className="label">Component name<input autoFocus className="field" value={name} placeholder="e.g. Weekly summary" maxLength={80} onChange={(e) => setName(e.target.value)} /></label>
       <div className="mt-4 flex justify-end gap-2"><button type="button" className="btn" onClick={onClose}>Cancel</button>

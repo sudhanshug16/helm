@@ -84,5 +84,5 @@ export function matchingResources(names: readonly string[], prompt: string) {
 const AMBIGUOUS = "Several MCP servers match.";
 export function ambiguous(servers: readonly StudioConnection[]): string {
   const choices = servers.slice(0, 5).map(({ id, name }) => name === id ? id : `${name.slice(0, 32)} (${id})`);
-  return `${AMBIGUOUS} Reply in Ask with the full server name or ID. Available servers include ${choices.join(", ")}.`;
+  return `${AMBIGUOUS} Reply in Chat with the full server name or ID. Available servers include ${choices.join(", ")}.`;
 }

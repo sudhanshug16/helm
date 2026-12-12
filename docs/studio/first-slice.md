@@ -5,20 +5,20 @@ Studio builds personal Apps on the current pod. Open **Apps** in Helm Desktop an
 ## Build and try an App
 
 1. In **Edit**, search **Insert**. Drag a component onto the page or click to add it after the selection. Use **Outline** to find it again. You can reorder components, edit plain text in place and manage pages directly.
-2. Use **Ask** on a component to change its contents or data. **Ask page** can connect controls to other components on the page. Use **Ask App** for linked pages, shared layouts or changes across the App. Ask replaces the old Configure panel.
-3. Send the request and keep working. The pod handles up to ten pending requests per App in order. Accepted work continues if you close Ask or leave the editor. The status shows **Queued**, **Working**, **Applied** with the saved revision, or **Failed**.
+2. Click anywhere on a component to open the page’s **Chat**. Its name appears above the message box. Click a different component to switch the attachment without losing your text. Choose **×** on the attachment to edit the whole page, for example to connect a filter to two tables.
+3. Send the request and keep working. The pod handles up to ten pending requests per App in order. Accepted work continues if you close Chat or leave the editor. The status shows **Queued**, **Working**, **Applied** with the saved revision, or **Failed**.
 4. Checked changes save automatically to the draft. Try **Preview** to test filters, links and simulated actions. Use **Undo** to reverse the latest edit, or **More → History** to restore an earlier version as a new draft revision.
 5. Click **Publish** to check the draft and make it live on this pod. Choose **Open Live** to load records. Published Apps open in Live from the library. Choose **Edit** there to continue working on a draft.
 
 ### Example requests
 
-- **Ask page** — “Show delivered and undelivered orders in separate tables. Add a date range for both.”
-- **Ask** on a map — “Plot the delivery stops in order. Use store markers for depots and truck markers for deliveries. Show driving directions.”
-- **Ask** on a custom component — “Make a two-column order summary with a status badge, order total and delivery progress.”
+- **No attachment** — “Show delivered and undelivered orders in separate tables. Add a date range for both.”
+- **Map attached** — “Plot the delivery stops in order. Use store markers for depots and truck markers for deliveries. Show driving directions.”
+- **Custom component attached** — “Make a two-column order summary with a status badge, order total and delivery progress.”
 
-Open **Ask history** to return to a conversation. The pod keeps the latest 200 turns per App, including conversations for removed items. A follow-up gives the model up to six prior completed turns for that same component, page or App.
+Reopen **Chat** to pick up where you left off. Each page has one conversation, including messages for components you have since removed. Switching pages changes both the conversation and the unsent draft. Older App-wide messages appear on Home. The pod keeps the latest 200 turns across the App.
 
-If a request fails, read its reason, then use **Retry**, **Edit request** or a follow-up. A conflicting draft change or interrupted daemon job leaves the request unapplied. Review the current draft before retrying.
+If a request fails, read its reason, then use **Retry**, **Edit request** or a follow-up. Retry uses the original attachment even if you have since selected another component. A conflicting draft change or interrupted daemon job leaves the request unapplied. Review the current draft before retrying.
 
 ## Components
 
@@ -27,7 +27,7 @@ The shared [catalog](../../packages/protocol/src/apps-catalog.ts) supplies Inser
 - **Inputs and choices** include switches, checkboxes, text and search fields, number inputs, sliders, ratings, date and time pickers, date ranges, dropdowns, multiselects, radio groups and segmented controls. They can filter queries on the same page.
 - **Data and charts** include tables, record details, lists, cards, Kanban boards, statistics, progress bars, maps and bar, line, area, pie and donut charts. Several views can share the current rows of one query.
 - **Content, layout and navigation** include headings, Markdown, badges, alerts, images, dividers, spacers, buttons and links. Links address pages, other Apps or Sites by id. Table cells and detail fields can also use email and phone links.
-- **Custom** lets you create a named component and insert it again on any page of this App. Ask for a stack, row or grid of display parts. Text, number and boolean properties have typed defaults. Each instance can override them or read fields from a record. Use **Ask App** to edit a definition shared by multiple instances. These layouts cannot run scripts, nest definitions or call tools.
+- **Custom** lets you create a named component and insert it again on any page of this App. Ask for a stack, row or grid of display parts. Text, number and boolean properties have typed defaults. Each instance can override them or read fields from a record. Finish editing the layout in Chat before reusing it. Chat cannot change a definition shared by multiple instances. These layouts cannot run scripts, nest definitions or call tools.
 
 A map can combine fixed pins and rows with latitude and longitude fields. Choose icons and colors by category. A line connects the visible stops in order. Edit and Preview use an offline map. In Live, OpenStreetMap receives tile requests for the visible area. Choosing **Directions** in Live opens Google Maps with coordinates and travel mode only. Pin labels, categories and other row fields stay out of the URL. Studio indicates skipped stops when a route exceeds the waypoint limit or transit omits intermediate stops.
 
@@ -37,17 +37,17 @@ Record views show the rows of one list query through its label, value and catego
 
 **Edit and Preview** render local sample records. Starter fixtures supply the sample rows they know, and other queries use synthetic rows derived from their fields. Simulating a batch action sends no writes. Sample records never become part of the published App.
 
-**Ask and Publish** can read MCP metadata through `tools/list` and `schema_describe`. Studio matches the requested resources against enabled servers granted to the App Builder, without a connection picker. If several match, reply in Ask with `Use <server>`, for example “Use sales-west”. Existing real bindings stay in place. A sample starter needs a server compatible with all of its queries and actions. Check sign-in, grants and tool availability if Studio cannot find a match.
+**Chat and Publish** can read MCP metadata through `tools/list` and `schema_describe`. Studio matches the requested resources against enabled servers granted to the App Builder, without a connection picker. If several match, reply in Chat with `Use <server>`, for example “Use sales-west”. Existing real bindings stay in place. A sample starter needs a server compatible with all of its queries and actions. Check sign-in, grants and tool availability if Studio cannot find a match.
 
-**Publish** checks fresh metadata, field bindings and action arguments against the current draft revision. A successful sample connection can create a new draft revision as part of publishing. A blocked publish leaves the last Live version in place. Use **Ask** on the reported issue, then publish again. Pending Ask requests are separate from the revision being published. Wait for **Applied** to include an edit.
+**Publish** checks fresh metadata, field bindings and action arguments against the current draft revision. A successful sample connection can create a new draft revision as part of publishing. A blocked publish leaves the last Live version in place. Use **Chat** on the reported issue, then publish again. Pending requests are separate from the revision being published. Wait for **Applied** to include an edit.
 
 **Live** runs the published copy with the viewer's own MCP sign-in. The server controls access. A missing tool, missing connection or sign-in requirement shows an unavailable state. A failed query reports the server's error. Joined queries skip empty parent results. Pages use one-based paging and `hasMore` instead of a total.
 
-## Drafts and Ask
+## Drafts and Chat
 
 The [desktop editor](../../apps/desktop/src/views/studio/) sends `studio.ask` with the saved revision, scope and prompt. The [daemon](../../packages/daemon/src/studio/) tracks the job and conversation through `studio.chat`. It checks scope, query ownership, grants and validation before saving. A component request can read an existing query without gaining permission to change another component's data. A page or component request can create a definition for its own instance or edit a definition used only by that instance.
 
-The App Builder uses the `app-builder` agent or the default agent. The model gets the design, relevant metadata, the author's request and recent turns for this scope. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
+The App Builder uses the `app-builder` agent or the default agent. The model gets the design, relevant metadata, the author's request and up to six previous completed turns on the same page, each with its original target. Only the current message determines which component or page it may edit. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
 
 ## App document and edits
 

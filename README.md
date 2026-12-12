@@ -126,9 +126,10 @@ create an agent with the *ACP (Local Agent Harness)* provider. Direct API provid
 ### Apps (Studio pilot)
 
 Open **Apps** in Helm Desktop to start a blank App or try **Orientations** on sample records.
-Use **Insert** for tables, switches, charts, maps and reusable custom layouts. **Ask** can edit
-a component, a page or the App in the background. Checked edits save to the draft automatically.
-Use **Undo** or **History** to restore a revision.
+Use **Insert** for tables, switches, charts, maps and reusable custom layouts. In **Edit**, click
+anywhere on a component to attach it to the page’s **Chat**. Remove the attachment to edit the
+whole page. Requests keep running when you close Chat, and checked edits save to the draft
+automatically. Use **Undo** or **History** to restore a revision.
 
 Studio matches data requests to enabled MCP servers the App Builder can access. **Publish**
 checks the draft and makes it live on this pod. Choose **Open Live** to load real records with
