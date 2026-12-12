@@ -43,7 +43,12 @@ export const STUDIO_LIMITS = {
   maxPinStyles: 20,
 } as const;
 
-/** The only read tools a page may call, by query kind. */
+/** Fixed native lists supported on Stripe MCP connections without the records interface. */
+export const STUDIO_STRIPE_LIST_TOOLS = [
+  "list_customers", "list_invoices", "list_payment_intents", "list_subscriptions", "list_products", "list_prices",
+] as const;
+
+/** Generic read tools by query kind. */
 export const STUDIO_READ_TOOLS = {
   list: "records_query",
   lookup: "records_query",
@@ -61,6 +66,7 @@ export const STUDIO_RESERVED_TOOLS: readonly string[] = [
   "records_get",
   "records_aggregate",
   STUDIO_METADATA_TOOL,
+  ...STUDIO_STRIPE_LIST_TOOLS,
 ];
 
 // ---------------------------------------------------------------------------
@@ -584,6 +590,7 @@ export function createBlankApp(input: { name: string; id?: AppId; homePageId?: P
 
 /** Mirrors a generic `schema_describe { resource }` reply. */
 export const StudioResourceMetaSchema = z.object({
+  stripeListTool: z.enum(STUDIO_STRIPE_LIST_TOOLS).optional(),
   resource: z.string().min(1),
   columns: z.array(z.object({ name: z.string().min(1), type: z.string().default("") })),
   enums: z.record(z.string(), z.array(z.string())).optional(),

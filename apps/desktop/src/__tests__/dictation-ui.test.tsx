@@ -476,7 +476,21 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     expect(main).toContain("#a78bfa");
     expect(main).toContain('"Listening for " + who');
     expect(main).toContain('"Sent to " + who + " ✓"');
-    expect(main).toContain("hud.setIgnoreMouseEvents(true)");
+    expect(main).not.toContain("hud.setIgnoreMouseEvents(true)");
+    expect(main).toContain("movable: true");
+    expect(main).toContain("app-region: drag");
+  });
+
+  test("the listening pill remembers a drag across monitors and remains reachable when displays change", async () => {
+    const { dictationHudPoint } = await import("../../electron/dictation");
+    const primary = { id: 1, workArea: { x: 0, y: 24, width: 1280, height: 800 } };
+    const left = { id: 2, workArea: { x: -1024, y: -80, width: 1024, height: 768 } };
+    const size = [360, 56];
+    const saved = { displayId: 2, left: 54, top: 86 };
+    expect(dictationHudPoint([primary, left], primary, size, saved)).toEqual({ x: -970, y: 6 });
+    expect(dictationHudPoint([primary, left], primary, size, { ...saved, left: -80, top: 9999 })).toEqual({ x: -1024, y: 632 });
+    expect(dictationHudPoint([primary], primary, size, saved)).toEqual({ x: 460, y: 746 });
+    expect(dictationHudPoint([primary], primary, size)).toEqual({ x: 460, y: 746 });
   });
 });
 

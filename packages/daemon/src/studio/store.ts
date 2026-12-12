@@ -6,6 +6,7 @@ import {
   type StudioAskTurn,
   StudioAskTurnSchema,
   studioAskPage,
+  studioAttachedIds,
   type StudioConnectionMetadata,
   StudioConnectionIdSchema,
   StudioConnectionMetadataSchema,
@@ -51,7 +52,7 @@ const MAX_ASK_TURNS = 200;
 export function sameAnchor(a: StudioSuggestAnchor, b: StudioSuggestAnchor): boolean {
   if (a.kind === "app") return b.kind === "app";
   if (a.kind === "page") return b.kind === "page" && a.pageId === b.pageId;
-  return b.kind === "component" && a.componentId === b.componentId;
+  return b.kind === "component" && studioAttachedIds(a).join(",") === studioAttachedIds(b).join(",");
 }
 
 const AppRecordSchema = z.object({

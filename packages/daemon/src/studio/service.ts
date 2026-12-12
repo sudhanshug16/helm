@@ -52,6 +52,7 @@ import {
   type StudioToolMeta,
   type StudioValidateContext,
   studioQueryFilters,
+  studioAttachedIds,
   ulid,
   validateApp,
 } from "@helm/protocol";
@@ -65,6 +66,7 @@ import { sameAnchor, type StudioAppRecord, StudioNotFoundError, StudioStaleError
 import { StudioAskJobs, type StudioAssistant, type StudioConnection } from "./ask";
 import { ambiguous, bindingOnly, bindSample, designOnly, matchingResources, namedConnections, SAMPLE_CONNECTION } from "./connections";
 import { checkStudioOps } from "./suggest";
+import { stripeListResult, stripeResources } from "./stripe";
 
 /**
  * Helm Studio in helmd: the local App store plus the Live runtime.
@@ -142,7 +144,7 @@ type MetadataRefresh = {
   error?: string;
 };
 
-type Source = { server: StudioConnection; metadata: StudioConnectionMetadata; fresh: MetadataRefresh; score: number };
+type Source = { server: StudioConnection; metadata: StudioConnectionMetadata; fresh: MetadataRefresh; matches: string[]; bindsSample: boolean };
 
 export class StudioService {
   readonly store: StudioStore;
@@ -228,22 +230,25 @@ export class StudioService {
     return this.store.delete(appId);
   }
 
-  /** Resolve a source from enabled agent grants and fresh schema facts only.
-   * A real App binding is sticky. A sample binding needs a server compatible
-   * with every sample query and action, even for a component-scoped Ask. */
-  private async sources(doc: AppDoc, signal?: AbortSignal, prompt = "", previousPrompt?: string, required?: StudioReadTool) {
+  /** Each query keeps its connection. Discover additional sources for new data,
+   * while ordinary follow-ups only refresh the App's current connections. */
+  private async sources(doc: AppDoc, signal?: AbortSignal, prompt = "", previousPrompt?: string, required?: StudioReadTool, discover = false) {
     const connections = appConnections(doc);
-    const sample = connections.includes(SAMPLE_CONNECTION);
     const bound = connections.filter((id) => id !== SAMPLE_CONNECTION);
-    const allowed = this.opts.assistant.connections().filter((s) => s.id !== SAMPLE_CONNECTION && (!bound.length || bound.includes(s.id)));
+    const allowed = this.opts.assistant.connections().filter((s) => s.id !== SAMPLE_CONNECTION);
     const mentioned = namedConnections(this.opts.mcp.list().map(({ id, name }) => ({ id, name: name || id })), prompt);
-    if (mentioned.length > 1) throw new HelmError("bad_request", ambiguous(mentioned));
-    if (!mentioned.length && !bound.length && designOnly(prompt)) return [];
     const named = allowed.filter((a) => mentioned.some((s) => s.id === a.id));
-    if (mentioned.length && !named.length) {
-      throw new HelmError("bad_request", "That MCP server is unavailable to this App. Check its binding and App Builder access, then try again.");
+    if (named.length !== mentioned.length) {
+      throw new HelmError("bad_request", "That MCP server is unavailable to this App. Check App Builder access, then try again.");
     }
-    const choices = named.length ? named : allowed;
+    const design = !named.length && designOnly(prompt);
+    if (!bound.length && design) return [];
+    // The starter's linked sample queries and write action form one unit.
+    // Adding a different data source must not bind them to that new server.
+    const sample = connections.includes(SAMPLE_CONNECTION) && (!prompt ||
+      named.some((s) => bindingOnly(s, prompt)) || /\b(connect|bind) (the |this )?(sample|data|app|starter)\b/i.test(prompt));
+    const search = sample || !bound.length || (!design && (required || discover));
+    const choices = named.length ? named : allowed.filter((s) => search || bound.includes(s.id));
     const hint = named.length && previousPrompt ? `${prompt} ${previousPrompt}` : prompt;
     const probe = async (server: StudioConnection): Promise<Source | null> => {
       const candidate = sample ? bindSample(doc, server.id) : doc;
@@ -253,7 +258,8 @@ export class StudioService {
       const discovery = publishDiscovery(candidate, server.id, wanted, needs, fresh, this.opts.clock());
       if (!discovery.metadata || !fresh.tools) return null;
       const metadata = discovery.metadata;
-      if (required && !metadata.tools.some((t) => t.name === required)) return null;
+      const nativeList = metadata.resources.some((r) => r.stripeListTool);
+      if (required && !metadata.tools.some((t) => t.name === required) && !(required === STUDIO_READ_TOOLS.list && nativeList)) return null;
       if (sample) {
         const issues = [
           ...validateApp(candidate, { metadata: [metadata] }).issues,
@@ -261,12 +267,11 @@ export class StudioService {
         ];
         if (issues.some((issue) => issue.severity !== "warning" && issueConnections(candidate, issue).includes(server.id))) return null;
       }
-      if (!wanted.length && !sample && (!metadata.resources.length || !metadata.tools.some((t) => t.name === STUDIO_READ_TOOLS.list || t.name === STUDIO_READ_TOOLS.get))) return null;
-      const score = matchingResources(metadata.resources.map((r) => r.resource), hint)[0]?.score ?? 0;
-      // Partial names are useful schema context but never sufficient to
-      // choose a server for an unbound App.
-      if (!sample && !bound.length && !named.length && score < 100) return null;
-      return { server, fresh, metadata, score };
+      if (!wanted.length && !sample && !nativeList && (!metadata.resources.length || !metadata.tools.some((t) => t.name === STUDIO_READ_TOOLS.list || t.name === STUDIO_READ_TOOLS.get))) return null;
+      const matches = matchingResources(metadata.resources.map((r) => r.resource), hint)
+        .filter((m) => m.score >= 100).map((m) => m.name);
+      if (!sample && !named.length && !bound.includes(server.id) && !matches.length) return null;
+      return { server, fresh, metadata, matches, bindsSample: sample };
     };
     const candidates: (Source | null)[] = [];
     for (let i = 0; i < choices.length && !signal?.aborted; i += DESCRIBE_CONCURRENCY) {
@@ -276,14 +281,19 @@ export class StudioService {
     if (required && !usable.length) {
       throw new HelmError("unavailable", `No matching MCP server offers ${required} for this data. Name a server and resource in Chat or check the App Builder’s access.`);
     }
-    if (sample || !bound.length) {
-      const best = Math.max(0, ...usable.map((c) => c.score));
-      const matches = sample ? usable : usable.filter((c) => c.score === best);
-      if (matches.length > 1) throw new HelmError("bad_request", ambiguous(matches.map((c) => c.server)));
-      if (!matches.length && (!prompt || named.length)) {
-        throw new HelmError("unavailable", "No compatible MCP server is available. Check sign-in, App Builder access and the required resources and actions, then retry in Chat.");
+    if (named.length && usable.length !== named.length) {
+      throw new HelmError("unavailable", "Could not verify every requested MCP server. Check sign-in, access and the required resources.");
+    }
+    if (sample) {
+      if (usable.length > 1) throw new HelmError("bad_request", ambiguous(usable.map((c) => c.server)));
+      if (!usable.length) throw new HelmError("unavailable", "No compatible MCP server is available. Check sign-in, App Builder access and the required resources and actions, then retry in Chat.");
+    } else if (!named.length && search) {
+      // Distinct resources can come from different servers in a single turn.
+      // Ask for clarification only when a particular resource is ambiguous.
+      for (const resource of new Set(usable.flatMap((c) => c.matches))) {
+        const matches = usable.filter((c) => c.matches.includes(resource));
+        if (matches.length > 1) throw new HelmError("bad_request", ambiguous(matches.map((c) => c.server)));
       }
-      return matches;
     }
     if (usable.length > 10) throw new HelmError("bad_request", "Name the MCP server to use for this edit in Chat.");
     return usable;
@@ -292,14 +302,20 @@ export class StudioService {
   private async buildAsk(doc: AppDoc, input: StudioAskInput, previous: StudioAskTurn[], signal: AbortSignal) {
     // A failed request on a sibling component must not redirect a server choice.
     const last = previous.findLast((turn) => sameAnchor(turn.anchor, input.anchor));
-    const id = input.anchor.kind === "component" ? input.anchor.componentId : undefined;
+    const ids = studioAttachedIds(input.anchor);
+    const id = ids.length === 1 ? ids[0] : undefined;
     const component = id && doc.components[id];
     const needsData = component && !designOnly(input.prompt) && (component.type === "table" || component.type === "detail") && !component.query;
     const required = needsData ? (component.type === "table" ? STUDIO_READ_TOOLS.list : STUDIO_READ_TOOLS.get) : undefined;
-    const sources = await this.sources(doc, signal, input.prompt, last?.status === "failed" ? last.prompt : undefined, required);
+    const discover = !ids.length || ids.some((id) => {
+      const c = doc.components[id];
+      return c && ("query" in c ? !c.query : c.type === "widget" || c.type === "custom");
+    }) || /\b(add|join|combine|compare|lookup|from|also)\b/i.test(input.prompt);
+    const sources = await this.sources(doc, signal, input.prompt, last?.status === "failed" ? last.prompt : undefined, required, discover);
     const metadata = sources.map((s) => s.metadata);
+    const namedConnectionIds = namedConnections(sources.map((s) => s.server), input.prompt).map((s) => s.id);
     const rawTools = new Map(sources.map((s) => [s.server.id, s.fresh.tools ?? []]));
-    const binding = appConnections(doc).includes(SAMPLE_CONNECTION) ? sources[0]?.server.id : undefined;
+    const binding = sources.find((s) => s.bindsSample)?.server.id;
     const draft = binding ? bindSample(doc, binding) : doc;
     if (signal.aborted) throw new HelmError("unavailable", "Edit cancelled.");
     // After a blocked Publish the only request may be “Use <server>”. There is
@@ -321,7 +337,7 @@ export class StudioService {
         if (current.revision !== doc.revision) throw new HelmError("conflict", "The draft changed. Try connecting again.");
         return { doc: { ...base, revision: base.revision + 1 }, summary: `Connected to ${binding}.` };
       }
-      checkStudioOps(base, input.anchor, proposal.ops, { metadata, allowedConnectionIds, automatic: true });
+      checkStudioOps(base, input.anchor, proposal.ops, { metadata, allowedConnectionIds, namedConnectionIds, automatic: true });
       const ctx = { ...this.validateContext(base, "draft"), metadata };
       const applied = applyStudioEdit(base, { baseRevision: base.revision, ops: proposal.ops }, ctx);
       if (!applied.ok) throw new HelmError("bad_request", applied.message);
@@ -486,7 +502,11 @@ export class StudioService {
     const described = new Map<string, StudioResourceMeta>();
     const failed = new Map<string, string>();
 
-    if (tools.some((t) => t.name === STUDIO_METADATA_TOOL)) {
+    const stripe = stripeResources(cfg, tools);
+    if (stripe.length) {
+      resourceNames = stripe.map((r) => r.resource);
+      for (const r of stripe) described.set(r.resource, r);
+    } else if (tools.some((t) => t.name === STUDIO_METADATA_TOOL)) {
       const call = async (args: Record<string, unknown>) => {
         const result = await this.opts.mcp.callTool(connection, STUDIO_METADATA_TOOL, args, {
           meta: { trace: { studio: "metadata" } },
@@ -617,7 +637,14 @@ export class StudioService {
         return { status: "error", message: boundedMessage(e) };
       }
       if (planned.kind === "skip") return { status: "skipped", reason: planned.reason };
-      const { call } = planned;
+      const native = q.kind === "list" && !acc.tools.some((t) => t.name === planned.call.tool)
+        ? stripeResources(this.opts.mcp.get(q.connection), acc.tools).find((r) => r.resource === q.resource) : undefined;
+      if (native && (planned.call.args.page !== 1 || planned.call.args.filters || planned.call.args.sort || planned.call.args.includes || planned.call.args.scopes)) {
+        return { status: "error", message: "Stripe lists only support the most recent records." };
+      }
+      const call = native?.stripeListTool
+        ? { connection: q.connection, tool: native.stripeListTool, args: { limit: expectedRowCount(planned.call) } }
+        : planned.call;
       if (!acc.tools.some((t) => t.name === call.tool)) {
         return { status: "unavailable", reason: "tool_missing", message: `${call.tool} on "${q.connection}" is not available to you.` };
       }
@@ -649,7 +676,8 @@ export class StudioService {
         const fields = blamedFields(message);
         return { status: "error", message, ...(fields.length ? { fields } : {}) };
       }
-      const normalized = normalizeQueryResult(q, value);
+      const normalized = normalizeQueryResult(q, native && q.kind === "list"
+        ? stripeListResult(native, value, expectedRows, q.fields) : value);
       if (normalized.status !== "ok" || normalized.rows.length <= expectedRows) return normalized;
       // A server that over-delivers never grows the page past what was asked for.
       return { ...normalized, rows: normalized.rows.slice(0, expectedRows), ...(q.kind === "list" ? { hasMore: true } : {}) };

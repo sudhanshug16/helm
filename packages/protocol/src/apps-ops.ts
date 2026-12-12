@@ -10,6 +10,7 @@ import {
   PageIdSchema,
   type QueryId,
   QueryIdSchema,
+  STUDIO_LIMITS,
   StudioComponentSchema,
   StudioDefinitionSchema,
   type StudioIssue,
@@ -338,13 +339,20 @@ function removePage(doc: AppDoc, pageId: PageId): void {
 // Assistant proposals: anchors and scope
 // ---------------------------------------------------------------------------
 
-/** What a suggestion may touch: the whole App, one page, or one component (e.g. a table) and its queries. */
+/** What a suggestion may touch: the whole App, one page, or selected components on one page and their queries. */
 export const StudioSuggestAnchorSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("app") }),
   z.strictObject({ kind: z.literal("page"), pageId: PageIdSchema }),
-  z.strictObject({ kind: z.literal("component"), componentId: ComponentIdSchema }),
+  z.strictObject({
+    kind: z.literal("component"), componentId: ComponentIdSchema,
+    additionalComponentIds: z.array(ComponentIdSchema).max(STUDIO_LIMITS.maxComponentsPerPage - 1).optional(),
+  }).refine((a) => new Set([a.componentId, ...(a.additionalComponentIds ?? [])]).size === 1 + (a.additionalComponentIds?.length ?? 0), "Duplicate component"),
 ]);
 export type StudioSuggestAnchor = z.infer<typeof StudioSuggestAnchorSchema>;
+
+export function studioAttachedIds(anchor: StudioSuggestAnchor): ComponentId[] {
+  return anchor.kind === "component" ? [anchor.componentId, ...(anchor.additionalComponentIds ?? [])] : [];
+}
 
 export type StudioScopeCheck = { ok: boolean; outOfScope: { opIndex: number; message: string }[] };
 
@@ -361,8 +369,9 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
 
   // Shared definitions have app-wide effects. Narrow anchors can edit the
   // definition of their sole instance or create one for an in-scope instance.
+  const selected = studioAttachedIds(anchor);
   const inScope = (id: ComponentId) => anchor.kind === "component"
-    ? anchor.componentId === id
+    ? selected.includes(id)
     : doc.pages[anchor.pageId]?.components.includes(id) ?? false;
   const assigned = new Map<ComponentId, DefinitionId>();
   for (const op of ops) {
@@ -392,19 +401,24 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
     return { ok: outOfScope.length === 0, outOfScope };
   }
 
-  const current = doc.components[anchor.componentId];
   const pageId = pageOfComponent(doc, anchor.componentId);
+  if (!pageId || selected.some((id) => pageOfComponent(doc, id) !== pageId)) {
+    return { ok: false, outOfScope: [{ opIndex: 0, message: "Select components on the same page." }] };
+  }
   // Narrowing an input cascades to the queries consuming its keys. Only a
   // page or app edit may change those other components' filters.
-  const consumed = new Set<string>();
+  const consumed = new Map<ComponentId, Set<string>>();
   for (const query of Object.values(doc.queries)) {
     for (const { value } of studioQueryFilters(query)) {
-      if ("input" in value && value.input === anchor.componentId) consumed.add(value.key);
+      if ("input" in value && inScope(value.input)) {
+        const keys = consumed.get(value.input) ?? new Set<string>();
+        consumed.set(value.input, keys.add(value.key));
+      }
     }
   }
-  const allowed = new Set<QueryId>(current ? componentQueryRefs(current) : []);
+  const allowed = new Set<QueryId>(selected.flatMap((id) => componentQueryRefs(doc.components[id]!)));
   for (const op of ops) {
-    if (op.op === "updateComponent" && op.componentId === anchor.componentId) for (const ref of componentQueryRefs(op.component)) allowed.add(ref);
+    if (op.op === "updateComponent" && inScope(op.componentId)) for (const ref of componentQueryRefs(op.component)) allowed.add(ref);
   }
   // Joined queries of an allowed parent are part of the component's data.
   for (const op of ops) {
@@ -412,9 +426,9 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
   }
   ops.forEach((op, i) => {
     if (op.op === "upsertDefinition" && canDefine(op.definitionId)) return;
-    if (op.op === "updateComponent" && op.componentId === anchor.componentId) {
+    if (op.op === "updateComponent" && inScope(op.componentId)) {
       const keys = studioInputKeys(op.component);
-      if ([...consumed].some((key) => !keys.includes(key))) reject(i, "This would remove a filter from another query. Use a page-level edit.");
+      if ([...(consumed.get(op.componentId) ?? [])].some((key) => !keys.includes(key))) reject(i, "This would remove a filter from another query. Use a page-level edit.");
       return;
     }
     if (op.op === "upsertQuery" && allowed.has(op.queryId) && op.query.pageId === pageId) return;

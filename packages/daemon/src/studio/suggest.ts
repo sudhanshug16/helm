@@ -12,6 +12,7 @@ import {
   checkProposalScope,
   type ComponentId,
   componentQueryRefs,
+  studioAttachedIds,
   describeStudioOp,
   type ModelConfig,
   newStudioId,
@@ -44,7 +45,7 @@ import { HELMD_VERSION } from "../config";
 import { LlmError } from "../llm/types";
 import type { HelmDaemon } from "../server";
 import { errorMessage } from "../util/log";
-import { SAMPLE_CONNECTION } from "./connections";
+import { namedConnections, SAMPLE_CONNECTION } from "./connections";
 
 /**
  * App Builder proposals for Helm Studio (`studio.suggest` and `studio.ask`).
@@ -153,6 +154,7 @@ export async function suggestStudioEdit(
     metadata,
     allowedConnectionIds: connections.map((c) => c.id),
     automatic: previous !== undefined,
+    namedConnectionIds: previous && namedConnections(connections, req.prompt).map((s) => s.id),
   });
 }
 
@@ -166,6 +168,7 @@ export type ProposalCheckContext = {
   /** Connection ids the App Builder role is granted (registered and enabled). */
   allowedConnectionIds: readonly string[];
   automatic?: boolean;
+  namedConnectionIds?: readonly string[];
 };
 
 /** Check scope, ownership and grants on the draft these operations will edit. */
@@ -242,8 +245,12 @@ function extractJsonObject(text: string): unknown {
 
 export function checkAnchor(doc: AppDoc, anchor: StudioSuggestAnchor): void {
   if (anchor.kind === "page" && !doc.pages[anchor.pageId]) throw new HelmError("not_found", `Page ${anchor.pageId} is not in this draft.`);
-  if (anchor.kind === "component" && (!doc.components[anchor.componentId] || !pageOfComponent(doc, anchor.componentId))) {
-    throw new HelmError("not_found", `Component ${anchor.componentId} is not on a page of this draft.`);
+  if (anchor.kind === "component") {
+    const page = pageOfComponent(doc, anchor.componentId);
+    for (const id of studioAttachedIds(anchor)) {
+      if (!doc.components[id] || !page) throw new HelmError("not_found", `Component ${id} is not on a page of this draft.`);
+      if (pageOfComponent(doc, id) !== page) throw new HelmError("bad_request", "Select components on the same page.");
+    }
   }
 }
 
@@ -267,12 +274,11 @@ function componentDataQueries(doc: AppDoc, component: StudioComponent): Set<Quer
  * other component reads. A shared query (e.g. the page's record, also read by a
  * detail) may stay referenced but not be rewritten or removed.
  */
-function ownedQueries(doc: AppDoc, componentId: ComponentId): { owned: Set<QueryId>; sharedWith: Map<QueryId, string> } {
-  const component = doc.components[componentId];
-  const mine = component ? componentDataQueries(doc, component) : new Set<QueryId>();
+function ownedQueries(doc: AppDoc, ids: ComponentId[]): { owned: Set<QueryId>; sharedWith: Map<QueryId, string> } {
+  const mine = new Set(ids.flatMap((id) => [...componentDataQueries(doc, doc.components[id]!)]));
   const sharedWith = new Map<QueryId, string>();
   for (const [otherId, other] of Object.entries(doc.components)) {
-    if (otherId === componentId) continue;
+    if (ids.includes(otherId as ComponentId)) continue;
     for (const ref of componentDataQueries(doc, other)) if (mine.has(ref)) sharedWith.set(ref, otherId);
   }
   return { owned: new Set([...mine].filter((id) => !sharedWith.has(id))), sharedWith };
@@ -281,9 +287,8 @@ function ownedQueries(doc: AppDoc, componentId: ComponentId): { owned: Set<Query
 /** Refuse ops that rewrite another object by reusing its id. `checkProposalScope` must pass first. */
 function checkIdOwnership(doc: AppDoc, anchor: StudioSuggestAnchor, ops: readonly StudioOp[]): { opIndex: number; message: string } | null {
   if (anchor.kind !== "component") return null;
-  const { owned, sharedWith } = ownedQueries(doc, anchor.componentId);
-  const current = doc.components[anchor.componentId];
-  const before = new Set<QueryId>(current ? componentQueryRefs(current) : []);
+  const { owned, sharedWith } = ownedQueries(doc, studioAttachedIds(anchor));
+
   const owner = (id: QueryId) => sharedWith.get(id) ?? Object.entries(doc.components).find(([, c]) => componentDataQueries(doc, c).has(id))?.[0];
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i] as StudioOp;
@@ -292,6 +297,7 @@ function checkIdOwnership(doc: AppDoc, anchor: StudioSuggestAnchor, ops: readonl
       return { opIndex: i, message: `The suggestion would change query ${op.queryId}${by ? `, which ${by} also reads` : ", which this component does not own"}.` };
     }
     if (op.op === "updateComponent") {
+      const before = new Set(componentQueryRefs(doc.components[op.componentId]!));
       for (const ref of componentQueryRefs(op.component)) {
         const q = doc.queries[ref];
         if (!q || before.has(ref)) continue;
@@ -328,7 +334,7 @@ function checkGrants(doc: AppDoc, ops: readonly StudioOp[], ctx: ProposalCheckCo
       if (ctx.automatic && prev && prev.connection !== op.query.connection) {
         return { opIndex: i, message: "The edit tried to switch an existing query to a different MCP server. Keep its current connection." };
       }
-      if (ctx.automatic && !prev && ctx.metadata.filter((m) => m.resources.some((r) => r.resource === op.query.resource)).length > 1) {
+      if (ctx.automatic && !prev && !ctx.namedConnectionIds?.includes(op.query.connection) && ctx.metadata.filter((m) => m.resources.some((r) => r.resource === op.query.resource)).length > 1) {
         return { opIndex: i, message: `Several MCP servers have ${op.query.resource}. Name the server to use in Chat.` };
       }
       queries.set(op.queryId, op.query);
@@ -433,6 +439,7 @@ function trimMetadata(doc: AppDoc, meta: StudioConnectionMetadata, budget: numbe
   const schemas = [...meta.resources].sort((a, b) => Number(used.has(b.resource)) - Number(used.has(a.resource)))
     .slice(0, MAX_RESOURCES_PER_CONNECTION).map((r) => ({
       resource: r.resource,
+      ...(r.stripeListTool && { stripeListTool: r.stripeListTool }),
       columns: r.columns.slice(0, MAX_COLUMNS_PER_RESOURCE).map((c) => (c.type ? `${c.name}:${c.type}` : c.name)),
       ...(r.enums && Object.keys(r.enums).length
         ? { enums: Object.fromEntries(Object.entries(r.enums).slice(0, 30).map(([k, v]) => [k, v.slice(0, MAX_ENUM_VALUES)])) }
@@ -462,18 +469,23 @@ function anchorContext(doc: AppDoc, anchor: StudioSuggestAnchor): Record<string,
     };
   }
   const pageId = pageOfComponent(doc, anchor.componentId);
-  const { owned, sharedWith } = ownedQueries(doc, anchor.componentId);
+  const { owned, sharedWith } = ownedQueries(doc, studioAttachedIds(anchor));
   return {
     kind: "component",
     componentId: anchor.componentId,
     pageId,
     pageName: pageId ? doc.pages[pageId]?.name : undefined,
     component: doc.components[anchor.componentId],
-    mayChange: "this component (updateComponent with its id), its unshared custom definition or a new definition for it, the queries in ownedQueries and new queries on its page that it reads",
+    ...(anchor.additionalComponentIds?.length && {
+      selectedComponents: studioAttachedIds(anchor).map((id) => ({ id, component: doc.components[id] })),
+    }),
+    mayChange: anchor.additionalComponentIds?.length
+      ? "only selectedComponents (updateComponent by id), their unshared definitions, ownedQueries and new queries on this page they read"
+      : "this component (updateComponent with its id), its unshared custom definition or a new definition for it, the queries in ownedQueries and new queries on its page that it reads",
     ownedQueries: [...owned],
     readOnlyQueries: [...sharedWith.keys()],
     otherComponentsOnPage: (pageId ? doc.pages[pageId]?.components ?? [] : [])
-      .filter((id) => id !== anchor.componentId)
+      .filter((id) => !studioAttachedIds(anchor).includes(id))
       .map((id) => ({ id, type: doc.components[id]?.type })),
   };
 }
@@ -543,6 +555,7 @@ Reply with exactly one JSON object and nothing else:
   format is "text"|"number"|"date"|"datetime"|"badge"|"mono". At most ${L.maxComponentsPerPage} components per page and ${L.maxColumns} columns per table.
 - queries: { [queryId]: one of (all have pageId, connection, resource)
   - { kind: "list", scopes?, filters?, fields?, includes?, sort?: { field, dir: "asc"|"desc" }, pageSize? (1-${L.maxPageSize}) } -> ${STUDIO_READ_TOOLS.list}, one-based paging with hasMore
+  - Resources with stripeListTool use kind "list" with pageSize and optional fields only. Show recent rows in server order, no filters, sorting, sortable columns, actions or paging. Monetary amounts are in minor currency units.
   - { kind: "lookup", via: { parent: <list query id>, parentField, field }, scopes?, filters?, fields?, includes? } -> one ${STUDIO_READ_TOOLS.lookup} for the parent's visible rows, joined where row[field] == parentRow[parentField]
   - { kind: "aggregate", via: { parent, parentField, field }, scopes?, filters?, metrics: ["count" | "sum:<field>" | "avg:<field>" | "min:<field>" | "max:<field>"] } -> one grouped ${STUDIO_READ_TOOLS.aggregate}
   - { kind: "get", id: { const: <id> } | { param: <page param> }, includes? } -> ${STUDIO_READ_TOOLS.get}
@@ -551,7 +564,7 @@ Reply with exactly one JSON object and nothing else:
 ${studioCatalogPrompt()}
 - Field paths are "col", "include.col" or "json_col.key". When a list or lookup sets "fields", every column/condition/link that reads a row must use a loaded field (or an included resource's field). A column with "from" reads the joined query's row (for an aggregate: the metric key such as "count", or the group key).
 - Links: { kind: "page", pageId, params?: { [name]: value } } | { kind: "app", appId, pageId?, params? } | { kind: "site", siteId } | { kind: "mailto" } | { kind: "tel" }. Link param values are { const } | { param } | { row: <field path> } (row only on a table column, rowLink, rowButtons, detail field or a list/cards/kanban/map widget's row link). mailto/tel only on a table column or detail field. A link to a page must pass all its required params. Give each linked page returnTo so it shows a Back control.
-- batchAction (tables only): { label, connection, tool, input: { [arg]: { const } | { param } | { selection: true } }, maxSelected? (<= ${L.maxSelection}), record?: <get query on the page>, window?: { field, fromMinutes?, toMinutes? }, confirm: { title, message?, confirmLabel? }, tone?: "neutral"|"accent"|"danger" }. Exactly one input arg holds { selection: true }; the table needs "selection". tool must be one of the connection's metadata tools and never ${STUDIO_RESERVED_TOOLS.join(", ")}. Confirm text may use {count} and {record.<field>} (needs record). Never add a write action unless the author asks for it.
+- batchAction (tables only): { label, connection, tool, input: { [arg]: { const } | { param } | { selection: true } }, maxSelected? (<= ${L.maxSelection}), record?: <get query on the page>, window?: { field, fromMinutes?, toMinutes? }, confirm: { title, message?, confirmLabel? }, tone?: "neutral"|"accent"|"danger" }. Exactly one input arg holds { selection: true }; the table needs "selection". tool must be one of the connection's metadata tools and never a record read, schema discovery or Stripe list tool. Confirm text may use {count} and {record.<field>} (needs record). Never add a write action unless the author asks for it.
 
 # Ops
 - { "op": "setApp", name?, description? (null clears) }
@@ -571,7 +584,7 @@ Ops apply in order. Create a query before the component that reads it.
 
 # Rules
 - Stay inside context.anchor.mayChange. Never edit, take over or remove anything outside it, and never reuse an existing id for something new. For new pages, components, queries and definitions use ids from context.freshIds, each at most once.
-- Only use connections listed in context.connections. Keep an existing query's connection unless the author asks to change it. When context.metadata covers a connection, use only its resources, fields, includes, scopes and tools; never invent fields. Without metadata, prefer fields already used in the App and say in the summary that the author should refresh fields.
+- Only use connections listed in context.connections. Each query has its own connection. A page can combine data from multiple servers. Keep existing query connections intact and create separate queries for additional sources. When context.metadata covers a connection, use only its resources, fields, includes, scopes and tools; never invent fields. Without metadata, prefer fields already used in the App and say in the summary that the author should refresh fields.
 - At most ${L.pageCallBudget} queries per page. A table reads one list query and no two tables share one. Lookups and aggregates join a list query on the same page (one level, no chains). Sort and sortable columns only on the resource's own (non-dotted) fields; joined columns are never sortable.
 - Work for blank Apps too: a useful page is usually filters + table bound to a list query, with lookups or aggregates for related names and counts and a row link to a detail page (params { id }, a get query on { param: "id" }, returnTo the list page).
 - Keep the proposal minimal and focused on the request. Write labels in plain language.

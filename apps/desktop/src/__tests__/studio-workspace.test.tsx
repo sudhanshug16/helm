@@ -20,7 +20,7 @@ import {
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { Builder } from "../views/studio/Builder";
 import { duplicateOps, duplicateReason } from "../views/studio/duplicate";
-import { AskStore, pageChat } from "../views/studio/ask";
+import { AskStore, attachmentTarget, pageChat } from "../views/studio/ask";
 import { InsertPalette, insertOps } from "../views/studio/InsertPalette";
 import { DraftController } from "../views/studio/draft";
 import {
@@ -342,6 +342,26 @@ describe("Studio Ask", () => {
     expect(store.snapshot().drafts[filters]).toBeUndefined();
   });
 
+  test("one message carries each clicked component once and keeps its text when one is removed", async () => {
+    const fake = fakeStudio({ now: NOW });
+    const doc = await createStarter(fake);
+    const { home, sessions, filters } = parts(doc);
+    const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+    const store = AskStore.open("two", doc.id);
+    const table = attachmentTarget(home, [sessions]);
+    const both = attachmentTarget(home, [filters, sessions, filters]);
+    const prompt = "Filter the table by location";
+    store.write(table, prompt);
+    store.retarget(table, both, home);
+    expect(pageChat(doc, home, store.snapshot()).drafts).toEqual([{ anchor: both, prompt, pageId: home }]);
+    store.retarget(both, table, home);
+    expect(store.snapshot().drafts[sessions]?.prompt).toBe(prompt);
+    store.retarget(table, both, home);
+    await store.send(fake.api, controller, both, prompt);
+    expect(fake.calls.at(-1)?.input).toMatchObject({ prompt, anchor: { kind: "component", componentId: filters, additionalComponentIds: [sessions] } });
+    expect(store.snapshot().drafts).toEqual({});
+  });
+
   test("publish diagnostics and server suggestions never become requests or displace unsent work", async () => {
     const fake = fakeStudio({ now: NOW });
     const doc = await createStarter(fake);
@@ -357,7 +377,7 @@ describe("Studio Ask", () => {
       refresh: store.refresh.bind(store, fake.api, controller),
     };
     const render = (publishMessage: string) => renderToStaticMarkup(<Builder doc={doc} target={anchor} ask={ask}
-      publishMessage={publishMessage} onOpen={() => {}} onClose={() => {}} />);
+      publishMessage={publishMessage} onOpen={() => {}} />);
     for (const message of [
       "Several MCP servers match. Reply in Ask with “Use east” or name another matching server. Matches include East (east), West (west).",
       "Several MCP servers match. Reply in Ask with the full server name or ID. Available servers include East (east), West (west).",
@@ -403,7 +423,7 @@ describe("Studio Ask", () => {
     const doc = createOrientationsApp();
     const pageId = doc.homePageId;
     const render = (draft: AppDoc) => renderToStaticMarkup(<InsertPalette doc={draft} pageId={pageId}
-      sheet={false} onClose={() => {}} onInsert={() => {}} onSelect={() => {}} />);
+      onInsert={() => {}} onSelect={() => {}} />);
     const slots = STUDIO_LIMITS.maxComponentsPerPage - doc.pages[pageId]!.components.length;
     const added = Array.from({ length: slots }, () => insertOps(doc, pageId, { type: "divider" }, 0));
     const full = applyStudioOps(doc, added.flatMap((item) => item.ops));
@@ -860,6 +880,10 @@ describe("Studio rendering", () => {
     expect(html).toContain('role="group" aria-label="Mode"');
     expect(html).toContain(">Sample data<");
     expect(html).toContain('data-studio-mode="edit"');
+    expect(html.indexOf("</main>")).toBeLessThan(html.indexOf("data-studio-dock"));
+    expect(html).toContain("data-studio-builder");
+    expect(html).toContain('aria-label="Insert and outline"');
+    expect(html).not.toMatch(/Close chat|Close Insert/);
     expect(html).toContain("Drag onto the page, or click to add");
     expect(html).toContain("Eastside Training Room");
     expect(html).toContain("Roll call for");

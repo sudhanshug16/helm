@@ -236,6 +236,7 @@ function mockConnections(resources: Record<string, string[]> = {}, getOnly = new
   };
   mcp.callTool = async (id, tool, args = {}) => {
     calls.push(`${tool} ${id} ${args.resource ?? ""}`);
+    if (tool === "records_query") return { content: [], structuredContent: { rows: [{ id, status: "delivered" }], hasMore: false } };
     const facts = args.resource
       ? { resource: args.resource, columns: ["id", "status"], enums: { status: ["delivered", "undelivered"] }, rows: [{ id: "PRIVATE_ROW" }] }
       : { resources: resources[id] ?? (id === "unrelated" ? ["invoices"] : ["orders"]) };
@@ -265,6 +266,129 @@ describe("Ask source selection", () => {
     expect(() => namedConnections(servers, "do not use sales")).toThrow();
     expect(ambiguous(servers)).not.toMatch(/use sales/i);
     expect(namedConnections(servers, ambiguous(servers))).toEqual([]);
+  });
+
+  test("a second source can be added to an existing page and each Live query goes to its own server", async () => {
+    const { appId, pageId, ask, wait, save, get } = await setup();
+    const { calls, register } = mockConnections({ alternate: ["payments"] });
+    const page = { kind: "page", pageId } as const;
+    t.llm.setScript([orders(pageId, "primary"), reply("Added payments.",
+      { op: "upsertQuery", queryId: "qry_payments", query: { pageId, kind: "list", connection: "alternate", resource: "payments" } },
+      { op: "updateComponent", componentId: "cmp_title", component: { type: "table", query: "qry_payments", columns: [{ field: "id", label: "Payment" }] } },
+    )]);
+    expect(await wait((await ask("Show orders", page)).id)).toMatchObject({ status: "applied" });
+    const original = get().draft.queries.qry_orders;
+    register("alternate");
+    save({ op: "addComponent", componentId: "cmp_title", pageId, component: { type: "table", columns: [] } });
+    expect(await wait((await ask("Show payments from alternate MCP")).id)).toMatchObject({ status: "applied" });
+    expect(get().draft.queries.qry_orders).toEqual(original);
+    expect(get().draft.queries.qry_payments?.connection).toBe("alternate");
+    const revision = get().draft.revision;
+    expect((await t.rpc("studio.publish", { appId, revision })).ok).toBe(true);
+    expect(calls.every((c) => c.startsWith("schema_describe "))).toBe(true);
+    calls.length = 0;
+    const live = await t.rpc("studio.live.page", { appId, pageId });
+    expect(calls.sort()).toEqual(["records_query alternate payments", "records_query primary orders"]);
+    expect(live.results.qry_orders.rows[0].id).toBe("primary");
+    expect(live.results.qry_payments.rows[0].id).toBe("alternate");
+    register("alternate", false);
+    const degraded = await t.rpc("studio.live.page", { appId, pageId });
+    expect(degraded.results.qry_orders.status).toBe("ok");
+    expect(degraded.results.qry_payments.status).toBe("unavailable");
+  });
+
+  test("a single request can use two named or independently matched sources without admitting ungranted ones", async () => {
+    const { pageId, ask, wait, get } = await setup();
+    const page = { kind: "page", pageId } as const;
+    const { register } = mockConnections({ alternate: ["payments"] });
+    register("alternate");
+    const servers = [{ id: "primary", name: "No Scuffs Laundry" }, { id: "alternate", name: "Stripe" }];
+    expect(namedConnections(servers, "Orders from No Scuffs Laundry MCP and payments from Stripe MCP")).toEqual(servers);
+    expect(namedConnections(servers, "Use No Scuffs Laundry and Stripe")).toEqual(servers);
+    expect(await wait((await ask("Orders from primary and payments from hidden", page)).id)).toMatchObject({ status: "failed" });
+    expect(t.llm.callCount).toBe(0);
+    const both = (prefix: string) => reply("Combined sources.", ...["orders", "payments"].flatMap((resource, index): StudioOp[] => {
+      const queryId = `qry_${prefix}${index}` as const;
+      return [
+        { op: "upsertQuery", queryId, query: { kind: "list", pageId, connection: index ? "alternate" : "primary", resource } },
+        { op: "addComponent", pageId, componentId: `cmp_${prefix}${index}`, component: { type: "table", query: queryId, columns: [{ label: "ID", field: "id" }] } },
+      ];
+    }));
+    t.llm.setScript([both("auto"), both("named")]);
+    for (const prompt of ["List orders and payments", "Orders from primary and payments from alternate"]) {
+      expect(await wait((await ask(prompt, page)).id)).toMatchObject({ status: "applied" });
+      expect(context(t.llm.requests.at(-1)!).connections.map((c: { id: string }) => c.id).sort()).toEqual(["alternate", "primary"]);
+    }
+    expect(Object.keys(get().draft.queries)).toHaveLength(4);
+  });
+
+  test("Laundry and native Stripe lists share one page without fetching payments during editing or publishing", async () => {
+    const { appId, pageId, ask, wait, get } = await setup();
+    const page = { kind: "page", pageId } as const;
+    const { calls } = mockConnections();
+    const mcp = t.daemon.mcpClients;
+    mcp.register({ id: "alternate", name: "Stripe", enabled: true, transport: "http", url: "https://never-connect.invalid/stripe" });
+    const discover = mcp.discoverTools;
+    const call = mcp.callTool;
+    const stripeCalls: unknown[] = [];
+    let online = true;
+    mcp.discoverTools = async (id) => id !== "alternate" ? discover(id) : online ? [
+      { name: "list_payment_intents", inputSchema: { properties: { limit: { type: "integer" } } } },
+      { name: "list_customers", inputSchema: { required: ["account"], properties: { limit: {} } } },
+      { name: "list_prices", annotations: { readOnlyHint: false }, inputSchema: { properties: { limit: {} } } },
+      { name: "list_arbitrary", inputSchema: {} },
+    ] : [];
+    mcp.callTool = async (id, tool, args, opts) => {
+      if (id !== "alternate") return call(id, tool, args, opts);
+      stripeCalls.push({ tool, args });
+      return { content: [{ type: "text", text: JSON.stringify([
+        { id: "pi_first", status: "succeeded", amount: 499, description: "not requested", metadata: { note: "private" } },
+        { id: "pi_second", amount: 123 },
+      ]) }] };
+    };
+    const query = { kind: "list", pageId, connection: "alternate", resource: "payment_intents", fields: ["id", "status", "amount"], pageSize: 1 } as const;
+    const upsert = { op: "upsertQuery", queryId: "qry_payments", query: { ...query, fields: [...query.fields] } } satisfies StudioOp;
+    t.llm.setScript([orders(pageId, "primary"), reply("Payment list.", upsert,
+      { op: "addComponent", componentId: "cmp_payments", pageId, component: { type: "table", query: "qry_payments", columns: [{ field: "amount", label: "Amount (minor units)" }] } }),
+      reply("Sorted.", { ...upsert, query: { ...upsert.query, sort: { field: "amount", dir: "asc" } } })]);
+    expect(await wait((await ask("Show laundry orders from primary", page)).id)).toMatchObject({ status: "applied" });
+    expect(await wait((await ask("Add recent payments from Stripe MCP", page)).id)).toMatchObject({ status: "applied" });
+    const meta = context(t.llm.requests[1]!).metadata[0];
+    expect(meta.resources).toHaveLength(1);
+    expect(meta.resources[0]).toMatchObject({ resource: "payment_intents", stripeListTool: "list_payment_intents" });
+    expect(await wait((await ask("Sort payments by amount", page)).id)).toMatchObject({ status: "failed" });
+    const revision = get().draft.revision;
+    expect((await t.rpc("studio.publish", { appId, revision })).ok).toBe(true);
+    expect(stripeCalls).toHaveLength(0);
+    expect(calls.every((c) => c.startsWith("schema_describe "))).toBe(true);
+    const live = await t.rpc("studio.live.page", { appId, pageId });
+    expect(live.results.qry_orders.status).toBe("ok");
+    expect(live.results.qry_payments.rows).toEqual([{ id: "pi_first", status: "succeeded", amount: 499 }]);
+    expect(stripeCalls).toEqual([{ tool: "list_payment_intents", args: { limit: 1 } }]);
+    online = false;
+    expect((await t.rpc("studio.publish", { appId, revision })).ok).toBe(false);
+    expect((await t.rpc("studio.live.page", { appId, pageId })).results.qry_payments.status).toBe("unavailable");
+    expect(stripeCalls).toHaveLength(1);
+  });
+
+  test("several attachments allow only selected components on the current page", async () => {
+    const { appId, add, ask, save, wait, get } = await setup();
+    save(add("cmp_title"), add("cmp_footer"), add("cmp_other"), { op: "addPage", pageId: "pg_second", name: "Second" },
+      { op: "addComponent", pageId: "pg_second", componentId: "cmp_remote", component: { type: "text", text: "Other page" } });
+    const both = { ...anchor, additionalComponentIds: ["cmp_footer"] } satisfies StudioSuggestAnchor;
+    for (const additionalComponentIds of [["cmp_remote"], ["cmp_title"]]) {
+      const result = await t.rpcRaw("studio.ask", { appId, baseRevision: 1, prompt: "Update both", anchor: { ...anchor, additionalComponentIds } });
+      expect(result.body.ok).toBe(false);
+    }
+    t.llm.setScript([
+      reply("Both edited.", change("One"), { op: "updateComponent", componentId: "cmp_footer", component: { type: "text", text: "Two" } }),
+      reply("Outside", { op: "updateComponent", componentId: "cmp_other", component: { type: "text", text: "Three" } }),
+    ]);
+    expect(await wait((await ask("Update both", both)).id)).toMatchObject({ status: "applied", anchor: both });
+    expect(context(t.llm.requests[0]!).anchor.selectedComponents.map((c: { id: string }) => c.id)).toEqual(["cmp_title", "cmp_footer"]);
+    expect(await wait((await ask("Try again", both)).id)).toMatchObject({ status: "failed" });
+    expect(get().draft.components.cmp_other).toMatchObject({ text: "Untitled" });
+    expect(get().draft.components.cmp_footer).toMatchObject({ text: "Two" });
   });
 
   test("prefers a shared resource across alternatives without demoting a specific request", () => {

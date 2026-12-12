@@ -2,8 +2,8 @@ import { useState } from "react";
 import {
   ALargeSmall, AlignJustify, Badge, Calendar, CalendarClock, CalendarRange, ChartArea, ChartColumn, ChartLine, ChartPie, ChevronRight, ChevronsUpDown,
   CircleAlert, CircleDot, Clock, Columns3, Component, Donut, FileText, Gauge, GripVertical, Hash, Heading, Image, Kanban, LayoutGrid,
-  Link2, List, ListChecks, ListFilter, Mail, Map, Minus, MousePointerClick, Palette, PanelLeftClose, Search, SeparatorVertical, SlidersHorizontal,
-  SquareCheck, Star, Table2, TextCursorInput, ToggleLeft, TrendingUp, Type, X,
+  Link2, List, ListChecks, ListFilter, Mail, Map, Minus, MousePointerClick, Palette, Search, SeparatorVertical, SlidersHorizontal,
+  SquareCheck, Star, Table2, TextCursorInput, ToggleLeft, TrendingUp, Type,
   Braces, CalendarDays, FileCode2, History, ListCollapse, PanelTop, Tags,
 } from "lucide-react";
 import {
@@ -79,8 +79,8 @@ export function PaletteButton({ item, name, onInsert, compact }: { item: InsertI
   </button>;
 }
 
-export function InsertPalette({ doc, pageId, selected, onSelect, onInsert, onClose, sheet }: {
-  doc: AppDoc; pageId: PageId; selected?: ComponentId; onSelect(id: ComponentId): void; onInsert(item: InsertItem): void; onClose(): void; sheet: boolean;
+export function InsertPalette({ doc, pageId, selected, onSelect, onInsert, sources }: {
+  doc: AppDoc; pageId: PageId; selected?: ComponentId; onSelect(id: ComponentId): void; onInsert(item: InsertItem): void; sources?: string;
 }) {
   const [outline, setOutline] = useState(false);
   const [search, setSearch] = useState("");
@@ -90,16 +90,14 @@ export function InsertPalette({ doc, pageId, selected, onSelect, onInsert, onClo
   const definitions = Object.entries(doc.definitions ?? {}).filter(([, def]) => def.name.toLowerCase().includes(term));
   const page = doc.pages[pageId];
   return <aside aria-label="Insert and outline"
-    className={cx("flex min-h-0 shrink-0 flex-col gap-2", sheet
-      ? "absolute inset-y-2 left-2 z-40 w-[min(300px,92%)] rounded-xl border border-line-2 bg-raised p-3 shadow-pop"
-      : "w-[186px] pt-1 @max-[900px]/studio:w-[164px]")}
-    onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); if (search) setSearch(""); else onClose(); } }}>
-    <div className="flex items-center gap-0.5">
+    className="@container/insert flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-raised shadow-card"
+    onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setSearch(""); } }}>
+    <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
       {["Insert", "Outline"].map((label, i) => <button type="button" key={label} aria-pressed={outline === !!i} onClick={() => setOutline(!!i)}
-        className={cx("h-7 flex-1 rounded-md text-xs font-medium", outline === !!i ? "bg-active text-fg" : "text-fg-2 hover:bg-field")}>{label}</button>)}
-      <button type="button" className="icon-btn" aria-label="Close Insert" onClick={onClose}>{sheet ? <X size={14} /> : <PanelLeftClose size={14} />}</button>
+        className={cx("h-7 rounded-md px-2.5 text-xs font-medium", outline === !!i ? "bg-active text-fg" : "text-fg-2 hover:bg-field")}>{label}</button>)}
+      {sources && <span className="ml-auto truncate px-1 text-xs text-fg-2" title={sources}>{sources}</span>}
     </div>
-    {outline ? <div className="min-h-0 overflow-y-auto">
+    {outline ? <div className="min-h-0 overflow-y-auto p-2">
       <h3 className="section-title truncate px-2 py-1">{page?.name}</h3>
       {page?.components.length ? page.components.map((id) => {
         const component = doc.components[id];
@@ -116,13 +114,13 @@ export function InsertPalette({ doc, pageId, selected, onSelect, onInsert, onClo
         It has {STUDIO_LIMITS.maxComponentsPerPage} components. Choose <b>New page</b> in the page menu or remove a component to make room.
       </div>
     ) : <>
-      <label className="relative flex items-center">
+      <label className="relative mx-2 mt-2 flex shrink-0 items-center">
         <Search size={13} className="pointer-events-none absolute left-2.5 text-fg-3" />
         <input type="search" aria-label="Search components" placeholder="Search components" className="field h-7 pl-7 text-xs" value={search}
           onChange={(e) => setSearch(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && term && matches[0]) onInsert({ type: matches[0].type }); }} />
       </label>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
         {groups.map((group) => {
           const found = matches.filter((entry) => entry.group === group);
           if (!found.length && !(group === "Custom" && definitions.length)) return null;
@@ -134,16 +132,16 @@ export function InsertPalette({ doc, pageId, selected, onSelect, onInsert, onClo
               <ChevronRight size={12} className={open ? "rotate-90" : ""} />{group}
               <span className="ml-auto text-2xs text-fg-3">{found.length + (group === "Custom" ? definitions.length : 0)}</span>
             </button>
-            {open && <>
+            {open && <div className="grid grid-cols-[repeat(auto-fill,minmax(min(145px,100%),1fr))] gap-x-1">
               {found.map(({ type }) => <PaletteButton key={type} item={{ type }} onInsert={onInsert} />)}
               {group === "Custom" && definitions.map(([id, def]) =>
                 <PaletteButton key={id} item={{ type: "custom", definitionId: id as DefinitionId }} name={def.name} onInsert={onInsert} />)}
-            </>}
+            </div>}
           </section>;
         })}
         {!matches.length && !definitions.length && <p className="p-2 text-xs text-fg-2">No matching components.</p>}
       </div>
-      <p className="px-2 pb-1 text-2xs leading-4 text-fg-2">Drag onto the page, or click to add after the selection.</p>
+      <p className="shrink-0 border-t border-line px-3 py-1.5 text-2xs leading-4 text-fg-2">Drag onto the page, or click to add after the selection.</p>
     </>}
   </aside>;
 }

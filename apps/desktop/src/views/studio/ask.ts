@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { type AppDoc, type AppId, type PageId, studioAskPage, type StudioAskTurn, type StudioSuggestAnchor, StudioSuggestAnchorSchema } from "@helm/protocol";
+import { type AppDoc, type AppId, type ComponentId, type PageId, studioAskPage, studioAttachedIds, type StudioAskTurn, type StudioSuggestAnchor, StudioSuggestAnchorSchema } from "@helm/protocol";
 import type { StudioApi } from "./api";
 import type { DraftController } from "./draft";
 
 export type Anchor = StudioSuggestAnchor;
-export const anchorKey = (anchor: Anchor) => anchor.kind === "app" ? "app" : anchor.kind === "component" ? anchor.componentId : anchor.pageId;
+export const anchorKey = (anchor: Anchor) => anchor.kind === "app" ? "app" : anchor.kind === "component" ? studioAttachedIds(anchor).join(",") : anchor.pageId;
+export function attachmentTarget(pageId: PageId, ids: ComponentId[]): Anchor {
+  const [componentId, ...additionalComponentIds] = [...new Set(ids)];
+  if (!componentId) return { kind: "page", pageId };
+  return { kind: "component", componentId, ...(additionalComponentIds.length ? { additionalComponentIds } : {}) };
+}
 export const working = (turn?: StudioAskTurn) => turn?.status === "queued" || turn?.status === "running";
 
 type Message = { anchor: Anchor; prompt: string; pageId?: PageId };

@@ -353,9 +353,12 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     // Connection metadata: tool, resource, fields, includes, scopes.
     const meta = connectionMeta(q.connection, base, { queryId });
     if (meta) {
-      const tool = STUDIO_READ_TOOLS[q.kind];
-      if (!meta.tools.some((t) => t.name === tool)) add("blocker", "tool_unavailable", `Connection "${q.connection}" does not offer ${tool}.`, `${base}.connection`, at);
       const rm = resourceMeta(meta, q.resource);
+      const tool = q.kind === "list" && rm?.stripeListTool ? rm.stripeListTool : STUDIO_READ_TOOLS[q.kind];
+      if (rm?.stripeListTool && (q.kind !== "list" || q.filters?.length || q.sort || q.scopes?.length || q.includes?.length)) {
+        add("blocker", "unsupported_list", "Use a simple list of recent Stripe records without filters, includes or sorting.", base, at);
+      }
+      if (!meta.tools.some((t) => t.name === tool)) add("blocker", "tool_unavailable", `Connection "${q.connection}" does not offer ${tool}.`, `${base}.connection`, at);
       if (!rm) add("blocker", "unknown_resource", `Connection "${q.connection}" has no resource "${q.resource}".`, `${base}.resource`, at);
       else {
         const includes = "includes" in q ? (q.includes ?? []) : [];
@@ -640,6 +643,9 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
             if (column.sortable) add("error", "unsafe_sort", "Only the table's own fields can be sortable.", `${path}.sortable`, ids);
           } else if (q && mainId) {
             checkRowPath(q, mainId, column.field, `${path}.field`, ids);
+            if (column.sortable && resourceMeta(metaByConnection.get(q.connection), q.resource)?.stripeListTool) {
+              add("blocker", "unsafe_sort", "Stripe lists use the order returned by Stripe. Turn off sorting for this column.", path, ids);
+            }
             if (column.sortable && column.field.includes(".")) add("error", "unsafe_sort", "Sort only on the resource's own fields.", `${path}.sortable`, ids);
           }
         });
@@ -650,6 +656,9 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
         const action = component.batchAction;
         if (action) {
           const path = `${base}.batchAction`;
+          if (q && resourceMeta(metaByConnection.get(q.connection), q.resource)?.stripeListTool) {
+            add("blocker", "invalid_action", "Stripe lists are read-only. Remove the batch action.", path, ids);
+          }
           if (!component.selection) add("blocker", "selection_required", "A batch action needs selectable rows.", `${base}.selection`, ids);
           if (STUDIO_RESERVED_TOOLS.includes(action.tool)) add("error", "unsafe_action_tool", `${action.tool} cannot be an action.`, `${path}.tool`, ids);
           const selectionArgs = entries(action.input).filter(([, v]) => "selection" in v).map(([name]) => name);

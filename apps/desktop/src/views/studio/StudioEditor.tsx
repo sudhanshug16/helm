@@ -17,11 +17,12 @@ import {
   type StudioScalar,
   type StudioTextComponent,
   STUDIO_LIMITS,
+  studioAttachedIds,
   validateApp,
 } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import type { StudioApi, StudioGetResult } from "./api";
-import { type Anchor, anchorKey, pageChat, useAsk, working } from "./ask";
+import { type Anchor, anchorKey, attachmentTarget, pageChat, useAsk, working } from "./ask";
 import { Builder, ChatToggle } from "./Builder";
 import { HistoryDialog, MenuButton, MenuItem, MenuSection, PUBLISH_DESCRIPTION, PublishError, type PublishResult } from "./dialogs";
 import { catalogEntry, catalogIcon, catalogLabel, DRAG_TYPE, type DragPayload, type InsertItem, insertOps, InsertPalette, NameDefinition, PaletteButton } from "./InsertPalette";
@@ -105,20 +106,25 @@ export function StudioEditor(props: EditorProps) {
   const [mode, setMode] = useState<ViewMode>(seed?.mode ?? (state.published ? "live" : "edit"));
   const [pageId, setPageId] = useState<PageId>(seed?.pageId && draft.pages[seed.pageId] ? seed.pageId : draft.homePageId);
   const [selected, setSelected] = useState<ComponentId | undefined>(seed?.selected);
-  const [builder, setBuilder] = useState<Anchor | undefined>(seed?.builder);
+  const [target, setBuilder] = useState<Anchor | undefined>(seed?.builder);
   const [publishHelp, setPublishHelp] = useState<string>();
   const ask = useAsk(props.pod, api, controller, mode === "edit", seed?.turns);
   const chat = pageChat(draft, pageId, ask);
+  const resumeTarget = (id: PageId): Anchor => {
+    const saved = pageChat(draft, id, ask).drafts.findLast((d) => d.anchor.kind === "component" &&
+      studioAttachedIds(d.anchor).every((cid) => draft.pages[id]?.components.includes(cid)));
+    return saved?.anchor ?? { kind: "page", pageId: id };
+  };
+  const builder = target ?? resumeTarget(pageId);
+  const attached = studioAttachedIds(builder);
   const [editingText, setEditingText] = useState<ComponentId>();
   const [dialog, setDialog] = useState<"history" | "delete" | undefined>(seed?.dialog);
   const [publishResult, setPublishResult] = useState<PublishResult>();
   const [publishing, setPublishing] = useState(false);
   const [metadata, setMetadata] = useState<Record<string, StudioConnectionMetadata | null>>(seed?.metadata ?? {});
   const [rootRef, width] = useWidth<HTMLDivElement>();
-  const narrow = width < 720;
-  const [palette, setPalette] = useState<boolean>();
-  const compact = width < 1040 && !!builder;
-  const showPalette = !compact && (palette ?? !narrow);
+  const narrow = width < 600;
+  const [palette, setPalette] = useState(false);
   const [customAt, setCustomAt] = useState<number>();
   const [managePage, setManagePage] = useState<PageId>();
   const otherDocs = useRef(new Map<AppId, AppDoc | null>());
@@ -129,11 +135,16 @@ export function StudioEditor(props: EditorProps) {
   useEffect(() => { if (!draft.pages[pageId]) setPageId(draft.homePageId); }, [draft, pageId]);
   useEffect(() => {
     if (selected && !draft.pages[pageId]?.components.includes(selected)) setSelected(undefined);
-    if (builder?.kind === "component" && !draft.pages[pageId]?.components.includes(builder.componentId)) {
-      setBuilder({ kind: "page", pageId });
+    if (!target) return;
+    const ids = studioAttachedIds(target);
+    const remaining = ids.filter((id) => draft.pages[pageId]?.components.includes(id));
+    if (ids.length !== remaining.length || (target.kind === "page" && target.pageId !== pageId)) {
+      const next = attachmentTarget(pageId, remaining);
+      if (draft.pages[pageId]) ask.retarget(target, next, pageId);
+      setBuilder(next);
       setPublishHelp(undefined);
-    } else if (builder?.kind === "page" && builder.pageId !== pageId) setBuilder({ kind: "page", pageId });
-  }, [draft, pageId, selected, builder]);
+    }
+  }, [draft, pageId, selected, target]);
   useEffect(() => { props.onChanged(state.summary); }, [state.summary]);
 
   // Cached metadata for connections the App uses (no MCP calls: refresh=false).
@@ -228,7 +239,7 @@ export function StudioEditor(props: EditorProps) {
     setBuilder(undefined);
     setEditingText(undefined);
     setPublishResult(undefined);
-    if (narrow) setPalette(false);
+    setPalette(false);
     setMode(next);
   };
 
@@ -238,24 +249,21 @@ export function StudioEditor(props: EditorProps) {
     setSelected(id);
     requestAnimationFrame(() => pageBox.current?.querySelector<HTMLElement>(`[data-studio-component="${id}"]`)?.scrollIntoView({ block: "nearest" }));
   };
-  const resumeTarget = (id: PageId): Anchor => {
-    const saved = pageChat(draft, id, ask).drafts.findLast((d) => d.anchor.kind === "component" && draft.pages[id]?.components.includes(d.anchor.componentId));
-    return saved?.anchor ?? { kind: "page", pageId: id };
-  };
   const openBuilder = (target: Anchor, message?: string) => {
     const targetPage = target.kind === "page" ? target.pageId : target.kind === "component" ? pageOf(draft, target.componentId) ?? pageId : pageId;
-    if (!message && targetPage === pageId) ask.retarget(builder ?? resumeTarget(pageId), target, pageId);
+    if (!message && targetPage === pageId) ask.retarget(builder, target, pageId);
     setPublishHelp(message);
     setEditingText(undefined);
-    if (narrow) setPalette(false);
-    else if (width < 1040) setPalette(undefined);
+    setPalette(false);
     if (targetPage !== pageId) setPageId(targetPage);
     if (target.kind === "component") showComponent(target.componentId);
     else setSelected(undefined);
     setBuilder(target);
     requestAnimationFrame(() => rootRef.current?.querySelector<HTMLTextAreaElement>("[data-studio-builder] textarea")?.focus());
   };
-  const askComponent = (componentId: ComponentId) => openBuilder({ kind: "component", componentId });
+  const askComponent = (componentId: ComponentId) => {
+    openBuilder(attachmentTarget(pageId, [componentId, ...attached]));
+  };
   const askPage = (id: PageId) => openBuilder({ kind: "page", pageId: id });
   const page = draft.pages[pageId];
   const pageFull = (page?.components.length ?? 0) >= STUDIO_LIMITS.maxComponentsPerPage;
@@ -266,7 +274,7 @@ export function StudioEditor(props: EditorProps) {
     if (item.type === "custom" && !item.definitionId && !name) { setCustomAt(at); return; }
     const { ops, componentId } = insertOps(draft, pageId, item, at, name);
     if (apply(ops, `Add ${entry.label.toLowerCase()}`)) {
-      if (narrow) setPalette(false);
+      setPalette(false);
       if (item.type !== "text") askComponent(componentId);
       else {
         showComponent(componentId);
@@ -281,7 +289,7 @@ export function StudioEditor(props: EditorProps) {
     if (page.components.indexOf(id) !== clamped) apply([{ op: "moveComponent", componentId: id, index: clamped }], `Move ${componentTitle(draft, id)}`);
   };
   const goToPage = (next: PageId) => {
-    const target = builder && mode === "edit" ? resumeTarget(next) : undefined;
+    const target = mode === "edit" ? resumeTarget(next) : undefined;
     setBuilder(target);
     setSelected(target?.kind === "component" ? target.componentId : undefined);
     setPublishHelp(undefined);
@@ -329,8 +337,8 @@ export function StudioEditor(props: EditorProps) {
     }
     if (mode !== "edit" || typing) return;
     if (e.key === "Escape") {
-      if (builder) setBuilder(undefined);
-      else setSelected(undefined);
+      setSelected(undefined);
+      if (attached.length) askPage(pageId);
       return;
     }
     if (e.key === "/") { e.preventDefault(); if (selected) askComponent(selected); else askPage(pageId); return; }
@@ -399,17 +407,17 @@ export function StudioEditor(props: EditorProps) {
     const unbound = (component.type === "table" || component.type === "detail") && !component.query;
     const name = catalogLabel(component);
     const label = `${name} · ${unbound ? "draft" : componentTitle(draft, componentId)}`;
-    const turn = ask.turns.findLast((t) => anchorKey(t.anchor) === componentId);
-    const running = ask.turns.some((t) => anchorKey(t.anchor) === componentId && working(t));
+    const turn = ask.turns.findLast((t) => studioAttachedIds(t.anchor).includes(componentId));
+    const running = ask.turns.some((t) => studioAttachedIds(t.anchor).includes(componentId) && working(t));
     const failed = turn?.status === "failed";
     const editing = editingText === componentId;
-    const active = builder?.kind === "component" && builder.componentId === componentId;
+    const active = attached.includes(componentId);
     return <div key={componentId} data-studio-component={componentId} data-selected={isSelected || undefined} role="group"
       aria-label={`${name}: ${componentTitle(draft, componentId)}${isSelected ? " (selected)" : ""}`}
       onClick={(e) => e.stopPropagation()}
       className={cx("group/comp relative isolate scroll-mt-7 scroll-mb-2 rounded-lg outline-none",
         "before:pointer-events-none before:absolute before:-inset-[7px] before:rounded-[10px] before:transition-shadow before:duration-100 before:content-['']",
-        isSelected ? "before:shadow-[inset_0_0_0_1.5px_var(--c-info)]" : "hover:before:shadow-[inset_0_0_0_1px_var(--c-line-2)] focus-within:before:shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--c-info)_60%,transparent)]",
+        isSelected || active ? "before:shadow-[inset_0_0_0_1.5px_var(--c-info)]" : "hover:before:shadow-[inset_0_0_0_1px_var(--c-line-2)] focus-within:before:shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--c-info)_60%,transparent)]",
         isSelected && "z-20")}>
       {isSelected && <span className="pointer-events-none absolute -top-[21px] -left-[7px] flex max-w-[calc(100%-132px)] items-center gap-1 truncate text-[10.5px] leading-3 font-semibold tracking-[0.01em] text-info">
         <Icon size={11} />{label}{component.type === "text" && <span className="font-normal text-fg-3">· double-click to edit</span>}
@@ -419,8 +427,8 @@ export function StudioEditor(props: EditorProps) {
         {isSelected && <ComponentMenu doc={draft} pageId={pageId} id={componentId} component={component}
           onMove={move} onText={() => { setBuilder(undefined); setEditingText(componentId); }} apply={apply}
           onSelect={(next) => {
-            if (next) { if (builder) askComponent(next); else showComponent(next); }
-            else { setSelected(undefined); if (builder) askPage(pageId); }
+            if (next) askComponent(next);
+            else setSelected(undefined);
           }} />}
         {running && <Spinner size={12} />}
         {failed && <TriangleAlert size={12} className="text-bad" aria-label="Edit failed" />}
@@ -518,23 +526,16 @@ export function StudioEditor(props: EditorProps) {
     {mode === "edit" && state.offline && <div className="px-3 pt-2"><Callout tone="bad" action={<button type="button" className="btn h-6 px-2 text-xs" onClick={() => controller.retry()}>Retry</button>}>{state.offline} Your edits are kept here.</Callout></div>}
     {mode === "edit" && state.notice && <div className="px-3 pt-2"><Callout tone={state.notice.tone === "bad" ? "bad" : state.notice.tone === "warn" ? "warn" : "info"} live onDismiss={() => controller.dismissNotice()}>{state.notice.text}</Callout></div>}
 
-    {mode === "edit" && <div role="toolbar" aria-label="Draft tools" className="flex shrink-0 items-center gap-1 px-3 pt-2">
-      {!showPalette && <button type="button" className="btn h-7 px-2 text-xs" onClick={() => { setPalette(true); if (narrow || compact) setBuilder(undefined); }}><Plus size={12} />Insert</button>}
-      <ChatToggle chat={chat} open={!!builder} onClick={() => builder ? setBuilder(undefined) : openBuilder(resumeTarget(pageId))} />
-      <span className="ml-auto min-w-0 truncate text-xs text-fg-2 @max-[920px]/studio:hidden" title={sources || PUBLISH_DESCRIPTION}>{sources && `${sources} · `}{PUBLISH_DESCRIPTION}</span>
-    </div>}
     {publishResult?.ok && <div className="px-3 pt-2"><Callout tone="ok" live onDismiss={() => setPublishResult(undefined)}
       action={mode !== "live" && <button type="button" className="btn h-6 px-2 text-xs" onClick={() => switchMode("live")}>Open Live</button>}>
       Published revision {publishResult.published.revision} on this pod.{sources && ` Connected to ${sources}.`}
       {publishResult.issues.length > 0 && <p className="text-xs">{publishResult.issues[0]?.message}</p>}
     </Callout></div>}
 
-    <div className="relative flex min-h-0 flex-1 gap-2.5 p-2.5 @max-[720px]/studio:flex-col @max-[560px]/studio:p-2">
-      {mode === "edit" && showPalette && <InsertPalette doc={draft} pageId={pageId} selected={selected} sheet={narrow}
-        onClose={() => setPalette(false)} onSelect={askComponent} onInsert={(item) => insert(item)} />}
+    <div className="relative flex min-h-0 flex-1 flex-col gap-2.5 p-2.5 @max-[560px]/studio:p-2">
       <main ref={mainRef} className="relative min-h-0 min-w-0 flex-1 overflow-y-auto rounded-xl border border-line bg-surface shadow-card" aria-label={`${activeDoc.name} canvas`}
         onScroll={(e) => activeRunner.rememberScroll(e.currentTarget.scrollTop)}
-        onClick={() => { if (mode === "edit") { setSelected(undefined); if (builder?.kind === "component") askPage(pageId); setEditingText(undefined); if (narrow) setPalette(false); } }}>
+        onClick={() => { if (mode === "edit") { setSelected(undefined); if (attached.length) askPage(pageId); setEditingText(undefined); setPalette(false); } }}>
         {mode === "live" && !state.published ? <NotPublished onPublish={() => void publish()} />
           : <div ref={pageBox} className="relative mx-auto w-full max-w-[1000px]" {...dragHandlers}>
             {mode === "live" && !linkedApp && state.summary.hasUnpublishedChanges && <div className="px-6 pt-4 @max-[560px]/studio:px-4">
@@ -551,7 +552,22 @@ export function StudioEditor(props: EditorProps) {
             {drop && mode === "edit" && (page?.components.length ?? 0) > 0 && <div aria-hidden className="pointer-events-none absolute right-5 left-5 h-0.5 rounded-full bg-info shadow-[0_0_0_3px_color-mix(in_srgb,var(--c-info)_18%,transparent)]" style={{ top: drop.y }} />}
           </div>}
       </main>
-      {mode === "edit" && builder && <Builder key={pageId} pageId={pageId} doc={draft} ask={ask} target={builder} publishMessage={publishHelp} onOpen={openBuilder} onClose={() => setBuilder(undefined)} />}
+      {mode === "edit" && <div data-studio-dock className="flex min-h-0 flex-1 flex-col gap-1.5">
+        {narrow && <div role="toolbar" aria-label="Draft tools" className="flex items-center gap-1">
+          <ChatToggle chat={chat} open={!palette} onClick={() => setPalette(false)} />
+          <button type="button" aria-pressed={palette} className={cx("btn h-7 px-2 text-xs", !palette && "btn-ghost")} onClick={() => setPalette(true)}><Plus size={12} />Insert</button>
+        </div>}
+        <div className="grid min-h-0 flex-1 grid-cols-2 grid-rows-1 gap-2.5 @max-[600px]/studio:grid-cols-1">
+          {(!narrow || !palette) && <Builder key={pageId} pageId={pageId} doc={draft} ask={ask} target={builder}
+            publishMessage={publishHelp} onOpen={openBuilder} onSent={(sent) => {
+              setBuilder((current) => current && anchorKey(current) !== anchorKey(sent) ? current : undefined);
+              setSelected(undefined);
+            }} />}
+          {(!narrow || palette) && <InsertPalette doc={draft} pageId={pageId} selected={selected}
+            sources={sources} onSelect={askComponent} onInsert={(item) => insert(item)} />}
+        </div>
+      </div>}
+
     </div>
 
     {publishResult && !publishResult.ok && <PublishError result={publishResult} onAsk={askAboutIssue} onRetry={() => void publish()} onClose={() => setPublishResult(undefined)} />}

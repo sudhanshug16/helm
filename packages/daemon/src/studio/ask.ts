@@ -10,6 +10,7 @@ import {
   type StudioSuggestAnchor,
   pageOfComponent,
   studioAskPage,
+  studioAttachedIds,
   ulid,
 } from "@helm/protocol";
 import type { Logger } from "../util/log";
@@ -47,7 +48,7 @@ function unchanged(before: AppDoc | undefined, current: AppDoc, anchor: StudioSu
   if (!page || !current.pages[page]) return false;
   const context = (doc: AppDoc) => {
     const p = doc.pages[page];
-    const ids = anchor.kind === "page" ? p?.components ?? [] : [anchor.componentId];
+    const ids = anchor.kind === "page" ? p?.components ?? [] : studioAttachedIds(anchor);
     return JSON.stringify({
       page: { ...p, components: undefined },
       components: ids.map((id) => [id, doc.components[id]]),
@@ -55,7 +56,7 @@ function unchanged(before: AppDoc | undefined, current: AppDoc, anchor: StudioSu
       queries: Object.entries(doc.queries).filter(([, q]) => q.pageId === page),
     });
   };
-  return (anchor.kind === "page" || pageOfComponent(current, anchor.componentId) === page) && context(before) === context(current);
+  return (anchor.kind === "page" || studioAttachedIds(anchor).every((id) => pageOfComponent(current, id) === page)) && context(before) === context(current);
 }
 
 /** A single worker per App, independent of HTTP requests and editor lifetimes. */

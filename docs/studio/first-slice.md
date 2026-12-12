@@ -4,21 +4,22 @@ Studio builds personal Apps on the current pod. Open **Apps** in Helm Desktop an
 
 ## Build and try an App
 
-1. In **Edit**, search **Insert**. Drag a component onto the page or click to add it after the selection. Use **Outline** to find it again. You can reorder components, edit plain text in place and manage pages directly.
-2. Click anywhere on a component to open the page’s **Chat**. Its name appears above the message box. Click a different component to switch the attachment without losing your text. Choose **×** on the attachment to edit the whole page, for example to connect a filter to two tables.
-3. Send the request and keep working. The pod handles up to ten pending requests per App in order. Accepted work continues if you close Chat or leave the editor. The status shows **Queued**, **Working**, **Applied** with the saved revision, or **Failed**.
+1. In **Edit**, the canvas sits above **Chat** and **Insert**. On narrow screens, switch between them with the tabs below the canvas. Search **Insert** to find a component. Drag a component onto the page or click to add it after the selection. Use **Outline** to find it again. You can reorder components, edit plain text in place and manage pages directly.
+2. Click anywhere on a component to attach it to **Chat**. Click more components to include them in the same request. Their names appear above the message box. Choose **×** to remove one, or remove them all to edit the whole page. Sending clears the attachments for the next message.
+3. Send the request and keep working. The pod handles up to ten pending requests per App in order. Accepted work continues if you leave the editor. The status shows **Queued**, **Working**, **Applied** with the saved revision, or **Failed**.
 4. Checked changes save automatically to the draft. Try **Preview** to test filters, links and simulated actions. Use **Undo** to reverse the latest edit, or **More → History** to restore an earlier version as a new draft revision.
 5. Click **Publish** to check the draft and make it live on this pod. Choose **Open Live** to load records. Published Apps open in Live from the library. Choose **Edit** there to continue working on a draft.
 
 ### Example requests
 
 - **No attachment** — “Show delivered and undelivered orders in separate tables. Add a date range for both.”
+- **Two tables attached** — “Show orders from No Scuffs Laundry MCP in the first table and recent payment intents from Stripe MCP in the second.”
 - **Map attached** — “Plot the delivery stops in order. Use store markers for depots and truck markers for deliveries. Show driving directions.”
 - **Custom component attached** — “Make a two-column order summary with a status badge, order total and delivery progress.”
 
-Reopen **Chat** to pick up where you left off. Each page has one conversation, including messages for components you have since removed. Switching pages changes both the conversation and the unsent draft. Older App-wide messages appear on Home. The pod keeps the latest 200 turns across the App.
+Each page has one conversation, including messages for components you have since removed. Switching pages changes both the conversation and the unsent draft. Older App-wide messages appear on Home. The pod keeps the latest 200 turns across the App.
 
-If a request fails, read its reason, then use **Retry**, **Edit request** or a follow-up. Retry uses the original attachment even if you have since selected another component. A conflicting draft change or interrupted daemon job leaves the request unapplied. Review the current draft before retrying.
+If a request fails, read its reason, then use **Retry**, **Edit request** or a follow-up. Retry uses the original attachments even if you have since selected another component. A conflicting draft change or interrupted daemon job leaves the request unapplied. Review the current draft before retrying.
 
 ## Components
 
@@ -39,6 +40,10 @@ Record views show the rows of one list query through its label, value and catego
 
 **Chat and Publish** can read MCP metadata through `tools/list` and `schema_describe`. Studio matches the requested resources against enabled servers granted to the App Builder, without a connection picker. If several match, reply in Chat with `Use <server>`, for example “Use sales-west”. Existing real bindings stay in place. A sample starter needs a server compatible with all of its queries and actions. Check sign-in, grants and tool availability if Studio cannot find a match.
 
+Each query has its own connection. You can add another source to a page without switching existing queries. Name the source alongside each resource when multiple servers offer similar data. If one source goes offline, independent queries on the other source can still load.
+
+For Stripe MCP servers that expose individual list tools, Studio supports recent customers, invoices, payment intents, subscriptions, products and prices. These are read-only lists in server order, limited to one page without filters or sorting. Amounts use Stripe’s original units. Servers exposing only `stripe_api_read` are unsupported.
+
 **Publish** checks fresh metadata, field bindings and action arguments against the current draft revision. A successful sample connection can create a new draft revision as part of publishing. A blocked publish leaves the last Live version in place. Use **Chat** on the reported issue, then publish again. Pending requests are separate from the revision being published. Wait for **Applied** to include an edit.
 
 **Live** runs the published copy with the viewer's own MCP sign-in. The server controls access. A missing tool, missing connection or sign-in requirement shows an unavailable state. A failed query reports the server's error. Joined queries skip empty parent results. Pages use one-based paging and `hasMore` instead of a total.
@@ -47,7 +52,7 @@ Record views show the rows of one list query through its label, value and catego
 
 The [desktop editor](../../apps/desktop/src/views/studio/) sends `studio.ask` with the saved revision, scope and prompt. The [daemon](../../packages/daemon/src/studio/) tracks the job and conversation through `studio.chat`. It checks scope, query ownership, grants and validation before saving. A component request can read an existing query without gaining permission to change another component's data. A page or component request can create a definition for its own instance or edit a definition used only by that instance.
 
-The App Builder uses the `app-builder` agent or the default agent. The model gets the design, relevant metadata, the author's request and up to six previous completed turns on the same page, each with its original target. Only the current message determines which component or page it may edit. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
+The App Builder uses the `app-builder` agent or the default agent. The model gets the design, relevant metadata, the author's request and up to six previous completed turns on the same page, each with its original target. Only the current message determines which components or page it may edit. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
 
 ## App document and edits
 

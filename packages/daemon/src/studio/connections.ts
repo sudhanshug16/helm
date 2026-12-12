@@ -29,16 +29,33 @@ export function namedConnections(servers: readonly StudioConnection[], prompt: s
   const aliases = servers.flatMap((server) => [server.id, server.name].map((name) => ({ server, name: normalize(name) })))
     .filter(({ name }) => name).sort((a, b) => b.name.length - a.name.length);
   const exact = aliases.filter(({ name }) => name === text);
-  if (exact.length) return [...new Set(exact.map((a) => a.server))];
+
   const selected = new Set<StudioConnection>();
-  for (const match of text.matchAll(/\b(?:use|using|from|with|via|on|mcp|connect to|bind to|switch to) /g)) {
+  const include = (hits: typeof aliases) => {
+    const choices = [...new Set(hits.filter((h) => h.name === hits[0]?.name).map((h) => h.server))];
+    if (choices.length > 1) throw new HelmError("bad_request", ambiguous(choices));
+    for (const server of choices) selected.add(server);
+  };
+  if (exact.length) { include(exact); return [...selected]; }
+  for (const match of text.matchAll(/\b(?:use|using|from|with|via|on|mcp|connect to|bind to|switch to|and|plus) /g)) {
+    if ((match[0] === "and " || match[0] === "plus ") && !selected.size) continue;
     const rest = text.slice(match.index + match[0].length) + " ";
     const hits = aliases.filter(({ name }) => rest.startsWith(name + " "));
     if (!hits.length) continue;
     if (/\b(?:not|never|don t|avoid|without) (?:\w+ )?$/.test(text.slice(0, match.index))) {
       throw new HelmError("bad_request", "Please name the MCP server to use so Studio can verify the connection.");
     }
-    for (const hit of hits) if (hit.name === hits[0]!.name) selected.add(hit.server);
+    include(hits);
+  }
+  // "Stripe MCP payments" may not have a preceding "from" or "use".
+  for (const match of text.matchAll(/\bmcp\b/g)) {
+    const prefix = " " + text.slice(0, match.index).trimEnd();
+    const hits = aliases.filter(({ name }) => prefix.endsWith(" " + name.replace(/ mcp$/, "")));
+    if (!hits.length) continue;
+    if (/\b(not|never|avoid|without|don t use)$/.test(prefix.slice(0, -hits[0]!.name.replace(/ mcp$/, "").length).trim())) {
+      throw new HelmError("bad_request", "Please name the MCP server to use so Studio can verify the connection.");
+    }
+    include(hits);
   }
   return [...selected];
 }
