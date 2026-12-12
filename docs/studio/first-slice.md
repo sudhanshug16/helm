@@ -1,112 +1,75 @@
-# Helm Studio, first slice
+# Helm Studio pilot
 
-This page describes the Studio pilot as it exists in this repository. The schemas live in `@helm/protocol` (`apps.ts`, `apps-ops.ts`, `apps-validate.ts`, `apps-runtime.ts`, `studio.ts`), the store and Live runtime live in `packages/daemon/src/studio/`, and the Studio library, editor and starter template live in `apps/desktop/src/views/studio/`. The first Live pilot targets existing Rails admins whose MCP server exposes the required record, schema and attendance tools. This repository holds the Helm client, daemon and contract, with no evidence here of backend rollout.
+Studio builds personal Apps on the current pod. Open **Apps** in Helm Desktop and choose **Blank App**, or try **Orientations** and follow a session to **Roll call**. Scripted apps and Automations remain separate. The [prototype](prototype.html) is historical. Team publishing, roles and updates are [follow-up work](roles-and-updates.md).
 
-Roles, team publishing, Git upstreams and updates are a separate follow-up design in [`roles-and-updates.md`](roles-and-updates.md).
+## Build and try an App
 
-## What an operator can do
+1. In **Edit**, search **Insert**. Drag a component onto the page or click to add it after the selection. Use **Outline** to find it again. You can reorder components, edit plain text in place and manage pages directly.
+2. Use **Ask** on a component to change its contents or data. **Ask page** can connect controls to other components on the page. Use **Ask App** for linked pages, shared layouts or changes across the App. Ask replaces the old Configure panel.
+3. Send the request and keep working. The pod handles up to ten pending requests per App in order. Accepted work continues if you close Ask or leave the editor. The status shows **Queued**, **Working**, **Applied** with the saved revision, or **Failed**.
+4. Checked changes save automatically to the draft. Try **Preview** to test filters, links and simulated actions. Use **Undo** to reverse the latest edit, or **More → History** to restore an earlier version as a new draft revision.
+5. Click **Publish** to check the draft and make it live on this pod. Choose **Open Live** to load records. Published Apps open in Live from the library. Choose **Edit** there to continue working on a draft.
 
-- **Try the sample offline.** Open **Apps → Orientations**, then follow a session row to **Roll call**. Edit and Preview run on offline synthetic records computed on the device and make no MCP calls. Selecting rows and clicking **Simulate** runs a local dry run that clears the selection and confirms nothing was sent or saved.
-- **Connect and discover fields.** Open **Data connections** or **Publish** to point the App at an enabled MCP server whose tools match the contract below. Every query and the action move to that server together. Field discovery happens only when the author clicks **Discover fields** (or **Refresh fields**) or runs **Publish**, reading metadata only so field pickers list what that server reports.
-- **Keep a personal draft.** Every accepted change saves as a draft revision on the current pod. **History** lists saves, restores and publishes, and any earlier revision can be restored as a new draft.
-- **Publish on this pod only.** **Publish** checks live metadata and promotes the current draft to this pod's published version. Live runs only the published version, so later draft edits leave Live unchanged until the next Publish. Publishing is pod-only in this slice, with no sync to other pods or team sharing.
-- **Use it Live under their own access.** The first Live pilot is for existing Rails admins whose server exposes the necessary tools. Live calls run with the viewer's own MCP sign-in, and the server decides what each person may read or change. A missing tool or sign-in requirement shows as unavailable with a reason.
-- **Run one confirmed action.** A table may offer one batch action over selected rows. Only rows meeting the table's eligibility rules can be selected. The action stays unavailable with a reason when the viewer lacks the tool, when its required record did not load, or outside its time window. Confirming sends one call.
-- **Edit by hand or ask the assistant.** Selecting a component or page opens the Builder with **Ask** and **Configure** (or **Settings** for a page). **Configure** handles page, component, filter, link and data settings by hand with no model, and nothing **Ask** proposes applies until the author clicks **Apply**.
-- **Keep older tools.** Scripted apps (structured and sandbox macros) and headless Automations keep running unchanged beside Studio Apps in **Apps**.
+### Example requests
 
-## Names
+- **Ask page** — “Show delivered and undelivered orders in separate tables. Add a date range for both.”
+- **Ask** on a map — “Plot the delivery stops in order. Use store markers for depots and truck markers for deliveries. Show driving directions.”
+- **Ask** on a custom component — “Make a two-column order summary with a status badge, order total and delivery progress.”
 
-- **Apps** are tools people make in Helm. A person can keep several. Each App has one Home page and any number of linked pages. An App is one JSON document that the runtime interprets. It never loads a file tree or user code.
-- **Studio** is the editing side of an App, with Edit and Preview on sample data. It has no artifact of its own.
-- **Live** runs the published version against a real connection.
-- **Sites** are external web apps from the Web Apps setting. An App can link to a Site by its id.
-- **Scripted** apps and **Automations** are the existing UI and headless macros. Studio Apps do not call them in this slice.
+Open **Ask history** to return to a conversation. The pod keeps the latest 200 turns per App, including conversations for removed items. A follow-up gives the model up to six prior completed turns for that same component, page or App.
 
-## Scope
+If a request fails, read its reason, then use **Retry**, **Edit request** or a follow-up. A conflicting draft change or interrupted daemon job leaves the request unapplied. Review the current draft before retrying.
 
-In the slice
+## Components
 
-- Several personal Apps per person, each with Home and linked pages.
-- Edit and Preview on sample data, with field discovery that reads metadata only.
-- Live pages with one-based paging and `hasMore`, row selection and one confirmed batch action per table.
-- Pod-local drafts, one published version per App, History and restore.
-- An optional assistant that proposes typed edits for the author to review and apply.
+The shared [catalog](../../packages/protocol/src/apps-catalog.ts) supplies Insert and the App Builder with component names, defaults and field bindings.
 
-Follow-ups, out of the slice
+- **Inputs and choices** include switches, checkboxes, text and search fields, number inputs, sliders, ratings, date and time pickers, date ranges, dropdowns, multiselects, radio groups and segmented controls. They can filter queries on the same page.
+- **Data and charts** include tables, record details, lists, cards, Kanban boards, statistics, progress bars, maps and bar, line, area, pie and donut charts. Several views can share the current rows of one query.
+- **Content, layout and navigation** include headings, Markdown, badges, alerts, images, dividers, spacers, buttons and links. Links address pages, other Apps or Sites by id. Table cells and detail fields can also use email and phone links.
+- **Custom** lets you create a named component and insert it again on any page of this App. Ask for a stack, row or grid of display parts. Text, number and boolean properties have typed defaults. Each instance can override them or read fields from a record. Use **Ask App** to edit a definition shared by multiple instances. These layouts cannot run scripts, nest definitions or call tools.
 
-- Team publishing, per-item Git upstreams, forks, team updates and role changes, in [`roles-and-updates.md`](roles-and-updates.md).
-- Converting Scripted apps to Studio Apps, and App actions that start an Automation.
-- Pinning tool input schemas in the document to detect drift between publishes.
+A map can combine fixed pins and rows with latitude and longitude fields. Choose icons and colors by category. A line connects the visible stops in order. Edit and Preview use an offline map. In Live, OpenStreetMap receives tile requests for the visible area. Choosing **Directions** in Live opens Google Maps with coordinates and travel mode only. Pin labels, categories and other row fields stay out of the URL. Studio indicates skipped stops when a route exceeds the waypoint limit or transit omits intermediate stops.
 
-## The App document
+Record views show the rows of one list query through its label, value and category fields. Each view can link a row to a page. The **event calendar** places each record on a month grid by its date (value) field. The **activity timeline** lists records newest first and groups them by day. **Record tabs** show one tab per record and **Accordion** shows one expandable section per record. Both display the record's fields. The **tag list** merges records with the same label into one tag. Its count is the sum of a numeric value field, or the number of records when no value field is set. The **JSON explorer** and **code viewer** each show the value field of a single selected record. The explorer displays it as a collapsible tree, and the viewer displays it as plain text with line numbers. Both limit how much they parse and display, never run code and make no network requests. The calendar, tabs, accordion, tags and JSON tree support keyboard navigation. When a record view has no query, Edit and Preview show clearly labeled sample records. Live shows an empty state instead. In Preview, a view with a query receives sample values in the matching shape, such as dates, JSON objects or code text.
 
-`AppDocSchema` in `packages/protocol/src/apps.ts` is strict. Unknown keys are rejected and the document holds no rows, credentials or code.
+## Data and publishing
 
-```ts
-AppDoc = {
-  schemaVersion: 1, id: "app_…", name, description?, revision, homePageId: "pg_…",
-  pages:      { [pg_…]: { name, params?: { [name]: { type: "string" | "number" | "id", required? } },
-                          components: cmp_…[], returnTo?: pg_… } },
-  components: { [cmp_…]: text | link | filters | detail | table },
-  queries:    { [qry_…]: list | lookup | aggregate | get },
-}
+**Edit and Preview** render local sample records. Starter fixtures supply the sample rows they know, and other queries use synthetic rows derived from their fields. Simulating a batch action sends no writes. Sample records never become part of the published App.
 
-query   = { kind, pageId, connection, resource, … }
-  list      records_query      scopes?, filters?, fields?, includes?, sort?, pageSize? (≤ 100)
-  lookup    records_query      via: { parent, parentField, field }, filters?, fields?
-  aggregate records_aggregate  via: { parent, parentField, field }, metrics: ["count" | "sum:<field>" | …]
-  get       records_get        id: { const } | { param }
+**Ask and Publish** can read MCP metadata through `tools/list` and `schema_describe`. Studio matches the requested resources against enabled servers granted to the App Builder, without a connection picker. If several match, reply in Ask with `Use <server>`, for example “Use sales-west”. Existing real bindings stay in place. A sample starter needs a server compatible with all of its queries and actions. Check sign-in, grants and tool availability if Studio cannot find a match.
 
-table   = { query?, columns: { label, field, from?, format?, sortable?, link? }[], rowIdField?,
-            rowLink?, rowButtons?, selection?: { when?: condition[] }, batchAction?, emptyText? }
-batchAction = { label, connection, tool, input: { [arg]: { const } | { param } | { selection: true } },
-                maxSelected? (≤ 100), record?: qry_…, window?: { field, fromMinutes?, toMinutes? },
-                confirm: { title, message?, confirmLabel? }, tone? }
-link    = page | app | site | mailto | tel
+**Publish** checks fresh metadata, field bindings and action arguments against the current draft revision. A successful sample connection can create a new draft revision as part of publishing. A blocked publish leaves the last Live version in place. Use **Ask** on the reported issue, then publish again. Pending Ask requests are separate from the revision being published. Wait for **Applied** to include an edit.
+
+**Live** runs the published copy with the viewer's own MCP sign-in. The server controls access. A missing tool, missing connection or sign-in requirement shows an unavailable state. A failed query reports the server's error. Joined queries skip empty parent results. Pages use one-based paging and `hasMore` instead of a total.
+
+## Drafts and Ask
+
+The [desktop editor](../../apps/desktop/src/views/studio/) sends `studio.ask` with the saved revision, scope and prompt. The [daemon](../../packages/daemon/src/studio/) tracks the job and conversation through `studio.chat`. It checks scope, query ownership, grants and validation before saving. A component request can read an existing query without gaining permission to change another component's data. A page or component request can create a definition for its own instance or edit a definition used only by that instance.
+
+The App Builder uses the `app-builder` agent or the default agent. The model gets the design, relevant metadata, the author's request and recent turns for this scope. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
+
+## App document and edits
+
+The [protocol](../../packages/protocol/src/apps.ts) uses strict version 1 JSON. Stable ids start with `app_`, `pg_`, `cmp_`, `qry_` and `def_`. Each page lists ordered component ids. Components reference page queries and, for custom instances, an entry in the App's optional `definitions` record. The following operations add a switch and connect it to an orders table, assuming the page and compatible server already exist.
+
+```json
+[
+  { "op": "addComponent", "pageId": "pg_home", "componentId": "cmp_delivered",
+    "component": { "type": "widget", "kind": "switch", "label": "Delivered" } },
+  { "op": "upsertQuery", "queryId": "qry_orders",
+    "query": { "kind": "list", "pageId": "pg_home", "connection": "sales-west", "resource": "orders",
+      "filters": [{ "field": "delivered", "op": "eq", "value": { "input": "cmp_delivered", "key": "value" } }] } },
+  { "op": "addComponent", "pageId": "pg_home", "componentId": "cmp_orders",
+    "component": { "type": "table", "query": "qry_orders", "columns": [{ "label": "Order", "field": "id" }] } }
+]
 ```
 
-- Ids are random with a fixed prefix (`app_`, `pg_`, `cmp_`, `qry_`) and never derive from a name, so renames keep links and bindings intact.
-- `connection` is the id of an MCP server registered in Helm.
-- A query argument reads only constants, page params or a filter input. Row data reaches a query only through a `via` join, which turns the parent's visible rows into one `in` filter. A page therefore makes a fixed number of calls known at edit time and never one call per row.
-- A link reads constants, page params or a field of its row. Free URLs are limited to `mailto:` and `tel:` built from a non-empty cell value.
-- Confirm text may use `{count}` and `{record.<field>}`.
-- Limits include 50 pages, 40 components per page, 6 calls per page load, page size 100 and selection 100 (`STUDIO_LIMITS`).
+Most standalone controls expose `value`. Date ranges expose `start` and `end`. A multiselect uses the `in` operator. Empty inputs omit the filter. A choice control can read labels and values from a separate query. Query arguments can also read page params and constants. A lookup or aggregate joins visible parent ids with a single batched filter.
 
-## Edits, validation and History
+An edit contains a `baseRevision` and up to 200 [typed operations](../../packages/protocol/src/apps-ops.ts), accepted atomically. Use `upsertDefinition` with `definitionId` and `definition`, then `addComponent` with `{ "type": "custom", "definitionId": "def_summary" }` to place an instance. Remove all instances before `removeDefinition`. The limits include 50 pages, 40 components per page, six query calls per page load, 100 rows per page and 100 selected ids.
 
-Authors and the assistant change an App only through typed ops in `apps-ops.ts` (`setApp`, `addPage`, `updatePage`, `removePage`, `setHome`, `addComponent`, `updateComponent`, `moveComponent`, `removeComponent`, `upsertQuery`, `removeQuery`). An edit is a batch of up to 200 ops made against a `baseRevision` and is accepted whole or not at all. Applying ops is pure, so the same op log always yields the same document. Removals cascade so that no reference dangles.
-
-A save on an older base is rejected with the current draft. The desktop replays its pending ops onto that draft, and when they no longer apply the newer draft wins and the author is told which change was dropped. Two windows on one App therefore cannot overwrite each other.
-
-`validateApp` reports issues at three levels.
-
-- **error** blocks saving. Examples are a dangling reference, a bad field path, a query cycle or a page over its call budget.
-- **blocker** is allowed in a draft and blocks Publish. Examples are an incomplete component, a field, scope or tool the connection does not list, or an App still on the sample connection.
-- **warning** is informative. Examples are a page no link from Home reaches, an unknown cross-App target or an unused query.
-
-Undo is History. Restoring an earlier revision saves its content as a new draft revision.
-
-## Storage and publishing
-
-Apps live in helmd under `<dataDir>/studio` on the current pod. The store keeps each App's draft, draft snapshots, the published copy, history and cached connection metadata. It never stores rows, action results or credentials. It sits outside the Git-backed macro workspace, its Hub pull and the mesh op log, so Apps do not sync between pods and are not shared through Hub in this slice.
-
-Publish takes the current draft revision. It first reads fresh metadata for every connection the App uses, then re-checks that the draft did not move meanwhile. It is blocked by any error or blocker, including an unregistered or disabled connection, a field the server does not list and action arguments that do not fit the tool's input schema. Disconnected pages are returned as warnings for the author to link or remove.
-
-## Edit, Preview and Live
-
-**Edit and Preview** render through the same path as Live, using offline synthetic records computed locally from the draft. Starter fixtures supply realistic sample rows for the resources they know, and other queries get rows derived from their own fields. Sample rows are never stored in the App and never read from a server. Actions only run as simulated dry runs and never send MCP calls.
-
-**Field discovery and Publish** are the explicit actions that contact a server for metadata. Discovering fields reads the connection's `tools/list` and its `schema_describe` tool, which return metadata only. Without an explicit discovery or Publish, Studio answers from cached metadata with no MCP calls.
-
-**Live** runs only the published copy, through helmd's MCP client with the viewer's own sign-in. Helm holds no service credential for an App, so the server's policy stays the only authority. Each query result is one of four states.
-
-- `ok` with rows and, for lists, the one-based `page`, `pageSize` and `hasMore`. There is never a total.
-- `skipped` when a joined query has no parent rows or a `get` has no id.
-- `unavailable` when the tool is not in the viewer's `tools/list`, the connection is missing or sign-in is needed.
-- `error` with the server's message and, when it can tell, the fields the server blamed.
-
-Studio never replaces a missing tool with a loop of smaller calls. A server that returns more rows than asked is trimmed to the page.
+Validation errors such as dangling references prevent saving. Incomplete components and missing fields can stay in a draft but block publishing. Warnings such as a page unreachable from Home are informational.
 
 ## Runtime
 
@@ -123,14 +86,6 @@ A batch action runs through `studio.live.action`. The client sends the App, page
 5. re-checks the revision, then sends exactly one call that is never chunked or replayed.
 
 Success reports `structuredContent.count`, or the number of ids sent when the tool returns no count. A tool error returns its message and the page keeps its rows and selection. A call that fails without an answer says it may or may not have applied.
-
-## The assistant
-
-`studio.suggest` asks the App Builder for a proposal anchored to the whole App, one page or one component. It uses the agent with the `app-builder` slug when one exists, otherwise the default agent, in one bounded request with no tools.
-
-The App Builder sees the App document, the anchor, the prompt, the ids of connections its role is granted and metadata the author already discovered for those connections. It never sees rows or credentials and never calls MCP.
-
-Its reply is parsed into typed ops and checked for anchor scope, id ownership and connection grants, then validated on a copy. Nothing is saved. The author reviews the summary and the ops and applies them through the normal save with the same base revision. When no model is configured or a reply cannot be used, the author can edit pages and components by hand in the Configure tab.
 
 ## Worked example, Orientations
 
@@ -173,8 +128,6 @@ and its resources include `scrubber_orientation_sessions`, `scrubbers`, `users` 
 
 ## Tests
 
-- `packages/protocol/src/__tests__/studio-apps.test.ts` covers the document, ops, validation and runtime helpers.
-- `packages/daemon/src/__tests__/studio.test.ts` covers the store, publish and the Live runtime.
-- `packages/daemon/src/__tests__/studio-pilot.test.ts` runs the Orientations starter end to end against a fake server.
-- `packages/daemon/src/__tests__/studio-suggest.test.ts` covers assistant proposals and their checks.
-- `apps/desktop/src/__tests__/studio-starters.test.ts`, `studio-workspace.test.tsx` and `apps-view.test.tsx` cover starters, sample data, draft persistence, offline Edit and Preview, Live, manual configuration, Studio rendering and the Apps section.
+- Protocol tests in `studio-apps.test.ts` and `studio-components.test.ts` cover schemas, bindings, edits, validation and runtime helpers.
+- Daemon tests in `studio-ask.test.ts`, `studio-suggest.test.ts`, `studio.test.ts` and `studio-pilot.test.ts` exercise background edits, grants, publishing and Live behavior with test doubles.
+- Desktop tests cover starter data, draft history, editor interactions, maps, charts and rendering.

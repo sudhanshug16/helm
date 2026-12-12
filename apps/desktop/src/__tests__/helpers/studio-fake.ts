@@ -17,14 +17,16 @@ import {
   type StudioHistoryEntry,
   type StudioLiveActionResult,
   type StudioLivePageResult,
-  type StudioProposal,
+  type StudioAskTurn,
+  type StudioOp,
   type StudioQueryResult,
   type StudioRow,
   type StudioToolCall,
   validateApp,
 } from "@helm/protocol";
 import type { StudioApi } from "../../views/studio/api";
-import { samplePageRun } from "../../views/studio/model";
+import { rebindOps, samplePageRun } from "../../views/studio/model";
+import { STUDIO_SAMPLE_CONNECTION, usesSampleConnection } from "../../views/studio/starters";
 
 /**
  * Test-only, in-memory stand-in for helmd's `studio.*` methods, typed as `StudioApi`. Drafts, history,
@@ -38,6 +40,7 @@ type Stored = {
   published: AppDoc | null;
   revisions: Map<number, AppDoc>;
   history: StudioHistoryEntry[];
+  turns: StudioAskTurn[];
   createdAt: string;
   updatedAt: string;
   publishedAt: string | null;
@@ -51,11 +54,13 @@ export type FakeBackend = {
   tools?: string[];
 };
 
+type FakeEdit = { ops: StudioOp[]; summary: string };
+
 export type FakeStudioOptions = {
   now?: number;
   metadata?: Record<string, StudioConnectionMetadata>;
   backend?: FakeBackend;
-  suggest?(input: Parameters<StudioApi["suggest"]>[0]): StudioProposal | Promise<StudioProposal>;
+  ask?(input: Parameters<StudioApi["ask"]>[0], doc: AppDoc): FakeEdit | Promise<FakeEdit>;
   /** Fixture-mode Live: tools the viewer has (default: every action tool in the App). */
   liveTools?: string[];
   liveAction?(input: Parameters<StudioApi["liveAction"]>[0]): StudioLiveActionResult;
@@ -94,7 +99,7 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
   /** Put an App straight into the store (tests seed published state this way). */
   const seed = (doc: AppDoc, opt: { publish?: boolean } = {}) => {
     const at = tick();
-    const s: Stored = { draft: doc, published: opt.publish ? doc : null, revisions: new Map([[doc.revision, doc]]), history: [{ revision: doc.revision, kind: "create", at }], createdAt: at, updatedAt: at, publishedAt: opt.publish ? at : null };
+    const s: Stored = { draft: doc, turns: [], published: opt.publish ? doc : null, revisions: new Map([[doc.revision, doc]]), history: [{ revision: doc.revision, kind: "create", at }], createdAt: at, updatedAt: at, publishedAt: opt.publish ? at : null };
     store.set(doc.id, s);
     return summary(s);
   };
@@ -191,6 +196,16 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
       record("studio.publish", { appId, revision });
       const s = must(appId);
       if (revision !== s.draft.revision) return { ok: false, reason: "stale_revision", message: "Draft moved on.", currentRevision: s.draft.revision };
+      const [candidate] = metadataList();
+      if (usesSampleConnection(s.draft) && candidate && metadataList().length === 1) {
+        const bound = applyStudioEdit(s.draft, { baseRevision: revision, ops: rebindOps(s.draft, candidate.connection, STUDIO_SAMPLE_CONNECTION) }, { metadata: [candidate] });
+        if (bound.ok && bound.validation.publishable) {
+          s.draft = bound.doc;
+          revision = bound.doc.revision;
+          s.revisions.set(revision, bound.doc);
+          s.history.unshift({ revision, kind: "save", at: tick(), summary: "Connect live data" });
+        }
+      }
       const v = validateApp(s.draft, { metadata: metadataList(), requireMetadata: true });
       if (!v.publishable) return { ok: false, reason: "blocked", message: "Fix the listed issues first.", issues: v.issues.filter((i) => i.severity !== "warning") };
       s.published = s.draft;
@@ -249,10 +264,40 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
       const answer = opts.backend?.action?.(plan.call) ?? { ok: true as const };
       return answer.ok ? { ok: true, count: answer.count ?? plan.count, ...(answer.message ? { message: answer.message } : {}) } : { ok: false, reason: "tool_error", message: answer.message };
     },
-    async suggest(input) {
-      record("studio.suggest", input);
-      if (!opts.suggest) throw new Error("App Builder isn’t set up on this pod.");
-      return { proposal: await opts.suggest(input) };
+    async ask(input) {
+      record("studio.ask", input);
+      const s = must(input.appId);
+      if (input.baseRevision !== s.draft.revision) throw new Error("Draft moved on.");
+      const createdAt = tick();
+      const turn: StudioAskTurn = { ...input, id: String(s.turns.length + 1), status: "queued", createdAt, updatedAt: createdAt };
+      s.turns.push(turn);
+      const accepted = structuredClone(turn);
+      void (async () => {
+        try {
+          turn.status = "running";
+          if (!opts.ask) throw new Error("Ask isn’t set up on this pod.");
+          const edit = await opts.ask(input, s.draft);
+          const result = applyStudioEdit(s.draft, { baseRevision: input.baseRevision, ops: edit.ops }, { metadata: metadataList() });
+          if (!result.ok) throw new Error(result.message);
+          s.draft = result.doc;
+          s.updatedAt = tick();
+          s.revisions.set(result.doc.revision, result.doc);
+          s.history.unshift({ revision: result.doc.revision, kind: "save", at: s.updatedAt, summary: edit.summary });
+          turn.status = "applied";
+          turn.revision = result.doc.revision;
+          turn.summary = edit.summary;
+        } catch (error) {
+          turn.status = "failed";
+          turn.error = error instanceof Error ? error.message : String(error);
+        }
+        turn.updatedAt = tick();
+      })();
+      return { turn: accepted };
+    },
+    async chat(appId) {
+      record("studio.chat", { appId });
+      const s = must(appId);
+      return { items: structuredClone(s.turns), revision: s.draft.revision };
     },
   };
 

@@ -158,7 +158,26 @@ export const StudioSuggestInputSchema = z.strictObject({
 });
 export type StudioSuggestInput = z.input<typeof StudioSuggestInputSchema>;
 
-/** Ops are applied only when the author accepts, through `studio.save` with the same `baseRevision`. */
+/** Ask jobs discover metadata in helmd. Clients supply neither context nor operations. */
+export const StudioAskInputSchema = StudioSuggestInputSchema.omit({ metadata: true });
+export type StudioAskInput = z.input<typeof StudioAskInputSchema>;
+
+export const StudioAskTurnSchema = StudioAskInputSchema.extend({
+  id: z.string().min(1),
+  status: z.enum(["queued", "running", "applied", "failed"]),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+  /** Saved draft revision, only present after a successful edit. */
+  revision: z.number().int().nonnegative().optional(),
+  summary: z.string().max(500).optional(),
+  error: z.string().max(500).optional(),
+});
+export type StudioAskTurn = z.infer<typeof StudioAskTurnSchema>;
+
+export const StudioChatInputSchema = z.strictObject({ appId: AppIdSchema, anchor: StudioSuggestAnchorSchema.optional() });
+export type StudioChatInput = z.input<typeof StudioChatInputSchema>;
+
+/** Legacy `studio.suggest` returns a proposal. Background Ask jobs validate and save one automatically. */
 export const StudioProposalSchema = z.object({
   baseRevision: z.number().int().nonnegative(),
   anchor: StudioSuggestAnchorSchema,

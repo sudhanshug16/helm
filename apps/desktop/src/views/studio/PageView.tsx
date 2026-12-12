@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, Check, ChevronLeft, Info, ChevronRight, ChevronDown, ChevronUp, FileText, Link2, ListFilter, Mail, Phone, Search, Table2, TriangleAlert, Type, X,
+  ArrowUpRight, Check, ChevronLeft, Info, ChevronRight, ChevronDown, ChevronUp, Component, FileText, LayoutTemplate, Link2, ListFilter, Mail, Phone, Search, Sparkles,
+  Table2, TriangleAlert, Type, X,
 } from "lucide-react";
 import {
   type AppDoc,
@@ -29,15 +30,19 @@ import {
 } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
 import { componentTitle, effectiveSort, formatValue, initials, rowKey, splitDateTime, textBlocks } from "./model";
+import { AskHint, Bar, Callout, queryProblem, targetName, type ViewMode } from "./PageParts";
 import type { NavEntry, PageRunner, RunnerState } from "./runner";
+import { CustomView, WidgetView } from "./StudioWidgets";
+import { anyInputActive } from "./widget-data";
+
+export { Callout, type ViewMode };
 
 /**
  * Renders one page of an App from its document and a `PageRunner` entry. The same renderer serves
  * Edit (sample data, inert links, edit chrome supplied by the editor), Preview (sample data, links
  * navigate) and Live (published data). Nothing here fetches; every interaction goes through the runner.
+ * Registry widgets and custom compositions render through `StudioWidgets`.
  */
-
-export type ViewMode = "edit" | "preview" | "live";
 
 export type PageViewProps = {
   doc: AppDoc;
@@ -51,8 +56,8 @@ export type PageViewProps = {
   wrap?(componentId: ComponentId, component: StudioComponent, body: ReactNode, index: number): ReactNode;
   /** Edit mode: edit a text component in place. */
   textEditor?(componentId: ComponentId, component: StudioTextComponent): ReactNode | undefined;
-  /** Edit mode: open the Builder on a component. */
-  onConfigure?(componentId: ComponentId, tab: "ask" | "configure"): void;
+  /** Edit mode: open Ask anchored on a component (e.g. to connect an unbound one to data). */
+  onAsk?(componentId: ComponentId): void;
   openSite?(siteId: string): boolean;
   openIntegrations?(): void;
   /** Shown when the page has no components (Edit supplies a drop zone). */
@@ -61,7 +66,7 @@ export type PageViewProps = {
   after?: ReactNode;
 };
 
-const iconFor = { table: Table2, filters: ListFilter, text: Type, detail: FileText, link: Link2 } as const;
+const iconFor = { table: Table2, filters: ListFilter, text: Type, detail: FileText, link: Link2, widget: Component, custom: LayoutTemplate } as const;
 export const componentIcon = (type: StudioComponent["type"]) => iconFor[type];
 
 export function PageView(input: Omit<PageViewProps, "doc">) {
@@ -115,24 +120,16 @@ function ComponentBody(props: PageViewProps & { componentId: ComponentId; compon
       return <DetailView {...props} component={component} />;
     case "table":
       return <TableView {...props} component={component} />;
+    case "widget":
+      return <WidgetView host={props} componentId={props.componentId} component={component} />;
+    case "custom":
+      return <CustomView host={props} componentId={props.componentId} component={component} />;
   }
 }
 
 // ---------------------------------------------------------------------------
 // Small pieces
 // ---------------------------------------------------------------------------
-
-export function Callout({ tone, children, action, onDismiss, live }: {
-  tone: "ok" | "warn" | "bad" | "info"; children: ReactNode; action?: ReactNode; onDismiss?: () => void; live?: boolean;
-}) {
-  const toneClass = { ok: "bg-ok-soft text-ok", warn: "bg-warn-soft text-warn", bad: "bg-bad-soft text-bad", info: "bg-info-soft text-info" }[tone];
-  return <div role={tone === "bad" ? "alert" : live ? "status" : undefined} className={cx("flex items-start gap-2 rounded-lg px-3 py-2 text-sm", toneClass)}>
-    {tone === "ok" ? <Check size={14} className="mt-0.5 shrink-0" /> : tone === "info" ? <Info size={14} className="mt-0.5 shrink-0" /> : <TriangleAlert size={14} className="mt-0.5 shrink-0" />}
-    <div className="min-w-0 flex-1 text-fg">{children}</div>
-    {action}
-    {onDismiss && <button type="button" className="icon-btn -my-1 -mr-1.5 size-6" aria-label="Dismiss" onClick={onDismiss}><X size={13} /></button>}
-  </div>;
-}
 
 export function TextView({ component }: { component: StudioTextComponent }) {
   const blocks = textBlocks(component.text);
@@ -143,17 +140,6 @@ export function TextView({ component }: { component: StudioTextComponent }) {
       : block.kind === "h2" ? <h3 key={i} className="mt-1 text-base font-semibold text-fg">{block.text}</h3>
       : <p key={i} className="max-w-[68ch] text-[13px] leading-5 text-fg-2 text-pretty">{block.text}</p>)}
   </div>;
-}
-
-function targetName(props: Pick<PageViewProps, "doc" | "appNames" | "siteNames">, link: StudioLink): { name: string; outside: boolean } {
-  const { doc } = props;
-  if (link.kind === "page") return { name: doc.pages[link.pageId]?.name ?? "Removed page", outside: false };
-  if (link.kind === "app") {
-    if (link.appId === doc.id) return { name: doc.pages[link.pageId ?? doc.homePageId]?.name ?? "Removed page", outside: false };
-    return { name: props.appNames?.[link.appId] ?? "Another App", outside: true };
-  }
-  if (link.kind === "site") return { name: props.siteNames?.[link.siteId] ?? link.siteId, outside: true };
-  return { name: link.kind === "mailto" ? "Email" : "Phone", outside: true };
 }
 
 function LinkView(props: PageViewProps & { componentId: ComponentId; component: StudioLinkComponent; entry: NavEntry }) {
@@ -184,21 +170,25 @@ function LinkView(props: PageViewProps & { componentId: ComponentId; component: 
 function FiltersView(props: PageViewProps & { componentId: ComponentId; component: StudioFiltersComponent; entry: NavEntry }) {
   const { component, componentId, entry, mode } = props;
   const values = entry.state.inputs?.[componentId] ?? {};
-  const active = Object.values(values).some((v) => v !== "" && v !== null && v !== undefined);
+  const active = Object.values(values).some((v) => v !== "" && v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0));
   if (component.fields.length === 0) {
     return <div className="flex items-center gap-2 rounded-lg border border-dashed border-line-2 px-3 py-2.5 text-sm text-fg-3">
       <ListFilter size={14} /> No filter fields yet.
-      {mode === "edit" && props.onConfigure && <button type="button" className="font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg" onClick={(e) => { e.stopPropagation(); props.onConfigure?.(componentId, "configure"); }}>Choose fields</button>}
+      {mode === "edit" && props.onAsk && <button type="button" className="inline-flex items-center gap-1 font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg" onClick={(e) => { e.stopPropagation(); props.onAsk?.(componentId); }}><Sparkles size={12} aria-hidden />Ask to add fields</button>}
     </div>;
   }
   return <div role="search" aria-label="Filters" className="flex flex-wrap items-center gap-2">
-    {component.fields.map((field) => <FilterInput key={field.key} field={field} value={values[field.key]}
+    {component.fields.map((field) => <FilterInput key={field.key} field={field} value={scalarInput(values[field.key])}
       onChange={(value, debounce) => props.runner.setInput(componentId, field.key, value, { debounce })} />)}
     {active && <button type="button" className="btn btn-ghost h-7 px-2 text-fg-3" onClick={() => props.runner.clearInputs(componentId)}>
       <X size={13} /> Clear
     </button>}
   </div>;
 }
+
+/** Filter fields hold one value; a list (only a multiselect stores one) reads as unset here. */
+const scalarInput = (value: unknown): StudioScalar | undefined =>
+  value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : undefined;
 
 function FilterInput({ field, value, onChange }: { field: StudioFilterInput; value: StudioScalar | undefined; onChange(value: StudioScalar | undefined, debounce: boolean): void }) {
   const [text, setText] = useState(value === undefined || value === null ? "" : String(value));
@@ -289,7 +279,7 @@ function ValueLink(props: { link: StudioLink; value: unknown; format: StudioForm
 
 function DetailView(props: PageViewProps & { componentId: ComponentId; component: StudioDetailComponent; entry: NavEntry }) {
   const { component, entry, mode, componentId } = props;
-  if (!component.query) return <Unbound kind="detail" mode={mode} onConfigure={props.onConfigure && ((tab) => props.onConfigure?.(componentId, tab))} />;
+  if (!component.query) return <Unbound kind="detail" host={props} componentId={componentId} />;
   const result = entry.run?.results[component.query];
   const query = props.doc.queries[component.query];
   const blocked = queryProblem(result, query?.connection, mode, props.openIntegrations);
@@ -333,12 +323,6 @@ function DetailSkeleton() {
 // Table
 // ---------------------------------------------------------------------------
 
-function Bar({ w, h = 8 }: { w: number; h?: number }) {
-  return <span className="relative block overflow-hidden rounded bg-active" style={{ width: w, height: h }}>
-    <span className="absolute inset-0 animate-shimmer bg-[linear-gradient(90deg,transparent,color-mix(in_srgb,var(--c-fg)_6%,transparent),transparent)]" />
-  </span>;
-}
-
 function TableSkeleton({ cols = 5, rows = 5, label }: { cols?: number; rows?: number; label: string }) {
   const widths = [[46, 92, 40, 34, 60], [40, 110, 46, 30, 52], [50, 84, 36, 34, 66], [44, 118, 44, 30, 48], [48, 76, 40, 34, 58]];
   return <div className="overflow-hidden rounded-[10px] shadow-[inset_0_0_0_1px_var(--c-line)]" aria-busy="true" aria-label={label}>
@@ -349,39 +333,10 @@ function TableSkeleton({ cols = 5, rows = 5, label }: { cols?: number; rows?: nu
   </div>;
 }
 
-function Unbound({ kind, mode, onConfigure }: { kind: "table" | "detail"; mode: ViewMode; onConfigure?: (tab: "ask" | "configure") => void }) {
-  const noun = kind === "table" ? "table" : "detail";
+function Unbound({ kind, host, componentId }: { kind: "table" | "detail"; host: Pick<PageViewProps, "mode" | "onAsk">; componentId: ComponentId }) {
   return <div className="flex flex-col gap-2">
     {kind === "table" ? <TableSkeleton label="Table not bound yet" /> : <DetailSkeleton />}
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 px-0.5 text-xs text-fg-3">
-      {kind === "table" ? <Table2 size={13} /> : <FileText size={13} />}
-      {mode === "edit" && onConfigure ? <>
-        <span>Not bound to data yet.</span>
-        <button type="button" className="font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg" onClick={(e) => { e.stopPropagation(); onConfigure("ask"); }}>Describe it</button>
-        <span>or</span>
-        <button type="button" className="font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg" onClick={(e) => { e.stopPropagation(); onConfigure("configure"); }}>configure it manually</button>
-      </> : <span>This {noun} isn’t set up yet.</span>}
-    </div>
-  </div>;
-}
-
-/** Friendly state for a query that did not return rows, or undefined when it did. */
-function queryProblem(result: StudioQueryResult | undefined, connection: string | undefined, mode: ViewMode, openIntegrations?: () => void): ReactNode | undefined {
-  if (!result || result.status === "ok") return undefined;
-  if (result.status === "skipped") {
-    const text = result.reason === "missing_id" ? "Open this page from a row to choose a record." : result.reason === "parent_unavailable" ? "Waiting on data this depends on." : "Nothing to show yet.";
-    return <p className="rounded-lg border border-line px-4 py-6 text-center text-sm text-fg-3">{text}</p>;
-  }
-  if (result.status === "unavailable") {
-    return <div className="flex flex-col items-start gap-2 rounded-lg border border-line px-4 py-4 text-sm" role="status">
-      <p className="font-medium text-fg">{result.reason === "needs_sign_in" ? `Sign in to ${connection ?? "this connection"} to see this.` : "Not available to you."}</p>
-      <p className="text-fg-3">{result.message}</p>
-      {result.reason === "needs_sign_in" && openIntegrations && mode === "live" && <button type="button" className="btn h-7" onClick={openIntegrations}>Open Integrations</button>}
-    </div>;
-  }
-  return <div className="rounded-lg bg-bad-soft px-4 py-3 text-sm" role="alert">
-    <p className="font-medium text-bad">The server couldn’t load this.</p>
-    <p className="mt-0.5 text-fg-2">{result.message}{result.fields?.length ? ` (fields: ${result.fields.join(", ")})` : ""}</p>
+    <AskHint host={host} componentId={componentId} noun={kind}>{kind === "table" ? <Table2 size={13} /> : <FileText size={13} />}</AskHint>
   </div>;
 }
 
@@ -395,7 +350,7 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
     row?.scrollIntoView({ block: "nearest" });
   }, [focusRow, mode]);
 
-  if (!table.query) return <Unbound kind="table" mode={mode} onConfigure={props.onConfigure && ((tab) => props.onConfigure?.(componentId, tab))} />;
+  if (!table.query) return <Unbound kind="table" host={props} componentId={componentId} />;
   const queryId = table.query;
   const query = doc.queries[queryId];
   const result = entry.run?.results[queryId];
@@ -425,7 +380,7 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
   const brokenJoins = [...new Set(columns.filter((c) => c.from).map((c) => c.from as QueryId))]
     .map((id) => ({ id, result: results[id] }))
     .filter(({ result: r }) => r && (r.status === "error" || r.status === "unavailable"));
-  const inputsActive = Object.values(entry.state.inputs ?? {}).some((values) => Object.values(values).some((v) => v !== "" && v !== null && v !== undefined));
+  const inputsActive = anyInputActive(entry.state);
   const rowTarget = rowLink ? targetName(props, rowLink) : undefined;
   const firstText = columns.find((c) => !c.format || c.format === "text") ?? columns[0];
   const labelFor = (row: StudioRow) => {
@@ -468,9 +423,7 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
         <tbody>
           {rows.length === 0 ? <tr><td colSpan={columns.length + (selectable ? 1 : 0) + (rowButtons.length ? 1 : 0) + (rowLink ? 1 : 0)} className="h-24 px-4 text-center text-sm text-fg-2">
             {table.emptyText ?? "No rows to show."}
-            {inputsActive && <> <button type="button" className="font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg" onClick={() => {
-              for (const id of Object.keys(entry.state.inputs ?? {}) as ComponentId[]) runner.clearInputs(id);
-            }}>Clear filters</button></>}
+            {inputsActive && <> <button type="button" className="font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg" onClick={() => runner.resetInputs()}>Clear filters</button></>}
           </td></tr> : rows.map((row, r) => {
             const id = rowIdOf(table, row);
             const key = id === undefined ? `idx:${r}` : rowKey(id);

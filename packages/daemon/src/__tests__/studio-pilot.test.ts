@@ -533,7 +533,6 @@ describe("Studio pilot: Orientations template against a No Scrubs-shaped MCP ser
   beforeAll(async () => {
     ns = await startNoScrubs();
     t = await startDaemon();
-    await asViewer("admin");
   });
   afterAll(async () => {
     await t?.stop();
@@ -555,10 +554,11 @@ describe("Studio pilot: Orientations template against a No Scrubs-shaped MCP ser
     expect(imported.draft.pages[home]).toEqual(template.pages[template.homePageId]);
     expect(imported.draft.pages[ROLL]).toEqual(swapHome(template.pages[ROLL]));
 
-    // Inert: the sample connection is not a registered server, so it cannot go Live.
+    // No registered server yet, so the sample cannot go Live.
     const inert = await t.rpc("studio.publish", { appId, revision: 1 });
     expect(inert).toMatchObject({ ok: false, reason: "blocked" });
 
+    await asViewer("admin");
     const rebound = await t.rpc("studio.save", { appId, baseRevision: 1, ops: rebindOps(imported.draft, CONNECTION) });
     expect(rebound).toMatchObject({ ok: true, draft: { revision: 2 } });
     expect([...connectionsOf(rebound.draft)]).toEqual([CONNECTION]);

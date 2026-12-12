@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Spinner } from "../../components/ui";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
 import { type StudioApi, studioApi, type StudioGetResult } from "./api";
+import { clearAskDrafts } from "./ask";
 import { opsToBuild, retargetTemplate } from "./model";
 import type { StudioStarter } from "./starters";
 import { type EditorInitial, StudioEditor } from "./StudioEditor";
@@ -31,14 +32,15 @@ export interface StudioWorkspaceProps {
  * Apps section.
  */
 export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: StudioWorkspaceProps = {}) {
-  const { callSystem, servers, webApps, loadMcpServers, setViewDetail, openWebApp, openSettings } = useHelmStore(useShallow((s) => ({
-    callSystem: s.callSystem, servers: s.mcpServers, webApps: s.webApps, loadMcpServers: s.loadMcpServers,
+  const { callSystem, pod, servers, webApps, setViewDetail, openWebApp, openSettings } = useHelmStore(useShallow((s) => ({
+    callSystem: s.callSystem, pod: s.origin, servers: s.mcpServers, webApps: s.webApps,
     setViewDetail: s.setViewDetail, openWebApp: s.openWebApp, openSettings: s.openSettings,
   })));
   const api = useMemo(() => apiProp ?? studioApi(callSystem), [apiProp, callSystem]);
   const [apps, setApps] = useState<StudioAppSummary[] | undefined>(initial?.apps);
   const [listError, setListError] = useState<string>();
   const [open, setOpen] = useState<StudioGetResult | undefined>(initial?.open);
+  const [edit, setEdit] = useState(false);
   const [opening, setOpening] = useState<AppId>();
   const [openError, setOpenError] = useState<string>();
   const focusRef = useRef(onFocusModeChange);
@@ -49,7 +51,7 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
     api.list().then(({ items }) => setApps([...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))), (error: unknown) => setListError(errorText(error)));
   }, [api]);
   useEffect(() => { refresh(); }, [refresh]);
-  useEffect(() => { if (!apiProp) void loadMcpServers().catch(() => {}); }, [apiProp, loadMcpServers]);
+
 
   // Focus mode: one App open full-bleed. Always reported false when Studio goes away.
   const focused = !!open;
@@ -65,12 +67,13 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
     return () => { if (useHelmStore.getState().viewDetail?.entityId === openId) setViewDetail(undefined); };
   }, [openId, title, setViewDetail]);
 
-  const openApp = async (appId: AppId) => {
+  const openApp = async (appId: AppId, mode?: "edit") => {
     setOpening(appId);
     setOpenError(undefined);
     try {
       const result = await api.get(appId);
       setTitle(result.draft.name);
+      setEdit(mode === "edit");
       setOpen(result);
     } catch (error) {
       setOpenError(`Couldn’t open that App: ${errorText(error)}`);
@@ -110,14 +113,15 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
 
   const remove = async (appId: AppId) => {
     await api.remove(appId);
+    clearAskDrafts(pod, appId);
     refresh();
   };
 
   if (open) {
-    return <StudioEditor key={open.draft.id} api={api} initial={open} apps={apps ?? []} servers={servers}
+    return <StudioEditor key={open.draft.id} api={api} pod={pod} initial={open} apps={apps ?? []} servers={servers}
       sites={webApps.map((w) => ({ id: w.id, name: w.name }))}
       onBack={() => { setOpen(undefined); refresh(); }}
-      onDeleted={() => { setOpen(undefined); refresh(); }}
+      onDeleted={() => { clearAskDrafts(pod, open.draft.id); setOpen(undefined); refresh(); }}
       onChanged={(summary) => {
         setTitle(summary.name);
         setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
@@ -128,13 +132,13 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
         return true;
       }}
       openIntegrations={() => openSettings("integrations")}
-      {...(initial?.editor ? { editorInitial: { ...initial.editor, ...(initial.now ? { now: initial.now } : {}) } } : {})} />;
+      editorInitial={{ ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}) }} />;
   }
 
   return <div className="relative flex min-h-0 flex-1 flex-col">
     {openError && <p className="mx-auto mt-4 w-full max-w-[880px] px-6 text-sm text-bad" role="alert">{openError}</p>}
     <StudioLibrary apps={apps} {...(listError ? { error: listError } : {})} {...(opening ? { busy: `open:${opening}` } : {})} {...(initial?.now ? { now: initial.now } : {})}
-      onRetry={refresh} onOpen={(id) => void openApp(id)} onCreateBlank={createBlank} onCreateStarter={createStarter} onRename={rename} onDelete={remove} />
+      onRetry={refresh} onOpen={(id, mode) => void openApp(id, mode)} onCreateBlank={createBlank} onCreateStarter={createStarter} onRename={rename} onDelete={remove} />
     {opening && <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center"><span className="flex items-center gap-2 rounded-full border border-line bg-raised px-3 py-1 text-xs text-fg-2 shadow-pop"><Spinner size={12} /> Opening…</span></div>}
   </div>;
 }

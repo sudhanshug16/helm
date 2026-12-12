@@ -333,6 +333,8 @@ export const DaemonMethods = {
   "studio.metadata": system(DaemonSystemMethods["studio.metadata"], (p, d, ctx) => d.studio.metadata(p, ctx.signal)),
   "studio.live.page": system(DaemonSystemMethods["studio.live.page"], (p, d, ctx) => d.studio.livePage(p, ctx.signal)),
   "studio.live.action": system(DaemonSystemMethods["studio.live.action"], (p, d, ctx) => d.studio.liveAction(p, ctx.signal)),
+  "studio.ask": system(DaemonSystemMethods["studio.ask"], (p, d) => ({ turn: d.studio.jobs.ask(p) })),
+  "studio.chat": system(DaemonSystemMethods["studio.chat"], (p, d) => d.studio.jobs.chat(p)),
   "studio.suggest": system(DaemonSystemMethods["studio.suggest"], async (p, d, ctx) => ({
     proposal: await suggestStudioEdit(d, d.studio.draft(p.appId), p, ctx.signal),
   })),

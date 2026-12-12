@@ -32,6 +32,7 @@ export * from "./clips";
 export * from "./hub";
 export * from "./macros";
 export * from "./apps";
+export * from "./apps-catalog";
 export * from "./apps-validate";
 export * from "./apps-ops";
 export * from "./apps-runtime";

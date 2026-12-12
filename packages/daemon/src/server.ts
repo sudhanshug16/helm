@@ -7,6 +7,7 @@ import { MacroCronRunner } from "./macros/cron";
 import { MacroRunner } from "./macros/runner";
 import { MacroStore } from "./macros/store";
 import { StudioService } from "./studio/service";
+import { allowedConnections, suggestStudioEdit } from "./studio/suggest";
 import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
@@ -291,6 +292,10 @@ export class HelmDaemon {
     });
     this.studio = new StudioService({
       dataDir: this.config.dataDir,
+      assistant: {
+        connections: () => allowedConnections(this),
+        suggest: (doc, input, metadata, previous, signal) => suggestStudioEdit(this, doc, { ...input, metadata }, signal, previous),
+      },
       mcp: this.mcpClients,
       clock: () => this.core.clock(),
       logger: this.logger,
@@ -985,6 +990,7 @@ export class HelmDaemon {
     this.learner.stop();
     this.decisionGate.stop();
     this.extHub.shutdown();
+    this.studio.jobs.stop();
     this.mcpClients.close();
     this.mcpOAuth.close();
     await Promise.all([this.cdpBrowser.stop(), this.playwright.close()]);

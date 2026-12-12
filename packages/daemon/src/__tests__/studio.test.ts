@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { StudioOp } from "@helm/protocol";
 import { appConnections, blamedFields, normalizeResourceMeta, parseResourceList, toolMeta } from "../studio/service";
 import { StudioStore } from "../studio/store";
-import { startDaemon, type TestDaemon } from "./helpers";
+import { startDaemon, type TestDaemon, until } from "./helpers";
 
 // ---------------------------------------------------------------------------
 // A fake generic MCP backend (Streamable HTTP, JSON replies) with in-memory
@@ -694,18 +694,18 @@ describe("studio.publish needs fresh discovery", () => {
     expect(clean).toMatchObject({ ok: true, issues: [] });
   });
 
-  test("the Orientations starter: sample data is refused; on a real connection its association filters are checked against fresh metadata", async () => {
+  test("the Orientations starter binds only to a compatible server after checking fresh metadata", async () => {
     const { t, backend } = await setup();
     const templateText = readFileSync(join(import.meta.dir, "../../../../apps/desktop/src/views/studio/templates/orientations.app.json"), "utf8");
     const fixtures = JSON.parse(readFileSync(join(import.meta.dir, "../../../../apps/desktop/src/views/studio/templates/orientations.fixtures.json"), "utf8"));
     const template = JSON.parse(templateText);
 
-    // Still on the synthetic sample connection: refused before any MCP traffic.
+    // A registered server that lacks the required resources is not a match.
     t.daemon.studio.store.create(template);
     const sample = await t.rpc("studio.publish", { appId: template.id, revision: 0 });
     expect(sample).toMatchObject({ ok: false, reason: "blocked" });
-    expect(blockers(sample)).toEqual([expect.objectContaining({ code: "sample_connection", message: "This App still runs on sample data. Choose an MCP server before publishing." })]);
-    expect(backend.methods).toEqual([]);
+    expect(blockers(sample)).toEqual([expect.objectContaining({ code: "sample_connection", message: expect.stringContaining("No compatible MCP server") })]);
+    expect(backend.recordCalls()).toEqual([]);
 
     // Bound to the real connection, with a schema shaped like the fixtures (columns, includes, scopes, enums).
     const bound = JSON.parse(templateText.replaceAll('"connection": "sample-data"', '"connection": "backend"').replaceAll(template.id, "app_orientlive"));
@@ -752,6 +752,47 @@ describe("studio.publish needs fresh discovery", () => {
     expect(blockers(ok)).toEqual([]);
     const described = backend.calls.map((c) => c.args.resource).filter(Boolean).sort();
     expect(described).toEqual(expect.arrayContaining(["regions", "scrubber_applicant_details", "scrubber_orientation_sessions", "scrubbers", "users"]));
+
+    const published = await t.rpc("studio.publish", { appId: template.id, revision: 0 });
+    expect(published).toMatchObject({ ok: true, summary: { publishedRevision: 1, draftRevision: 1 } });
+    expect(appConnections(published.published)).toEqual(["backend"]);
+    expect(appConnections(t.daemon.studio.draft(template.id))).toEqual(["backend"]);
+
+    const appId = "app_orientask";
+    t.daemon.studio.store.create({ ...template, id: appId });
+    await register(t, "other");
+    const ambiguous = await t.rpc("studio.publish", { appId, revision: 0 });
+    expect(ambiguous).toMatchObject({ ok: false, reason: "blocked", message: expect.stringContaining("Several MCP servers") });
+    expect(appConnections(t.daemon.studio.draft(appId))).toEqual(["sample-data"]);
+    const direct = "app_orientdirect";
+    t.daemon.studio.store.create({ ...template, id: direct });
+    await t.rpc("studio.ask", { appId: direct, baseRevision: 0, prompt: "Use backend", anchor: { kind: "app" } });
+    await until(() => t.daemon.studio.jobs.chat({ appId: direct }).items[0]?.status === "applied");
+    expect(appConnections(t.daemon.studio.draft(direct))).toEqual(["backend"]);
+    expect(t.daemon.studio.draft(direct).revision).toBe(1);
+    expect(t.daemon.studio.get(direct).published).toBeNull();
+    expect(t.llm.requests).toHaveLength(0);
+    const anchor = { kind: "page", pageId: template.homePageId };
+    const ask = (prompt: string) => t.rpc("studio.ask", { appId, baseRevision: 0, anchor, prompt });
+    await ask("Connect the data and rename this page Sessions");
+    await until(() => t.daemon.studio.jobs.chat({ appId }).items[0]?.status === "failed");
+    expect(t.llm.requests).toEqual([]);
+    t.llm.setScript([{ text: JSON.stringify({ summary: "Renamed this page.", ops: [{ op: "updatePage", pageId: template.homePageId, name: "Sessions" }] }) }]);
+    await ask("Use other");
+    await until(() => t.daemon.studio.jobs.chat({ appId }).items[1]?.status === "applied");
+    const edited = await t.rpc("studio.get", { appId });
+    expect(appConnections(edited.draft)).toEqual(["other"]);
+    expect(edited.draft.pages[template.homePageId].name).toBe("Sessions");
+    expect(edited.published).toBeNull();
+    // Design-only requests stay offline with two equally compatible servers.
+    const offline = "app_offline";
+    t.daemon.studio.store.create({ ...template, id: offline });
+    const count = backend.methods.length;
+    await t.rpc("studio.ask", { appId: offline, baseRevision: 0, anchor, prompt: "Rename this page Sessions" });
+    await until(() => t.daemon.studio.jobs.chat({ appId: offline }).items[0]?.status === "applied");
+    expect(appConnections(t.daemon.studio.draft(offline))).toEqual(["sample-data"]);
+    expect(backend.methods.length).toBe(count);
+    expect(backend.calls.every((c) => c.tool === "schema_describe")).toBe(true);
     expect(backend.recordCalls()).toEqual([]);
   });
 });

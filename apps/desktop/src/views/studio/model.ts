@@ -3,6 +3,7 @@ import {
   type AppId,
   type ComponentId,
   componentLinks,
+  type DefinitionId,
   type PageId,
   type QueryId,
   analyzeAppLinks,
@@ -13,6 +14,7 @@ import {
   planPageQueries,
   readField,
   resolvePageParams,
+  resolveStudioFilter,
   STUDIO_DEFAULT_PAGE_SIZE,
   STUDIO_LIMITS,
   STUDIO_READ_TOOLS,
@@ -40,6 +42,9 @@ import {
   type StudioScalar,
   type StudioSort,
   type StudioTableComponent,
+  type StudioCatalogType,
+  createStudioComponent,
+  STUDIO_COMPONENT_CATALOG,
   studioQueryFilters,
 } from "@helm/protocol";
 import {
@@ -63,7 +68,15 @@ export const COMPONENT_LABEL: Record<StudioComponentType, string> = {
   text: "Text",
   detail: "Detail",
   link: "Link",
+  widget: "Component",
+  custom: "Custom component",
 };
+
+/** Registry label for any component, e.g. "Bar chart" for a `barChart` widget. */
+export function catalogLabelOf(c: StudioComponent): string {
+  const type: StudioCatalogType = c.type === "widget" ? c.kind : c.type;
+  return STUDIO_COMPONENT_CATALOG.find((entry) => entry.type === type)?.label ?? COMPONENT_LABEL[c.type];
+}
 /** Palette order. */
 export const PALETTE: readonly StudioComponentType[] = ["table", "filters", "text", "detail", "link"];
 
@@ -187,6 +200,10 @@ export function componentTitle(doc: AppDoc, componentId: ComponentId): string {
       const q = c.query ? doc.queries[c.query] : undefined;
       return q ? `${fieldLabel(q.resource)} detail` : "Detail";
     }
+    case "widget":
+      return c.label;
+    case "custom":
+      return doc.definitions?.[c.definitionId]?.name ?? "Custom component";
   }
 }
 
@@ -282,7 +299,7 @@ export function samplePageRun(
   const page = doc.pages[pageId];
   const run: PageRun = { revision: doc.revision, now: opts.now, params: {}, results: {}, actions: {}, calls: 0 };
   if (!page) return { ...run, pageError: "This page was removed." };
-  const sample = studioSampleParams(doc, pageId, opts.now);
+  const sample = studioSampleParams(doc, pageId, opts.now, opts.metadata);
   const given = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([name]) => page.params?.[name]));
   const merged = { ...sample, ...given };
   const resolved = resolvePageParams(doc, pageId, merged);
@@ -295,7 +312,7 @@ export function samplePageRun(
     for (const queryId of stage) {
       const q = doc.queries[queryId] as StudioQuery;
       try {
-        run.results[queryId] = sampleQueryResult(doc, queryId, q, run, state);
+        run.results[queryId] = sampleQueryResult(doc, queryId, q, run, state, opts.metadata);
       } catch (error) {
         run.results[queryId] = { status: "error", message: error instanceof Error ? error.message : String(error) };
       }
@@ -309,20 +326,25 @@ export function samplePageRun(
   return run;
 }
 
-function sampleQueryResult(doc: AppDoc, queryId: QueryId, q: StudioQuery, run: PageRun, state: StudioPageState): StudioQueryResult {
+function sampleQueryResult(
+  doc: AppDoc,
+  queryId: QueryId,
+  q: StudioQuery,
+  run: PageRun,
+  state: StudioPageState,
+  metadata?: readonly StudioConnectionMetadata[],
+): StudioQueryResult {
   if (q.kind === "get") {
     const id = "const" in q.id ? q.id.const : run.params[q.id.param];
     if (isEmpty(id)) return { status: "skipped", reason: "missing_id" };
-    return { status: "ok", rows: studioSampleRows(doc, queryId, run.params, run.now) };
+    return { status: "ok", rows: studioSampleRows(doc, queryId, run.params, run.now, metadata) };
   }
   if (q.kind === "list") {
-    let rows = studioSampleRows(doc, queryId, run.params, run.now);
+    let rows = studioSampleRows(doc, queryId, run.params, run.now, metadata);
     for (const filter of studioQueryFilters(q)) {
       if (!("input" in filter.value)) continue;
-      let value: unknown = state.inputs?.[filter.value.input]?.[filter.value.key];
-      if (isEmpty(value)) continue;
-      if (filter.op === "in" && !Array.isArray(value)) value = [value];
-      rows = rows.filter((row) => filterHolds(filter.op, readField(row, filter.field), value));
+      const resolved = resolveStudioFilter(doc, filter, run.params, state);
+      if (resolved) rows = rows.filter((row) => filterHolds(resolved.op, readField(row, resolved.field), resolved.value));
     }
     const sort = effectiveSort(doc, queryId, state);
     if (sort) rows = [...rows].sort((a, b) => compare(readField(a, sort.field), readField(b, sort.field)) * (sort.dir === "desc" ? -1 : 1));
@@ -335,7 +357,7 @@ function sampleQueryResult(doc: AppDoc, queryId: QueryId, q: StudioQuery, run: P
   if (parent?.status !== "ok") return { status: "skipped", reason: "parent_unavailable" };
   const keys = new Set(parent.rows.map((row) => readField(row, q.via.parentField)).filter((v) => typeof v === "string" || typeof v === "number").map(String));
   if (keys.size === 0) return { status: "skipped", reason: "no_parent_rows" };
-  const rows = studioSampleRows(doc, queryId, run.params, run.now).filter((row) => keys.has(String(readField(row, q.via.field))));
+  const rows = studioSampleRows(doc, queryId, run.params, run.now, metadata).filter((row) => keys.has(String(readField(row, q.via.field))));
   return { status: "ok", rows };
 }
 
@@ -447,10 +469,20 @@ export function requiredParams(doc: AppDoc, pageId: PageId): string[] {
   return Object.entries(doc.pages[pageId]?.params ?? {}).filter(([, p]) => p.required !== false).map(([name]) => name);
 }
 
-/** A fresh component for the palette. Tables and details start unbound (a skeleton until configured). */
-export function newComponentFor(type: StudioComponentType, doc: AppDoc, pageId: PageId): StudioComponent {
+/**
+ * A fresh component for the palette. Tables and details start unbound (a skeleton until configured).
+ * Registry types (`barChart`, `map`, …) take the catalog defaults; a bare `widget` starts as a heading and
+ * `custom` reuses the App's first definition.
+ */
+export function newComponentFor(type: StudioComponentType | StudioCatalogType, doc: AppDoc, pageId: PageId): StudioComponent {
   const page = doc.pages[pageId];
   switch (type) {
+    case "widget":
+      return createStudioComponent("heading", pageId);
+    case "custom": {
+      const definitionId = Object.keys(doc.definitions ?? {})[0] as DefinitionId | undefined;
+      return createStudioComponent("custom", pageId, definitionId);
+    }
     case "table":
       return { type: "table", columns: [] };
     case "detail":
@@ -463,6 +495,8 @@ export function newComponentFor(type: StudioComponentType, doc: AppDoc, pageId: 
       const target = (Object.keys(doc.pages) as PageId[]).find((id) => id !== pageId && !requiredParams(doc, id).length) ?? doc.homePageId;
       return { type: "link", label: `Open ${doc.pages[target]?.name ?? "Home"}`.slice(0, 80), link: { kind: "page", pageId: target } };
     }
+    default:
+      return createStudioComponent(type, pageId);
   }
 }
 

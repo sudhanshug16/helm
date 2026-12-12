@@ -2,8 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ChevronRight, Ellipsis, LayoutTemplate, Pencil, Plus, Radio, RefreshCw, Trash2 } from "lucide-react";
 import type { AppId, StudioAppSummary } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
-import { relative } from "./Configure";
-import { MenuButton, MenuItem } from "./dialogs";
+import { MenuButton, MenuItem, PUBLISH_DESCRIPTION, relative } from "./dialogs";
 import { STUDIO_STARTERS, type StudioStarter } from "./starters";
 
 /**
@@ -17,7 +16,7 @@ export type LibraryProps = {
   busy?: string;
   now?: number;
   onRetry(): void;
-  onOpen(appId: AppId): void;
+  onOpen(appId: AppId, mode?: "edit"): void;
   onCreateBlank(name: string): Promise<void>;
   onCreateStarter(starter: StudioStarter): Promise<void>;
   onRename(appId: AppId, name: string): Promise<void>;
@@ -49,12 +48,12 @@ export function StudioLibrary(props: LibraryProps) {
     <div className="mx-auto flex w-full max-w-[880px] flex-col gap-6 px-6 pt-6 pb-10 @max-[560px]/lib:px-4">
       <div className="flex flex-col gap-1">
         <h2 className="text-[17px] leading-6 font-semibold tracking-[-0.015em] text-fg">Your Apps</h2>
-        <p className="max-w-[560px] text-sm text-fg-3">Small tools on your MCP servers. Build on sample data, publish when ready. Live runs with each viewer’s own access.</p>
+        <p className="max-w-[560px] text-sm text-fg-3">Build and preview with sample data. {PUBLISH_DESCRIPTION} Published Apps open in Live with your own access.</p>
       </div>
 
       <div className="grid grid-cols-2 gap-2.5 @max-[560px]/lib:grid-cols-1" role="group" aria-label="Start a new App">
         {naming === undefined
-          ? <StartCard icon={<Plus size={16} />} title="Blank App" detail="One empty Home page. Drop in tables, filters and text." disabled={!!busy}
+          ? <StartCard icon={<Plus size={16} />} title="Blank App" detail="Start with an empty page. Ask for a layout or insert components." disabled={!!busy}
             busy={busy === "blank"} onClick={() => setNaming("")} />
           : <form className="flex flex-col gap-2 rounded-xl border border-line-2 bg-surface p-3.5 shadow-card" onSubmit={(e) => {
             e.preventDefault();
@@ -107,7 +106,7 @@ export function StudioLibrary(props: LibraryProps) {
                   <button type="submit" className="btn btn-primary h-7">Save</button>
                   <button type="button" className="btn h-7" onClick={() => setRenaming(undefined)}>Cancel</button>
                 </form> : <button type="button" className="flex min-w-0 flex-1 flex-col items-start text-left after:absolute after:inset-0 after:content-['']"
-                  onClick={() => props.onOpen(app.id)} aria-label={`Open ${app.name}`}>
+                  disabled={!!busy} onClick={() => props.onOpen(app.id)} aria-label={`Open ${app.name}`}>
                   <span className="flex max-w-full items-center gap-2">
                     <span className="truncate text-[13.5px] font-medium text-fg">{app.name}</span>
                     <span className={cx("pill", status.tone === "ok" ? "pill-ok" : status.tone === "warn" ? "pill-warn" : "")}>
@@ -120,6 +119,8 @@ export function StudioLibrary(props: LibraryProps) {
                 </button>}
                 {busy === `rename:${app.id}` && <Spinner size={13} />}
                 <div className="relative z-10 flex items-center gap-1">
+                  {app.publishedRevision !== null && <button type="button" className="btn btn-ghost h-7 px-2 text-xs" disabled={!!busy}
+                    aria-label={`Edit ${app.name}`} onClick={() => props.onOpen(app.id, "edit")}><Pencil size={12} />Edit</button>}
                   <MenuButton label={`${app.name} actions`} align="right" width={200} buttonClassName="icon-btn opacity-60 group-hover:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100" button={<Ellipsis size={15} />}>
                     {(close) => <>
                       <MenuItem icon={<Pencil size={14} />} title="Rename" onClick={() => { close(); setRenaming({ id: app.id, name: app.name }); }} />

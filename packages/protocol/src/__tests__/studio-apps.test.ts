@@ -557,7 +557,7 @@ describe("studio.* RPC contracts", () => {
   test("methods exist with descriptions", () => {
     const names = Object.keys(DaemonSystemMethods).filter((m) => m.startsWith("studio."));
     expect(names.sort()).toEqual(
-      ["studio.create", "studio.delete", "studio.get", "studio.history", "studio.list", "studio.live.action", "studio.live.page", "studio.metadata", "studio.publish", "studio.restore", "studio.save", "studio.suggest"].sort(),
+      ["studio.ask", "studio.chat", "studio.create", "studio.delete", "studio.get", "studio.history", "studio.list", "studio.live.action", "studio.live.page", "studio.metadata", "studio.publish", "studio.restore", "studio.save", "studio.suggest"].sort(),
     );
   });
 

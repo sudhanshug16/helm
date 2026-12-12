@@ -10,21 +10,31 @@ import {
   type StudioBatchAction,
   type StudioColumn,
   type StudioConnectionMetadata,
+  type StudioCustomComponent,
+  type StudioDefinition,
   type StudioLink,
   type StudioLinkValue,
+  type StudioMapPin,
+  type StudioMapWidget,
+  type StudioOption,
   type StudioQuery,
+  type StudioQueryFilter,
   type StudioQueryValue,
+  type StudioRecordWidget,
   type StudioRowCondition,
   type StudioScalar,
   type StudioTableComponent,
   type StudioTimeWindow,
+  type StudioWidgetComponent,
+  StudioInputValueSchema,
   StudioNameSchema,
-  StudioScalarSchema,
   StudioSortSchema,
   STUDIO_LIMITS,
   STUDIO_READ_TOOLS,
+  isStudioRecordWidget,
   studioQueryFilters,
 } from "./apps";
+import { studioFieldBindings } from "./apps-catalog";
 import { componentLinks, planPageQueries, STUDIO_CONFIRM_TOKEN_REGEX } from "./apps-validate";
 
 /**
@@ -42,7 +52,7 @@ export type StudioParamValues = Record<string, string | number>;
 
 /** Component state that queries read: filter inputs, one-based page and sort per list query. */
 export const StudioPageStateSchema = z.object({
-  inputs: z.record(ComponentIdSchema, z.record(StudioNameSchema, StudioScalarSchema)).optional(),
+  inputs: z.record(ComponentIdSchema, z.record(StudioNameSchema, StudioInputValueSchema)).optional(),
   pages: z.record(QueryIdSchema, z.number().int().min(1).max(100_000)).optional(),
   sorts: z.record(QueryIdSchema, StudioSortSchema).optional(),
 });
@@ -114,17 +124,100 @@ function resolveQueryValue(value: StudioQueryValue, params: StudioParamValues, s
   return state.inputs?.[value.input]?.[value.key];
 }
 
+/** A date range includes its last day. Compare against the next date so timestamps on that day also match. */
+function nextCalendarDate(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value === "9999-12-31") return undefined;
+  const date = new Date(value);
+  // Date-only ISO strings parse in UTC. Round-trip to reject normalized dates such as February 30.
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() === 0 || date.toISOString().slice(0, 10) !== value) return undefined;
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+/** Resolve a filter once for both sample rows and Live tool arguments. */
+export function resolveStudioFilter(doc: AppDoc, filter: StudioQueryFilter, params: StudioParamValues, state: StudioPageState) {
+  const { field, op, value: source } = filter;
+  const value = resolveQueryValue(source, params, state);
+  if ("input" in source) {
+    const control = doc.components[source.input];
+    if (Array.isArray(value) && (control?.type !== "widget" || control.kind !== "multiselect" || op !== "in")) {
+      throw new Error("Only a multiselect with an in filter accepts a list of input values.");
+    }
+    if (control?.type === "widget" && control.kind === "dateRange" && source.key === "end" && op === "lte") {
+      const next = nextCalendarDate(value);
+      if (next) return { field, op: "lt" as const, value: next };
+    }
+  }
+  if (!("const" in source) && isEmptyValue(value)) return undefined;
+  return { field, op, value: op === "in" && !Array.isArray(value) ? [value] : value };
+}
+
 /** Read `path` from a row: an exact key first (aggregate group keys, metric keys), then nested segments. */
 export function readField(row: unknown, path: string): unknown {
   if (row === null || typeof row !== "object") return undefined;
   const record = row as Record<string, unknown>;
-  if (path in record) return record[path];
+  if (Object.hasOwn(record, path)) return record[path];
   let current: unknown = record;
   for (const segment of path.split(".")) {
-    if (current === null || typeof current !== "object") return undefined;
+    if (current === null || typeof current !== "object" || !Object.hasOwn(current, segment)) return undefined;
     current = (current as Record<string, unknown>)[segment];
   }
   return current;
+}
+
+/** Display bindings never change the type of a user-defined property. */
+export function resolveStudioProps(definition: StudioDefinition, instance: StudioCustomComponent, row?: StudioRow): Record<string, StudioScalar> {
+  return Object.fromEntries(Object.entries(definition.props).map(([name, prop]) => {
+    const field = instance.fields?.[name];
+    const bound = typeof field === "string" ? readField(row, field) : undefined;
+    const override = instance.props?.[name];
+    const valid = (value: unknown): value is StudioScalar => typeof value === typeof prop.default &&
+      (typeof value !== "number" || Number.isFinite(value));
+    return [name, valid(bound) ? bound : valid(override) ? override : prop.default];
+  }));
+}
+
+const displayLabel = (value: unknown) => typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+  ? String(value).trim().slice(0, 80) : "";
+
+/** Choice values retain their numeric/string identity through the query filter. */
+export function studioWidgetOptions(c: StudioWidgetComponent, rows: readonly StudioRow[]): StudioOption[] {
+  if (c.kind !== "select" && c.kind !== "multiselect" && c.kind !== "segmented" && c.kind !== "radio") return [];
+  if (!c.query) return c.options ?? [];
+  if (!c.labelField || !c.valueField) return [];
+  const options = new Map<string | number, StudioOption>();
+  for (const row of rows) {
+    const value = readField(row, c.valueField);
+    if (!(typeof value === "string" && value.length > 0 && value.length <= 200 || typeof value === "number" && Number.isFinite(value))) continue;
+    if (!options.has(value)) options.set(value, { label: displayLabel(readField(row, c.labelField)) || String(value).slice(0, 80), value });
+    if (options.size >= STUDIO_LIMITS.maxConstList) break;
+  }
+  return [...options.values()];
+}
+
+const coordinate = (value: unknown) => typeof value === "number" ? value
+  : typeof value === "string" && value.trim() ? Number(value) : NaN;
+
+/** Pin order is also route order. Retain the row for same-page links and drill-down. */
+export function studioMapPins(c: StudioMapWidget, rows: readonly StudioRow[]): (StudioMapPin & { row?: StudioRow })[] {
+  const valid = (lat: number, lng: number) => Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+  const pins: (StudioMapPin & { row?: StudioRow })[] = (c.pins ?? []).filter((p) => valid(p.lat, p.lng)).slice(0, STUDIO_LIMITS.maxPins);
+  if (c.latField && c.lngField) {
+    for (const row of rows.slice(0, STUDIO_LIMITS.maxPageSize)) {
+      if (pins.length === STUDIO_LIMITS.maxPins) break;
+      const lat = coordinate(readField(row, c.latField));
+      const lng = coordinate(readField(row, c.lngField));
+      if (!valid(lat, lng)) continue;
+      const category = c.categoryField && displayLabel(readField(row, c.categoryField));
+      const label = c.labelField && displayLabel(readField(row, c.labelField));
+      pins.push({ lat, lng, label: label || `Stop ${pins.length + 1}`, ...(category ? { category } : {}), row });
+    }
+  }
+  const styles = new Map(c.styles?.map((style) => [style.category, style]));
+  return pins.map((pin) => {
+    const style = pin.category ? styles.get(pin.category) : undefined;
+    return style ? { ...pin, color: pin.color ?? style.color, icon: pin.icon ?? style.icon } : pin;
+  });
 }
 
 /** Distinct non-empty string/number values of `path` across rows, in first-seen order. */
@@ -167,10 +260,8 @@ export function buildQueryCall(
   const call = (args: Record<string, unknown>): StudioQueryCallPlan => ({ kind: "call", call: { connection: q.connection, tool, args } });
 
   const filterArgs = studioQueryFilters(q).flatMap((filter) => {
-    let value = resolveQueryValue(filter.value, ctx.params, state);
-    if (!("const" in filter.value) && isEmptyValue(value)) return [];
-    if (filter.op === "in" && !Array.isArray(value)) value = [value];
-    return [{ field: filter.field, op: filter.op, value }];
+    const resolved = resolveStudioFilter(doc, filter, ctx.params, state);
+    return resolved ? [resolved] : [];
   });
   const common = (extra: { field: string; op: "in"; value: unknown }[] = []) => {
     const filters = [...filterArgs, ...extra];
@@ -500,7 +591,10 @@ export function sampleQueryResults(
     const paths = new Set<string>(reads.byQuery.get(queryId) ?? []);
     if ((q.kind === "list" || q.kind === "lookup") && q.fields) for (const f of q.fields) paths.add(f);
     paths.add("id");
-    for (const path of paths) setPath(row, path, value(q, path, i));
+    for (const path of paths) {
+      const sample = reads.samples.get(`${queryId}:${path}`);
+      setPath(row, path, sample ? sample(i, now) : value(q, path, i));
+    }
     for (const [path, v] of Object.entries(fixed)) setPath(row, path, v);
     return row;
   };
@@ -545,6 +639,7 @@ export function sampleQueryResults(
 function pathsReadOnPage(doc: AppDoc, pageId: PageId) {
   const byQuery = new Map<QueryId, Set<string>>();
   const conditionValues = new Map<string, unknown>();
+  const samples = new Map<string, (i: number, now: number) => unknown>();
   const read = (queryId: QueryId | undefined, path: string | undefined) => {
     if (!queryId || !path) return;
     let set = byQuery.get(queryId);
@@ -555,7 +650,26 @@ function pathsReadOnPage(doc: AppDoc, pageId: PageId) {
   for (const componentId of doc.pages[pageId]?.components ?? []) {
     const c = doc.components[componentId];
     if (!c) continue;
-    const rowSource = c.type === "table" || c.type === "detail" ? c.query : undefined;
+    const rowSource = "query" in c ? c.query : undefined;
+    for (const [binding, path] of studioFieldBindings(c)) {
+      read(rowSource, path);
+      const key = `${rowSource}:${path}`;
+      if (c.type === "widget" && c.kind === "map") {
+        if (binding === "latField") samples.set(key, (i) => (c.center?.lat ?? 37.77) + Math.sin(i) * 0.012);
+        if (binding === "lngField") samples.set(key, (i) => (c.center?.lng ?? -122.42) + Math.cos(i) * 0.018);
+        const styles = c.styles;
+        if (binding === "categoryField" && styles?.length) samples.set(key, (i) => styles[i % styles.length]?.category);
+      } else if (c.type === "widget" && isStudioRecordWidget(c)) {
+        const sample = recordViewSample(c.kind, binding);
+        if (sample) samples.set(key, sample);
+      } else if (c.type === "widget" && binding === "valueField" && (c.kind.endsWith("Chart") || c.kind === "progress" || c.kind === "stat")) {
+        samples.set(key, (i) => 10 + (i * 37) % 90);
+      } else if (c.type === "custom") {
+        const prop = doc.definitions?.[c.definitionId]?.props[binding.slice("fields.".length)];
+        if (prop?.type === "number") samples.set(key, (i) => 10 + (i * 37) % 90);
+        if (prop?.type === "boolean") samples.set(key, (i) => i % 2 === 0);
+      }
+    }
     for (const site of componentLinks(c)) {
       for (const value of Object.values(site.link.kind === "page" || site.link.kind === "app" ? (site.link.params ?? {}) : {})) {
         if ("row" in value) read(site.rowSource ?? undefined, value.row);
@@ -577,7 +691,20 @@ function pathsReadOnPage(doc: AppDoc, pageId: PageId) {
       if (c.batchAction?.record && c.batchAction.window) read(c.batchAction.record, c.batchAction.window.field);
     }
   }
-  return { byQuery, conditionValues };
+  return { byQuery, conditionValues, samples };
+}
+
+/** Preview values that make a bound record view read naturally (dates spread around now, JSON objects, code text). */
+function recordViewSample(kind: StudioRecordWidget["kind"], binding: string): ((i: number, now: number) => unknown) | undefined {
+  if (binding === "valueField") {
+    if (kind === "calendar") return (i, now) => new Date(now + ((i * 5) % 23 - 8) * 86_400_000).toISOString();
+    if (kind === "timeline") return (i, now) => new Date(now - i * 3 * 3_600_000).toISOString();
+    if (kind === "tagList") return (i) => 3 + (i * 7) % 20;
+    if (kind === "jsonExplorer") return (i) => ({ status: i % 2 ? "active" : "paused", attempts: i + 1, tags: ["sample", `item-${i + 1}`], owner: { name: `Sample owner ${i + 1}` } });
+    if (kind === "codeViewer") return (i) => `-- sample ${i + 1}\nselect id, name\nfrom records\nwhere status = 'active'\nlimit ${10 * (i + 1)};`;
+  }
+  if (binding === "categoryField" && kind === "codeViewer") return () => "SQL";
+  return undefined;
 }
 
 function setPath(row: StudioRow, path: string, value: unknown): void {
@@ -586,7 +713,7 @@ function setPath(row: StudioRow, path: string, value: unknown): void {
   segments.forEach((segment, i) => {
     if (i === segments.length - 1) current[segment] = value;
     else {
-      const next = current[segment];
+      const next = Object.hasOwn(current, segment) ? current[segment] : undefined;
       current = next !== null && typeof next === "object" ? (next as Record<string, unknown>) : (current[segment] = {});
     }
   });

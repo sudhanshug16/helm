@@ -36,6 +36,11 @@ export const STUDIO_LIMITS = {
   maxFilterInputs: 10,
   maxConditions: 5,
   maxConstList: 100,
+  maxDefinitions: 50,
+  maxDefinitionProps: 20,
+  maxDefinitionParts: 24,
+  maxPins: 100,
+  maxPinStyles: 20,
 } as const;
 
 /** The only read tools a page may call, by query kind. */
@@ -62,7 +67,7 @@ export const STUDIO_RESERVED_TOOLS: readonly string[] = [
 // Ids
 // ---------------------------------------------------------------------------
 
-export const STUDIO_ID_PREFIXES = { app: "app", page: "pg", component: "cmp", query: "qry" } as const;
+export const STUDIO_ID_PREFIXES = { app: "app", page: "pg", component: "cmp", query: "qry", definition: "def" } as const;
 export type StudioIdKind = keyof typeof STUDIO_ID_PREFIXES;
 
 const idTail = z.string().regex(/^[A-Za-z0-9]{4,40}$/);
@@ -76,6 +81,8 @@ export const ComponentIdSchema = studioId("cmp");
 export type ComponentId = z.infer<typeof ComponentIdSchema>;
 export const QueryIdSchema = studioId("qry");
 export type QueryId = z.infer<typeof QueryIdSchema>;
+export const DefinitionIdSchema = studioId("def");
+export type DefinitionId = z.infer<typeof DefinitionIdSchema>;
 
 /** New random Studio id, e.g. `newStudioId("page")` → `pg_01J…`. */
 export function newStudioId<K extends StudioIdKind>(kind: K, now?: number): `${(typeof STUDIO_ID_PREFIXES)[K]}_${string}` {
@@ -107,7 +114,7 @@ const ScalarOrList = z.union([StudioScalarSchema, z.array(StudioScalarSchema).ma
 const ConstValue = z.strictObject({ const: ScalarOrList });
 /** A declared param of the current page. */
 const ParamValue = z.strictObject({ param: StudioNameSchema });
-/** The current value of a filter input (`filters` component on the same page). */
+/** A filter field or standalone control on the same page. */
 const InputValue = z.strictObject({ input: ComponentIdSchema, key: StudioNameSchema });
 /** A field of the row (table) or record (detail) the link sits on. */
 const RowValue = z.strictObject({ row: StudioFieldPathSchema });
@@ -352,12 +359,162 @@ export const StudioTableComponentSchema = z.strictObject({
   emptyText: z.string().max(200).optional(),
 });
 
+// Standalone controls publish named values to the existing filter mechanism.
+// Nothing here is a tool call or expression. Displays read an existing query.
+const choiceValue = z.union([z.string().min(1).max(200), z.number().finite()]);
+export const StudioInputValueSchema = z.union([StudioScalarSchema, z.array(choiceValue).max(STUDIO_LIMITS.maxConstList)]);
+export type StudioInputValue = z.infer<typeof StudioInputValueSchema>;
+export const StudioOptionSchema = z.strictObject({ label, value: choiceValue });
+export type StudioOption = z.infer<typeof StudioOptionSchema>;
+export const StudioToneSchema = z.enum(["neutral", "accent", "success", "warning", "danger"]);
+export type StudioTone = z.infer<typeof StudioToneSchema>;
+const widget = { type: z.literal("widget"), label };
+const query = QueryIdSchema.optional();
+const valueField = StudioFieldPathSchema.optional();
+const labelField = StudioFieldPathSchema.optional();
+const categoryField = StudioFieldPathSchema.optional();
+const tone = StudioToneSchema.optional();
+const link = StudioLinkSchema.optional();
+
+export const StudioPinIconSchema = z.enum(["pin", "dot", "star", "home", "flag", "truck", "store", "person"]);
+export type StudioPinIcon = z.infer<typeof StudioPinIconSchema>;
+const coordinates = { lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) };
+const color = z.string().regex(/^#[\da-f]{6}$/i, "use a six-digit hex color");
+const icon = StudioPinIconSchema.optional();
+export const StudioMapPinSchema = z.strictObject({ ...coordinates, label, category: label.optional(), color: color.optional(), icon });
+export type StudioMapPin = z.infer<typeof StudioMapPinSchema>;
+export const StudioMapStyleSchema = z.strictObject({ category: label, color, icon });
+export type StudioMapStyle = z.infer<typeof StudioMapStyleSchema>;
+export const StudioMapWidgetSchema = z.strictObject({
+  ...widget, kind: z.literal("map"), query, labelField, categoryField, link,
+  latField: StudioFieldPathSchema.optional(),
+  lngField: StudioFieldPathSchema.optional(),
+  pins: z.array(StudioMapPinSchema).max(STUDIO_LIMITS.maxPins).optional(),
+  styles: z.array(StudioMapStyleSchema).max(STUDIO_LIMITS.maxPinStyles).optional(),
+  center: z.strictObject(coordinates).optional(),
+  zoom: z.number().int().min(0).max(22).optional(),
+  height: z.number().int().min(120).max(1000).optional(),
+  /** Ordered manual pins followed by query rows, in their visible order. */
+  route: z.enum(["none", "line", "directions"]).optional(),
+  travelMode: z.enum(["driving", "walking", "bicycling", "transit"]).optional(),
+});
+export type StudioMapWidget = z.infer<typeof StudioMapWidgetSchema>;
+
+/** Apply the same URL policy to both literal image sources and bound values. */
+export function studioImageSource(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 2048 || !/^https:\/\/[^\s/]+/i.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (!url.username && !url.password && url.protocol === "https:") return url.href;
+  } catch { /* An invalid binding produces an empty image. */ }
+  return undefined;
+}
+
+/**
+ * Read-only record views over one list (or get) query's rows. Field meanings per kind:
+ * - `calendar`: labelField = event title, valueField = event date (ISO date/datetime or epoch ms), categoryField = event type.
+ * - `timeline`: labelField = entry title, valueField = timestamp (newest first), categoryField = type or actor.
+ * - `recordTabs`: one tab per row; labelField = tab label, valueField = headline field, categoryField = badge.
+ * - `accordion`: one section per row; labelField = header, valueField = summary value, categoryField = badge.
+ * - `tagList`: one tag per distinct label; labelField = tag text, valueField = optional count, categoryField = tag group.
+ * - `jsonExplorer`: valueField = the one JSON field shown as a tree; labelField = record picker label.
+ * - `codeViewer`: valueField = the one text field shown verbatim; labelField = record picker label, categoryField = language label.
+ * Every view is plain data: no code runs, no URL loads. Optional `link` follows per row.
+ */
+export const STUDIO_RECORD_WIDGET_KINDS = ["calendar", "timeline", "recordTabs", "accordion", "tagList", "jsonExplorer", "codeViewer"] as const;
+export type StudioRecordWidgetKind = (typeof STUDIO_RECORD_WIDGET_KINDS)[number];
+export const StudioRecordWidgetSchema = z.strictObject({
+  ...widget, kind: z.enum(STUDIO_RECORD_WIDGET_KINDS), query, labelField, valueField, categoryField, link,
+});
+export type StudioRecordWidget = z.infer<typeof StudioRecordWidgetSchema>;
+/** Bindings each record view needs before publish. */
+export const STUDIO_RECORD_WIDGET_REQUIRED: Record<StudioRecordWidgetKind, readonly ("labelField" | "valueField")[]> = {
+  calendar: ["labelField", "valueField"],
+  timeline: ["labelField", "valueField"],
+  recordTabs: ["labelField"],
+  accordion: ["labelField"],
+  tagList: ["labelField"],
+  jsonExplorer: ["valueField"],
+  codeViewer: ["valueField"],
+};
+
+export const StudioWidgetComponentSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ ...widget, kind: z.enum(["switch", "checkbox"]) }),
+  z.strictObject({
+    ...widget, kind: z.enum(["textInput", "search", "textarea", "date", "time", "dateTime", "dateRange", "email", "color"]),
+    placeholder: z.string().max(200).optional(),
+  }),
+  z.strictObject({
+    ...widget, kind: z.enum(["number", "slider", "rating"]),
+    min: z.number().finite().optional(), max: z.number().finite().optional(), step: z.number().positive().optional(),
+  }),
+  z.strictObject({
+    ...widget, kind: z.enum(["select", "multiselect", "radio", "segmented"]), query, labelField, valueField,
+    options: z.array(StudioOptionSchema).max(STUDIO_LIMITS.maxConstList).optional(),
+  }),
+  z.strictObject({
+    ...widget, kind: z.enum(["heading", "markdown", "badge", "alert"]), query, valueField, tone,
+    text: z.string().max(4000),
+  }),
+  z.strictObject({
+    ...widget, kind: z.literal("image"), query, valueField,
+    src: z.string().max(2048).refine((s) => !!studioImageSource(s), "use an HTTPS image URL without credentials").optional(),
+    height: z.number().int().min(16).max(1000).optional(),
+  }),
+  z.strictObject({ ...widget, kind: z.enum(["divider", "spacer"]), height: z.number().int().min(1).max(500).optional() }),
+  z.strictObject({ ...widget, kind: z.literal("button"), action: z.enum(["link", "refresh", "reset"]), link, tone }),
+  z.strictObject({
+    ...widget, kind: z.enum(["progress", "stat"]), query, valueField, tone,
+    value: z.number().finite().optional(), max: z.number().positive().optional(), unit: z.string().max(20).optional(),
+  }),
+  z.strictObject({ ...widget, kind: z.enum(["list", "cards", "kanban"]), query, labelField, valueField, categoryField, link }),
+  z.strictObject({ ...widget, kind: z.enum(["barChart", "lineChart", "areaChart", "pieChart", "donutChart"]), query, labelField, valueField, tone }),
+  StudioMapWidgetSchema,
+  StudioRecordWidgetSchema,
+]);
+export type StudioWidgetComponent = z.infer<typeof StudioWidgetComponentSchema>;
+export type StudioWidgetKind = StudioWidgetComponent["kind"];
+
+const recordKinds: ReadonlySet<string> = new Set(STUDIO_RECORD_WIDGET_KINDS);
+/** Canonical guard for the record views (calendar, timeline, tabs, accordion, tags, JSON, code). */
+export function isStudioRecordWidget(component: StudioWidgetComponent): component is StudioRecordWidget {
+  return recordKinds.has(component.kind);
+}
+
+// App-local definitions are finite layouts of display parts. Each instance can
+// override typed defaults or map a property to a field of its own page's query.
+export const StudioDefinitionPropSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("text"), default: z.string().max(500) }),
+  z.strictObject({ type: z.literal("number"), default: z.number().finite() }),
+  z.strictObject({ type: z.literal("boolean"), default: z.boolean() }),
+]);
+export type StudioDefinitionProp = z.infer<typeof StudioDefinitionPropSchema>;
+export const StudioDefinitionPartSchema = z.strictObject({
+  kind: z.enum(["heading", "text", "badge", "stat", "progress", "alert", "divider", "spacer"]),
+  prop: StudioNameSchema.optional(), label: label.optional(), tone, max: z.number().positive().optional(),
+});
+export type StudioDefinitionPart = z.infer<typeof StudioDefinitionPartSchema>;
+export const StudioDefinitionSchema = z.strictObject({
+  name: label, description: z.string().max(500).optional(), layout: z.enum(["stack", "row", "grid"]),
+  props: z.record(StudioNameSchema, StudioDefinitionPropSchema),
+  parts: z.array(StudioDefinitionPartSchema).min(1).max(STUDIO_LIMITS.maxDefinitionParts),
+});
+export type StudioDefinition = z.infer<typeof StudioDefinitionSchema>;
+export const StudioCustomComponentSchema = z.strictObject({
+  type: z.literal("custom"), definitionId: DefinitionIdSchema, query,
+  props: z.record(StudioNameSchema, StudioScalarSchema).optional(),
+  fields: z.record(StudioNameSchema, StudioFieldPathSchema).optional(),
+});
+export type StudioCustomComponent = z.infer<typeof StudioCustomComponentSchema>;
+
 export const StudioComponentSchema = z.discriminatedUnion("type", [
   StudioTextComponentSchema,
   StudioLinkComponentSchema,
   StudioFiltersComponentSchema,
   StudioDetailComponentSchema,
   StudioTableComponentSchema,
+  StudioWidgetComponentSchema,
+  StudioCustomComponentSchema,
 ]);
 export type StudioComponent = z.infer<typeof StudioComponentSchema>;
 export type StudioComponentType = StudioComponent["type"];
@@ -399,6 +556,7 @@ export const AppDocSchema = z.strictObject({
   pages: z.record(PageIdSchema, StudioPageSchema),
   components: z.record(ComponentIdSchema, StudioComponentSchema),
   queries: z.record(QueryIdSchema, StudioQuerySchema),
+  definitions: z.record(DefinitionIdSchema, StudioDefinitionSchema).optional(),
 });
 export type AppDoc = z.infer<typeof AppDocSchema>;
 

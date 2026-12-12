@@ -5,6 +5,7 @@ import {
   type QueryId,
   type StudioComponent,
   type StudioConnectionMetadata,
+  type StudioFilterOp,
   type StudioIssue,
   type StudioIssueSeverity,
   type StudioLink,
@@ -15,9 +16,23 @@ import {
   STUDIO_FIELD_PATH_REGEX,
   STUDIO_LIMITS,
   STUDIO_READ_TOOLS,
+  STUDIO_RECORD_WIDGET_REQUIRED,
   STUDIO_RESERVED_TOOLS,
+  type StudioRecordWidgetKind,
   studioQueryFilters,
 } from "./apps";
+import { studioFieldBindings, studioInputKeys } from "./apps-catalog";
+
+/** What a record view's value field means, as the blocker that asks for it. */
+const RECORD_VALUE_HINT: Record<StudioRecordWidgetKind, string> = {
+  calendar: "Choose the event date field.",
+  timeline: "Choose the timestamp field.",
+  recordTabs: "Choose a headline field.",
+  accordion: "Choose a summary field.",
+  tagList: "Choose a count field.",
+  jsonExplorer: "Choose the JSON field to explore.",
+  codeViewer: "Choose the text field to show.",
+};
 
 /**
  * Pure validation and analysis of an App document. Callers parse with
@@ -60,9 +75,8 @@ const entries = <T extends Record<string, unknown>>(record: T) => Object.entries
 /** Queries a component reads directly. */
 export function componentQueryRefs(component: StudioComponent): QueryId[] {
   const refs: QueryId[] = [];
-  if (component.type === "detail" && component.query) refs.push(component.query);
+  if ("query" in component && component.query) refs.push(component.query);
   if (component.type === "table") {
-    if (component.query) refs.push(component.query);
     for (const column of component.columns) if (column.from) refs.push(column.from);
     if (component.batchAction?.record) refs.push(component.batchAction.record);
   }
@@ -83,6 +97,9 @@ export type StudioLinkSite = {
 export function componentLinks(component: StudioComponent): StudioLinkSite[] {
   const sites: StudioLinkSite[] = [];
   if (component.type === "link") sites.push({ link: component.link, path: "link", rowSource: null, cell: false });
+  if (component.type === "widget" && "link" in component && component.link) {
+    sites.push({ link: component.link, path: "link", rowSource: "query" in component ? component.query ?? null : null, cell: false });
+  }
   if (component.type === "detail") {
     component.fields.forEach((field, i) => {
       if (field.link) sites.push({ link: field.link, path: `fields.${i}.link`, rowSource: component.query ?? null, cell: true });
@@ -225,17 +242,48 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     if (!placement.has(componentId)) add("error", "unplaced_component", `Component ${componentId} is not on any page.`, `components.${componentId}`, { componentId });
   }
 
+  // Definitions are app-wide. Check even unused templates so later instances
+  // can safely share them without inheriting missing or incompatible parts.
+  const definitions = entries(doc.definitions ?? {});
+  if (definitions.length > STUDIO_LIMITS.maxDefinitions) {
+    add("error", "too_many_definitions", `Use at most ${STUDIO_LIMITS.maxDefinitions} custom component definitions.`, "definitions");
+  }
+  for (const [id, definition] of definitions) {
+    const base = `definitions.${id}`;
+    if (Object.keys(definition.props).length > STUDIO_LIMITS.maxDefinitionProps) {
+      add("error", "too_many_props", `Use at most ${STUDIO_LIMITS.maxDefinitionProps} properties.`, `${base}.props`);
+    }
+    definition.parts.forEach((part, i) => {
+      const path = `${base}.parts.${i}.prop`;
+      const numeric = part.kind === "progress" || part.kind === "stat";
+      if (part.prop && !Object.hasOwn(definition.props, part.prop)) {
+        add("error", "unknown_prop", `No property named "${part.prop}".`, path);
+      } else if (part.prop && numeric && definition.props[part.prop]?.type !== "number") {
+        add("error", "wrong_prop_type", `A ${part.kind} needs a numeric property.`, path);
+      } else if (part.kind !== "divider" && part.kind !== "spacer" && !part.prop && (numeric || !part.label)) {
+        add("blocker", "incomplete_component", `Choose a property for this ${part.kind}.`, path);
+      }
+    });
+  }
+
   // --- value checks -----------------------------------------------------------
   const checkParam = (pageId: PageId, name: string, path: string, ids: { componentId?: ComponentId; queryId?: QueryId }) => {
     if (!doc.pages[pageId]?.params?.[name]) add("error", "dangling_param", `Page has no param "${name}".`, path, { pageId, ...ids });
   };
-  const checkQueryValue = (pageId: PageId, value: StudioQueryValue, path: string, queryId: QueryId) => {
+  const checkQueryValue = (pageId: PageId, value: StudioQueryValue, op: StudioFilterOp, path: string, queryId: QueryId) => {
     if ("param" in value) checkParam(pageId, value.param, path, { queryId });
     if ("input" in value) {
       const input = doc.components[value.input];
-      if (!input || input.type !== "filters") add("error", "dangling_ref", `Filter input ${value.input} does not exist.`, path, { pageId, queryId });
+      if (!input || !studioInputKeys(input).length) add("error", "dangling_ref", `Filter input ${value.input} does not exist.`, path, { pageId, queryId });
       else if (placement.get(value.input) !== pageId) add("error", "cross_page_ref", `Filter input ${value.input} is on another page.`, path, { pageId, queryId });
-      else if (!input.fields.some((f) => f.key === value.key)) add("error", "dangling_ref", `Filter input has no field "${value.key}".`, path, { pageId, queryId });
+      else if (!studioInputKeys(input).includes(value.key)) add("error", "dangling_ref", `Filter input has no field "${value.key}".`, path, { pageId, queryId });
+      else if (input.type === "widget") {
+        if ("query" in input && input.query === queryId) add("error", "input_cycle", "A choice control cannot filter its own options query.", path, { pageId, queryId });
+        if (input.kind === "multiselect" && op !== "in") add("error", "invalid_filter", "A multiselect needs an in filter.", path, { pageId, queryId });
+        if ((input.kind === "checkbox" || input.kind === "switch") && !["eq", "neq", "in"].includes(op)) {
+          add("error", "invalid_filter", "A boolean control needs eq, neq or in.", path, { pageId, queryId });
+        }
+      }
     }
   };
 
@@ -281,7 +329,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     }
     callsByPage[q.pageId] = (callsByPage[q.pageId] ?? 0) + 1;
     studioQueryFilters(q).forEach((filter, i) => {
-      checkQueryValue(q.pageId, filter.value, `${base}.filters.${i}.value`, queryId);
+      checkQueryValue(q.pageId, filter.value, filter.op, `${base}.filters.${i}.value`, queryId);
       if (filter.op === "is_null" && !("const" in filter.value && typeof filter.value.const === "boolean")) {
         add("error", "invalid_filter", "is_null takes a constant true or false.", `${base}.filters.${i}.value`, at);
       }
@@ -432,10 +480,126 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
 
     for (const site of componentLinks(component)) checkLink(pageId, componentId, site, base);
 
+    if (component.type === "widget" || component.type === "custom") {
+      const queryId = "query" in component ? component.query : undefined;
+      const bindings = studioFieldBindings(component);
+      if (queryId || bindings.length) {
+        const q = ownQuery(queryId, ["list", "get"], `${base}.query`, "list or record query");
+        if (q && queryId) {
+          for (const [key, field] of bindings) checkRowPath(q, queryId, field, `${base}.${key}`, ids);
+        }
+      }
+    }
+
     switch (component.type) {
       case "text":
       case "link":
         break;
+      case "custom": {
+        const definition = doc.definitions?.[component.definitionId];
+        if (!definition) {
+          add("error", "dangling_ref", `Definition ${component.definitionId} does not exist.`, `${base}.definitionId`, ids);
+          break;
+        }
+        for (const [name, value] of Object.entries(component.props ?? {})) {
+          const path = `${base}.props.${name}`;
+          const prop = definition.props[name];
+          if (!prop || !Object.hasOwn(definition.props, name)) add("error", "unknown_prop", `No property named "${name}".`, path, ids);
+          else if (typeof value !== typeof prop.default) add("error", "wrong_prop_type", `"${name}" must be ${prop.type}.`, path, ids);
+        }
+        const keys = Object.keys(component.fields ?? {});
+        for (const name of keys) {
+          if (!Object.hasOwn(definition.props, name)) add("error", "unknown_prop", `No property named "${name}".`, `${base}.fields.${name}`, ids);
+        }
+        if (component.query && !keys.length) add("blocker", "incomplete_component", "Bind at least one property to this query.", `${base}.fields`, ids);
+        break;
+      }
+      case "widget": {
+        const needs = (path: string, message: string) => add("blocker", "incomplete_component", message, `${base}.${path}`, ids);
+        const invalid = (path: string, message: string) => add("error", "invalid_widget", message, `${base}.${path}`, ids);
+        const bound = "query" in component && !!component.query;
+        switch (component.kind) {
+          case "rating":
+          case "number":
+          case "slider": {
+            const min = component.min ?? (component.kind === "number" ? -Infinity : 0);
+            const max = component.max ?? (component.kind === "number" ? Infinity : component.kind === "rating" ? 5 : 100);
+            if (max <= min) invalid("max", "Maximum must be greater than minimum.");
+            if (component.kind === "rating" && (min !== 0 || !Number.isInteger(max) || max > 10 || (component.step ?? 1) !== 1)) {
+              invalid("max", "A rating uses whole stars from 0 to a maximum of 1–10.");
+            }
+            break;
+          }
+          case "select":
+          case "radio":
+          case "segmented":
+          case "multiselect": {
+            if (!bound && !component.options?.length) needs("options", "Add options or bind a query.");
+            if (bound && !component.labelField) needs("labelField", "Choose an option label field.");
+            if (bound && !component.valueField) needs("valueField", "Choose an option value field.");
+            const values = component.options?.map((option) => option.value) ?? [];
+            if (values.length !== new Set(values).size) invalid("options", "Each option needs a distinct value.");
+            break;
+          }
+          case "map": {
+            if (bound && !component.latField) needs("latField", "Choose a latitude field.");
+            if (bound && !component.lngField) needs("lngField", "Choose a longitude field.");
+            if (!bound && !component.pins?.length) needs("pins", "Add map pins or bind a query.");
+            if (component.latField && component.latField === component.lngField) invalid("lngField", "Latitude and longitude need different fields.");
+            const categories = component.styles?.map((style) => style.category) ?? [];
+            if (categories.length !== new Set(categories).size) invalid("styles", "Use one pin style per category.");
+            break;
+          }
+          case "button":
+            if (component.action === "link" && !component.link) needs("link", "Choose a destination.");
+            if (component.action !== "link" && component.link) invalid("link", "Only a navigation button can have a link.");
+            break;
+          case "list":
+          case "cards":
+          case "kanban":
+          case "barChart":
+          case "lineChart":
+          case "areaChart":
+          case "pieChart":
+          case "donutChart":
+            if (!bound && !studioFieldBindings(component).length) needs("query", "Choose a list or record query.");
+            if (!component.labelField) needs("labelField", "Choose a label field.");
+            if (component.kind.endsWith("Chart") && !component.valueField) needs("valueField", "Choose a numeric field.");
+            if (component.kind === "kanban" && !component.categoryField) needs("categoryField", "Choose a grouping field.");
+            break;
+          case "calendar":
+          case "timeline":
+          case "recordTabs":
+          case "accordion":
+          case "tagList":
+          case "jsonExplorer":
+          case "codeViewer": {
+            // Field-path, query kind and page checks ran generically above; here only completeness.
+            if (!bound && !studioFieldBindings(component).length) needs("query", "Choose a list or record query.");
+            const message = { labelField: "Choose a label field.", valueField: RECORD_VALUE_HINT[component.kind] };
+            for (const key of STUDIO_RECORD_WIDGET_REQUIRED[component.kind]) if (!component[key]) needs(key, message[key]);
+            const { labelField, valueField } = component;
+            if ((component.kind === "jsonExplorer" || component.kind === "codeViewer") && labelField && labelField === valueField) {
+              invalid("valueField", "Show a different field than the record label.");
+            }
+            break;
+          }
+          case "heading":
+          case "markdown":
+          case "alert":
+          case "badge":
+          case "stat":
+          case "progress":
+          case "image":
+            if (bound && !component.valueField) needs("valueField", "Choose a value field.");
+            if (!bound && component.kind === "image" && !component.src) needs("src", "Add an HTTPS image URL or bind a query.");
+            if (!bound && "text" in component && !component.text.trim()) needs("text", "Enter text or bind a query.");
+            if (!bound && (component.kind === "stat" || component.kind === "progress") && component.value === undefined) needs("value", "Enter a value or bind a query.");
+            break;
+        }
+        if (studioInputKeys(component).length && !inputsRead.has(componentId)) add("warning", "unused_filters", "No query reads this control.", base, ids);
+        break;
+      }
       case "filters": {
         if (component.fields.length === 0) add("blocker", "incomplete_component", "Add at least one filter field.", `${base}.fields`, ids);
         const keys = new Set<string>();

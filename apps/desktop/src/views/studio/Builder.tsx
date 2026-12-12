@@ -1,265 +1,197 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, FileText, Sparkles, TriangleAlert, X } from "lucide-react";
-import {
-  type AppDoc,
-  checkProposalScope,
-  type ComponentId,
-  type PageId,
-  type StudioConnectionMetadata,
-  type StudioOp,
-  type StudioProposal,
-  type StudioSuggestAnchor,
-  type StudioTableComponent,
-} from "@helm/protocol";
-import { cx, Kbd, Spinner } from "../../components/ui";
-import type { StudioApi } from "./api";
-import { ComponentConfigure, type ConfigureContext, PageConfigure } from "./Configure";
-import { COMPONENT_LABEL, componentTitle, fieldLabel, pageOf } from "./model";
-import { componentIcon } from "./PageView";
+import { ArrowUp, Check, History, MessageCircle, RotateCcw, Sparkles, TriangleAlert, X } from "lucide-react";
+import type { AppDoc, StudioAskTurn } from "@helm/protocol";
+import { cx, Spinner } from "../../components/ui";
+import { type Anchor, anchorKey, type Ask, working } from "./ask";
+import { componentTitle, pageOf } from "./model";
+import { catalogLabel } from "./InsertPalette";
 
-/**
- * The Builder popover, anchored to one component (or a page). Two tabs, both always one click away:
- *
- * - **Ask** sends a prompt to `studio.suggest` scoped to the anchor, with only the App document and the
- *   connection metadata the author discovered (never rows). The proposal is previewed as plain-language
- *   changes; nothing applies until the author presses Apply, which saves the same typed ops.
- * - **Configure** edits the same thing by hand and works without any model.
- */
+export type BuilderTarget = Anchor | "history";
 
-export type BuilderTab = "ask" | "configure";
-export type BuilderAnchor = { kind: "component"; componentId: ComponentId } | { kind: "page"; pageId: PageId };
+function anchorTitle(doc: AppDoc, anchor: Anchor) {
+  if (anchor.kind === "app") return doc.name;
+  if (anchor.kind === "page") return doc.pages[anchor.pageId]?.name ?? "Removed page";
+  if (!doc.components[anchor.componentId]) return "Removed component";
+  return componentTitle(doc, anchor.componentId);
+}
 
-type AskState =
-  | { phase: "idle" }
-  | { phase: "asking"; prompt: string }
-  | { phase: "proposal"; prompt: string; proposal: StudioProposal }
-  | { phase: "error"; prompt: string; message: string };
+export function AskDot({ active = false }: { active?: boolean }) {
+  return <span aria-hidden className="relative size-2 shrink-0 rounded-full bg-info shadow-[0_0_0_3px_color-mix(in_srgb,var(--c-info)_20%,transparent)]">
+    {active && <span className="absolute inset-0 animate-ping rounded-full bg-info motion-reduce:hidden" />}
+  </span>;
+}
 
-export function Builder({ ctx, api, anchor, tab, onTab, onClose, metadata, baseRevision, pending, sheet, initialAsk }: {
-  ctx: ConfigureContext;
-  api: StudioApi;
-  anchor: BuilderAnchor;
-  tab: BuilderTab;
-  onTab(tab: BuilderTab): void;
-  onClose(): void;
-  /** Metadata sent with a suggestion: what the author explicitly discovered (plus sample fields). */
-  metadata: readonly StudioConnectionMetadata[];
-  /** Last confirmed draft revision and unsaved edits; a proposal applies only on the revision it was made for. */
-  baseRevision: number;
-  pending: number;
-  /** Narrow layouts dock the Builder as a bottom sheet. */
-  sheet?: boolean;
-  /** Test / harness seed for the Ask tab. */
-  initialAsk?: AskState;
-}) {
-  const { doc } = ctx;
-  const component = anchor.kind === "component" ? doc.components[anchor.componentId] : undefined;
-  const pageId = anchor.kind === "page" ? anchor.pageId : pageOf(doc, anchor.componentId);
-  const page = pageId ? doc.pages[pageId] : undefined;
-  const Icon = component ? componentIcon(component.type) : FileText;
-  const noun = component ? COMPONENT_LABEL[component.type].toLowerCase() : "page";
-  const ref = useRef<HTMLDivElement>(null);
+function TurnStatus({ turn }: { turn: StudioAskTurn }) {
+  if (working(turn)) return <span className="inline-flex items-center gap-1.5 text-info"><Spinner size={11} />{turn.status === "running" ? "Working" : "Queued"}</span>;
+  if (turn.status === "failed") return <span className="inline-flex items-center gap-1 text-bad"><TriangleAlert size={12} />Failed</span>;
+  return <span className="inline-flex items-center gap-1 text-ok"><Check size={12} />Applied{turn.revision && ` · r${turn.revision}`}</span>;
+}
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && ref.current?.contains(document.activeElement)) { e.stopPropagation(); onClose(); } };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
-
-  if (anchor.kind === "component" && !component) return null;
-  const title = component ? COMPONENT_LABEL[component.type] : page?.name ?? "Page";
-  const named = anchor.kind === "component" ? componentTitle(doc, anchor.componentId) : "";
-  const chipDetail = component ? (named && named !== title ? named : page?.name ?? "") : "Page";
-
-  return <div ref={ref} role="dialog" aria-label={`Builder for ${title}`} data-studio-builder onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}
-    className={cx("flex flex-col overflow-hidden border border-line-2 bg-raised text-fg shadow-pop",
-      sheet ? "max-h-[72%] w-full rounded-t-2xl rounded-b-none animate-rise-in" : "max-h-[min(560px,70vh)] w-[380px] max-w-[calc(100vw-48px)] rounded-2xl animate-pop-in")}>
-    <header className="flex h-[42px] shrink-0 items-center gap-2 border-b border-line pr-1.5 pl-2.5">
-      <span className="inline-flex h-[26px] min-w-0 items-center gap-1.5 rounded-lg bg-field pr-2 pl-1 text-xs shadow-[inset_0_0_0_1px_var(--c-line)]">
-        <span className="grid size-[18px] shrink-0 place-items-center rounded-[5px] bg-info-soft text-info"><Icon size={11} /></span>
-        <b className="font-semibold">{title}</b>
-        <span className="truncate text-fg-2">· {chipDetail}</span>
+/** Always reachable in Edit, even after the panel is closed, a page changes or an anchor is removed. */
+export function AskActivity({ ask, doc, onOpen }: { ask: Ask; doc: AppDoc; onOpen(target: BuilderTarget): void }) {
+  const last = ask.turns.find(working) ?? ask.turns.at(-1);
+  const latest = ask.sending ?? ask.failed ?? last ?? Object.values(ask.drafts).at(-1);
+  return <div className="flex min-w-0 items-center gap-1">
+    {latest && <button type="button" title={latest.prompt} onClick={() => onOpen(latest.anchor)}
+      className="inline-flex h-7 min-w-0 gap-1.5 items-center rounded-md px-1.5 text-xs text-fg-2 hover:bg-field">
+      <span role="status" className="inline-flex shrink-0 items-center gap-1">
+        {ask.sending ? <><Spinner size={11} />Sending</> : ask.failed ? <span className="text-bad">Send failed</span>
+          : last ? <TurnStatus turn={last} /> : "Unsent"}
       </span>
-      <div role="tablist" aria-label="Builder" className="ml-auto inline-flex gap-0.5">
-        {(["ask", "configure"] as const).map((t) => <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => onTab(t)}
-          className={cx("h-[26px] rounded-[7px] px-2 text-xs font-medium", tab === t ? "bg-active text-fg" : "text-fg-2 hover:bg-field hover:text-fg")}>
-          {t === "ask" ? "Ask" : anchor.kind === "page" ? "Settings" : "Configure"}
-        </button>)}
-      </div>
-      <button type="button" className="icon-btn size-7" aria-label="Close Builder" onClick={onClose}><X size={14} /></button>
-    </header>
-    {tab === "configure"
-      ? <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
-        {anchor.kind === "component" ? <ComponentConfigure ctx={ctx} componentId={anchor.componentId} /> : <PageConfigure ctx={ctx} pageId={anchor.pageId} onDeleted={onClose} />}
-      </div>
-      : <Ask ctx={ctx} api={api} anchor={anchor} noun={noun} metadata={metadata} baseRevision={baseRevision} pending={pending}
-        onConfigure={() => onTab("configure")} {...(initialAsk ? { initial: initialAsk } : {})} />}
+      <span className="max-w-44 truncate @max-[760px]/studio:hidden">{anchorTitle(doc, latest.anchor)}</span>
+    </button>}
+    <button type="button" aria-label="Ask history" onClick={() => onOpen("history")} title={ask.syncError ?? "All Ask conversations"}
+      className="btn btn-ghost h-7 px-1.5 text-xs"><History size={13} />
+      <span className="@max-[680px]/studio:sr-only">Ask history</span>{ask.syncError && <TriangleAlert size={12} className="text-warn" />}</button>
   </div>;
 }
 
-function suggestionsFor(doc: AppDoc, anchor: BuilderAnchor): string[] {
-  if (anchor.kind === "page") return ["Add a table of records", "Add a short intro at the top"];
-  const c = doc.components[anchor.componentId];
-  if (!c) return [];
-  if (c.type === "table") {
-    if (!c.query) return [];
-    return [c.rowLink ? "Add a row button to a detail page" : "Open a detail page when a row is clicked", "Let people filter by status", "Sort newest first"];
-  }
-  if (c.type === "filters") return ["Add a search box", "Only filter by status"];
-  if (c.type === "text") return ["Make it a short heading", "Explain what people do on this page"];
-  if (c.type === "detail") return ["Show contact fields", "Use the name as the title"];
-  return ["Point it at Home"];
+function messages(ask: Ask, anchor: Anchor) {
+  const key = anchorKey(anchor);
+  return ask.turns.filter((turn) => anchorKey(turn.anchor) === key);
 }
 
-function Ask({ ctx, api, anchor, noun, metadata, baseRevision, pending, onConfigure, initial }: {
-  ctx: ConfigureContext; api: StudioApi; anchor: BuilderAnchor; noun: string; metadata: readonly StudioConnectionMetadata[];
-  baseRevision: number; pending: number; onConfigure(): void; initial?: AskState;
-}) {
-  const { doc } = ctx;
-  const component = anchor.kind === "component" ? doc.components[anchor.componentId] : undefined;
-  const unbound = component?.type === "table" ? !component.query : component?.type === "detail" ? !component.query : false;
-  const [prompt, setPrompt] = useState("");
-  const [state, setState] = useState<AskState>(initial ?? { phase: "idle" });
-  const abort = useRef<AbortController | null>(null);
-  const input = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => { input.current?.focus(); return () => abort.current?.abort(); }, []);
-
-  const send = async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || state.phase === "asking") return;
-    abort.current?.abort();
-    const controller = new AbortController();
-    abort.current = controller;
-    setState({ phase: "asking", prompt: trimmed });
-    const protocolAnchor: StudioSuggestAnchor = anchor.kind === "component" ? { kind: "component", componentId: anchor.componentId } : { kind: "page", pageId: anchor.pageId };
-    try {
-      const { proposal } = await api.suggest({ appId: doc.id, baseRevision, anchor: protocolAnchor, prompt: trimmed, metadata: metadata.slice(0, 10) as StudioConnectionMetadata[] }, controller.signal);
-      if (controller.signal.aborted) return;
-      setState({ phase: "proposal", prompt: trimmed, proposal });
-      setPrompt("");
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      setState({ phase: "error", prompt: trimmed, message: error instanceof Error ? error.message : String(error) });
-    }
-  };
-
-  const proposal = state.phase === "proposal" ? state.proposal : undefined;
-  const scope = proposal ? checkProposalScope(doc, proposal.anchor, proposal.ops) : undefined;
-  const stale = proposal && (proposal.baseRevision !== baseRevision || pending > 0);
-  const blocking = proposal?.issues.filter((i) => i.severity === "error") ?? [];
-  const canApply = !!proposal && proposal.ops.length > 0 && !stale && scope?.ok && blocking.length === 0;
-
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      {state.phase === "asking" && <div className="flex items-center gap-2 px-3.5 pt-3 text-[12.5px]" role="status">
-        <Spinner size={13} /><span className="text-shimmer">Builder is drafting a change to this {noun}…</span>
-        <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs" onClick={() => { abort.current?.abort(); setState({ phase: "idle" }); setPrompt(state.prompt); }}>Stop</button>
-      </div>}
-      {state.phase === "error" && <div className="mx-3 mt-3 rounded-lg bg-bad-soft px-3 py-2 text-[12.5px]" role="alert">
-        <p className="font-medium text-bad">Builder couldn’t suggest a change.</p>
-        <p className="mt-0.5 text-fg-2">{state.message}</p>
-        <div className="mt-2 flex gap-1.5">
-          <button type="button" className="btn h-6 px-2 text-xs" onClick={() => void send(state.prompt)}>Try again</button>
-          <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={onConfigure}>Configure manually</button>
-        </div>
-      </div>}
-      {proposal && <div className="flex flex-col gap-2 px-3.5 pt-3 pb-1">
-        <p className="text-2xs text-fg-3">“{state.phase === "proposal" ? state.prompt : ""}”</p>
-        <p className="text-[12.5px] leading-[18px] text-fg">{proposal.summary}</p>
-        <div>
-          <h4 className="section-title pb-1">Changes</h4>
-          {proposal.ops.length === 0 ? <p className="text-xs text-fg-3">No changes proposed.</p>
-            : <ul className="flex flex-col gap-1">{proposal.ops.map((op, i) => {
-              const outside = scope?.outOfScope.some((o) => o.opIndex === i);
-              return <li key={i} className={cx("flex items-start gap-1.5 text-[12.5px]", outside && "text-warn")}>
-                <span aria-hidden className={cx("mt-[7px] size-1 shrink-0 rounded-full", outside ? "bg-warn" : "bg-fg-3")} />{describeChange(doc, op)}
-              </li>;
-            })}</ul>}
-        </div>
-        {proposal.issues.length > 0 && <ul className="flex flex-col gap-1">
-          {proposal.issues.slice(0, 6).map((issue, i) => <li key={i} className={cx("flex items-start gap-1.5 text-xs", issue.severity === "warning" ? "text-fg-3" : "text-warn")}>
-            <TriangleAlert size={12} className="mt-0.5 shrink-0" />{issue.message}
-          </li>)}
-        </ul>}
-        {scope && !scope.ok && <p className="text-xs text-warn" role="alert">This suggestion reaches outside the selected {noun}, so it can’t be applied here.</p>}
-        {stale && <p className="text-xs text-warn" role="alert">The App changed since this suggestion was made. Ask again to get one for the current draft.</p>}
-        <div className="flex gap-1.5 pt-1 pb-1">
-          <button type="button" className="btn btn-primary h-7" disabled={!canApply} onClick={() => {
-            if (proposal && ctx.apply(proposal.ops, proposal.summary.split("\n")[0]?.slice(0, 120) || "Builder change")) setState({ phase: "idle" });
-          }}>Apply</button>
-          <button type="button" className="btn h-7" onClick={() => setState({ phase: "idle" })}>Cancel</button>
-          {stale && <button type="button" className="btn btn-ghost h-7" onClick={() => void send(state.phase === "proposal" ? state.prompt : "")}>Ask again</button>}
-        </div>
-      </div>}
-    </div>
-    {state.phase !== "asking" && !proposal && <>
-      <form className="flex flex-col gap-2 px-3 pt-2.5 pb-1" onSubmit={(e) => { e.preventDefault(); void send(prompt); }}>
-        <textarea ref={input} rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)} aria-label={`Ask Builder about this ${noun}`}
-          placeholder={unbound ? `Describe what this ${noun} should show…` : `Ask for a change to this ${noun}…`}
-          className="max-h-[120px] min-h-[44px] w-full resize-none border-0 bg-transparent px-0.5 py-0.5 text-[13.5px] leading-5 text-fg outline-none placeholder:text-fg-3"
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(prompt); } }} />
-        {suggestionsFor(doc, anchor).length > 0 && !prompt && <div className="flex flex-wrap gap-1.5">
-          {suggestionsFor(doc, anchor).map((s) => <button key={s} type="button" onClick={() => { setPrompt(s); input.current?.focus(); }}
-            className="inline-flex h-6 items-center rounded-full bg-field px-2.5 text-[11.5px] text-fg-2 shadow-[inset_0_0_0_1px_var(--c-line)] hover:bg-active hover:text-fg">{s}</button>)}
-        </div>}
-      </form>
-      <div className="flex items-center gap-2 px-3 pb-2.5">
-        <span className="min-w-0 flex-1 truncate text-2xs text-fg-3" title="Builder sees this App’s design and the fields you discovered. It never sees rows.">
-          <Sparkles size={10} className="mr-1 inline" />Scoped to this {noun} · design and fields only, never rows
+function Conversations({ ask, doc, onOpen }: { ask: Ask; doc: AppDoc; onOpen(target: BuilderTarget): void }) {
+  const list = new Map<string, Anchor>();
+  for (const item of [...ask.turns, ...Object.values(ask.drafts), ask.failed, ask.sending]) {
+    if (!item) continue;
+    const key = anchorKey(item.anchor);
+    list.delete(key);
+    list.set(key, item.anchor);
+  }
+  return <div className="min-h-0 overflow-y-auto p-2">
+    {list.size === 0 && <p className="p-3 text-sm text-fg-2">Ask about a page or component to start a conversation.</p>}
+    {[...list.entries()].reverse().map(([key, anchor]) => {
+      const turns = messages(ask, anchor);
+      const last = turns.find(working) ?? turns.at(-1);
+      const draft = ask.drafts[key];
+      const page = anchor.kind === "component" && pageOf(doc, anchor.componentId);
+      return <button type="button" key={key} onClick={() => onOpen(anchor)}
+        className="flex w-full flex-col gap-1 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-field">
+        <span className="flex w-full items-center gap-2">
+          <span className="flex-1 truncate text-[13px] font-medium">{anchorTitle(doc, anchor)}</span>
+          {draft && <span className="text-fg-2">Unsent</span>}
+          {last && <TurnStatus turn={last} />}
         </span>
-        <Kbd>↵</Kbd>
-        <button type="button" className="grid size-7 shrink-0 place-items-center rounded-full bg-primary text-primary-ink disabled:opacity-35" aria-label="Send to Builder"
-          disabled={!prompt.trim()} onClick={() => void send(prompt)}><ArrowUp size={14} /></button>
-      </div>
-    </>}
-    {proposal && <div className="h-1" />}
+        <span className="max-w-full truncate text-fg-2">{page ? doc.pages[page]?.name : anchor.kind} · {draft?.prompt || draft?.publish || last?.prompt}</span>
+      </button>;
+    })}
+    <button type="button" className="btn btn-ghost mt-2 w-full" onClick={() => onOpen({ kind: "app" })}><AskDot /> Ask about this App</button>
   </div>;
 }
 
-/** Plain-language line for one proposed op. */
-export function describeChange(doc: AppDoc, op: StudioOp): string {
-  const page = (id: PageId) => `“${doc.pages[id]?.name ?? "new page"}”`;
-  const comp = (id: ComponentId) => doc.components[id] ? `${COMPONENT_LABEL[doc.components[id]!.type].toLowerCase()} “${componentTitle(doc, id)}”` : "component";
-  switch (op.op) {
-    case "setApp": return op.name ? `Rename the App to “${op.name}”` : "Update the App description";
-    case "addPage": return `Add page “${op.name}”${op.params ? ` (takes ${Object.keys(op.params).join(", ")})` : ""}`;
-    case "updatePage": return op.name ? `Rename page ${page(op.pageId)} to “${op.name}”` : `Change page ${page(op.pageId)} settings`;
-    case "removePage": return `Delete page ${page(op.pageId)}`;
-    case "setHome": return `Make ${page(op.pageId)} Home`;
-    case "addComponent": return `Add a ${COMPONENT_LABEL[op.component.type].toLowerCase()} to ${page(op.pageId)}`;
-    case "moveComponent": return `Move ${comp(op.componentId)} to position ${op.index + 1}`;
-    case "removeComponent": return `Remove ${comp(op.componentId)}`;
-    case "removeQuery": return `Stop loading ${doc.queries[op.queryId]?.resource ?? "data"}`;
-    case "upsertQuery": {
-      const before = doc.queries[op.queryId];
-      if (!before) return `Load ${fieldLabel(op.query.resource).toLowerCase()} (${op.query.kind === "aggregate" ? "grouped counts" : op.query.kind === "get" ? "one record" : op.query.kind === "lookup" ? "matching rows" : "a list"}) from ${op.query.connection}`;
-      const changes: string[] = [];
-      if (before.connection !== op.query.connection) changes.push(`connection → ${op.query.connection}`);
-      if (before.resource !== op.query.resource) changes.push(`resource → ${op.query.resource}`);
-      if (JSON.stringify("filters" in before ? before.filters : undefined) !== JSON.stringify("filters" in op.query ? op.query.filters : undefined)) changes.push("filters");
-      if (JSON.stringify("sort" in before ? before.sort : undefined) !== JSON.stringify("sort" in op.query ? op.query.sort : undefined)) changes.push("sort");
-      if (JSON.stringify("fields" in before ? before.fields : undefined) !== JSON.stringify("fields" in op.query ? op.query.fields : undefined)) changes.push("fields loaded");
-      return `Change how ${fieldLabel(op.query.resource).toLowerCase()} loads${changes.length ? `: ${changes.join(", ")}` : ""}`;
-    }
-    case "updateComponent": {
-      const before = doc.components[op.componentId];
-      if (before?.type === "table" && op.component.type === "table") {
-        const after = op.component as StudioTableComponent;
-        const added = after.columns.filter((c) => !before.columns.some((b) => b.field === c.field && b.from === c.from)).map((c) => c.label);
-        const removed = before.columns.filter((b) => !after.columns.some((c) => c.field === b.field && c.from === b.from)).map((c) => c.label);
-        const parts: string[] = [];
-        if (added.length) parts.push(`add ${added.join(", ")}`);
-        if (removed.length) parts.push(`remove ${removed.join(", ")}`);
-        if (JSON.stringify(before.rowLink) !== JSON.stringify(after.rowLink)) parts.push(after.rowLink ? "change where rows open" : "rows open nothing");
-        if (JSON.stringify(before.rowButtons) !== JSON.stringify(after.rowButtons)) parts.push("row buttons");
-        if (!before.query && after.query) parts.push("bind it to data");
-        if (before.title !== after.title && after.title) parts.push(`title “${after.title}”`);
-        return `Update ${comp(op.componentId)}${parts.length ? `: ${parts.join("; ")}` : ""}`;
-      }
-      if (before?.type === "text" && op.component.type === "text") return `Rewrite ${comp(op.componentId)}`;
-      return `Update ${comp(op.componentId)}`;
-    }
-  }
+function examples(doc: AppDoc, anchor: Anchor) {
+  if (anchor.kind === "app") return ["Build a weekly report", "Connect my data"];
+  if (anchor.kind === "page") return ["Add a table and search", "Add an introduction"];
+  const c = doc.components[anchor.componentId];
+  if (c?.type === "table") return c.query ? ["Sort newest first", "Add a status column"] : ["Show upcoming sessions"];
+  if (c?.type === "filters") return ["Search by name", "Filter by date"];
+  if (c?.type === "text") return ["Make it a short heading"];
+  if (c?.type === "widget" && c.kind === "map") return ["Show pins for each location", "Connect the pins with a route"];
+  return [];
 }
 
-export type { AskState };
+function Thread({ doc, anchor, ask, onOpen, publishMessage }: { doc: AppDoc; anchor: Anchor; ask: Ask; onOpen(target: BuilderTarget): void; publishMessage?: string }) {
+  const key = anchorKey(anchor);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const log = useRef<HTMLOListElement>(null);
+  const component = anchor.kind === "component" ? doc.components[anchor.componentId] : undefined;
+  const missing = anchor.kind === "component" ? !component : anchor.kind === "page" && !doc.pages[anchor.pageId];
+  const noun = component ? catalogLabel(component).toLowerCase() : anchor.kind === "app" ? "App" : anchor.kind;
+  const turns = messages(ask, anchor);
+  const last = turns.at(-1);
+  const failed = ask.failed && anchorKey(ask.failed.anchor) === key ? ask.failed : undefined;
+  const draft = ask.drafts[key];
+  const [publish, setPublish] = useState(!!publishMessage || (!draft?.prompt && !!draft?.publish));
+  const [resolved, setResolved] = useState(false);
+  const help = publish && !resolved ? publishMessage : undefined;
+  const choices = help?.startsWith("Several MCP servers match.") ? help.split(/(?:Matches|Available servers) include /)[1] : undefined;
+  const slot = publish ? "publish" : "prompt";
+  const text = draft?.[slot] ?? "";
+  const write = (value: string) => ask.write(anchor, value, slot);
+  const submit = async () => {
+    if (!missing && await ask.send(anchor, text, false, slot)) setResolved(true);
+  };
+  useEffect(() => { input.current?.focus(); }, []);
+  useEffect(() => {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [last?.id, last?.status, failed]);
+
+  return <>
+    {turns.length > 0 && <ol ref={log} aria-label="Conversation" aria-live="polite"
+      className="selectable flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3.5 py-3 text-[13px] leading-5 wrap-anywhere">
+      {turns.map((turn) => <li key={turn.id} className="flex flex-col gap-2">
+        <p className="ml-6 self-end rounded-xl rounded-br-sm bg-active px-3 py-2 whitespace-pre-wrap">{turn.prompt}</p>
+        <div className="flex items-center gap-2 text-xs">
+          <TurnStatus turn={turn} />
+          <time dateTime={turn.createdAt} className="text-fg-3">{new Date(turn.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time>
+        </div>
+        {turn.summary && <p className="whitespace-pre-wrap">{turn.summary}</p>}
+        {working(turn) && <p className="text-xs text-fg-2">You can close Ask and keep working.</p>}
+        {turn.status === "failed" && <>
+          <p className="text-fg-2">{turn.error || "The draft couldn’t be updated."}</p>
+          {!missing && <div className="flex gap-1">
+            <button type="button" className="btn h-6 px-2 text-xs" disabled={!!ask.sending} onClick={() => void ask.send(anchor, turn.prompt, true)}><RotateCcw size={11} />Retry</button>
+            {!text && <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={() => { write(turn.prompt); input.current?.focus(); }}>Edit request</button>}
+          </div>}
+        </>}
+      </li>)}
+    </ol>}
+    {failed && <p role="alert" className="mx-3 my-2 rounded-lg bg-bad-soft p-2 text-xs text-bad wrap-anywhere">
+      Couldn’t send. {failed.error} <button type="button" className="font-medium underline" disabled={!!ask.sending} onClick={() => void ask.send(anchor, failed.prompt, failed.prompt !== text, slot)}>Retry</button>
+    </p>}
+    {help && <div role="note" className="selectable mx-3 mt-3 max-h-28 shrink-0 overflow-y-auto rounded-lg bg-warn-soft px-3 py-2 text-xs text-fg-2 wrap-anywhere">
+      <p className="mb-1 font-medium text-fg">{choices ? "Several servers match. Enter the full name or ID of the server to use." : "Publish needs attention"}</p>
+      {choices ?? help}
+    </div>}
+    {missing ? <div className="p-3 text-sm text-fg-2">
+      This {noun} was removed. You can still read this conversation.
+      {text && <p className="selectable my-2 whitespace-pre-wrap wrap-anywhere">{text}</p>}
+      <button type="button" className="btn mt-2" onClick={() => onOpen({ kind: "app" })}>Ask about this App</button>
+    </div> : <form className="flex shrink-0 flex-col gap-2 p-3" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+      {(publish ? draft?.prompt : draft?.publish || (publishMessage && !resolved)) &&
+        <button type="button" className="self-start text-xs font-medium text-info" onClick={() => { setPublish(!publish); input.current?.focus(); }}>
+          {publish ? "Resume unsent request" : "Back to publishing issue"}
+        </button>}
+      {!help && !last && !text && <div className="flex flex-wrap gap-1.5">
+        {examples(doc, anchor).map((s) => <button key={s} type="button" className="rounded-full border border-line px-2 py-0.5 text-xs text-fg-2 hover:bg-field"
+          onClick={() => { write(s); input.current?.focus(); }}>{s}</button>)}
+      </div>}
+      <div className="rounded-xl border border-line-2 bg-field p-2.5 focus-within:border-info">
+        <textarea ref={input} rows={3} maxLength={4000} aria-label={`Ask about this ${noun}`} placeholder={choices ? "Enter a server name or ID…" : help ? "Describe how to fix this issue…" : last ? "Ask a follow-up…" : `Describe what you want for this ${noun}…`}
+          className="block w-full resize-none text-[13.5px] leading-5 outline-none placeholder:text-fg-3 focus-visible:outline-none"
+          value={text} onChange={(e) => write(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
+        <div className="mt-1 flex items-center justify-between gap-1">
+          <span className="text-xs text-fg-2">Changes save to the draft automatically.</span>
+          <button type="submit" className="grid size-7 shrink-0 place-items-center rounded-full bg-primary text-primary-ink disabled:opacity-35" aria-label="Send request"
+            disabled={!text.trim() || !!ask.sending}>{ask.sending ? <Spinner size={13} /> : <ArrowUp size={15} />}</button>
+        </div>
+      </div>
+      <span className="text-2xs leading-4 text-fg-2">Ask sees the design and available fields. It never receives live rows.</span>
+    </form>}
+  </>;
+}
+
+export function Builder({ doc, target, ask, onOpen, onClose, publishMessage }: {
+  publishMessage?: string;
+  doc: AppDoc; target: BuilderTarget; ask: Ask; onOpen(target: BuilderTarget): void; onClose(): void;
+}) {
+  const title = target === "history" ? "Ask history" : `Ask · ${anchorTitle(doc, target)}`;
+  return <aside role="dialog" aria-label={title} data-studio-builder
+    className={cx("flex min-h-0 w-[344px] shrink-0 flex-col overflow-y-auto rounded-xl border border-line-2 bg-raised text-fg shadow-card",
+      "@max-[1040px]/studio:absolute @max-[1040px]/studio:right-3 @max-[1040px]/studio:bottom-3 @max-[1040px]/studio:z-40 @max-[1040px]/studio:max-h-[72%] @max-[1040px]/studio:shadow-pop",
+      "@max-[600px]/studio:inset-x-2 @max-[600px]/studio:w-auto")}
+    onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Escape") onClose(); }}>
+    <header className="flex shrink-0 items-center gap-2 border-b border-line py-2 pr-2 pl-3">
+      <Sparkles size={14} className="shrink-0 text-info" /><h3 className="flex-1 truncate text-[13px] font-semibold" title={title}>{title}</h3>
+      {target !== "history" && <button type="button" className="icon-btn" aria-label="All conversations" title="Ask history" onClick={() => onOpen("history")}><MessageCircle size={14} /></button>}
+      <button type="button" className="icon-btn" aria-label="Close Ask" onClick={onClose}><X size={14} /></button>
+    </header>
+    {ask.syncError && <p role="alert" className="m-2 rounded-lg bg-warn-soft p-2 text-xs text-fg-2">
+      Couldn’t refresh Ask. {ask.syncError} <button type="button" className="font-medium underline" onClick={() => void ask.refresh()}>Retry</button>
+    </p>}
+    {target === "history" ? <Conversations ask={ask} doc={doc} onOpen={onOpen} />
+      : <Thread key={`${anchorKey(target)}:${!!publishMessage}`} publishMessage={publishMessage} doc={doc} anchor={target} ask={ask} onOpen={onOpen} />}
+  </aside>;
+}

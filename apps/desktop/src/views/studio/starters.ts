@@ -243,7 +243,7 @@ function columnType(value: FixtureValue): string {
 // Sample rows
 // ---------------------------------------------------------------------------
 
-type SampleCtx = { doc: AppDoc; now: number; pagesInProgress: Set<PageId> };
+type SampleCtx = { doc: AppDoc; now: number; pagesInProgress: Set<PageId>; metadata?: readonly StudioConnectionMetadata[] | undefined };
 
 /**
  * Sample values for a page's params when the caller has none (e.g. editing
@@ -251,8 +251,8 @@ type SampleCtx = { doc: AppDoc; now: number; pagesInProgress: Set<PageId> };
  * pass through a local link to this page, so a detail page previews a record
  * that exists in the sample data. Params no link supplies are left out.
  */
-export function studioSampleParams(doc: AppDoc, pageId: PageId, now: number = Date.now()): StudioParamValues {
-  return sampleParams({ doc, now, pagesInProgress: new Set() }, pageId);
+export function studioSampleParams(doc: AppDoc, pageId: PageId, now: number = Date.now(), metadata?: readonly StudioConnectionMetadata[]): StudioParamValues {
+  return sampleParams({ doc, now, pagesInProgress: new Set(), metadata }, pageId);
 }
 
 function sampleParams(ctx: SampleCtx, pageId: PageId): StudioParamValues {
@@ -290,13 +290,23 @@ function sampleParams(ctx: SampleCtx, pageId: PageId): StudioParamValues {
  * row, a lookup or aggregate returns rows that join to the parent's sample rows
  * on `via`. Constant and page-param filters and scopes apply; filter inputs,
  * the viewer's sort and paging are the caller's job. Missing page params take
- * `studioSampleParams` values. The same (doc, query, params, now) always gives
- * the same rows. Nothing is stored and nothing is fetched.
+ * `studioSampleParams` values. Rows for resources no fixture knows follow the
+ * connection's discovered `metadata` (column types, enums) and are seeded so
+ * they satisfy the query's constant and param filters (a `status in
+ * [delivered, undelivered]` list previews only those statuses). The same
+ * (doc, query, params, now, metadata) always gives the same rows. Nothing is
+ * stored and nothing is fetched.
  */
-export function studioSampleRows(doc: AppDoc, queryId: QueryId, params: Record<string, unknown> = {}, now: number = Date.now()): StudioRow[] {
+export function studioSampleRows(
+  doc: AppDoc,
+  queryId: QueryId,
+  params: Record<string, unknown> = {},
+  now: number = Date.now(),
+  metadata?: readonly StudioConnectionMetadata[],
+): StudioRow[] {
   const q = doc.queries[queryId];
   if (!q) return [];
-  const ctx: SampleCtx = { doc, now, pagesInProgress: new Set() };
+  const ctx: SampleCtx = { doc, now, pagesInProgress: new Set(), metadata };
   return rowsFor(ctx, queryId, withSampleParams(ctx, q.pageId, params));
 }
 
@@ -330,9 +340,9 @@ function rowsFor(ctx: SampleCtx, queryId: QueryId, params: StudioParamValues): S
 
 /** Rows from the query's own fields when no fixture knows the resource (protocol's synthetic generator), re-keyed onto the real parent rows. */
 function genericRows(ctx: SampleCtx, queryId: QueryId, q: StudioQuery, params: StudioParamValues, parentRows?: StudioRow[]): StudioRow[] {
-  const result = sampleQueryResults(ctx.doc, q.pageId, { params, now: ctx.now, rows: GENERIC_LIST_ROWS })[queryId];
-  const rows = result?.status === "ok" ? result.rows : [];
-  if (q.kind !== "lookup" && q.kind !== "aggregate") return rows;
+  const result = sampleQueryResults(ctx.doc, q.pageId, { params, now: ctx.now, rows: GENERIC_LIST_ROWS, ...(ctx.metadata ? { metadata: ctx.metadata } : {}) })[queryId];
+  const rows = result?.status === "ok" ? result.rows.map((row) => realisticRow(row, q.resource)) : [];
+  if (q.kind !== "lookup" && q.kind !== "aggregate") return satisfyFilters(rows, q, params, ctx.now);
   const keys = distinctKeys(parentRows ?? [], q.via.parentField);
   return keys.map((key, i) => {
     const base = structuredClone(rows.length ? (rows[i % rows.length] as StudioRow) : {});
@@ -344,6 +354,108 @@ function genericRows(ctx: SampleCtx, queryId: QueryId, q: StudioQuery, params: S
     setPath(base, q.via.field, key);
     return base;
   });
+}
+
+/**
+ * Make generic rows honour a query's constant and page-param filters: `eq`, `in` and `is_null` values
+ * are written into the rows (an `in` list cycles across them), ranges and `ilike` nudge values that
+ * miss, then every filter is applied as the server would. Fixture rows are filtered, not seeded.
+ */
+function satisfyFilters(rows: StudioRow[], q: StudioQuery, params: StudioParamValues, now: number): StudioRow[] {
+  const filters = studioQueryFilters(q).flatMap((f) => {
+    const value = "const" in f.value ? f.value.const : "param" in f.value ? params[f.value.param] : undefined;
+    if ("input" in f.value || (!("const" in f.value) && !isPresent(value))) return [];
+    return [{ field: f.field, op: f.op, value: materialize(value as StudioScalar, now) as unknown }];
+  });
+  if (filters.length === 0) return rows;
+  const seeded = rows.map((source, i) => {
+    const row = structuredClone(source);
+    for (const { field, op, value } of filters) {
+      const actual = readField(row, field);
+      if (op === "eq" && !Array.isArray(value)) setPath(row, field, value);
+      else if (op === "in") {
+        const list = Array.isArray(value) ? value : [value];
+        if (list.length) setPath(row, field, list[i % list.length]);
+      } else if (op === "is_null") setPath(row, field, value === false ? (actual ?? `${field.split(".").at(-1)} ${i + 1}`) : null);
+      else if (op === "ilike" && typeof value === "string" && !holds(op, actual, value)) setPath(row, field, actual == null ? value : `${String(actual)} ${value}`);
+      else if (op !== "neq" && !holds(op, actual, value)) {
+        const nudged = nudge(op, value, i);
+        if (nudged !== undefined) setPath(row, field, nudged);
+      }
+    }
+    return row;
+  });
+  return seeded.filter((row) => filters.every(({ field, op, value }) => holds(op, readField(row, field), value)));
+}
+
+/** A value on the right side of a range bound: numbers step by row, ISO dates by days. */
+function nudge(op: StudioFilterOp, bound: unknown, i: number): StudioScalar | undefined {
+  const up = op === "gt" || op === "gte";
+  const step = (i + (op === "gt" || op === "lt" ? 1 : 0)) * (up ? 1 : -1);
+  if (typeof bound === "number") return bound + step * (Number.isInteger(bound) ? 1 : 0.5);
+  if (typeof bound === "string" && /^\d{4}-\d{2}-\d{2}/.test(bound)) {
+    const t = new Date(bound).getTime();
+    if (Number.isFinite(t)) return new Date(t + step * 86_400_000).toISOString();
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Realistic generic values
+// ---------------------------------------------------------------------------
+
+const VOCAB: readonly [RegExp, readonly string[]][] = [
+  [/^(status|state)$/, ["Open", "In progress", "Blocked", "Done"]],
+  [/stage|phase|pipeline/, ["Lead", "Qualified", "Proposal", "Won"]],
+  [/priority|severity|urgency/, ["High", "Medium", "Low"]],
+  [/region|territory|zone/, ["West", "Central", "East", "South"]],
+  [/city|town/, ["San Francisco", "Austin", "Chicago", "New York", "Seattle", "Denver"]],
+  [/country|nation/, ["United States", "Canada", "Mexico", "United Kingdom"]],
+  [/team|department|division/, ["Operations", "Sales", "Support", "Engineering"]],
+  [/category|type|kind|group|segment|tag|channel/, ["Hardware", "Software", "Services", "Support"]],
+  [/compan|account|organi[sz]ation|vendor|client|customer|supplier|brand/, ["Northwind Traders", "Acme Corp", "Globex", "Initech", "Umbrella Labs", "Stark Supply"]],
+  [/product|item|sku|model/, ["Standing desk", "Monitor arm", "Ergo chair", "Desk lamp", "USB-C dock", "Cable kit"]],
+  [/project|campaign|initiative/, ["Website refresh", "Q3 launch", "Warehouse move", "Partner portal", "Mobile app", "Pricing study"]],
+  [/title|subject|task|summary|label|headline/, ["Quarterly review", "Onboard new hire", "Update pricing page", "Ship release 2.4", "Audit vendor contracts", "Plan team offsite"]],
+  [/description|notes?$|body|comment|details|message|bio/, [
+    "Follow up after the kickoff call.", "Waiting on the signed contract.", "Ready for a final review.",
+    "Needs a budget estimate first.", "Shared with the whole team.", "Moved to next week by request.",
+  ]],
+  [/address|street|location|site|store|warehouse/, ["120 Market St", "48 Pine Ave", "9 Harbor Rd", "301 Elm St", "77 Lake Dr", "15 Oak Ct"]],
+  [/name|owner|assignee|contact|person|manager|rep|author|agent|user|member|employee|driver/, ["Maya Chen", "Jordan Patel", "Alex Rivera", "Sam Okafor", "Priya Nair", "Leo Martins"]],
+];
+
+/** The vocabulary for a field path, keyed by the last segment (`owner.name` reads as "owner"). */
+function vocabFor(path: string, resource: string): readonly string[] | undefined {
+  const segments = path.split(".");
+  const last = segments.at(-1) ?? path;
+  const key = (last === "name" || last === "title") && segments.length > 1 ? (segments.at(-2) ?? last) : last;
+  // A bare `name` follows the resource: products, companies, projects and places get their own nouns.
+  const subject = key === "name" && /compan|account|organi|vendor|client|customer|product|item|project|campaign|location|store|site|warehouse/.test(resource.toLowerCase())
+    ? resource.toLowerCase() : key.toLowerCase();
+  return VOCAB.find(([re]) => re.test(subject))?.[1];
+}
+
+/**
+ * Replace the protocol generator's placeholder text (`status 3`, `Sample name 2`) with realistic words
+ * from a small fixed vocabulary, so cards, Kanban columns, charts and choices look like real data.
+ * Deterministic; ids, numbers, dates, emails and phones are untouched, and the same column name gets the
+ * same words across resources (a status choice filters a status list).
+ */
+function realisticRow(row: StudioRow, resource: string, prefix = ""): StudioRow {
+  const out: StudioRow = {};
+  for (const [key, value] of Object.entries(row)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (isRecord(value)) {
+      out[key] = realisticRow(value, resource, path);
+      continue;
+    }
+    const spaced = key.replace(/_/g, " ");
+    const match = typeof value === "string" ? new RegExp(`^(?:Sample )?${spaced.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} (\\d+)$`).exec(value) : null;
+    const vocab = match ? vocabFor(path, resource) : undefined;
+    out[key] = match && vocab ? (vocab[(Number(match[1]) - 1) % vocab.length] as string) : value;
+  }
+  return out;
 }
 
 function fixtureRows(

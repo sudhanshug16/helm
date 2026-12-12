@@ -21,6 +21,8 @@ import {
   STUDIO_MAX_OPS_PER_EDIT,
   STUDIO_READ_TOOLS,
   STUDIO_RESERVED_TOOLS,
+  studioCatalogPrompt,
+  type StudioAskTurn,
   type StudioBatchAction,
   type StudioComponent,
   type StudioConnectionMetadata,
@@ -42,9 +44,10 @@ import { HELMD_VERSION } from "../config";
 import { LlmError } from "../llm/types";
 import type { HelmDaemon } from "../server";
 import { errorMessage } from "../util/log";
+import { SAMPLE_CONNECTION } from "./connections";
 
 /**
- * App Builder suggestions for Helm Studio (`studio.suggest`).
+ * App Builder proposals for Helm Studio (`studio.suggest` and `studio.ask`).
  *
  * One bounded request to the owner's configured model (the App Builder role
  * when one exists, else the default agent) through Helm's own routing: the
@@ -52,12 +55,11 @@ import { errorMessage } from "../util/log";
  * an empty working directory and every permission / fs / terminal request
  * refused. The model sees only design context: the App document (which holds
  * no rows or credentials), the anchor, the connection ids its role is granted
- * and metadata the author explicitly discovered for those connections.
+ * and schema metadata for those connections.
  *
  * The reply is parsed strictly into typed ops, checked against the anchor's
  * scope, id ownership and the role's MCP grants, applied to a virtual copy and
- * validated. Nothing is saved: the author previews the proposal and accepts it
- * through `studio.save` with the same `baseRevision`.
+ * validated. Only the Ask worker can commit a checked proposal directly.
  */
 
 export const STUDIO_APP_BUILDER_SLUG = "app-builder";
@@ -67,9 +69,10 @@ export const STUDIO_SUGGEST_TIMEOUT_MS = 120_000;
 const MAX_RESOURCES_PER_CONNECTION = 40;
 const MAX_COLUMNS_PER_RESOURCE = 150;
 const MAX_ENUM_VALUES = 50;
+const MAX_METADATA_CHARS = 32_000;
 const MAX_CONTEXT_ISSUES = 30;
 const MAX_SUMMARY_LINES = 12;
-const FRESH_IDS = { page: 4, component: 8, query: 8 } as const;
+const FRESH_IDS = { page: 4, component: 8, query: 8, definition: 4 } as const;
 
 export type StudioSuggestFailure =
   /** No usable model, credential or harness; or the request failed or timed out. */
@@ -98,7 +101,7 @@ export class StudioSuggestError extends HelmError {
   }
 }
 
-const MANUAL_HINT = "Nothing was changed; you can still make this edit in the editor.";
+const MANUAL_HINT = "Nothing was changed. Try a more specific request or edit the draft directly.";
 
 /** The strict shape the model must reply with. */
 const ModelReplySchema = z.strictObject({
@@ -117,7 +120,11 @@ const ModelReplySchema = z.strictObject({
  * mismatched request, and `StudioSuggestError` when the model is unavailable
  * or its reply cannot be used.
  */
-export async function suggestStudioEdit(d: HelmDaemon, doc: AppDoc, input: StudioSuggestInput, signal?: AbortSignal): Promise<StudioProposal> {
+export async function suggestStudioEdit(
+  d: HelmDaemon, doc: AppDoc, input: StudioSuggestInput, signal?: AbortSignal,
+  /** Only the daemon's Ask worker supplies prior turns and freshly selected metadata. */
+  previous?: readonly StudioAskTurn[],
+): Promise<StudioProposal> {
   const req = StudioSuggestInputSchema.parse(input);
   const draft = AppDocSchema.parse(doc);
   if (req.appId !== draft.id) throw new HelmError("bad_request", `Suggestion is for App ${req.appId}, not ${draft.id}.`);
@@ -131,19 +138,21 @@ export async function suggestStudioEdit(d: HelmDaemon, doc: AppDoc, input: Studi
 
   const role = builderRole(d);
   if (!role) throw new StudioSuggestError("model_unavailable", `No agent is configured to build Apps. ${MANUAL_HINT}`);
-  const connections = allowedConnections(d, role);
+  const connections = allowedConnections(d, role).filter((c) => !previous || req.metadata?.some((m) => m.connection === c.id));
   const metadata = (req.metadata ?? []).filter((m) => connections.some((c) => c.id === m.connection));
 
   const freshIds = {
     page: Array.from({ length: FRESH_IDS.page }, () => newStudioId("page")),
     component: Array.from({ length: FRESH_IDS.component }, () => newStudioId("component")),
     query: Array.from({ length: FRESH_IDS.query }, () => newStudioId("query")),
+    definition: Array.from({ length: FRESH_IDS.definition }, () => newStudioId("definition")),
   };
-  const user = buildUserMessage({ doc: draft, anchor: req.anchor, prompt: req.prompt, connections, metadata, freshIds });
+  const user = buildUserMessage({ doc: draft, anchor: req.anchor, prompt: req.prompt, connections, metadata, freshIds, previous });
   const text = await completeOnce(d, role.modelConfig, SYSTEM_PROMPT, user, signal);
   return proposalFromReply(draft, req.anchor, text, {
     metadata,
     allowedConnectionIds: connections.map((c) => c.id),
+    automatic: previous !== undefined,
   });
 }
 
@@ -156,17 +165,11 @@ export type ProposalCheckContext = {
   metadata: readonly StudioConnectionMetadata[];
   /** Connection ids the App Builder role is granted (registered and enabled). */
   allowedConnectionIds: readonly string[];
+  automatic?: boolean;
 };
 
-/**
- * Turn a raw model reply into a checked proposal: strict parse, anchor scope,
- * id ownership, grants, then apply to a virtual copy and validate. Pure: `doc`
- * is never mutated.
- */
-export function proposalFromReply(doc: AppDoc, anchor: StudioSuggestAnchor, text: string, ctx: ProposalCheckContext): StudioProposal {
-  const reply = parseModelReply(text);
-  const ops = reply.ops;
-
+/** Check scope, ownership and grants on the draft these operations will edit. */
+export function checkStudioOps(doc: AppDoc, anchor: StudioSuggestAnchor, ops: readonly StudioOp[], ctx: ProposalCheckContext): void {
   const scope = checkProposalScope(doc, anchor, ops);
   if (!scope.ok) {
     const first = scope.outOfScope[0];
@@ -178,7 +181,12 @@ export function proposalFromReply(doc: AppDoc, anchor: StudioSuggestAnchor, text
   if (ownership) throw new StudioSuggestError("out_of_scope", `${ownership.message} ${MANUAL_HINT}`, { opIndex: ownership.opIndex });
   const grant = checkGrants(doc, ops, ctx);
   if (grant) throw new StudioSuggestError("not_allowed", `${grant.message} ${MANUAL_HINT}`, { opIndex: grant.opIndex });
+}
 
+export function proposalFromReply(doc: AppDoc, anchor: StudioSuggestAnchor, text: string, ctx: ProposalCheckContext): StudioProposal {
+  const reply = parseModelReply(text);
+  const ops = reply.ops;
+  checkStudioOps(doc, anchor, ops, ctx);
   const applied = applyStudioEdit(doc, { baseRevision: doc.revision, ops }, { metadata: ctx.metadata });
   if (!applied.ok) {
     if (applied.reason === "op_failed") {
@@ -205,6 +213,8 @@ export function parseModelReply(text: string): { summary: string; ops: StudioOp[
   if (json === undefined) throw new StudioSuggestError("malformed", `The assistant did not return a proposal. ${MANUAL_HINT}`);
   const parsed = ModelReplySchema.safeParse(json);
   if (!parsed.success) {
+    const declined = z.strictObject({ summary: z.string().trim().min(1).max(500), ops: z.array(StudioOpSchema).max(0) }).safeParse(json);
+    if (declined.success) throw new StudioSuggestError("malformed", `${declined.data.summary} ${MANUAL_HINT}`);
     const issue = parsed.error.issues[0];
     const where = issue?.path.length ? ` at ${issue.path.map(String).join(".")}` : "";
     throw new StudioSuggestError("malformed", `The assistant's proposal is not a valid Studio edit${where}: ${issue?.message ?? "invalid"}. ${MANUAL_HINT}`);
@@ -230,7 +240,7 @@ function extractJsonObject(text: string): unknown {
   return undefined;
 }
 
-function checkAnchor(doc: AppDoc, anchor: StudioSuggestAnchor): void {
+export function checkAnchor(doc: AppDoc, anchor: StudioSuggestAnchor): void {
   if (anchor.kind === "page" && !doc.pages[anchor.pageId]) throw new HelmError("not_found", `Page ${anchor.pageId} is not in this draft.`);
   if (anchor.kind === "component" && (!doc.components[anchor.componentId] || !pageOfComponent(doc, anchor.componentId))) {
     throw new HelmError("not_found", `Component ${anchor.componentId} is not on a page of this draft.`);
@@ -285,9 +295,10 @@ function checkIdOwnership(doc: AppDoc, anchor: StudioSuggestAnchor, ops: readonl
       for (const ref of componentQueryRefs(op.component)) {
         const q = doc.queries[ref];
         if (!q || before.has(ref)) continue;
-        // Newly reading an existing query is fine only as a read-only record on the same page.
+        // Widgets and custom instances can display a list without taking ownership.
         const byOther = owner(ref);
-        if (q.kind !== "get" || q.pageId !== pageOfComponent(doc, anchor.componentId)) {
+        const sharedList = q.kind === "list" && (op.component.type === "widget" || op.component.type === "custom");
+        if ((!sharedList && q.kind !== "get") || q.pageId !== pageOfComponent(doc, anchor.componentId)) {
           return { opIndex: i, message: `The suggestion would take over query ${ref}${byOther ? ` from ${byOther}` : ""}.` };
         }
       }
@@ -311,8 +322,14 @@ function checkGrants(doc: AppDoc, ops: readonly StudioOp[], ctx: ProposalCheckCo
     const op = ops[i] as StudioOp;
     if (op.op === "upsertQuery") {
       const prev = queries.get(op.queryId);
-      if (!allowed.has(op.query.connection) && prev?.connection !== op.query.connection) {
+      if (!allowed.has(op.query.connection) && (ctx.automatic || prev?.connection !== op.query.connection)) {
         return { opIndex: i, message: `The App Builder is not granted MCP connection "${op.query.connection}".` };
+      }
+      if (ctx.automatic && prev && prev.connection !== op.query.connection) {
+        return { opIndex: i, message: "The edit tried to switch an existing query to a different MCP server. Keep its current connection." };
+      }
+      if (ctx.automatic && !prev && ctx.metadata.filter((m) => m.resources.some((r) => r.resource === op.query.resource)).length > 1) {
+        return { opIndex: i, message: `Several MCP servers have ${op.query.resource}. Name the server to use in Ask.` };
       }
       queries.set(op.queryId, op.query);
     }
@@ -321,7 +338,16 @@ function checkGrants(doc: AppDoc, ops: readonly StudioOp[], ctx: ProposalCheckCo
       const prev = components.get(op.componentId);
       const prevAction = prev?.type === "table" ? prev.batchAction : undefined;
       const next = op.component.type === "table" ? op.component.batchAction : undefined;
-      if (next && !sameActionTarget(prevAction, next)) {
+      if (ctx.automatic) {
+        for (const ref of componentQueryRefs(op.component)) {
+          const query = queries.get(ref);
+          const existingSample = query?.connection === SAMPLE_CONNECTION && prev && componentQueryRefs(prev).includes(ref);
+          if (query && !existingSample && !allowed.has(query.connection)) {
+            return { opIndex: i, message: `The App Builder cannot use MCP connection "${query.connection}". Check the agent’s access and try again.` };
+          }
+        }
+      }
+      if (next && (!sameActionTarget(prevAction, next) || (ctx.automatic && JSON.stringify(prevAction) !== JSON.stringify(next)))) {
         if (!allowed.has(next.connection)) return { opIndex: i, message: `The App Builder is not granted MCP connection "${next.connection}".` };
         if (STUDIO_RESERVED_TOOLS.includes(next.tool)) return { opIndex: i, message: `${next.tool} cannot be an action.` };
         const tools = toolsOf(next.connection);
@@ -364,34 +390,60 @@ function builderRole(d: HelmDaemon): AgentRole | undefined {
 }
 
 /** Enabled, registered MCP servers the role may use: ids and display names only. */
-function allowedConnections(d: HelmDaemon, role: AgentRole): { id: string; name: string }[] {
+export function allowedConnections(d: HelmDaemon, role = builderRole(d)): { id: string; name: string }[] {
+  if (!role) return [];
   return d.mcpClients
     .list()
     .filter((s) => s.enabled && roleAllowsMcpServer(role, s.id))
     .map((s) => ({ id: s.id, name: s.name || s.id }));
 }
 
-/** Bound metadata so the request stays small; resources the App uses come first. */
-function trimMetadata(doc: AppDoc, meta: StudioConnectionMetadata): unknown {
+/** Keep whole JSON entries. A large resource can still provide a few columns. */
+function fitMetadata<T>(items: T[], budget: number, compact?: (item: T) => T): T[] {
+  const kept: T[] = [];
+  for (const item of items) {
+    let value = item;
+    let length = JSON.stringify(value).length + 1;
+    if (length > budget && compact) {
+      value = compact(item);
+      length = JSON.stringify(value).length + 1;
+    }
+    if (length > budget) continue;
+    kept.push(value);
+    budget -= length;
+  }
+  return kept;
+}
+
+/** Bound metadata so the request stays small. Resources the App uses come first. */
+function trimMetadata(doc: AppDoc, meta: StudioConnectionMetadata, budget: number): unknown {
   const used = new Set(Object.values(doc.queries).filter((q) => q.connection === meta.connection).map((q) => q.resource));
-  const resources = [...meta.resources].sort((a, b) => Number(used.has(b.resource)) - Number(used.has(a.resource))).slice(0, MAX_RESOURCES_PER_CONNECTION);
-  return {
-    connection: meta.connection,
-    tools: meta.tools.map((t) => ({
+  const priority = new Set(STUDIO_RESERVED_TOOLS);
+  for (const c of Object.values(doc.components)) {
+    if (c.type === "table" && c.batchAction?.connection === meta.connection) priority.add(c.batchAction.tool);
+  }
+  const tools = [...meta.tools].sort((a, b) => Number(priority.has(b.name)) - Number(priority.has(a.name)))
+    .slice(0, 60).map((t) => ({
       name: t.name,
       ...(t.arrayMaxItems ? { arrayMaxItems: t.arrayMaxItems } : {}),
       ...(t.readOnlyHint !== undefined ? { readOnlyHint: t.readOnlyHint } : {}),
-    })),
-    resources: resources.map((r) => ({
+    }));
+  const includedTools = fitMetadata(tools, budget / 3);
+  const remaining = budget - JSON.stringify(includedTools).length;
+  const schemas = [...meta.resources].sort((a, b) => Number(used.has(b.resource)) - Number(used.has(a.resource)))
+    .slice(0, MAX_RESOURCES_PER_CONNECTION).map((r) => ({
       resource: r.resource,
       columns: r.columns.slice(0, MAX_COLUMNS_PER_RESOURCE).map((c) => (c.type ? `${c.name}:${c.type}` : c.name)),
       ...(r.enums && Object.keys(r.enums).length
-        ? { enums: Object.fromEntries(Object.entries(r.enums).map(([k, v]) => [k, v.slice(0, MAX_ENUM_VALUES)])) }
+        ? { enums: Object.fromEntries(Object.entries(r.enums).slice(0, 30).map(([k, v]) => [k, v.slice(0, MAX_ENUM_VALUES)])) }
         : {}),
       ...(r.includes.length ? { includes: r.includes } : {}),
       ...(r.scopes.length ? { scopes: r.scopes } : {}),
       ...(r.extraFields.length ? { extraFields: r.extraFields } : {}),
-    })),
+    }));
+  const resources = fitMetadata(schemas, remaining, (r) => ({ resource: r.resource, columns: r.columns.slice(0, 60) }));
+  return {
+    connection: meta.connection, tools: includedTools, resources,
     ...(meta.resources.length > resources.length ? { moreResources: meta.resources.length - resources.length } : {}),
   };
 }
@@ -404,7 +456,7 @@ function anchorContext(doc: AppDoc, anchor: StudioSuggestAnchor): Record<string,
       kind: "page",
       pageId: anchor.pageId,
       pageName: page?.name,
-      mayChange: "components on this page, queries on this page, and this page's name/params/returnTo (updatePage)",
+      mayChange: "components on this page and their unshared definitions, queries on this page, and this page's name/params/returnTo (updatePage)",
       components: page?.components ?? [],
       queries: Object.entries(doc.queries).filter(([, q]) => q.pageId === anchor.pageId).map(([id]) => id),
     };
@@ -417,7 +469,7 @@ function anchorContext(doc: AppDoc, anchor: StudioSuggestAnchor): Record<string,
     pageId,
     pageName: pageId ? doc.pages[pageId]?.name : undefined,
     component: doc.components[anchor.componentId],
-    mayChange: "only this component (updateComponent with its id) and the queries listed in ownedQueries, plus new queries on its page that it reads",
+    mayChange: "this component (updateComponent with its id), its unshared custom definition or a new definition for it, the queries in ownedQueries and new queries on its page that it reads",
     ownedQueries: [...owned],
     readOnlyQueries: [...sharedWith.keys()],
     otherComponentsOnPage: (pageId ? doc.pages[pageId]?.components ?? [] : [])
@@ -432,13 +484,15 @@ function buildUserMessage(input: {
   prompt: string;
   connections: { id: string; name: string }[];
   metadata: readonly StudioConnectionMetadata[];
-  freshIds: { page: string[]; component: string[]; query: string[] };
+  freshIds: { page: string[]; component: string[]; query: string[]; definition: string[] };
+  previous?: readonly StudioAskTurn[];
 }): string {
   const { doc } = input;
   const links = analyzeAppLinks(doc);
   const validation = validateApp(doc, { metadata: input.metadata });
   const context = {
     app: doc,
+    previous: input.previous?.map((t) => ({ prompt: t.prompt.slice(0, 800), status: t.status, summary: t.summary, revision: t.revision })),
     anchor: anchorContext(doc, input.anchor),
     pages: Object.entries(doc.pages).map(([id, p]) => ({
       id,
@@ -449,7 +503,7 @@ function buildUserMessage(input: {
       ...(p.returnTo ? { returnTo: p.returnTo } : {}),
     })),
     connections: input.connections,
-    metadata: input.metadata.map((m) => trimMetadata(doc, m)),
+    metadata: input.metadata.map((m) => trimMetadata(doc, m, Math.floor(MAX_METADATA_CHARS / input.metadata.length))),
     connectionsWithoutMetadata: input.connections.filter((c) => !input.metadata.some((m) => m.connection === c.id)).map((c) => c.id),
     currentIssues: validation.issues.slice(0, MAX_CONTEXT_ISSUES).map((i) => ({ severity: i.severity, code: i.code, message: i.message, path: i.path })),
     freshIds: input.freshIds,
@@ -472,7 +526,7 @@ function buildUserMessage(input: {
 // ---------------------------------------------------------------------------
 
 const L = STUDIO_LIMITS;
-const SYSTEM_PROMPT = `You are Helm's App Builder. You propose edits to one Helm Studio App, a declarative JSON document, using typed ops. You never run tools, never fetch data and never see live rows. The author previews your proposal and decides whether to apply it.
+const SYSTEM_PROMPT = `You are Helm's App Builder. You edit one Helm Studio App, a declarative JSON document, using typed ops. You never run tools, never fetch data and never see live rows. A validated edit may automatically save the draft. Never publish. Use context.previous only to interpret follow-ups on this anchor, including requests that clarify a failed request. Failed requests did not change the App.
 
 Reply with exactly one JSON object and nothing else:
 {"summary": "<one or two plain sentences on what changes>", "ops": [<one or more ops>]}
@@ -493,9 +547,10 @@ Reply with exactly one JSON object and nothing else:
   - { kind: "aggregate", via: { parent, parentField, field }, scopes?, filters?, metrics: ["count" | "sum:<field>" | "avg:<field>" | "min:<field>" | "max:<field>"] } -> one grouped ${STUDIO_READ_TOOLS.aggregate}
   - { kind: "get", id: { const: <id> } | { param: <page param> }, includes? } -> ${STUDIO_READ_TOOLS.get}
   }
-  filters: [{ field, op: "eq"|"neq"|"in"|"gt"|"gte"|"lt"|"lte"|"ilike"|"is_null", value }]. A query value is { const: scalar | scalar[] } or { param: <page param> } or { input: <filters component id on the same page>, key: <its field key> }. Queries never read row values; data from one query reaches another only through a lookup/aggregate "via" join. is_null takes { const: true|false }.
+  filters: [{ field, op: "eq"|"neq"|"in"|"gt"|"gte"|"lt"|"lte"|"ilike"|"is_null", value }]. A query value is { const: scalar | scalar[] } or { param: <page param> } or { input: <filters group or standalone input widget id on the same page>, key: <its field key> }. Queries never read row values. Data from one query reaches another through a lookup/aggregate "via" join. is_null takes { const: true|false }.
+${studioCatalogPrompt()}
 - Field paths are "col", "include.col" or "json_col.key". When a list or lookup sets "fields", every column/condition/link that reads a row must use a loaded field (or an included resource's field). A column with "from" reads the joined query's row (for an aggregate: the metric key such as "count", or the group key).
-- Links: { kind: "page", pageId, params?: { [name]: value } } | { kind: "app", appId, pageId?, params? } | { kind: "site", siteId } | { kind: "mailto" } | { kind: "tel" }. Link param values are { const } | { param } | { row: <field path> } (row only on a table column, rowLink, rowButtons or detail field). mailto/tel only on a table column or detail field. A link to a page must pass all its required params. Give each linked page returnTo so it shows a Back control.
+- Links: { kind: "page", pageId, params?: { [name]: value } } | { kind: "app", appId, pageId?, params? } | { kind: "site", siteId } | { kind: "mailto" } | { kind: "tel" }. Link param values are { const } | { param } | { row: <field path> } (row only on a table column, rowLink, rowButtons, detail field or a list/cards/kanban/map widget's row link). mailto/tel only on a table column or detail field. A link to a page must pass all its required params. Give each linked page returnTo so it shows a Back control.
 - batchAction (tables only): { label, connection, tool, input: { [arg]: { const } | { param } | { selection: true } }, maxSelected? (<= ${L.maxSelection}), record?: <get query on the page>, window?: { field, fromMinutes?, toMinutes? }, confirm: { title, message?, confirmLabel? }, tone?: "neutral"|"accent"|"danger" }. Exactly one input arg holds { selection: true }; the table needs "selection". tool must be one of the connection's metadata tools and never ${STUDIO_RESERVED_TOOLS.join(", ")}. Confirm text may use {count} and {record.<field>} (needs record). Never add a write action unless the author asks for it.
 
 # Ops
@@ -508,17 +563,19 @@ Reply with exactly one JSON object and nothing else:
 - { "op": "updateComponent", componentId, component }   (replaces the whole component: repeat every property you keep)
 - { "op": "moveComponent", componentId, index }
 - { "op": "removeComponent", componentId }   (queries nothing else reads are dropped with it)
+- { "op": "upsertDefinition", definitionId, definition }   (before a component that uses it)
+- { "op": "removeDefinition", definitionId }   (App scope, after detaching all instances)
 - { "op": "upsertQuery", queryId, query }   (creates or replaces; a query never moves between pages)
 - { "op": "removeQuery", queryId }   (only once nothing reads it)
 Ops apply in order. Create a query before the component that reads it.
 
 # Rules
-- Stay inside context.anchor.mayChange. Never edit, take over or remove anything outside it, and never reuse an existing id for something new. For new pages, components and queries use ids from context.freshIds, each at most once.
+- Stay inside context.anchor.mayChange. Never edit, take over or remove anything outside it, and never reuse an existing id for something new. For new pages, components, queries and definitions use ids from context.freshIds, each at most once.
 - Only use connections listed in context.connections. Keep an existing query's connection unless the author asks to change it. When context.metadata covers a connection, use only its resources, fields, includes, scopes and tools; never invent fields. Without metadata, prefer fields already used in the App and say in the summary that the author should refresh fields.
 - At most ${L.pageCallBudget} queries per page. A table reads one list query and no two tables share one. Lookups and aggregates join a list query on the same page (one level, no chains). Sort and sortable columns only on the resource's own (non-dotted) fields; joined columns are never sortable.
 - Work for blank Apps too: a useful page is usually filters + table bound to a list query, with lookups or aggregates for related names and counts and a row link to a detail page (params { id }, a get query on { param: "id" }, returnTo the list page).
 - Keep the proposal minimal and focused on the request. Write labels in plain language.
-- If the request cannot be done within these rules, still reply with the closest small valid change and explain the gap in the summary.`;
+- If the request cannot be done within these rules, reply with an empty ops array and explain what information or access the author needs. Never substitute an unrelated edit.`;
 
 // ---------------------------------------------------------------------------
 // The one bounded model request

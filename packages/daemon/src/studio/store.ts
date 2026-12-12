@@ -3,11 +3,14 @@ import {
   AppDocSchema,
   type AppId,
   AppIdSchema,
+  type StudioAskTurn,
+  StudioAskTurnSchema,
   type StudioConnectionMetadata,
   StudioConnectionIdSchema,
   StudioConnectionMetadataSchema,
   type StudioHistoryEntry,
   StudioHistoryEntrySchema,
+  type StudioSuggestAnchor,
   Timestamp,
 } from "@helm/protocol";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
@@ -25,7 +28,7 @@ import { errorMessage, type Logger } from "../util/log";
  * action results or credentials.
  *
  * Layout:
- *   apps/<appId>/record.json          head: draft, published copy, history (commit point)
+ *   apps/<appId>/record.json          head: draft, published copy, history, Ask turns (commit point)
  *   apps/<appId>/revisions/<n>.json   draft snapshot per revision (History / Undo)
  *   metadata/<connection>.json        last explicit field discovery for a connection
  *
@@ -42,6 +45,13 @@ export const STUDIO_STORE_VERSION = 1 as const;
 export const STUDIO_MAX_HISTORY = 500;
 /** Draft snapshots kept per App; the published revision's snapshot is always kept. */
 export const STUDIO_MAX_SNAPSHOTS = 500;
+const MAX_ASK_TURNS = 200;
+
+export function sameAnchor(a: StudioSuggestAnchor, b: StudioSuggestAnchor): boolean {
+  if (a.kind === "app") return b.kind === "app";
+  if (a.kind === "page") return b.kind === "page" && a.pageId === b.pageId;
+  return b.kind === "component" && a.componentId === b.componentId;
+}
 
 const AppRecordSchema = z.object({
   version: z.literal(STUDIO_STORE_VERSION),
@@ -53,6 +63,8 @@ const AppRecordSchema = z.object({
   publishedAt: Timestamp.nullable(),
   /** Newest first. */
   history: z.array(StudioHistoryEntrySchema),
+  /** Oldest first. Apps saved before Ask have no turns. */
+  turns: z.array(StudioAskTurnSchema).default([]),
 });
 export type StudioAppRecord = z.infer<typeof AppRecordSchema>;
 
@@ -153,10 +165,20 @@ export class StudioStore {
       published: null,
       publishedAt: null,
       history: [{ revision: 0, kind: "create", at, summary: `Created "${draft.name}"` }],
+      turns: [],
     };
     this.writeSnapshot(draft);
     this.writeRecord(record);
     return clone(record);
+  }
+
+  /** Queue or update a turn without advancing the draft or affecting Undo. */
+  putTurn(turn: StudioAskTurn): void {
+    const record = this.requireLive(turn.appId);
+    const index = record.turns.findIndex((t) => t.id === turn.id);
+    if (index < 0) record.turns = [...record.turns, turn].slice(-MAX_ASK_TURNS);
+    else record.turns[index] = turn;
+    this.writeRecord(record);
   }
 
   /**
@@ -167,7 +189,7 @@ export class StudioStore {
     appId: AppId,
     baseRevision: number,
     next: AppDoc,
-    entry: { kind: "save" | "restore"; summary?: string; restoredFrom?: number },
+    entry: { kind: "save" | "restore"; summary?: string; restoredFrom?: number; turnId?: string },
   ): StudioAppRecord {
     const current = this.requireLive(appId);
     if (current.draft.revision !== baseRevision) {
@@ -190,9 +212,33 @@ export class StudioStore {
       draft,
       history: [historyEntry, ...current.history].slice(0, STUDIO_MAX_HISTORY),
     };
+    if (entry.turnId) {
+      // The revision and its completed turn share one commit point. Only this
+      // queue's own saves can advance the base of an already queued follow-up.
+      const turn = record.turns.find((t) => t.id === entry.turnId);
+      if (!turn || turn.status !== "running") throw new Error("Ask turn is no longer running.");
+      const originalBase = turn.baseRevision;
+      turn.baseRevision = baseRevision;
+      turn.status = "applied";
+      turn.revision = draft.revision;
+      turn.updatedAt = at;
+      turn.summary = historyEntry.summary;
+      for (const next of record.turns) {
+        if (next.status !== "queued") continue;
+        if (next.baseRevision === baseRevision || (next.baseRevision === originalBase && sameAnchor(next.anchor, turn.anchor))) {
+          next.baseRevision = draft.revision;
+        }
+      }
+    }
     this.writeSnapshot(draft);
     this.writeRecord(record);
-    this.pruneSnapshots(record);
+    // The save (including any Ask turn) has already committed. A problem
+    // pruning old snapshots must not make the caller treat it as failed.
+    try {
+      this.pruneSnapshots(record);
+    } catch (e) {
+      this.opts.logger?.warn("studio: unable to prune snapshots", { area: "studio", appId, error: errorMessage(e) });
+    }
     return clone(record);
   }
 
@@ -357,6 +403,18 @@ export class StudioStore {
         // Leave the file for inspection; a corrupt App never breaks the others.
         this.opts.logger?.warn("studio: skipping unreadable App record", { area: "studio", appId: name, error: errorMessage(e) });
       }
+    }
+    // Interrupted model calls cannot be resumed safely. Applied turns were
+    // committed atomically with their drafts and must never be run again.
+    for (const record of records.values()) {
+      const interrupted = record.turns.filter((t) => t.status === "queued" || t.status === "running");
+      if (!interrupted.length) continue;
+      for (const turn of interrupted) {
+        turn.status = "failed";
+        turn.error = "Helm restarted before this edit finished. Send it again to retry.";
+        turn.updatedAt = this.now();
+      }
+      this.writeRecord(record);
     }
     return records;
   }

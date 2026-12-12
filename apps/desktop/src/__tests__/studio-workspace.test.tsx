@@ -10,11 +10,16 @@ import {
   readField,
   rowIdOf,
   type StudioConnectionMetadata,
+  STUDIO_COMPONENT_CATALOG,
   type StudioOp,
   type StudioTableComponent,
   validateApp,
 } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { Builder } from "../views/studio/Builder";
+import { duplicateOps, duplicateReason } from "../views/studio/duplicate";
+import { AskStore } from "../views/studio/ask";
+import { insertOps } from "../views/studio/InsertPalette";
 import { DraftController } from "../views/studio/draft";
 import {
   bindTableOps,
@@ -23,7 +28,6 @@ import {
   formatValue,
   newDetailPageOps,
   opsToBuild,
-  rebindOps,
   reconnectOptions,
   resourceFieldOptions,
   retargetTemplate,
@@ -168,20 +172,227 @@ describe("Studio draft persistence", () => {
     const fake = fakeStudio({ now: NOW, metadata: { "ops-db": metaFor("ops-db") } });
     const doc = await createStarter(fake);
     const controller = new DraftController(fake.api, await fake.api.get(doc.id));
-    // Sample data can't publish (the sample connection has no live metadata).
-    const blocked = await controller.publish();
-    expect(blocked.ok).toBe(false);
-    controller.apply(rebindOps(controller.getSnapshot().draft, "ops-db"), "Read data from ops-db");
-    await controller.settled();
-    expect(studioConnections(controller.getSnapshot().confirmed)).toEqual(["ops-db"]);
     const published = await controller.publish();
     expect(published.ok).toBe(true);
+    expect(studioConnections(controller.getSnapshot().confirmed)).toEqual(["ops-db"]);
+    expect(controller.getSnapshot().confirmed.revision).toBe(doc.revision + 1);
+    expect(fake.methods().filter((method) => method === "studio.publish")).toHaveLength(1);
+    expect(fake.methods()).not.toContain("studio.metadata");
     const liveRevision = controller.getSnapshot().published?.revision;
     controller.apply([{ op: "setApp", name: "Draft only" }], "Rename");
     await controller.settled();
     expect(controller.getSnapshot().published?.revision).toBe(liveRevision);
     expect(controller.getSnapshot().published?.name).toBe("Orientations");
     expect(controller.getSnapshot().summary.hasUnpublishedChanges).toBe(true);
+  });
+});
+
+describe("Studio Ask", () => {
+  test("closing a panel never owns the request, completed drafts refresh and Undo works after a reopen", async () => {
+    let complete!: () => void;
+    const wait = new Promise<void>((resolve) => { complete = resolve; });
+    const fake = fakeStudio({ now: NOW, ask: async (_input, doc) => {
+      await wait;
+      return { summary: "Renamed Home", ops: [{ op: "updatePage", pageId: doc.homePageId, name: "New title" }] };
+    } });
+    const doc = await createStarter(fake);
+    const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+    const ask = AskStore.open("test", doc.id);
+    const anchor = { kind: "page" as const, pageId: doc.homePageId };
+    controller.apply([{ op: "setApp", name: "Mine" }], "Rename App");
+    ask.write(anchor, "Rename this page");
+    const sending = ask.send(fake.api, controller, anchor, "Rename this page");
+    expect(AskStore.open("test", doc.id)).toBe(ask);
+    ask.write(anchor, "And add a filter");
+    await sending;
+    expect(fake.calls.at(-1)).toEqual({ method: "studio.ask", input: { anchor, appId: doc.id, baseRevision: 2, prompt: "Rename this page" } });
+    expect(ask.snapshot().drafts[doc.homePageId]?.prompt).toBe("And add a filter");
+    await ask.refresh(fake.api, controller);
+    expect(ask.snapshot().turns[0]?.status).toBe("running");
+    complete();
+    await settle();
+    await ask.refresh(fake.api, controller);
+    expect(controller.getSnapshot().draft.pages[doc.homePageId]?.name).toBe("New title");
+    expect(controller.getSnapshot().undo.map((u) => u.label)).toEqual(["Rename App", "Renamed Home"]);
+    expect(fake.methods()).not.toContain("studio.publish");
+    const reopened = new DraftController(fake.api, await fake.api.get(doc.id));
+    const again = AskStore.open("test", doc.id);
+    await again.refresh(fake.api, reopened);
+    expect(again.snapshot().turns[0]?.status).toBe("applied");
+    expect(await reopened.undo()).toBe(true);
+    expect(reopened.getSnapshot().draft.pages[doc.homePageId]?.name).toBe(doc.pages[doc.homePageId]?.name);
+    expect(reopened.getSnapshot().draft.name).toBe("Mine");
+  });
+
+  test("failed jobs retain the prompt and retry appends a new turn without clearing a typed follow-up", async () => {
+    let fail = true;
+    const fake = fakeStudio({ now: NOW, ask: () => {
+      if (fail) throw new Error("Try another field");
+      return { summary: "Renamed", ops: [{ op: "setApp", name: "Updated" }] };
+    } });
+    const doc = await createStarter(fake);
+    const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+    const ask = AskStore.open("test", doc.id);
+    const app = { kind: "app" as const };
+    await ask.send(fake.api, controller, app, "Rename App");
+    await ask.refresh(fake.api, controller);
+    expect(ask.snapshot().turns[0]).toMatchObject({ prompt: "Rename App", status: "failed", error: "Try another field" });
+    fail = false;
+    ask.write(app, "Also change the title");
+    await ask.send(fake.api, controller, app, "Rename App", true);
+    await ask.refresh(fake.api, controller);
+    expect(ask.snapshot().turns.map((turn) => turn.status)).toEqual(["failed", "applied"]);
+    expect(ask.snapshot().drafts.app?.prompt).toBe("Also change the title");
+    expect(controller.getSnapshot().draft.name).toBe("Updated");
+  });
+
+  test("submitting on drop waits for the table save and sends the exact new component anchor", async () => {
+    let finish!: () => void;
+    const wait = new Promise<void>((resolve) => { finish = resolve; });
+    const fake = fakeStudio({ now: NOW, ask: ({ anchor }) => {
+      if (anchor.kind !== "component") throw new Error("Expected a table anchor");
+      return { summary: "Named the table", ops: [{ op: "updateComponent", componentId: anchor.componentId, component: { type: "table", columns: [], title: "Sessions" } }] };
+    } });
+    const created = await fake.api.create({ name: "Blank" });
+    const api = { ...fake.api, save: async (...args: Parameters<typeof fake.api.save>) => { await wait; return fake.api.save(...args); } };
+    const controller = new DraftController(api, { ...created, published: null });
+    const { ops, componentId } = insertOps(created.draft, created.draft.homePageId, { type: "table" }, 0);
+    controller.apply(ops, "Insert table");
+    const ask = AskStore.open("test", created.draft.id);
+    const anchor = { kind: "component" as const, componentId };
+    const sending = ask.send(api, controller, anchor, "Show sessions");
+    await settle();
+    expect(fake.methods()).toEqual(["studio.create"]);
+    finish();
+    await sending;
+    expect(fake.methods()).toEqual(["studio.create", "studio.save", "studio.ask"]);
+    expect(fake.calls.at(-1)?.input).toEqual({ appId: created.draft.id, baseRevision: 1, anchor, prompt: "Show sessions" });
+    await ask.refresh(api, controller);
+    expect(controller.getSnapshot().draft.components[componentId]).toMatchObject({ title: "Sessions" });
+  });
+
+  test("a title change racing an Ask binding keeps the new query and columns", async () => {
+    const fake = fakeStudio({ now: NOW });
+    const doc = await createStarter(fake);
+    const { sessions } = parts(doc);
+    const before = doc.components[sessions] as StudioTableComponent;
+    const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+    const refreshed = { ...before, columns: before.columns.slice(1) };
+    const remote = await fake.api.save(doc.id, doc.revision, [{ op: "updateComponent", componentId: sessions, component: refreshed }]);
+    expect(remote.ok).toBe(true);
+    controller.apply([{ op: "updateComponent", componentId: sessions, component: { ...before, title: "Mine" } }], "Edit title");
+    await controller.settled();
+    expect(controller.getSnapshot().draft.components[sessions]).toEqual({ ...refreshed, title: "Mine" });
+  });
+
+  test("offline drafts and unsent requests survive a failed send and navigation, scoped by pod and anchor", async () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const entries = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: (key: string, value: string) => entries.set(key, value),
+      removeItem: (key: string) => entries.delete(key),
+    } });
+    try {
+      let offline = false;
+      const fake = fakeStudio({ now: NOW, failSave: () => offline ? new Error("Offline") : undefined });
+      const doc = await createStarter(fake);
+      const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+      const ask = AskStore.open("first", doc.id);
+      const app = { kind: "app" as const };
+      ask.write(app, "Change this App");
+      ask.write({ kind: "page", pageId: doc.homePageId }, "Change this page");
+      offline = true;
+      controller.apply([{ op: "setApp", name: "Pending" }]);
+      await ask.send(fake.api, controller, app, "Change this App");
+      expect(ask.snapshot().failed?.error).toContain("Save the draft");
+      expect(fake.methods()).not.toContain("studio.ask");
+      expect(AskStore.open("second", doc.id).snapshot().drafts).toEqual({});
+      const reopened = AskStore.open("first", doc.id);
+      expect(reopened.snapshot().drafts.app?.prompt).toBe("Change this App");
+      expect(reopened.snapshot().drafts[doc.homePageId]?.prompt).toBe("Change this page");
+      offline = false;
+      controller.retry();
+      await reopened.send(fake.api, controller, app, "Change this App");
+      expect(controller.getSnapshot().confirmed.name).toBe("Pending");
+      expect(AskStore.open("first", doc.id).snapshot().drafts.app).toBeUndefined();
+      expect(AskStore.open("first", doc.id).snapshot().drafts[doc.homePageId]?.prompt).toBe("Change this page");
+    } finally {
+      if (saved) Object.defineProperty(globalThis, "localStorage", saved);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
+  });
+
+  test("publish diagnostics and server suggestions never become requests or displace unsent work", async () => {
+    const fake = fakeStudio({ now: NOW });
+    const doc = await createStarter(fake);
+    const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+    const store = AskStore.open("test", doc.id);
+    const anchor = { kind: "app" as const };
+    store.write(anchor, "This unsent request should stay separate");
+    const ask = {
+      ...store.snapshot(), busy: false,
+      write: store.write.bind(store),
+      send: store.send.bind(store, fake.api, controller),
+      refresh: store.refresh.bind(store, fake.api, controller),
+    };
+    const render = (publishMessage: string) => renderToStaticMarkup(<Builder doc={doc} target={anchor} ask={ask}
+      publishMessage={publishMessage} onOpen={() => {}} onClose={() => {}} />);
+    for (const message of [
+      "Several MCP servers match. Reply in Ask with “Use east” or name another matching server. Matches include East (east), West (west).",
+      "Several MCP servers match. Reply in Ask with the full server name or ID. Available servers include East (east), West (west).",
+      "No access to this resource on East (east).",
+    ]) {
+      const html = render(message);
+      expect(html).toMatch(/role="note"[^>]*>.*East \(east\)/);
+      expect(html).toMatch(/<textarea[^>]*><\/textarea>/);
+      expect(html).toMatch(/aria-label="Send request" disabled=""/);
+      expect(html).toContain("Resume unsent request");
+      expect(html).not.toContain("Use east");
+    }
+    expect(fake.methods()).not.toContain("studio.ask");
+    ask.write(anchor, "West", "publish");
+    await ask.send(anchor, "West", false, "publish");
+    expect(fake.calls.at(-1)?.input).toEqual({ anchor, appId: doc.id, baseRevision: doc.revision, prompt: "West" });
+    expect(store.snapshot().drafts.app?.prompt).toBe("This unsent request should stay separate");
+    expect(store.snapshot().drafts.app?.publish).toBe("");
+  });
+
+  test("a late Ask refresh never drops edits saved after its GET began", async () => {
+    const fake = fakeStudio({ now: NOW });
+    const doc = await createStarter(fake);
+    const before = await fake.api.get(doc.id);
+    await fake.api.save(doc.id, 1, [{ op: "updatePage", pageId: doc.homePageId, name: "Remote" }]);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const controller = new DraftController({ ...fake.api, async get(id) {
+      const snapshot = await fake.api.get(id);
+      await pending;
+      return snapshot;
+    } }, before);
+    const refresh = controller.syncAsk(2, []);
+    controller.apply([{ op: "setApp", name: "Local" }]);
+    await controller.settled();
+    finish();
+    await refresh;
+    expect(controller.getSnapshot().draft.pages[doc.homePageId]?.name).toBe("Remote");
+    expect(controller.getSnapshot().confirmed).toMatchObject({ name: "Local", revision: 3 });
+  });
+
+  test("Insert creates valid independent defaults and reusable custom definitions", () => {
+    const doc = createOrientationsApp();
+    for (const { type } of STUDIO_COMPONENT_CATALOG) {
+      const item = insertOps(doc, doc.homePageId, { type }, 0, "First card");
+      const inserted = applyStudioOps(doc, item.ops);
+      if (!inserted.ok) throw new Error(inserted.message);
+      const component = inserted.doc.components[item.componentId];
+      expect(component).toBeDefined();
+      if (component?.type !== "custom") continue;
+      expect(inserted.doc.definitions?.[component.definitionId]?.name).toBe("First card");
+      const reuse = insertOps(inserted.doc, doc.homePageId, { type, definitionId: component.definitionId }, 1);
+      expect(reuse.ops).toHaveLength(1);
+      expect(reuse.ops[0]).toMatchObject({ op: "addComponent", component: { definitionId: component.definitionId } });
+    }
   });
 });
 
@@ -490,7 +701,42 @@ describe("Studio Live", () => {
   });
 });
 
-describe("Studio manual configuration", () => {
+describe("Studio operations", () => {
+  test("duplicating a bound table gives its list and each distinct join fresh IDs in one undoable save", async () => {
+    for (const which of ["sessions", "roster"] as const) {
+      const fake = fakeStudio({ now: NOW });
+      const doc = await createStarter(fake);
+      const { sessions, roster, home, rollCall } = parts(doc);
+      const [id, pageId] = which === "sessions" ? [sessions, home] as const : [roster, rollCall] as const;
+      const table = doc.components[id] as StudioTableComponent;
+      const controller = new DraftController(fake.api, await fake.api.get(doc.id));
+      const index = doc.pages[pageId]!.components.indexOf(id) + 1;
+      expect(duplicateReason(doc, pageId, table)).toBeUndefined();
+      const copy = duplicateOps(doc, pageId, table, index)!;
+      expect(controller.apply(copy.ops, "Duplicate")).toBe(true);
+      await controller.settled();
+      const saved = controller.getSnapshot().confirmed;
+      expect(saved.revision).toBe(doc.revision + 1);
+      expect(saved.pages[pageId]?.components[index]).toBe(copy.componentId);
+      const cloned = saved.components[copy.componentId] as StudioTableComponent;
+      expect(cloned.query).not.toBe(table.query);
+      expect(saved.queries[cloned.query!]).toEqual(doc.queries[table.query!]);
+      expect(cloned.batchAction).toEqual(table.batchAction);
+      const joins = new Set(table.columns.flatMap((c) => c.from ? [c.from] : []));
+      expect(copy.ops).toHaveLength(joins.size + 2);
+      expect(joins.size).toBeGreaterThan(0);
+      for (const [i, column] of cloned.columns.entries()) {
+        if (!column.from) continue;
+        expect(column.from).not.toBe(table.columns[i]?.from);
+        expect(saved.queries[column.from]).toMatchObject({ via: { parent: cloned.query } });
+      }
+      expect(saved.components[id]).toEqual(table);
+      expect(validateApp(saved).issues.filter((issue) => issue.severity === "error")).toEqual([]);
+      expect(await controller.undo()).toBe(true);
+      expect(controller.getSnapshot().confirmed.queries).toEqual(doc.queries);
+    }
+  });
+
   test("binding a dropped table, filter bar and a new detail page all validate and stay reachable", () => {
     const starter = createOrientationsApp();
     const home = starter.homePageId;
@@ -585,49 +831,55 @@ describe("Studio rendering", () => {
     expect(roll).toMatch(/<button [^>]*disabled="">Simulate “Mark attended”<\/button>/);
   });
 
-  test("Builder: Configure is manual and lists only discovered fields; Ask previews a proposal before Apply", async () => {
+  test("Ask is a chronological thread with a persistent composer and retry, scoped to one component", async () => {
     const fake = fakeStudio({ now: NOW });
     const doc = await createStarter(fake);
     const open = await fake.api.get(doc.id);
-    const p = parts(doc);
-    const configure = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { now: NOW, selected: p.sessions, builder: { anchor: { kind: "component", componentId: p.sessions }, tab: "configure" } } }} />);
-    expect(configure).toContain('role="dialog" aria-label="Builder for Table"');
-    expect(configure).toContain('aria-selected="true"');
-    expect(configure).toContain("Sample data (offline)");
-    expect(configure).toContain("Add a column…");
-    expect(configure).toContain('aria-label="Row click opens"');
-    expect(configure).toContain("New detail page");
-    expect(configure).toContain('aria-label="Label for button 1"');
-    expect(configure).not.toContain("Selection and action");
-    const roster = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { now: NOW, pageId: p.rollCall, selected: p.roster, builder: { anchor: { kind: "component", componentId: p.roster }, tab: "configure" } } }} />);
-    expect(roster).toContain("Selection and action");
-    expect(roster).toContain("scrubber_orientation_sessions_mark_applicant_attended on sample-data");
-    expect(roster).toContain("Edit and Preview only dry-run it.");
-
-    const proposal = {
-      baseRevision: open.draft.revision,
-      anchor: { kind: "component" as const, componentId: p.sessions },
-      summary: "Add a Region filter.",
-      ops: [{ op: "updateComponent" as const, componentId: p.sessions, component: { ...(open.draft.components[p.sessions] as StudioTableComponent), title: "Upcoming sessions" } }],
-      issues: [],
-    };
-    const ask = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { now: NOW, selected: p.sessions, builder: { anchor: { kind: "component", componentId: p.sessions }, tab: "ask", ask: { phase: "proposal", prompt: "Rename it", proposal } } } }} />);
-    expect(ask).toContain("Add a Region filter.");
-    expect(ask).toContain("Update table “Sessions”: title “Upcoming sessions”");
-    expect(ask).toMatch(/<button type="button" class="btn btn-primary h-7">Apply<\/button>/);
-    expect(ask).toContain(">Cancel<");
+    const { sessions } = parts(doc);
+    const anchor = { kind: "component" as const, componentId: sessions };
+    const at = new Date(NOW).toISOString();
+    const common = { baseRevision: doc.revision, appId: doc.id, createdAt: at, updatedAt: at };
+    const html = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: {
+      selected: sessions,
+      builder: anchor,
+      turns: [
+        { ...common, anchor: { kind: "page", pageId: doc.homePageId }, status: "applied", id: "0", prompt: "Other page request" },
+        { ...common, anchor, status: "applied", id: "1", prompt: "Rename it", summary: "Renamed table", revision: doc.revision },
+        { ...common, anchor, status: "failed", id: "2", prompt: "Include another column", error: "No such column" },
+        { ...common, anchor, status: "running", id: "3", prompt: "Use lead name" },
+      ],
+    } }} />);
+    expect(html).toContain('aria-label="Search components"');
+    expect(html).toContain('aria-label="Ask history"');
+    const thread = html.split("data-studio-builder")[1]!;
+    expect(thread).not.toContain("Other page request");
+    expect(thread.indexOf("Rename it")).toBeLessThan(thread.indexOf("Renamed table"));
+    expect(thread.indexOf("Renamed table")).toBeLessThan(thread.indexOf("Include another column"));
+    expect(thread.indexOf("No such column")).toBeLessThan(thread.indexOf("Use lead name"));
+    expect(thread).toContain("Retry");
+    expect(thread).toContain("Working");
+    expect(thread).toContain('<textarea');
+    expect(thread).toContain('aria-label="Send request"');
+    expect(html).not.toContain("Configure");
+    expect(html).not.toContain(">Apply<");
   });
 
-  test("Live without a publish explains; Publish on sample data asks for a server first", async () => {
+  test("published Apps open in Live, explicit Edit uses a fresh sample runner and publish needs no picker", async () => {
     const fake = fakeStudio({ now: NOW });
-    const doc = await createStarter(fake);
+    const doc = createOrientationsApp("ops-db");
+    fake.seed(doc, { publish: true });
     const open = await fake.api.get(doc.id);
-    const live = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { mode: "live", now: NOW } }} />);
-    expect(live).toContain("Not published yet");
+    const live = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ open, now: NOW }} />);
+    expect(live).toContain('data-studio-mode="live"');
     expect(live).not.toContain(">Sample data<");
-    const publish = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { dialog: "publish", now: NOW } }} />);
-    expect(publish).toContain("Runs on sample data");
-    expect(publish).toMatch(/<button type="button" class="btn btn-primary" disabled="">.*Publish revision 1<\/button>/);
+    expect(live).not.toContain("Eastside Training Room");
+    const edit = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ open, now: NOW, editor: { mode: "edit" } }} />);
+    expect(edit).toContain('data-studio-mode="edit"');
+    expect(edit).toContain("Eastside Training Room");
+    expect(edit).toContain("Publish makes this draft live on this pod.");
+    expect(edit).not.toContain("Choose an MCP server");
+    expect(edit).not.toContain("Publish revision");
+    expect(fake.methods()).not.toContain("studio.live.page");
   });
 
   test("an unreachable page is flagged in the picker and on the canvas with a way to reconnect", async () => {

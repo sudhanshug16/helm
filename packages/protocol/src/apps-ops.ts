@@ -4,16 +4,21 @@ import {
   AppDocSchema,
   type ComponentId,
   ComponentIdSchema,
+  type DefinitionId,
+  DefinitionIdSchema,
   type PageId,
   PageIdSchema,
   type QueryId,
   QueryIdSchema,
   StudioComponentSchema,
+  StudioDefinitionSchema,
   type StudioIssue,
   StudioNameSchema,
   StudioPageParamSchema,
   StudioQuerySchema,
+  studioQueryFilters,
 } from "./apps";
+import { studioCatalogType, studioInputKeys } from "./apps-catalog";
 import {
   componentLinks,
   componentQueryRefs,
@@ -33,7 +38,7 @@ import {
  * Cascades keep the document free of dangling references:
  * - `removeComponent` / `updateComponent` drop queries the component no longer
  *   reads once nothing else reads them (joined queries go with their parent);
- *   removing or narrowing a `filters` component drops query filters that read it.
+ *   removing or narrowing an input drops query filters that read it.
  * - `removePage` drops the page's components and queries and strips local links
  *   and Back targets pointing at it. Home cannot be removed.
  * - `removeQuery` is refused while a component or joined query still reads it.
@@ -76,6 +81,8 @@ export const StudioOpSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("updateComponent"), componentId: ComponentIdSchema, component: StudioComponentSchema }),
   z.strictObject({ op: z.literal("moveComponent"), componentId: ComponentIdSchema, index }),
   z.strictObject({ op: z.literal("removeComponent"), componentId: ComponentIdSchema }),
+  z.strictObject({ op: z.literal("upsertDefinition"), definitionId: DefinitionIdSchema, definition: StudioDefinitionSchema }),
+  z.strictObject({ op: z.literal("removeDefinition"), definitionId: DefinitionIdSchema }),
   /** Creates or replaces a query. A query never moves between pages. */
   z.strictObject({ op: z.literal("upsertQuery"), queryId: QueryIdSchema, query: StudioQuerySchema }),
   z.strictObject({ op: z.literal("removeQuery"), queryId: QueryIdSchema }),
@@ -200,10 +207,7 @@ function applyOne(doc: AppDoc, op: StudioOp): string | null {
       const before = doc.components[op.componentId];
       if (!before) return `Component ${op.componentId} does not exist.`;
       doc.components[op.componentId] = op.component;
-      if (before.type === "filters") {
-        const keys = op.component.type === "filters" ? new Set(op.component.fields.map((f) => f.key)) : new Set<string>();
-        dropInputFilters(doc, op.componentId, keys);
-      }
+      if (studioInputKeys(before).length) dropInputFilters(doc, op.componentId, new Set(studioInputKeys(op.component)));
       pruneQueries(doc, componentQueryRefs(before));
       return null;
     }
@@ -220,8 +224,18 @@ function applyOne(doc: AppDoc, op: StudioOp): string | null {
       if (!component) return `Component ${op.componentId} does not exist.`;
       delete doc.components[op.componentId];
       for (const page of Object.values(doc.pages)) page.components = page.components.filter((id) => id !== op.componentId);
-      if (component.type === "filters") dropInputFilters(doc, op.componentId, new Set());
+      if (studioInputKeys(component).length) dropInputFilters(doc, op.componentId, new Set());
       pruneQueries(doc, componentQueryRefs(component));
+      return null;
+    }
+    case "upsertDefinition":
+      (doc.definitions ??= {})[op.definitionId] = op.definition;
+      return null;
+    case "removeDefinition": {
+      if (!doc.definitions?.[op.definitionId]) return `Definition ${op.definitionId} does not exist.`;
+      const instances = definitionInstances(doc, op.definitionId);
+      if (instances.length) return `Definition ${op.definitionId} is still used by ${instances.join(", ")}.`;
+      delete doc.definitions[op.definitionId];
       return null;
     }
     case "upsertQuery": {
@@ -239,6 +253,14 @@ function applyOne(doc: AppDoc, op: StudioOp): string | null {
       return null;
     }
   }
+}
+
+/** Page placement is independent of definition ownership. */
+function definitionInstances(doc: AppDoc, definitionId: DefinitionId): ComponentId[] {
+  return (Object.keys(doc.components) as ComponentId[]).filter((id) => {
+    const c = doc.components[id];
+    return c?.type === "custom" && c.definitionId === definitionId;
+  });
 }
 
 /** Components and joined queries that read a query. */
@@ -296,6 +318,8 @@ function removePage(doc: AppDoc, pageId: PageId): void {
       if (component.type === "link") {
         delete doc.components[componentId];
         page.components = page.components.filter((id) => id !== componentId);
+      } else if (component.type === "widget" && "link" in component) {
+        delete component.link;
       } else if (component.type === "detail") {
         for (const field of component.fields) if (field.link && targets(field.link)) delete field.link;
       } else if (component.type === "table") {
@@ -335,11 +359,31 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
   if (anchor.kind === "app") return { ok: true, outOfScope };
   const reject = (opIndex: number, message: string) => outOfScope.push({ opIndex, message });
 
+  // Shared definitions have app-wide effects. Narrow anchors can edit the
+  // definition of their sole instance or create one for an in-scope instance.
+  const inScope = (id: ComponentId) => anchor.kind === "component"
+    ? anchor.componentId === id
+    : doc.pages[anchor.pageId]?.components.includes(id) ?? false;
+  const assigned = new Map<ComponentId, DefinitionId>();
+  for (const op of ops) {
+    if (op.op === "removeComponent") assigned.delete(op.componentId);
+    if (op.op === "addComponent" || op.op === "updateComponent") {
+      const allowed = op.op === "addComponent" ? anchor.kind === "page" && anchor.pageId === op.pageId : inScope(op.componentId);
+      if (allowed && op.component.type === "custom") assigned.set(op.componentId, op.component.definitionId);
+      else assigned.delete(op.componentId);
+    }
+  }
+  const canDefine = (id: DefinitionId) => {
+    if (!doc.definitions?.[id]) return [...assigned.values()].includes(id);
+    const instances = definitionInstances(doc, id);
+    return instances.length === 1 && inScope(instances[0]!);
+  };
+
   if (anchor.kind === "page") {
-    const onPage = (componentId: ComponentId) => doc.pages[anchor.pageId]?.components.includes(componentId) ?? false;
     ops.forEach((op, i) => {
+      if (op.op === "upsertDefinition" && canDefine(op.definitionId)) return;
       if (op.op === "addComponent" && op.pageId === anchor.pageId) return;
-      if ((op.op === "updateComponent" || op.op === "moveComponent" || op.op === "removeComponent") && onPage(op.componentId)) return;
+      if ((op.op === "updateComponent" || op.op === "moveComponent" || op.op === "removeComponent") && inScope(op.componentId)) return;
       if (op.op === "upsertQuery" && op.query.pageId === anchor.pageId) return;
       if (op.op === "removeQuery" && doc.queries[op.queryId]?.pageId === anchor.pageId) return;
       if (op.op === "updatePage" && op.pageId === anchor.pageId) return;
@@ -350,6 +394,14 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
 
   const current = doc.components[anchor.componentId];
   const pageId = pageOfComponent(doc, anchor.componentId);
+  // Narrowing an input cascades to the queries consuming its keys. Only a
+  // page or app edit may change those other components' filters.
+  const consumed = new Set<string>();
+  for (const query of Object.values(doc.queries)) {
+    for (const { value } of studioQueryFilters(query)) {
+      if ("input" in value && value.input === anchor.componentId) consumed.add(value.key);
+    }
+  }
   const allowed = new Set<QueryId>(current ? componentQueryRefs(current) : []);
   for (const op of ops) {
     if (op.op === "updateComponent" && op.componentId === anchor.componentId) for (const ref of componentQueryRefs(op.component)) allowed.add(ref);
@@ -359,7 +411,12 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
     if (op.op === "upsertQuery" && (op.query.kind === "lookup" || op.query.kind === "aggregate") && allowed.has(op.query.via.parent)) allowed.add(op.queryId);
   }
   ops.forEach((op, i) => {
-    if (op.op === "updateComponent" && op.componentId === anchor.componentId) return;
+    if (op.op === "upsertDefinition" && canDefine(op.definitionId)) return;
+    if (op.op === "updateComponent" && op.componentId === anchor.componentId) {
+      const keys = studioInputKeys(op.component);
+      if ([...consumed].some((key) => !keys.includes(key))) reject(i, "This would remove a filter from another query. Use a page-level edit.");
+      return;
+    }
     if (op.op === "upsertQuery" && allowed.has(op.queryId) && op.query.pageId === pageId) return;
     if (op.op === "removeQuery" && allowed.has(op.queryId)) return;
     reject(i, `${op.op} touches more than component ${anchor.componentId} and its queries.`);
@@ -372,7 +429,7 @@ export function describeStudioOp(doc: AppDoc, op: StudioOp): string {
   const page = (id: PageId) => `"${doc.pages[id]?.name ?? id}"`;
   const component = (id: ComponentId) => {
     const c = doc.components[id];
-    return c ? `${c.type} ${id}` : id;
+    return c ? `${studioCatalogType(c)} ${id}` : id;
   };
   switch (op.op) {
     case "setApp":
@@ -386,13 +443,17 @@ export function describeStudioOp(doc: AppDoc, op: StudioOp): string {
     case "setHome":
       return `Make ${page(op.pageId)} Home`;
     case "addComponent":
-      return `Add ${op.component.type} to ${page(op.pageId)}`;
+      return `Add ${studioCatalogType(op.component)} to ${page(op.pageId)}`;
     case "updateComponent":
       return `Update ${component(op.componentId)}`;
     case "moveComponent":
       return `Move ${component(op.componentId)} to position ${op.index + 1}`;
     case "removeComponent":
       return `Remove ${component(op.componentId)}`;
+    case "upsertDefinition":
+      return `${doc.definitions?.[op.definitionId] ? "Update" : "Add"} custom component "${op.definition.name}"`;
+    case "removeDefinition":
+      return `Remove custom component "${doc.definitions?.[op.definitionId]?.name ?? op.definitionId}"`;
     case "upsertQuery":
       return `${doc.queries[op.queryId] ? "Update" : "Add"} ${op.query.kind} query on ${op.query.resource}`;
     case "removeQuery":

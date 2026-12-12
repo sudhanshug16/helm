@@ -2,6 +2,7 @@ import {
   type AppDoc,
   applyStudioOps,
   type StudioAppSummary,
+  type StudioAskTurn,
   type StudioIssue,
   type StudioOp,
   type StudioPublishResult,
@@ -41,7 +42,36 @@ export type DraftState = {
   epoch: number;
 };
 
-type Batch = { ops: StudioOp[]; label: string; replays: number };
+type Batch = {
+  ops: StudioOp[];
+  label: string;
+  replays: number;
+  replay?: (draft: AppDoc) => StudioOp[] | undefined;
+};
+
+/**
+ * A local title/text edit is represented on the wire by a whole component. Replaying that
+ * snapshot after Ask bound a table would silently erase the query, columns and row actions.
+ * Keep just the author's changed properties when the same kind of component still exists.
+ */
+function componentReplay(doc: AppDoc, ops: StudioOp[]): Batch["replay"] {
+  const op = ops[0];
+  if (ops.length !== 1 || op?.op !== "updateComponent") return;
+  const original = doc.components[op.componentId];
+  if (!original || original.type !== op.component.type) return;
+  const values = Object.entries(op.component);
+  const old = new Map(Object.entries(original));
+  const changed = values.filter(([k, v]) => JSON.stringify(old.get(k)) !== JSON.stringify(v));
+  const removed = Object.keys(original).filter((k) => !(k in op.component));
+  return (draft) => {
+    const current = draft.components[op.componentId];
+    if (!current || current.type !== original.type) return;
+    if (current.type === "widget" && original.type === "widget" && current.kind !== original.kind) return;
+    const component = { ...current, ...Object.fromEntries(changed) };
+    for (const key of removed) Reflect.deleteProperty(component, key);
+    return [{ ...op, component }];
+  };
+}
 
 const MAX_REPLAYS = 3;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -51,7 +81,7 @@ export class DraftController {
   private readonly listeners = new Set<() => void>();
   private queue: Batch[] = [];
   private running = false;
-  private disposed = false;
+  private changingRevision = false;
 
   constructor(private readonly api: StudioApi, initial: StudioGetResult) {
     this.state = {
@@ -78,13 +108,7 @@ export class DraftController {
     return () => this.listeners.delete(listener);
   };
 
-  dispose() {
-    this.disposed = true;
-    this.listeners.clear();
-  }
-
   private set(patch: Partial<DraftState>) {
-    if (this.disposed) return;
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) listener();
   }
@@ -95,6 +119,11 @@ export class DraftController {
     const kept: Batch[] = [];
     const dropped: Batch[] = [];
     for (const batch of queue) {
+      if (batch.replay) {
+        const ops = batch.replay(draft);
+        if (!ops) { dropped.push(batch); continue; }
+        batch.ops = ops;
+      }
       const applied = applyStudioOps(draft, batch.ops);
       if (applied.ok) {
         draft = applied.doc;
@@ -115,7 +144,7 @@ export class DraftController {
       this.set({ notice: { tone: "bad", text: applied.message } });
       return false;
     }
-    this.queue.push({ ops, label: label ?? describeOps(this.state.draft, ops), replays: 0 });
+    this.queue.push({ ops, label: label ?? describeOps(this.state.draft, ops), replays: 0, replay: componentReplay(this.state.draft, ops) });
     this.set({ draft: applied.doc, pending: this.queue.length, notice: undefined });
     void this.flush();
     return true;
@@ -123,7 +152,7 @@ export class DraftController {
 
   /** Wait until every queued save settled (tests and Publish use this). */
   async settled(): Promise<void> {
-    while (this.running || (this.queue.length > 0 && !this.state.offline)) {
+    while (this.running || this.changingRevision || (this.queue.length > 0 && !this.state.offline)) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
   }
@@ -139,11 +168,11 @@ export class DraftController {
   }
 
   private async flush(): Promise<void> {
-    if (this.running || this.disposed) return;
+    if (this.running || this.changingRevision || !this.queue.length) return;
     this.running = true;
-    this.set({ saving: true });
+    this.set({ saving: true, offline: undefined });
     try {
-      while (this.queue.length > 0 && !this.disposed) {
+      while (this.queue.length > 0) {
         const batch = this.queue[0] as Batch;
         const base = this.state.confirmed;
         let result;
@@ -175,13 +204,14 @@ export class DraftController {
           this.queue = batch.replays > MAX_REPLAYS ? queue.filter((b) => b !== batch) : queue;
           this.set({
             confirmed: result.draft,
+            summary: { ...this.state.summary, name: result.draft.name, draftRevision: result.draft.revision, hasUnpublishedChanges: result.draft.revision !== this.state.published?.revision },
             draft: batch.replays > MAX_REPLAYS ? this.project(result.draft, this.queue).draft : draft,
             pending: this.queue.length,
             epoch: this.state.epoch + 1,
             undo: [],
             notice: lostFirst
-              ? { tone: "warn", text: `This App changed in another window. ${dropped.length ? `“${dropped.map((b) => b.label).join("”, “")}” no longer applies and was not saved.` : "Your last change was not saved."}` }
-              : { tone: "info", text: "This App changed in another window. Your edits were applied on top of the newer draft." },
+              ? { tone: "warn", text: `The draft changed while you were editing. ${dropped.length ? `“${dropped.map((b) => b.label).join("”, “")}” no longer applies and was not saved.` : "Your last change was not saved."}` }
+              : { tone: "info", text: "The draft changed while you were editing. Your edits were applied on top of the newer draft." },
           });
           continue;
         }
@@ -206,14 +236,23 @@ export class DraftController {
     await this.settled();
     const last = this.state.undo.at(-1);
     if (!last) return false;
-    const ok = await this.restore(last.revision, `Undid “${last.label}”.`);
-    if (ok) this.set({ undo: this.state.undo.filter((entry) => entry !== last) });
-    return ok;
+    return this.restore(last.revision, `Undid “${last.label}”.`);
   }
 
   /** History: save the content of `revision` as a new draft revision. */
   async restore(revision: number, message?: string): Promise<boolean> {
     await this.settled();
+    if (this.state.offline || this.queue.length || this.changingRevision) return false;
+    this.changingRevision = true;
+    try {
+      return await this.restoreSaved(revision, message);
+    } finally {
+      this.changingRevision = false;
+      void this.flush();
+    }
+  }
+
+  private async restoreSaved(revision: number, message?: string): Promise<boolean> {
     const base = this.state.confirmed;
     let result;
     try {
@@ -223,23 +262,18 @@ export class DraftController {
       return false;
     }
     if (result.ok) {
-      this.set({
+      this.replaceBase(result.draft, {
         summary: result.summary,
-        confirmed: result.draft,
-        draft: result.draft,
         issues: result.issues,
-        epoch: this.state.epoch + 1,
+        undo: message ? this.state.undo.slice(0, -1) : [{ revision: base.revision, label: "Restore" }],
         notice: { tone: "info", text: message ?? `Restored revision ${revision}.` },
       });
       return true;
     }
     if (result.reason === "stale_revision") {
-      this.set({
-        confirmed: result.draft,
-        draft: result.draft,
+      this.replaceBase(result.draft, {
         undo: [],
-        epoch: this.state.epoch + 1,
-        notice: { tone: "warn", text: "This App changed in another window, so nothing was restored. Review the newer draft and try again." },
+        notice: { tone: "warn", text: "The draft changed before it could be restored. Review the newer draft and try again." },
       });
       return false;
     }
@@ -247,38 +281,75 @@ export class DraftController {
     return false;
   }
 
-  /** Publish the confirmed draft. Live runs only what this promotes. */
+  /** Restore, Publish and Ask may replace the base while the author is still editing. */
+  private replaceBase(confirmed: AppDoc, patch: Partial<DraftState>) {
+    const { draft, queue, dropped } = this.project(confirmed, this.queue);
+    this.queue = queue;
+    this.set({
+      confirmed, draft, pending: queue.length, epoch: this.state.epoch + 1,
+      ...patch,
+      ...(dropped.length ? { notice: { tone: "warn" as const, text: `These edits no longer apply to the draft: ${dropped.map((b) => b.label).join(", ")}.` } } : {}),
+    });
+  }
+
+  /** Publish the confirmed draft. The pod may create a revision when it binds sample queries. */
   async publish(): Promise<StudioPublishResult | { ok: false; reason: "error"; message: string }> {
     await this.settled();
-    if (this.state.offline || this.queue.length) return { ok: false, reason: "error", message: "Save your changes before publishing." };
+    if (this.state.offline || this.queue.length || this.changingRevision) return { ok: false, reason: "error", message: "Save your changes before publishing." };
+    this.changingRevision = true;
     const base = this.state.confirmed;
     try {
       const result = await this.api.publish(base.id, base.revision);
-      if (result.ok) this.set({ summary: result.summary, published: result.published });
-      else if (result.reason === "stale_revision") await this.reload("This App changed in another window. Review the newer draft, then publish again.");
+      if (result.ok) {
+        if (result.published.revision === base.revision) this.set({ summary: result.summary, published: result.published });
+        else this.replaceBase(result.published, {
+          summary: result.summary, published: result.published, issues: result.issues,
+          undo: [...this.state.undo, { revision: base.revision, label: "Connect live data" }].slice(-50),
+        });
+      } else if (result.reason === "stale_revision") {
+        const fresh = await this.api.get(base.id);
+        this.replaceBase(fresh.draft, {
+          summary: fresh.summary, published: fresh.published, undo: [],
+          notice: { tone: "warn", text: "The draft changed. Review the newer draft, then publish again." },
+        });
+      }
       return result;
     } catch (error) {
       return { ok: false, reason: "error", message: errorText(error) };
+    } finally {
+      this.changingRevision = false;
+      void this.flush();
     }
   }
 
-  /** Re-read the App from helmd, dropping anything not yet saved. */
-  async reload(message?: string): Promise<void> {
-    try {
-      const fresh = await this.api.get(this.state.confirmed.id);
-      this.queue = [];
-      this.set({
-        summary: fresh.summary,
-        confirmed: fresh.draft,
-        draft: fresh.draft,
-        published: fresh.published,
-        pending: 0,
-        offline: undefined,
-        epoch: this.state.epoch + 1,
-        ...(message ? { notice: { tone: "warn" as const, text: message } } : {}),
-      });
-    } catch (error) {
-      this.set({ notice: { tone: "bad", text: `Couldn’t reload: ${errorText(error)}` } });
-    }
+  /**
+   * A chat poll is a hint, never a replacement for the save queue. A local save racing a job
+   * uses the normal stale-revision replay. Defer refresh while offline or saving and ignore
+   * late GETs. Reconstruct only contiguous Ask revisions so Undo cannot skip someone else's save.
+   */
+  async syncAsk(revision: number, turns: readonly StudioAskTurn[]) {
+    await this.settled();
+    const idle = () => !this.running && !this.changingRevision && !this.queue.length;
+    if (!idle()) return;
+    const base = this.state.confirmed;
+    const fresh = revision > base.revision ? await this.api.get(base.id) : undefined;
+    if (!idle() || base !== this.state.confirmed || (fresh && fresh.draft.revision < revision)) return;
+    const ask = new Map(turns.filter((t) => t.status === "applied" && t.revision).map((t) => [t.revision, t]));
+    const chain = (end: number, min: number) => {
+      const entries = [];
+      for (let rev = end; rev > min && entries.length < 50; rev--) {
+        const turn = ask.get(rev);
+        if (!turn) break;
+        entries.unshift({ revision: rev - 1, label: (turn.summary || turn.prompt).slice(0, 100) });
+      }
+      return entries;
+    };
+    const prior = this.state.undo;
+    const before = chain(prior[0]?.revision ?? base.revision, 0);
+    const after = fresh ? chain(fresh.draft.revision, base.revision) : [];
+    const undo = (fresh && after[0]?.revision !== base.revision ? after : [...before, ...prior, ...after]).slice(-50);
+    if (fresh) {
+      this.replaceBase(fresh.draft, { summary: fresh.summary, published: fresh.published, undo });
+    } else if (undo.length !== prior.length) this.set({ undo });
   }
 }

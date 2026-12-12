@@ -8,6 +8,7 @@ import {
   type QueryId,
   resolveLink,
   type StudioConnectionMetadata,
+  type StudioInputValue,
   type StudioLink,
   type StudioPageState,
   type StudioRow,
@@ -199,14 +200,19 @@ export class PageRunner {
     } else void this.load();
   }
 
-  /** A filter input changed. Text inputs debounce in Live; every list goes back to page 1. */
-  setInput(componentId: ComponentId, key: string, value: StudioScalar | undefined, opts: { debounce?: boolean } = {}) {
+  /**
+   * A filter field or standalone control changed (`key` is `value`, or `start`/`end` for a date range).
+   * Text inputs debounce in Live; every list goes back to page 1. Empty values (undefined, "", [])
+   * remove the key so the query omits that filter.
+   */
+  setInput(componentId: ComponentId, key: string, value: StudioInputValue | undefined, opts: { debounce?: boolean } = {}) {
     this.updateState((state) => {
       const inputs = { ...(state.inputs ?? {}) };
       const values = { ...(inputs[componentId] ?? {}) };
-      if (value === undefined || value === "") delete values[key];
-      else values[key] = value;
-      inputs[componentId] = values;
+      if (value === undefined || value === "" || (Array.isArray(value) && value.length === 0)) delete values[key];
+      else values[key] = Array.isArray(value) ? [...value] : value;
+      if (Object.keys(values).length) inputs[componentId] = values;
+      else delete inputs[componentId];
       return { ...state, inputs, pages: {} };
     }, opts.debounce ? 350 : 0);
   }
@@ -217,6 +223,18 @@ export class PageRunner {
       delete inputs[componentId];
       return { ...state, inputs, pages: {} };
     });
+  }
+
+  /** Reset every filter and control on the current page (a Reset button or "Clear filters"). */
+  resetInputs() {
+    if (!Object.keys(this.current.state.inputs ?? {}).length) return;
+    this.updateState((state) => ({ ...state, inputs: {}, pages: {} }));
+  }
+
+  /** Re-run the current page's queries with its current inputs, page and sort (a Refresh button). */
+  refresh(): Promise<void> {
+    if (this.state.acting) return Promise.resolve();
+    return this.load();
   }
 
   setPage(queryId: QueryId, page: number) {

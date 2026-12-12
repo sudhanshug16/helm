@@ -125,10 +125,14 @@ create an agent with the *ACP (Local Agent Harness)* provider. Direct API provid
 
 ### Apps (Studio pilot)
 
-Open **Apps** in Helm Desktop to build small record tools as personal Apps. The Orientations
-starter runs offline on sample data. To use it Live, connect an enabled MCP server that matches
-the starter's metadata contract, then publish the draft on this pod. Details are in
-[`docs/studio/first-slice.md`](docs/studio/first-slice.md).
+Open **Apps** in Helm Desktop to start a blank App or try **Orientations** on sample records.
+Use **Insert** for tables, switches, charts, maps and reusable custom layouts. **Ask** can edit
+a component, a page or the App in the background. Checked edits save to the draft automatically.
+Use **Undo** or **History** to restore a revision.
+
+Studio matches data requests to enabled MCP servers the App Builder can access. **Publish**
+checks the draft and makes it live on this pod. Choose **Open Live** to load real records with
+your own sign-in. See the [Studio guide](docs/studio/first-slice.md) for prompts and data handling.
 
 ## Layout
 

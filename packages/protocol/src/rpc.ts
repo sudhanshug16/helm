@@ -35,6 +35,9 @@ import {
 import { AppDocSchema, AppIdSchema } from "./apps";
 import {
   StudioAppSummarySchema,
+  StudioAskInputSchema,
+  StudioAskTurnSchema,
+  StudioChatInputSchema,
   StudioHistoryEntrySchema,
   StudioLiveActionInputSchema,
   StudioLiveActionResultSchema,
@@ -743,6 +746,16 @@ export const DaemonSystemMethods = {
     StudioLiveActionInputSchema,
     StudioLiveActionResultSchema,
     "Run a confirmed table batch action from the published copy: one call with the selected ids (max 100), arguments resolved from the App, never from the client.",
+  ),
+  "studio.ask": method(
+    StudioAskInputSchema,
+    z.object({ turn: StudioAskTurnSchema }),
+    "Enqueue a scoped edit in helmd. Valid edits automatically save a new draft revision.",
+  ),
+  "studio.chat": method(
+    StudioChatInputSchema,
+    z.object({ items: z.array(StudioAskTurnSchema), revision: z.number().int().nonnegative() }),
+    "Read saved Ask turns in order, optionally for one anchor, and the current draft revision.",
   ),
   "studio.suggest": method(
     StudioSuggestInputSchema,

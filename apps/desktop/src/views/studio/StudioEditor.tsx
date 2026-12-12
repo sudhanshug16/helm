@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
 import {
-  Check, ChevronDown, ChevronLeft, ChevronRight, CloudOff, Database, Ellipsis, Eye, FileText, GripVertical, History, House, Pencil, Plus, Radio,
-  Rocket, Settings2, SlidersHorizontal, Sparkles, Trash2, TriangleAlert, Undo2,
+  ArrowDown, ArrowUp, Copy, Check, ChevronDown, ChevronLeft, ChevronRight, CloudOff, Database, Ellipsis, Eye, FileText, GripVertical, History, House, Pencil, Plus, Radio,
+  Rocket, Sparkles, Trash2, TriangleAlert, Undo2,
 } from "lucide-react";
 import {
   type AppDoc,
@@ -11,7 +11,7 @@ import {
   type PageId,
   type StudioAppSummary,
   type StudioComponent,
-  type StudioComponentType,
+  type StudioAskTurn,
   type StudioConnectionMetadata,
   type StudioIssue,
   type StudioScalar,
@@ -20,25 +20,23 @@ import {
 } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import type { StudioApi, StudioGetResult } from "./api";
-import { Builder, type AskState, type BuilderAnchor, type BuilderTab } from "./Builder";
-import type { ConfigureContext } from "./Configure";
-import { DataDialog, HistoryDialog, MenuButton, MenuItem, MenuSection, PublishDialog } from "./dialogs";
+import { type Anchor, anchorKey, useAsk, working } from "./ask";
+import { AskActivity, AskDot, Builder, type BuilderTarget } from "./Builder";
+import { HistoryDialog, MenuButton, MenuItem, MenuSection, PUBLISH_DESCRIPTION, PublishError, type PublishResult } from "./dialogs";
+import { catalogEntry, catalogIcon, catalogLabel, DRAG_TYPE, type DragPayload, type InsertItem, insertOps, InsertPalette, NameDefinition, PaletteButton } from "./InsertPalette";
+import { duplicateOps, duplicateReason } from "./duplicate";
 import { DraftController, type DraftState } from "./draft";
 import {
-  COMPONENT_LABEL,
   componentTitle,
   disconnectedPages,
   incomingLinks,
-  newComponentFor,
-  newComponentId,
   newPageId,
   orderedPages,
   pageOf,
-  PALETTE,
   reconnectOptions,
   requiredParams,
 } from "./model";
-import { Callout, componentIcon, PageView, TextView, type ViewMode } from "./PageView";
+import { Callout, PageView, TextView, type ViewMode } from "./PageView";
 import { PageRunner, type RunnerState } from "./runner";
 import { STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata, studioSampleParams, usesSampleConnection } from "./starters";
 
@@ -52,9 +50,10 @@ export type EditorInitial = {
   mode?: ViewMode;
   pageId?: PageId;
   selected?: ComponentId;
-  builder?: { anchor: BuilderAnchor; tab: BuilderTab; ask?: AskState };
+  builder?: BuilderTarget;
+  turns?: StudioAskTurn[];
   metadata?: Record<string, StudioConnectionMetadata | null>;
-  dialog?: "publish" | "history" | "data";
+  dialog?: "history";
   /** Live: params for the first page (harness/tests). */
   liveParams?: Record<string, StudioScalar>;
   now?: number;
@@ -62,6 +61,7 @@ export type EditorInitial = {
 
 export type EditorProps = {
   api: StudioApi;
+  pod: string;
   initial: StudioGetResult;
   apps: readonly StudioAppSummary[];
   servers: readonly McpServerConfig[];
@@ -73,9 +73,6 @@ export type EditorProps = {
   openIntegrations?(): void;
   editorInitial?: EditorInitial;
 };
-
-const DRAG_TYPE = "application/x-helm-studio";
-type DragPayload = { kind: "new"; type: StudioComponentType } | { kind: "move"; id: ComponentId };
 
 function useRunnerState(runner: PageRunner): RunnerState {
   return useSyncExternalStore(runner.subscribe, runner.getSnapshot, runner.getSnapshot);
@@ -99,23 +96,28 @@ function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number] 
 export function StudioEditor(props: EditorProps) {
   const { api, editorInitial: seed } = props;
   const controller = useMemo(() => new DraftController(api, props.initial), [api, props.initial]);
-  useEffect(() => () => controller.dispose(), [controller]);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   const draft = state.draft;
   const now = seed?.now ?? Date.now();
   const nowFn = useCallback(() => seed?.now ?? Date.now(), [seed?.now]);
 
-  const [mode, setMode] = useState<ViewMode>(seed?.mode ?? "edit");
+  const [mode, setMode] = useState<ViewMode>(seed?.mode ?? (state.published ? "live" : "edit"));
   const [pageId, setPageId] = useState<PageId>(seed?.pageId && draft.pages[seed.pageId] ? seed.pageId : draft.homePageId);
   const [selected, setSelected] = useState<ComponentId | undefined>(seed?.selected);
-  const [builder, setBuilder] = useState<{ anchor: BuilderAnchor; tab: BuilderTab; ask?: AskState } | undefined>(seed?.builder);
+  const [builder, setBuilder] = useState<BuilderTarget | undefined>(seed?.builder);
+  const [publishHelp, setPublishHelp] = useState<string>();
+  const ask = useAsk(props.pod, api, controller, mode === "edit", seed?.turns);
   const [editingText, setEditingText] = useState<ComponentId>();
-  const [dialog, setDialog] = useState<"publish" | "history" | "data" | "delete" | undefined>(seed?.dialog);
+  const [dialog, setDialog] = useState<"history" | "delete" | undefined>(seed?.dialog);
+  const [publishResult, setPublishResult] = useState<PublishResult>();
+  const [publishing, setPublishing] = useState(false);
   const [metadata, setMetadata] = useState<Record<string, StudioConnectionMetadata | null>>(seed?.metadata ?? {});
-  const [metadataErrors, setMetadataErrors] = useState<Record<string, string>>({});
-  const [discovering, setDiscovering] = useState<ReadonlySet<string>>(new Set());
   const [rootRef, width] = useWidth<HTMLDivElement>();
-  const narrow = width < 640;
+  const narrow = width < 720;
+  const [palette, setPalette] = useState<boolean>();
+  const showPalette = palette ?? !narrow;
+  const [customAt, setCustomAt] = useState<number>();
+  const [managePage, setManagePage] = useState<PageId>();
   const otherDocs = useRef(new Map<AppId, AppDoc | null>());
   const latest = useRef(state);
   latest.current = state;
@@ -128,25 +130,12 @@ export function StudioEditor(props: EditorProps) {
   // Cached metadata for connections the App uses (no MCP calls: refresh=false).
   useEffect(() => {
     for (const connection of studioConnections(draft)) {
-      if (connection === STUDIO_SAMPLE_CONNECTION || connection in metadata) continue;
+      if (connection === STUDIO_SAMPLE_CONNECTION || metadata[connection]) continue;
       api.metadata({ connection, refresh: false }).then((r) => {
         setMetadata((m) => ({ ...m, [connection]: r.metadata }));
-        if (r.error) setMetadataErrors((e) => ({ ...e, [connection]: r.error as string }));
       }, () => {});
     }
-  }, [studioConnections(draft).join("|")]);
-
-  const discover = useCallback((connection: string) => {
-    if (connection === STUDIO_SAMPLE_CONNECTION) return;
-    setDiscovering((s) => new Set(s).add(connection));
-    setMetadataErrors((e) => { const next = { ...e }; delete next[connection]; return next; });
-    api.metadata({ connection, refresh: true }).then((r) => {
-      setMetadata((m) => ({ ...m, [connection]: r.metadata }));
-      if (r.error || !r.metadata) setMetadataErrors((e) => ({ ...e, [connection]: r.error ?? "The server returned no metadata." }));
-    }, (error: unknown) => {
-      setMetadataErrors((e) => ({ ...e, [connection]: `Couldn’t discover fields: ${error instanceof Error ? error.message : String(error)}` }));
-    }).finally(() => setDiscovering((s) => { const next = new Set(s); next.delete(connection); return next; }));
-  }, [api]);
+  }, [studioConnections(draft).join("|"), state.epoch]);
 
   const metadataList = useMemo(() => {
     const list: StudioConnectionMetadata[] = [];
@@ -181,7 +170,6 @@ export function StudioEditor(props: EditorProps) {
   const editRunner = useMemo(() => new PageRunner(sampleDeps(true), { appId: draft.id, pageId }), [controller]);
   const [previewKey, setPreviewKey] = useState(0);
   const previewRunner = useMemo(() => new PageRunner(sampleDeps(false), { appId: draft.id, pageId, params: studioSampleParams(draft, pageId, now) }), [controller, previewKey]);
-  const [liveKey, setLiveKey] = useState(0);
   const liveRunner = useMemo(() => {
     const published = latest.current.published;
     const start = seed?.pageId && published?.pages[seed.pageId] ? seed.pageId : published?.homePageId ?? draft.homePageId;
@@ -191,7 +179,7 @@ export function StudioEditor(props: EditorProps) {
       loadDoc: (appId) => loadOther(appId, "published"),
       now: nowFn,
     }, { appId: draft.id, pageId: start, ...(seed?.liveParams ? { params: seed.liveParams } : {}) });
-  }, [controller, liveKey, state.published?.revision]);
+  }, [controller, state.published?.revision, mode === "live"]);
   useEffect(() => () => editRunner.dispose(), [editRunner]);
   useEffect(() => () => previewRunner.dispose(), [previewRunner]);
   useEffect(() => () => liveRunner.dispose(), [liveRunner]);
@@ -228,23 +216,48 @@ export function StudioEditor(props: EditorProps) {
     if (next === mode || linkedApp || activeState.acting) return;
     if (state.notice?.tone === "info") controller.dismissNotice();
     if (next === "preview") setPreviewKey((k) => k + 1);
-    if (next === "live") setLiveKey((k) => k + 1);
     setBuilder(undefined);
     setEditingText(undefined);
+    setPublishResult(undefined);
+    if (narrow) setPalette(false);
     setMode(next);
   };
 
   // --- edit actions -------------------------------------------------------------------
   const apply = useCallback((ops: Parameters<DraftController["apply"]>[0], label?: string) => controller.apply(ops, label), [controller]);
-  const insert = (type: StudioComponentType, index?: number) => {
+  const showComponent = (id: ComponentId) => {
+    setSelected(id);
+    requestAnimationFrame(() => pageBox.current?.querySelector<HTMLElement>(`[data-studio-component="${id}"]`)?.scrollIntoView({ block: "nearest" }));
+  };
+  const openBuilder = (target: BuilderTarget, message?: string) => {
+    setPublishHelp(message);
+    setEditingText(undefined);
+    if (narrow) setPalette(false);
+    if (target !== "history") {
+      const targetPage = target.kind === "page" ? target.pageId : target.kind === "component" ? pageOf(draft, target.componentId) : undefined;
+      if (targetPage && draft.pages[targetPage]) setPageId(targetPage);
+      if (target.kind === "component" && draft.components[target.componentId]) showComponent(target.componentId);
+      else setSelected(undefined);
+    }
+    setBuilder(target);
+    if (target !== "history") requestAnimationFrame(() => rootRef.current?.querySelector<HTMLTextAreaElement>("[data-studio-builder] textarea")?.focus());
+  };
+  const askComponent = (componentId: ComponentId) => openBuilder({ kind: "component", componentId });
+  const askPage = (id: PageId) => openBuilder({ kind: "page", pageId: id });
+  const insert = (item: InsertItem, index?: number, name?: string) => {
     const page = draft.pages[pageId];
-    if (!page) return;
+    const entry = catalogEntry(item.type);
+    if (!page || !entry) return;
     const at = index ?? (selected && page.components.includes(selected) ? page.components.indexOf(selected) + 1 : page.components.length);
-    const id = newComponentId();
-    if (apply([{ op: "addComponent", pageId, componentId: id, component: newComponentFor(type, draft, pageId), index: at }], `Add ${COMPONENT_LABEL[type].toLowerCase()}`)) {
-      setSelected(id);
-      if (type === "text") setEditingText(id);
-      else setBuilder(type === "table" || type === "detail" ? undefined : { anchor: { kind: "component", componentId: id }, tab: "configure" });
+    if (item.type === "custom" && !item.definitionId && !name) { setCustomAt(at); return; }
+    const { ops, componentId } = insertOps(draft, pageId, item, at, name);
+    if (apply(ops, `Add ${entry.label.toLowerCase()}`)) {
+      if (narrow) setPalette(false);
+      showComponent(componentId);
+      const autoAsk = item.type !== "text" && (entry.bindings.length || item.type === "filters" || item.type === "link");
+      setPublishHelp(undefined);
+      setBuilder(autoAsk ? { kind: "component", componentId } : undefined);
+      setEditingText(item.type === "text" ? componentId : undefined);
     }
   };
   const move = (id: ComponentId, index: number) => {
@@ -253,7 +266,6 @@ export function StudioEditor(props: EditorProps) {
     const clamped = Math.max(0, Math.min(index, page.components.length - 1));
     if (page.components.indexOf(id) !== clamped) apply([{ op: "moveComponent", componentId: id, index: clamped }], `Move ${componentTitle(draft, id)}`);
   };
-  const openBuilder = (componentId: ComponentId, tab: BuilderTab) => { setSelected(componentId); setEditingText(undefined); setBuilder({ anchor: { kind: "component", componentId }, tab }); };
   const goToPage = (next: PageId) => {
     setBuilder(undefined);
     setSelected(undefined);
@@ -268,24 +280,29 @@ export function StudioEditor(props: EditorProps) {
     else if (mode === "preview") previewRunner.open(draft.id, next, studioSampleParams(draft, next, now));
     else if (state.published?.pages[next]) liveRunner.open(draft.id, next);
   };
-  const goToIssue = (issue: StudioIssue) => {
+  const publish = async () => {
+    if (publishing) return;
+    setPublishing(true);
+    setPublishHelp(undefined);
+    setPublishResult(undefined);
+    const result = await controller.publish();
+    setPublishResult(result);
+    setPublishing(false);
+  };
+  const askAboutIssue = (issue?: StudioIssue) => {
+    if (!publishResult || publishResult.ok) return;
+    const target = issue?.pageId ?? (issue?.queryId ? draft.queries[issue.queryId]?.pageId : undefined);
+    const anchor: Anchor = issue?.componentId && draft.components[issue.componentId]
+      ? { kind: "component", componentId: issue.componentId }
+      : target && draft.pages[target] ? { kind: "page", pageId: target } : { kind: "app" };
+    const message = issue?.message ?? publishResult.message;
+    // Keep diagnostics out of requests. A quoted server name can be interpreted as a binding instruction.
+    setPublishResult(undefined);
     switchMode("edit");
-    const target = issue.componentId ? pageOf(draft, issue.componentId) : issue.pageId ?? (issue.queryId ? draft.queries[issue.queryId]?.pageId : undefined);
-    if (target) setPageId(target);
-    if (issue.componentId) openBuilder(issue.componentId, "configure");
-    else if (target) setBuilder({ anchor: { kind: "page", pageId: target }, tab: "configure" });
+    openBuilder(anchor, message);
   };
 
-  const ctx: ConfigureContext = {
-    doc: draft, now, apply, metadata, metadataErrors, discovering, discover,
-    servers: props.servers, apps: props.apps, sites: props.sites,
-    loadApp: (appId) => loadOther(appId, "draft"),
-    select: (id) => setSelected(id),
-    openPage: (id) => { setPageId(id); setMode("edit"); },
-    close: () => setBuilder(undefined),
-  };
-
-  // Keyboard: ⌘Z undo, Esc closes / deselects, / asks, Enter configures, Alt+↑↓ reorders.
+  // Keyboard: ⌘Z undo, Esc closes / deselects, / asks, Alt+↑↓ reorders.
   const onKeyDown = (e: React.KeyboardEvent) => {
     const target = e.target as HTMLElement;
     const typing = target.closest("input, textarea, select, [contenteditable=true]");
@@ -300,12 +317,12 @@ export function StudioEditor(props: EditorProps) {
       else setSelected(undefined);
       return;
     }
+    if (e.key === "/") { e.preventDefault(); if (selected) askComponent(selected); else askPage(pageId); return; }
     if (!selected) return;
-    if (e.key === "/") { e.preventDefault(); openBuilder(selected, "ask"); }
-    else if (e.key === "Enter" && target.dataset.studioComponent) {
+    if (e.key === "Enter" && target.dataset.studioComponent) {
       e.preventDefault();
       if (draft.components[selected]?.type === "text") setEditingText(selected);
-      else openBuilder(selected, "configure");
+      else askComponent(selected);
     } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
       const index = draft.pages[pageId]?.components.indexOf(selected) ?? -1;
@@ -345,7 +362,7 @@ export function StudioEditor(props: EditorProps) {
       setDrop(undefined);
       if (!payload) return;
       e.preventDefault();
-      if (payload.kind === "new") insert(payload.type, at);
+      if (payload.kind === "new") insert(payload, at);
       else {
         const from = draft.pages[pageId]?.components.indexOf(payload.id) ?? -1;
         if (from >= 0) move(payload.id, at > from ? at - 1 : at);
@@ -362,42 +379,39 @@ export function StudioEditor(props: EditorProps) {
   const unreachable = disconnectedPages(draft);
 
   // --- render helpers ---------------------------------------------------------------------
-  const builderNode = (anchor: BuilderAnchor, sheet: boolean) => builder && <Builder ctx={ctx} api={api} anchor={anchor} tab={builder.tab} sheet={sheet}
-    onTab={(tab) => setBuilder({ ...builder, tab })} onClose={() => setBuilder(undefined)} metadata={metadataList}
-    baseRevision={state.confirmed.revision} pending={state.pending} {...(builder.ask ? { initialAsk: builder.ask } : {})} />;
-
   const wrap = (componentId: ComponentId, component: StudioComponent, body: ReactNode) => {
     const isSelected = selected === componentId;
-    const Icon = componentIcon(component.type);
+    const Icon = catalogIcon(component);
     const issues = blockersByComponent.get(componentId);
     const unbound = (component.type === "table" || component.type === "detail") && !component.query;
-    const label = `${COMPONENT_LABEL[component.type]} · ${unbound ? "draft" : componentTitle(draft, componentId)}`;
-    const popover = builder?.anchor.kind === "component" && builder.anchor.componentId === componentId && !narrow;
+    const name = catalogLabel(component);
+    const label = `${name} · ${unbound ? "draft" : componentTitle(draft, componentId)}`;
+    const turn = ask.turns.findLast((t) => anchorKey(t.anchor) === componentId);
+    const running = ask.turns.some((t) => anchorKey(t.anchor) === componentId && working(t));
+    const failed = turn?.status === "failed";
+    const active = builder && builder !== "history" && anchorKey(builder) === componentId;
     return <div key={componentId} data-studio-component={componentId} data-selected={isSelected || undefined} tabIndex={0} role="group"
-      aria-label={`${COMPONENT_LABEL[component.type]}: ${componentTitle(draft, componentId)}${isSelected ? " (selected)" : ""}`}
-      onClick={(e) => { e.stopPropagation(); if (selected !== componentId) { setSelected(componentId); if (builder?.anchor.kind === "component" && builder.anchor.componentId !== componentId) setBuilder(undefined); } }}
+      aria-label={`${name}: ${componentTitle(draft, componentId)}${isSelected ? " (selected)" : ""}`}
+      onClick={(e) => { e.stopPropagation(); if (selected !== componentId) { setSelected(componentId); if (builder && !active) setBuilder(undefined); } }}
       onDoubleClick={() => component.type === "text" && setEditingText(componentId)}
       onFocus={(e) => { if (e.target === e.currentTarget) setSelected(componentId); }}
       className={cx("group/comp relative rounded-lg outline-none",
         "before:pointer-events-none before:absolute before:-inset-[7px] before:rounded-[10px] before:transition-shadow before:duration-100 before:content-['']",
         isSelected ? "before:shadow-[inset_0_0_0_1.5px_var(--c-info)]" : "hover:before:shadow-[inset_0_0_0_1px_var(--c-line-2)] focus-visible:before:shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--c-info)_60%,transparent)]",
-        popover && "z-20")}>
-      {isSelected && <span className="pointer-events-none absolute -top-[21px] -left-[7px] flex max-w-[60%] items-center gap-1 truncate text-[10.5px] leading-3 font-semibold tracking-[0.01em] text-info">
+        isSelected && "z-20")}>
+      {isSelected && <span className="pointer-events-none absolute -top-[21px] -left-[7px] flex max-w-[calc(100%-132px)] items-center gap-1 truncate text-[10.5px] leading-3 font-semibold tracking-[0.01em] text-info">
         <Icon size={11} />{label}{component.type === "text" && <span className="font-normal text-fg-3">· double-click to edit</span>}
       </span>}
-      <div className={cx("absolute -top-[23px] -right-[10px] z-10 flex items-center gap-1", !isSelected && "opacity-0 group-hover/comp:opacity-100 group-focus-within/comp:opacity-100")}>
+      <div className={cx("absolute -top-[23px] -right-[10px] z-10 flex items-center gap-1", !isSelected && !active && !unbound && !running && !failed && !ask.drafts[componentId] && "opacity-0 group-hover/comp:opacity-100 group-focus-within/comp:opacity-100")}>
         {issues && <span className="grid size-5 place-items-center rounded-full bg-warn-soft text-warn" title={issues.map((i) => i.message).join("\n")}><TriangleAlert size={11} /><span className="sr-only">{issues.length} issue(s)</span></span>}
-        {isSelected && <button type="button" onClick={(e) => { e.stopPropagation(); openBuilder(componentId, "configure"); }}
-          className={cx("inline-flex h-[22px] items-center gap-1 rounded-full bg-raised px-2 text-[11.5px] font-medium text-fg-2 shadow-[0_0_0_1px_var(--c-line-2),0_6px_16px_-6px_rgb(0_0_0/0.35)] hover:text-fg", builder?.tab === "configure" && popover && "text-fg shadow-[0_0_0_1.5px_var(--c-info),0_6px_16px_-6px_rgb(0_0_0/0.35)]")}>
-          <SlidersHorizontal size={11} /> Configure
-        </button>}
-        <button type="button" aria-label={`Ask Builder about this ${COMPONENT_LABEL[component.type].toLowerCase()}`} onClick={(e) => { e.stopPropagation(); openBuilder(componentId, "ask"); }}
-          className={cx("inline-flex h-[22px] items-center gap-1.5 rounded-full text-[11.5px] font-medium",
-            isSelected ? cx("bg-raised pr-1.5 pl-2 text-fg shadow-[0_0_0_1px_var(--c-line-2),0_6px_16px_-6px_rgb(0_0_0/0.35)]", builder?.tab === "ask" && popover && "shadow-[0_0_0_1.5px_var(--c-info),0_6px_16px_-6px_rgb(0_0_0/0.35)]") : "px-1.5 text-fg-2")}>
-          <span className={cx("relative size-2 shrink-0 rounded-full bg-info shadow-[0_0_0_3px_color-mix(in_srgb,var(--c-info)_22%,transparent)]")}>
-            {unbound && <span className="absolute inset-0 animate-ping rounded-full bg-info motion-reduce:hidden" />}
-          </span>
-          {isSelected && <>Ask Builder<kbd className="kbd h-4 min-w-4 px-1 font-mono text-[10px]">/</kbd></>}
+        {isSelected && <ComponentMenu doc={draft} pageId={pageId} id={componentId} component={component}
+          onMove={move} onText={() => setEditingText(componentId)} apply={apply}
+          onSelect={(next) => { setBuilder(undefined); if (next) showComponent(next); else setSelected(undefined); }} />}
+        <button type="button" aria-label={`Ask about this ${name.toLowerCase()}`} onClick={(e) => { e.stopPropagation(); askComponent(componentId); }}
+          title={failed ? "Ask failed · open to retry" : running ? "Ask is working" : "Ask for a change"}
+          className={cx("inline-flex h-[22px] items-center gap-1.5 rounded-full bg-raised px-2 text-[11.5px] font-medium text-fg shadow-[0_0_0_1px_var(--c-line-2)]", active && "ring-1 ring-info")}>
+          <AskDot active={running || unbound} />
+          {running ? <Spinner size={11} /> : failed ? <TriangleAlert size={12} className="text-bad" /> : isSelected && <>Ask<kbd className="kbd h-4 min-w-4 px-1 font-mono text-[10px]">/</kbd></>}
         </button>
       </div>
       <button type="button" draggable aria-label={`Drag to reorder ${componentTitle(draft, componentId)}. Or press Alt+Up or Alt+Down.`}
@@ -407,7 +421,6 @@ export function StudioEditor(props: EditorProps) {
         <GripVertical size={13} />
       </button>
       {body}
-      {popover && <div className="absolute top-[6px] -right-[8px] z-30">{builderNode(builder.anchor, false)}</div>}
     </div>;
   };
 
@@ -419,6 +432,7 @@ export function StudioEditor(props: EditorProps) {
     : <TextView component={component} />;
 
   const page = draft.pages[pageId];
+  const sources = studioConnections(draft).filter((id) => id !== STUDIO_SAMPLE_CONNECTION).map((id) => props.servers.find((s) => s.id === id)?.name ?? id).join(", ");
   const publishedLabel = state.summary.publishedRevision === null ? "Not published" : state.summary.hasUnpublishedChanges ? `Live r${state.summary.publishedRevision} · draft has changes` : `Live r${state.summary.publishedRevision} · up to date`;
   const sampleMode = mode !== "live";
   const currentPageId = mode === "edit" ? pageId : activeTop?.pageId ?? pageId;
@@ -429,7 +443,11 @@ export function StudioEditor(props: EditorProps) {
 
   return <div ref={rootRef} onKeyDown={onKeyDown} className="@container/studio relative flex min-h-0 flex-1 flex-col bg-canvas" data-studio-editor data-studio-mode={mode}>
     <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-3 @max-[560px]/studio:pr-[calc(0.75rem+var(--wc-pad,0px))] @max-[560px]/studio:pl-2">
-      <button type="button" className="btn btn-ghost h-7 gap-0.5 pr-2 pl-1 text-fg-2" onClick={props.onBack} aria-label="Back to Apps library">
+      <button type="button" className="btn btn-ghost h-7 gap-0.5 pr-2 pl-1 text-fg-2" onClick={async () => {
+        await controller.settled();
+        if (controller.getSnapshot().offline) switchMode("edit");
+        else props.onBack();
+      }} aria-label="Back to Apps library">
         <ChevronLeft size={15} /><span className="@max-[720px]/studio:hidden">Apps</span>
       </button>
       <span aria-hidden className="mx-0.5 h-4 w-px bg-line @max-[560px]/studio:hidden" />
@@ -440,10 +458,9 @@ export function StudioEditor(props: EditorProps) {
         onGo={goToPage} apply={apply}
         onNewPage={(name) => {
           const id = newPageId();
-          if (apply([{ op: "addPage", pageId: id, name, returnTo: draft.homePageId }], `Add page “${name}”`)) { switchMode("edit"); setPageId(id); setBuilder({ anchor: { kind: "page", pageId: id }, tab: "configure" }); }
+          if (apply([{ op: "addPage", pageId: id, name, returnTo: draft.homePageId }], `Add page “${name}”`)) goToPage(id);
         }}
-        onSettings={(id) => { switchMode("edit"); setPageId(id); setSelected(undefined); setBuilder({ anchor: { kind: "page", pageId: id }, tab: "configure" }); }}
-        onAsk={(id) => { switchMode("edit"); setPageId(id); setSelected(undefined); setBuilder({ anchor: { kind: "page", pageId: id }, tab: "ask" }); }} />
+        onSettings={setManagePage} onAsk={askPage} />
       </div>
       <div data-drag-region className="ml-auto flex shrink-0 items-center gap-1.5">
         {mode === "edit" && <SaveStatus state={state} onRetry={() => controller.retry()} />}
@@ -465,16 +482,15 @@ export function StudioEditor(props: EditorProps) {
         {mode === "edit" && <button type="button" className="icon-btn @max-[560px]/studio:hidden" aria-label={state.undo.length ? `Undo: ${state.undo.at(-1)?.label}` : "Nothing to undo"} title={state.undo.length ? `Undo: ${state.undo.at(-1)?.label} (⌘Z)` : "Nothing to undo"}
           disabled={!state.undo.length} onClick={() => void controller.undo()}><Undo2 size={15} /></button>}
         {sampleMode && !linkedApp && <button type="button" className={cx("btn h-7 @max-[480px]/studio:hidden", state.summary.hasUnpublishedChanges || state.summary.publishedRevision === null ? "btn-primary" : "")}
-          onClick={() => setDialog("publish")} title={publishedLabel}>
-          <Rocket size={13} /><span className="@max-[640px]/studio:sr-only">{state.summary.publishedRevision !== null && !state.summary.hasUnpublishedChanges ? "Published" : "Publish"}</span>
+          onClick={() => void publish()} disabled={publishing} title={`${PUBLISH_DESCRIPTION} ${publishedLabel}`}>
+          {publishing ? <Spinner size={13} /> : <Rocket size={13} />}<span className="@max-[640px]/studio:sr-only">{publishing ? "Publishing…" : "Publish"}</span>
         </button>}
         {mode === "edit" && <MenuButton label="More" align="right" width={260} buttonClassName="icon-btn" button={<Ellipsis size={16} />}>
           {(close) => <>
-            <MenuItem icon={<Database size={14} />} title="Data connections" detail={studioConnections(draft).map((c) => c === STUDIO_SAMPLE_CONNECTION ? "Sample data" : c).join(", ") || "None yet"} onClick={() => { close(); setDialog("data"); }} />
-            <div className="hidden @max-[480px]/studio:block"><MenuItem icon={<Rocket size={14} />} title="Publish" detail={publishedLabel} onClick={() => { close(); setDialog("publish"); }} /></div>
+            <div className="hidden @max-[480px]/studio:block"><MenuItem icon={<Rocket size={14} />} title="Publish" disabled={publishing} detail={PUBLISH_DESCRIPTION} onClick={() => { close(); void publish(); }} /></div>
             <MenuItem icon={<Undo2 size={14} />} title="Undo" detail={state.undo.at(-1)?.label ?? "Nothing to undo"} disabled={!state.undo.length} onClick={() => { close(); void controller.undo(); }} />
             <MenuItem icon={<History size={14} />} title="History" detail="Restore an earlier revision" onClick={() => { close(); setDialog("history"); }} />
-            <MenuItem icon={<Settings2 size={14} />} title="Page settings" detail={draft.pages[currentPageId]?.name} onClick={() => { close(); switchMode("edit"); setPageId(currentPageId); setBuilder({ anchor: { kind: "page", pageId: currentPageId }, tab: "configure" }); }} />
+            <MenuItem icon={<Pencil size={14} />} title="Manage page" detail={draft.pages[currentPageId]?.name} onClick={() => { close(); setManagePage(pageId); }} />
             <div className="my-1 h-px bg-line" />
             <MenuItem icon={<Trash2 size={14} />} title="Delete App" tone="bad" onClick={() => { close(); setDialog("delete"); }} />
           </>}
@@ -485,59 +501,48 @@ export function StudioEditor(props: EditorProps) {
     {mode === "edit" && state.offline && <div className="px-3 pt-2"><Callout tone="bad" action={<button type="button" className="btn h-6 px-2 text-xs" onClick={() => controller.retry()}>Retry</button>}>{state.offline} Your edits are kept here.</Callout></div>}
     {mode === "edit" && state.notice && <div className="px-3 pt-2"><Callout tone={state.notice.tone === "bad" ? "bad" : state.notice.tone === "warn" ? "warn" : "info"} live onDismiss={() => controller.dismissNotice()}>{state.notice.text}</Callout></div>}
 
-    {mode === "edit" && narrow && <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-3 pt-2.5 [scrollbar-width:none]" role="toolbar" aria-label="Insert">
-      <span className="section-title mr-0.5">Insert</span>
-      {PALETTE.map((type) => <PaletteButton key={type} type={type} compact onInsert={() => insert(type)} />)}
+    {mode === "edit" && <div role="toolbar" aria-label="Draft tools" className="flex shrink-0 items-center gap-1 px-3 pt-2">
+      {!showPalette && <button type="button" className="btn h-7 px-2 text-xs" onClick={() => { setPalette(true); if (narrow) setBuilder(undefined); }}><Plus size={12} />Insert</button>}
+      <button type="button" className="btn btn-ghost h-7 px-2 text-xs" onClick={() => askPage(pageId)}><AskDot />Ask page</button>
+      <button type="button" className="btn btn-ghost h-7 px-1.5 text-xs" onClick={() => openBuilder({ kind: "app" })}>Ask App</button>
+      <AskActivity doc={draft} ask={ask} onOpen={openBuilder} />
+      <span className="ml-auto min-w-0 truncate text-xs text-fg-2 @max-[920px]/studio:hidden" title={sources || PUBLISH_DESCRIPTION}>{sources && `${sources} · `}{PUBLISH_DESCRIPTION}</span>
     </div>}
+    {publishResult?.ok && <div className="px-3 pt-2"><Callout tone="ok" live onDismiss={() => setPublishResult(undefined)}
+      action={mode !== "live" && <button type="button" className="btn h-6 px-2 text-xs" onClick={() => switchMode("live")}>Open Live</button>}>
+      Published revision {publishResult.published.revision} on this pod.{sources && ` Connected to ${sources}.`}
+      {publishResult.issues.length > 0 && <p className="text-xs">{publishResult.issues[0]?.message}</p>}
+    </Callout></div>}
 
-    <div className="flex min-h-0 flex-1 gap-2.5 p-2.5 pt-2.5 @max-[560px]/studio:p-2">
-      {mode === "edit" && !narrow && <aside aria-label="Insert and layers" className="flex w-[148px] shrink-0 flex-col gap-0.5 overflow-y-auto pt-1">
-        <div className="section-title px-2 pt-1 pb-1">Insert</div>
-        {PALETTE.map((type) => <PaletteButton key={type} type={type} onInsert={() => insert(type)} />)}
-        <p className="px-2 pt-1 pb-3 text-2xs leading-[14px] text-fg-3">Drag onto the page, or click to add after the selection.</p>
-        <div className="section-title truncate px-2 pb-1">{page?.name}</div>
-        {page?.components.length ? page.components.map((id) => {
-          const c = draft.components[id];
-          if (!c) return null;
-          const Icon = componentIcon(c.type);
-          const unbound = (c.type === "table" || c.type === "detail") && !c.query;
-          return <button key={id} type="button" aria-current={selected === id || undefined} onClick={() => setSelected(id)}
-            className={cx("flex h-[26px] items-center gap-1.5 rounded-md px-2 text-left text-xs", selected === id ? "bg-info-soft text-fg" : "text-fg-2 hover:bg-field hover:text-fg")}>
-            <Icon size={12} className="shrink-0 text-fg-3" /><span className="truncate">{componentTitle(draft, id)}</span>
-            {unbound ? <span className="ml-auto text-[10px] text-info">draft</span> : blockersByComponent.has(id) ? <TriangleAlert size={11} className="ml-auto shrink-0 text-warn" /> : null}
-          </button>;
-        }) : <p className="px-2 text-2xs text-fg-3">Empty page</p>}
-      </aside>}
-
+    <div className="relative flex min-h-0 flex-1 gap-2.5 p-2.5 @max-[560px]/studio:p-2">
+      {mode === "edit" && showPalette && <InsertPalette doc={draft} pageId={pageId} selected={selected} sheet={narrow}
+        onClose={() => setPalette(false)} onSelect={(id) => { setBuilder(undefined); showComponent(id); if (narrow) setPalette(false); }} onInsert={(item) => insert(item)} />}
       <main ref={mainRef} className="relative min-h-0 min-w-0 flex-1 overflow-y-auto rounded-xl border border-line bg-surface shadow-card" aria-label={`${activeDoc.name} canvas`}
         onScroll={(e) => activeRunner.rememberScroll(e.currentTarget.scrollTop)}
-        onClick={() => { if (mode === "edit") { setSelected(undefined); setBuilder(undefined); setEditingText(undefined); } }}>
-        {mode === "live" && !state.published ? <NotPublished onPublish={() => setDialog("publish")} />
+        onClick={() => { if (mode === "edit") { setSelected(undefined); setBuilder(undefined); setEditingText(undefined); if (narrow) setPalette(false); } }}>
+        {mode === "live" && !state.published ? <NotPublished onPublish={() => void publish()} />
           : <div ref={pageBox} className="relative mx-auto w-full max-w-[1000px]" {...dragHandlers}>
             {mode === "live" && !linkedApp && state.summary.hasUnpublishedChanges && <div className="px-6 pt-4 @max-[560px]/studio:px-4">
-              <Callout tone="info" action={<button type="button" className="btn h-6 px-2 text-xs" onClick={() => setDialog("publish")}>Publish</button>}>
+              <Callout tone="info" action={<button type="button" className="btn h-6 px-2 text-xs" onClick={() => switchMode("edit")}>Edit draft</button>}>
                 Live runs the version you published (r{state.summary.publishedRevision}). Draft changes since then aren’t live yet.
               </Callout>
             </div>}
-            {mode === "edit" && builder?.anchor.kind === "page" && !narrow && <div className="sticky top-2 z-30 flex justify-end px-4"><div className="absolute top-0 right-4">{builderNode(builder.anchor, false)}</div></div>}
-            {mode === "edit" && unreachable.includes(pageId) && <div className="px-6 pt-5"><UnreachableBanner doc={draft} pageId={pageId} apply={apply} onSettings={() => setBuilder({ anchor: { kind: "page", pageId }, tab: "configure" })} /></div>}
-            <PageView appNames={appNames} siteNames={siteNames} mode={mode} runner={activeRunner} state={activeState}
-              {...(mode === "edit" ? { wrap, textEditor, onConfigure: openBuilder } : {})}
+            {mode === "edit" && unreachable.includes(pageId) && <div className="px-6 pt-5"><UnreachableBanner doc={draft} pageId={pageId} apply={apply} onSettings={() => setManagePage(pageId)} /></div>}
+            <PageView key={mode} appNames={appNames} siteNames={siteNames} mode={mode} runner={activeRunner} state={activeState}
+              {...(mode === "edit" ? { wrap, textEditor, onAsk: askComponent } : {})}
               {...(props.openSite ? { openSite: props.openSite } : {})}
               {...(props.openIntegrations ? { openIntegrations: props.openIntegrations } : {})}
-              empty={mode === "edit" ? <EmptyCanvas over={!!drop} onInsert={(type) => insert(type)} onAsk={() => setBuilder({ anchor: { kind: "page", pageId }, tab: "ask" })} /> : undefined} />
+              empty={mode === "edit" ? <EmptyCanvas over={!!drop} onInsert={(item) => insert(item)} onAsk={() => askPage(pageId)} /> : undefined} />
             {drop && mode === "edit" && (page?.components.length ?? 0) > 0 && <div aria-hidden className="pointer-events-none absolute right-5 left-5 h-0.5 rounded-full bg-info shadow-[0_0_0_3px_color-mix(in_srgb,var(--c-info)_18%,transparent)]" style={{ top: drop.y }} />}
           </div>}
       </main>
+      {mode === "edit" && builder && <Builder doc={draft} ask={ask} target={builder} publishMessage={publishHelp} onOpen={openBuilder} onClose={() => setBuilder(undefined)} />}
     </div>
 
-    {builder && narrow && mode === "edit" && <div className="absolute inset-x-0 bottom-0 z-40 flex justify-center px-0">{builderNode(builder.anchor, true)}</div>}
-
-    {dialog === "publish" && <PublishDialog controller={controller} state={state} metadata={metadata} servers={props.servers} sites={props.sites.map((s) => s.id)}
-      discover={discover} discovering={discovering} onGoTo={goToIssue} onOpenLive={() => switchMode("live")} onClose={() => setDialog(undefined)} />}
+    {publishResult && !publishResult.ok && <PublishError result={publishResult} onAsk={askAboutIssue} onRetry={() => void publish()} onClose={() => setPublishResult(undefined)} />}
+    {customAt !== undefined && <NameDefinition onClose={() => setCustomAt(undefined)} onCreate={(name) => { setCustomAt(undefined); insert({ type: "custom" }, customAt, name); }} />}
+    {managePage && draft.pages[managePage] && <ManagePage doc={draft} pageId={managePage} apply={apply} onClose={() => setManagePage(undefined)} onAsk={() => askPage(managePage)} />}
     {dialog === "history" && <HistoryDialog api={api} controller={controller} state={state} onClose={() => setDialog(undefined)} />}
-    {dialog === "data" && <DataDialog controller={controller} state={state} servers={props.servers} metadata={metadata} metadataErrors={metadataErrors}
-      discover={discover} discovering={discovering} onClose={() => setDialog(undefined)} />}
     {dialog === "delete" && <DeleteAppDialog name={draft.name} onCancel={() => setDialog(undefined)} onDelete={async () => {
       await api.remove(draft.id);
       setDialog(undefined);
@@ -550,25 +555,13 @@ export function StudioEditor(props: EditorProps) {
 // Pieces
 // ---------------------------------------------------------------------------
 
-function PaletteButton({ type, onInsert, compact }: { type: StudioComponentType; onInsert(): void; compact?: boolean }) {
-  const Icon = componentIcon(type);
-  return <button type="button" draggable onClick={onInsert} title={`Add ${COMPONENT_LABEL[type].toLowerCase()} (or drag onto the page)`}
-    onDragStart={(e) => { e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ kind: "new", type } satisfies DragPayload)); e.dataTransfer.effectAllowed = "copy"; }}
-    className={compact
-      ? "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[12.5px] font-medium text-fg hover:border-line-2 hover:bg-field"
-      : "group flex h-[30px] w-full cursor-grab items-center gap-2 rounded-md px-2 text-left text-[12.5px] text-fg hover:bg-field active:cursor-grabbing"}>
-    <Icon size={compact ? 13 : 14} className="shrink-0 text-fg-2" />{COMPONENT_LABEL[type]}
-    {!compact && <GripVertical size={12} className="ml-auto text-fg-3 opacity-0 group-hover:opacity-100" />}
-  </button>;
-}
-
-function EmptyCanvas({ over, onInsert, onAsk }: { over: boolean; onInsert(type: StudioComponentType): void; onAsk(): void }) {
+function EmptyCanvas({ over, onInsert, onAsk }: { over: boolean; onInsert(item: InsertItem): void; onAsk(): void }) {
   return <div className={cx("flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-xl border-[1.5px] border-dashed px-5 py-8 text-center transition-colors",
     over ? "border-info bg-info-soft" : "border-line-2")}>
-    <div><p className="text-sm font-medium text-fg">Drop a component here</p><p className="mt-0.5 text-xs text-fg-3">Or pick one. Tables start as a sketch until you bind them to data.</p></div>
-    <div className="flex flex-wrap justify-center gap-1.5">{PALETTE.map((type) => <PaletteButton key={type} type={type} compact onInsert={() => onInsert(type)} />)}</div>
+    <div><p className="text-sm font-medium text-fg">Drop a component here</p><p className="mt-0.5 text-xs text-fg-2">Pick a starting point or describe the page to Ask.</p></div>
+    <div className="flex flex-wrap justify-center gap-1.5">{(["table", "text", "filters", "barChart", "map"] as const).map((type) => <PaletteButton key={type} item={{ type }} compact onInsert={onInsert} />)}</div>
     <button type="button" className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-2 hover:text-fg" onClick={(e) => { e.stopPropagation(); onAsk(); }}>
-      <Sparkles size={12} className="text-info" /> Or describe the page to Builder
+      <Sparkles size={12} className="text-info" /> Ask about this page
     </button>
   </div>;
 }
@@ -660,7 +653,7 @@ function PagePicker({ doc, current, mode, unreachable, onGo, onNewPage, onSettin
             onClick={() => { close(); onGo(id); }} />
           {lost && mode === "edit" && <div className="flex flex-wrap gap-1.5 pt-0.5 pr-2 pb-2 pl-[34px]">
             {fix && <button type="button" className="btn h-6 px-2 text-xs" title={fix.detail} onClick={() => { if (apply(fix.ops, fix.label)) close(); }}>Reconnect</button>}
-            <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={() => { close(); onSettings(id); }}>Settings</button>
+            <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={() => { close(); onSettings(id); }}>Manage page</button>
           </div>}
         </div>;
       })}
@@ -672,8 +665,8 @@ function PagePicker({ doc, current, mode, unreachable, onGo, onNewPage, onSettin
               onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setNaming(undefined); } }} />
             <button type="submit" className="btn btn-primary h-7" disabled={!naming.trim()}>Add</button>
           </form>}
-        <MenuItem icon={<Settings2 size={14} />} title="Page settings" detail="Name, params, Back, Home" onClick={() => { close(); onSettings(current); }} />
-        <MenuItem icon={<Sparkles size={14} />} title="Ask Builder about this page" onClick={() => { close(); onAsk(current); }} />
+        <MenuItem icon={<Pencil size={14} />} title="Manage page" detail="Rename, Back, Home or delete" onClick={() => { close(); onSettings(current); }} />
+        <MenuItem icon={<Sparkles size={14} />} title="Ask about this page" onClick={() => { close(); onAsk(current); }} />
       </>}
     </>}
   </MenuButton>;
@@ -693,7 +686,7 @@ function NotPublished({ onPublish }: { onPublish(): void }) {
   return <div className="flex min-h-[320px] flex-col items-center justify-center gap-3 px-6 py-12 text-center">
     <span className="grid size-10 place-items-center rounded-xl border border-line bg-surface text-fg-2 shadow-card"><Radio size={18} strokeWidth={1.6} /></span>
     <div className="max-w-[360px]"><p className="text-base font-medium text-fg">Not published yet</p>
-      <p className="mt-1 text-sm text-fg-3">Live runs only a published version, with real data and your own access. Publish when the draft is ready; editing continues separately.</p></div>
+      <p className="mt-1 text-sm text-fg-3">{PUBLISH_DESCRIPTION} Live uses real data with your own access.</p></div>
     <button type="button" className="btn btn-primary" onClick={onPublish}><Rocket size={13} /> Publish</button>
   </div>;
 }
@@ -710,5 +703,93 @@ function DeleteAppDialog({ name, onCancel, onDelete }: { name: string; onCancel(
         try { await onDelete(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); }
       }}>{busy && <Spinner size={12} />} Delete App</button>
     </div>
+  </Modal>;
+}
+
+type Apply = DraftController["apply"];
+
+function ComponentMenu({ doc, id, pageId, component, onMove, onText, onSelect, apply }: {
+  doc: AppDoc; id: ComponentId; pageId: PageId; component: StudioComponent; apply: Apply;
+  onMove(id: ComponentId, index: number): void; onText(): void; onSelect(next?: ComponentId): void;
+}) {
+  const page = doc.pages[pageId];
+  const index = page?.components.indexOf(id) ?? -1;
+  const label = componentTitle(doc, id);
+  const reason = duplicateReason(doc, pageId, component);
+  const title = component.type === "table" ? component.title ?? "" : "label" in component ? component.label : undefined;
+  return <MenuButton label={`${label} actions`} align="right" width={205}
+    buttonClassName="grid h-[22px] w-7 place-items-center rounded-full bg-raised text-fg-2 shadow-[0_0_0_1px_var(--c-line-2)] hover:text-fg" button={<Ellipsis size={14} />}>
+    {(close) => <>
+      {title !== undefined && <form className="p-1" onSubmit={(e) => {
+        e.preventDefault();
+        const text = String(new FormData(e.currentTarget).get("title")).trim();
+        if (text !== title && (text || component.type === "table")) {
+          const next = component.type === "table" ? { ...component, title: text } : { ...component, label: text };
+          apply([{ op: "updateComponent", componentId: id, component: next }], "Edit title");
+        }
+        close();
+      }}>
+        <label className="label">Title
+          <span className="flex items-center gap-1">
+            <input className="field h-7 text-xs" name="title" maxLength={component.type === "table" ? 120 : 80} defaultValue={title} required={component.type !== "table"} />
+            <button className="icon-btn" aria-label="Save title" type="submit"><Check size={14} /></button>
+          </span>
+        </label>
+      </form>}
+      {component.type === "text" && <MenuItem icon={<Pencil size={13} />} title="Edit text" onClick={() => { close(); onText(); }} />}
+      <MenuItem icon={<ArrowUp size={13} />} title="Move up" disabled={index <= 0} onClick={() => { close(); onMove(id, index - 1); }} />
+      <MenuItem icon={<ArrowDown size={13} />} title="Move down" disabled={index >= (page?.components.length ?? 0) - 1} onClick={() => { close(); onMove(id, index + 1); }} />
+      <MenuItem icon={<Copy size={13} />} title="Duplicate" disabled={!!reason} detail={reason} onClick={() => {
+        close();
+        const copy = duplicateOps(doc, pageId, component, index + 1);
+        if (copy && apply(copy.ops, `Duplicate ${label}`)) onSelect(copy.componentId);
+      }} />
+      <MenuItem icon={<Trash2 size={13} />} title="Delete" tone="bad" onClick={() => {
+        close();
+        if (apply([{ op: "removeComponent", componentId: id }], `Delete ${label}`)) onSelect();
+      }} />
+    </>}
+  </MenuButton>;
+}
+
+function ManagePage({ doc, pageId, apply, onClose, onAsk }: { doc: AppDoc; pageId: PageId; apply: Apply; onClose(): void; onAsk(): void }) {
+  const page = doc.pages[pageId]!;
+  const home = pageId === doc.homePageId;
+  const [name, setName] = useState(page.name);
+  const [deleting, setDeleting] = useState(false);
+  const [back, setBack] = useState(page.returnTo ?? "");
+  const [makeHome, setMakeHome] = useState(home);
+  return <Modal title="Manage page" width={420} onClose={onClose}>
+    {deleting ? <>
+      <p className="mb-4 text-sm text-fg-2">Delete “{page.name}” and its components? Links to this page will also be removed.</p>
+      <div className="flex justify-end gap-2">
+        <button type="button" className="btn" onClick={() => setDeleting(false)}>Cancel</button>
+        <button type="button" className="btn btn-danger" onClick={() => { if (apply([{ op: "removePage", pageId }], `Delete ${page.name}`)) onClose(); }}>Delete page</button>
+      </div>
+    </> : <form className="flex flex-col gap-3" onSubmit={(e) => {
+      e.preventDefault();
+      const ops: Parameters<Apply>[0] = [];
+      if (name.trim() !== page.name) ops.push({ op: "updatePage", pageId, name: name.trim() });
+      if (!home && makeHome) ops.push({ op: "setHome", pageId });
+      if (!home && !makeHome && (page.returnTo ?? "") !== back) ops.push({ op: "updatePage", pageId, returnTo: (back || null) as PageId | null });
+      if (apply(ops, `Update ${page.name}`)) onClose();
+    }}>
+      <label className="label">Page name<input autoFocus className="field" value={name} maxLength={80} onChange={(e) => setName(e.target.value)} /></label>
+      {!home && <>
+        {!makeHome && <label className="label">Back to
+          <select className="field" value={back} onChange={(e) => setBack(e.target.value)}>
+            <option value="">No Back control</option>
+            {orderedPages(doc).filter((id) => id !== pageId && !requiredParams(doc, id).length).map((id) => <option key={id} value={id}>{doc.pages[id]?.name}</option>)}
+          </select>
+        </label>}
+        {requiredParams(doc, pageId).length === 0 ? <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={makeHome} onChange={(e) => setMakeHome(e.target.checked)} />Make Home</label>
+          : <p className="text-xs text-fg-2">A page with required inputs can’t be Home.</p>}
+      </>}
+      <div className="flex flex-wrap gap-1.5">
+        {!home && <button type="button" className="btn btn-danger" onClick={() => setDeleting(true)}>Delete page</button>}
+        <button type="button" className="btn btn-ghost ml-auto" onClick={() => { onClose(); onAsk(); }}><AskDot />Ask page</button>
+        <button type="submit" className="btn btn-primary" disabled={!name.trim()}>Save</button>
+      </div>
+    </form>}
   </Modal>;
 }
