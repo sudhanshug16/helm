@@ -84,8 +84,8 @@ function WebAppForm({ appId, initial, close }: {
     });
   };
 
-  return <Modal title={appId ? "Edit web app" : "Add web app"} width={460} onClose={close}
-    description="Web apps run in your pod's browser and stay signed in. Agents can use them too.">
+  return <Modal title={appId ? "Edit site" : "Add site"} width={460} onClose={close}
+    description="Sites run in your pod's browser and stay signed in. Agents can use them too.">
     <form className="flex flex-col gap-4" onSubmit={submit}>
       {!appId && <div role="group" aria-label="Presets" className="flex flex-wrap gap-1.5">
         {WEB_APP_PRESETS.map((preset) => <button key={preset.name} type="button"
@@ -158,13 +158,13 @@ function WebAppForm({ appId, initial, close }: {
         {appId && (confirmDelete
           ? <button type="button" className="btn btn-danger" disabled={action.busy} onClick={() => void action.run(async () => {
             await deleteWebApp(appId);
-            notify(`${initial?.name ?? "Web app"} removed`);
+            notify(`${initial?.name ?? "Site"} removed`);
             close();
           })}>Confirm remove</button>
           : <button type="button" className="btn btn-ghost hover:text-bad" onClick={() => setConfirmDelete(true)}><Trash2 size={13} /> Remove</button>)}
         <span className="flex-1" />
         <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy || !name.trim() || !normalized || !!parsedPatterns.error}>{appId ? "Save" : "Add web app"}</button>
+        <button className="btn btn-primary" disabled={action.busy || !name.trim() || !normalized || !!parsedPatterns.error}>{appId ? "Save" : "Add site"}</button>
       </div>
     </form>
   </Modal>;

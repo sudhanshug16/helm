@@ -125,11 +125,11 @@ const SECTION_META = {
   browser: { label: "Browser", icon: Globe },
   board: { label: "Board", icon: LayoutGrid },
   inbox: { label: "Inbox", icon: Inbox },
-  macros: { label: "Macros", icon: Blocks },
+  macros: { label: "Apps", icon: Blocks },
 } as const;
 
 /**
- * Unified, drag-and-drop reorderable top sidebar navigation (Web Apps + Browser / Board / Inbox / Macros).
+ * Unified, drag-and-drop reorderable top sidebar navigation (Sites + Browser / Board / Inbox / Apps).
  * Defaults to Web Apps first at the top, followed by Browser, Board, Inbox — drag any row to customize
  * your order, and ⌘1…⌘9 automatically follows your exact order top-to-bottom.
  */
@@ -230,7 +230,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
   };
 
   return <nav aria-label="Workspace" data-nav-scope={itemLocked ? "item" : "global"} className="relative flex flex-col gap-px px-1.5">
-    <SectionHeader title="Apps & Workspace" addLabel="Add web app" onAdd={() => openWebAppModal({})} />
+    <SectionHeader title="Workspace" addLabel="Add site" onAdd={() => openWebAppModal({})} />
     {items.map((entry, index) => {
       const shortcut = index < 9 ? `  ${modKey}${index + 1}` : "";
       const isOver = dragOverKey === entry.key && draggingKey && draggingKey !== entry.key;
@@ -343,7 +343,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
               : hasDot
                 ? <span className="size-1.5 shrink-0 rounded-full bg-info group-hover:opacity-0" role="img" aria-label="Unread activity" title="Unread activity" />
                 : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
-                  aria-label="An agent is using this app" title="An agent is using this app" />}
+                  aria-label="An agent is using this site" title="An agent is using this site" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
             <button type="button"
@@ -439,7 +439,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
       </div>;
     })}
     {!webApps.length && <button type="button" onClick={() => openWebAppModal({})} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-      <Plus size={13} /><span className="truncate">Add web app (Slack, Admin, Gmail…)</span></button>}
+      <Plus size={13} /><span className="truncate">Add site (Slack, Admin, Gmail…)</span></button>}
     {browserMenu.menu}
   </nav>;
 }
@@ -517,8 +517,8 @@ export function AppsNav() {
   const apps = sortWebApps(webApps);
   const fail = (error: unknown) => notify(errorText(error));
 
-  return <nav aria-label="Apps" className="mt-4 flex flex-col gap-px px-2.5">
-    <SectionHeader title="Apps" addLabel="Add web app" onAdd={() => openWebAppModal({})} />
+  return <nav aria-label="Sites" className="mt-4 flex flex-col gap-px px-2.5">
+    <SectionHeader title="Sites" addLabel="Add site" onAdd={() => openWebAppModal({})} />
     {apps.map((app) => {
       const appTabs = browserTabs.filter((item) => item.appId === app.id);
       const mainTab = appTabs[0];
@@ -536,7 +536,7 @@ export function AppsNav() {
             {unread > 0
               ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{unread}</span>
               : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
-                aria-label="An agent is using this app" title="An agent is using this app" />}
+                aria-label="An agent is using this site" title="An agent is using this site" />}
           </button>
           <div className="absolute right-1 flex items-center gap-0.5">
             <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
@@ -566,7 +566,7 @@ export function AppsNav() {
       </div>;
     })}
     {!apps.length && <button type="button" onClick={() => openWebAppModal({})} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-      <Plus size={13} /><span className="truncate">Add web app (Slack, Admin, Gmail…)</span></button>}
+      <Plus size={13} /><span className="truncate">Add site (Slack, Admin, Gmail…)</span></button>}
   </nav>;
 }
 

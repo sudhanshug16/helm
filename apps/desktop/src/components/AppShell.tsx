@@ -35,16 +35,19 @@ const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ de
 const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SettingsView = lazy(() => import("../views/SettingsView").then((module) => ({ default: module.SettingsView })));
 const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
-const MacrosView = lazy(() => import("../views/MacrosView").then((module) => ({ default: module.MacrosView })));
+const AppsView = lazy(() => import("../views/AppsView").then((module) => ({ default: module.AppsView })));
 const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ default: module.ClipsView })));
 const AgentForm = lazy(() => import("./AgentForm").then((module) => ({ default: module.AgentForm })));
 
-/** Primary nav (⌘1…⌘4). Agents and Web Apps have their own sidebar sections; Memory sits beside Settings. */
+/**
+ * Primary nav (⌘1…⌘4). Agents and Sites (Web Apps) have their own sidebar sections; Memory sits beside Settings.
+ * `macros` is the Apps section: its id stays `macros` so saved sidebar order and shortcuts keep working.
+ */
 export const sections = [
   { id: "browser", label: "Browser", icon: Globe },
   { id: "board", label: "Board", icon: LayoutGrid },
   { id: "inbox", label: "Inbox", icon: Inbox },
-  { id: "macros", label: "Macros", icon: Blocks },
+  { id: "macros", label: "Apps", icon: Blocks },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
 const platform = desktopPlatform();
@@ -618,7 +621,7 @@ export function AppShell() {
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
         {section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
           : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
-          : section === "macros" ? <MacrosView />
+          : section === "macros" ? <AppsView />
           : section === "clips" ? <ClipsView /> : section === "memory" ? <MemoryView /> : <SettingsView />}
       </Suspense>
     </main>

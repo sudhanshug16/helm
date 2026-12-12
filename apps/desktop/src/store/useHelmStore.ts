@@ -37,6 +37,11 @@ type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>
 export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
 export type Section = "browser" | "app" | "board" | "inbox" | "macros" | "agents" | "clips" | "memory" | "settings";
+/**
+ * Which part of the Apps section (`section === "macros"`) is showing: Apps built in Studio (the default),
+ * existing scripted UI apps (structured / sandbox `kind: "ui"` macros), or headless Automations.
+ */
+export type AppsMode = "apps" | "scripted" | "automations";
 /** Settings sub-pages (left rail of the Settings view). */
 export type SettingsTab = "general" | "approvals" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
@@ -199,6 +204,11 @@ interface HelmStore extends Snapshot {
   memoryEntity?: string;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
+  /** Active part of the Apps section; survives leaving and returning to the section. */
+  appsMode: AppsMode;
+  setAppsMode(mode: AppsMode): void;
+  /** Go to the Apps section (nav id `macros`), optionally on a given part. */
+  openApps(mode?: AppsMode): void;
   /** Selection a section view reports for activity context (selected macro / clip). */
   viewDetail?: { section: Section; entityId: string; title?: string };
   setViewDetail(detail?: { section: Section; entityId: string; title?: string }): void;
@@ -673,7 +683,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general",
+    breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
@@ -1068,6 +1078,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (current?.section === viewDetail?.section && current?.entityId === viewDetail?.entityId && current?.title === viewDetail?.title) return;
       set({ viewDetail });
     },
+    setAppsMode: (appsMode) => set({ appsMode }),
+    openApps: (mode) => set((state) => ({ section: "macros", appsMode: mode ?? state.appsMode, taskId: undefined, ...settleNavScope("global") })),
     openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, taskId: undefined })),
     openPods: () => set({ section: "settings", settingsTab: "pods", taskId: undefined }),
     openUpdates: () => set({ section: "settings", settingsTab: "updates", taskId: undefined }),

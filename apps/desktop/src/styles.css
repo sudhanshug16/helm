@@ -144,6 +144,8 @@
 @keyframes rise-in { from { opacity: 0; transform: translateY(4px); } }
 @keyframes text-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 @keyframes caret-blink { 0%, 45% { opacity: 1; } 55%, 100% { opacity: 0; } }
+/* Studio: the row a viewer came Back to briefly highlights. */
+@keyframes studio-flash { 0%, 30% { background: var(--c-info-soft); } 100% { background: transparent; } }
 @media (prefers-reduced-motion: reduce) {
   .animate-pulse-dot, .animate-shimmer, .animate-indeterminate, .animate-rise-in { animation: none; }
 }
@@ -308,4 +310,52 @@
     .text-shimmer { animation: none; color: var(--c-fg-3); background: none; }
     .streaming-caret > .markdown > :last-child::after, .streaming-caret > .markdown > :is(ul, ol) > li:last-child::after { animation: none; }
   }
+}
+
+/* Stack secondary fields beneath the name and action when the canvas is too
+   narrow for a full table. Keep the original sort controls and cell links. */
+@container records (width < 900px) {
+  .studio-records, .studio-records thead, .studio-records tbody { display: block; }
+  .studio-records tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px 12px;
+    padding: 9px 12px;
+  }
+  .studio-records thead tr {
+    background: var(--c-field);
+    padding-block: 4px;
+  }
+  .studio-records thead tr:not(:has([aria-sort])) { display: none; }
+  .studio-records thead tr::before { content: "Sort by"; color: var(--c-fg-3); font-size: 11.5px; }
+  .studio-records th:not([aria-sort]) { display: none; }
+  .studio-records th[aria-sort] { display: flex; height: 24px; padding: 0; border: 0; background: none; }
+  .studio-records tbody tr:not(:last-child) { border-bottom: 1px solid var(--c-line); }
+  .studio-records tbody tr:has(.studio-secondary)::after { content: ""; flex-basis: 100%; }
+  .studio-records td {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    max-width: 100%;
+    width: auto;
+    height: auto;
+    border: 0;
+    padding: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .studio-records td > span { min-width: 0; }
+  .studio-records .studio-name { flex: 1 1 90px; font-weight: 500; }
+  .studio-records .studio-name > span > span:last-child { white-space: normal; }
+  .studio-records .studio-actions { position: static; background: transparent; margin-left: auto; }
+  .studio-records .studio-actions > span { flex-wrap: wrap; }
+  .studio-records .studio-secondary { order: 1; gap: 4px; font-size: 11.5px; line-height: 16px; }
+  .studio-records .studio-secondary:not(.studio-self-labeled)::before { content: attr(data-label); color: var(--c-fg-3); }
+}
+@container records (width < 420px) {
+  .studio-records thead tr { column-gap: 9px; }
+  .studio-records thead tr::before { display: none; }
+  .studio-records tr:has(.studio-actions) .studio-name { flex-basis: 100%; order: 1; }
+  .studio-records tr:has(.studio-actions) .studio-secondary { order: 2; }
 }

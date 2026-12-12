@@ -15,6 +15,7 @@ import { toolJsonSchema } from "../agents/tool-registry";
 import { macroSummary } from "../agents/macro-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
+import { suggestStudioEdit } from "../studio/suggest";
 
 type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
 
@@ -321,6 +322,20 @@ export const DaemonMethods = {
     if (res.error) d.logger.warn("macro publish push failed; will retry on next hub sync", { macroId: p.id, error: res.error });
     return { manifest: res.manifest, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
   }),
+  "studio.list": system(DaemonSystemMethods["studio.list"], (_p, d) => ({ items: d.studio.list() })),
+  "studio.get": system(DaemonSystemMethods["studio.get"], (p, d) => d.studio.get(p.appId)),
+  "studio.create": system(DaemonSystemMethods["studio.create"], (p, d) => d.studio.create(p)),
+  "studio.save": system(DaemonSystemMethods["studio.save"], (p, d) => d.studio.save(p)),
+  "studio.publish": system(DaemonSystemMethods["studio.publish"], (p, d, ctx) => d.studio.publish(p, ctx.signal)),
+  "studio.history": system(DaemonSystemMethods["studio.history"], (p, d) => ({ items: d.studio.history(p.appId, p.limit) })),
+  "studio.restore": system(DaemonSystemMethods["studio.restore"], (p, d) => d.studio.restore(p)),
+  "studio.delete": system(DaemonSystemMethods["studio.delete"], (p, d) => ({ deleted: d.studio.delete(p.appId) })),
+  "studio.metadata": system(DaemonSystemMethods["studio.metadata"], (p, d, ctx) => d.studio.metadata(p, ctx.signal)),
+  "studio.live.page": system(DaemonSystemMethods["studio.live.page"], (p, d, ctx) => d.studio.livePage(p, ctx.signal)),
+  "studio.live.action": system(DaemonSystemMethods["studio.live.action"], (p, d, ctx) => d.studio.liveAction(p, ctx.signal)),
+  "studio.suggest": system(DaemonSystemMethods["studio.suggest"], async (p, d, ctx) => ({
+    proposal: await suggestStudioEdit(d, d.studio.draft(p.appId), p, ctx.signal),
+  })),
   "activity.record": system(DaemonSystemMethods["activity.record"], (p, d) => ({
     ok: true as const,
     ...d.core.activity.record(p.entries, p.current),

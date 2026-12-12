@@ -434,7 +434,7 @@ export const SETTINGS_TABS = [
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
   { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
-  { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, universal webhooks, LLM / dictation proxy, macro sync, and issue reports." },
+  { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, universal webhooks, LLM / dictation proxy, shared scripts, and issue reports." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Local ACP harnesses, run registry, and token spend." },
   { id: "secrets", label: "Secrets & Data", icon: KeyRound, description: "Write-only pod secrets and history imports." },

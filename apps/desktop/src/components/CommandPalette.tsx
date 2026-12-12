@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Blocks, Boxes, Brain, Clock, Copy, CornerDownLeft, Crosshair, Download, FolderPlus, Globe, Globe2, Inbox, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video } from "lucide-react";
+import { Blocks, Boxes, Brain, Clock, Copy, CornerDownLeft, Crosshair, Download, FolderPlus, Globe, Globe2, Inbox, LayoutDashboard, LayoutGrid, MessageSquare, MoonStar, PanelRight, Plus, Puzzle, Search, Settings2, Shield, Undo2, Video, Zap } from "lucide-react";
 import { TaskKey, type MemoryFact, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskSearch } from "../lib/presentation";
@@ -32,10 +32,10 @@ function pointAskMeta(): string | undefined {
 
 type Item = { key: string; group: string; title: string; meta?: string; mono?: boolean; icon: React.ReactNode; run: () => void | Promise<unknown> };
 
-/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Macros ⌘4; Agents and Memory have no number shortcut. */
+/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Apps ⌘4 (id `macros`); Agents and Memory have no number shortcut. */
 const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
-  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "macros", label: "Macros", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Agents", icon: Boxes },
+  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "macros", label: "Apps", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Agents", icon: Boxes },
   { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
 ];
 
@@ -114,7 +114,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         // Let the palette close (and its focus restore) before the overlay grabs the screen.
         run: () => { window.setTimeout(() => { void startPointAsk().catch((error: Error) => useHelmStore.getState().notify(error.message)); }, 60); },
       }] : []),
-      { key: "new-web-app", group: "Commands", title: "Add web app", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
+      { key: "new-web-app", group: "Commands", title: "Add site", icon: <Plus size={15} />, run: () => openWebAppModal({}) },
       { key: "agent-drawer", group: "Commands", title: "Toggle Agent drawer", meta: `${modKey}J`, icon: <PanelRight size={15} />, run: () => toggleAgentDrawer() },
       ...(activeProjectId ? [{
         key: "project-all", group: "Commands", title: "Filter project: All projects", meta: "Global + all", icon: <Globe2 size={15} />,
@@ -125,7 +125,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         run: () => setActiveProject(project.id),
       })),
       ...webApps.map((app) => ({
-        key: `app-${app.id}`, group: "Web Apps", title: `Open ${app.name}`, meta: app.url.replace(/^https?:\/\//, "").replace(/\/$/, ""),
+        key: `app-${app.id}`, group: "Sites", title: `Open ${app.name}`, meta: app.url.replace(/^https?:\/\//, "").replace(/\/$/, ""),
         icon: <WebAppIcon app={app} />, run: () => openWebApp(app.id),
       })),
       // Pinned (permanent) agents; temporary agents stay reachable from the sidebar.
@@ -136,6 +136,9 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
       ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
         key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: sectionMeta(id, shortcut, inboxWaiting), icon: <Icon size={15} />, run: () => navigate(id),
       })),
+      // Parts of the Apps section that have no sidebar row of their own.
+      { key: "go-apps-scripted", group: "Navigate", title: "Go to Scripted apps", icon: <LayoutDashboard size={15} />, run: () => useHelmStore.getState().openApps("scripted") },
+      { key: "go-apps-automations", group: "Navigate", title: "Go to Automations", icon: <Zap size={15} />, run: () => useHelmStore.getState().openApps("automations") },
       { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: `${modKey},`, icon: <Settings2 size={15} />, run: () => openSettings() },
       ...settingsItems.map(({ id, label }) => ({
         key: `settings-${id}`, group: "Navigate", title: `Settings: ${label}`, icon: <Settings2 size={15} />, run: () => openSettings(id),
@@ -146,7 +149,7 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         key: task.id, group: "Recent tasks", title: task.title, meta: task.key, mono: true, icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
       }));
       const group = (name: string) => commands.filter((item) => item.group === name);
-      return [...group("Commands"), ...recent, ...group("Web Apps"), ...group("Agents"), ...group("Navigate")];
+      return [...group("Commands"), ...recent, ...group("Sites"), ...group("Agents"), ...group("Navigate")];
     }
     const knownTasks = [...new Map([...tasks, ...(history.archived ?? []), ...(history.shipped ?? []), ...remoteTasks].map((item) => [item.id, item])).values()];
     const knownFacts = [...new Map([...facts.filter((item) =>

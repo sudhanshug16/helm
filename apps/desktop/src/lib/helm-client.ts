@@ -229,6 +229,11 @@ export class HelmClient implements HelmTransport {
       : method === "macros.run" || method === "macros.renderUi" || method === "macros.runUiAction" || method === "macros.publish" ? 90_000
       : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" ? 30_000
       : method === "mcp.oauth.start" || method === "mcp.oauth.refresh" || method === "mcp.oauth.disconnect" ? 30_000
+      // Studio: the App Builder model request is bounded at 120s in helmd; discovery and Live reach MCP servers.
+      : method === "studio.suggest" ? 130_000
+      // Two parallel 15s eligibility reads, then a 60s write, plus transport and tool discovery.
+      : method === "studio.live.action" ? 100_000
+      : method === "studio.metadata" || method === "studio.live.page" || method === "studio.publish" ? 45_000
       : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
     return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
   }

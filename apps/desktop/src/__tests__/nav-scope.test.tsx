@@ -730,7 +730,7 @@ describe("visual scope highlighting", () => {
     expect(badges(inboxOf(html))).toEqual(["5"]);
     const agents = renderToStaticMarkup(<AgentsNav onCreate={() => {}} />);
     expect(badges(agents)).toEqual(["7"]);
-    // Agent tooltips continue the top-level order (Apps & Workspace has 6 items here, so the first agent is 7).
+    // Agent tooltips continue the top-level order (the Workspace group has 6 items here, so the first agent is 7).
     expect(agents).toMatch(/title="[^"]*  (⌘|Ctrl)7"/);
     const frame = renderToStaticMarkup(<NavScopeFrame><span /></NavScopeFrame>);
     expect(frame).toContain('data-nav-scope="global"');

@@ -6,6 +6,7 @@ import { applyHubMasterTemplate, evaluateTemplateChecklist, fetchHubTemplate, re
 import { MacroCronRunner } from "./macros/cron";
 import { MacroRunner } from "./macros/runner";
 import { MacroStore } from "./macros/store";
+import { StudioService } from "./studio/service";
 import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
@@ -203,6 +204,8 @@ export class HelmDaemon {
   readonly macroStore: MacroStore;
   readonly macroRunner: MacroRunner;
   readonly macroCron: MacroCronRunner;
+  /** Helm Studio Apps: pod-local drafts, published copies and the Live runtime (`<dataDir>/studio`). */
+  readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
   readonly hubClient: HubClient;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
@@ -285,6 +288,14 @@ export class HelmDaemon {
         deviceId: () => this.hubClient.deviceId(),
         reportMacroRun: (report) => void this.hubClient.reportMacroRun(report),
       },
+    });
+    this.studio = new StudioService({
+      dataDir: this.config.dataDir,
+      mcp: this.mcpClients,
+      clock: () => this.core.clock(),
+      logger: this.logger,
+      sites: () => this.webApps.listApps().map((app) => app.id),
+      identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
     });
     this.macroCron = new MacroCronRunner({
       list: () => this.macroStore.list(),

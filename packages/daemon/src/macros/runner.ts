@@ -370,7 +370,9 @@ export class MacroRunner {
           fail(new MacroBudgetExceededError(`N+1 blocked: ${key} called more than maxCallsPerTool (${budget.maxCallsPerTool}) times`, "nPlusOne"));
         }
       }
-      const remainingCalls = Math.max(0, budget.maxMcpCalls - telemetry.mcpCalls);
+      // Generic convention: remainingCalls counts THIS call (servers refuse < 1), so the last allowed call sends 1.
+      // `telemetry.mcpCalls` already includes this call, and the guard above keeps it ≤ maxMcpCalls.
+      const remainingCalls = Math.max(1, budget.maxMcpCalls - telemetry.mcpCalls + 1);
       const remainingRows = Math.max(0, budget.maxRowsReturned - telemetry.rowsReturned);
       const timeoutMs = Math.max(1, Math.floor(remainingMs));
       const budgetMeta = { maxRows: remainingRows, timeoutMs, remainingCalls };

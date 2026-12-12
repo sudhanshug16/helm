@@ -1,0 +1,2017 @@
+{
+  "$comment": "Synthetic sample data for the Orientations starter. Every row is invented (example.com emails, 555-01xx phones). Used only by Edit and Preview; never stored in an App and never sent to a server.",
+  "tools": [
+    {
+      "name": "records_query"
+    },
+    {
+      "name": "records_get"
+    },
+    {
+      "name": "records_aggregate"
+    },
+    {
+      "name": "schema_describe"
+    },
+    {
+      "name": "scrubber_orientation_sessions_mark_applicant_attended",
+      "arrayMaxItems": {
+        "scrubber_ids": 100
+      }
+    }
+  ],
+  "resources": {
+    "regions": {
+      "rows": [
+        {
+          "id": 3,
+          "name": "Austin",
+          "shortname": "ATX",
+          "slug": "austin"
+        },
+        {
+          "id": 5,
+          "name": "Houston",
+          "shortname": "HOU",
+          "slug": "houston"
+        },
+        {
+          "id": 8,
+          "name": "Phoenix",
+          "shortname": "PHX",
+          "slug": "phoenix"
+        }
+      ]
+    },
+    "scrubber_orientation_sessions": {
+      "enums": {
+        "language": [
+          "ENGLISH",
+          "SPANISH",
+          "MIXED"
+        ]
+      },
+      "includes": {
+        "region": {
+          "resource": "regions",
+          "from": "region_id",
+          "to": "id"
+        }
+      },
+      "scopes": {
+        "upcoming": [
+          {
+            "field": "starts_at",
+            "op": "gte",
+            "value": {
+              "$fromNow": {
+                "hours": -2
+              }
+            }
+          }
+        ],
+        "past": [
+          {
+            "field": "starts_at",
+            "op": "lt",
+            "value": {
+              "$fromNow": {
+                "hours": -2
+              }
+            }
+          }
+        ]
+      },
+      "extraFields": [],
+      "rows": [
+        {
+          "id": 4101,
+          "region_id": 3,
+          "orientation_name": "Eastside Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "minutes": 15,
+              "roundMinutes": 5
+            }
+          },
+          "duration_hours": 2,
+          "language": "ENGLISH",
+          "online": false,
+          "max_attendee_count": 12,
+          "lead_name": "Avery Lee",
+          "location_name": "Eastside Training Room",
+          "location_timezone": "America/Chicago",
+          "location_address_id": 903,
+          "location_address_street1": "100 Sample Way",
+          "location_address_street2": null,
+          "location_address_city": "Austin",
+          "location_address_state": "TX",
+          "location_address_postcode": "78702",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 4102,
+          "region_id": 5,
+          "orientation_name": "Midtown Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "days": 1,
+              "hours": 2,
+              "roundMinutes": 30
+            }
+          },
+          "duration_hours": 2,
+          "language": "SPANISH",
+          "online": false,
+          "max_attendee_count": 15,
+          "lead_name": "Marisol Vega",
+          "location_name": "Midtown Training Room",
+          "location_timezone": "America/Chicago",
+          "location_address_id": 905,
+          "location_address_street1": "200 Example Ave",
+          "location_address_street2": null,
+          "location_address_city": "Houston",
+          "location_address_state": "TX",
+          "location_address_postcode": "77002",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 4103,
+          "region_id": 3,
+          "orientation_name": "Eastside Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "days": 2,
+              "hours": 1,
+              "roundMinutes": 30
+            }
+          },
+          "duration_hours": 1.5,
+          "language": "MIXED",
+          "online": false,
+          "max_attendee_count": 10,
+          "lead_name": "Avery Lee",
+          "location_name": "Eastside Training Room",
+          "location_timezone": "America/Chicago",
+          "location_address_id": 903,
+          "location_address_street1": "100 Sample Way",
+          "location_address_street2": null,
+          "location_address_city": "Austin",
+          "location_address_state": "TX",
+          "location_address_postcode": "78702",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 4104,
+          "region_id": 8,
+          "orientation_name": "Camelback Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "days": 4,
+              "roundMinutes": 30
+            }
+          },
+          "duration_hours": 2,
+          "language": "ENGLISH",
+          "online": true,
+          "max_attendee_count": 15,
+          "lead_name": "Jordan Pike",
+          "location_name": "Camelback Training Room",
+          "location_timezone": "America/Phoenix",
+          "location_address_id": 908,
+          "location_address_street1": "300 Demo Blvd",
+          "location_address_street2": null,
+          "location_address_city": "Phoenix",
+          "location_address_state": "AZ",
+          "location_address_postcode": "85016",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 4105,
+          "region_id": 5,
+          "orientation_name": "Midtown Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "days": 6,
+              "hours": 3,
+              "roundMinutes": 30
+            }
+          },
+          "duration_hours": 2,
+          "language": "ENGLISH",
+          "online": false,
+          "max_attendee_count": 15,
+          "lead_name": "Marisol Vega",
+          "location_name": "Midtown Training Room",
+          "location_timezone": "America/Chicago",
+          "location_address_id": 905,
+          "location_address_street1": "200 Example Ave",
+          "location_address_street2": null,
+          "location_address_city": "Houston",
+          "location_address_state": "TX",
+          "location_address_postcode": "77002",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 4106,
+          "region_id": 8,
+          "orientation_name": "Camelback Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "days": 9,
+              "hours": -1,
+              "roundMinutes": 30
+            }
+          },
+          "duration_hours": 1.5,
+          "language": "SPANISH",
+          "online": false,
+          "max_attendee_count": 8,
+          "lead_name": "Jordan Pike",
+          "location_name": "Camelback Training Room",
+          "location_timezone": "America/Phoenix",
+          "location_address_id": 908,
+          "location_address_street1": "300 Demo Blvd",
+          "location_address_street2": null,
+          "location_address_city": "Phoenix",
+          "location_address_state": "AZ",
+          "location_address_postcode": "85016",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 4107,
+          "region_id": 3,
+          "orientation_name": "Eastside Training Room orientation",
+          "starts_at": {
+            "$fromNow": {
+              "days": -1,
+              "hours": -3,
+              "roundMinutes": 30
+            }
+          },
+          "duration_hours": 2,
+          "language": "ENGLISH",
+          "online": false,
+          "max_attendee_count": 12,
+          "lead_name": "Avery Lee",
+          "location_name": "Eastside Training Room",
+          "location_timezone": "America/Chicago",
+          "location_address_id": 903,
+          "location_address_street1": "100 Sample Way",
+          "location_address_street2": null,
+          "location_address_city": "Austin",
+          "location_address_state": "TX",
+          "location_address_postcode": "78702",
+          "location_notes": "Sample notes: check in at the front desk.",
+          "google_maps_url": null,
+          "apple_maps_url": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -21,
+              "roundMinutes": 60
+            }
+          },
+          "updated_at": {
+            "$fromNow": {
+              "days": -2,
+              "roundMinutes": 60
+            }
+          }
+        }
+      ]
+    },
+    "scrubbers": {
+      "includes": {
+        "user": {
+          "resource": "users",
+          "from": "user_id",
+          "to": "id"
+        },
+        "region": {
+          "resource": "regions",
+          "from": "region_id",
+          "to": "id"
+        },
+        "scrubber_orientation_session": {
+          "resource": "scrubber_orientation_sessions",
+          "from": "scrubber_orientation_session_id",
+          "to": "id"
+        },
+        "applicant_detail": {
+          "resource": "scrubber_applicant_details",
+          "from": "id",
+          "to": "scrubber_id"
+        }
+      },
+      "rows": [
+        {
+          "id": 51001,
+          "user_id": 61001,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -30,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51002,
+          "user_id": 61002,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -31,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51003,
+          "user_id": 61003,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -32,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51004,
+          "user_id": 61004,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -33,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51005,
+          "user_id": 61005,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -34,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51006,
+          "user_id": 61006,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -35,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51007,
+          "user_id": 61007,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -36,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51008,
+          "user_id": 61008,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -37,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51009,
+          "user_id": 61009,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4101,
+          "created_at": {
+            "$fromNow": {
+              "days": -38,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51010,
+          "user_id": 61010,
+          "region_id": 5,
+          "scrubber_orientation_session_id": 4102,
+          "created_at": {
+            "$fromNow": {
+              "days": -39,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51011,
+          "user_id": 61011,
+          "region_id": 5,
+          "scrubber_orientation_session_id": 4102,
+          "created_at": {
+            "$fromNow": {
+              "days": -40,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51012,
+          "user_id": 61012,
+          "region_id": 5,
+          "scrubber_orientation_session_id": 4102,
+          "created_at": {
+            "$fromNow": {
+              "days": -41,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51013,
+          "user_id": 61013,
+          "region_id": 5,
+          "scrubber_orientation_session_id": 4102,
+          "created_at": {
+            "$fromNow": {
+              "days": -42,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51014,
+          "user_id": 61014,
+          "region_id": 5,
+          "scrubber_orientation_session_id": 4102,
+          "created_at": {
+            "$fromNow": {
+              "days": -43,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51015,
+          "user_id": 61015,
+          "region_id": 5,
+          "scrubber_orientation_session_id": 4102,
+          "created_at": {
+            "$fromNow": {
+              "days": -44,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51016,
+          "user_id": 61016,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -45,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51017,
+          "user_id": 61017,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -46,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51018,
+          "user_id": 61018,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -47,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51019,
+          "user_id": 61019,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -48,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51020,
+          "user_id": 61020,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -49,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51021,
+          "user_id": 61021,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -50,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51022,
+          "user_id": 61022,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -51,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51023,
+          "user_id": 61023,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -52,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51024,
+          "user_id": 61024,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -53,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51025,
+          "user_id": 61025,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4103,
+          "created_at": {
+            "$fromNow": {
+              "days": -54,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51026,
+          "user_id": 61026,
+          "region_id": 8,
+          "scrubber_orientation_session_id": 4104,
+          "created_at": {
+            "$fromNow": {
+              "days": -55,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51027,
+          "user_id": 61027,
+          "region_id": 8,
+          "scrubber_orientation_session_id": 4104,
+          "created_at": {
+            "$fromNow": {
+              "days": -56,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51028,
+          "user_id": 61028,
+          "region_id": 8,
+          "scrubber_orientation_session_id": 4104,
+          "created_at": {
+            "$fromNow": {
+              "days": -57,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51029,
+          "user_id": 61029,
+          "region_id": 8,
+          "scrubber_orientation_session_id": 4106,
+          "created_at": {
+            "$fromNow": {
+              "days": -58,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51030,
+          "user_id": 61030,
+          "region_id": 8,
+          "scrubber_orientation_session_id": 4106,
+          "created_at": {
+            "$fromNow": {
+              "days": -59,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51031,
+          "user_id": 61031,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4107,
+          "created_at": {
+            "$fromNow": {
+              "days": -60,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51032,
+          "user_id": 61032,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4107,
+          "created_at": {
+            "$fromNow": {
+              "days": -61,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51033,
+          "user_id": 61033,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4107,
+          "created_at": {
+            "$fromNow": {
+              "days": -62,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51034,
+          "user_id": 61034,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4107,
+          "created_at": {
+            "$fromNow": {
+              "days": -63,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51035,
+          "user_id": 61035,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4107,
+          "created_at": {
+            "$fromNow": {
+              "days": -64,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51036,
+          "user_id": 61036,
+          "region_id": 3,
+          "scrubber_orientation_session_id": 4107,
+          "created_at": {
+            "$fromNow": {
+              "days": -65,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51037,
+          "user_id": 61037,
+          "region_id": 3,
+          "scrubber_orientation_session_id": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -5,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 51038,
+          "user_id": 61038,
+          "region_id": 5,
+          "scrubber_orientation_session_id": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -5,
+              "roundMinutes": 60
+            }
+          }
+        }
+      ]
+    },
+    "scrubber_applicant_details": {
+      "enums": {
+        "application_status": [
+          "INBOX",
+          "SHARE_ORIENTATIONS",
+          "ORIENTATION_SCHEDULED",
+          "ORIENTATION_ATTENDED",
+          "NEEDS_REVIEW",
+          "SCHEDULING_CALL",
+          "CALL_SCHEDULED",
+          "REJECTED"
+        ]
+      },
+      "includes": {
+        "scrubber": {
+          "resource": "scrubbers",
+          "from": "scrubber_id",
+          "to": "id"
+        }
+      },
+      "rows": [
+        {
+          "id": 71001,
+          "scrubber_id": 51001,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -28,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71002,
+          "scrubber_id": 51002,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -29,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71003,
+          "scrubber_id": 51003,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -30,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71004,
+          "scrubber_id": 51004,
+          "application_status": "ORIENTATION_ATTENDED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -31,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71005,
+          "scrubber_id": 51005,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -32,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71006,
+          "scrubber_id": 51006,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -33,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71007,
+          "scrubber_id": 51007,
+          "application_status": "ORIENTATION_ATTENDED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -34,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71008,
+          "scrubber_id": 51008,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -35,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71009,
+          "scrubber_id": 51009,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -36,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71010,
+          "scrubber_id": 51010,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -37,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71011,
+          "scrubber_id": 51011,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -38,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71012,
+          "scrubber_id": 51012,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -39,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71013,
+          "scrubber_id": 51013,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -40,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71014,
+          "scrubber_id": 51014,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -41,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71015,
+          "scrubber_id": 51015,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -42,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71016,
+          "scrubber_id": 51016,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -43,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71017,
+          "scrubber_id": 51017,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -44,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71018,
+          "scrubber_id": 51018,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -45,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71019,
+          "scrubber_id": 51019,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -46,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71020,
+          "scrubber_id": 51020,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -47,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71021,
+          "scrubber_id": 51021,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -48,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71022,
+          "scrubber_id": 51022,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -49,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71023,
+          "scrubber_id": 51023,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -50,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71024,
+          "scrubber_id": 51024,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -51,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71025,
+          "scrubber_id": 51025,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -52,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71026,
+          "scrubber_id": 51026,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -53,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71027,
+          "scrubber_id": 51027,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -54,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71028,
+          "scrubber_id": 51028,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -55,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71029,
+          "scrubber_id": 51029,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -56,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71030,
+          "scrubber_id": 51030,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "SPANISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -57,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71031,
+          "scrubber_id": 51031,
+          "application_status": "ORIENTATION_ATTENDED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -58,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71032,
+          "scrubber_id": 51032,
+          "application_status": "ORIENTATION_ATTENDED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -59,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71033,
+          "scrubber_id": 51033,
+          "application_status": "ORIENTATION_ATTENDED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -60,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71034,
+          "scrubber_id": 51034,
+          "application_status": "ORIENTATION_SCHEDULED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -61,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71035,
+          "scrubber_id": 51035,
+          "application_status": "ORIENTATION_ATTENDED",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -62,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71036,
+          "scrubber_id": 51036,
+          "application_status": "NEEDS_REVIEW",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -63,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -3,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71037,
+          "scrubber_id": 51037,
+          "application_status": "SHARE_ORIENTATIONS",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -6,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -1,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 71038,
+          "scrubber_id": 51038,
+          "application_status": "SHARE_ORIENTATIONS",
+          "language": "ENGLISH",
+          "application_date": {
+            "$fromNow": {
+              "days": -6,
+              "roundMinutes": 60
+            }
+          },
+          "applicant_status_entered_at": {
+            "$fromNow": {
+              "days": -1,
+              "roundMinutes": 60
+            }
+          }
+        }
+      ]
+    },
+    "users": {
+      "rows": [
+        {
+          "id": 61001,
+          "name": "Alex Rivera",
+          "email": "alex.rivera@example.com",
+          "phone_number": "+1 555 0100",
+          "created_at": {
+            "$fromNow": {
+              "days": -30,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61002,
+          "name": "Bea Tanaka",
+          "email": "bea.tanaka@example.com",
+          "phone_number": "+1 555 0101",
+          "created_at": {
+            "$fromNow": {
+              "days": -31,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61003,
+          "name": "Carlos Kaur",
+          "email": "carlos.kaur@example.com",
+          "phone_number": "+1 555 0102",
+          "created_at": {
+            "$fromNow": {
+              "days": -32,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61004,
+          "name": "Dana Chen",
+          "email": "dana.chen@example.com",
+          "phone_number": "+1 555 0103",
+          "created_at": {
+            "$fromNow": {
+              "days": -33,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61005,
+          "name": "Eli Petrov",
+          "email": "eli.petrov@example.com",
+          "phone_number": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -34,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61006,
+          "name": "Fatima Duarte",
+          "email": null,
+          "phone_number": "+1 555 0105",
+          "created_at": {
+            "$fromNow": {
+              "days": -35,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61007,
+          "name": "Gabe Okafor",
+          "email": "gabe.okafor@example.com",
+          "phone_number": "+1 555 0106",
+          "created_at": {
+            "$fromNow": {
+              "days": -36,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61008,
+          "name": "Hana Moreno",
+          "email": "hana.moreno@example.com",
+          "phone_number": "+1 555 0107",
+          "created_at": {
+            "$fromNow": {
+              "days": -37,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61009,
+          "name": "Ivan Fischer",
+          "email": "ivan.fischer@example.com",
+          "phone_number": "+1 555 0108",
+          "created_at": {
+            "$fromNow": {
+              "days": -38,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61010,
+          "name": "Jade Novak",
+          "email": "jade.novak@example.com",
+          "phone_number": "+1 555 0109",
+          "created_at": {
+            "$fromNow": {
+              "days": -39,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61011,
+          "name": "Kai Lindqvist",
+          "email": "kai.lindqvist@example.com",
+          "phone_number": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -40,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61012,
+          "name": "Lena Alvarez",
+          "email": "lena.alvarez@example.com",
+          "phone_number": "+1 555 0111",
+          "created_at": {
+            "$fromNow": {
+              "days": -41,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61013,
+          "name": "Mateo Silva",
+          "email": "mateo.silva@example.com",
+          "phone_number": "+1 555 0112",
+          "created_at": {
+            "$fromNow": {
+              "days": -42,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61014,
+          "name": "Nia Ortiz",
+          "email": "nia.ortiz@example.com",
+          "phone_number": "+1 555 0113",
+          "created_at": {
+            "$fromNow": {
+              "days": -43,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61015,
+          "name": "Omar Park",
+          "email": "omar.park@example.com",
+          "phone_number": "+1 555 0114",
+          "created_at": {
+            "$fromNow": {
+              "days": -44,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61016,
+          "name": "Priya Haddad",
+          "email": "priya.haddad@example.com",
+          "phone_number": "+1 555 0115",
+          "created_at": {
+            "$fromNow": {
+              "days": -45,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61017,
+          "name": "Quinn Nguyen",
+          "email": null,
+          "phone_number": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -46,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61018,
+          "name": "Rosa Romero",
+          "email": "rosa.romero@example.com",
+          "phone_number": "+1 555 0117",
+          "created_at": {
+            "$fromNow": {
+              "days": -47,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61019,
+          "name": "Sam Brooks",
+          "email": "sam.brooks@example.com",
+          "phone_number": "+1 555 0118",
+          "created_at": {
+            "$fromNow": {
+              "days": -48,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61020,
+          "name": "Tara Mensah",
+          "email": "tara.mensah@example.com",
+          "phone_number": "+1 555 0119",
+          "created_at": {
+            "$fromNow": {
+              "days": -49,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61021,
+          "name": "Uma Rivera",
+          "email": "uma.rivera@example.com",
+          "phone_number": "+1 555 0120",
+          "created_at": {
+            "$fromNow": {
+              "days": -50,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61022,
+          "name": "Victor Tanaka",
+          "email": "victor.tanaka@example.com",
+          "phone_number": "+1 555 0121",
+          "created_at": {
+            "$fromNow": {
+              "days": -51,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61023,
+          "name": "Wren Kaur",
+          "email": "wren.kaur@example.com",
+          "phone_number": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -52,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61024,
+          "name": "Ximena Chen",
+          "email": "ximena.chen@example.com",
+          "phone_number": "+1 555 0123",
+          "created_at": {
+            "$fromNow": {
+              "days": -53,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61025,
+          "name": "Yusuf Petrov",
+          "email": "yusuf.petrov@example.com",
+          "phone_number": "+1 555 0124",
+          "created_at": {
+            "$fromNow": {
+              "days": -54,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61026,
+          "name": "Zoe Duarte",
+          "email": "zoe.duarte@example.com",
+          "phone_number": "+1 555 0125",
+          "created_at": {
+            "$fromNow": {
+              "days": -55,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61027,
+          "name": "Ana Okafor",
+          "email": "ana.okafor@example.com",
+          "phone_number": "+1 555 0126",
+          "created_at": {
+            "$fromNow": {
+              "days": -56,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61028,
+          "name": "Ben Moreno",
+          "email": null,
+          "phone_number": "+1 555 0127",
+          "created_at": {
+            "$fromNow": {
+              "days": -57,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61029,
+          "name": "Cleo Fischer",
+          "email": "cleo.fischer@example.com",
+          "phone_number": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -58,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61030,
+          "name": "Dev Novak",
+          "email": "dev.novak@example.com",
+          "phone_number": "+1 555 0129",
+          "created_at": {
+            "$fromNow": {
+              "days": -59,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61031,
+          "name": "Elena Lindqvist",
+          "email": "elena.lindqvist@example.com",
+          "phone_number": "+1 555 0130",
+          "created_at": {
+            "$fromNow": {
+              "days": -60,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61032,
+          "name": "Finn Alvarez",
+          "email": "finn.alvarez@example.com",
+          "phone_number": "+1 555 0131",
+          "created_at": {
+            "$fromNow": {
+              "days": -61,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61033,
+          "name": "Gia Silva",
+          "email": "gia.silva@example.com",
+          "phone_number": "+1 555 0132",
+          "created_at": {
+            "$fromNow": {
+              "days": -62,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61034,
+          "name": "Hugo Ortiz",
+          "email": "hugo.ortiz@example.com",
+          "phone_number": "+1 555 0133",
+          "created_at": {
+            "$fromNow": {
+              "days": -63,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61035,
+          "name": "Isla Park",
+          "email": "isla.park@example.com",
+          "phone_number": null,
+          "created_at": {
+            "$fromNow": {
+              "days": -64,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61036,
+          "name": "Jon Haddad",
+          "email": "jon.haddad@example.com",
+          "phone_number": "+1 555 0135",
+          "created_at": {
+            "$fromNow": {
+              "days": -65,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61037,
+          "name": "Kira Nguyen",
+          "email": "kira.nguyen@example.com",
+          "phone_number": "+1 555 0136",
+          "created_at": {
+            "$fromNow": {
+              "days": -5,
+              "roundMinutes": 60
+            }
+          }
+        },
+        {
+          "id": 61038,
+          "name": "Luis Romero",
+          "email": "luis.romero@example.com",
+          "phone_number": "+1 555 0137",
+          "created_at": {
+            "$fromNow": {
+              "days": -5,
+              "roundMinutes": 60
+            }
+          }
+        }
+      ]
+    }
+  }
+}

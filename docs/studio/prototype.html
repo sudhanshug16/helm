@@ -1,0 +1,1316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orientations edit mode</title>
+<style>
+/* Standalone fallbacks mirror Helm desktop semantic tokens (apps/desktop/src/styles.css).
+   Inside T3 the host theme variables win. */
+:root {
+  color-scheme: light;
+  --fb-bg: #f6f7f9;
+  --fb-fg: #0e1015; --fb-fg2: #464c5a; --fb-card: #ffffff; --fb-pop: #ffffff;
+  --fb-line: rgb(15 17 22 / 0.11); --fb-primary: #15171d; --fb-primary-ink: #f5f6f8;
+  --fb-info: #2563eb; --fb-ok: #047857; --fb-warn: #a14a06; --fb-bad: #e11d48; --fb-ext: #6741d9;
+  --fb-shadow: 0 0 0 1px rgb(15 17 22 / 0.06), 0 18px 48px -16px rgb(15 17 22 / 0.24), 0 6px 16px -8px rgb(15 17 22 / 0.12);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --fb-bg: #0c0e13;
+    --fb-fg: #f5f6f8; --fb-fg2: #b9bec9; --fb-card: #13161d; --fb-pop: #1b1e27;
+    --fb-line: rgb(255 255 255 / 0.12); --fb-primary: #e8eaee; --fb-primary-ink: #0b0c10;
+    --fb-info: #6aa1ff; --fb-ok: #4ade9f; --fb-warn: #fbbf24; --fb-bad: #fb7185; --fb-ext: #b9a2ff;
+    --fb-shadow: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 56px -14px rgb(0 0 0 / 0.7), 0 8px 22px -8px rgb(0 0 0 / 0.5);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --fb-bg: #0c0e13;
+  --fb-fg: #f5f6f8; --fb-fg2: #b9bec9; --fb-card: #13161d; --fb-pop: #1b1e27;
+  --fb-line: rgb(255 255 255 / 0.12); --fb-primary: #e8eaee; --fb-primary-ink: #0b0c10;
+  --fb-info: #6aa1ff; --fb-ok: #4ade9f; --fb-warn: #fbbf24; --fb-bad: #fb7185; --fb-ext: #b9a2ff;
+  --fb-shadow: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 56px -14px rgb(0 0 0 / 0.7), 0 8px 22px -8px rgb(0 0 0 / 0.5);
+}
+body { margin: 0; background: var(--background, var(--fb-bg)); }
+.studio {
+  --fg: var(--foreground, var(--fb-fg));
+  --fg2: var(--muted-foreground, var(--fb-fg2));
+  --fg3: color-mix(in srgb, var(--fg2) 84%, transparent);
+  --panel: var(--card, var(--fb-card));
+  --pop: var(--popover, var(--fb-pop));
+  --line: var(--border, var(--fb-line));
+  --line2: color-mix(in srgb, var(--fg) 15%, transparent);
+  --fill: color-mix(in srgb, var(--fg) 4%, transparent);
+  --fill2: color-mix(in srgb, var(--fg) 7.5%, transparent);
+  --pri: var(--primary, var(--fb-primary));
+  --pri-ink: var(--primary-foreground, var(--fb-primary-ink));
+  --acc: var(--info, var(--fb-info));
+  --ok: var(--success, var(--fb-ok));
+  --warn: var(--warning, var(--fb-warn));
+  --bad: var(--destructive, var(--fb-bad));
+  --ext: var(--chart-4, var(--fb-ext));
+  --shadow: var(--fb-shadow);
+  --spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --mono: var(--font-mono, "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace);
+  position: relative;
+  container: studio / inline-size;
+  height: 620px;
+  display: grid;
+  grid-template-rows: 38px auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  color: var(--fg);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif);
+  font-size: 13px;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+.studio *, .studio *::before, .studio *::after { box-sizing: border-box; }
+.studio button, .studio input, .studio select, .studio textarea { font: inherit; color: inherit; }
+.studio button { cursor: pointer; }
+.studio :focus-visible { outline: 2px solid color-mix(in srgb, var(--acc) 60%, transparent); outline-offset: 1px; border-radius: 6px; }
+.tnum { font-variant-numeric: tabular-nums; }
+.ico { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.ico.s { width: 14px; height: 14px; }
+.ico.xs { width: 12px; height: 12px; stroke-width: 1.6; }
+.muted { color: var(--fg2); }
+.faint { color: var(--fg3); }
+
+/* Toolbar */
+.bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
+.apptile { width: 22px; height: 22px; border-radius: 6.5px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  background: var(--pri); color: var(--pri-ink); font-size: 11px; font-weight: 700; letter-spacing: -0.02em; }
+.apptile.ext { background: color-mix(in srgb, var(--ext) 16%, transparent); color: var(--ext); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ext) 30%, transparent); }
+.apptile.sm { width: 16px; height: 16px; border-radius: 4.5px; font-size: 9px; }
+.appname { font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; margin-left: 4px; }
+.sep { color: var(--fg3); display: inline-flex; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 7px;
+  border: 1px solid var(--line); background: transparent; font-size: 12.5px; font-weight: 500; white-space: nowrap; transition: background 100ms, border-color 100ms; }
+.btn:hover { background: var(--fill); border-color: var(--line2); }
+.btn.ghost { border-color: transparent; color: var(--fg2); }
+.btn.ghost:hover { background: var(--fill2); color: var(--fg); }
+.btn.pri { background: var(--pri); color: var(--pri-ink); border-color: transparent; }
+.btn.pri:hover { filter: brightness(1.08); }
+.btn.sm { height: 24px; padding: 0 8px; font-size: 12px; border-radius: 6px; }
+.btn.danger { color: var(--bad); border-color: transparent; }
+.btn.danger:hover { background: color-mix(in srgb, var(--bad) 10%, transparent); }
+.btn:disabled { opacity: 0.45; pointer-events: none; }
+.ibtn { width: 28px; height: 28px; border-radius: 7px; border: 0; background: transparent; color: var(--fg2); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.ibtn:hover { background: var(--fill2); color: var(--fg); }
+.pagebtn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 6px 0 8px; border-radius: 7px; border: 0; background: transparent; font-weight: 500; min-width: 0; }
+.pagebtn:hover, .pagebtn[aria-expanded="true"] { background: var(--fill2); }
+.pagebtn .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.warndot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); }
+.seg button { height: 24px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--fg2); font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.seg button:hover { color: var(--fg); }
+.seg button[aria-pressed="true"] { background: var(--panel); color: var(--fg); box-shadow: 0 0 0 1px var(--line2), 0 1px 2px rgb(0 0 0 / 0.12); }
+.samplepill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px 0 7px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 28%, transparent); white-space: nowrap; flex-shrink: 0; }
+.samplepill .t2 { display: none; }
+.tag-so { display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600; color: var(--warn); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent); white-space: nowrap; }
+.so-mark { text-decoration: underline dotted color-mix(in srgb, var(--warn) 70%, transparent); text-underline-offset: 3px; }
+.guide { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: -6px 0 -2px; font-size: 11.5px; color: var(--fg2); }
+.guide .gl { font-weight: 600; color: var(--fg2); margin-right: 2px; }
+.guide .btn { height: 24px; padding: 0 8px; font-size: 12px; border-radius: 6px; }
+.guide .btn .ico { color: var(--fg2); }
+.guide .btn.warnb { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+.guide .btn.warnb .ico { color: var(--warn); }
+.guide .sp { flex: 1; }
+.backbtn { display: inline-flex; align-items: center; gap: 2px; height: 28px; padding: 0 9px 0 4px; border-radius: 7px; border: 1px solid var(--line); background: transparent; font-size: 12.5px; font-weight: 500; white-space: nowrap; }
+.backbtn:hover { background: var(--fill); }
+.tag-ext { display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600; color: var(--ext); background: color-mix(in srgb, var(--ext) 12%, transparent); white-space: nowrap; }
+.tag-local { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600; color: var(--fg2); background: var(--fill2); white-space: nowrap; }
+
+/* Insert strip (narrow) / side column (wide) */
+.bar { grid-row: 1; }
+.insert { grid-row: 2; margin-top: 8px; }
+.main { grid-row: 3; margin-top: 8px; }
+#layer { position: absolute; inset: 0; pointer-events: none; z-index: 20; }
+#layer > * { pointer-events: auto; }
+.ask textarea:focus-visible { outline: none; }
+.insert { display: none; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.insert .lbl { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--fg3); margin-right: 2px; }
+.chipbtn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px 0 8px; border-radius: 8px; border: 1px solid var(--line); background: transparent; font-size: 12.5px; font-weight: 500; white-space: nowrap; color: var(--fg); }
+.chipbtn:hover { background: var(--fill); border-color: var(--line2); }
+.chipbtn .ico { color: var(--fg2); }
+.main { display: grid; grid-template-columns: 136px minmax(0, 1fr); gap: 10px; min-height: 0; }
+.studio.preview .main { grid-template-columns: minmax(0, 1fr); }
+.side { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: auto; padding-top: 2px; }
+.studio.preview .side { display: none; }
+.sect { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--fg3); padding: 6px 8px 4px; }
+.pal { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 7px; border: 0; background: transparent; text-align: left; width: 100%; font-size: 12.5px; color: var(--fg); }
+.pal .ico { color: var(--fg2); }
+.pal .grip { margin-left: auto; color: var(--fg3); opacity: 0; }
+.pal:hover { background: var(--fill2); }
+.pal:hover .grip { opacity: 1; }
+.pal[draggable="true"] { cursor: grab; }
+.hint { font-size: 11px; color: var(--fg3); padding: 2px 8px 10px; line-height: 15px; }
+.layer { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 8px; border-radius: 6px; border: 0; background: transparent; width: 100%; text-align: left; font-size: 12px; color: var(--fg2); }
+.layer:hover { background: var(--fill); color: var(--fg); }
+.layer[aria-current="true"] { background: color-mix(in srgb, var(--acc) 12%, transparent); color: var(--fg); }
+.layer .ico { color: var(--fg3); }
+.layer .draft { margin-left: auto; font-size: 10px; color: var(--acc); }
+
+/* Canvas panel */
+.panel { position: relative; container: canvas / inline-size; min-height: 0; overflow: auto; border-radius: 12px; background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line); scrollbar-width: thin; }
+.panel.outside { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ext) 30%, var(--line)); }
+.page { position: relative; padding: 22px 24px 28px; display: flex; flex-direction: column; gap: 18px; min-height: 100%; }
+.dropline { position: absolute; left: 18px; right: 18px; height: 2px; border-radius: 2px; background: var(--acc); pointer-events: none; display: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 18%, transparent); }
+.comp { position: relative; border-radius: 8px; }
+.comp::before { content: ""; position: absolute; inset: -7px; border-radius: 10px; pointer-events: none; transition: box-shadow 120ms; }
+.studio.edit .comp:hover::before { box-shadow: inset 0 0 0 1px var(--line2); }
+.studio.edit .comp.sel::before { box-shadow: inset 0 0 0 1.5px var(--acc); }
+.studio.edit .page { gap: 30px; }
+.ctag { position: absolute; top: -19px; left: -7px; font-size: 10.5px; line-height: 12px; font-weight: 600; color: var(--acc); display: none; letter-spacing: 0.01em; white-space: nowrap; }
+.studio.edit .comp.sel .ctag { display: block; }
+.bdot { position: absolute; z-index: 3; top: -21px; right: -10px; height: 22px; min-width: 22px; padding: 0 7px; border: 0; border-radius: 999px;
+  background: transparent; display: none; align-items: center; justify-content: center; gap: 6px; font-size: 11.5px; font-weight: 500; color: var(--fg2); }
+.bdot i { width: 8px; height: 8px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 22%, transparent); flex-shrink: 0; position: relative; }
+.bdot span, .bdot kbd { display: none; }
+.bdot kbd { font: 500 10px/1 var(--mono); color: var(--fg3); padding: 2px 4px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--line); }
+.studio.edit .comp:hover .bdot, .studio.edit .comp.sel .bdot { display: inline-flex; }
+.studio.edit .comp.sel .bdot { background: var(--pop); color: var(--fg); padding: 0 6px 0 9px;
+  box-shadow: 0 0 0 1px var(--line2), 0 6px 16px -6px rgb(0 0 0 / 0.35); }
+.studio.edit .comp.sel .bdot span, .studio.edit .comp.sel .bdot kbd { display: inline; }
+.bdot:hover { color: var(--fg); }
+.comp.draft .bdot i::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--acc); animation: ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite; }
+@keyframes ping { 75%, 100% { transform: scale(2.4); opacity: 0; } }
+.comp.popopen .bdot { box-shadow: 0 0 0 1.5px var(--acc), 0 6px 16px -6px rgb(0 0 0 / 0.35) !important; }
+
+/* Text component */
+.h1 { font-size: 19px; line-height: 26px; font-weight: 650; letter-spacing: -0.018em; outline: none; margin: 0; }
+.body-text { font-size: 13px; line-height: 20px; color: var(--fg2); outline: none; margin: 0; }
+.studio.edit .h1[contenteditable="true"], .studio.edit .body-text[contenteditable="true"] { cursor: text; }
+
+/* Filters */
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fsel { position: relative; display: inline-flex; align-items: center; }
+.fsel select { appearance: none; -webkit-appearance: none; height: 28px; padding: 0 26px 0 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--fill); font-size: 12.5px; }
+.fsel select:hover { border-color: var(--line2); }
+.fsel .ico { position: absolute; right: 8px; pointer-events: none; color: var(--fg3); }
+.fsel .k { color: var(--fg3); }
+.search { position: relative; flex: 1; min-width: 140px; max-width: 240px; margin-left: auto; }
+.search input { width: 100%; height: 28px; padding: 0 10px 0 28px; border-radius: 7px; border: 1px solid var(--line); background: var(--fill); font-size: 12.5px; outline: none; }
+.search input:focus { border-color: var(--line2); box-shadow: 0 0 0 3px var(--line); }
+.search .ico { position: absolute; left: 8px; top: 7px; color: var(--fg3); }
+.search input::placeholder { color: var(--fg3); }
+
+/* Table */
+.tblwrap { border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
+table.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; table-layout: auto; }
+.tbl th { height: 32px; padding: 0 12px; text-align: left; font-size: 11.5px; font-weight: 500; color: var(--fg2); border-bottom: 1px solid var(--line); white-space: nowrap; background: var(--fill); }
+.tbl th button { border: 0; background: transparent; padding: 0; font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 3px; }
+.tbl th button:hover, .tbl th button.on { color: var(--fg); }
+.tbl td { height: 44px; padding: 6px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; line-height: 17px; }
+.tbl td.tcell { white-space: normal; min-width: 120px; }
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl tbody tr { transition: background 80ms; }
+.tbl tbody tr.link { cursor: pointer; }
+.tbl tbody tr.link:hover td, .tbl tbody tr.link:focus-visible td { background: var(--fill); }
+.tbl tbody tr:focus-visible { outline: none; }
+.tbl tbody tr.link:focus-visible td:first-child { box-shadow: inset 2px 0 0 var(--acc); }
+.tbl tbody tr.flash td { animation: flash 1.6s ease-out; }
+@keyframes flash { 0%, 30% { background: color-mix(in srgb, var(--acc) 12%, transparent); } 100% { background: transparent; } }
+.dcell b { display: block; font-weight: 600; font-size: 12.5px; }
+.dcell span { display: block; font-size: 11px; color: var(--fg3); line-height: 14px; }
+.tcell { font-weight: 500; }
+.tcell .sub { display: none; font-size: 11px; color: var(--fg3); font-weight: 400; line-height: 14px; }
+.seats { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.meter { width: 30px; height: 3px; border-radius: 2px; background: var(--fill2); overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--fg3); border-radius: 2px; }
+.meter.full i { background: var(--warn); }
+.st { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 5px; font-size: 11px; font-weight: 500; white-space: nowrap; color: var(--fg2); box-shadow: inset 0 0 0 1px var(--line); }
+.st.full { color: var(--warn); background: color-mix(in srgb, var(--warn) 11%, transparent); box-shadow: none; }
+.st.done { color: var(--fg3); }
+.tbl td.rc, .tbl th.rc { width: 1%; padding-left: 4px; padding-right: 4px; text-align: right; cursor: default; }
+.rcbtn { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border-radius: 7px; border: 1px solid var(--line2); background: var(--panel); font-size: 12px; font-weight: 500; white-space: nowrap; color: var(--fg); }
+.rcbtn .ico { color: var(--ok); }
+.rcbtn:hover { background: var(--fill2); border-color: color-mix(in srgb, var(--fg) 28%, transparent); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.go { width: 28px; padding: 0 10px 0 0 !important; color: var(--fg3); text-align: right; }
+.go .ico { vertical-align: middle; }
+.go .ext { color: var(--ext); }
+.tfoot { display: flex; align-items: center; gap: 8px; padding: 8px 2px 0; font-size: 11.5px; color: var(--fg3); min-height: 30px; flex-wrap: wrap; }
+.tfoot .linkcap { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; color: var(--fg2); white-space: nowrap; }
+.tfoot .linkcap b { font-weight: 500; color: var(--fg); }
+.linkbtn { border: 0; background: transparent; padding: 0; color: var(--fg); text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; font-size: inherit; }
+.linkbtn:hover { text-decoration-color: var(--fg); }
+.emptyrow td { height: 96px; text-align: center; color: var(--fg2); }
+.sk { display: block; height: 8px; border-radius: 4px; background: var(--fill2); position: relative; overflow: hidden; }
+.sk::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--fg) 6%, transparent), transparent); animation: shimmer 1.6s ease-in-out infinite; transform: translateX(-100%); }
+@keyframes shimmer { to { transform: translateX(100%); } }
+.skel-cap { display: flex; align-items: center; gap: 8px; padding: 8px 2px 0; font-size: 11.5px; color: var(--fg3); }
+
+@container canvas (max-width: 640px) {
+  .tbl .c-coord { display: none; }
+  .tcell .sub.coord { display: block; }
+  .tbl td, .tbl th { padding-left: 10px; padding-right: 10px; }
+}
+@container canvas (max-width: 600px) {
+  .tbl .c-site, .tbl .c-coord, .tbl .c-status { display: none; }
+  .tcell .sub.alt { display: block; }
+  .tcell .sub.coord { display: none; }
+}
+@container canvas (max-width: 540px) {
+  .page { padding: 20px 16px 24px; }
+  .tbl td, .tbl th { padding-left: 8px; padding-right: 8px; }
+  .tbl td:first-child, .tbl th:first-child { padding-left: 12px; }
+  .guide .btn.ghost .gt, .guide .btn.cmp .gt { display: none; }
+  .guide { flex-wrap: nowrap; }
+  .search { max-width: none; flex-basis: 100%; margin-left: 0; }
+  .meter { display: none; }
+  .rcbtn { padding: 0 7px 0 6px; }
+  .tbl td.go, .tbl th.go { width: 20px; padding-right: 8px !important; }
+}
+@container canvas (max-width: 380px) {
+  .tbl .c-seats { display: none; }
+}
+
+/* Empty page */
+.empty { border-radius: 12px; border: 1.5px dashed var(--line2); min-height: 200px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--fg2); text-align: center; padding: 20px; transition: border-color 120ms, background 120ms; }
+.empty.over { border-color: var(--acc); background: color-mix(in srgb, var(--acc) 6%, transparent); }
+.empty .row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+.empty .t { font-weight: 500; color: var(--fg); }
+
+/* Roll call */
+.pghead { display: flex; flex-direction: column; gap: 2px; }
+.pghead .ctx { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg2); flex-wrap: wrap; }
+.att { border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
+.att-h { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); background: var(--fill); font-size: 12px; color: var(--fg2); }
+.att-h b { color: var(--fg); font-weight: 600; }
+.att-h .sp { flex: 1; }
+.att-r { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.att-r:last-child { border-bottom: 0; }
+.att-r:hover { background: var(--fill); }
+.att-r input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.cb { width: 16px; height: 16px; border-radius: 4.5px; box-shadow: inset 0 0 0 1.5px var(--line2); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--pri-ink); transition: background 100ms; }
+.att-r input:checked + .cb { background: var(--pri); box-shadow: none; }
+.att-r input:not(:checked) + .cb .ico { visibility: hidden; }
+.att-r input:focus-visible + .cb { outline: 2px solid color-mix(in srgb, var(--acc) 60%, transparent); outline-offset: 2px; }
+.av { width: 24px; height: 24px; border-radius: 50%; background: var(--fill2); display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 600; color: var(--fg2); flex-shrink: 0; }
+.att-r .nm { font-weight: 500; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.att-r .role { font-size: 11.5px; color: var(--fg3); white-space: nowrap; }
+.att-r .ab { font-size: 11px; font-weight: 500; color: var(--fg2); min-width: 64px; text-align: right; white-space: nowrap; }
+.att-r input:checked ~ .ab { color: var(--fg); }
+.att-r.dis { cursor: default; }
+.att-r.dis:hover { background: transparent; }
+.att-r.dis .cb { box-shadow: inset 0 0 0 1.5px var(--line); background: var(--fill); }
+.att-r.dis .nm { color: var(--fg2); }
+.att-r.done .cb { background: color-mix(in srgb, var(--ok) 16%, transparent); box-shadow: none; color: var(--ok); }
+.att-r.done .cb .ico { visibility: visible !important; }
+.att-r.done .ab { color: var(--ok); }
+.att-r.sel { background: color-mix(in srgb, var(--acc) 6%, transparent); }
+.att-legend { display: flex; gap: 12px; flex-wrap: wrap; padding: 8px 12px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--fg2); }
+.att-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.att-legend i { width: 8px; height: 8px; border-radius: 2.5px; display: inline-block; }
+.att-f { display: flex; align-items: center; gap: 8px; padding-top: 12px; flex-wrap: wrap; }
+.att-f .note { font-size: 11.5px; color: var(--fg3); }
+.confirmbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; width: 100%; padding: 10px 10px 10px 12px; border-radius: 10px; background: var(--fill); box-shadow: inset 0 0 0 1px var(--line2); animation: rise 200ms var(--spring) both; }
+.confirmbar .msg { flex: 1 1 100%; font-size: 12.5px; }
+.confirmbar .btn:first-of-type { margin-left: auto; }
+.confirmbar .msg small { display: block; font-size: 11.5px; color: var(--fg3); }
+.confirmbar code { font: 11px/1.4 var(--mono); color: var(--fg2); }
+@container canvas (max-width: 540px) { .att-r .role { display: none; } }
+
+/* Outside page */
+.extbar { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid color-mix(in srgb, var(--ext) 22%, var(--line)); background: color-mix(in srgb, var(--ext) 5%, transparent); font-size: 12px; color: var(--fg2); flex-wrap: wrap; }
+.extbar b { color: var(--fg); font-weight: 600; }
+.rec { padding: 22px 24px 26px; display: flex; flex-direction: column; gap: 14px; }
+.rec .id { font: 500 11px/1 var(--mono); color: var(--fg3); }
+.rec h2 { margin: 4px 0 0; font-size: 19px; line-height: 26px; font-weight: 650; letter-spacing: -0.018em; }
+.rec dl { display: grid; grid-template-columns: 120px 1fr; margin: 0; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
+.rec dt, .rec dd { margin: 0; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.rec dt { color: var(--fg3); background: var(--fill); }
+.rec dl > :nth-last-child(-n+2) { border-bottom: 0; }
+.rec .foot { font-size: 11.5px; color: var(--fg3); display: flex; gap: 6px; align-items: center; }
+
+/* Popover / builder */
+.layerpop { position: absolute; z-index: 20; }
+.pop { width: 372px; border-radius: 16px; background: var(--pop); box-shadow: var(--shadow), inset 0 0 0 1px var(--line); display: flex; flex-direction: column;
+  animation: pop 220ms var(--spring) both; overflow: hidden; }
+@keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(0.985); } }
+@keyframes rise { from { opacity: 0; transform: translateY(4px); } }
+.pop.sheet { border-radius: 16px 16px 12px 12px; animation-name: rise; }
+.pop-h { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 6px 0 10px; border-bottom: 1px solid var(--line); }
+.ctxchip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px 0 5px; border-radius: 8px; background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; min-width: 0; }
+.ctxchip .tl { width: 18px; height: 18px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--acc) 15%, transparent); color: var(--acc); flex-shrink: 0; }
+.ctxchip b { font-weight: 600; }
+.ctxchip .pg { color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tabs { margin-left: auto; display: inline-flex; gap: 2px; }
+.tabs button { height: 26px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--fg2); font-size: 12px; font-weight: 500; }
+.tabs button:hover { color: var(--fg); background: var(--fill); }
+.tabs button[aria-selected="true"] { color: var(--fg); background: var(--fill2); }
+.pop-b { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.ask { padding: 10px 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+.ask textarea { width: 100%; border: 0; background: transparent; resize: none; outline: none; font-size: 13.5px; line-height: 20px; padding: 2px 0; min-height: 44px; max-height: 120px; }
+.ask textarea::placeholder { color: var(--fg3); }
+.sugg { display: flex; flex-wrap: wrap; gap: 6px; }
+.sugg button { height: 24px; padding: 0 9px; border-radius: 999px; border: 0; background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); font-size: 11.5px; color: var(--fg2); display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.sugg button:hover { color: var(--fg); background: var(--fill2); }
+.sugg .ext { color: var(--ext); }
+.pop-f { display: flex; align-items: center; gap: 8px; padding: 0 8px 8px 12px; }
+.pop-f .scope { font-size: 11px; color: var(--fg3); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pop-f kbd { font: 500 10px/1 var(--mono); color: var(--fg3); padding: 3px 5px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--line); }
+.send { width: 28px; height: 28px; border-radius: 50%; border: 0; background: var(--pri); color: var(--pri-ink); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.send:disabled { opacity: 0.35; }
+.steps { padding: 12px 14px 4px; display: flex; flex-direction: column; gap: 7px; }
+.step { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 17px; animation: rise 200ms var(--spring) both; }
+.step .ico { margin-top: 1px; color: var(--ok); }
+.step.run .ico { color: var(--fg3); }
+.step.run span { color: transparent; background: linear-gradient(90deg, var(--fg3) 0%, var(--fg3) 35%, var(--fg) 50%, var(--fg3) 65%, var(--fg3) 100%) 0 0 / 200% 100%; -webkit-background-clip: text; background-clip: text; animation: tshim 1.6s linear infinite; }
+@keyframes tshim { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+.step .ext { color: var(--ext); }
+.result-h { display: flex; align-items: center; gap: 6px; padding: 12px 14px 0; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--fg3); }
+.result-a { display: flex; gap: 6px; padding: 8px 14px 10px; flex-wrap: wrap; }
+.note { margin: 12px 14px 2px; padding: 9px 11px; border-radius: 10px; background: var(--fill); font-size: 12px; line-height: 17px; color: var(--fg2); }
+.divider { height: 1px; background: var(--line); margin: 0; }
+.cfg { padding: 6px 12px 10px; display: flex; flex-direction: column; }
+.cfg .r { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; gap: 10px; min-height: 38px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.cfg .r:last-of-type { border-bottom: 0; }
+.cfg .r.top { align-items: start; padding-top: 10px; }
+.cfg label.k, .cfg .k { font-size: 12px; color: var(--fg2); }
+.cfg .src { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.cfg .src small { color: var(--fg3); font-size: 11px; }
+.cfg .seg button { height: 22px; padding: 0 8px; font-size: 11.5px; }
+.cols { display: flex; flex-wrap: wrap; gap: 4px; }
+.cols button { height: 22px; padding: 0 8px; border-radius: 6px; border: 0; font-size: 11.5px; background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--fg3); }
+.cols button[aria-pressed="true"] { color: var(--fg); background: var(--fill2); box-shadow: inset 0 0 0 1px var(--line2); }
+.sw { display: inline-flex; align-items: center; gap: 8px; border: 0; background: transparent; padding: 0; font-size: 12.5px; color: var(--fg); text-align: left; }
+.sw i { width: 26px; height: 16px; border-radius: 999px; background: var(--fill2); box-shadow: inset 0 0 0 1px var(--line2); position: relative; transition: background 120ms; flex-shrink: 0; }
+.sw i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--fg2); transition: transform 160ms var(--spring), background 120ms; }
+.sw[aria-checked="true"] i { background: var(--pri); box-shadow: none; }
+.sw[aria-checked="true"] i::after { transform: translateX(10px); background: var(--pri-ink); }
+.dest { display: flex; flex-direction: column; gap: 2px; }
+.dest button { display: grid; grid-template-columns: 14px 18px minmax(0, 1fr); align-items: center; gap: 8px; min-height: 36px; padding: 4px 8px; border-radius: 8px; border: 0; background: transparent; text-align: left; }
+.dest button:hover { background: var(--fill); }
+.dest .rd { width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--line2); }
+.dest button[aria-checked="true"] .rd { box-shadow: inset 0 0 0 4.5px var(--pri); }
+.dest .nm { font-size: 12.5px; font-weight: 500; display: flex; align-items: center; gap: 5px; }
+.dest .ds { font-size: 11px; color: var(--fg3); line-height: 14px; }
+.dest .ic { display: inline-flex; align-items: center; justify-content: center; color: var(--fg2); }
+.cfg-f { display: flex; justify-content: space-between; align-items: center; padding: 8px 0 0; }
+
+/* Menus */
+.menu { width: 300px; border-radius: 12px; background: var(--pop); box-shadow: var(--shadow), inset 0 0 0 1px var(--line); padding: 6px; animation: pop 180ms var(--spring) both; }
+.menu .sect { padding: 6px 8px 4px; }
+.mi { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 32px; padding: 5px 8px; border-radius: 7px; border: 0; background: transparent; text-align: left; font-size: 12.5px; }
+.mi:hover, .mi:focus-visible { background: var(--fill2); }
+.mi .ico { color: var(--fg2); }
+.mi .meta { margin-left: auto; font-size: 11px; color: var(--fg3); white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
+.mi .txt { display: flex; flex-direction: column; min-width: 0; }
+.mi .txt small { font-size: 11px; color: var(--fg3); line-height: 14px; }
+.mi.cur { font-weight: 500; }
+.mi .warn { color: var(--warn); }
+.fixrow { display: flex; gap: 6px; padding: 2px 8px 8px 33px; }
+.menu hr { border: 0; height: 1px; background: var(--line); margin: 6px 2px; }
+.menu .confirm { padding: 8px; font-size: 12.5px; }
+.menu .confirm p { margin: 0 0 4px; font-weight: 500; }
+.menu .confirm small { display: block; color: var(--fg3); font-size: 11.5px; line-height: 16px; margin-bottom: 10px; }
+.menu .confirm .acts { display: flex; justify-content: flex-end; gap: 6px; }
+.mempty { font-size: 11.5px; color: var(--fg3); padding: 4px 8px 8px; }
+
+/* Toast */
+.toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px);
+  padding: 8px 8px 8px 12px; border-radius: 10px; background: var(--pop); box-shadow: var(--shadow), inset 0 0 0 1px var(--line); font-size: 12.5px; animation: rise 220ms var(--spring) both; }
+.toast .ico { color: var(--ok); }
+.toast.up { bottom: auto; top: 46px; }
+.toast span { min-width: 0; }
+
+@container studio (max-width: 560px) {
+  .insert { display: flex; }
+  .main { grid-template-columns: minmax(0, 1fr); }
+  .side { display: none; }
+  .appname, .samplepill .t, .crumbs .hide-n, .crumbs.deep .apptile:not(.ext) { display: none; }
+  .samplepill .t2 { display: inline; }
+  .samplepill { padding: 0 7px 0 6px; }
+  .guide .gl { display: none; }
+  .seg.mode button { padding: 0 8px; }
+  .seg.mode button .t { display: none; }
+  .pop { width: 100%; }
+}
+.studio.preview .insert { display: none; }
+.studio:not(.preview) .only-preview { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .studio *, .studio *::before, .studio *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}
+</style>
+</head>
+<body>
+<div class="studio edit" id="studio" aria-label="Orientations app, Edit mode prototype">
+  <div class="bar" id="bar"></div>
+  <div class="insert" id="insert"></div>
+  <div class="main">
+    <aside class="side" id="side" aria-label="Insert and layers"></aside>
+    <div class="panel" id="panel"></div>
+  </div>
+  <div id="layer"></div>
+</div>
+<script>
+(() => {
+"use strict";
+/* ---------- icons ---------- */
+const P = {
+  table: '<rect x="2.5" y="3" width="11" height="10" rx="1.8"/><path d="M2.5 6.5h11M6.5 6.5V13"/>',
+  filter: '<path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"/>',
+  text: '<path d="M3.5 5V3.5h9V5M8 3.5v9M6.3 12.5h3.4"/>',
+  page: '<path d="M4 2.5h5l3 3v8H4z"/><path d="M9 2.5v3h3"/>',
+  ext: '<path d="M6 3.5h6.5V10M12.5 3.5 4 12"/>',
+  down: '<path d="M4.5 6.5 8 10l3.5-3.5"/>',
+  right: '<path d="M6.5 4 10 8l-3.5 4"/>',
+  left: '<path d="M9.5 4 6 8l3.5 4"/>',
+  more: '<circle cx="3.8" cy="8" r=".6"/><circle cx="8" cy="8" r=".6"/><circle cx="12.2" cy="8" r=".6"/>',
+  x: '<path d="m4.5 4.5 7 7m0-7-7 7"/>',
+  up: '<path d="M8 12.5V3.8M4.5 7.2 8 3.7l3.5 3.5"/>',
+  check: '<path d="m3.5 8.5 3 3 6-7"/>',
+  undo: '<path d="M5.5 4 3 6.5 5.5 9"/><path d="M3 6.5h6.2a3.3 3.3 0 0 1 0 6.6H7.5"/>',
+  trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/>',
+  search: '<circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/>',
+  eye: '<path d="M1.8 8S4.2 3.8 8 3.8 14.2 8 14.2 8 11.8 12.2 8 12.2 1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.9"/>',
+  pen: '<path d="M10.3 3.2 12.8 5.7 6 12.5H3.5V10z"/>',
+  db: '<ellipse cx="8" cy="4" rx="4.5" ry="1.6"/><path d="M3.5 4v8c0 .9 2 1.6 4.5 1.6s4.5-.7 4.5-1.6V4M3.5 8c0 .9 2 1.6 4.5 1.6s4.5-.7 4.5-1.6"/>',
+  grip: '<circle cx="6" cy="4.5" r=".5"/><circle cx="10" cy="4.5" r=".5"/><circle cx="6" cy="8" r=".5"/><circle cx="10" cy="8" r=".5"/><circle cx="6" cy="11.5" r=".5"/><circle cx="10" cy="11.5" r=".5"/>',
+  plus: '<path d="M8 3.5v9M3.5 8h9"/>',
+  warn: '<path d="M8 2.8 14 13H2z"/><path d="M8 6.8v2.6M8 11.2v.1"/>',
+  map: '<circle cx="4" cy="4.5" r="1.6"/><circle cx="12" cy="4.5" r="1.6"/><circle cx="8" cy="12" r="1.6"/><path d="M5.6 4.5h4.8M4.8 6l2.4 4.5M11.2 6l-2.4 4.5"/>',
+  arrowr: '<path d="M3.5 8h9M9 4.5 12.5 8 9 11.5"/>',
+  home: '<path d="M3 7.2 8 3l5 4.2V13H3z"/>',
+  sort: '<path d="M8 4v8M5 9l3 3 3-3"/>',
+  sortu: '<path d="M8 12V4M5 7l3-3 3 3"/>',
+  reset: '<path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4"/><path d="M3.5 2.8v2.6h2.6"/>'
+};
+const I = (n, c = '') => `<svg class="ico ${c}" viewBox="0 0 16 16" aria-hidden="true">${P[n]}</svg>`;
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $ = (s, r = document) => r.querySelector(s);
+const clone = o => JSON.parse(JSON.stringify(o));
+
+/* ---------- sample data (fictional) ---------- */
+const TODAY = '2026-12-12';
+const RAW = [
+  ['ORI-1031', '2026-12-08', '9:00 AM', 'New hire orientation', 'Austin', 12, 12, 'Priya Raman'],
+  ['ORI-1032', '2026-12-09', '1:00 PM', 'Warehouse safety', 'Denver', 14, 15, 'Marcus Lee'],
+  ['ORI-1033', '2026-12-10', '10:00 AM', 'Benefits walkthrough', 'Remote', 31, 40, 'Dana Okafor'],
+  ['ORI-1034', '2026-12-15', '9:00 AM', 'New hire orientation', 'Austin', 12, 12, 'Priya Raman'],
+  ['ORI-1035', '2026-12-16', '1:00 PM', 'Warehouse safety', 'Denver', 8, 15, 'Marcus Lee'],
+  ['ORI-1036', '2026-12-17', '10:00 AM', 'New hire orientation', 'Remote', 18, 25, 'Hana Ito'],
+  ['ORI-1037', '2026-12-21', '9:30 AM', 'Manager onboarding', 'Austin', 6, 10, 'Priya Raman'],
+  ['ORI-1038', '2026-12-22', '9:00 AM', 'New hire orientation', 'Denver', 15, 15, 'Marcus Lee'],
+  ['ORI-1039', '2027-01-05', '11:00 AM', 'Benefits walkthrough', 'Remote', 22, 40, 'Dana Okafor'],
+  ['ORI-1040', '2027-01-06', '9:00 AM', 'New hire orientation', 'Austin', 9, 12, 'Priya Raman'],
+  ['ORI-1041', '2027-01-07', '1:00 PM', 'Warehouse safety', 'Denver', 15, 15, 'Marcus Lee'],
+  ['ORI-1042', '2027-01-12', '10:00 AM', 'New hire orientation', 'Remote', 11, 25, 'Hana Ito'],
+  ['ORI-1043', '2027-01-13', '9:30 AM', 'Manager onboarding', 'Denver', 4, 10, 'Dana Okafor'],
+  ['ORI-1044', '2027-01-14', '9:00 AM', 'New hire orientation', 'Austin', 3, 12, 'Priya Raman'],
+  ['ORI-1045', '2027-01-19', '11:00 AM', 'Benefits walkthrough', 'Remote', 0, 40, 'Dana Okafor']
+];
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const ORI = RAW.map((r, k) => {
+  const dt = new Date(r[1] + 'T12:00:00Z');
+  const past = r[1] < TODAY;
+  return { k, id: r[0], d: r[1], time: r[2], title: r[3], site: r[4], seats: r[5], cap: r[6], coord: r[7], past,
+    md: MON[dt.getUTCMonth()] + ' ' + dt.getUTCDate(), dow: DOW[dt.getUTCDay()],
+    status: past ? 'Done' : r[5] >= r[6] ? 'Full' : 'Open' };
+});
+const UPCOMING = ORI.filter(o => !o.past);
+const FIRST = ['Ava', 'Mateo', 'Noor', 'Liam', 'Sofia', 'Kenji', 'Amara', 'Diego', 'Elena', 'Tariq', 'Mei', 'Jonah', 'Zara', 'Owen', 'Imani', 'Ravi', 'Lucia', 'Felix', 'Hana', 'Sam'];
+const LAST = ['Chen', 'Alvarez', 'Haddad', 'Brooks', 'Rossi', 'Tanaka', 'Okoye', 'Morales', 'Petrov', 'Nasser', 'Lin', 'Walsh', 'Ahmed', 'Murphy', 'Bello', 'Iyer', 'Costa', 'Weber', 'Park', 'Reyes'];
+const NAMES = Array.from({ length: 40 }, (_, i) => FIRST[i % 20] + ' ' + LAST[(i * 7 + Math.floor(i / 20) * 3) % 20]);
+function roster(o) {
+  const roles = o.title === 'Manager onboarding' ? ['Shift manager', 'Ops manager', 'Site lead', 'Shift manager']
+    : o.site === 'Remote' ? ['Support', 'Analyst', 'Recruiter', 'Engineer'] : ['Associate', 'Picker', 'Forklift op.', 'Team lead'];
+  const start = (o.k * 7) % 40;
+  return Array.from({ length: o.seats }, (_, i) => {
+    const n = NAMES[(start + i) % 40];
+    // Sample application status. Only ORIENTATION_SCHEDULED rows can be selected.
+    const st = i % 5 === 1 ? 'attended' : i % 11 === 7 ? 'moved' : 'scheduled';
+    return { n, role: roles[(start + i) % 4], ini: n.split(' ').map(x => x[0]).join(''), st };
+  });
+}
+const STLABEL = { scheduled: 'Scheduled', attended: 'Attended', moved: 'Rescheduled' };
+const COLS = [['date', 'Date'], ['title', 'Orientation'], ['site', 'Site'], ['seats', 'Seats'], ['coord', 'Coordinator'], ['status', 'Status']];
+const COLNAME = Object.fromEntries(COLS);
+const TYPE = { table: 'Table', filters: 'Filters', text: 'Text', attendance: 'Attendance' };
+const TICON = { table: 'table', filters: 'filter', text: 'text', attendance: 'check' };
+
+/* ---------- document + session state ---------- */
+function sampleDoc() {
+  return { seq: 10, pages: { upcoming: { name: 'Upcoming', comps: [
+    { id: 'c1', type: 'text', style: 'h', text: 'Upcoming orientations' },
+    { id: 'c2', type: 'filters', site: true, status: true, search: true },
+    { id: 'c3', type: 'table', status: 'ready', scope: 'upcoming', hideFull: false, cols: COLS.map(c => c[0]), sort: { k: 'date', d: 1 }, link: 'admin', rcBtn: true }
+  ] }, rollcall: { name: 'Roll call', comps: [{ id: 'c4', type: 'attendance', role: true }] } } };
+}
+const S = {
+  doc: sampleDoc(),
+  mode: 'edit',
+  sel: 'c3',
+  nav: [{ page: 'upcoming', site: 'all', status: 'all', q: '', scroll: 0, focus: null }],
+  pop: null,        // { id, tab, phase:'ask'|'run'|'done'|'note', draft, steps, result, action }
+  menu: null,       // 'page' | 'more' | 'fresh'
+  hist: [],
+  toast: null,
+  drag: null
+};
+const top = () => S.nav[S.nav.length - 1];
+const page = id => S.doc.pages[id || top().page];
+const findComp = (id, doc = S.doc) => { for (const p of Object.values(doc.pages)) { const c = p.comps.find(x => x.id === id); if (c) return c; } return null; };
+const pageOf = id => Object.keys(S.doc.pages).find(k => S.doc.pages[k].comps.some(c => c.id === id));
+const newId = () => 'c' + (++S.doc.seq);
+const homeTable = () => S.doc.pages.upcoming.comps.find(c => c.type === 'table');
+const homeFilters = () => S.doc.pages.upcoming.comps.find(c => c.type === 'filters');
+function reach() {
+  const t = homeTable();
+  const rc = !!S.doc.pages.rollcall;
+  const ready = !!(t && t.status === 'ready');
+  return { rc, rcLinked: ready && (t.link === 'rollcall' || !!t.rcBtn), rcBtn: ready && !!t.rcBtn, admin: !!(t && t.link === 'admin') };
+}
+
+/* ---------- data shaping ---------- */
+function rowsFor(t, v) {
+  const f = S.doc.pages[pageOf(t.id)].comps.find(c => c.type === 'filters');
+  let rows = t.scope === 'all' ? ORI.slice() : UPCOMING.slice();
+  const base = rows.length;
+  if (t.hideFull) rows = rows.filter(o => o.status !== 'Full');
+  if (f && v) {
+    if (f.site && v.site !== 'all') rows = rows.filter(o => o.site === v.site);
+    if (f.status && v.status !== 'all') rows = rows.filter(o => o.status === v.status);
+    if (f.search && v.q.trim()) { const q = v.q.trim().toLowerCase(); rows = rows.filter(o => (o.title + ' ' + o.coord + ' ' + o.site + ' ' + o.id).toLowerCase().includes(q)); }
+  }
+  const { k, d } = t.sort;
+  rows.sort((a, b) => k === 'seats' ? (b.seats - a.seats) * d || a.d.localeCompare(b.d) : a.d.localeCompare(b.d) * d);
+  return { rows, base };
+}
+const visibleRows = () => { const t = homeTable(); return t && t.status === 'ready' ? rowsFor(t, S.nav[0]).rows : UPCOMING; };
+
+/* ---------- rendering ---------- */
+const studio = $('#studio');
+function render() {
+  studio.className = 'studio ' + (S.mode === 'edit' ? 'edit' : 'preview');
+  const panel = $('#panel');
+  const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
+  const selS = fk ? document.activeElement.selectionStart : null;
+  const scroll = panel.scrollTop;
+  $('#bar').innerHTML = renderBar();
+  $('#insert').innerHTML = renderInsert();
+  $('#side').innerHTML = renderSide();
+  panel.className = 'panel' + (top().page === 'admin' ? ' outside' : '');
+  panel.innerHTML = renderPanel();
+  panel.scrollTop = scroll;
+  if (fk) { const el = $(`[data-fk="${fk}"]`); if (el) { el.focus(); try { el.setSelectionRange(selS, selS); } catch (e) {} } }
+  renderLayer();
+}
+
+function renderBar() {
+  const t = top(); const r = reach();
+  const unreach = r.rc && !r.rcLinked;
+  let left = '';
+  if (S.nav.length > 1) {
+    const prev = S.nav[S.nav.length - 2];
+    left += `<button class="backbtn" data-a="back" aria-label="Back to ${esc(page(prev.page).name)}">${I('left')}<span>${esc(page(prev.page).name)}</span></button><span style="width:4px"></span>`;
+  }
+  if (t.page === 'admin') {
+    left += `<span class="apptile ext sm" aria-hidden="true">A</span><span class="appname" style="margin-left:2px">Admin</span><span class="sep">${I('right', 's')}</span><span style="font-weight:500;white-space:nowrap">Orientation</span><span class="tag-ext" style="margin-left:4px">${I('ext', 'xs')}<span class="hide-n">Outside this app</span></span>`;
+  } else {
+    left += `<span class="apptile" aria-hidden="true">O</span><span class="appname">Orientations</span><span class="sep hide-n">${I('right', 's')}</span>
+      <button class="pagebtn" data-a="menu" data-m="page" aria-haspopup="menu" aria-expanded="${S.menu === 'page'}" id="pagebtn">${t.page === 'rollcall' ? I('page', 's') : ''}<span class="nm">${esc(page().name)}</span>${unreach ? '<span class="warndot" title="A page is unreachable"></span>' : ''}<span class="faint">${I('down', 's')}</span></button>`;
+  }
+  return `<div class="crumbs${S.nav.length > 1 ? ' deep' : ''}">${left}</div>
+    <span class="samplepill" role="note" aria-label="Sample data. Simulation only, nothing is saved or sent." title="Sample data only. Nothing is saved or sent.">${I('db', 'xs')}<span class="t">Sample data</span><span class="t2">Sample</span></span>
+    <div class="seg mode" role="group" aria-label="Mode">
+      <button data-a="mode" data-v="edit" aria-pressed="${S.mode === 'edit'}" title="Edit">${I('pen', 's')}<span class="t">Edit</span></button>
+      <button data-a="mode" data-v="preview" aria-pressed="${S.mode === 'preview'}" title="Preview">${I('eye', 's')}<span class="t">Preview</span></button>
+    </div>
+    <button class="ibtn" data-a="menu" data-m="more" id="morebtn" aria-label="More" aria-haspopup="menu" aria-expanded="${S.menu === 'more' || S.menu === 'fresh'}">${I('more')}</button>`;
+}
+
+const PALETTE = [['table', 'Table'], ['filters', 'Filters'], ['text', 'Text']];
+function renderInsert() {
+  if (top().page === 'admin') return '';
+  return `<span class="lbl">Insert</span>` + PALETTE.map(([k, n]) => `<button class="chipbtn" data-a="add" data-t="${k}">${I(TICON[k], 's')}${n}</button>`).join('');
+}
+function renderSide() {
+  if (top().page === 'admin') {
+    return `<div class="sect">Outside page</div><div class="hint">Admin owns this page. Orientations links to it by record ID and cannot edit it.</div>`;
+  }
+  const pal = PALETTE.map(([k, n]) => `<button class="pal" draggable="true" data-a="add" data-t="${k}" data-drag="${k}" title="Drag onto the page, or press to add">${I(TICON[k])}${n}<span class="grip">${I('grip', 's')}</span></button>`).join('');
+  const comps = page().comps;
+  const layers = comps.length ? comps.map(c => `<button class="layer" data-a="select" data-id="${c.id}" aria-current="${S.sel === c.id}">${I(TICON[c.type], 's')}<span>${TYPE[c.type]}</span>${c.status === 'skeleton' ? '<span class="draft">draft</span>' : ''}</button>`).join('')
+    : `<div class="hint">Empty page</div>`;
+  return `<div class="sect">Insert</div>${pal}<div class="hint">Drag onto the page, or click to add.</div><div class="sect">${esc(page().name)}</div>${layers}`;
+}
+
+function compWrap(c, inner, ctx = '') {
+  const sel = S.mode === 'edit' && S.sel === c.id;
+  const cls = ['comp', sel ? 'sel' : '', c.status === 'skeleton' ? 'draft' : '', S.pop && S.pop.id === c.id ? 'popopen' : ''].join(' ');
+  const label = TYPE[c.type] + (ctx ? ' · ' + ctx : '');
+  return `<div class="${cls}" data-comp="${c.id}">
+    <span class="ctag">${esc(label)}</span>
+    <button class="bdot" data-a="pop" data-id="${c.id}" data-anchor="${c.id}" aria-label="Ask Builder about this ${TYPE[c.type].toLowerCase()}" tabindex="${S.mode === 'edit' ? 0 : -1}"><i></i><span>Ask Builder</span><kbd>/</kbd></button>
+    ${inner}</div>`;
+}
+
+function renderPanel() {
+  const t = top();
+  if (t.page === 'admin') return renderAdmin();
+  const p = page();
+  let head = '';
+  if (t.page === 'rollcall') {
+    const o = ORI.find(x => x.id === t.rec) || UPCOMING[0];
+    head = `<div class="pghead"><h1 class="h1">Roll call</h1><div class="ctx"><span>${esc(o.title)}</span><span class="faint">·</span><span class="tnum">${o.dow}, ${o.md} · ${o.time}</span><span class="faint">·</span><span>${esc(o.site)}</span><span class="tag-local" style="margin-left:2px">${esc(o.id)}</span></div></div>`;
+  }
+  const body = p.comps.length ? p.comps.map(renderComp).join('') : renderEmpty();
+  return `<div class="page" id="pagebox">${t.page === 'upcoming' ? renderGuide() : ''}${head}${body}<div class="dropline" id="dropline"></div></div>`;
+}
+function renderGuide() {
+  if (S.mode !== 'edit') return '';
+  const r = reach(); const tb = homeTable(); const comps = page('upcoming').comps;
+  const b = (a, ic, label, cls = '') => `<button class="btn ${cls}" data-a="${a}" aria-label="${label}" title="${label}">${I(ic, 's')}<span class="gt">${label}</span></button>`;
+  const parts = ['<span class="gl">Try</span>'];
+  if (comps.length) parts.push(b('guide-ask', 'pen', 'Ask Builder'));
+  if (r.rcLinked) parts.push(b('open-rc', 'check', 'Roll call'));
+  else if (r.rc && tb && tb.status === 'ready') parts.push(b('fix-link', 'warn', 'Reconnect Roll call', 'warnb'));
+  parts.push(b('guide-preview', 'eye', 'Preview', 'cmp'));
+  parts.push('<span class="sp"></span>');
+  parts.push(comps.length ? b('fresh', 'plus', 'Start fresh', 'ghost') : b('restore', 'reset', 'Restore sample', 'ghost'));
+  return `<div class="guide" role="toolbar" aria-label="Try the prototype">${parts.join('')}</div>`;
+}
+function renderEmpty() {
+  if (S.mode !== 'edit') return `<div class="empty"><span class="t">Nothing on this page yet</span><span class="faint" style="font-size:12px">Switch to Edit to add components.</span></div>`;
+  return `<div class="empty" id="emptydrop"><span class="t">Drop a component here</span>
+    <div class="row">${PALETTE.map(([k, n]) => `<button class="chipbtn" data-a="add" data-t="${k}">${I(TICON[k], 's')}${n}</button>`).join('')}</div></div>`;
+}
+function renderComp(c) {
+  if (c.type === 'text') {
+    const ce = S.mode === 'edit' ? 'contenteditable="true" spellcheck="false"' : '';
+    const tag = c.style === 'h' ? 'h1' : 'p';
+    return compWrap(c, `<${tag} class="${c.style === 'h' ? 'h1' : 'body-text'}" data-text="${c.id}" ${ce}>${esc(c.text)}</${tag}>`);
+  }
+  if (c.type === 'filters') return compWrap(c, renderFilters(c));
+  if (c.type === 'table') return compWrap(c, renderTable(c), c.status === 'skeleton' ? 'draft' : 'Orientations');
+  if (c.type === 'attendance') return compWrap(c, renderAttendance(c));
+  return '';
+}
+function renderFilters(f) {
+  const v = S.nav[0];
+  const t = homeTable();
+  const pool = t && t.scope === 'all' ? ORI : UPCOMING;
+  const cnt = s => pool.filter(o => o.site === s).length;
+  const parts = [];
+  if (f.site) parts.push(`<label class="fsel" title="Live field: region"><select data-a="f-site" aria-label="Site"><option value="all">All sites</option>${['Austin', 'Denver', 'Remote'].map(s => `<option value="${s}" ${v.site === s ? 'selected' : ''}>${s} · ${cnt(s)}</option>`).join('')}</select>${I('down', 'xs')}</label>`);
+  if (f.status) {
+    const st = ['all', 'Open', 'Full'].concat(t && t.scope === 'all' ? ['Done'] : []);
+    parts.push(`<div class="seg" role="group" aria-label="Status, sample only" title="Sample only. Open and Full come from a seat count, not a session field, so Live cannot filter on them.">${st.map(s => `<button data-a="f-status" data-v="${s}" aria-pressed="${v.status === s}">${s === 'all' ? '<span class="so-mark">Any status</span>' : s}</button>`).join('')}</div>`);
+  }
+  if (f.search) parts.push(`<div class="search">${I('search', 's')}<input type="search" data-a="f-q" data-fk="q" value="${esc(v.q)}" placeholder="Search (sample only)" title="Sample only. Live filters by coordinator name, not free text." aria-label="Search orientations, sample only"></div>`);
+  if (!parts.length) parts.push(`<span class="faint" style="font-size:12px">No filter fields. Turn some on in Configure.</span>`);
+  return `<div class="filters">${parts.join('')}</div>`;
+}
+function renderTable(t) {
+  if (t.status === 'skeleton') {
+    const w = [[46, 70, 40, 34, 60], [40, 96, 46, 30, 52], [50, 80, 36, 34, 66], [44, 104, 44, 30, 48], [48, 74, 40, 34, 58]];
+    return `<div class="tblwrap"><table class="tbl" aria-label="Table draft"><thead><tr>${[30, 64, 28, 34, 52].map(x => `<th><span class="sk" style="width:${x}px;height:6px"></span></th>`).join('')}</tr></thead>
+      <tbody>${w.map(r => `<tr>${r.map(x => `<td><span class="sk" style="width:${x}px"></span></td>`).join('')}</tr>`).join('')}</tbody></table></div>
+      <div class="skel-cap">${I('table', 's')}<span>Not bound yet.</span><button class="linkbtn" data-a="pop" data-id="${t.id}" data-tab="ask">Describe it</button><span>or</span><button class="linkbtn" data-a="pop" data-id="${t.id}" data-tab="cfg">configure manually</button></div>`;
+  }
+  const v = S.nav[0];
+  const { rows, base } = rowsFor(t, v);
+  const cols = COLS.filter(c => t.cols.includes(c[0]));
+  const link = t.link;
+  const rcOn = !!t.rcBtn && !!S.doc.pages.rollcall;
+  const sortBtn = (k, n) => {
+    const on = t.sort.k === k;
+    const so = k === 'seats';
+    return `<button data-a="sort" data-id="${t.id}" data-k="${k}" class="${on ? 'on' : ''}" aria-label="Sort by ${n}${so ? ', sample only' : ''}"${so ? ' title="Sample only. Seats is a count, and Live sorts only on session fields such as date."' : ''}>${so ? `<span class="so-mark">${n}</span>` : n}${on ? I(t.sort.d === 1 || k === 'seats' ? (k === 'seats' ? 'sort' : 'sortu') : 'sort', 'xs') : ''}</button>`;
+  };
+  const th = cols.map(([k, n]) => `<th class="c-${k}">${k === 'date' || k === 'seats' ? sortBtn(k, n) : n}</th>`).join('') + (rcOn ? '<th class="rc"><span class="sr">Roll call</span></th>' : '') + (link ? '<th class="go"><span class="sr">Details</span></th>' : '');
+  const td = o => cols.map(([k]) => {
+    if (k === 'date') return `<td class="dcell tnum"><b>${o.md}</b><span>${o.dow} · ${o.time}</span></td>`;
+    if (k === 'title') return `<td class="tcell">${esc(o.title)}${t.cols.includes('coord') ? `<span class="sub coord">${esc(o.coord)}</span>` : ''}<span class="sub alt">${esc(o.site)} · ${o.status}</span></td>`;
+    if (k === 'site') return `<td class="c-site">${esc(o.site)}</td>`;
+    if (k === 'seats') return `<td class="tnum c-seats"><span class="seats"><span>${o.seats}<span class="faint">/${o.cap}</span></span><span class="meter ${o.status === 'Full' ? 'full' : ''}"><i style="width:${Math.round(o.seats / o.cap * 100)}%"></i></span></span></td>`;
+    if (k === 'coord') return `<td class="c-coord muted">${esc(o.coord)}</td>`;
+    if (k === 'status') return `<td class="c-status"><span class="st ${o.status.toLowerCase()}">${o.status}</span></td>`;
+    return '<td></td>';
+  }).join('') + (rcOn ? `<td class="rc" data-a="noop">${o.past ? '<span class="faint" style="font-size:11.5px;padding-right:6px">Past</span>' : `<button class="rcbtn" data-a="rc-row" data-rec="${o.id}" aria-label="Roll call for ${esc(o.title)}, ${o.md}">${I('check', 's')}Roll call</button>`}</td>` : '') + (link ? `<td class="go">${link === 'admin' ? `<span class="ext">${I('ext', 's')}</span>` : I('right', 's')}</td>` : '');
+  const body = rows.length ? rows.map(o => {
+    const attrs = link ? `class="link${v.focus === o.id ? ' flash' : ''}" tabindex="0" data-a="row" data-rec="${o.id}" aria-label="${esc(o.title)}, ${o.md}. Opens ${link === 'admin' ? 'Admin details, outside this app' : 'Roll call'}"` : `class="${v.focus === o.id ? 'flash' : ''}"`;
+    return `<tr ${attrs}>${td(o)}</tr>`;
+  }).join('') : `<tr class="emptyrow"><td colspan="${cols.length + (link ? 1 : 0) + (rcOn ? 1 : 0)}">No orientations match. <button class="linkbtn" data-a="clear">Clear filters</button></td></tr>`;
+  const filtered = rows.length !== base;
+  const scopeWord = t.scope === 'all' ? 'orientations' : 'upcoming';
+  const count = filtered ? `Showing <span class="tnum">${rows.length}</span> of <span class="tnum">${base}</span> ${scopeWord}${t.hideFull ? ' · full hidden' : ''}` : `<span class="tnum">${base}</span> ${scopeWord}`;
+  const clear = (v.site !== 'all' || v.status !== 'all' || v.q) ? ` · <button class="linkbtn" data-a="clear">Clear</button>` : '';
+  let cap = '';
+  if (link === 'admin') cap = `<span class="linkcap">Row opens <span class="apptile ext sm">A</span><b>Admin details</b><span class="ext" style="color:var(--ext)">${I('ext', 'xs')}</span></span>`;
+  else if (link === 'rollcall') cap = `<span class="linkcap">Rows open ${I('page', 's')}<b>Roll call</b><span class="tag-local">This app</span></span>`;
+  else if (S.mode === 'edit') cap = `<span class="linkcap faint">Rows don't open anything</span>`;
+  const soNote = `<span class="tag-so" title="Live sorts by date and filters by site. Seats sort, status filter, search and Hide full use sample-only values.">${I('db', 'xs')}<span class="so-mark">Dotted</span>&nbsp;= sample only</span>`;
+  return `<div class="tblwrap"><table class="tbl"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div><div class="tfoot"><span>${count}${clear}</span>${soNote}${cap}</div>`;
+}
+function attendanceState() {
+  const t = top();
+  const o = ORI.find(x => x.id === t.rec) || UPCOMING[0];
+  const list = roster(o).map((p, i) => (t.simDone && t.simDone[i]) ? Object.assign({}, p, { st: 'attended', sim: true }) : p);
+  if (!t.picked || t.picked.length !== list.length) t.picked = list.map(() => false);
+  list.forEach((p, i) => { if (p.st !== 'scheduled') t.picked[i] = false; });
+  const elig = list.filter(p => p.st === 'scheduled').length;
+  const done = list.filter(p => p.st === 'attended').length;
+  return { o, list, picked: t.picked, n: t.picked.filter(Boolean).length, elig, done };
+}
+function renderAttendance(c) {
+  const { o, list, picked, n, elig, done } = attendanceState();
+  const t = top();
+  if (!list.length) return `<div class="att"><div class="att-h"><b>0</b> registered</div><div class="att-r" style="cursor:default;justify-content:center;height:80px;color:var(--fg2)">No one has registered for this session yet.</div></div>`;
+  const rows = list.map((p, i) => {
+    const ok = p.st === 'scheduled';
+    const lab = ok ? (picked[i] ? 'Selected' : 'Not selected') : STLABEL[p.st] + (p.sim ? ' (sim)' : '');
+    const cls = ['att-r', ok ? '' : 'dis', p.st === 'attended' ? 'done' : '', picked[i] ? 'sel' : ''].join(' ');
+    return `<label class="${cls}"${ok ? '' : ` title="${p.st === 'attended' ? 'Already marked attended' : 'Not scheduled for this session, so it cannot be marked'}"`}><input type="checkbox" data-a="pick" data-i="${i}" ${picked[i] ? 'checked' : ''} ${ok ? '' : 'disabled'} aria-label="${esc(p.n)}, ${lab}"><span class="cb">${I('check', 'xs')}</span><span class="av">${p.ini}</span><span class="nm">${esc(p.n)}</span>${c.role ? `<span class="role">${esc(p.role)}</span>` : ''}<span class="ab">${lab}</span></label>`;
+  }).join('');
+  const when = `${o.title}, ${o.dow} ${o.md} · ${o.time}`;
+  let foot;
+  if (t.confirming) {
+    foot = `<div class="confirmbar" role="alertdialog" aria-label="Confirm mark attended" aria-describedby="cfmsg"><div class="msg" id="cfmsg">Mark <b class="tnum">${n}</b> selected ${n === 1 ? 'applicant' : 'applicants'} attended for <b>${esc(when)}</b>?<small>Simulation only. ${S.mode === 'edit' ? 'Edit mode dry run: ' : 'Preview: '}<code>mark_applicant_attended(${o.id}, ${n} ids)</code> is not sent and nothing is saved.</small></div><button class="btn sm" data-a="confirm-cancel">Cancel</button><button class="btn sm pri" data-a="confirm-ok">Simulate mark attended</button></div>`;
+  } else {
+    const res = t.simResult ? `<span class="note" role="status" style="color:var(--fg2)">${I('check', 'xs')} Simulated: ${t.simResult} marked attended for ${esc(o.md)}. Nothing was sent or saved.</span>` : `<span class="note">Only selected, scheduled applicants are marked. Simulation.</span>`;
+    foot = `<button class="btn pri" data-a="confirm" ${n ? '' : 'disabled'}>${n ? `Mark ${n} attended` : 'Select applicants to mark'}</button>${res}`;
+  }
+  const allOn = elig > 0 && n === elig;
+  return `<div class="att"><div class="att-h"><span><b class="tnum">${n}</b> selected <span class="faint">·</span> <span class="tnum">${elig}</span> can be marked${done ? ` <span class="faint">·</span> <span class="tnum">${done}</span> already attended` : ''}</span><span class="sp"></span>${elig ? `<button class="btn sm ghost" data-a="pick-all">${allOn ? 'Clear selection' : 'Select all scheduled'}</button>` : ''}</div>${rows}</div><div class="att-f">${foot}</div>`;
+}
+function renderAdmin() {
+  const o = ORI.find(x => x.id === top().rec) || UPCOMING[0];
+  const rows = [['Date', `${o.dow}, ${o.md} · ${o.time}`], ['Site', o.site], ['Coordinator', o.coord], ['Registered', `${o.seats} of ${o.cap}`], ['Status', o.status], ['Record', o.id]];
+  return `<div class="extbar"><span class="apptile ext sm">A</span><b>Admin</b><span>owns this page.</span><span class="faint">Opened from Orientations by record ID · read-only here</span></div>
+    <div class="rec"><div><div class="id">${o.id}</div><h2>${esc(o.title)}</h2></div>
+    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd class="tnum">${esc(v)}</dd>`).join('')}</dl>
+    <div class="foot">${I('ext', 'xs')}<span>A page in another app. Edit it in Admin, not here.</span></div></div>`;
+}
+
+/* ---------- popover + menus ---------- */
+function defaultDraft(c) {
+  if (c.type === 'table') return c.status === 'skeleton' ? 'Show all upcoming orientations, soonest first, with site, seats and coordinator. Let people filter by site and status.' : '';
+  if (c.type === 'filters') return 'Filter by site and status, with a search box.';
+  if (c.type === 'text') return '';
+  return '';
+}
+function suggestions(c) {
+  if (c.type === 'table') {
+    if (c.status === 'skeleton') return [];
+    const s = [];
+    s.push(c.hideFull ? ['Show full sessions again', ''] : ['Hide full sessions', '']);
+    if (c.link !== 'rollcall') s.push([S.doc.pages.rollcall ? 'Open Roll call when a row is clicked' : 'Create a Roll call page for each row', 'page']);
+    if (c.link !== 'admin') s.push(['Open Admin › Orientation on row click', 'ext']);
+    s.push(c.scope === 'all' ? ['Only upcoming sessions', ''] : ['Include past sessions', '']);
+    return s;
+  }
+  if (c.type === 'filters') return [['Remove the search box', ''], ['Only filter by site', '']];
+  if (c.type === 'text') return [['Call it “Upcoming orientations”', ''], ['Make it body text', '']];
+  if (c.type === 'attendance') return [[c.role ? 'Hide the role column' : 'Show the role column', '']];
+  return [];
+}
+function renderLayer() {
+  const L = $('#layer');
+  let h = '';
+  if (S.pop && S.mode === 'edit') h += `<div class="layerpop" id="popwrap">${renderPop()}</div>`;
+  if (S.menu) h += `<div class="layerpop" id="menuwrap">${renderMenu()}</div>`;
+  if (S.toast) h += `<div class="toast${S.pop && S.mode === 'edit' ? ' up' : ''}" role="status">${I('check', 's')}<span>${S.toast.text}</span>${S.toast.act ? `<button class="btn sm ghost" data-a="${S.toast.act[0]}">${S.toast.act[1]}</button>` : ''}</div>`;
+  L.innerHTML = h;
+  placeAll();
+}
+function renderPop() {
+  const p = S.pop; const c = findComp(p.id);
+  if (!c) return '';
+  const pg = S.doc.pages[pageOf(c.id)].name;
+  const head = `<div class="pop-h"><span class="ctxchip"><span class="tl">${I(TICON[c.type], 'xs')}</span><b>${TYPE[c.type]}</b><span class="pg">· ${esc(pg)}</span></span>
+    <div class="tabs" role="tablist"><button role="tab" data-a="tab" data-v="ask" aria-selected="${p.tab === 'ask'}">Ask</button><button role="tab" data-a="tab" data-v="cfg" aria-selected="${p.tab === 'cfg'}">Configure</button></div>
+    <button class="ibtn" data-a="pop-close" aria-label="Close">${I('x', 's')}</button></div>`;
+  return `<div class="pop" role="dialog" aria-label="Builder for ${TYPE[c.type]}">${head}<div class="pop-b">${p.tab === 'cfg' ? renderCfg(c) : renderAsk(c)}</div>${p.tab === 'ask' && p.phase !== 'run' ? renderComposer(c) : ''}</div>`;
+}
+function renderAsk(c) {
+  const p = S.pop;
+  let h = '';
+  if (p.phase === 'run' || p.phase === 'done') {
+    h += `<div class="steps">${p.steps.map((s, i) => {
+      const run = p.phase === 'run' && i === p.shown;
+      if (p.phase === 'run' && i > p.shown) return '';
+      return `<div class="step ${run ? 'run' : ''}">${I(run ? 'more' : 'check', 's')}<span>${s.label}</span></div>`;
+    }).join('')}</div>`;
+    if (p.phase === 'done') {
+      h += `<div class="result-a"><button class="btn sm" data-a="undo">${I('undo', 's')}Undo</button>${p.action ? `<button class="btn sm" data-a="${p.action[0]}">${p.action[1]}${I('arrowr', 's')}</button>` : ''}</div><div class="divider"></div>`;
+    }
+  }
+  if (p.phase === 'note') h += `<div class="note">${p.note}</div>`;
+  return h;
+}
+function renderComposer(c) {
+  const p = S.pop;
+  const sug = suggestions(c);
+  const ph = c.type === 'table' ? 'Ask for a change to this table…' : c.type === 'text' ? 'Rewrite this heading…' : 'Ask for a change…';
+  return `<div class="ask"><textarea id="prompt" data-fk="prompt" rows="2" placeholder="${p.phase === 'done' ? 'Ask a follow-up about this ' + TYPE[c.type].toLowerCase() + '…' : ph}" aria-label="Prompt for Builder">${esc(p.draft)}</textarea>
+    ${sug.length ? `<div class="sugg">${sug.map(([s, k]) => `<button data-a="sugg" data-v="${esc(s)}">${k === 'ext' ? `<span class="ext">${I('ext', 'xs')}</span>` : k === 'page' ? I('page', 'xs') : ''}${esc(s)}</button>`).join('')}</div>` : ''}</div>
+    <div class="pop-f"><span class="scope">Scoped to this ${TYPE[c.type].toLowerCase()} · sample data</span><kbd>↵</kbd><button class="send" data-a="send" aria-label="Send to Builder" ${p.draft.trim() ? '' : 'disabled'}>${I('up', 's')}</button></div>`;
+}
+const sw = (a, on, label, extra = '') => `<button class="sw" role="switch" aria-checked="${!!on}" data-a="${a}" ${extra}><i></i>${label}</button>`;
+function renderCfg(c) {
+  const rm = `<div class="cfg-f"><span class="faint" style="font-size:11px">Changes apply immediately</span><button class="btn sm danger" data-a="remove" data-id="${c.id}">${I('trash', 's')}Remove</button></div>`;
+  if (c.type === 'table') {
+    const r = reach();
+    const hasRC = !!S.doc.pages.rollcall;
+    const st = c.status === 'skeleton';
+    return `<div class="cfg">
+      <div class="r"><span class="k">Data</span><span class="src">${I('db', 's')}Orientations <small>sample · ${ORI.length} records</small></span></div>
+      ${st ? `<div class="r"><span class="k">Status</span><div><button class="btn sm pri" data-a="bind">Bind with defaults</button></div></div>` : `
+      <div class="r"><span class="k">Show</span><div class="seg"><button data-a="cfg-scope" data-v="upcoming" aria-pressed="${c.scope === 'upcoming'}">Upcoming · ${UPCOMING.length}</button><button data-a="cfg-scope" data-v="all" aria-pressed="${c.scope === 'all'}">All · ${ORI.length}</button></div></div>
+      <div class="r"><span class="k">Columns</span><div class="cols">${COLS.map(([k, n]) => `<button data-a="cfg-col" data-v="${k}" aria-pressed="${c.cols.includes(k)}">${n}</button>`).join('')}</div></div>
+      <div class="r"><span class="k">Sort</span><div class="seg"><button data-a="cfg-sort" data-v="date:1" aria-pressed="${c.sort.k === 'date' && c.sort.d === 1}">Soonest</button><button data-a="cfg-sort" data-v="date:-1" aria-pressed="${c.sort.k === 'date' && c.sort.d === -1}">Latest</button><button data-a="cfg-sort" data-v="seats:1" aria-pressed="${c.sort.k === 'seats'}" title="Sample only"><span class="so-mark">Most booked</span></button></div></div>
+      <div class="r"><span class="k">Rows</span>${sw('cfg-full', c.hideFull, '<span class="so-mark" title="Sample only">Hide full sessions</span>')}</div>
+      <div class="r"><span class="k">Row action</span>${sw('cfg-rcbtn', c.rcBtn && hasRC, 'Roll call button', hasRC ? '' : 'disabled title="Create Roll call first"')}</div>
+      <div class="r"><span class="k">Filters</span>${sw('cfg-filters', !!homeFilters(), 'Filter bar above table')}</div>
+      <div class="r top"><span class="k">Row click</span><div class="dest" role="radiogroup" aria-label="Row click opens">
+        <button role="radio" data-a="cfg-link" data-v="none" aria-checked="${!c.link}"><span class="rd"></span><span class="ic">${I('x', 's')}</span><span><span class="nm">Nothing</span></span></button>
+        <button role="radio" data-a="cfg-link" data-v="rollcall" aria-checked="${c.link === 'rollcall'}"><span class="rd"></span><span class="ic">${hasRC ? I('page', 's') : I('plus', 's')}</span><span><span class="nm">${hasRC ? 'Roll call' : 'New page: Roll call'}<span class="tag-local">This app</span></span><span class="ds">${hasRC ? 'Page in Orientations · gets the clicked orientation' : 'Creates a local page with attendance'}</span></span></button>
+        <button role="radio" data-a="cfg-link" data-v="admin" aria-checked="${c.link === 'admin'}"><span class="rd"></span><span class="ic"><span class="apptile ext sm">A</span></span><span><span class="nm">Admin › Orientation<span class="tag-ext">${I('ext', 'xs')}Outside</span></span><span class="ds">Another app's page · opens by record ID, read-only</span></span></button>
+      </div></div>`}
+      ${rm}</div>`;
+  }
+  if (c.type === 'filters') {
+    return `<div class="cfg"><div class="r"><span class="k">Filters</span><span class="src">${I('table', 's')}Table on ${esc(page().name)}</span></div>
+      <div class="r"><span class="k">Site</span>${sw('cfg-ff', c.site, 'Site picker', 'data-v="site"')}</div>
+      <div class="r"><span class="k">Status</span>${sw('cfg-ff', c.status, 'Open / Full', 'data-v="status"')}</div>
+      <div class="r"><span class="k">Search</span>${sw('cfg-ff', c.search, 'Search box', 'data-v="search"')}</div>${rm}</div>`;
+  }
+  if (c.type === 'text') {
+    return `<div class="cfg"><div class="r"><span class="k">Style</span><div class="seg"><button data-a="cfg-style" data-v="h" aria-pressed="${c.style === 'h'}">Heading</button><button data-a="cfg-style" data-v="p" aria-pressed="${c.style === 'p'}">Body</button></div></div>
+      <div class="r"><span class="k">Text</span><span class="faint" style="font-size:12px">Edit it directly on the page</span></div>${rm}</div>`;
+  }
+  if (c.type === 'attendance') {
+    return `<div class="cfg"><div class="r"><span class="k">Input</span><span class="src">${I('page', 's')}Orientation from Upcoming row</span></div>
+      <div class="r"><span class="k">Columns</span>${sw('cfg-role', c.role, 'Role')}</div>
+      <div class="r"><span class="k">Selectable</span><span class="src" style="font-size:12px">Scheduled applicants <small>starts unselected</small></span></div>
+      <div class="r"><span class="k">Action</span><span class="src" style="font-size:12px">Mark selected attended <small>simulated here</small></span></div>${rm}</div>`;
+  }
+  return '';
+}
+function renderMenu() {
+  if (S.menu === 'page') {
+    const r = reach(); const cur = top().page;
+    let h = `<div class="menu" role="menu" aria-label="Pages"><div class="sect">Pages in Orientations</div>
+      <button class="mi ${cur === 'upcoming' ? 'cur' : ''}" role="menuitem" data-a="goto" data-v="upcoming">${I('home', 's')}<span class="txt">Upcoming<small>Entry page</small></span>${cur === 'upcoming' ? `<span class="meta">${I('check', 'xs')}</span>` : ''}</button>`;
+    if (r.rc) {
+      h += `<button class="mi ${cur === 'rollcall' ? 'cur' : ''}" role="menuitem" data-a="goto" data-v="rollcall">${I('page', 's')}<span class="txt">Roll call<small>${r.rcLinked ? (r.rcBtn ? 'From Upcoming › Roll call buttons' : 'From Upcoming › Table rows') : '<span class="warn">Unreachable · nothing links here</span>'}</small></span>${cur === 'rollcall' ? `<span class="meta">${I('check', 'xs')}</span>` : r.rcLinked ? '' : `<span class="meta warn">${I('warn', 's')}</span>`}</button>`;
+      if (!r.rcLinked) h += `<div class="fixrow">${homeTable() && homeTable().status === 'ready' ? `<button class="btn sm" data-a="fix-link">Reconnect Roll call buttons</button>` : ''}<button class="btn sm danger" data-a="fix-delete">Delete page</button></div>`;
+    }
+    h += `<hr><div class="sect">Linked outside</div>`;
+    h += r.admin ? `<button class="mi" role="menuitem" data-a="goto" data-v="admin"><span class="apptile ext sm">A</span><span class="txt">Admin › Orientation<small>From Upcoming › Table rows · read-only</small></span><span class="meta" style="color:var(--ext)">${I('ext', 'xs')}</span></button>`
+      : `<div class="mempty">No links to other apps.</div>`;
+    return h + '</div>';
+  }
+  if (S.menu === 'fresh') {
+    return `<div class="menu" role="alertdialog" aria-label="Start fresh"><div class="confirm"><p>Start fresh?</p><small>Clears every component on Upcoming${S.doc.pages.rollcall ? ' and removes the Roll call page' : ''}. Sample data stays. You can restore the sample app afterwards.</small><div class="acts"><button class="btn sm" data-a="menu-close">Cancel</button><button class="btn sm pri" data-a="fresh-ok">Clear page</button></div></div></div>`;
+  }
+  return `<div class="menu" role="menu" aria-label="More"><button class="mi" role="menuitem" data-a="fresh">${I('plus', 's')}<span class="txt">Start fresh<small>Empty Upcoming page</small></span></button>
+    <button class="mi" role="menuitem" data-a="restore">${I('reset', 's')}<span class="txt">Restore sample app<small>Upcoming table with Roll call</small></span></button>
+    ${reach().rcLinked ? `<button class="mi" role="menuitem" data-a="break-link">${I('warn', 's')}<span class="txt">Simulate a broken link<small>Roll call loses its way in</small></span></button>` : ''}
+    <button class="mi" role="menuitem" data-a="undo" ${S.hist.length ? '' : 'disabled style="opacity:.45"'}>${I('undo', 's')}<span class="txt">Undo last change<small>${S.hist.length ? esc(S.hist[S.hist.length - 1].label) : 'Nothing to undo'}</small></span></button></div>`;
+}
+function placeAll() {
+  const sr = studio.getBoundingClientRect();
+  const narrow = sr.width < 561;
+  const pw = $('#popwrap');
+  if (pw) {
+    const pop = pw.firstElementChild;
+    if (narrow) {
+      pop.classList.add('sheet');
+      pw.style.left = '0px'; pw.style.right = '0px'; pw.style.top = ''; pw.style.bottom = '0px';
+      pop.style.maxHeight = Math.round(sr.height * 0.72) + 'px';
+    } else {
+      const a = $(`[data-anchor="${S.pop.id}"]`);
+      if (a) {
+        const r = a.getBoundingClientRect();
+        const w = Math.min(372, sr.width - 16);
+        const left = Math.max(8, Math.min(r.right - sr.left - w + 4, sr.width - w - 8));
+        let topY = r.bottom - sr.top + 8;
+        pop.style.maxHeight = '';
+        const h = pop.offsetHeight;
+        const minTop = 46;
+        const want = Math.min(h, 460);
+        if (topY + want > sr.height - 6) topY = Math.max(minTop, sr.height - 6 - want);
+        pop.style.maxHeight = (sr.height - 6 - topY) + 'px';
+        pw.style.left = left + 'px'; pw.style.top = topY + 'px'; pw.style.right = ''; pw.style.bottom = '';
+      }
+    }
+  }
+  const mw = $('#menuwrap');
+  if (mw) {
+    const btn = S.menu === 'page' ? $('#pagebtn') : $('#morebtn');
+    if (btn) {
+      const r = btn.getBoundingClientRect();
+      const w = Math.min(300, sr.width - 16);
+      mw.firstElementChild.style.width = w + 'px';
+      let left = S.menu === 'page' ? r.left - sr.left : r.right - sr.left - w;
+      left = Math.max(0, Math.min(left, sr.width - w));
+      mw.style.left = left + 'px'; mw.style.top = (r.bottom - sr.top + 6) + 'px';
+    }
+  }
+  const ta = $('#prompt'); if (ta) autosize(ta);
+}
+function autosize(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(120, Math.max(44, ta.scrollHeight)) + 'px'; }
+
+/* ---------- actions ---------- */
+let toastTimer = 0, runTimer = 0;
+function toast(text, act) { S.toast = { text, act }; clearTimeout(toastTimer); toastTimer = setTimeout(() => { S.toast = null; renderLayer(); }, 4200); }
+function snapshot(label) { S.hist.push({ label, doc: clone(S.doc), sel: S.sel }); if (S.hist.length > 30) S.hist.shift(); }
+function select(id) {
+  if (S.mode !== 'edit' || S.sel === id) return;
+  S.sel = id;
+  if (S.pop && S.pop.id !== id) { clearTimeout(runTimer); S.pop = null; }
+  document.querySelectorAll('.comp').forEach(el => el.classList.toggle('sel', el.dataset.comp === id));
+  document.querySelectorAll('.layer').forEach(el => el.setAttribute('aria-current', String(el.dataset.id === id)));
+  renderLayer();
+}
+function openPop(id, tab) {
+  const c = findComp(id); if (!c) return;
+  S.sel = id; S.menu = null;
+  if (!S.pop || S.pop.id !== id) S.pop = { id, tab: tab || 'ask', phase: 'ask', draft: defaultDraft(c), steps: [], shown: 0 };
+  else if (tab) S.pop.tab = tab;
+  render();
+  const ta = $('#prompt');
+  if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+}
+function closePop() { clearTimeout(runTimer); S.pop = null; render(); }
+function addComp(type, index) {
+  const p = page();
+  if (top().page === 'admin') return;
+  snapshot('Add ' + TYPE[type]);
+  const id = newId();
+  let c;
+  if (type === 'table') c = { id, type, status: 'skeleton', scope: 'upcoming', hideFull: false, cols: COLS.map(x => x[0]), sort: { k: 'date', d: 1 }, link: null };
+  if (type === 'filters') c = { id, type, site: true, status: true, search: false };
+  if (type === 'text') c = { id, type, style: p.comps.length ? 'p' : 'h', text: p.comps.length ? 'Pick a session to take roll call.' : 'Upcoming orientations' };
+  const at = index == null ? (() => { const i = p.comps.findIndex(x => x.id === S.sel); return i >= 0 ? i + 1 : p.comps.length; })() : index;
+  p.comps.splice(at, 0, c);
+  S.sel = id; S.pop = null; S.menu = null;
+  if (type === 'table') toast('Table added. Use the dot to describe it.');
+  render();
+  const el = $(`[data-comp="${id}"]`); if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+function removeComp(id) {
+  const pid = pageOf(id); if (!pid) return;
+  snapshot('Remove ' + TYPE[findComp(id).type]);
+  const p = S.doc.pages[pid];
+  p.comps = p.comps.filter(c => c.id !== id);
+  S.pop = null; S.sel = p.comps[0] ? p.comps[0].id : null;
+  toast(`${TYPE[findCompIn(S.hist[S.hist.length - 1].doc, id).type]} removed`, ['undo', 'Undo']);
+  render();
+}
+function findCompIn(doc, id) { return findComp(id, doc); }
+function ensureRollcall() {
+  if (!S.doc.pages.rollcall) S.doc.pages.rollcall = { name: 'Roll call', comps: [{ id: newId(), type: 'attendance', role: true }] };
+}
+function setLink(v) {
+  const t = homeTable(); if (!t) return;
+  snapshot('Row click → ' + (v === 'none' ? 'nothing' : v === 'admin' ? 'Admin › Orientation' : 'Roll call'));
+  const created = v === 'rollcall' && !S.doc.pages.rollcall;
+  if (v === 'rollcall') ensureRollcall();
+  t.link = v === 'none' ? null : v;
+  if (created) toast('Created Roll call in Orientations', ['open-rc', 'Open']);
+  else if (v === 'admin') toast('Rows now open Admin › Orientation, outside this app');
+  render();
+}
+function navigate(pageId, rec) {
+  const cur = top(); S.toast = null;
+  cur.scroll = $('#panel').scrollTop;
+  if (pageId === 'upcoming') { S.nav = [S.nav[0]]; }
+  else S.nav.push({ page: pageId, rec: rec || (visibleRows()[0] || UPCOMING[0]).id, scroll: 0 });
+  S.pop = null; S.menu = null;
+  const p = S.doc.pages[pageId];
+  S.sel = p && p.comps[0] ? (p.comps.find(c => c.type === 'attendance') || p.comps[0]).id : null;
+  render();
+  $('#panel').scrollTop = top().scroll || 0;
+}
+function back() {
+  if (S.nav.length < 2) return;
+  const leaving = S.nav.pop();
+  const t = top();
+  t.focus = leaving.rec;
+  S.pop = null; S.menu = null;
+  const hp = page(); const tb = hp.comps.find(c => c.type === 'table');
+  S.sel = S.mode === 'edit' && tb ? tb.id : S.sel;
+  render();
+  $('#panel').scrollTop = t.scroll || 0;
+  const row = $(`tr[data-rec="${leaving.rec}"]`);
+  if (row) { row.focus({ preventScroll: true }); }
+  setTimeout(() => { t.focus = null; }, 1700);
+  return leaving;
+}
+
+/* ---------- deterministic Builder ---------- */
+function plan(c, text) {
+  const t = text.toLowerCase();
+  const out = [];
+  const pg = S.doc.pages[pageOf(c.id)];
+  if (c.type === 'table' && c.status === 'skeleton') {
+    if (!/orientation|session|show|list|upcoming|table/.test(t)) return null;
+    const past = /past|completed|history|previous/.test(t);
+    const mention = { site: /site|location/.test(t), seats: /seat|capacity|booked/.test(t), coord: /coordinator|host|owner/.test(t), status: /status|full|open/.test(t) };
+    const any = Object.values(mention).some(Boolean);
+    const cols = ['date', 'title'].concat(['site', 'seats', 'coord', 'status'].filter(k => !any || mention[k]));
+    out.push({ label: `Read Orientations · sample, ${ORI.length} records` });
+    out.push({ label: past ? `Include past sessions · ${ORI.length} rows` : `Keep upcoming only · ${UPCOMING.length} rows`, fn: d => { findComp(c.id, d).scope = past ? 'all' : 'upcoming'; } });
+    out.push({ label: `Columns: ${cols.map(k => COLNAME[k]).join(', ')}`, fn: d => { findComp(c.id, d).cols = cols; } });
+    out.push({ label: /latest|newest|desc/.test(t) ? 'Sort latest first' : 'Sort soonest first', fn: d => { const x = findComp(c.id, d); x.sort = { k: 'date', d: /latest|newest|desc/.test(t) ? -1 : 1 }; x.status = 'ready'; } });
+    if (/filter|search/.test(t) && !pg.comps.some(x => x.type === 'filters')) {
+      const fs = { site: /site/.test(t), status: /status/.test(t), search: /search/.test(t) };
+      if (!fs.site && !fs.status && !fs.search) { fs.site = fs.status = true; }
+      out.push({ label: `Add Filters above the table: ${[fs.site && 'Site', fs.status && 'Status', fs.search && 'Search'].filter(Boolean).join(', ')}`,
+        fn: d => { const p = Object.values(d.pages).find(pp => pp.comps.some(x => x.id === c.id)); const i = p.comps.findIndex(x => x.id === c.id); p.comps.splice(i, 0, Object.assign({ id: 'c' + (++d.seq), type: 'filters' }, fs)); } });
+    }
+    return { steps: out, label: 'Builder: bind table' };
+  }
+  if (c.type === 'table') {
+    if (/roll ?call|attendance|attend/.test(t)) {
+      const exists = !!S.doc.pages.rollcall;
+      if (!exists) out.push({ label: 'Create page <b>Roll call</b> in Orientations · attendance list + Confirm', fn: d => { if (!d.pages.rollcall) d.pages.rollcall = { name: 'Roll call', comps: [{ id: 'c' + (++d.seq), type: 'attendance', role: true }] }; } });
+      out.push({ label: 'Row click opens Roll call · passes the orientation', fn: d => { findComp(c.id, d).link = 'rollcall'; } });
+    } else if (/admin/.test(t)) {
+      out.push({ label: 'Find page <b>Admin › Orientation</b> <span class="ext">(outside this app)</span>' });
+      out.push({ label: 'Row click opens it by record ID · read-only', fn: d => { findComp(c.id, d).link = 'admin'; } });
+    } else if (/(remove|clear|no|stop).*(link|click)|nothing on click/.test(t)) {
+      out.push({ label: 'Row click opens nothing', fn: d => { findComp(c.id, d).link = null; } });
+    }
+    if (/hide full|only open|open (sessions|seats)|has seats|available/.test(t)) out.push({ label: 'Hide full sessions', fn: d => { findComp(c.id, d).hideFull = true; } });
+    if (/show full|full sessions again|include full/.test(t)) out.push({ label: 'Show full sessions', fn: d => { findComp(c.id, d).hideFull = false; } });
+    if (/past|history|previous|completed/.test(t)) out.push({ label: `Include past sessions · ${ORI.length} rows`, fn: d => { findComp(c.id, d).scope = 'all'; } });
+    else if (/only upcoming|upcoming only/.test(t)) out.push({ label: `Only upcoming · ${UPCOMING.length} rows`, fn: d => { findComp(c.id, d).scope = 'upcoming'; } });
+    if (/most booked|by seats|sort.*seat/.test(t)) out.push({ label: 'Sort by seats booked', fn: d => { findComp(c.id, d).sort = { k: 'seats', d: 1 }; } });
+    if (/latest first|newest first/.test(t)) out.push({ label: 'Sort latest first', fn: d => { findComp(c.id, d).sort = { k: 'date', d: -1 }; } });
+    const hideCol = t.match(/(hide|remove|drop) (the )?(site|seats|coordinator|status) column/);
+    if (hideCol) { const k = { site: 'site', seats: 'seats', coordinator: 'coord', status: 'status' }[hideCol[3]]; out.push({ label: `Hide the ${COLNAME[k]} column`, fn: d => { const x = findComp(c.id, d); x.cols = x.cols.filter(z => z !== k); } }); }
+    if (/filter/.test(t) && !pg.comps.some(x => x.type === 'filters')) out.push({ label: 'Add Filters above the table: Site, Status', fn: d => { const p = Object.values(d.pages).find(pp => pp.comps.some(x => x.id === c.id)); const i = p.comps.findIndex(x => x.id === c.id); p.comps.splice(i, 0, { id: 'c' + (++d.seq), type: 'filters', site: true, status: true, search: false }); } });
+    return out.length ? { steps: out, label: 'Builder: table edit' } : null;
+  }
+  if (c.type === 'filters') {
+    const want = { site: /site/.test(t), status: /status/.test(t), search: /search/.test(t) };
+    if (/only.*site/.test(t)) { out.push({ label: 'Keep only the Site picker', fn: d => Object.assign(findComp(c.id, d), { site: true, status: false, search: false }) }); }
+    else if (/remove|hide|drop|without/.test(t)) { Object.keys(want).forEach(k => want[k] && out.push({ label: `Remove ${k === 'search' ? 'the search box' : k + ' filter'}`, fn: d => { findComp(c.id, d)[k] = false; } })); }
+    else Object.keys(want).forEach(k => want[k] && out.push({ label: `${k === 'search' ? 'Search box' : k[0].toUpperCase() + k.slice(1) + ' filter'} on`, fn: d => { findComp(c.id, d)[k] = true; } }));
+    return out.length ? { steps: out, label: 'Builder: filters edit' } : null;
+  }
+  if (c.type === 'text') {
+    const q = text.match(/[“"']([^”"']+)[”"']/);
+    if (/body/.test(t)) out.push({ label: 'Style: body text', fn: d => { findComp(c.id, d).style = 'p'; } });
+    if (/heading|title/.test(t) && !q) out.push({ label: 'Style: heading', fn: d => { findComp(c.id, d).style = 'h'; } });
+    if (q) out.push({ label: `Text: “${esc(q[1])}”`, fn: d => { const x = findComp(c.id, d); x.text = q[1]; x.style = 'h'; } });
+    return out.length ? { steps: out, label: 'Builder: text edit' } : null;
+  }
+  if (c.type === 'attendance') {
+    if (/hide.*role|no role|remove.*role/.test(t)) out.push({ label: 'Hide the Role column', fn: d => { findComp(c.id, d).role = false; } });
+    else if (/role/.test(t)) out.push({ label: 'Show the Role column', fn: d => { findComp(c.id, d).role = true; } });
+    return out.length ? { steps: out, label: 'Builder: attendance edit' } : null;
+  }
+  return null;
+}
+function runBuilder() {
+  const p = S.pop; const c = findComp(p.id); if (!c) return;
+  const text = p.draft.trim(); if (!text) return;
+  const pl = plan(c, text);
+  if (!pl) {
+    p.phase = 'note';
+    p.note = `This prototype's Builder only knows a handful of ${TYPE[c.type].toLowerCase()} edits, so it won't guess. Try a suggestion below, or use <button class="linkbtn" data-a="tab" data-v="cfg">Configure</button>.`;
+    render(); return;
+  }
+  p.phase = 'run'; p.steps = pl.steps; p.shown = 0; p.lastPrompt = text; p.draft = '';
+  render();
+  const fast = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const tick = () => {
+    if (!S.pop || S.pop !== p) return;
+    if (p.shown < p.steps.length - 1) { p.shown++; renderLayer(); runTimer = setTimeout(tick, fast ? 60 : 380); return; }
+    snapshot(pl.label);
+    const d = S.doc;
+    p.steps.forEach(s => s.fn && s.fn(d));
+    p.phase = 'done';
+    p.action = null;
+    const tc = findComp(c.id);
+    if (tc && tc.type === 'table' && tc.link === 'rollcall') p.action = ['open-rc', 'Open Roll call'];
+    else if (tc && tc.type === 'table' && tc.link === 'admin' && /admin/i.test(text)) p.action = ['open-admin', 'Try a row'];
+    render();
+    const ta = $('#prompt'); if (ta) ta.focus();
+  };
+  runTimer = setTimeout(tick, fast ? 60 : 420);
+}
+function undo() {
+  const h = S.hist.pop(); if (!h) return;
+  S.doc = h.doc; S.sel = h.sel; S.menu = null;
+  if (S.pop) { S.pop.phase = 'ask'; S.pop.steps = []; S.pop.draft = S.pop.lastPrompt || S.pop.draft; if (!findComp(S.pop.id)) S.pop = null; }
+  if (!S.doc.pages[top().page] && top().page !== 'admin') S.nav = [S.nav[0]];
+  toast('Undid: ' + esc(h.label.replace(/^Builder: /, '')));
+  render();
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click', e => {
+  const a = e.target.closest('[data-a]');
+  const act = a && studio.contains(a) ? a.dataset.a : null;
+  if (S.menu && !e.target.closest('#menuwrap') && act !== 'menu') { S.menu = null; renderLayer(); $('#bar').innerHTML = renderBar(); if (!act) return; }
+  if (!act) {
+    const comp = e.target.closest('.comp');
+    if (comp && S.mode === 'edit') select(comp.dataset.comp);
+    else if (!e.target.closest('#popwrap') && e.target.closest('#panel') && S.mode === 'edit' && !S.pop) { /* click on blank canvas keeps selection */ }
+    return;
+  }
+  const comp = a.closest('.comp');
+  if (comp && S.mode === 'edit' && !['pop', 'row'].includes(act)) select(comp.dataset.comp);
+  const d = a.dataset;
+  switch (act) {
+    case 'mode': S.mode = d.v; S.menu = null; if (d.v === 'preview') { clearTimeout(runTimer); S.pop = null; } else if (top().page !== 'admin' && !S.sel) { const p = page(); S.sel = p.comps[0] && p.comps[0].id; } render(); break;
+    case 'menu': S.menu = S.menu === d.m || (S.menu === 'fresh' && d.m === 'more') ? null : d.m; S.pop = S.menu ? null : S.pop; render(); if (e.detail === 0) { const f = $('#menuwrap .mi, #menuwrap button'); if (f) f.focus(); } break;
+    case 'menu-close': S.menu = null; render(); break;
+    case 'fresh': S.menu = 'fresh'; render(); { const b = $('#menuwrap .btn.pri'); if (b) b.focus(); } break;
+    case 'fresh-ok':
+      snapshot('Start fresh');
+      S.doc = { seq: S.doc.seq, pages: { upcoming: { name: 'Upcoming', comps: [] } } };
+      S.nav = [{ page: 'upcoming', site: 'all', status: 'all', q: '', scroll: 0, focus: null }];
+      S.sel = null; S.pop = null; S.menu = null; S.mode = 'edit';
+      toast('Upcoming is empty. Drag a Table onto the page.', ['undo', 'Undo']); render(); break;
+    case 'restore':
+      snapshot('Restore sample');
+      S.doc = sampleDoc(); S.nav = [{ page: 'upcoming', site: 'all', status: 'all', q: '', scroll: 0, focus: null }];
+      S.sel = 'c3'; S.pop = null; S.menu = null; toast('Sample app restored'); render(); break;
+    case 'undo': undo(); break;
+    case 'add': addComp(d.t); break;
+    case 'select': select(d.id); { const el = $(`[data-comp="${d.id}"]`); if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } break;
+    case 'pop': e.stopPropagation(); if (S.pop && S.pop.id === d.id && !d.tab) closePop(); else openPop(d.id, d.tab); break;
+    case 'pop-close': closePop(); break;
+    case 'tab': S.pop.tab = d.v; if (d.v === 'ask' && S.pop.phase === 'note') S.pop.phase = 'ask'; render(); if (d.v === 'ask') { const ta = $('#prompt'); if (ta) ta.focus(); } break;
+    case 'sugg': S.pop.draft = d.v; S.pop.phase = S.pop.phase === 'note' ? 'ask' : S.pop.phase; runBuilder(); break;
+    case 'send': runBuilder(); break;
+    case 'bind': { const c = findComp(S.pop.id); S.pop.tab = 'ask'; S.pop.draft = defaultDraft(c); runBuilder(); } break;
+    case 'remove': removeComp(d.id); break;
+    case 'cfg-scope': case 'cfg-col': case 'cfg-sort': case 'cfg-full': case 'cfg-filters': case 'cfg-ff': case 'cfg-style': case 'cfg-role': case 'cfg-rcbtn': {
+      const c = findComp(S.pop.id);
+      snapshot('Configure ' + TYPE[c.type]);
+      if (act === 'cfg-scope') { c.scope = d.v; if (d.v === 'upcoming' && S.nav[0].status === 'Done') S.nav[0].status = 'all'; }
+      if (act === 'cfg-col') { if (c.cols.includes(d.v)) { if (c.cols.length > 1) c.cols = c.cols.filter(x => x !== d.v); } else c.cols = COLS.map(x => x[0]).filter(k => k === d.v || c.cols.includes(k)); }
+      if (act === 'cfg-sort') { const [k, dir] = d.v.split(':'); c.sort = { k, d: +dir }; }
+      if (act === 'cfg-full') c.hideFull = !c.hideFull;
+      if (act === 'cfg-filters') { const p = S.doc.pages[pageOf(c.id)]; const f = p.comps.find(x => x.type === 'filters'); if (f) p.comps = p.comps.filter(x => x !== f); else p.comps.splice(p.comps.indexOf(c), 0, { id: newId(), type: 'filters', site: true, status: true, search: true }); S.nav[0].site = 'all'; S.nav[0].status = 'all'; S.nav[0].q = ''; }
+      if (act === 'cfg-ff') { c[d.v] = !c[d.v]; if (!c.site) S.nav[0].site = 'all'; if (!c.status) S.nav[0].status = 'all'; if (!c.search) S.nav[0].q = ''; }
+      if (act === 'cfg-style') c.style = d.v;
+      if (act === 'cfg-role') c.role = !c.role;
+      if (act === 'cfg-rcbtn') c.rcBtn = !c.rcBtn;
+      render(); break;
+    }
+    case 'cfg-link': setLink(d.v); break;
+    case 'f-status': S.nav[0].status = d.v; render(); break;
+    case 'sort': { const c = findComp(d.id); c.sort = d.k === 'seats' ? { k: 'seats', d: 1 } : { k: 'date', d: c.sort.k === 'date' ? -c.sort.d : 1 }; render(); } break;
+    case 'clear': Object.assign(S.nav[0], { site: 'all', status: 'all', q: '' }); render(); break;
+    case 'row': { const t = homeTable(); if (t && t.link) navigate(t.link, d.rec); } break;
+    case 'back': back(); break;
+    case 'goto': S.menu = null; if (d.v === 'upcoming') { if (top().page !== 'upcoming') navigate('upcoming'); else render(); } else navigate(d.v); break;
+    case 'open-rc': S.toast = null; navigate('rollcall', (visibleRows().find(o => !o.past) || UPCOMING[0]).id); break;
+    case 'open-admin': S.pop = null; render(); { const r = $('tr.link'); if (r) { r.focus(); r.classList.add('flash'); } } break;
+    case 'fix-link': { const t = homeTable(); if (t) { snapshot('Reconnect Roll call'); t.rcBtn = true; toast('Roll call buttons are back on every row'); } S.menu = null; render(); } break;
+    case 'break-link': { const t = homeTable(); if (t) { snapshot('Break Roll call link'); t.rcBtn = false; if (t.link === 'rollcall') t.link = 'admin'; } S.menu = null; toast('Roll call is now unreachable. Reconnect it from Try or the page menu.', ['undo', 'Undo']); render(); } break;
+    case 'rc-row': navigate('rollcall', d.rec); break;
+    case 'guide-ask': { const tb = homeTable(); const id = tb ? tb.id : (page('upcoming').comps[0] || {}).id; if (id) openPop(id, 'ask'); } break;
+    case 'guide-preview': S.mode = 'preview'; clearTimeout(runTimer); S.pop = null; S.menu = null; render(); break;
+    case 'fix-delete': snapshot('Delete Roll call'); delete S.doc.pages.rollcall; if (top().page === 'rollcall') S.nav = [S.nav[0]]; S.menu = null; toast('Roll call deleted', ['undo', 'Undo']); render(); break;
+    case 'pick-all': { const st = attendanceState(); const all = st.n === st.elig; top().picked = st.list.map(p => !all && p.st === 'scheduled'); top().simResult = 0; render(); } break;
+    case 'confirm': top().confirming = true; render(); { const b = $('.confirmbar .btn.pri'); if (b) b.focus(); } break;
+    case 'confirm-cancel': top().confirming = false; render(); break;
+    case 'confirm-ok': {
+      // Mirrors the live flow: success shows the count, clears selection, reruns the page. Local to this view only.
+      const st = attendanceState(); const t = top();
+      t.simDone = (t.simDone || st.list.map(() => false)).map((v, i) => v || st.picked[i]);
+      t.simResult = st.n; t.picked = null; t.confirming = false;
+      render(); { const b = $('.att-f .btn'); if (b) b.focus(); }
+    } break;
+  }
+});
+document.addEventListener('change', e => {
+  const a = e.target.dataset.a;
+  if (a === 'f-site') { S.nav[0].site = e.target.value; render(); }
+  if (a === 'pick') { const st = attendanceState(); const i = +e.target.dataset.i; if (st.list[i].st === 'scheduled') st.picked[i] = e.target.checked; top().simResult = 0; render(); const el = $(`[data-a="pick"][data-i="${i}"]`); if (el) el.focus(); }
+});
+document.addEventListener('input', e => {
+  const el = e.target;
+  if (el.dataset.a === 'f-q') { S.nav[0].q = el.value; render(); }
+  if (el.id === 'prompt' && S.pop) { S.pop.draft = el.value; autosize(el); const b = $('.send'); if (b) b.disabled = !el.value.trim(); placeAll(); }
+  if (el.dataset.text) { const c = findComp(el.dataset.text); if (c) c.text = el.textContent; }
+});
+document.addEventListener('keydown', e => {
+  const el = e.target;
+  if (el.id === 'prompt' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); runBuilder(); return; }
+  if (el.dataset && el.dataset.text && e.key === 'Enter') { e.preventDefault(); el.blur(); return; }
+  if (el.dataset && el.dataset.a === 'row' && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); el.click(); return; }
+  if (e.key === 'Escape') {
+    if (S.menu) { S.menu = null; render(); return; }
+    if (S.pop) { const id = S.pop.id; closePop(); const b = $(`[data-anchor="${id}"]`); if (b) b.focus(); return; }
+    if (top().confirming) { top().confirming = false; render(); return; }
+    if (S.nav.length > 1 && !/INPUT|TEXTAREA/.test(el.tagName)) { back(); return; }
+  }
+  const typing = /INPUT|TEXTAREA|SELECT/.test(el.tagName) || el.isContentEditable;
+  if (!typing && e.key === '/' && S.mode === 'edit' && S.sel && findComp(S.sel)) { e.preventDefault(); openPop(S.sel, 'ask'); }
+  if (S.menu && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    const items = [...document.querySelectorAll('#menuwrap .mi:not([disabled]), #menuwrap .btn')];
+    const i = items.indexOf(document.activeElement);
+    const n = items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
+    if (n) { e.preventDefault(); n.focus(); }
+  }
+});
+
+/* drag & drop from palette */
+document.addEventListener('dragstart', e => {
+  const t = e.target.closest && e.target.closest('[data-drag]'); if (!t) return;
+  S.drag = t.dataset.drag; e.dataTransfer.setData('text/plain', S.drag); e.dataTransfer.effectAllowed = 'copy';
+});
+document.addEventListener('dragend', () => { S.drag = null; hideDrop(); });
+function dropIndex(y) {
+  const comps = [...document.querySelectorAll('#pagebox > .comp')];
+  for (let i = 0; i < comps.length; i++) { const r = comps[i].getBoundingClientRect(); if (y < r.top + r.height / 2) return { i, y: r.top - 10 }; }
+  const last = comps[comps.length - 1];
+  return { i: comps.length, y: last ? last.getBoundingClientRect().bottom + 9 : null };
+}
+function hideDrop() { const l = $('#dropline'); if (l) l.style.display = 'none'; const em = $('#emptydrop'); if (em) em.classList.remove('over'); }
+const panelEl = $('#panel');
+panelEl.addEventListener('dragover', e => {
+  if (!S.drag || top().page === 'admin' || S.mode !== 'edit') return;
+  e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+  const em = $('#emptydrop'); if (em) { em.classList.add('over'); return; }
+  const { y } = dropIndex(e.clientY); const l = $('#dropline'); const pb = $('#pagebox');
+  if (l && y != null) { l.style.display = 'block'; l.style.top = (y - pb.getBoundingClientRect().top) + 'px'; }
+});
+panelEl.addEventListener('dragleave', e => { if (!panelEl.contains(e.relatedTarget)) hideDrop(); });
+panelEl.addEventListener('drop', e => {
+  if (!S.drag) return; e.preventDefault();
+  const t = S.drag; S.drag = null; const { i } = dropIndex(e.clientY); hideDrop(); addComp(t, i);
+});
+panelEl.addEventListener('scroll', () => { if (S.pop) placeAll(); }, { passive: true });
+new ResizeObserver(() => placeAll()).observe(studio);
+
+/* QA deep links: #ask-fresh, #rollcall, #confirm, #broken; add &dark or &light */
+(function qa() {
+  const h = location.hash.slice(1).split('&');
+  if (h.includes('dark')) document.documentElement.dataset.theme = 'dark';
+  if (h.includes('light')) document.documentElement.dataset.theme = 'light';
+  if (h.includes('ask-fresh')) {
+    S.doc = { seq: 20, pages: { upcoming: { name: 'Upcoming', comps: [] } } }; S.sel = null;
+    render(); addComp('table'); S.toast = null; openPop(S.sel, 'ask'); return;
+  }
+  if (h.includes('broken')) { homeTable().rcBtn = false; }
+  if (h.includes('rollcall') || h.includes('confirm')) {
+    navigate('rollcall', UPCOMING[0].id);
+    if (h.includes('confirm')) { const st = attendanceState(); let k = 0; top().picked = st.list.map(p => p.st === 'scheduled' && k++ < 3); top().confirming = true; }
+  }
+  render();
+})();
+})();
+</script>
+</body>
+</html>

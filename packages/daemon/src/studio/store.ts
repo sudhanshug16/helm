@@ -1,0 +1,363 @@
+import {
+  type AppDoc,
+  AppDocSchema,
+  type AppId,
+  AppIdSchema,
+  type StudioConnectionMetadata,
+  StudioConnectionIdSchema,
+  StudioConnectionMetadataSchema,
+  type StudioHistoryEntry,
+  StudioHistoryEntrySchema,
+  Timestamp,
+} from "@helm/protocol";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import { errorMessage, type Logger } from "../util/log";
+
+/**
+ * Pod-local store for Helm Studio Apps (`<dataDir>/studio`).
+ *
+ * Deliberately outside the Git-backed macro workspace (`<dataDir>/workspace`),
+ * its `-X ours` Hub pull and `publishToShared`, and outside the mesh op log.
+ * It holds App documents, their draft revision snapshots, the local published
+ * copy, history entries and cached connection metadata. It never holds rows,
+ * action results or credentials.
+ *
+ * Layout:
+ *   apps/<appId>/record.json          head: draft, published copy, history (commit point)
+ *   apps/<appId>/revisions/<n>.json   draft snapshot per revision (History / Undo)
+ *   metadata/<connection>.json        last explicit field discovery for a connection
+ *
+ * Every write goes to a temp file, is fsynced and renamed over the target, so a
+ * crash leaves either the old or the new file. A revision snapshot is written
+ * before the head that points at it; snapshots newer than the head are ignored.
+ * All methods are synchronous: each mutation is a critical section on helmd's
+ * single JS thread, so callers re-check revisions after any `await` and then
+ * commit through the guarded methods here.
+ */
+
+export const STUDIO_STORE_VERSION = 1 as const;
+/** History entries kept per App (newest first). */
+export const STUDIO_MAX_HISTORY = 500;
+/** Draft snapshots kept per App; the published revision's snapshot is always kept. */
+export const STUDIO_MAX_SNAPSHOTS = 500;
+
+const AppRecordSchema = z.object({
+  version: z.literal(STUDIO_STORE_VERSION),
+  id: AppIdSchema,
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+  draft: AppDocSchema,
+  published: AppDocSchema.nullable(),
+  publishedAt: Timestamp.nullable(),
+  /** Newest first. */
+  history: z.array(StudioHistoryEntrySchema),
+});
+export type StudioAppRecord = z.infer<typeof AppRecordSchema>;
+
+const MetadataCacheSchema = z.object({
+  version: z.literal(STUDIO_STORE_VERSION),
+  metadata: StudioConnectionMetadataSchema,
+  resourceNames: z.array(z.string()).default([]),
+});
+export type StudioMetadataCacheEntry = { metadata: StudioConnectionMetadata; resourceNames: string[] };
+
+/** A guarded write lost a race: the draft (or published copy) moved on. */
+export class StudioStaleError extends Error {
+  override readonly name = "StudioStaleError";
+  constructor(readonly currentRevision: number, message: string) {
+    super(message);
+  }
+}
+
+export class StudioNotFoundError extends Error {
+  override readonly name = "StudioNotFoundError";
+}
+
+export interface StudioStoreOptions {
+  /** helmd data dir; the store lives in `<dataDir>/studio`. */
+  dataDir: string;
+  clock: () => Date;
+  logger?: Logger;
+}
+
+/** Atomically replace `file` with JSON (0600, fsynced, temp + rename). */
+export function writeJsonAtomic(file: string, value: unknown): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+      writeSync(fd, JSON.stringify(value));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+const clone = <T>(value: T): T => structuredClone(value);
+
+export class StudioStore {
+  readonly root: string;
+  private readonly appsDir: string;
+  private readonly metadataDir: string;
+  private records?: Map<AppId, StudioAppRecord>;
+  private readonly metadataCache = new Map<string, StudioMetadataCacheEntry | null>();
+
+  constructor(private readonly opts: StudioStoreOptions) {
+    this.root = join(opts.dataDir, "studio");
+    this.appsDir = join(this.root, "apps");
+    this.metadataDir = join(this.root, "metadata");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Apps
+  // ---------------------------------------------------------------------------
+
+  /** All Apps, most recently updated first (copies). */
+  list(): StudioAppRecord[] {
+    return [...this.load().values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).map(clone);
+  }
+
+  get(appId: string): StudioAppRecord | undefined {
+    const parsed = AppIdSchema.safeParse(appId);
+    if (!parsed.success) return undefined;
+    const record = this.load().get(parsed.data);
+    return record ? clone(record) : undefined;
+  }
+
+  require(appId: string): StudioAppRecord {
+    const record = this.get(appId);
+    if (!record) throw new StudioNotFoundError(`App not found: ${appId}`);
+    return record;
+  }
+
+  /** Store a new App whose draft is at revision 0. */
+  create(doc: AppDoc): StudioAppRecord {
+    const draft = AppDocSchema.parse(doc);
+    if (draft.revision !== 0) throw new Error("A new App starts at revision 0.");
+    const records = this.load();
+    if (records.has(draft.id) || existsSync(this.appDir(draft.id))) throw new Error(`App ${draft.id} already exists.`);
+    const at = this.now();
+    const record: StudioAppRecord = {
+      version: STUDIO_STORE_VERSION,
+      id: draft.id,
+      createdAt: at,
+      updatedAt: at,
+      draft,
+      published: null,
+      publishedAt: null,
+      history: [{ revision: 0, kind: "create", at, summary: `Created "${draft.name}"` }],
+    };
+    this.writeSnapshot(draft);
+    this.writeRecord(record);
+    return clone(record);
+  }
+
+  /**
+   * Commit `next` as the new draft, guarded by the revision it was made against.
+   * `next.revision` must be `baseRevision + 1`.
+   */
+  commitDraft(
+    appId: AppId,
+    baseRevision: number,
+    next: AppDoc,
+    entry: { kind: "save" | "restore"; summary?: string; restoredFrom?: number },
+  ): StudioAppRecord {
+    const current = this.requireLive(appId);
+    if (current.draft.revision !== baseRevision) {
+      throw new StudioStaleError(current.draft.revision, `Draft is at revision ${current.draft.revision}; this change was made against ${baseRevision}.`);
+    }
+    const draft = AppDocSchema.parse(next);
+    if (draft.id !== appId) throw new Error("An App's id never changes.");
+    if (draft.revision !== baseRevision + 1) throw new Error(`Next draft must be revision ${baseRevision + 1}.`);
+    const at = this.now();
+    const historyEntry: StudioHistoryEntry = {
+      revision: draft.revision,
+      kind: entry.kind,
+      at,
+      ...(entry.restoredFrom !== undefined ? { restoredFrom: entry.restoredFrom } : {}),
+      ...(entry.summary ? { summary: entry.summary.slice(0, 500) } : {}),
+    };
+    const record: StudioAppRecord = {
+      ...current,
+      updatedAt: at,
+      draft,
+      history: [historyEntry, ...current.history].slice(0, STUDIO_MAX_HISTORY),
+    };
+    this.writeSnapshot(draft);
+    this.writeRecord(record);
+    this.pruneSnapshots(record);
+    return clone(record);
+  }
+
+  /** Promote draft `revision` to the published copy, guarded by the current draft revision. */
+  publish(appId: AppId, revision: number): StudioAppRecord {
+    const current = this.requireLive(appId);
+    if (current.draft.revision !== revision) {
+      throw new StudioStaleError(current.draft.revision, `Draft is at revision ${current.draft.revision}; revision ${revision} cannot be published.`);
+    }
+    const at = this.now();
+    const record: StudioAppRecord = {
+      ...current,
+      updatedAt: at,
+      published: clone(current.draft),
+      publishedAt: at,
+      history: [{ revision, kind: "publish" as const, at, summary: `Published revision ${revision}` }, ...current.history].slice(0, STUDIO_MAX_HISTORY),
+    };
+    this.writeRecord(record);
+    return clone(record);
+  }
+
+  /** Stored content of a draft revision (never newer than the current draft). */
+  revision(appId: AppId, revision: number): AppDoc | undefined {
+    const record = this.load().get(appId);
+    if (!record || !Number.isSafeInteger(revision) || revision < 0 || revision > record.draft.revision) return undefined;
+    if (revision === record.draft.revision) return clone(record.draft);
+    const file = this.snapshotFile(appId, revision);
+    if (!existsSync(file)) return undefined;
+    try {
+      const doc = AppDocSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+      return doc.id === appId && doc.revision === revision ? doc : undefined;
+    } catch (e) {
+      this.opts.logger?.warn("studio: unreadable revision snapshot", { area: "studio", appId, revision, error: errorMessage(e) });
+      return undefined;
+    }
+  }
+
+  /** Remove an App with its snapshots, published copy and history. */
+  delete(appId: string): boolean {
+    const parsed = AppIdSchema.safeParse(appId);
+    if (!parsed.success) return false;
+    const records = this.load();
+    const existed = records.delete(parsed.data);
+    const dir = this.appDir(parsed.data);
+    if (existsSync(dir)) {
+      // Rename first so a half-finished delete never looks like a live App.
+      const trash = join(this.appsDir, `.deleted-${parsed.data}-${crypto.randomUUID()}`);
+      renameSync(dir, trash);
+      rmSync(trash, { recursive: true, force: true });
+      return true;
+    }
+    return existed;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Connection metadata cache
+  // ---------------------------------------------------------------------------
+
+  getMetadata(connection: string): StudioMetadataCacheEntry | undefined {
+    if (!StudioConnectionIdSchema.safeParse(connection).success) return undefined;
+    if (!this.metadataCache.has(connection)) {
+      const file = join(this.metadataDir, `${connection}.json`);
+      let entry: StudioMetadataCacheEntry | null = null;
+      if (existsSync(file)) {
+        try {
+          const parsed = MetadataCacheSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+          if (parsed.metadata.connection === connection) entry = { metadata: parsed.metadata, resourceNames: parsed.resourceNames };
+        } catch (e) {
+          this.opts.logger?.warn("studio: ignoring unreadable metadata cache", { area: "studio", connection, error: errorMessage(e) });
+        }
+      }
+      this.metadataCache.set(connection, entry);
+    }
+    const entry = this.metadataCache.get(connection);
+    return entry ? clone(entry) : undefined;
+  }
+
+  putMetadata(entry: StudioMetadataCacheEntry): void {
+    const metadata = StudioConnectionMetadataSchema.parse(entry.metadata);
+    StudioConnectionIdSchema.parse(metadata.connection);
+    const value = { metadata, resourceNames: [...new Set(entry.resourceNames)].sort() };
+    writeJsonAtomic(join(this.metadataDir, `${metadata.connection}.json`), { version: STUDIO_STORE_VERSION, ...value });
+    this.metadataCache.set(metadata.connection, clone(value));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  private now(): string {
+    return this.opts.clock().toISOString();
+  }
+
+  private appDir(appId: AppId): string {
+    return join(this.appsDir, appId);
+  }
+
+  private snapshotFile(appId: AppId, revision: number): string {
+    return join(this.appDir(appId), "revisions", `${revision}.json`);
+  }
+
+  private requireLive(appId: AppId): StudioAppRecord {
+    const record = this.load().get(appId);
+    if (!record) throw new StudioNotFoundError(`App not found: ${appId}`);
+    return clone(record);
+  }
+
+  private writeSnapshot(doc: AppDoc): void {
+    writeJsonAtomic(this.snapshotFile(doc.id, doc.revision), doc);
+  }
+
+  private writeRecord(record: StudioAppRecord): void {
+    const parsed = AppRecordSchema.parse(record);
+    writeJsonAtomic(join(this.appDir(parsed.id), "record.json"), parsed);
+    this.load().set(parsed.id, parsed);
+  }
+
+  private pruneSnapshots(record: StudioAppRecord): void {
+    const dir = join(this.appDir(record.id), "revisions");
+    let revisions: number[];
+    try {
+      revisions = readdirSync(dir)
+        .map((name) => /^(\d+)\.json$/.exec(name)?.[1])
+        .filter((n): n is string => n !== undefined)
+        .map(Number)
+        .sort((a, b) => a - b);
+    } catch {
+      return;
+    }
+    const excess = revisions.length - STUDIO_MAX_SNAPSHOTS;
+    if (excess <= 0) return;
+    const keep = new Set([record.draft.revision, ...(record.published ? [record.published.revision] : [])]);
+    let removed = 0;
+    for (const revision of revisions) {
+      if (removed >= excess) break;
+      if (keep.has(revision)) continue;
+      rmSync(join(dir, `${revision}.json`), { force: true });
+      removed++;
+    }
+  }
+
+  private load(): Map<AppId, StudioAppRecord> {
+    if (this.records) return this.records;
+    const records = new Map<AppId, StudioAppRecord>();
+    this.records = records;
+    if (!existsSync(this.appsDir)) return records;
+    for (const name of readdirSync(this.appsDir)) {
+      const path = join(this.appsDir, name);
+      if (name.startsWith(".deleted-")) {
+        rmSync(path, { recursive: true, force: true });
+        continue;
+      }
+      const id = AppIdSchema.safeParse(name);
+      if (!id.success) continue;
+      const file = join(path, "record.json");
+      if (!existsSync(file)) continue;
+      try {
+        const record = AppRecordSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+        if (record.id !== id.data || record.draft.id !== id.data) throw new Error("record id does not match its directory");
+        records.set(record.id, record);
+      } catch (e) {
+        // Leave the file for inspection; a corrupt App never breaks the others.
+        this.opts.logger?.warn("studio: skipping unreadable App record", { area: "studio", appId: name, error: errorMessage(e) });
+      }
+    }
+    return records;
+  }
+}

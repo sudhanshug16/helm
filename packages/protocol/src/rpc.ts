@@ -32,6 +32,22 @@ import {
   MacroSummarySchema,
   MacroUiRenderResultSchema,
 } from "./macros";
+import { AppDocSchema, AppIdSchema } from "./apps";
+import {
+  StudioAppSummarySchema,
+  StudioHistoryEntrySchema,
+  StudioLiveActionInputSchema,
+  StudioLiveActionResultSchema,
+  StudioLivePageInputSchema,
+  StudioLivePageResultSchema,
+  StudioMetadataInputSchema,
+  StudioMetadataResultSchema,
+  StudioProposalSchema,
+  StudioPublishResultSchema,
+  StudioSaveInputSchema,
+  StudioSaveResultSchema,
+  StudioSuggestInputSchema,
+} from "./studio";
 import { ActivityListInput, ActivityListResult, ActivityRecordInput } from "./activity";
 import { DiagnosticsResult } from "./diagnostics";
 import { PodDiagnosticsBundle } from "./diag-log";
@@ -672,6 +688,66 @@ export const DaemonSystemMethods = {
     z.object({ id: MacroIdSchema, message: z.string().trim().min(1).optional() }),
     z.object({ manifest: MacroManifestSchema, commitSha: z.string().optional() }),
     "Publish a personal macro to the org's shared macros repo via Helm Hub.",
+  ),
+  "studio.list": method(
+    Empty,
+    z.object({ items: z.array(StudioAppSummarySchema) }),
+    "List this person's Studio Apps with draft and published revisions.",
+  ),
+  "studio.get": method(
+    z.object({ appId: AppIdSchema }),
+    z.object({ summary: StudioAppSummarySchema, draft: AppDocSchema, published: AppDocSchema.nullable() }),
+    "Read an App's current draft and its local published copy (null until first publish).",
+  ),
+  "studio.create": method(
+    z.object({ name: z.string().trim().min(1).max(120), description: z.string().max(500).optional() }),
+    z.object({ summary: StudioAppSummarySchema, draft: AppDocSchema }),
+    "Create a blank App (one empty Home page) as draft revision 0.",
+  ),
+  "studio.save": method(
+    StudioSaveInputSchema,
+    StudioSaveResultSchema,
+    "Apply typed edit ops to an App draft. Rejected when baseRevision is not the current draft revision (returns the current draft to replay onto) or when the result has error issues.",
+  ),
+  "studio.publish": method(
+    z.object({ appId: AppIdSchema, revision: z.number().int().nonnegative() }),
+    StudioPublishResultSchema,
+    "Promote the current draft revision to the local published copy that Live runs. Blocked by incomplete or unsafe configuration; lists disconnected pages.",
+  ),
+  "studio.history": method(
+    z.object({ appId: AppIdSchema, limit: z.number().int().min(1).max(500).default(50) }),
+    z.object({ items: z.array(StudioHistoryEntrySchema) }),
+    "List an App's draft saves, restores and publishes, newest first.",
+  ),
+  "studio.restore": method(
+    z.object({ appId: AppIdSchema, revision: z.number().int().nonnegative(), baseRevision: z.number().int().nonnegative() }),
+    StudioSaveResultSchema,
+    "Undo / History: save the content of an earlier revision as a new draft revision (optimistic baseRevision check).",
+  ),
+  "studio.delete": method(
+    z.object({ appId: AppIdSchema }),
+    z.object({ deleted: z.boolean() }),
+    "Delete an App with its drafts, published copy and history.",
+  ),
+  "studio.metadata": method(
+    StudioMetadataInputSchema,
+    StudioMetadataResultSchema,
+    "Explicit field discovery for one MCP connection: tools/list plus the connection's metadata tool. Returns metadata only, never rows.",
+  ),
+  "studio.live.page": method(
+    StudioLivePageInputSchema,
+    StudioLivePageResultSchema,
+    "Run one page of an App's published copy with the viewer's own MCP identity: a fixed number of batched read calls, one-based paging with hasMore.",
+  ),
+  "studio.live.action": method(
+    StudioLiveActionInputSchema,
+    StudioLiveActionResultSchema,
+    "Run a confirmed table batch action from the published copy: one call with the selected ids (max 100), arguments resolved from the App, never from the client.",
+  ),
+  "studio.suggest": method(
+    StudioSuggestInputSchema,
+    z.object({ proposal: StudioProposalSchema }),
+    "Ask the optional assistant for an edit proposal scoped to an App, page or component. Returns ops and a summary; nothing applies until the author saves them.",
   ),
   "activity.record": method(
     ActivityRecordInput,

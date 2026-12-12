@@ -23,8 +23,22 @@ type Payload = Record<string, unknown>;
 export type MacroTab = "app" | "overview" | "runs" | "code";
 
 export const macroTabs = (kind: MacroKind): { value: MacroTab; label: string }[] => kind === "ui"
-  ? [{ value: "app", label: "App" }, { value: "runs", label: "Runs & N+1" }, { value: "code", label: "Code & Manifest" }]
-  : [{ value: "overview", label: "Overview & Triggers" }, { value: "runs", label: "Runs & N+1" }, { value: "code", label: "Code & Manifest" }];
+  ? [{ value: "app", label: "App" }, { value: "runs", label: "Runs" }, { value: "code", label: "Code" }]
+  : [{ value: "overview", label: "Overview" }, { value: "runs", label: "Runs" }, { value: "code", label: "Code" }];
+
+/**
+ * User-facing words for a macro kind. `kind: "ui"` macros are "scripted apps" (to keep them apart from the
+ * Apps people build in Studio) and `kind: "headless"` macros are "Automations". `undefined` is the
+ * legacy combined list. Identifiers, RPCs and manifests keep the `macro` name.
+ */
+export function macroNoun(kind?: MacroKind) {
+  if (kind === "ui") return { one: "scripted app", many: "scripted apps", title: "Scripted apps", create: "New scripted app" } as const;
+  if (kind === "headless") return { one: "Automation", many: "Automations", title: "Automations", create: "New Automation" } as const;
+  return { one: "script", many: "scripted apps and Automations", title: "Scripted apps & Automations", create: "New" } as const;
+}
+
+const kindLabel = (manifest: Pick<MacroSummary["manifest"], "kind" | "uiMode">) =>
+  manifest.kind === "ui" ? manifest.uiMode === "sandbox" ? "Scripted app · Sandbox" : "Scripted app" : "Automation";
 
 export const defaultMacroTab = (kind: MacroKind): MacroTab => kind === "ui" ? "app" : "overview";
 
@@ -52,6 +66,9 @@ export interface MacrosViewInitial {
 const KindIcon = ({ kind, size = 14 }: { kind: MacroKind; size?: number }) =>
   kind === "ui" ? <LayoutDashboard size={size} strokeWidth={1.8} /> : <Zap size={size} strokeWidth={1.8} />;
 
+/** Template ids name their kind (`structured-ui`, `sandbox-ui`, `webhook-alert`, `scheduled-report`). */
+const templateKind = (templateId: string): MacroKind => templateId.includes("ui") ? "ui" : "headless";
+
 export function MacroListItem({ macro, active, onSelect }: { macro: MacroSummary; active: boolean; onSelect: () => void }) {
   const { manifest } = macro;
   return <button type="button" onClick={onSelect} aria-current={active ? "true" : undefined} data-macro-id={manifest.id}
@@ -73,35 +90,40 @@ export function MacroListItem({ macro, active, onSelect }: { macro: MacroSummary
   </button>;
 }
 
-function MacroList({ macros, filter, setFilter, search, setSearch, selectedId, onSelect, onCreate }: {
-  macros?: MacroSummary[]; filter: MacroFilter; setFilter: (value: MacroFilter) => void; search: string; setSearch: (value: string) => void;
+function MacroList({ macros, kind, filter, setFilter, search, setSearch, selectedId, onSelect, onCreate }: {
+  macros?: MacroSummary[]; kind?: MacroKind; filter: MacroFilter; setFilter: (value: MacroFilter) => void; search: string; setSearch: (value: string) => void;
   selectedId?: string; onSelect: (id: string) => void; onCreate: () => void;
 }) {
-  const visible = filterMacros(macros ?? [], filter, search);
-  const count = (kind?: MacroKind) => (macros ?? []).filter((item) => !kind || item.manifest.kind === kind).length;
-  return <aside aria-label="Macros" className="flex min-h-0 flex-col border-b border-line md:border-r md:border-b-0">
+  const noun = macroNoun(kind);
+  const visible = filterMacros(macros ?? [], kind ?? filter, search);
+  const count = (only?: MacroKind) => (macros ?? []).filter((item) => !only || item.manifest.kind === only).length;
+  const emptyHint = kind === "ui" ? "Code-backed screens over your MCP servers, drawn by Helm or in a sandboxed frame."
+    : kind === "headless" ? "Background jobs that run on webhooks, on a schedule, or when you start them."
+    : "Code-backed screens, and background jobs that run on webhooks and schedules.";
+  return <aside aria-label={noun.title} className="flex min-h-0 flex-col border-b border-line md:border-r md:border-b-0">
     <div className="flex flex-col gap-2 border-b border-line p-3">
-      <div className="flex items-center gap-2">
-        <Segmented label="Macro kind" size="sm" value={filter} onChange={setFilter} options={[
+      {!kind && <div className="flex items-center gap-2">
+        <Segmented label="Kind" size="sm" value={filter} onChange={setFilter} options={[
           { value: "all", label: "All", count: count() },
-          { value: "ui", label: "UI Apps", count: count("ui") },
+          { value: "ui", label: "Scripted apps", count: count("ui") },
           { value: "headless", label: "Automations", count: count("headless") },
         ]} />
-      </div>
+      </div>}
       <div className="flex items-center gap-1.5">
         <label className="relative min-w-0 flex-1">
           <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
-          <input className="field h-7 pl-7 text-sm" type="search" aria-label="Search macros" placeholder="Search macros" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <input className="field h-7 pl-7 text-sm" type="search" aria-label={`Search ${noun.many}`} placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
         </label>
-        <button type="button" className="btn btn-primary h-7 px-2 text-xs" onClick={onCreate}><Plus size={12} strokeWidth={2.2} /> New Macro</button>
+        <button type="button" className="btn btn-primary h-7 px-2 text-xs" aria-label={noun.create} title={noun.create} onClick={onCreate}>
+          <Plus size={12} strokeWidth={2.2} /> New</button>
       </div>
     </div>
     <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
       {!macros ? <div className="grid h-24 place-items-center"><Spinner /></div>
         : visible.length ? <div className="flex flex-col gap-0.5">{visible.map((macro) => <MacroListItem key={macro.manifest.id} macro={macro}
             active={macro.manifest.id === selectedId} onSelect={() => onSelect(macro.manifest.id)} />)}</div>
-        : <EmptyState compact icon={Blocks} title={macros.length ? "No matching macros" : "No macros yet"}>
-            {macros.length ? "Try another filter or search." : "Build an internal admin screen or an automation that runs on webhooks and schedules."}
+        : <EmptyState compact icon={kind ? undefined : Blocks} title={count(kind) ? "No matches" : `No ${noun.many} yet`}>
+            {count(kind) ? "Try another filter or search." : emptyHint}
           </EmptyState>}
     </div>
   </aside>;
@@ -192,11 +214,16 @@ function OverviewTab({ source, api, onRun, onFlag }: {
           : <span className="text-sm text-fg-3">None</span>}
       </Section>
     </div>
-    <Section title="Budget" icon={Activity}><BudgetGrid budget={manifest.budget} /></Section>
-    <Section title="Test Run with Payload" icon={Play} actions={<button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={action.busy}
+    <details className="card group/limits">
+      <summary className="flex h-10 cursor-default list-none items-center gap-2 px-4 text-sm font-semibold text-fg [&::-webkit-details-marker]:hidden">
+        <Activity size={13} className="text-fg-3" />Limits<span className="ml-auto text-xs font-normal text-fg-3 group-open/limits:hidden">Calls, time and rows per run</span>
+      </summary>
+      <div className="border-t border-line p-4"><BudgetGrid budget={manifest.budget} /></div>
+    </details>
+    <Section title="Test run" icon={Play} actions={<button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={action.busy}
       onClick={() => void action.run(testRun)}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Play size={11} />} Run test</button>}>
       <div className="flex flex-col gap-3">
-        <label className="label">Input payload (JSON — becomes <span className="font-mono">ctx.input</span>; webhook macros also see it as the event payload)
+        <label className="label"><span>Input (JSON, passed as <span className="font-mono">ctx.input</span> and, for webhook triggers, as the event payload)</span>
           <textarea className="field min-h-[110px] font-mono text-xs" spellCheck={false} value={payload} onChange={(e) => setPayload(e.target.value)} />
         </label>
         {error && <p role="alert" className="text-xs text-bad">{error}</p>}
@@ -382,8 +409,8 @@ function CodeTab({ source, api, onSaved }: { source: MacroSource; api: HubMacros
     <label className="label">{label}<input className="field h-7 text-sm tnum" type="number" min={1} disabled={readOnly} value={draft[key]} onChange={(e) => update({ [key]: e.target.value })} /></label>;
   return <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
     <div className="flex min-w-0 flex-col gap-4">
-      {readOnly && <AlertBlock tone="accent" title="Shared macro" message="Shared macros come from your org's repo and are read-only here." />}
-      <CodeArea label={draft.kind === "ui" ? "Macro code (render / onAction)" : "Macro code (run)"} value={draft.code} readOnly={readOnly} onChange={(code) => update({ code })} />
+      {readOnly && <AlertBlock tone="accent" title="Shared" message="This comes from your org's shared repo and is read-only here." />}
+      <CodeArea label={draft.kind === "ui" ? "Code (render / onAction)" : "Code (run)"} value={draft.code} readOnly={readOnly} onChange={(code) => update({ code })} />
       {sandbox && <CodeArea label="Sandbox UI (HTML)" value={draft.uiCode} readOnly={readOnly} onChange={(uiCode) => update({ uiCode })} />}
       <div className="rounded-lg border border-line bg-field px-3 py-2.5"><p className="section-title mb-1.5">Lint</p><LintList warnings={lint} /></div>
     </div>
@@ -395,7 +422,7 @@ function CodeTab({ source, api, onSaved }: { source: MacroSource; api: HubMacros
         <label className="label">Description<textarea className="field min-h-[60px] text-sm" disabled={readOnly} value={draft.description} onChange={(e) => update({ description: e.target.value })} /></label>
         <div className="grid grid-cols-2 gap-2">
           <label className="label">Kind<select className="field h-7 text-sm" disabled={readOnly} value={draft.kind} onChange={(e) => update({ kind: e.target.value as MacroKind })}>
-            <option value="ui">UI App</option><option value="headless">Automation</option></select></label>
+            <option value="ui">Scripted app</option><option value="headless">Automation</option></select></label>
           <label className="label">UI mode<select className="field h-7 text-sm" disabled={readOnly || draft.kind !== "ui"} value={draft.uiMode} onChange={(e) => update({ uiMode: e.target.value as MacroUiMode })}>
             <option value="structured">Structured</option><option value="sandbox">Sandbox</option></select></label>
         </div>
@@ -419,27 +446,29 @@ function CodeTab({ source, api, onSaved }: { source: MacroSource; api: HubMacros
 
 /* ------------------------------ new macro ------------------------------ */
 
-export function NewMacroModal({ api, onClose, onCreated, existingIds = [] }: {
-  api: HubMacrosApi; onClose: () => void; onCreated: (source: MacroSource) => void; existingIds?: string[];
+export function NewMacroModal({ api, kind, onClose, onCreated, existingIds = [] }: {
+  api: HubMacrosApi; kind?: MacroKind; onClose: () => void; onCreated: (source: MacroSource) => void; existingIds?: string[];
 }) {
+  const noun = macroNoun(kind);
+  const templates = useMemo(() => kind ? MACRO_TEMPLATES.filter((item) => templateKind(item.id) === kind) : MACRO_TEMPLATES, [kind]);
   const [name, setName] = useState("");
   const [id, setId] = useState("");
-  const [template, setTemplate] = useState(MACRO_TEMPLATES[0]!.id);
+  const [template, setTemplate] = useState(templates[0]!.id);
   const [error, setError] = useState("");
   const action = useAction();
   const macroId = id.trim() || slugifyMacroId(name || "new-macro");
   async function create() {
     setError("");
-    if (!name.trim()) { setError("Name your macro."); return; }
-    if (existingIds.includes(macroId)) { setError(`A macro with id “${macroId}” already exists.`); return; }
-    const chosen = MACRO_TEMPLATES.find((item) => item.id === template) ?? MACRO_TEMPLATES[0]!;
+    if (!name.trim()) { setError("Add a name."); return; }
+    if (existingIds.includes(macroId)) { setError(`The id “${macroId}” is already taken.`); return; }
+    const chosen = templates.find((item) => item.id === template) ?? templates[0]!;
     const source = chosen.build(macroId, name.trim());
     const parsed = MacroManifestSchema.safeParse(source.manifest);
-    if (!parsed.success) { setError(parsed.error.issues[0]?.message ?? "Invalid macro."); return; }
+    if (!parsed.success) { setError(parsed.error.issues[0]?.message ?? "Invalid manifest."); return; }
     const { source: saved } = await api.macrosSave({ ...source, manifest: parsed.data });
     onCreated(saved);
   }
-  return <Modal title="New Macro" description="Start from a template; everything is editable in Code & Manifest." width={640} onClose={onClose}>
+  return <Modal title={kind ? noun.create : "New scripted app or Automation"} description="Start from a template. Everything stays editable under Code." width={640} onClose={onClose}>
     <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void action.run(create); }}>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="label">Name<input className="field" value={name} autoFocus placeholder="Scrubber admin" onChange={(e) => setName(e.target.value)} /></label>
@@ -447,14 +476,14 @@ export function NewMacroModal({ api, onClose, onCreated, existingIds = [] }: {
           onChange={(e) => setId(e.target.value.toLowerCase())} /></label>
       </div>
       <fieldset className="grid grid-cols-1 gap-2 sm:grid-cols-2" aria-label="Template">
-        {MACRO_TEMPLATES.map((item) => {
-          const kind = item.id.includes("ui") ? "ui" : "headless";
+        {templates.map((item) => {
+          const itemKind = templateKind(item.id);
           const active = template === item.id;
           return <label key={item.id} className={cx("flex cursor-default flex-col gap-1 rounded-lg border p-3 transition-colors",
             active ? "border-line-2 bg-active" : "border-line hover:bg-hover")}>
             <span className="flex items-center gap-2">
               <input type="radio" name="template" value={item.id} checked={active} onChange={() => setTemplate(item.id)} className="sr-only" />
-              <span className={cx("grid size-6 place-items-center rounded-md border border-line bg-surface", active ? "text-fg" : "text-fg-3")}><KindIcon kind={kind} size={12} /></span>
+              <span className={cx("grid size-6 place-items-center rounded-md border border-line bg-surface", active ? "text-fg" : "text-fg-3")}><KindIcon kind={itemKind} size={12} /></span>
               <span className="text-sm font-medium text-fg">{item.name}</span>
             </span>
             <span className="text-xs text-fg-3">{item.description}</span>
@@ -464,7 +493,7 @@ export function NewMacroModal({ api, onClose, onCreated, existingIds = [] }: {
       {error && <p role="alert" className="text-xs text-bad">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" className="btn" onClick={onClose}>Cancel</button>
-        <button type="submit" className="btn btn-primary" disabled={action.busy}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Create macro</button>
+        <button type="submit" className="btn btn-primary" disabled={action.busy}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Create</button>
       </div>
     </form>
   </Modal>;
@@ -489,28 +518,34 @@ function LiveView({ source, render, params, rendering, api, onRender, onAction, 
   });
   if (render.mode === "sandbox") {
     return <div className="flex flex-col gap-3">
-      {render.error && <AlertBlock tone="danger" title="Macro error" message={render.error} />}
+      {render.error && <AlertBlock tone="danger" title="Script error" message={render.error} />}
       {render.html ? <MacroSandboxFrame macroId={manifest.id} macroName={manifest.name} html={render.html} initialData={render.initialData} api={api} params={params}
         onResult={(result) => onResult(result)} onToast={(message) => notify(message)}
         onFlagIssue={(draft) => onFlag({ draft: { kind: "macro_bug", severity: "medium", ...draft, runId: draft.runId ?? render.runId }, telemetry: render.telemetry })} />
-        : <EmptyState compact title="The macro returned no HTML" />}
+        : <EmptyState compact title="The script returned no HTML" />}
       <TelemetryStrip telemetry={render.telemetry} durationMs={render.durationMs} onFlagIssue={telemetryFlag} />
     </div>;
   }
-  if (!render.spec) return <AlertBlock tone="danger" title="Macro error" message={render.error ?? "The macro returned no UI spec."} />;
+  if (!render.spec) return <AlertBlock tone="danger" title="Script error" message={render.error ?? "The script returned no UI spec."} />;
   return <MacroUiRenderer spec={render.spec} telemetry={render.telemetry} durationMs={render.durationMs} runId={render.runId} macroId={manifest.id} macroName={manifest.name}
     params={params} busy={rendering} error={render.error} onAction={onAction} onParamsChange={onRender} onFlagIssue={onFlag} />;
 }
 
 /* ------------------------------ workspace ------------------------------ */
 
-export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: MacrosViewInitial; api?: HubMacrosApi }) {
+/**
+ * List + detail workspace for existing macros. `kind` scopes it to scripted apps (`"ui"`) or Automations
+ * (`"headless"`), as the Apps section does; without it the list shows both with a kind filter.
+ */
+export function MacrosWorkspace({ initial, api: apiOverride, kind }: { initial?: MacrosViewInitial; api?: HubMacrosApi; kind?: MacroKind }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
   const api = useMemo(() => apiOverride ?? hubMacrosApi(callSystem), [apiOverride, callSystem]);
+  const noun = macroNoun(kind);
+  const inScope = useCallback((item: MacroSummary) => !kind || item.manifest.kind === kind, [kind]);
   const [macros, setMacros] = useState<MacroSummary[] | undefined>(initial?.macros);
   const [filter, setFilter] = useState<MacroFilter>("all");
   const [search, setSearch] = useState("");
-  const [selectedId, setSelectedId] = useState<string | undefined>(initial?.selectedId ?? initial?.detail?.source.manifest.id ?? initial?.macros?.[0]?.manifest.id);
+  const [selectedId, setSelectedId] = useState<string | undefined>(initial?.selectedId ?? initial?.detail?.source.manifest.id ?? initial?.macros?.find(inScope)?.manifest.id);
   const [detail, setDetail] = useState(initial?.detail);
   const [tab, setTab] = useState<MacroTab | undefined>(initial?.tab);
   const [render, setRender] = useState<MacroUiRenderResult | undefined>(initial?.render);
@@ -536,14 +571,20 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
     const { items } = await api.macrosList({}, signal);
     if (signal?.aborted) return;
     setMacros(items);
-    setSelectedId((current) => current && items.some((item) => item.manifest.id === current) ? current : items[0]?.manifest.id);
-  }, [api]);
+    const scoped = items.filter(inScope);
+    setSelectedId((current) => current && scoped.some((item) => item.manifest.id === current) ? current : scoped[0]?.manifest.id);
+  }, [api, inScope]);
 
   // Activity context: the selected macro is what "this macro" means to Talk to Agent / helm_user_activity.
   const selectedName = manifest?.name;
   useEffect(() => {
     useHelmStore.getState().setViewDetail(selectedId ? { section: "macros", entityId: selectedId, ...(selectedName && { title: selectedName }) } : undefined);
   }, [selectedId, selectedName]);
+  // Leaving this workspace for another part of the Apps section must not keep reporting its selection.
+  useEffect(() => () => {
+    const { viewDetail, setViewDetail } = useHelmStore.getState();
+    if (viewDetail?.section === "macros") setViewDetail(undefined);
+  }, []);
 
   const preloadedList = !!initial?.macros;
   useEffect(() => {
@@ -669,7 +710,7 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
     await api.macrosDelete(manifest.id);
     notify(`Deleted ${manifest.name}`);
     setMacros((prev) => prev?.filter((item) => item.manifest.id !== manifest.id));
-    const next = macros?.find((item) => item.manifest.id !== manifest.id)?.manifest.id;
+    const next = macros?.find((item) => item.manifest.id !== manifest.id && inScope(item))?.manifest.id;
     setDetail(undefined);
     if (next) select(next); else setSelectedId(undefined);
   }
@@ -680,13 +721,16 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
   });
 
   return <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,220px)_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1">
-    <MacroList macros={macros} filter={filter} setFilter={setFilter} search={search} setSearch={setSearch} selectedId={selectedId}
+    <MacroList macros={macros} kind={kind} filter={filter} setFilter={setFilter} search={search} setSearch={setSearch} selectedId={selectedId}
       onSelect={select} onCreate={() => setCreating(true)} />
-    <section className="min-h-0 min-w-0 overflow-y-auto" aria-label="Macro">
-      {loadError && <div className="p-5"><AlertBlock tone="danger" title="Couldn't load macros" message={loadError} /></div>}
-      {!manifest ? !macros ? null : <EmptyState icon={Blocks} title={macros.length ? "Select a macro" : "Deterministic Macros"}
-          action={<button type="button" className="btn btn-primary" onClick={() => setCreating(true)}><Plus size={12} /> New Macro</button>}>
-          UI Apps replace one-off admin screens; Automations run on webhooks, schedules, or on demand — all under a hard MCP budget with N+1 detection.
+    <section className="min-h-0 min-w-0 overflow-y-auto" aria-label={manifest ? manifest.name : noun.title}>
+      {loadError && <div className="p-5"><AlertBlock tone="danger" title={`Couldn't load ${noun.many}`} message={loadError} /></div>}
+      {!manifest ? !macros ? null : <EmptyState icon={kind === "headless" ? Zap : kind === "ui" ? LayoutDashboard : Blocks}
+          title={macros.some(inScope) ? `Select ${kind === "headless" ? "an Automation" : kind === "ui" ? "a scripted app" : "an item"}` : `No ${noun.many} yet`}
+          action={<button type="button" className="btn btn-primary" onClick={() => setCreating(true)}><Plus size={12} /> {noun.create}</button>}>
+          {kind === "headless" ? "Automations run in the background on webhooks, on a schedule, or when you start them."
+            : kind === "ui" ? "Scripted apps are code-backed screens over your MCP servers."
+            : "Scripted apps are code-backed screens. Automations run in the background on webhooks and schedules."}
         </EmptyState>
         : <div className="mx-auto flex max-w-[1180px] flex-col gap-4 px-5 py-5">
           <header className="flex flex-wrap items-start gap-3">
@@ -695,7 +739,7 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="truncate text-lg font-semibold tracking-[-0.01em] text-fg">{manifest.name}</h2>
                 <Pill tone={manifest.scope === "shared" ? "info" : "quiet"}>{manifest.scope === "shared" ? "Shared" : "Personal"}</Pill>
-                <Pill>{manifest.kind === "ui" ? manifest.uiMode === "sandbox" ? "UI App · Sandbox" : "UI App" : "Automation"}</Pill>
+                {kind ? manifest.kind === "ui" && manifest.uiMode === "sandbox" && <Pill>Sandbox</Pill> : <Pill>{kindLabel(manifest)}</Pill>}
                 <span className="font-mono text-2xs text-fg-3">{manifest.id} · v{manifest.version}</span>
               </div>
               {manifest.description && <p className="mt-0.5 text-sm text-fg-3">{manifest.description}</p>}
@@ -707,17 +751,17 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
                 {manifest.kind === "ui" ? "Refresh" : "Run Now"}</button>
               {manifest.scope === "personal" && <button type="button" className="btn" disabled={header.busy} onClick={() => void header.run(publish)}><Share2 size={12} /> Publish to Shared</button>}
               <button type="button" className="btn" onClick={headerFlag}><Flag size={12} /> Flag Issue</button>
-              {manifest.scope === "personal" && <button type="button" className="icon-btn" aria-label="Delete macro" title="Delete macro" disabled={header.busy}
+              {manifest.scope === "personal" && <button type="button" className="icon-btn" aria-label={`Delete ${manifest.name}`} title="Delete" disabled={header.busy}
                 onClick={() => setConfirmDelete(true)}><Trash2 size={14} /></button>}
             </div>
           </header>
-          {activeTab && <nav aria-label="Macro sections" className="flex items-center gap-1 border-b border-line">
+          {activeTab && <nav role="tablist" aria-label={`${manifest.name} sections`} className="flex items-center gap-1 border-b border-line">
             {macroTabs(manifest.kind).map((item) => <button key={item.value} type="button" role="tab" aria-selected={activeTab === item.value} onClick={() => setTab(item.value)}
               className={cx("-mb-px flex h-8 items-center gap-1.5 border-b-2 px-2.5 text-sm font-medium transition-colors",
                 activeTab === item.value ? "border-fg text-fg" : "border-transparent text-fg-3 hover:text-fg-2")}>
               {item.value === "app" ? <LayoutDashboard size={13} /> : item.value === "overview" ? <Zap size={13} /> : item.value === "runs" ? <Activity size={13} /> : <Code2 size={13} />}
               {item.label}
-              {item.value === "runs" && (summary?.recentNPlusOneCount ?? 0) > 0 && <span className="size-1.5 rounded-full bg-warn" aria-label="Recent N+1 warnings" />}
+              {item.value === "runs" && (summary?.recentNPlusOneCount ?? 0) > 0 && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label="Recent N+1 warnings" />}
             </button>)}
           </nav>}
           {!source && activeTab !== "runs" ? <div className="grid h-40 place-items-center"><Spinner /></div>
@@ -736,7 +780,7 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
             : null}
         </div>}
     </section>
-    {creating && <NewMacroModal api={api} existingIds={(macros ?? []).map((item) => item.manifest.id)} onClose={() => setCreating(false)} onCreated={(saved) => {
+    {creating && <NewMacroModal api={api} kind={kind} existingIds={(macros ?? []).map((item) => item.manifest.id)} onClose={() => setCreating(false)} onCreated={(saved) => {
       setCreating(false);
       const created: MacroSummary = { manifest: saved.manifest, lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0 };
       setMacros((prev) => [...(prev ?? []).filter((item) => item.manifest.id !== saved.manifest.id), created]);
@@ -749,7 +793,7 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
       notify(`Created ${saved.manifest.name}`);
     }} />}
     {confirmDelete && manifest && <Modal title={`Delete ${manifest.name}?`} width={420} onClose={() => setConfirmDelete(false)}>
-      <p className="text-sm text-fg-2">This removes the macro and its triggers from your personal macros repo.</p>
+      <p className="text-sm text-fg-2">This removes it and its triggers from your personal repo.</p>
       <div className="mt-5 flex justify-end gap-2">
         <button type="button" className="btn" onClick={() => setConfirmDelete(false)}>Cancel</button>
         <button type="button" className="btn btn-danger" autoFocus onClick={() => void header.run(remove)}><Trash2 size={12} /> Delete</button>
@@ -759,10 +803,13 @@ export function MacrosWorkspace({ initial, api: apiOverride }: { initial?: Macro
   </div>;
 }
 
-/** Macros workspace: UI Apps and Automations with live views, runs & N+1 telemetry, and a code editor. */
+/**
+ * Legacy combined view of scripted apps and Automations. The Apps section (`AppsView`) is what the shell
+ * routes to now; it mounts `MacrosWorkspace` per kind. Kept for embedding and tests.
+ */
 export function MacrosView({ initial, api }: { initial?: MacrosViewInitial; api?: HubMacrosApi }) {
   return <div className="flex min-h-0 flex-1 flex-col">
-    <ViewHeader title="Macros" icon={Blocks} meta={<Pill className="ml-1" tone="quiet">Deterministic</Pill>} />
+    <ViewHeader title={macroNoun().title} icon={Blocks} />
     <MacrosWorkspace initial={initial} api={api} />
   </div>;
 }

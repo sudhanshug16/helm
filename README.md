@@ -123,6 +123,13 @@ create an agent with the *ACP (Local Agent Harness)* provider. Direct API provid
 | `bun run test`       | `bun test` across the repo                        |
 | `bun run typecheck`  | `tsc --noEmit` in every workspace                 |
 
+### Apps (Studio pilot)
+
+Open **Apps** in Helm Desktop to build small record tools as personal Apps. The Orientations
+starter runs offline on sample data. To use it Live, connect an enabled MCP server that matches
+the starter's metadata contract, then publish the draft on this pod. Details are in
+[`docs/studio/first-slice.md`](docs/studio/first-slice.md).
+
 ## Layout
 
 ```

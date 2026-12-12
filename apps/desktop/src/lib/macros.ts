@@ -552,7 +552,7 @@ const SANDBOX_UI = `<!-- Runs in a locked-down iframe: no network, no Helm APIs 
 
 export const MACRO_TEMPLATES: MacroTemplate[] = [
   {
-    id: "structured-ui", name: "Structured UI App (ActiveAdmin Replacement)",
+    id: "structured-ui", name: "Structured screen",
     description: "Metrics, filters, a paginated table with row actions and a detail view, drawn by Helm's UI Kit.",
     build: (id, name) => ({
       manifest: { ...manifestBase(id, name), description: "Admin list + detail screen backed by an MCP server.", kind: "ui", uiMode: "structured",
@@ -561,7 +561,7 @@ export const MACRO_TEMPLATES: MacroTemplate[] = [
     }),
   },
   {
-    id: "webhook-alert", name: "Webhook Event Alert Macro",
+    id: "webhook-alert", name: "Webhook alert",
     description: "Runs headless when a Hub webhook topic matches, enriches the event, and posts an alert.",
     build: (id, name) => ({
       manifest: { ...manifestBase(id, name), description: "Alert on matching webhook events.", kind: "headless",
@@ -570,7 +570,7 @@ export const MACRO_TEMPLATES: MacroTemplate[] = [
     }),
   },
   {
-    id: "scheduled-report", name: "Scheduled Report Macro",
+    id: "scheduled-report", name: "Scheduled report",
     description: "Runs on a cron schedule, aggregates one query, and posts a summary.",
     build: (id, name) => ({
       manifest: { ...manifestBase(id, name), description: "Daily summary report.", kind: "headless",
@@ -579,8 +579,8 @@ export const MACRO_TEMPLATES: MacroTemplate[] = [
     }),
   },
   {
-    id: "sandbox-ui", name: "Custom Sandboxed HTML/React UI",
-    description: "Your own HTML/JS in a locked-down iframe that talks to the macro via window.helmMacro.",
+    id: "sandbox-ui", name: "Sandboxed custom UI",
+    description: "Your own HTML and JS in a locked-down frame that talks to its script via window.helmMacro.",
     build: (id, name) => ({
       manifest: { ...manifestBase(id, name), description: "Custom UI in a sandboxed frame.", kind: "ui", uiMode: "sandbox",
         uiEntryFile: "ui.html", triggers: [{ kind: "manual" }], requiredMcps: ["backend"] },

@@ -107,7 +107,7 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
     case "clips": {
       const kind: ActivityKind = s.section === "macros" ? "macro" : "clip";
       const detail = s.viewDetail?.section === s.section ? s.viewDetail : undefined;
-      const fallback = s.section === "macros" ? "Macros" : "Clips";
+      const fallback = s.section === "macros" ? "Apps" : "Clips";
       return view({ kind, section: s.section, title: detail?.title || fallback, entityId: detail?.entityId });
     }
     case "memory":

@@ -381,12 +381,12 @@ describe("Org Master Template & Onboarding Checklist", () => {
   });
 
   test("apply summary and template counts", () => {
-    expect(templateApplySummary(applyResult)).toBe("+3 web apps · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
-    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 web app");
+    expect(templateApplySummary(applyResult)).toBe("+3 sites · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 site");
     expect(templateApplySummary({ ...applyResult, addedWebApps: 0, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 }))
       .toBe("Everything is already in place");
     expect(templateCounts(masterTemplate)).toEqual([
-      { label: "Web apps", value: 3 }, { label: "Agents", value: 2 }, { label: "MCP servers", value: 1 }, { label: "Memory items", value: 2 }, { label: "Dictation words", value: 4 },
+      { label: "Sites", value: 3 }, { label: "Agents", value: 2 }, { label: "MCP servers", value: 1 }, { label: "Memory items", value: 2 }, { label: "Dictation words", value: 4 },
     ]);
   });
 
@@ -398,7 +398,7 @@ describe("Org Master Template & Onboarding Checklist", () => {
     expect(html).toContain("v2.1.0");
     expect(html).toContain("Starter bundle for every Acme pod");
     expect(html).toContain("Not applied yet");
-    for (const label of ["Web apps", "Agents", "MCP servers", "Memory items", "Dictation words"]) expect(html).toContain(label);
+    for (const label of ["Sites", "Agents", "MCP servers", "Memory items", "Dictation words"]) expect(html).toContain(label);
     expect(html).toContain("Apply / Sync Template");
     expect(html).toContain("Preview");
     expect(html).toContain("Onboarding Checklist");
@@ -421,13 +421,13 @@ describe("Org Master Template & Onboarding Checklist", () => {
     const api = hubMacrosApi(callSystem);
     const applied = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ ...templateState, appliedVersion: "2.1.0" }} initialApply={applyResult} />);
     expect(applied).toContain("Applied v2.1.0");
-    expect(applied).toContain("+3 web apps · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
+    expect(applied).toContain("+3 sites · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
     expect(applied).toContain("4 already present or customized");
     expect(applied).not.toContain("Not applied yet");
 
     const outdated = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ ...templateState, appliedVersion: "1.0.0" }} initialApply={{ ...applyResult, dryRun: true }} />);
     expect(outdated).toContain("Applied v1.0.0 · update available");
-    expect(outdated).toContain("Would add +3 web apps");
+    expect(outdated).toContain("Would add +3 sites");
 
     const empty = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], error: null }} />);
     expect(empty).toContain("No Master Template yet");
@@ -460,41 +460,47 @@ const run: MacroRunRecord = {
 };
 
 describe("MacrosView", () => {
-  test("lists UI apps and automations with scope, status, and N+1 badges", () => {
+  test("lists scripted apps and automations with scope, status, and N+1 badges", () => {
     const html = renderToStaticMarkup(<MacrosView initial={{ macros: [uiMacro, headless], selectedId: "deactivation-alert", runs: [run],
       detail: { source: MacroSourceSchema.parse({ manifest: headless.manifest, code: "export default {}" }), summary: headless } }} />);
-    expect(html).toContain("Macros");
-    expect(html).toContain("UI Apps");
+    expect(html).toMatch(/<h1[^>]*>Scripted apps &amp; Automations<\/h1>/);
+    expect(html).toContain("Scripted apps");
     expect(html).toContain("Automations");
+    // "Macro" is out of the everyday vocabulary (identifiers and RPCs keep it).
+    expect(html).not.toMatch(/>[^<]*\bMacros?\b[^<]*</);
+    expect(html).not.toContain("Deterministic");
     expect(html).toContain("Scrubber Admin");
     expect(html).toContain("Deactivation Alert");
     expect(html).toContain("Personal");
     expect(html).toContain("Shared");
     expect(html).toContain("N+1 · 3");
-    expect(html).toContain("New Macro");
-    expect(html).toContain('aria-label="Search macros"');
-    // Headless overview: triggers, dedupe, MCPs, budget, test-run panel. Shared → no publish / delete.
+    expect(html).toContain('aria-label="New"');
+    expect(html).toContain('aria-label="Search scripted apps and Automations"');
+    // Headless overview: triggers, dedupe, MCPs, budget (collapsed under Limits), test-run panel. Shared → no publish / delete.
     expect(html).toContain("Run Now");
-    expect(html).toContain("Overview &amp; Triggers");
+    expect(html.split('role="tab" ').find((chunk) => chunk.split("</button>")[0]!.endsWith("</svg>Overview"))).toStartWith('aria-selected="true"');
+    expect(html).toContain('role="tablist" aria-label="Deactivation Alert sections"');
     expect(html).toContain("noscrubs.scrubber.*");
     expect(html).toContain("Once globally");
     expect(html).toContain("0 9 * * 1-5");
     expect(html).toContain("slack");
     expect(html).toContain("Max calls per tool");
-    expect(html).toContain("Test Run with Payload");
+    expect(html).toMatch(/<details[^>]*>.*?Limits.*?Max calls per tool.*?<\/details>/);
+    expect(html).toContain("Test run");
     expect(html).not.toContain("Publish to Shared");
-    expect(html).not.toContain('aria-label="Delete macro"');
+    expect(html).not.toContain('aria-label="Delete Deactivation Alert"');
     expect(filterMacros([uiMacro, headless], "ui", "").map((item) => item.manifest.id)).toEqual(["scrubbers"]);
     expect(filterMacros([uiMacro, headless], "all", "deactiv").map((item) => item.manifest.id)).toEqual(["deactivation-alert"]);
   });
 
-  test("UI macros render their live app with Refresh and Publish to Shared", () => {
+  test("scripted apps render their live app with Refresh and Publish to Shared", () => {
     const render: MacroUiRenderResult = { runId: "run_r", mode: "structured", spec, telemetry, durationMs: 400 };
     const html = renderToStaticMarkup(<MacrosView initial={{ macros: [uiMacro, headless], selectedId: "scrubbers", render,
       detail: { source: MacroSourceSchema.parse({ manifest: uiMacro.manifest, code: "export default {}" }), summary: uiMacro } }} />);
     expect(html).toContain("Refresh");
     expect(html).toContain("Publish to Shared");
-    expect(html).toContain('aria-label="Delete macro"');
+    expect(html).toContain('aria-label="Delete Scrubber Admin"');
+    expect(html).toContain("Scripted app");
     expect(html).toContain("Active scrubbers");
     expect(html).toContain("14 MCP calls");
   });
@@ -515,7 +521,7 @@ describe("MacrosView", () => {
     expect(context.draft).toMatchObject({ kind: "backend_n_plus_one", macroId: "deactivation-alert", runId: "run_9", mcpServerId: "backend", mcpTool: "get_owner" });
     const html = renderToStaticMarkup(<MacrosView initial={{ macros: [uiMacro, headless], selectedId: "deactivation-alert", tab: "runs", runs: [run], flag: context,
       detail: { source: MacroSourceSchema.parse({ manifest: headless.manifest, code: "export default {}" }), summary: headless } }} />);
-    expect(html).toContain("Runs &amp; N+1");
+    expect(html.split('role="tab" ').find((chunk) => chunk.split("</button>")[0]!.endsWith("</svg>Runs"))).toStartWith('aria-selected="true"');
     expect(html).toContain("Flag an issue");
     expect(html).toContain("Attach run telemetry JSON");
     expect(html).toContain("Attach run logs");
@@ -552,12 +558,12 @@ describe("MacrosView", () => {
       expect(lintMacroCode(source.code, source.manifest.kind).filter((item) => item.severity === "error")).toEqual([]);
     }
     expect(MACRO_TEMPLATES.map((item) => item.name)).toEqual([
-      "Structured UI App (ActiveAdmin Replacement)", "Webhook Event Alert Macro", "Scheduled Report Macro", "Custom Sandboxed HTML/React UI",
+      "Structured screen", "Webhook alert", "Scheduled report", "Sandboxed custom UI",
     ]);
   });
 
-  test("Macros sits in the workspace nav (sidebar order + ⌘ shortcuts)", () => {
-    expect(sections.map((item) => item.id)).toContain("macros");
+  test("Apps sits in the workspace nav under the stable `macros` id (sidebar order + ⌘ shortcuts)", () => {
+    expect(sections.map((item) => [item.id, item.label])).toEqual([["browser", "Browser"], ["board", "Board"], ["inbox", "Inbox"], ["macros", "Apps"]]);
     expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:inbox", "section:macros"]);
   });
 });

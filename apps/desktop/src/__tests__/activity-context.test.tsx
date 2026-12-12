@@ -99,7 +99,7 @@ describe("deriveActivityView", () => {
     expect(deriveActivityView(snapshot({ section: "agents", agentRoleId: "agt_builder" as never })))
       .toEqual({ kind: "agent", section: "agents", title: "Builder", subtitle: "@builder", entityId: "agt_builder" });
     expect(deriveActivityView(snapshot({ section: "inbox" }))).toEqual({ kind: "inbox", section: "inbox", title: "Inbox" });
-    expect(deriveActivityView(snapshot({ section: "macros" }))).toEqual({ kind: "macro", section: "macros", title: "Macros" });
+    expect(deriveActivityView(snapshot({ section: "macros" }))).toEqual({ kind: "macro", section: "macros", title: "Apps" });
     expect(deriveActivityView(snapshot({ section: "macros", viewDetail: { section: "macros", entityId: "refund-lookup", title: "Refund lookup" } })))
       .toEqual({ kind: "macro", section: "macros", title: "Refund lookup", entityId: "refund-lookup" });
     // A stale selection from another section is ignored.

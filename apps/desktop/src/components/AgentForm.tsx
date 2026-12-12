@@ -411,6 +411,6 @@ export function McpServerAccessPicker({ value, onChange, servers, hasMcpTools = 
         <input type="checkbox" className="size-3.5" checked onChange={() => onChange(value.filter((item) => item !== id))} /><span className="font-mono">{id}</span> (not registered)
       </label>)}
     </div> : <p className="text-xs text-fg-3">No MCP servers registered on this pod yet{all ? " — servers you register later are allowed automatically" : ""}. Register one in Settings → Integrations → MCP servers.</p>}
-    {granted && !hasMcpTools && <p className="text-xs text-fg-3">Macros can use these servers. Add <span className="font-mono">mcp.*</span> to Allowed tools so the agent can also list and call their tools from chat.</p>}
+    {granted && !hasMcpTools && <p className="text-xs text-fg-3">Scripted apps and Automations this agent runs can use these servers. Add <span className="font-mono">mcp.*</span> to Allowed tools so the agent can also list and call their tools from chat.</p>}
   </div>;
 }

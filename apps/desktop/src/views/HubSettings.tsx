@@ -97,7 +97,7 @@ function Stat({ label, children }: { label: string; children: ReactNode }) {
 const issueStatusTone: Record<IssueStatus, Tone> = { open: "warn", acknowledged: "info", resolved: "ok" };
 
 export function IssuesList({ issues, onStatus }: { issues: IssueReport[]; onStatus?: (issue: IssueReport, status: IssueStatus) => void }) {
-  if (!issues.length) return <EmptyState compact icon={Flag} title="No reports yet">Flag N+1 queries, slow tools, or macro bugs from any macro run.</EmptyState>;
+  if (!issues.length) return <EmptyState compact icon={Flag} title="No reports yet">Flag N+1 queries, slow tools, or script bugs from any run of a scripted app or Automation.</EmptyState>;
   return <ul className="flex flex-col">
     {issues.map((issue) => <li key={issue.id} className="flex items-start gap-3 border-b border-line px-4 py-2.5 last:border-0">
       <div className="min-w-0 flex-1">
@@ -125,10 +125,10 @@ export type HubTemplateState = DaemonSystemOutput<"hub.template.get">;
 
 const plural = (n: number, one: string, many: string) => `+${formatInt(n)} ${n === 1 ? one : many}`;
 
-/** One-line summary of a template apply (`+3 web apps · +12 dictation words · +2 agents`). */
+/** One-line summary of a template apply (`+3 sites · +12 dictation words · +2 agents`). */
 export function templateApplySummary(result: HubTemplateApplyResult): string {
   const parts: [number, string, string][] = [
-    [result.addedWebApps, "web app", "web apps"],
+    [result.addedWebApps, "site", "sites"],
     [result.addedAgents, "agent", "agents"],
     [result.addedRoutingRules, "routing rule", "routing rules"],
     [result.addedMcpServers, "MCP server", "MCP servers"],
@@ -142,7 +142,7 @@ export function templateApplySummary(result: HubTemplateApplyResult): string {
 /** Headline counts shown for a template. */
 export function templateCounts(template: HubMasterTemplate): { label: string; value: number }[] {
   return [
-    { label: "Web apps", value: template.webApps.length },
+    { label: "Sites", value: template.webApps.length },
     { label: "Agents", value: template.agents.length },
     { label: "MCP servers", value: template.mcpServers.length },
     { label: "Memory items", value: template.memory.facts.length + template.memory.workingBlocks.length },
@@ -151,7 +151,7 @@ export function templateCounts(template: HubMasterTemplate): { label: string; va
 }
 
 const checklistKindLabel: Record<string, string> = {
-  web_app: "Web app", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", macro: "Macro", error: "Error",
+  web_app: "Site", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", macro: "Script", error: "Error",
 };
 
 /** Template MCP servers each teammate signs in to with OAuth 2.1 (HTTP + `oauth` not disabled). */
@@ -269,7 +269,7 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
     {error || state?.error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error || state?.error}</p>
       : !state ? <div className="grid h-20 place-items-center"><Spinner /></div>
       : !template ? <EmptyState compact icon={LayoutTemplate} title="No Master Template yet">
-          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles web apps, agents, MCP servers, shared memory and dictation words for every teammate.
+          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles sites, agents, MCP servers, shared memory and dictation words for every teammate.
         </EmptyState>
       : <div className="flex flex-col">
           <div className="flex flex-col gap-3 p-4">
@@ -402,7 +402,7 @@ export function HubSettings({ initial, api: apiOverride }: {
   return <>
     <Panel title="Connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
       <div className="flex flex-col gap-4 p-4">
-        <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your macros, shared macros, LLM / dictation proxying, and issue reports.</p>
+        <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared scripted apps and Automations, LLM / dictation proxying, and issue reports.</p>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <label className="label">Hub URL
             <input className="field font-mono text-sm" name="hubUrl" value={draft.url} placeholder="https://hub.example.com" spellCheck={false} autoComplete="off"
@@ -422,7 +422,7 @@ export function HubSettings({ initial, api: apiOverride }: {
           Stored in this pod's write-only secret store as <span className="font-mono text-fg-2">{HUB_API_KEY_SECRET}</span>; settings only keep the reference
           {status?.config.apiKeyRef && <span className="font-mono text-fg-2">({status.config.apiKeyRef})</span>}.</p>
         <Toggle name="hubEnabled" checked={draft.enabled} onChange={(enabled) => update({ enabled })} label="Enable Helm Hub"
-          description="Sync identity and shared macros, and poll queued webhook events for your macros." />
+          description="Sync identity and shared scripts, and poll queued webhook events for your Automations." />
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className="btn" disabled={testing.busy || !draft.url.trim()} onClick={() => void testing.run(testConnection)}>
             {testing.busy ? <Spinner size={12} /> : <PlugZap size={12} />} Test Connection</button>
@@ -448,8 +448,8 @@ export function HubSettings({ initial, api: apiOverride }: {
       <div className="flex flex-col gap-2.5 p-4">
         {identity?.webhookBaseUrl ? <>
           <CopyField value={identity.webhookBaseUrl} label="webhook URL" />
-          <p className="text-xs text-fg-3">Append any path like <span className="font-mono text-fg-2">/noscrubs/scrubber.deactivated</span> to route events to your macros. The path becomes the event topic (<span className="font-mono">noscrubs.scrubber.deactivated</span>) that webhook triggers match.</p>
-        </> : <p className="text-sm text-fg-3">Connect to Helm Hub to get your personal webhook URL. Any service can POST to it to wake your macros.</p>}
+          <p className="text-xs text-fg-3">Append any path like <span className="font-mono text-fg-2">/noscrubs/scrubber.deactivated</span> to route events to your Automations. The path becomes the event topic (<span className="font-mono">noscrubs.scrubber.deactivated</span>) that webhook triggers match.</p>
+        </> : <p className="text-sm text-fg-3">Connect to Helm Hub to get your personal webhook URL. Any service can POST to it to wake your Automations.</p>}
       </div>
     </Panel>
 
@@ -488,7 +488,7 @@ export function HubSettings({ initial, api: apiOverride }: {
           <Stat label="Last event poll">{status?.lastEventPollAt ? formatDate(status.lastEventPollAt) : "Never"}</Stat>
           <Stat label="Events processed">{formatInt(status?.queuedEventsProcessed ?? 0)}</Stat>
         </div>
-        {identity && <p className="truncate text-2xs text-fg-3">Macros repos · personal <span className="font-mono text-fg-2">{identity.gitUserRepoUrl || "—"}</span> · shared <span className="font-mono text-fg-2">{identity.gitOrgRepoUrl || "—"}</span></p>}
+        {identity && <p className="truncate text-2xs text-fg-3">Script repos · personal <span className="font-mono text-fg-2">{identity.gitUserRepoUrl || "—"}</span> · shared <span className="font-mono text-fg-2">{identity.gitOrgRepoUrl || "—"}</span></p>}
       </div>
     </Panel>
 

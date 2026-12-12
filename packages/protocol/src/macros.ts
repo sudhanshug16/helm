@@ -107,7 +107,7 @@ export const HELM_MCP_META_KEY = "helm";
 export const MacroMcpRequestMetaSchema = z.object({
   macroId: z.string(),
   runId: z.string(),
-  /** Calls left in the run's budget after this one. */
+  /** Calls left in the run's budget, including the current call. */
   remainingCalls: z.number().int().nonnegative().optional(),
   /** Rows the server may still return before the run is over budget. */
   remainingRows: z.number().int().nonnegative().optional(),

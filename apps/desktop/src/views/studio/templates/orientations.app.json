@@ -1,0 +1,182 @@
+{
+  "schemaVersion": 1,
+  "id": "app_orientations",
+  "name": "Orientations",
+  "description": "Upcoming orientation sessions with scheduled counts, and a Roll call page that marks selected applicants attended.",
+  "revision": 0,
+  "homePageId": "pg_home",
+  "pages": {
+    "pg_home": {
+      "name": "Orientations",
+      "components": ["cmp_homeintro", "cmp_sessionfilters", "cmp_sessions"]
+    },
+    "pg_rollcall": {
+      "name": "Roll call",
+      "params": { "sessionId": { "type": "id" } },
+      "components": ["cmp_session", "cmp_rollintro", "cmp_roster"],
+      "returnTo": "pg_home"
+    }
+  },
+  "components": {
+    "cmp_homeintro": {
+      "type": "text",
+      "text": "# Upcoming sessions\nOpen Roll call to take attendance. The scheduled count includes applicants who have already attended."
+    },
+    "cmp_sessionfilters": {
+      "type": "filters",
+      "fields": [
+        {
+          "key": "language",
+          "label": "Language",
+          "input": "select",
+          "options": [
+            { "label": "English", "value": "ENGLISH" },
+            { "label": "Spanish", "value": "SPANISH" },
+            { "label": "Mixed", "value": "MIXED" }
+          ]
+        },
+        { "key": "location", "label": "Location", "input": "text" },
+        { "key": "city", "label": "City", "input": "text" },
+        { "key": "lead", "label": "Lead", "input": "text" },
+        { "key": "from", "label": "Starting from", "input": "date" }
+      ]
+    },
+    "cmp_sessions": {
+      "type": "table",
+      "title": "Sessions",
+      "query": "qry_sessions",
+      "columns": [
+        { "label": "Starts", "field": "starts_at", "format": "datetime", "sortable": true },
+        { "label": "Location", "field": "location_name", "sortable": true },
+        { "label": "City", "field": "location_address_city" },
+        { "label": "Region", "field": "region.name" },
+        { "label": "Language", "field": "language", "format": "badge", "sortable": true },
+        { "label": "Lead", "field": "lead_name", "sortable": true },
+        { "label": "Scheduled", "field": "count", "from": "qry_scheduled", "format": "number" },
+        { "label": "Capacity", "field": "max_attendee_count", "format": "number", "sortable": true }
+      ],
+      "rowButtons": [
+        {
+          "label": "Roll call",
+          "link": { "kind": "page", "pageId": "pg_rollcall", "params": { "sessionId": { "row": "id" } } }
+        }
+      ],
+      "emptyText": "No upcoming sessions match these filters."
+    },
+    "cmp_session": {
+      "type": "detail",
+      "query": "qry_session",
+      "titleField": "orientation_name",
+      "fields": [
+        { "label": "Starts", "field": "starts_at", "format": "datetime" },
+        { "label": "Hours", "field": "duration_hours", "format": "number" },
+        { "label": "Language", "field": "language", "format": "badge" },
+        { "label": "Online", "field": "online", "format": "text" },
+        { "label": "Region", "field": "region.name" },
+        { "label": "Location", "field": "location_name" },
+        { "label": "Address", "field": "location_address_street1" },
+        { "label": "City", "field": "location_address_city" },
+        { "label": "Lead", "field": "lead_name" },
+        { "label": "Capacity", "field": "max_attendee_count", "format": "number" }
+      ]
+    },
+    "cmp_rollintro": {
+      "type": "text",
+      "text": "Select the scheduled applicants who are here, then mark them attended. Attendance opens 30 minutes before the start. Applicants you leave unchecked stay as they are."
+    },
+    "cmp_roster": {
+      "type": "table",
+      "title": "Applicants",
+      "query": "qry_roster",
+      "rowIdField": "id",
+      "columns": [
+        { "label": "Applicant", "field": "name", "from": "qry_contacts" },
+        { "label": "Email", "field": "email", "from": "qry_contacts", "link": { "kind": "mailto" } },
+        { "label": "Phone", "field": "phone_number", "from": "qry_contacts", "link": { "kind": "tel" } },
+        { "label": "Status", "field": "applicant_detail.application_status", "format": "badge" },
+        { "label": "Scrubber", "field": "id", "format": "mono" }
+      ],
+      "selection": {
+        "when": [{ "field": "applicant_detail.application_status", "op": "eq", "value": "ORIENTATION_SCHEDULED" }]
+      },
+      "batchAction": {
+        "label": "Mark attended",
+        "connection": "sample-data",
+        "tool": "scrubber_orientation_sessions_mark_applicant_attended",
+        "input": { "id": { "param": "sessionId" }, "scrubber_ids": { "selection": true } },
+        "maxSelected": 100,
+        "record": "qry_session",
+        "window": { "field": "starts_at", "fromMinutes": -30 },
+        "confirm": {
+          "title": "Mark {count} attended?",
+          "message": "Marking attendance for {record.orientation_name} starts post-orientation work for the selected applicants.",
+          "confirmLabel": "Mark attended"
+        },
+        "tone": "accent"
+      },
+      "emptyText": "No applicants are scheduled for this session."
+    }
+  },
+  "queries": {
+    "qry_sessions": {
+      "kind": "list",
+      "pageId": "pg_home",
+      "connection": "sample-data",
+      "resource": "scrubber_orientation_sessions",
+      "scopes": ["upcoming"],
+      "filters": [
+        { "field": "language", "op": "eq", "value": { "input": "cmp_sessionfilters", "key": "language" } },
+        { "field": "location_name", "op": "ilike", "value": { "input": "cmp_sessionfilters", "key": "location" } },
+        { "field": "location_address_city", "op": "ilike", "value": { "input": "cmp_sessionfilters", "key": "city" } },
+        { "field": "lead_name", "op": "ilike", "value": { "input": "cmp_sessionfilters", "key": "lead" } },
+        { "field": "starts_at", "op": "gte", "value": { "input": "cmp_sessionfilters", "key": "from" } }
+      ],
+      "fields": ["id", "starts_at", "location_name", "location_address_city", "language", "lead_name", "max_attendee_count"],
+      "includes": ["region"],
+      "sort": { "field": "starts_at", "dir": "asc" },
+      "pageSize": 25
+    },
+    "qry_scheduled": {
+      "kind": "aggregate",
+      "pageId": "pg_home",
+      "connection": "sample-data",
+      "resource": "scrubbers",
+      "via": { "parent": "qry_sessions", "parentField": "id", "field": "scrubber_orientation_session_id" },
+      "filters": [
+        {
+          "field": "applicant_detail.application_status",
+          "op": "in",
+          "value": { "const": ["ORIENTATION_SCHEDULED", "ORIENTATION_ATTENDED"] }
+        }
+      ],
+      "metrics": ["count"]
+    },
+    "qry_session": {
+      "kind": "get",
+      "pageId": "pg_rollcall",
+      "connection": "sample-data",
+      "resource": "scrubber_orientation_sessions",
+      "id": { "param": "sessionId" },
+      "includes": ["region"]
+    },
+    "qry_roster": {
+      "kind": "list",
+      "pageId": "pg_rollcall",
+      "connection": "sample-data",
+      "resource": "scrubbers",
+      "filters": [{ "field": "scrubber_orientation_session_id", "op": "eq", "value": { "param": "sessionId" } }],
+      "fields": ["id", "user_id", "region_id"],
+      "includes": ["applicant_detail"],
+      "sort": { "field": "id", "dir": "asc" },
+      "pageSize": 100
+    },
+    "qry_contacts": {
+      "kind": "lookup",
+      "pageId": "pg_rollcall",
+      "connection": "sample-data",
+      "resource": "users",
+      "via": { "parent": "qry_roster", "parentField": "user_id", "field": "id" },
+      "fields": ["id", "name", "email", "phone_number"]
+    }
+  }
+}

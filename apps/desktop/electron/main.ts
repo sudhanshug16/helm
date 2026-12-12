@@ -80,6 +80,12 @@ function createWindow(): BrowserWindow {
   });
   // The shell never navigates away or opens windows itself: links go to the system browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
+    // Studio Live contact links: hand mail/phone links to the system handler (no navigation).
+    if (/^(mailto|tel):[^\s]{1,320}$/i.test(url)) {
+      void shell.openExternal(url).catch(() => {});
+      diag.info("browser", "shell contact link opened", { url: url.split(":")[0] + ":" });
+      return { action: "deny" };
+    }
     try {
       void shell.openExternal(validExternalUrl(url));
       diag.info("browser", "shell link opened in system browser", { url: urlSummary(url) });

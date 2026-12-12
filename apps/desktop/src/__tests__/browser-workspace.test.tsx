@@ -266,9 +266,9 @@ describe("sidebar layout", () => {
     expect(sidebarAgents([temp, builder, orchestrator], orchestrator.id).map((role) => role.id)).toEqual([orchestrator.id, builder.id, temp.id]);
   });
 
-  test("Apps section shows apps (blue dot only when an agent is active), or a one-line add action when empty", () => {
+  test("Sites section shows sites (blue dot only when an agent is active), or a one-line add action when empty", () => {
     live();
-    expect(renderToStaticMarkup(<AppsNav />)).toContain("Add web app (Slack, Admin, Gmail…)");
+    expect(renderToStaticMarkup(<AppsNav />)).toContain("Add site (Slack, Admin, Gmail…)");
     const slack = app({ id: "app_slack" });
     live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack" })], section: "app", activeAppId: "app_slack" });
     const idleHtml = renderToStaticMarkup(<AppsNav />);
@@ -276,10 +276,10 @@ describe("sidebar layout", () => {
     expect(idleHtml).toContain('aria-current="page"');
     expect(idleHtml).not.toContain("bg-ok");
     expect(idleHtml).toContain('aria-label="New tab in Slack"');
-    expect(idleHtml).not.toContain("Add web app (Slack");
+    expect(idleHtml).not.toContain("Add site (Slack");
 
     live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack", agentActive: true })], section: "app", activeAppId: "app_slack" });
-    expect(renderToStaticMarkup(<AppsNav />)).toContain('aria-label="An agent is using this app"');
+    expect(renderToStaticMarkup(<AppsNav />)).toContain('aria-label="An agent is using this site"');
   });
 });
 
@@ -340,7 +340,7 @@ describe("BrowserView", () => {
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).toContain('data-webapp-frameless="app_slack"');
     expect(html).not.toContain(">Slack</h1>");
-    expect(html).not.toContain('aria-label="Edit web app"');
+    expect(html).not.toContain('aria-label="Edit site"');
     expect(html).not.toContain('role="tablist"');
     expect(html).toContain("Agent is controlling this tab");
     expect(html).toContain('aria-label="Agent drawer"');

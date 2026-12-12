@@ -1,0 +1,140 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AppId, StudioAppSummary } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
+import { Spinner } from "../../components/ui";
+import { errorText, useHelmStore } from "../../store/useHelmStore";
+import { type StudioApi, studioApi, type StudioGetResult } from "./api";
+import { opsToBuild, retargetTemplate } from "./model";
+import type { StudioStarter } from "./starters";
+import { type EditorInitial, StudioEditor } from "./StudioEditor";
+import { StudioLibrary } from "./StudioLibrary";
+
+/**
+ * Props the Apps frame (`views/AppsView.tsx`) passes to Studio. Everything is optional, so the frame can
+ * mount `<StudioWorkspace />` bare.
+ */
+export interface StudioWorkspaceProps {
+  /**
+   * Report when one App is open full-bleed. While `true`, the Apps frame hides its own header and
+   * part switcher, so Studio draws its own Back control and window drag region.
+   */
+  onFocusModeChange?(focused: boolean): void;
+  /** Typed `studio.*` client; defaults to the store's live `callSystem`. Tests pass a stub. */
+  api?: StudioApi;
+  /** Seed state (tests and the visual harness): the App list, an open App and editor state. */
+  initial?: { apps?: StudioAppSummary[]; open?: StudioGetResult; editor?: EditorInitial; now?: number };
+}
+
+/**
+ * Helm Studio: the library of personal Apps and, when one is open, its editor. Apps are declarative
+ * documents in helmd's app store (`studio.*`); legacy scripted macros stay in their own parts of the
+ * Apps section.
+ */
+export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: StudioWorkspaceProps = {}) {
+  const { callSystem, servers, webApps, loadMcpServers, setViewDetail, openWebApp, openSettings } = useHelmStore(useShallow((s) => ({
+    callSystem: s.callSystem, servers: s.mcpServers, webApps: s.webApps, loadMcpServers: s.loadMcpServers,
+    setViewDetail: s.setViewDetail, openWebApp: s.openWebApp, openSettings: s.openSettings,
+  })));
+  const api = useMemo(() => apiProp ?? studioApi(callSystem), [apiProp, callSystem]);
+  const [apps, setApps] = useState<StudioAppSummary[] | undefined>(initial?.apps);
+  const [listError, setListError] = useState<string>();
+  const [open, setOpen] = useState<StudioGetResult | undefined>(initial?.open);
+  const [opening, setOpening] = useState<AppId>();
+  const [openError, setOpenError] = useState<string>();
+  const focusRef = useRef(onFocusModeChange);
+  focusRef.current = onFocusModeChange;
+
+  const refresh = useCallback(() => {
+    setListError(undefined);
+    api.list().then(({ items }) => setApps([...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))), (error: unknown) => setListError(errorText(error)));
+  }, [api]);
+  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { if (!apiProp) void loadMcpServers().catch(() => {}); }, [apiProp, loadMcpServers]);
+
+  // Focus mode: one App open full-bleed. Always reported false when Studio goes away.
+  const focused = !!open;
+  useEffect(() => { focusRef.current?.(focused); }, [focused]);
+  useEffect(() => () => focusRef.current?.(false), []);
+
+  // Activity context: the open App, cleared when it closes.
+  const openId = open?.draft.id;
+  const [title, setTitle] = useState(open?.draft.name);
+  useEffect(() => {
+    if (!openId) return;
+    setViewDetail({ section: "macros", entityId: openId, ...(title ? { title } : {}) });
+    return () => { if (useHelmStore.getState().viewDetail?.entityId === openId) setViewDetail(undefined); };
+  }, [openId, title, setViewDetail]);
+
+  const openApp = async (appId: AppId) => {
+    setOpening(appId);
+    setOpenError(undefined);
+    try {
+      const result = await api.get(appId);
+      setTitle(result.draft.name);
+      setOpen(result);
+    } catch (error) {
+      setOpenError(`Couldn’t open that App: ${errorText(error)}`);
+    } finally {
+      setOpening(undefined);
+    }
+  };
+
+  const createBlank = async (name: string) => {
+    const created = await api.create({ name });
+    setTitle(created.draft.name);
+    setOpen({ ...created, published: null });
+    refresh();
+  };
+
+  /** A starter is built on a fresh blank draft through the same typed ops an author would use. */
+  const createStarter = async (starter: StudioStarter) => {
+    const template = starter.create();
+    const created = await api.create({ name: template.name, ...(template.description ? { description: template.description } : {}) });
+    const ops = opsToBuild(retargetTemplate(template, created.draft.id, created.draft.homePageId));
+    const saved = await api.save(created.draft.id, created.draft.revision, ops);
+    refresh();
+    if (!saved.ok) throw new Error(`Created “${created.draft.name}”, but the starter couldn’t be added: ${saved.message}`);
+    setTitle(saved.draft.name);
+    setOpen({ summary: saved.summary, draft: saved.draft, published: null });
+  };
+
+  const rename = async (appId: AppId, name: string) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const current = await api.get(appId);
+      const result = await api.save(appId, current.draft.revision, [{ op: "setApp", name }]);
+      if (result.ok) { refresh(); return; }
+      if (result.reason !== "stale_revision") throw new Error(result.message);
+    }
+    throw new Error("The App kept changing in another window. Try again.");
+  };
+
+  const remove = async (appId: AppId) => {
+    await api.remove(appId);
+    refresh();
+  };
+
+  if (open) {
+    return <StudioEditor key={open.draft.id} api={api} initial={open} apps={apps ?? []} servers={servers}
+      sites={webApps.map((w) => ({ id: w.id, name: w.name }))}
+      onBack={() => { setOpen(undefined); refresh(); }}
+      onDeleted={() => { setOpen(undefined); refresh(); }}
+      onChanged={(summary) => {
+        setTitle(summary.name);
+        setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
+      }}
+      openSite={(siteId) => {
+        if (!webApps.some((w) => w.id === siteId)) return false;
+        openWebApp(siteId);
+        return true;
+      }}
+      openIntegrations={() => openSettings("integrations")}
+      {...(initial?.editor ? { editorInitial: { ...initial.editor, ...(initial.now ? { now: initial.now } : {}) } } : {})} />;
+  }
+
+  return <div className="relative flex min-h-0 flex-1 flex-col">
+    {openError && <p className="mx-auto mt-4 w-full max-w-[880px] px-6 text-sm text-bad" role="alert">{openError}</p>}
+    <StudioLibrary apps={apps} {...(listError ? { error: listError } : {})} {...(opening ? { busy: `open:${opening}` } : {})} {...(initial?.now ? { now: initial.now } : {})}
+      onRetry={refresh} onOpen={(id) => void openApp(id)} onCreateBlank={createBlank} onCreateStarter={createStarter} onRename={rename} onDelete={remove} />
+    {opening && <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center"><span className="flex items-center gap-2 rounded-full border border-line bg-raised px-3 py-1 text-xs text-fg-2 shadow-pop"><Spinner size={12} /> Opening…</span></div>}
+  </div>;
+}

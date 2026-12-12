@@ -53,6 +53,17 @@ function manifest(over: Partial<MacroManifestInput> = {}): MacroManifestInput {
 
 type ToolImpl = (args: Record<string, unknown>, opts: McpCallOptions) => McpCallResult | Promise<McpCallResult>;
 
+/** The backend's `Mcp::Budget.from`: `_meta.budget.remainingCalls` counts THIS call; below 1 (or rows/timeout below 1) is refused. */
+function budgetRefusal(meta: Record<string, unknown> | undefined): string | null {
+  const b = (meta?.budget ?? {}) as Record<string, unknown>;
+  const present = (v: unknown) => v !== undefined && v !== null;
+  const rows = Math.min(...[b.maxRows, b.remainingRows].filter(present).map((v) => Math.trunc(Number(v))));
+  if (rows < 1) return "Row budget exhausted";
+  if (present(b.remainingCalls) && Math.trunc(Number(b.remainingCalls)) < 1) return "Call budget exhausted";
+  if (present(b.timeoutMs) && Math.trunc(Number(b.timeoutMs)) < 1) return "Deadline passed";
+  return null;
+}
+
 function fakeMcp(tools: Record<string, ToolImpl>) {
   const calls: { server: string; tool: string; args: Record<string, unknown>; opts: McpCallOptions }[] = [];
   return {
@@ -60,6 +71,8 @@ function fakeMcp(tools: Record<string, ToolImpl>) {
     get: (id: string) => (id === "db" || id === "crm" ? { id } : undefined),
     async callTool(server: string, tool: string, args: Record<string, unknown> = {}, opts: McpCallOptions = {}): Promise<McpCallResult> {
       calls.push({ server, tool, args, opts });
+      const refused = budgetRefusal(opts.meta as Record<string, unknown> | undefined);
+      if (refused) return { content: [{ type: "text", text: JSON.stringify({ error: refused }) }], structuredContent: { error: refused }, isError: true };
       const impl = tools[`${server}:${tool}`];
       if (!impl) return { content: [{ type: "text", text: `unknown tool ${tool}` }], isError: true };
       return impl(args, opts);
@@ -352,6 +365,20 @@ describe("MacroRunner", () => {
     expect(run.status).toBe("budget_exceeded");
     expect(run.error).toContain("maxMcpCalls");
     expect(mcp.calls).toHaveLength(2);
+    // remainingCalls counts the call it rides on: the last allowed call sends 1 (the backend refuses 0) and no third call is sent.
+    const sent = mcp.calls.map((c) => c.opts.meta as { budget: { remainingCalls: number }; helm: { remainingCalls: number } });
+    expect(sent.map((m) => m.budget.remainingCalls)).toEqual([2, 1]);
+    expect(sent.map((m) => m.helm.remainingCalls)).toEqual([2, 1]);
+
+    mcp.calls.length = 0;
+    store.save({
+      manifest: manifest({ id: "last", budget: { maxMcpCalls: 2 } }),
+      code: `export async function run(ctx) { await ctx.mcp.call("db","a"); return (await ctx.mcp.call("db","b")).ok }`,
+    });
+    const last = await runner.run("last");
+    expect(last.status).toBe("ok");
+    expect(last.resultJson).toBe(true);
+    expect(mcp.calls.map((c) => (c.opts.meta as { budget: { remainingCalls: number } }).budget.remainingCalls)).toEqual([2, 1]);
 
     store.save({
       manifest: manifest({ id: "rows", budget: { maxRowsReturned: 20 } }),
