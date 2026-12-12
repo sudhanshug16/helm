@@ -286,6 +286,14 @@ function registerIpc(): void {
   ipcMain.on(IPC.tabNotification, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabNotification(event.sender, payload);
   });
+  ipcMain.on(IPC.tabFocusQuery, (event) => {
+    // Synchronous: always answer, or the asking page's preload would block.
+    try {
+      event.returnValue = browserManager ? browserManager.tabFocusForPage(event.sender) : true;
+    } catch {
+      event.returnValue = true;
+    }
+  });
   ipcMain.on(IPC.tabBadge, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabBadge(event.sender, payload);
   });

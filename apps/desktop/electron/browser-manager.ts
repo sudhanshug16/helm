@@ -56,6 +56,7 @@ import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
 import { diag, urlSummary } from "./diagnostics";
 import { FocusController } from "./focus-controller";
+import { TabFocusTracker, type TabFocusInputs } from "./tab-focus-state";
 import { ChromeOverlays, type OverlayView } from "./chrome-overlay";
 import { chromeOverlayUrl } from "./chrome-overlay-html";
 
@@ -148,6 +149,16 @@ function uniqueDownloadPath(dir: string, rawName: string): string {
   return candidate;
 }
 
+/** Window events that change whether a host window is on screen (focus / blur are wired separately). */
+const WINDOW_SHOWN_EVENTS = ["minimize", "restore", "hide", "show"] as const;
+/**
+ * Re-checks of tab page focus after a window activation. Keyboard focus may reach the tab later
+ * (FocusController's restore and settle passes), and macOS may not report that move with a tab `focus` event.
+ */
+const TAB_FOCUS_SETTLE_MS = [60, 300] as const;
+/** A tab page's "unfocused" push waits this long so Chromium's blur/refocus on reload never reaches the page. */
+const TAB_UNFOCUS_COALESCE_MS = 50;
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class BrowserManager {
@@ -168,6 +179,12 @@ export class BrowserManager {
   private lastStageBounds?: { x: number; y: number; width: number; height: number };
   /** Who owns keyboard focus between the shell and the visible tab, restored across OS app switches. */
   private readonly focus: FocusController;
+  /** Focus state each tab's page observes (`document.hasFocus()`, window focus/blur). Read-only with respect to keyboard focus. */
+  private readonly tabFocus = new TabFocusTracker((tabId, focused) => {
+    const tab = this.tabs.get(tabId);
+    if (tab) this.sendTabOverlay(tab, EVENTS.tabFocusState, focused);
+  }, { unfocusDelayMs: TAB_UNFOCUS_COALESCE_MS });
+  private readonly tabFocusTimers = new Set<ReturnType<typeof setTimeout>>();
   /** Floating Omnibox / Find / status overlays stacked above every tab view (zero layout shift). */
   private readonly overlays: ChromeOverlays;
   /** A foreground Browser tab opened from a link: give its page keyboard focus once it is on screen. */
@@ -195,11 +212,20 @@ export class BrowserManager {
 
   private readonly onWinBlur = () => {
     this.focus.windowBlurred();
+    this.syncTabFocus();
     // ⌘Tab away eats the modifier's keyup: tell the shell ⌘ / Ctrl is no longer held (keycaps off, lock debounce starts).
     if (!this.disposed && !this.win.isDestroyed()) this.win.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup"));
   };
-  private readonly onWinFocus = () => this.focus.windowFocused();
-  private readonly onShellFocus = () => this.focus.shellFocused();
+  private readonly onWinFocus = () => {
+    this.focus.windowFocused();
+    this.syncTabFocusAfterActivation();
+  };
+  /** Main window minimized / restored / hidden / shown: tab pages follow (window focus itself is handled above). */
+  private readonly onWinShownChanged = () => this.syncTabFocus();
+  private readonly onShellFocus = () => {
+    this.focus.shellFocused();
+    this.syncTabFocus();
+  };
   /** Pointer input on the shell (`input-event` carries no key, so keys come from `onShellKey`). */
   private readonly onShellInput = (_event: Electron.Event, input: Electron.InputEvent) => {
     this.focus.shellInput({ type: input.type });
@@ -318,6 +344,7 @@ export class BrowserManager {
     perms.attachToSession(this.ses);
     this.win.on("blur", this.onWinBlur);
     this.win.on("focus", this.onWinFocus);
+    for (const name of WINDOW_SHOWN_EVENTS) this.win.on(name as "show", this.onWinShownChanged);
     this.win.webContents.on("focus", this.onShellFocus);
     this.win.webContents.on("input-event", this.onShellInput);
     this.win.webContents.on("before-input-event", this.onShellKey);
@@ -469,8 +496,17 @@ export class BrowserManager {
       },
     }, { tabOwnsFocus: true });
     const onPopTabFocus = () => popFocus.tabFocused(true);
-    popWin.on("focus", () => popFocus.windowFocused());
-    popWin.on("blur", () => popFocus.windowBlurred());
+    // The pop-out's own focus / visibility decides what its page observes, independently of the main window.
+    const syncPopTabFocus = () => this.syncTabFocus(tab);
+    popWin.on("focus", () => {
+      popFocus.windowFocused();
+      this.syncTabFocusAfterActivation(tab);
+    });
+    popWin.on("blur", () => {
+      popFocus.windowBlurred();
+      syncPopTabFocus();
+    });
+    for (const name of WINDOW_SHOWN_EVENTS) popWin.on(name as "show", syncPopTabFocus);
     popWin.webContents.on("focus", () => popFocus.shellFocused());
     tab.view.webContents.on("focus", onPopTabFocus);
     popWin.on("closed", () => popFocus.dispose());
@@ -484,6 +520,8 @@ export class BrowserManager {
         tab!.view.setVisible(false);
         this.win.contentView.addChildView(tab!.view);
         this.overlays.raise();
+        // Back in the main window, hidden until the shell shows it again.
+        this.syncTabFocus(tab);
       }
       this.emitPopoutChanged();
       this.tray.refreshAppMenu(appId);
@@ -493,6 +531,7 @@ export class BrowserManager {
     this.emitPopoutChanged();
     this.tray.refreshAppMenu(appId);
     if (!tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
+    this.syncTabFocus(tab);
     return { poppedOut: [...this.popouts.keys()] };
   }
 
@@ -700,6 +739,7 @@ export class BrowserManager {
       if (this.closedTabs.length > MAX_CLOSED_TABS) this.closedTabs.length = MAX_CLOSED_TABS;
     }
     this.tabs.delete(tabId);
+    this.tabFocus.forget(tabId);
     tab.generation++;
     for (const [appId, popped] of this.popouts) {
       if (popped.tabId !== tabId) continue;
@@ -1103,6 +1143,8 @@ export class BrowserManager {
         else this.focus.releaseToShell();
       }
     }
+    // A tab hidden here (another app / tab / shell view on screen) must stop observing focus.
+    this.syncTabFocus();
   }
 
   /** Hand keyboard focus to the on-screen tab. Pure focus move: no activation, routing or renderer echo. */
@@ -1284,6 +1326,7 @@ export class BrowserManager {
     if (!this.win.isDestroyed()) {
       this.win.removeListener("blur", this.onWinBlur);
       this.win.removeListener("focus", this.onWinFocus);
+      for (const name of WINDOW_SHOWN_EVENTS) this.win.removeListener(name as "show", this.onWinShownChanged);
       if (!this.win.webContents.isDestroyed()) {
         this.win.webContents.removeListener("focus", this.onShellFocus);
         this.win.webContents.removeListener("input-event", this.onShellInput);
@@ -1293,6 +1336,9 @@ export class BrowserManager {
     }
     for (const timer of this.preloadTimers) clearTimeout(timer);
     this.preloadTimers.clear();
+    for (const timer of this.tabFocusTimers) clearTimeout(timer);
+    this.tabFocusTimers.clear();
+    this.tabFocus.dispose();
     this.tray.dispose();
     this.icons.dispose();
     for (const popped of this.popouts.values()) {
@@ -1437,6 +1483,11 @@ export class BrowserManager {
       if (tab.info.appId) this.sendTabOverlay(tab, EVENTS.tabLoading, !contents.isDestroyed() && contents.isLoading());
     };
     contents.on("focus", () => this.onTabFocus(tab));
+    contents.on("blur", () => this.syncTabFocus(tab));
+    // Clicks / key presses in the page prove it holds focus (covers a focus move no event reported).
+    contents.on("input-event", (_event, input) => {
+      if (input.type === "mouseDown" || input.type === "rawKeyDown") this.syncTabFocus(tab);
+    });
     contents.on("did-start-loading", () => {
       refresh();
       syncFramelessLoading();
@@ -1447,6 +1498,8 @@ export class BrowserManager {
     });
     contents.on("dom-ready", () => {
       syncFramelessLoading();
+      // The page read its starting state from `tabFocusForPage`; re-push in case an update raced the navigation.
+      this.syncTabFocus(tab, true);
     });
     contents.on("did-start-navigation", (_event, _url, _isInPlace, isMainFrame) => {
       if (!isMainFrame) return;
@@ -1542,6 +1595,57 @@ export class BrowserManager {
     contents.on("context-menu", (_event, params) => this.contextMenu(tab, params));
   }
 
+  /* --------------------------- tab page focus state -------------------------- */
+
+  /** Inputs for whether `tab`'s page is really focused, read from its host window (pop-out or main). */
+  private tabFocusInputs(tab: Tab): TabFocusInputs {
+    const popped = [...this.popouts.values()].find((pop) => pop.tabId === tab.info.tabId);
+    const host = popped?.window ?? this.win;
+    const contents = tab.view.webContents;
+    if (this.disposed || host.isDestroyed() || contents.isDestroyed()) {
+      return { hostFocused: false, hostShown: false, tabShown: false, tabHasFocus: false };
+    }
+    return {
+      hostFocused: host.isFocused(),
+      hostShown: host.isVisible() && !host.isMinimized(),
+      tabShown: popped ? true : this.visibleId === tab.info.tabId && tab.view.getVisible(),
+      tabHasFocus: contents.isFocused(),
+    };
+  }
+
+  /**
+   * Push each tab page's real focus state (or just `tab`'s) when it changed. Only reads window / view
+   * state: keyboard focus is FocusController's job, and nothing here moves it.
+   */
+  private syncTabFocus(tab?: Tab, force = false): void {
+    if (this.disposed) return;
+    const targets = tab ? (this.tabs.get(tab.info.tabId) === tab ? [tab] : []) : [...this.tabs.values()];
+    for (const item of targets) this.tabFocus.sync(item.info.tabId, this.tabFocusInputs(item), force);
+  }
+
+  /** A host window became key: sync now, then again once FocusController's restore / settle passes ran. */
+  private syncTabFocusAfterActivation(tab?: Tab): void {
+    this.syncTabFocus(tab);
+    for (const ms of TAB_FOCUS_SETTLE_MS) {
+      const timer = setTimeout(() => {
+        this.tabFocusTimers.delete(timer);
+        this.syncTabFocus(tab);
+      }, ms);
+      this.tabFocusTimers.add(timer);
+    }
+  }
+
+  /**
+   * Starting focus state for a tab page's bridge, asked synchronously by its preload before page
+   * scripts run. A background-preloaded Web App starts unfocused. Unknown senders (not a Helm tab)
+   * get `true`, which leaves the page on Chromium's native focus state.
+   */
+  tabFocusForPage(sender: WebContents): boolean {
+    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    if (!tab) return true;
+    return this.tabFocus.initial(tab.info.tabId, this.tabFocusInputs(tab));
+  }
+
   /**
    * A tab's page gained keyboard focus. The on-screen tab: the user (or Helm) focused it. A hidden
    * tab: Electron focuses any attached view that loads a page — a background link tab, a preloaded
@@ -1550,6 +1654,7 @@ export class BrowserManager {
    */
   private onTabFocus(tab: Tab): void {
     if (this.disposed) return;
+    this.syncTabFocus(tab);
     if (this.visibleId === tab.info.tabId) {
       this.focus.tabFocused(true);
       return;

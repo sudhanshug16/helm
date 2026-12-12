@@ -3,13 +3,18 @@
  * Captures `window.Notification` and `ServiceWorkerRegistration.prototype.showNotification`
  * in the page's main world so Helm can parse and resurface notifications (e.g. Slack)
  * with click-to-focus & deep-link support, without duplicating raw Chromium popups.
+ * Also keeps the page's focus state (`document.hasFocus()`, `window` focus/blur) in line with
+ * Helm's (see tab-focus-state.ts), so Slack & co. notify while Helm is in the background.
  */
 import { ipcRenderer, webFrame } from "electron";
 import { EVENTS, IPC } from "./channels";
 import { deepActiveElement, isEditableElement, navHistoryKey, navMouseButton } from "../src/lib/nav-history";
+import { tabFocusBridgeScript, tabFocusEventNames } from "./tab-focus-state";
 
 const NONCE = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
 const CLICK_EVENT = `helm-notif-click-${NONCE}`;
+const FOCUS_EVENT_BASE = `helm-focus-${NONCE}`;
+const FOCUS_EVENTS = tabFocusEventNames(FOCUS_EVENT_BASE);
 
 const PAGE_BRIDGE_SCRIPT = `(function() {
   if (window.__helmNotificationBridge) return;
@@ -370,8 +375,25 @@ window.addEventListener("mouseup", (event) => {
 
 const UNTOUCHED_AUTH_HOST = /(?:^|\.)(?:accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|idmsa\.apple\.com)$/i;
 
+/** Helm's focus state for this page as it starts (a background-preloaded Web App starts unfocused). */
+function initialTabFocus(): boolean {
+  try {
+    const focused: unknown = ipcRenderer.sendSync(IPC.tabFocusQuery);
+    return typeof focused === "boolean" ? focused : true;
+  } catch {
+    return true; // Unknown: the bridge then follows Chromium's own focus state.
+  }
+}
+
+// Main → page focus updates. Events dispatched here (isolated world) reach the main-world bridge's listeners.
+ipcRenderer.on(EVENTS.tabFocusState, (_event, focused: unknown) => {
+  if (typeof focused !== "boolean") return;
+  window.dispatchEvent(new Event(focused ? FOCUS_EVENTS.focused : FOCUS_EVENTS.unfocused));
+});
+
 // Inject before page scripts run so apps like Slack immediately see Notification.permission === "granted".
 // Skip identity-provider sign-in pages so Google/Microsoft/Apple auth see untouched native browser APIs.
 if (!UNTOUCHED_AUTH_HOST.test(window.location.hostname || "")) {
   void webFrame.executeJavaScript(PAGE_BRIDGE_SCRIPT).catch(() => {});
+  void webFrame.executeJavaScript(tabFocusBridgeScript(initialTabFocus(), FOCUS_EVENT_BASE)).catch(() => {});
 }

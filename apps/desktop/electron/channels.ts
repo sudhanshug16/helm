@@ -64,6 +64,8 @@ export const IPC = {
   /** Shell → main: a mouse Back / Forward button or BrowserBack / BrowserForward key on the shell (de-duplicated against `app-command`). */
   navHistoryInput: "helm:nav-history:input",
   tabBadge: "helm:tab:badge",
+  /** Tab preload → main (sync): Helm's focus state for the page that is starting (see tab-focus-state.ts). */
+  tabFocusQuery: "helm:tab:focus-query",
   appBadge: "helm:app:badge",
   dictationConfigureShortcut: "helm:dictation:configure-shortcut",
   dictationUpdateHud: "helm:dictation:update-hud",
@@ -140,6 +142,8 @@ export const EVENTS = {
   tabNotificationClick: "helm-tab-notification-click",
   tabTargetUrl: "helm-tab-target-url",
   tabLoading: "helm-tab-loading",
+  /** Main → tab preload: whether the page is really focused (host window key + tab on screen + tab holds focus). */
+  tabFocusState: "helm-tab-focus-state",
   dictationToggle: "helm-dictation-toggle",
   dictationCancel: "helm-dictation-cancel",
   permissionsChanged: "helm-permissions-changed",

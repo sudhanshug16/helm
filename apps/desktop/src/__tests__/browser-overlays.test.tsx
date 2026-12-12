@@ -185,6 +185,8 @@ function boundsHarness(defs: { tabId: number; appId?: string; url?: string }[], 
     focus: { focusTab: () => { focus.focusTab++; }, releaseToShell: () => { focus.releaseToShell++; } },
     activate: (tabId: number) => { activated.push(tabId); },
     sendTabOverlay: () => {},
+    // Page focus-state sync (tab-focus-state.ts) is covered by tab-focus-state.test.ts.
+    syncTabFocus: () => {},
     win: { isDestroyed: () => false, webContents: { send: () => {} } },
     ...extra,
   };
@@ -728,6 +730,7 @@ describe("background tabs never keep keyboard focus (Electron focuses any attach
     const self = {
       disposed: false, visibleId: 1, popouts: new Map([["app_x", { window: {}, tabId: 3 }]]),
       focus: { tabFocused: (visible: boolean) => calls.push(`tabFocused:${visible}`), focusStolen: () => calls.push("focusStolen") },
+      syncTabFocus: () => {},
     };
     const mk = (tabId: number) => ({ info: { tabId } });
     proto.onTabFocus.call(self, mk(1));
