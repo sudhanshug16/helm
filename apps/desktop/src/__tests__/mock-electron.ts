@@ -71,6 +71,7 @@ export function installMockElectron(): void {
     nativeTheme: { shouldUseDarkColors: false, on: () => {} },
     BaseWindow: class {},
     powerMonitor: { on: () => {} },
+    powerSaveBlocker: { start: () => 0, stop: () => {}, isStarted: () => false },
     Tray: class {},
     app: { getPath: () => "/tmp", getVersion: () => "0.0.0", isPackaged: false, isReady: () => false, whenReady: () => new Promise(() => {}), on: () => {}, once: () => {} },
     session: { fromPartition: () => ({}) },

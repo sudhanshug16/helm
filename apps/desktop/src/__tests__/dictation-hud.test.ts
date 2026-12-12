@@ -586,4 +586,67 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     const pkg = readFileSync(join(import.meta.dir, "..", "..", "package.json"), "utf8");
     expect(pkg).toContain("electron/dictation-hud-preload.ts --target=node --external=electron --outfile=dist-electron/dictation-hud-preload.cjs");
   });
+
+  test("prevents display sleep across listening/transcribing/polishing and releases on finish or dispose", async () => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const hud = fakeHud();
+    const main = fakeMain();
+    let nextId = 10;
+    const active = new Map<number, string>();
+    const started: string[] = [];
+    const stopped: number[] = [];
+    const blocker = {
+      start: (type: "prevent-app-suspension" | "prevent-display-sleep") => {
+        const id = ++nextId;
+        active.set(id, type);
+        started.push(type);
+        return id;
+      },
+      stop: (id: number) => {
+        active.delete(id);
+        stopped.push(id);
+      },
+      isStarted: (id: number) => active.has(id),
+    };
+
+    const manager = new DictationManager(main.win as never, {
+      platform: "darwin",
+      spoolDir: "/nonexistent",
+      screen: screenApi as never,
+      createHudWindow: hud.create,
+      powerSaveBlocker: blocker,
+    });
+
+    // Repeated 15fps listening updates acquire only one prevent-display-sleep blocker.
+    manager.updateHud({ phase: "listening", mode: "dictate", level: 0.2, durationMs: 100 });
+    manager.updateHud({ phase: "listening", mode: "dictate", level: 0.8, durationMs: 500 });
+    expect(started).toEqual(["prevent-display-sleep"]);
+    expect(active.size).toBe(1);
+
+    // Stays held through transcribing & polishing so the screen doesn't lock before paste lands.
+    manager.updateHud({ phase: "transcribing", mode: "dictate", durationMs: 4200 });
+    manager.updateHud({ phase: "polishing", mode: "dictate", durationMs: 4200 });
+    expect(started).toEqual(["prevent-display-sleep"]);
+    expect(active.size).toBe(1);
+
+    // Released immediately on done (without waiting for HUD fade-out timer).
+    manager.updateHud({ phase: "done", mode: "dictate" });
+    expect(active.size).toBe(0);
+    expect(stopped).toEqual([11]);
+
+    // Starts a fresh blocker on the next dictation and releases on error.
+    manager.updateHud({ phase: "listening", mode: "agent", level: 0.4, durationMs: 200 });
+    expect(started).toEqual(["prevent-display-sleep", "prevent-display-sleep"]);
+    expect(active.size).toBe(1);
+    manager.updateHud({ phase: "error", mode: "agent", detail: "Network error" });
+    expect(active.size).toBe(0);
+    expect(stopped).toEqual([11, 12]);
+
+    // Releases cleanly if disposed mid-dictation.
+    manager.updateHud({ phase: "listening", mode: "dictate", level: 0.3, durationMs: 300 });
+    expect(active.size).toBe(1);
+    manager.dispose();
+    expect(active.size).toBe(0);
+    expect(stopped).toEqual([11, 12, 13]);
+  });
 });

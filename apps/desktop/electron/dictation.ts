@@ -12,7 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  app, BrowserWindow, clipboard, globalShortcut, screen, shell, systemPreferences, type WebContents,
+  app, BrowserWindow, clipboard, globalShortcut, powerSaveBlocker, screen, shell, systemPreferences, type WebContents,
 } from "electron";
 import type {
   DesktopDictationHudState, DesktopDictationPermissions, DesktopDictationSpool,
@@ -147,6 +147,8 @@ export interface DictationManagerOptions {
   createHudWindow?: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow;
   /** Override for tests: display / cursor geometry. */
   screen?: Pick<Electron.Screen, "getAllDisplays" | "getCursorScreenPoint" | "getDisplayNearestPoint" | "getDisplayMatching">;
+  /** Override for tests: Electron `powerSaveBlocker` (prevents display sleep / screen lock while dictating). */
+  powerSaveBlocker?: Pick<Electron.PowerSaveBlocker, "start" | "stop" | "isStarted">;
 }
 
 /** What the pill page renders (renderer state + main-owned mic list / drag state). */
@@ -233,6 +235,8 @@ export class DictationManager {
   private drag?: { offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean };
   private readonly positionPath: string;
   private hideTimer?: ReturnType<typeof setTimeout>;
+  /** Active `prevent-display-sleep` blocker ID while dictating / transcribing / polishing so the laptop never locks mid-talk. */
+  private sleepBlockerId?: number;
   private disposed = false;
   private shortcutGeneration = 0;
 
@@ -670,10 +674,36 @@ export class DictationManager {
     }
   }
 
+  private get powerSaveBlockerApi() {
+    return this.opts.powerSaveBlocker ?? powerSaveBlocker;
+  }
+
+  /** Hold a `prevent-display-sleep` OS assertion while dictating so long talks never dim or lock the screen. */
+  private setSleepBlocked(active: boolean): void {
+    const api = this.powerSaveBlockerApi;
+    if (!api) return;
+    if (active) {
+      if (this.sleepBlockerId !== undefined) return;
+      try {
+        this.sleepBlockerId = api.start("prevent-display-sleep");
+        diag.info("dictation", "display sleep blocked", { id: this.sleepBlockerId });
+      } catch { /* ignore in test/headless stubs */ }
+      return;
+    }
+    const id = this.sleepBlockerId;
+    if (id === undefined) return;
+    this.sleepBlockerId = undefined;
+    try {
+      if (api.isStarted(id)) api.stop(id);
+      diag.info("dictation", "display sleep unblocked", { id });
+    } catch { /* ignore */ }
+  }
+
   updateHud(state: DesktopDictationHudState): void {
     if (this.disposed) return;
     clearTimeout(this.hideTimer);
     this.setCancelShortcut(state.phase === "listening");
+    this.setSleepBlocked(state.phase === "listening" || state.phase === "transcribing" || state.phase === "polishing");
     this.hudState = state;
 
     if (state.phase === "idle") {
@@ -924,6 +954,7 @@ export class DictationManager {
     this.modifierMonitors.dictate.dispose();
     this.modifierMonitors.agent.dispose();
     this.setCancelShortcut(false);
+    this.setSleepBlocked(false);
     if (this.hud && !this.hud.isDestroyed()) {
       try { this.hideHud(); this.hud.destroy(); } catch { /* ignore */ }
     }
