@@ -391,6 +391,10 @@ function registerIpc(): void {
   handle(IPC.dictationPermissions, () => dictation().getPermissions());
   handle(IPC.dictationRequestPermission, (kind: "microphone" | "accessibility") => dictation().requestPermission(kind));
   handle(IPC.dictationFocusMain, () => dictation().focusMainWindow());
+  // Sent by the Dictation Pill page (not the shell): DictationManager only accepts it from its own HUD window.
+  ipcMain.on(IPC.dictationHudAction, (event, action) => {
+    dictationManager?.handleHudAction(event.sender, action);
+  });
 
   handle(IPC.permissionsSnapshot, () => permissions().snapshot());
   handle(IPC.permissionsRequestOs, (kind: Parameters<PermissionsManager["requestOsPermission"]>[0]) => permissions().requestOsPermission(kind));
@@ -582,6 +586,7 @@ if (!app.requestSingleInstanceLock()) {
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),
       appRoot: appRoot(),
+      hudPreloadPath: join(appRoot(), "dist-electron/dictation-hud-preload.cjs"),
     });
     clipsManager = new ClipsManager(app.getPath("userData"), () => mainWindow);
     screenPointManager = new ScreenPointManager({

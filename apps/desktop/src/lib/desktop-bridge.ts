@@ -79,6 +79,28 @@ export interface DesktopDictationHudState {
   mode?: DesktopDictationMode;
   /** Target agent name for agent-mode HUD labels. */
   target?: string;
+  /** Microphone switcher on the pill (connected mics, active one, temporary override). */
+  mic?: DesktopDictationMicState;
+}
+
+export interface DesktopDictationMicDevice {
+  deviceId: string;
+  label: string;
+}
+
+export interface DesktopDictationMicState {
+  /** Device currently captured (or to be captured next). */
+  activeId?: string;
+  activeLabel?: string;
+  /** The saved setup default's device (tagged "Default" in the pill's list). */
+  defaultId?: string;
+  /** Using a temporary in-memory override instead of the saved setup default. */
+  isTemporary?: boolean;
+  /** A mid-recording switch is opening the new mic. */
+  switching?: boolean;
+  /** Short non-fatal note (e.g. the new mic failed to open; still on the previous one). */
+  error?: string;
+  devices: DesktopDictationMicDevice[];
 }
 
 export interface DesktopDictationSpool {
@@ -147,6 +169,10 @@ export interface DesktopDictationApi {
     view?: DesktopDictationViewInfo;
   }) => void): () => void;
   onCancel(listener: () => void): () => void;
+  /** A mic picked in the Dictation Pill (`null` = back to the saved setup default). Older builds lack it. */
+  onSelectMic?(listener: (payload: { deviceId: string | null }) => void): () => void;
+  /** The pill's mic list opened: re-enumerate inputs and push a fresh `mic` state. */
+  onRequestMics?(listener: () => void): () => void;
 }
 
 export interface DesktopBrowserApi {

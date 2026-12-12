@@ -470,15 +470,16 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     manager.dispose();
   });
 
-  test("floating HUD has a distinct violet Talk to Agent identity", () => {
+  test("floating HUD has a distinct violet Talk to Agent identity", async () => {
+    const { hudHtml } = await import("../../electron/dictation-hud-html");
+    const page = hudHtml(false);
+    expect(page).toContain("#8b5cf6");
+    expect(page).toContain("#a78bfa");
+    expect(page).toContain('"Listening for " + who');
+    expect(page).toContain('"Sent to " + who + " \\u2713"');
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
-    expect(main).toContain("#8b5cf6");
-    expect(main).toContain("#a78bfa");
-    expect(main).toContain('"Listening for " + who');
-    expect(main).toContain('"Sent to " + who + " ✓"');
     expect(main).not.toContain("hud.setIgnoreMouseEvents(true)");
     expect(main).toContain("movable: true");
-    expect(main).toContain("app-region: drag");
   });
 
   test("the listening pill remembers a drag across monitors and remains reachable when displays change", async () => {

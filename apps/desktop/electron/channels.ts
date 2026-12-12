@@ -82,6 +82,8 @@ export const IPC = {
   dictationPermissions: "helm:dictation:permissions",
   dictationRequestPermission: "helm:dictation:request-permission",
   dictationFocusMain: "helm:dictation:focus-main",
+  /** Dictation Pill page → main: drag layout / mic picker actions (validated against the HUD window). */
+  dictationHudAction: "helm:dictation:hud-action",
   permissionsSnapshot: "helm:permissions:snapshot",
   permissionsRequestOs: "helm:permissions:request-os",
   permissionsOpenOsSettings: "helm:permissions:open-os-settings",
@@ -148,6 +150,12 @@ export const EVENTS = {
   tabFocusState: "helm-tab-focus-state",
   dictationToggle: "helm-dictation-toggle",
   dictationCancel: "helm-dictation-cancel",
+  /** Main → shell: a mic was picked in the Dictation Pill (`{ deviceId: string | null }`). */
+  dictationSelectMic: "helm-dictation-select-mic",
+  /** Main → shell: the pill's mic list opened; refresh the connected inputs. */
+  dictationRequestMics: "helm-dictation-request-mics",
+  /** Main → Dictation Pill page: the latest render state. */
+  dictationHudState: "helm-dictation-hud-state",
   permissionsChanged: "helm-permissions-changed",
   permissionsOsBlocked: "helm-permissions-os-blocked",
   clipHudCommand: "helm-clip-hud-command",

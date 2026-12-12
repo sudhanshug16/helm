@@ -1,8 +1,13 @@
 import type { AgentRole, DictationConfig, Thread, ThreadId } from "@helm/protocol";
-import { getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMode, type DesktopShortcutRegistration } from "./desktop-bridge";
+import {
+  getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMicState, type DesktopDictationMode, type DesktopShortcutRegistration,
+} from "./desktop-bridge";
 import { captureTalkContext, type TalkContextSnapshot } from "./activity-sharing";
 import type { OsFocusInfo } from "./activity-tracker";
-import { enumerateLiveAudioInputs, resolveActiveMic } from "./mic-profiles";
+import {
+  enumerateLiveAudioInputs, readMicProfiles, resolveActiveDictationMic, shortMicLabel,
+  type ActiveDictationMic, type AudioInputDevice, type TemporaryMicOverride,
+} from "./mic-profiles";
 import { noteDiagnostic } from "./renderer-diagnostics";
 import { formatTalkToAgentMessage } from "./talk-context";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
@@ -33,6 +38,8 @@ export interface DictationLiveState {
   partialText?: string;
   streaming?: boolean;
   lastError?: DictationErrorInfo;
+  /** Mic switcher state shown on the Dictation Pill. */
+  mic?: DesktopDictationMicState;
 }
 
 type Listener = (state: DictationLiveState) => void;
@@ -49,6 +56,7 @@ function emit(next: Partial<DictationLiveState>) {
     detail: state.detail,
     mode: state.mode,
     ...(state.mode === "agent" && state.target && { target: state.target }),
+    ...(state.mic && { mic: state.mic }),
   });
   for (const listener of listeners) listener(state);
 }
@@ -141,8 +149,19 @@ interface ActiveSession {
   audioPath?: string;
   onText?: (text: string) => void;
   recorder: MediaRecorder;
+  /** The mic currently feeding the recording (replaced by a mid-recording switch). */
   stream: MediaStream;
-  audioCtx?: AudioContext;
+  /** Device behind `stream` (`undefined` = OS default whose id is unknown). */
+  deviceId?: string;
+  deviceLabel?: string;
+  /** Web Audio graph: mic source → analyser (HUD bars) + destination (MediaRecorder), when available. */
+  graph?: AudioGraph;
+  /** Mic switches / disconnect fallbacks, one at a time. */
+  micQueue: Promise<unknown>;
+  /** Short HUD note (e.g. a failed switch) until `noteUntil`. */
+  note?: string;
+  noteUntil?: number;
+  removeDeviceListener?: () => void;
   meterTimer?: ReturnType<typeof setInterval>;
   chunks: Blob[];
   spoolQueue: Promise<unknown>;
@@ -251,12 +270,284 @@ export async function resendVoiceToAgent(text: string): Promise<string> {
   return sent.role.name;
 }
 
-function cleanupAudio(session: ActiveSession) {
-  if (session.meterTimer) clearInterval(session.meterTimer);
-  for (const track of session.stream.getTracks()) {
+function stopTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
     try { track.stop(); } catch { /* ignore */ }
   }
-  try { void session.audioCtx?.close(); } catch { /* ignore */ }
+}
+
+function cleanupAudio(session: ActiveSession) {
+  if (session.meterTimer) clearInterval(session.meterTimer);
+  session.removeDeviceListener?.();
+  session.removeDeviceListener = undefined;
+  stopTracks(session.stream);
+  try { session.graph?.source.disconnect(); } catch { /* ignore */ }
+  try { void session.graph?.ctx.close().catch(() => {}); } catch { /* ignore */ }
+}
+
+/* --------------------- microphone graph & hot-switching --------------------- */
+
+interface AudioGraph {
+  ctx: AudioContext;
+  source: MediaStreamAudioSourceNode;
+  analyser: AnalyserNode;
+  /** Feeds MediaRecorder; absent = record the mic stream directly (no mid-recording switch). */
+  destination?: MediaStreamAudioDestinationNode;
+}
+
+type AudioContextCtor = new (options?: AudioContextOptions & { sinkId?: unknown }) => AudioContext;
+
+function audioContextCtor(): AudioContextCtor | undefined {
+  const g = globalThis as { AudioContext?: AudioContextCtor; webkitAudioContext?: AudioContextCtor };
+  return g.AudioContext ?? g.webkitAudioContext;
+}
+
+function newAudioContext(AudioCtx: AudioContextCtor): AudioContext {
+  // No output device: capture keeps running when the system output moves (e.g. headphones connect).
+  try { return new AudioCtx({ sinkId: { type: "none" } }); } catch { return new AudioCtx(); }
+}
+
+/**
+ * mic → analyser (+ → MediaStreamAudioDestinationNode). Recording from the destination's stream
+ * lets a mid-recording mic switch swap only the source node: the MediaRecorder, its container
+ * header and the disk spool keep going. Falls back to metering only (`destination` unset) when
+ * Web Audio lacks the node or the context will not run, and to `undefined` without Web Audio.
+ */
+async function createAudioGraph(stream: MediaStream): Promise<AudioGraph | undefined> {
+  const AudioCtx = audioContextCtor();
+  if (!AudioCtx) return undefined;
+  let ctx: AudioContext | undefined;
+  try {
+    ctx = newAudioContext(AudioCtx);
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    const graph: AudioGraph = { ctx, source, analyser };
+    if (typeof ctx.createMediaStreamDestination === "function") {
+      try {
+        const destination = ctx.createMediaStreamDestination();
+        try { destination.channelCount = 1; destination.channelCountMode = "explicit"; } catch { /* keep defaults */ }
+        source.connect(destination);
+        if (ctx.state !== "running") {
+          await Promise.race([ctx.resume().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 600))]);
+        }
+        // A suspended context would record silence: record the mic directly instead.
+        if (ctx.state === "running") graph.destination = destination;
+        else try { source.disconnect(destination); } catch { /* ignore */ }
+      } catch { /* metering only */ }
+    }
+    return graph;
+  } catch {
+    try { void ctx?.close().catch(() => {}); } catch { /* ignore */ }
+    return undefined;
+  }
+}
+
+function micConstraints(deviceId?: string): MediaTrackConstraints {
+  const rawCapture = cachedConfig?.rawCapture !== false;
+  return {
+    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    channelCount: 1,
+    echoCancellation: !rawCapture,
+    noiseSuppression: !rawCapture,
+    autoGainControl: !rawCapture,
+  };
+}
+
+/** In-memory temporary mic override (never written to the saved mic profiles). */
+let temporaryMic: TemporaryMicOverride | null = null;
+/** Last enumerated live inputs (`undefined` until enumerated once). */
+let knownDevices: AudioInputDevice[] | undefined;
+
+function resolveMicChoice(devices: readonly AudioInputDevice[] = knownDevices ?? []): ActiveDictationMic {
+  return resolveActiveDictationMic(devices, readMicProfiles(), temporaryMic);
+}
+
+async function refreshKnownDevices(): Promise<AudioInputDevice[]> {
+  try {
+    knownDevices = await enumerateLiveAudioInputs();
+  } catch { /* keep the last list */ }
+  return knownDevices ?? [];
+}
+
+/**
+ * Set (or with `null`, clear) the temporary mic for Dictation. In memory only: the saved setup default
+ * in `mic-profiles.ts` is untouched. Picking the setup default itself clears the override. Returns the
+ * override now in effect.
+ */
+export function setTemporaryMic(deviceId: string | null, devices: readonly AudioInputDevice[] = knownDevices ?? []): TemporaryMicOverride | null {
+  if (!deviceId) {
+    temporaryMic = null;
+    return null;
+  }
+  const device = devices.find((d) => d.deviceId === deviceId);
+  const candidate = { deviceId, label: device?.label ?? (temporaryMic?.deviceId === deviceId ? temporaryMic.label : "") };
+  temporaryMic = resolveActiveDictationMic(devices, readMicProfiles(), candidate).override;
+  return temporaryMic;
+}
+
+/**
+ * The temporary mic override, if its device is still connected (checked against `devices`, else the
+ * last enumerated inputs). A disconnected override is cleared, so Dictation falls back to the setup default.
+ */
+export function getTemporaryMic(devices: readonly AudioInputDevice[] | undefined = knownDevices): TemporaryMicOverride | null {
+  if (!temporaryMic || !devices) return temporaryMic;
+  temporaryMic = resolveActiveDictationMic(devices, readMicProfiles(), temporaryMic).override;
+  return temporaryMic;
+}
+
+function buildMicState(extra: { switching?: boolean; error?: string } = {}): DesktopDictationMicState {
+  const devices = knownDevices ?? [];
+  const choice = resolveMicChoice(devices);
+  const session = active;
+  const activeId = session ? session.deviceId : choice.device?.deviceId;
+  const activeLabel = session
+    ? (session.deviceLabel ?? devices.find((d) => d.deviceId === activeId)?.label)
+    : choice.device?.label;
+  return {
+    ...(activeId && { activeId }),
+    ...(activeLabel && { activeLabel }),
+    ...(choice.defaultDevice && { defaultId: choice.defaultDevice.deviceId }),
+    isTemporary: Boolean(temporaryMic && activeId && temporaryMic.deviceId === activeId),
+    ...(extra.switching && { switching: true }),
+    ...(extra.error && { error: extra.error }),
+    devices: devices.map(({ deviceId, label }) => ({ deviceId, label })),
+  };
+}
+
+function emitMic(extra: { switching?: boolean; error?: string } = {}): void {
+  const mic = buildMicState(extra);
+  emit({ mic, activeMicLabel: mic.activeLabel ?? state.activeMicLabel });
+}
+
+function noteOnHud(session: ActiveSession, note: string): void {
+  session.note = note;
+  session.noteUntil = Date.now() + 3500;
+}
+
+function watchMicEnded(session: ActiveSession, stream: MediaStream): void {
+  for (const track of stream.getAudioTracks()) {
+    track.addEventListener("ended", () => {
+      if (active !== session || session.stopping || session.cancelled || session.stream !== stream) return;
+      void enqueueMic(session, () => recoverFromEndedMic(session, stream));
+    });
+  }
+}
+
+function enqueueMic(session: ActiveSession, task: () => Promise<void>): Promise<void> {
+  const run = session.micQueue.then(task, task);
+  session.micQueue = run.catch(() => {});
+  return run;
+}
+
+/** Open `deviceId` (undefined = OS default) and swap it into the live graph; the recorder never stops. */
+async function hotSwapMic(session: ActiveSession, deviceId: string | undefined): Promise<boolean> {
+  const graph = session.graph;
+  if (!graph?.destination) return false;
+  const next = await navigator.mediaDevices.getUserMedia({ audio: micConstraints(deviceId) });
+  if (active !== session || session.stopping || session.cancelled) {
+    stopTracks(next);
+    return false;
+  }
+  const source = graph.ctx.createMediaStreamSource(next);
+  // Connect the new mic before dropping the old one so the recording has no gap.
+  source.connect(graph.analyser);
+  source.connect(graph.destination);
+  try { graph.source.disconnect(); } catch { /* ignore */ }
+  const previous = session.stream;
+  graph.source = source;
+  session.stream = next;
+  const track = next.getAudioTracks()[0];
+  session.deviceId = track?.getSettings?.().deviceId || deviceId;
+  session.deviceLabel = track?.label || (knownDevices ?? []).find((d) => d.deviceId === session.deviceId)?.label;
+  watchMicEnded(session, next);
+  stopTracks(previous);
+  noteDiagnostic("dictation", "mic switched mid-recording", { temporary: Boolean(temporaryMic) });
+  return true;
+}
+
+/** The recording mic went away: fall back to the setup default and keep recording, else finish & save. */
+async function recoverFromEndedMic(session: ActiveSession, stream: MediaStream): Promise<void> {
+  if (active !== session || session.stopping || session.cancelled || session.stream !== stream) return;
+  if (session.graph?.destination) {
+    await refreshKnownDevices();
+    if (temporaryMic && temporaryMic.deviceId === session.deviceId) temporaryMic = null;
+    const choice = resolveMicChoice();
+    const target = choice.device?.deviceId;
+    if (target !== session.deviceId) {
+      try {
+        if (await hotSwapMic(session, target)) {
+          const name = shortMicLabel(session.deviceLabel ?? "default mic");
+          noteOnHud(session, `Mic disconnected · using ${name}`);
+          emitMic();
+          useHelmStore.getState().notify(`Microphone disconnected — switched to ${name}. Still recording.`);
+          return;
+        }
+      } catch { /* finish & save below */ }
+    }
+  }
+  if (active === session && !session.stopping && !session.cancelled) {
+    useHelmStore.getState().notify("Microphone disconnected — finishing & saving your recording.");
+    void stopDictation({ tailDrainMs: 0 });
+  }
+}
+
+/** Re-enumerate inputs (pill list opened / `devicechange`); a disconnected temporary mic falls back. */
+export async function refreshDictationMics(): Promise<void> {
+  const had = temporaryMic;
+  await refreshKnownDevices();
+  const choice = resolveMicChoice();
+  temporaryMic = choice.override;
+  const session = active;
+  if (session && !session.stopping && had && choice.overrideDisconnected && session.deviceId === had.deviceId && session.graph?.destination) {
+    // The `ended` handler usually gets here first; this covers devices that vanish without ending the track.
+    await enqueueMic(session, async () => {
+      if (active !== session || session.stopping || session.deviceId !== had.deviceId) return;
+      try { await hotSwapMic(session, resolveMicChoice().device?.deviceId); } catch { /* the ended handler will finish & save */ }
+    });
+  }
+  if (session || state.phase === "listening") emitMic();
+}
+
+/**
+ * Switch the Dictation mic from the pill (`null` = back to the setup default). Mid-recording, the new mic
+ * is hot-swapped into the same recording; if it fails to open, the previous mic keeps recording.
+ */
+export async function switchDictationMic(deviceId: string | null): Promise<void> {
+  const previousOverride = temporaryMic;
+  await refreshKnownDevices();
+  setTemporaryMic(deviceId);
+  const session = active;
+  if (!session || session.stopping) {
+    emitMic();
+    return;
+  }
+  await enqueueMic(session, async () => {
+    if (active !== session || session.stopping) return;
+    const target = resolveMicChoice().device;
+    if (target?.deviceId === session.deviceId) {
+      emitMic();
+      return;
+    }
+    if (!session.graph?.destination) {
+      noteOnHud(session, "New mic applies to your next dictation");
+      emitMic();
+      return;
+    }
+    emitMic({ switching: true });
+    try {
+      await hotSwapMic(session, target?.deviceId);
+      emitMic();
+    } catch (error) {
+      temporaryMic = previousOverride;
+      const wanted = shortMicLabel(target?.label ?? "that mic");
+      const current = shortMicLabel(session.deviceLabel ?? "current mic");
+      noteOnHud(session, `Couldn't open ${wanted} · still on ${current}`);
+      noteDiagnostic("dictation", "mic switch failed", { error: errorText(error) }, "warn");
+      emitMic({ error: `Couldn't open ${wanted}` });
+    }
+  });
 }
 
 /**
@@ -322,14 +613,17 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
   }
 
   const desktop = getDesktopBridge()?.dictation;
-  const rawCapture = cachedConfig?.rawCapture !== false;
   let chosenDeviceId: string | undefined;
   let chosenMicLabel: string | undefined;
   try {
     const inputs = await enumerateLiveAudioInputs();
+    knownDevices = inputs;
     if (inputs.length > 0) {
-      const resolved = resolveActiveMic(inputs);
-      if (resolved.missingPreferred && resolved.preferred) {
+      // A still-connected temporary mic (picked on the pill) wins; a disconnected one falls back to the setup default.
+      const choice = resolveMicChoice(inputs);
+      temporaryMic = choice.override;
+      const resolved = choice.resolved;
+      if (!choice.isTemporary && resolved.missingPreferred && resolved.preferred) {
         const message = `Preferred microphone "${resolved.preferred.micLabel}" (${resolved.profileName ?? "saved setup"}) is disconnected. Pick a microphone in Settings → Dictation → Microphones or switch to Automatic.`;
         emit({
           ...tag,
@@ -342,20 +636,14 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
         useHelmStore.getState().notify(message);
         return;
       }
-      chosenDeviceId = resolved.device?.deviceId;
-      chosenMicLabel = resolved.device?.label;
+      chosenDeviceId = choice.device?.deviceId;
+      chosenMicLabel = choice.device?.label;
     }
   } catch {
     /* enumerateDevices optional before first permission grant */
   }
 
-  const audioConstraints: MediaTrackConstraints = {
-    ...(chosenDeviceId ? { deviceId: { exact: chosenDeviceId } } : {}),
-    channelCount: 1,
-    echoCancellation: !rawCapture,
-    noiseSuppression: !rawCapture,
-    autoGainControl: !rawCapture,
-  };
+  const audioConstraints = micConstraints(chosenDeviceId);
 
   let stream: MediaStream;
   try {
@@ -364,9 +652,7 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
     // If exact deviceId became stale right before capture, retry once with default mic when not pinned to a missing profile.
     if (chosenDeviceId && error instanceof Error && error.name === "OverconstrainedError") {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { channelCount: 1, echoCancellation: !rawCapture, noiseSuppression: !rawCapture, autoGainControl: !rawCapture },
-        });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
       } catch (retryErr) {
         const msg = errorText(retryErr);
         const message = `Microphone permission needed: ${msg}`;
@@ -389,7 +675,9 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
       return;
     }
   }
-  const actualMicLabel = stream.getAudioTracks()[0]?.label || chosenMicLabel;
+  const firstTrack = stream.getAudioTracks()[0];
+  const actualMicLabel = firstTrack?.label || chosenMicLabel;
+  const actualDeviceId = firstTrack?.getSettings?.().deviceId || chosenDeviceId;
 
   const mimeType = preferredMimeType();
   const id = makeSpoolId();
@@ -407,12 +695,15 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
     }
   }
 
+  // Record through Web Audio when possible so the pill can switch mics mid-recording.
+  const graph = await createAudioGraph(stream);
+  const recordStream = graph?.destination?.stream ?? stream;
   let recorder: MediaRecorder;
   try {
     // 32kbps Opus keeps 10 minutes of speech around ~2.4 MB while remaining crystal clear.
-    recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32_000 });
+    recorder = new MediaRecorder(recordStream, { mimeType, audioBitsPerSecond: 32_000 });
   } catch {
-    recorder = new MediaRecorder(stream);
+    recorder = new MediaRecorder(recordStream);
   }
 
   const session: ActiveSession = {
@@ -427,6 +718,10 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
     onText: options.onText,
     recorder,
     stream,
+    ...(actualDeviceId && { deviceId: actualDeviceId }),
+    ...(actualMicLabel && { deviceLabel: actualMicLabel }),
+    ...(graph && { graph }),
+    micQueue: Promise.resolve(),
     chunks: [],
     spoolQueue: Promise.resolve(),
     spooled,
@@ -434,30 +729,25 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
     cancelled: false,
   };
   active = session;
-  emit({ activeMicLabel: actualMicLabel });
+  emitMic();
 
-  // Vaani safety rule: if the microphone disconnects mid-recording, stop cleanly and preserve spooled audio + text.
-  for (const track of stream.getAudioTracks()) {
-    track.addEventListener("ended", () => {
-      if (active === session && !session.stopping && !session.cancelled) {
-        useHelmStore.getState().notify("Microphone disconnected — finishing & saving your recording.");
-        void stopDictation({ tailDrainMs: 0 });
-      }
-    });
+  // Vaani safety rule: if the microphone disconnects mid-recording, switch back to the setup default when
+  // the graph allows it, else stop cleanly and preserve spooled audio + text.
+  watchMicEnded(session, stream);
+
+  // Newly connected headphones show up in the pill's mic list; a disconnected temporary mic falls back.
+  const mediaDevices = navigator.mediaDevices;
+  if (typeof mediaDevices.addEventListener === "function") {
+    const onDeviceChange = () => { void refreshDictationMics(); };
+    mediaDevices.addEventListener("devicechange", onDeviceChange);
+    session.removeDeviceListener = () => mediaDevices.removeEventListener?.("devicechange", onDeviceChange);
   }
 
   // Live audio-level metering for the floating HUD pill.
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (AudioCtx) {
-      const audioCtx = new AudioCtx();
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-
+    if (graph) {
+      const { analyser } = graph;
       const samples = new Uint8Array(analyser.fftSize);
-      session.audioCtx = audioCtx;
       session.meterTimer = setInterval(() => {
         if (active !== session || session.stopping) return;
         analyser.getByteTimeDomainData(samples);
@@ -468,7 +758,8 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
         }
         const rms = Math.sqrt(sum / samples.length);
         const level = Math.min(1, rms * 4.5);
-        emit({ phase: "listening", level, durationMs: Date.now() - startedAt, appName: options.appName, detail: listeningDetail });
+        const note = session.note && (session.noteUntil ?? 0) > Date.now() ? session.note : undefined;
+        emit({ phase: "listening", level, durationMs: Date.now() - startedAt, appName: options.appName, detail: note ?? listeningDetail });
       }, 65);
     }
   } catch { /* meter optional */ }

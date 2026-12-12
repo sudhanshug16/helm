@@ -252,3 +252,72 @@ export async function enumerateLiveAudioInputs(): Promise<AudioInputDevice[]> {
       .map((d) => ({ deviceId: d.deviceId, label: d.label, groupId: d.groupId })),
   );
 }
+
+/* ---------------------- temporary (in-memory) mic override ---------------------- */
+
+/**
+ * A mic picked from the Dictation Pill for "right now" (e.g. Bluetooth headphones to walk and talk).
+ * Lives in memory only: it never touches {@link MIC_PROFILES_STORAGE_KEY} or the saved setup default.
+ */
+export interface TemporaryMicOverride {
+  deviceId: string;
+  label: string;
+}
+
+export interface ActiveDictationMic {
+  /** Saved-profile resolution (what Dictation would use without an override). */
+  resolved: ResolvedMicChoice;
+  /** The saved setup default's live device, if connected. */
+  defaultDevice?: AudioInputDevice;
+  /** Device to capture from (`undefined` = OS default). */
+  device?: AudioInputDevice;
+  /** True when `device` comes from a live temporary override (differs from the setup default). */
+  isTemporary: boolean;
+  /** The override to keep (`null` once it was cleared: disconnected, or equal to the setup default). */
+  override: TemporaryMicOverride | null;
+  /** The override was dropped because its device is no longer connected. */
+  overrideDisconnected: boolean;
+}
+
+/**
+ * Resolve the mic for the next (or current) dictation: a still-connected temporary override wins;
+ * a disconnected one is dropped and the saved setup default is used instead.
+ */
+export function resolveActiveDictationMic(
+  devices: readonly AudioInputDevice[],
+  savedProfiles: MicProfilesState = readMicProfiles(),
+  tempOverride: TemporaryMicOverride | null = null,
+): ActiveDictationMic {
+  const resolved = resolveActiveMic(devices, savedProfiles);
+  const defaultDevice = resolved.device;
+  if (!tempOverride) {
+    return { resolved, defaultDevice, device: defaultDevice, isTemporary: false, override: null, overrideDisconnected: false };
+  }
+  const real = realAudioInputs(devices);
+  const matched = real.find((d) => d.deviceId === tempOverride.deviceId)
+    ?? real.find((d) => d.label.toLowerCase() === tempOverride.label.toLowerCase());
+  if (!matched) {
+    return { resolved, defaultDevice, device: defaultDevice, isTemporary: false, override: null, overrideDisconnected: true };
+  }
+  if (defaultDevice && matched.deviceId === defaultDevice.deviceId) {
+    // Picking the setup default is the same as "Reset to default".
+    return { resolved, defaultDevice, device: defaultDevice, isTemporary: false, override: null, overrideDisconnected: false };
+  }
+  return {
+    resolved,
+    defaultDevice,
+    device: matched,
+    isTemporary: true,
+    override: { deviceId: matched.deviceId, label: matched.label },
+    overrideDisconnected: false,
+  };
+}
+
+/** Short HUD name for a mic ("MacBook Air Microphone" stays; drops "(Bluetooth)"-style OS suffixes). */
+export function shortMicLabel(label: string): string {
+  const clean = cleanDeviceLabel(label)
+    .replace(/\s*\((?:built-in|bluetooth|usb audio|virtual|wireless|hands-free(?: ag audio)?)\)\s*$/i, "")
+    .replace(/\s+(?:hands-free(?: ag audio)?|stereo)$/i, "")
+    .trim();
+  return clean || "Microphone";
+}

@@ -3,7 +3,8 @@
  * - Global hotkey registration (`Alt+Space` default, customizable; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
  * - Optional second "Talk to Agent" hotkey (`mode: "agent"`): same capture pipeline, transcript goes to an agent thread
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
- * - Non-focus-stealing draggable floating HUD that remembers its last position
+ * - Non-focus-stealing draggable floating HUD (Dictation Pill) that remembers its last position, with an
+ *   in-pill microphone switcher (temporary override, switchable mid-recording)
  * - System-wide auto-paste into ANY OS app (with clipboard restore) + direct paste into Helm & embedded Web Apps
  */
 import { execFile } from "node:child_process";
@@ -19,6 +20,10 @@ import type {
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
+import {
+  dictationHudAnchor, dictationHudBounds, dictationHudCanDrag, dictationHudDragMode, dictationHudPopoverHeight,
+  HUD_PILL_HEIGHT, HUD_WIDTH, hudHtml, type HudDragLayout, type HudExpansion, type HudRect,
+} from "./dictation-hud-html";
 import {
   findModifierHotkeyBinary, ModifierHotkeyMonitor, modifierKeyCodeFor, type ModifierHotkeyAction,
 } from "./modifier-hotkey";
@@ -123,111 +128,6 @@ export interface DictationViewInfo {
   focusedOsWindowTitle?: string;
 }
 
-const hudHtml = (nativeDrag: boolean) => `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
-  html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif; }
-  body { display: flex; align-items: center; justify-content: center; }
-  #pill {
-    ${nativeDrag ? "-webkit-app-region: drag; app-region: drag;" : ""} cursor: grab; user-select: none;
-    display: inline-flex; align-items: center; gap: 10px;
-    height: 40px; padding: 0 14px; border-radius: 999px;
-    background: rgba(15, 17, 23, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
-    color: #f4f5f7; font-size: 12px; font-weight: 500;
-    letter-spacing: -0.01em; max-width: 340px;
-  }
-  .grip { width: 8px; height: 14px; flex: none; opacity: .55;
-    background: radial-gradient(circle, #e5e7eb 1px, transparent 1.3px) 0 0 / 4px 5px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: #ef4444; }
-  .dot.ok { background: #22c55e; }
-  .dot.warn { background: #f59e0b; }
-  .dot.spin {
-    background: transparent; border: 1.75px solid rgba(255,255,255,0.22);
-    border-top-color: #60a5fa; animation: spin 0.7s linear infinite;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .bars { display: flex; align-items: center; gap: 2.5px; height: 18px; }
-  .bar { width: 2.5px; border-radius: 2px; background: #e5e7eb; height: 4px; transition: height 55ms ease-out; }
-  .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
-  .timer { font-variant-numeric: tabular-nums; color: rgba(244,245,247,0.62); font-size: 11px; }
-  .badge { display: none; flex-shrink: 0; height: 18px; padding: 0 7px; border-radius: 999px; align-items: center;
-    font-size: 10px; font-weight: 600; letter-spacing: 0.01em; color: #ede9fe; background: rgba(139, 92, 246, 0.32); }
-  /* Talk to Agent: violet identity so it is never confused with Dictate & Paste (emerald/red). */
-  #pill.agent { border-color: rgba(167, 139, 250, 0.55); box-shadow: 0 10px 30px rgba(0,0,0,0.45), 0 0 0 1px rgba(139,92,246,0.25), 0 0 18px rgba(139,92,246,0.35); }
-  #pill.agent .badge { display: inline-flex; }
-  #pill.agent .dot { background: #8b5cf6; }
-  #pill.agent .dot.ok { background: #a78bfa; }
-  #pill.agent .dot.warn { background: #f59e0b; }
-  #pill.agent .dot.spin { background: transparent; border-top-color: #a78bfa; }
-  #pill.agent .bar { background: #c4b5fd; }
-</style>
-</head>
-<body>
-  <div id="pill" title="Drag to move">
-    <span class="grip" aria-hidden="true"></span>
-    <span id="badge" class="badge">Agent</span>
-    <span id="dot" class="dot"></span>
-    <span id="bars" class="bars" style="display:none">
-      <span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span>
-    </span>
-    <span id="label" class="label">Listening</span>
-    <span id="timer" class="timer"></span>
-  </div>
-  <script>
-    const pill = document.getElementById("pill");
-    const dot = document.getElementById("dot");
-    const bars = document.getElementById("bars");
-    const barNodes = [...bars.querySelectorAll(".bar")];
-    const label = document.getElementById("label");
-    const timer = document.getElementById("timer");
-    const weights = [0.45, 0.75, 1.0, 0.85, 0.95, 0.65, 0.4];
-    function fmt(ms) {
-      const s = Math.max(0, Math.floor((ms || 0) / 1000));
-      const m = Math.floor(s / 60);
-      return m + ":" + String(s % 60).padStart(2, "0");
-    }
-    window.__helmHudUpdate = function(state) {
-      const phase = state.phase || "idle";
-      const agent = state.mode === "agent";
-      const who = state.target || "agent";
-      pill.className = agent ? "agent" : "";
-      if (phase === "listening") {
-        dot.className = "dot";
-        bars.style.display = "flex";
-        const lv = Math.max(0.05, Math.min(1, Number(state.level || 0)));
-        barNodes.forEach((b, i) => {
-          const jitter = 0.8 + 0.35 * Math.sin(Date.now() / 90 + i * 1.4);
-          const h = Math.max(3, Math.min(17, Math.round(3 + lv * 14 * weights[i] * jitter)));
-          b.style.height = h + "px";
-        });
-        label.textContent = state.detail || (agent ? "Listening for " + who + "…" : "Listening");
-        timer.textContent = fmt(state.durationMs);
-      } else if (phase === "transcribing" || phase === "polishing") {
-        dot.className = "dot spin";
-        bars.style.display = "none";
-        label.textContent = state.detail || (agent ? "Sending to " + who + "…" : phase === "polishing" ? "Polishing…" : "Transcribing…");
-        timer.textContent = state.durationMs ? fmt(state.durationMs) : "";
-      } else if (phase === "done") {
-        dot.className = "dot ok";
-        bars.style.display = "none";
-        label.textContent = state.detail || (agent ? "Sent to " + who + " ✓" : "Pasted");
-        timer.textContent = "";
-      } else if (phase === "error") {
-        dot.className = "dot warn";
-        bars.style.display = "none";
-        label.textContent = state.detail || "Saved locally";
-        timer.textContent = "";
-      }
-    };
-  </script>
-</body>
-</html>`;
-
 export interface DictationManagerOptions {
   /** Directory for crash-safe local audio spools (defaults to `~/.helm/dictation/recordings`). */
   spoolDir?: string;
@@ -241,7 +141,16 @@ export interface DictationManagerOptions {
   agentModifierMonitor?: ModifierHotkeyMonitor;
   /** Override for tests (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
+  /** `dist-electron/dictation-hud-preload.cjs`: the pill's mic switcher + drag layout bridge. */
+  hudPreloadPath?: string;
+  /** Override for tests: builds the HUD window. */
+  createHudWindow?: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow;
+  /** Override for tests: display / cursor geometry. */
+  screen?: Pick<Electron.Screen, "getAllDisplays" | "getCursorScreenPoint" | "getDisplayNearestPoint" | "getDisplayMatching">;
 }
+
+/** What the pill page renders (renderer state + main-owned mic list / drag state). */
+type HudRenderState = DesktopDictationHudState & { picker?: { open: boolean; direction: "down" | "up" }; dragging?: boolean };
 
 /** Which voice mode a hotkey drives: paste at cursor, or hand the transcript to an agent thread. */
 export type DictationHotkeyMode = "dictate" | "agent";
@@ -275,8 +184,25 @@ type SlotRegistration = { registered: boolean; error?: string; errorCode?: strin
 type HudDisplay = Pick<Electron.Display, "id" | "workArea">;
 type HudPosition = { displayId: number; left: number; top: number };
 
+const finiteRect = (value: unknown): HudRect | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const { x, y, width, height } = value as Record<string, unknown>;
+  return [x, y, width, height].every((n) => typeof n === "number" && Number.isFinite(n))
+    ? { x: x as number, y: y as number, width: width as number, height: height as number }
+    : undefined;
+};
+
+/** Validate the pill page's reported drag layout (page coordinates). */
+export function parseHudLayout(value: unknown): HudDragLayout | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { pill, noDrag } = value as { pill?: unknown; noDrag?: unknown };
+  const pillRect = finiteRect(pill);
+  if (!pillRect || !Array.isArray(noDrag)) return undefined;
+  return { pill: pillRect, noDrag: noDrag.slice(0, 16).map(finiteRect).filter((r): r is HudRect => Boolean(r)) };
+}
+
 /** Keep a dragged pill on its chosen display, even if the display origin changes. */
-export function dictationHudPoint(displays: HudDisplay[], active: HudDisplay, [w = 360, h = 56]: number[], saved?: HudPosition) {
+export function dictationHudPoint(displays: HudDisplay[], active: HudDisplay, [w = HUD_WIDTH, h = HUD_PILL_HEIGHT]: number[], saved?: HudPosition) {
   const display = saved && displays.find((d) => d.id === saved.displayId);
   const { x, y, width, height } = (display ?? active).workArea;
   const left = display && Number.isFinite(saved?.left) ? saved!.left : (width - w) / 2;
@@ -293,8 +219,18 @@ export class DictationManager {
   private agentName?: string;
   private cancelRegistered = false;
   private hud?: BrowserWindow;
+  /** Pill anchor when the HUD was shown (a moved pill is saved on hide). */
   private hudStart?: Electron.Point;
   private hudPosition?: HudPosition;
+  private hudLoaded = false;
+  private hudUsesPreload = false;
+  /** Latest renderer state (re-pushed when main-owned picker / drag state changes). */
+  private hudState?: DesktopDictationHudState;
+  /** Open mic list: which way the window grew and by how much (the pill itself never moves). */
+  private picker?: HudExpansion;
+  private hudLayout?: HudDragLayout;
+  /** Pointer drag in progress: cursor offset from the window's top-left; `moved` once past the threshold. */
+  private drag?: { offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean };
   private readonly positionPath: string;
   private hideTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
@@ -471,62 +407,148 @@ export class DictationManager {
   }
 
   /* ---------------------------- floating HUD ---------------------------- */
+  //
+  // The Dictation Pill must never activate Helm: clicking or dragging it while dictating into Chrome,
+  // Slack or Terminal leaves that app frontmost. So the HUD is a non-activating, never-focusable panel
+  // (`type: "panel"` on macOS), shown with `showInactive()`, never `focus()`ed, with no native menus
+  // (the mic list renders inside the panel) and no Chromium drag region: on macOS `app-region: drag`
+  // runs `performWindowDragWithEvent:`, which activates the app and raises the main window. Instead
+  // the pill is moved here from its own mouse events (`before-mouse-event` + `setPosition`).
 
-  private ensureHud(): BrowserWindow {
-    if (this.hud && !this.hud.isDestroyed()) return this.hud;
-    const hud = new BrowserWindow({
-      width: 360,
-      height: 56,
-      ...(process.platform === "darwin" ? { type: "panel" as const } : {}),
+  private get screenApi(): NonNullable<DictationManagerOptions["screen"]> {
+    return this.opts.screen ?? screen;
+  }
+
+  /** HUD window options: a transparent, non-activating, never-focusable floating panel. */
+  hudWindowOptions(): Electron.BrowserWindowConstructorOptions {
+    const preload = this.opts.hudPreloadPath && existsSync(this.opts.hudPreloadPath) ? this.opts.hudPreloadPath : undefined;
+    return {
+      width: HUD_WIDTH,
+      height: HUD_PILL_HEIGHT,
+      ...(this.platform === "darwin" ? { type: "panel" as const } : {}),
       frame: false,
       transparent: true,
       resizable: false,
       movable: true,
       minimizable: false,
       maximizable: false,
+      fullscreenable: false,
       closable: false,
       focusable: false,
+      // macOS: the first click on the (never key) panel reaches the page, so one click opens the mic list.
+      acceptFirstMouse: true,
       alwaysOnTop: true,
       skipTaskbar: true,
       hasShadow: false,
       show: false,
       webPreferences: {
+        ...(preload && { preload }),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
       },
-    });
+    };
+  }
+
+  private ensureHud(): BrowserWindow {
+    if (this.hud && !this.hud.isDestroyed()) return this.hud;
+    const options = this.hudWindowOptions();
+    const hud = this.opts.createHudWindow ? this.opts.createHudWindow(options) : new BrowserWindow(options);
+    this.hudUsesPreload = Boolean(options.webPreferences?.preload);
+    this.hudLoaded = false;
+    this.hudLayout = undefined;
+    this.picker = undefined;
+    this.drag = undefined;
     try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
-    if (process.platform === "darwin") {
+    if (this.platform === "darwin") {
       // CRITICAL: `skipTransformProcessType: true` prevents Electron from switching Helm's entire macOS
       // activationPolicy from Regular -> Accessory (which hides Helm from the Dock and Cmd+Tab!).
       try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
     }
-    // Non-focusable X11 windows bypass the window manager's native drag.
-    // Keep native drag on Wayland, where the compositor owns positioning.
-    const x11 = process.platform === "linux" && (!process.env.WAYLAND_DISPLAY || app.commandLine.getSwitchValue("ozone-platform") === "x11");
-    if (x11) {
-      let offset: Electron.Point | undefined;
-      hud.webContents.on("before-mouse-event", (_, mouse) => {
-        if (mouse.type === "mouseDown" && mouse.button === "left") offset = { x: mouse.x, y: mouse.y };
-        if (mouse.type === "mouseUp" || mouse.button !== "left") offset = undefined;
-        if (offset && mouse.type === "mouseMove" && mouse.globalX != null && mouse.globalY != null) {
-          hud.setPosition(Math.round(mouse.globalX - offset.x), Math.round(mouse.globalY - offset.y));
-        }
-      });
-      hud.on("hide", () => { offset = undefined; });
+    const dragMode = dictationHudDragMode(this.platform, {
+      waylandDisplay: process.env.WAYLAND_DISPLAY,
+      ozonePlatform: app.commandLine?.getSwitchValue?.("ozone-platform"),
+    });
+    if (dragMode === "pointer") {
+      hud.webContents.on("before-mouse-event", (_event, mouse) => this.onHudMouse(hud, mouse));
     }
-    void hud.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(hudHtml(!x11))}`);
+    hud.on("hide", () => { this.endDrag(); });
+    hud.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    hud.webContents.on("will-navigate", (event) => event.preventDefault());
+    hud.webContents.on("did-finish-load", () => {
+      this.hudLoaded = true;
+      this.pushHud();
+    });
+    void hud.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(hudHtml(dragMode === "native"))}`).catch(() => {});
     this.hud = hud;
     return hud;
   }
 
+  /** Pointer drag: starts only on the pill (never the mic button / list) and moves the window itself. */
+  private onHudMouse(hud: BrowserWindow, mouse: Electron.MouseInputEvent): void {
+    if (hud.isDestroyed()) return;
+    if (mouse.type === "mouseDown") {
+      if (mouse.button !== "left" || !dictationHudCanDrag(mouse.x, mouse.y, this.hudLayout)) {
+        this.endDrag();
+        return;
+      }
+      const cursor = this.cursorPoint(mouse);
+      const [x = 0, y = 0] = hud.getPosition();
+      this.drag = { offsetX: cursor.x - x, offsetY: cursor.y - y, startX: cursor.x, startY: cursor.y, moved: false };
+      return;
+    }
+    const drag = this.drag;
+    if (!drag) return;
+    const pressed = mouse.button === "left" || Boolean(mouse.modifiers?.includes("leftbuttondown"));
+    if (mouse.type === "mouseUp" || (mouse.type === "mouseMove" && !pressed)) {
+      this.endDrag();
+      return;
+    }
+    if (mouse.type !== "mouseMove") return;
+    const cursor = this.cursorPoint(mouse);
+    if (!drag.moved) {
+      // A click (with a little jitter) on the pill never nudges it.
+      if (Math.abs(cursor.x - drag.startX) < 3 && Math.abs(cursor.y - drag.startY) < 3) return;
+      drag.moved = true;
+      this.pushHud();
+    }
+    hud.setPosition(Math.round(cursor.x - drag.offsetX), Math.round(cursor.y - drag.offsetY), false);
+  }
+
+  private cursorPoint(mouse: Electron.MouseInputEvent): Electron.Point {
+    try {
+      const point = this.screenApi.getCursorScreenPoint();
+      if (Number.isFinite(point?.x) && Number.isFinite(point?.y)) return point;
+    } catch { /* fall back to the event's screen position */ }
+    return { x: mouse.globalX ?? mouse.x, y: mouse.globalY ?? mouse.y };
+  }
+
+  private endDrag(): void {
+    const moved = this.drag?.moved;
+    this.drag = undefined;
+    if (moved) this.pushHud();
+  }
+
+  private setHudBounds(hud: BrowserWindow, rect: HudRect): void {
+    // Non-resizable windows still take programmatic bounds (Electron updates the size limits too).
+    try {
+      hud.setBounds({ x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }, false);
+    } catch { /* Some window managers choose the geometry. */ }
+  }
+
+  /** Screen top-left of the pill row (not of an upward-expanded window). */
+  private hudAnchor(hud: BrowserWindow): Electron.Point {
+    const [x = 0, y = 0] = hud.getPosition();
+    return dictationHudAnchor({ x, y }, this.picker);
+  }
+
   private positionHud(hud: BrowserWindow): void {
     try {
-      const active = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-      const point = dictationHudPoint(screen.getAllDisplays(), active, hud.getSize(), this.hudPosition);
-      hud.setPosition(point.x, point.y, false);
-      this.hudStart = hud.getBounds();
+      const scr = this.screenApi;
+      const active = scr.getDisplayNearestPoint(scr.getCursorScreenPoint());
+      const point = dictationHudPoint(scr.getAllDisplays(), active, [HUD_WIDTH, HUD_PILL_HEIGHT], this.hudPosition);
+      this.setHudBounds(hud, { ...point, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
+      this.hudStart = this.hudAnchor(hud);
     } catch { /* Some window managers choose the position. */ }
   }
 
@@ -534,24 +556,125 @@ export class DictationManager {
   // or write preferences on each frame. Until dragged, follow the cursor display.
   private hideHud(): void {
     const hud = this.hud;
-    if (!hud || hud.isDestroyed() || !hud.isVisible()) return;
+    this.endDrag();
+    if (!hud || hud.isDestroyed() || !hud.isVisible()) {
+      this.picker = undefined;
+      return;
+    }
+    // The pill's anchor, even when hidden with the mic list open above it.
+    const anchor = this.hudAnchor(hud);
     try {
-      const bounds = hud.getBounds();
-      if (this.hudStart && (bounds.x !== this.hudStart.x || bounds.y !== this.hudStart.y)) {
-        const { id, workArea } = screen.getDisplayMatching(bounds);
-        this.hudPosition = { displayId: id, left: bounds.x - workArea.x, top: bounds.y - workArea.y };
+      if (this.hudStart && (anchor.x !== this.hudStart.x || anchor.y !== this.hudStart.y)) {
+        const { id, workArea } = this.screenApi.getDisplayMatching({ ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
+        this.hudPosition = { displayId: id, left: anchor.x - workArea.x, top: anchor.y - workArea.y };
         mkdirSync(this.spoolDir, { recursive: true });
         writeFileSync(this.positionPath, JSON.stringify(this.hudPosition));
       }
     } catch { /* Position storage is optional. */ }
     this.hudStart = undefined;
     hud.hide();
+    if (this.picker) {
+      // Collapse while hidden so the next show starts as a plain pill.
+      this.picker = undefined;
+      this.setHudBounds(hud, { ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
+    }
+  }
+
+  /** Grow the HUD for the mic list (down, or up near the screen bottom) / shrink it back; the pill stays put. */
+  private layoutPicker(open: boolean): void {
+    const hud = this.hud;
+    if (!hud || hud.isDestroyed()) return;
+    const anchor = this.hudAnchor(hud);
+    if (!open) {
+      if (!this.picker) return;
+      this.pickerDirection = this.picker.direction;
+      this.picker = undefined;
+      // Tell the page first (it hides the list in place), then shrink around the unmoved pill.
+      this.pushHud();
+      this.setHudBounds(hud, { ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
+      return;
+    }
+    const mic = this.hudState?.mic;
+    const popoverHeight = dictationHudPopoverHeight(mic?.devices.length ?? 0, Boolean(mic?.isTemporary || mic?.error));
+    if (this.picker?.popoverHeight === popoverHeight) return;
+    let workArea: HudRect;
+    try {
+      workArea = this.screenApi.getDisplayMatching({ ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT }).workArea;
+    } catch {
+      workArea = { x: anchor.x, y: anchor.y, width: HUD_WIDTH, height: HUD_PILL_HEIGHT + popoverHeight };
+    }
+    const bounds = dictationHudBounds(anchor, workArea, popoverHeight);
+    this.picker = { direction: bounds.direction, popoverHeight };
+    this.pickerDirection = bounds.direction;
+    // Page first (an upward list lays out above the pill), then grow the window around it.
+    this.pushHud();
+    this.setHudBounds(hud, bounds);
+  }
+
+  private pickerDirection: HudExpansion["direction"] = "down";
+
+  private togglePicker(open: boolean): void {
+    if (open) {
+      if (this.hudState?.phase !== "listening" || !this.hudState.mic?.devices.length) return;
+      // Fresh device list (headphones connected since recording started).
+      if (!this.win.isDestroyed()) this.win.webContents.send(EVENTS.dictationRequestMics, {});
+    }
+    this.layoutPicker(open);
+  }
+
+  /** A user action from the pill page (`dictation-hud-preload.ts`). Only the HUD's own page is accepted. */
+  handleHudAction(sender: WebContents, action: unknown): void {
+    const hud = this.hud;
+    if (this.disposed || !hud || hud.isDestroyed() || sender !== hud.webContents) return;
+    if (!action || typeof action !== "object") return;
+    const input = action as { op?: unknown; deviceId?: unknown };
+    switch (input.op) {
+      case "layout": {
+        const layout = parseHudLayout(action);
+        if (layout) this.hudLayout = layout;
+        return;
+      }
+      case "toggle-mics":
+        this.togglePicker(!this.picker);
+        return;
+      case "close-mics":
+        this.togglePicker(false);
+        return;
+      case "select-mic": {
+        const deviceId = input.deviceId;
+        if (deviceId !== null && (typeof deviceId !== "string" || !deviceId || deviceId.length > 512)) return;
+        this.togglePicker(false);
+        if (!this.win.isDestroyed()) this.win.webContents.send(EVENTS.dictationSelectMic, { deviceId });
+        diag.info("dictation", "pill mic selected", { temporary: deviceId !== null, recording: this.hudState?.phase === "listening" });
+        return;
+      }
+      default:
+    }
+  }
+
+  private pushHud(): void {
+    const hud = this.hud;
+    const state = this.hudState;
+    if (!hud || hud.isDestroyed() || !state || !this.hudLoaded || hud.webContents.isDestroyed()) return;
+    const payload: HudRenderState = {
+      ...state,
+      ...(state.mode === "agent" && !state.target && this.agentName && { target: this.agentName }),
+      picker: { open: Boolean(this.picker), direction: this.picker?.direction ?? this.pickerDirection },
+      ...(this.drag?.moved && { dragging: true }),
+    };
+    if (this.hudUsesPreload) {
+      hud.webContents.send(EVENTS.dictationHudState, payload);
+    } else {
+      // No preload (stale dev build): render state only.
+      void hud.webContents.executeJavaScript(`window.__helmHudUpdate && window.__helmHudUpdate(${JSON.stringify(payload)})`).catch(() => {});
+    }
   }
 
   updateHud(state: DesktopDictationHudState): void {
     if (this.disposed) return;
     clearTimeout(this.hideTimer);
     this.setCancelShortcut(state.phase === "listening");
+    this.hudState = state;
 
     if (state.phase === "idle") {
       this.hideHud();
@@ -560,13 +683,15 @@ export class DictationManager {
 
     const hud = this.ensureHud();
     if (!hud.isVisible()) {
+      this.picker = undefined;
       this.positionHud(hud);
       hud.showInactive();
     }
-    const payload = JSON.stringify(state.mode === "agent" && !state.target && this.agentName ? { ...state, target: this.agentName } : state);
-    if (!hud.webContents.isDestroyed()) {
-      void hud.webContents.executeJavaScript(`window.__helmHudUpdate && window.__helmHudUpdate(${payload})`).catch(() => {});
+    if (this.picker) {
+      // Recording ended (or every mic vanished): close the list. Else resize for a changed device list.
+      this.layoutPicker(state.phase === "listening" && Boolean(state.mic?.devices.length));
     }
+    this.pushHud();
     if (state.phase === "done" || state.phase === "error") {
       this.hideTimer = setTimeout(() => {
         this.hideHud();

@@ -8,7 +8,7 @@ import {
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { startActivityTracking } from "../lib/activity-sharing";
-import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
+import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, syncPointAsk } from "../lib/point-ask";
 import { installDeepLinkBridge } from "../lib/deep-links";
 import { canUpdateClient } from "../lib/desktop-updates";
@@ -617,7 +617,14 @@ export function AppShell() {
     const unsubCancel = dictation.onCancel(() => {
       void cancelDictation();
     });
-    return () => { unsubToggle(); unsubCancel(); };
+    // Dictation Pill mic switcher: a temporary (in-memory) override, hot-swapped even mid-recording.
+    const unsubSelectMic = dictation.onSelectMic?.(({ deviceId }) => {
+      void switchDictationMic(deviceId);
+    });
+    const unsubRequestMics = dictation.onRequestMics?.(() => {
+      void refreshDictationMics();
+    });
+    return () => { unsubToggle(); unsubCancel(); unsubSelectMic?.(); unsubRequestMics?.(); };
   }, [mode, session]);
   // `helm://chat/...` debug links opened from the OS route to that Agent thread / Board task / Studio App.
   useEffect(() => installDeepLinkBridge(), []);
