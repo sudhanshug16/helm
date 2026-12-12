@@ -3,6 +3,8 @@ export const IPC = {
   windowMinimize: "helm:window:minimize",
   windowToggleMaximize: "helm:window:toggle-maximize",
   windowClose: "helm:window:close",
+  /** Shell → main: subscribed to deep links; returns links buffered before the shell was ready. */
+  deepLinkTake: "helm:deep-link:take",
   externalUrl: "helm:external-url",
   podsRead: "helm:pods:read",
   podsWrite: "helm:pods:write",
@@ -163,4 +165,6 @@ export const EVENTS = {
   pointAskClosed: "helm-point-ask-closed",
   /** Main → Point overlay / popover page: the latest render state. */
   screenPointState: "helm-screen-point-state",
+  /** Main → shell: a `helm://chat/...` link was opened (`{ url }`). */
+  deepLink: "helm-deep-link",
 } as const;

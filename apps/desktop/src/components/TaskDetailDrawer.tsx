@@ -10,6 +10,7 @@ import {
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
+import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { DecisionCard } from "./DecisionCard";
 import { ProjectSelect } from "./ProjectPicker";
@@ -193,6 +194,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       {task && <StatusIcon status={task.status} size={13} />}
       <CopyKey taskKey={task?.key} />
       <div className="ml-auto flex items-center gap-0.5">
+        {threadId && <><CopyDebugLinkButton target={{ kind: "thread", threadId }} /><span className="mx-1 h-4 w-px bg-line" /></>}
         <button className="icon-btn" aria-label="Previous task" title="Previous task  [" disabled={!canPrev} onClick={() => onNavigate(-1)}><ChevronUp size={15} /></button>
         <button className="icon-btn" aria-label="Next task" title="Next task  ]" disabled={!canNext} onClick={() => onNavigate(1)}><ChevronDown size={15} /></button>
         <span className="mx-1 h-4 w-px bg-line" />

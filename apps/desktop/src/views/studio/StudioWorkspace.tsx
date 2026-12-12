@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AppId, StudioAppSummary } from "@helm/protocol";
+import { AppIdSchema, type AppId, type PageId, type StudioAppSummary } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { Spinner } from "../../components/ui";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
@@ -32,9 +32,10 @@ export interface StudioWorkspaceProps {
  * Apps section.
  */
 export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: StudioWorkspaceProps = {}) {
-  const { callSystem, pod, servers, webApps, setViewDetail, openWebApp, openSettings } = useHelmStore(useShallow((s) => ({
+  const { callSystem, pod, servers, webApps, setViewDetail, openWebApp, openSettings, studioLink, clearStudioLink } = useHelmStore(useShallow((s) => ({
     callSystem: s.callSystem, pod: s.origin, servers: s.mcpServers, webApps: s.webApps,
     setViewDetail: s.setViewDetail, openWebApp: s.openWebApp, openSettings: s.openSettings,
+    studioLink: s.studioLink, clearStudioLink: s.clearStudioLink,
   })));
   const api = useMemo(() => apiProp ?? studioApi(callSystem), [apiProp, callSystem]);
   const [apps, setApps] = useState<StudioAppSummary[] | undefined>(initial?.apps);
@@ -43,6 +44,8 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
   const [edit, setEdit] = useState(false);
   const [opening, setOpening] = useState<AppId>();
   const [openError, setOpenError] = useState<string>();
+  /** Page a `helm://chat/studio/...` link asked for. */
+  const [linkPage, setLinkPage] = useState<{ appId: string; pageId: PageId }>();
   const focusRef = useRef(onFocusModeChange);
   focusRef.current = onFocusModeChange;
 
@@ -81,6 +84,22 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
       setOpening(undefined);
     }
   };
+
+  // `helm://chat/studio/<appId>?page=<pageId>`: open that App (on that page), then forget the link.
+  useEffect(() => {
+    if (!studioLink) return;
+    clearStudioLink(studioLink.nonce);
+    const appId = AppIdSchema.safeParse(studioLink.appId);
+    if (!appId.success) {
+      setOpenError("Couldn’t open that App: the link is not a Studio App.");
+      return;
+    }
+    setLinkPage(studioLink.pageId ? { appId: appId.data, pageId: studioLink.pageId as PageId } : undefined);
+    if (open?.draft.id === appId.data && !studioLink.pageId) return;
+    if (open?.draft.id === appId.data) setOpen(undefined);
+    void openApp(appId.data);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- run once per link
+  }, [studioLink?.nonce]);
 
   const createBlank = async (name: string) => {
     const created = await api.create({ name });
@@ -132,7 +151,10 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
         return true;
       }}
       openIntegrations={() => openSettings("integrations")}
-      editorInitial={{ ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}) }} />;
+      editorInitial={{
+        ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}),
+        ...(linkPage?.appId === open.draft.id && open.draft.pages[linkPage.pageId] ? { pageId: linkPage.pageId } : {}),
+      }} />;
   }
 
   return <div className="relative flex min-h-0 flex-1 flex-col">

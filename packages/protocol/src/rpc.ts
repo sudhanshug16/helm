@@ -9,6 +9,7 @@ import {
   DictationTranscribeResult,
 } from "./dictation";
 import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
+import { ChatDebugInspectResultSchema, ChatDebugPublishResultSchema } from "./debug-chat";
 import {
   HubConfigPatchSchema,
   HubIdentitySchema,
@@ -577,6 +578,16 @@ export const DaemonSystemMethods = {
     z.object({ clip: ClipRecord }),
     "Upload a pod-stored Clip to the connected Helm Hub and return its shareable Hub watch URL (pod copy is kept).",
   ),
+  "debug.inspectChat": method(
+    z.object({ ref: z.string().trim().min(1).max(512) }),
+    ChatDebugInspectResultSchema,
+    "Redacted debug snapshot + Markdown report of one chat: `helm://chat/thread/<id>`, `helm://chat/studio/<appId>`, a thread id, or a Studio App id.",
+  ),
+  "debug.publishChat": method(
+    z.object({ ref: z.string().trim().min(1).max(512) }),
+    ChatDebugPublishResultSchema,
+    "Upload a chat's redacted debug snapshot to the connected Helm Hub and return its shareable `/d/<token>` links.",
+  ),
   "hub.status": method(Empty, HubStatusSchema, "Read Helm Hub connection status, identity, and settings."),
   "hub.configure": method(
     z.object({ config: HubConfigPatchSchema }),
@@ -1072,6 +1083,7 @@ export const RpcErrorCode = z.enum([
   "forbidden",
   "not_found",
   "conflict",
+  "precondition_failed",
   "needs_approval",
   "rate_limited",
   "internal",

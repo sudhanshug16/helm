@@ -13,7 +13,8 @@ import {
   studioAttachedIds,
   ulid,
 } from "@helm/protocol";
-import type { Logger } from "../util/log";
+import { errorMessage, type Logger } from "../util/log";
+import { withStudioTrace, type StudioLiveTracker } from "./live";
 import { sameAnchor, type StudioStore } from "./store";
 import { checkAnchor, StudioSuggestError } from "./suggest";
 
@@ -69,6 +70,8 @@ export class StudioAskJobs {
     private readonly clock: () => Date,
     private readonly build: BuildDraft,
     private readonly logger?: Logger,
+    /** Live phase tracing for chat debug links (observes only). */
+    private readonly live?: StudioLiveTracker,
   ) {}
 
   chat({ appId, anchor }: StudioChatInput) {
@@ -92,6 +95,7 @@ export class StudioAskJobs {
     const pageId = studioAskPage(record.draft, input.anchor);
     const turn: StudioAskTurn = { ...input, pageId, id: ulid(), status: "queued", createdAt: now, updatedAt: now };
     this.store.putTurn(turn);
+    this.live?.begin(input.appId, turn.id, "queued");
     if (!this.workers.has(input.appId)) {
       const controller = new AbortController();
       this.workers.set(input.appId, controller);
@@ -122,6 +126,9 @@ export class StudioAskJobs {
         turn.updatedAt = this.clock().toISOString();
         this.store.putTurn(turn);
         const { anchor, prompt, baseRevision } = turn;
+        const trace = this.live?.begin(appId, turn.id);
+        trace?.phase("loading_sources");
+        this.logger?.info("studio ask started", { area: "studio", appId, turnId: turn.id });
         try {
           if (record.draft.revision !== baseRevision && !unchanged(this.store.revision(appId, baseRevision), record.draft, anchor)) {
             throw new HelmError("conflict", STALE);
@@ -131,14 +138,26 @@ export class StudioAskJobs {
             .filter((t) => (t.status === "applied" || t.status === "failed") &&
               (turn.pageId ? t.pageId === turn.pageId : sameAnchor(t.anchor, anchor)))
             .slice(-MAX_CONTEXT_TURNS);
-          const apply = await this.build(record.draft, { appId, anchor, prompt, baseRevision: record.draft.revision }, previous, signal);
-          if (signal.aborted) return;
+          const apply = await withStudioTrace(trace, () => this.build(record.draft, { appId, anchor, prompt, baseRevision: record.draft.revision }, previous, signal));
+          if (signal.aborted) {
+            trace?.finish("cancelled");
+            return;
+          }
+          trace?.phase("applying");
           const current = this.store.require(appId).draft;
           if (current.revision !== record.draft.revision && !unchanged(record.draft, current, anchor)) throw new HelmError("conflict", STALE);
           const result = apply(current);
           this.store.commitDraft(appId, current.revision, result.doc, { kind: "save", summary: result.summary, turnId: turn.id });
+          trace?.finish("applied");
+          this.logger?.info("studio ask applied", { area: "studio", appId, turnId: turn.id });
         } catch (e) {
-          if (signal.aborted) return;
+          if (signal.aborted) {
+            trace?.finish("cancelled");
+            return;
+          }
+          trace?.error(e);
+          trace?.finish("failed");
+          this.logger?.warn("studio ask failed", { area: "studio", appId, turnId: turn.id, phase: trace?.trace.phase, error: errorMessage(e) });
           this.store.putTurn({ ...turn, status: "failed", error: failure(e), updatedAt: this.clock().toISOString() });
         }
       }

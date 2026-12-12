@@ -90,6 +90,7 @@ import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
 import { ClipsService, registerClipsTools, type ClipUploadMeta } from "./clips/service";
+import { inspectChat, registerDebugTools } from "./debug/chat-debug";
 import { sseFrame } from "./util/sse";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
@@ -474,6 +475,7 @@ export class HelmDaemon {
       hub: this.hubClient,
     });
     registerClipsTools(this.tools, this.clips);
+    registerDebugTools(this.tools, this);
     registerT3CodeTools(this.tools, this.t3Code);
     registerCoreTools(this.tools, {
       core: this.core,
@@ -1332,6 +1334,7 @@ export class HelmDaemon {
         || call?.method === "clips.transcribe"
         || call?.method === "clips.summarize"
         || call?.method === "clips.publishToHub"
+        || call?.method === "debug.publishChat"
       ) {
         c.env?.allowSecretWait?.();
       }
@@ -1340,6 +1343,25 @@ export class HelmDaemon {
         actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,
       });
       return c.json(response, response.id ? 200 : 400);
+    });
+
+    /* ------------------------------ Chat debug ----------------------------- */
+    // `curl -H "authorization: Bearer $TOKEN" "$HELMD/v1/debug/chat?ref=helm://chat/thread/<id>&format=md"`
+    app.get("/v1/debug/chat", (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const ref = c.req.query("ref")?.trim();
+      const format = (c.req.query("format") ?? "json").toLowerCase();
+      if (!ref) return c.json({ error: "ref is required (helm://chat/... link, thread id, run id, or Studio App id)" }, 400);
+      if (!["json", "md", "markdown"].includes(format)) return c.json({ error: "format must be json or md" }, 400);
+      try {
+        const result = inspectChat(this, ref);
+        const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
+        if (format === "json") return c.json(result, 200, headers);
+        return c.body(result.markdown, 200, { ...headers, "content-type": "text/markdown; charset=utf-8" });
+      } catch (e) {
+        const code = (e as { code?: string })?.code;
+        return c.json({ error: errorMessage(e) }, code === "not_found" ? 404 : code === "bad_request" ? 400 : 500);
+      }
     });
 
     /* --------------------------------- SSE -------------------------------- */

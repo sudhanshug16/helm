@@ -10,6 +10,7 @@ import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../li
 import { startActivityTracking } from "../lib/activity-sharing";
 import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, syncPointAsk } from "../lib/point-ask";
+import { installDeepLinkBridge } from "../lib/deep-links";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
@@ -618,6 +619,9 @@ export function AppShell() {
     });
     return () => { unsubToggle(); unsubCancel(); };
   }, [mode, session]);
+  // `helm://chat/...` debug links opened from the OS route to that Agent thread / Board task / Studio App.
+  useEffect(() => installDeepLinkBridge(), []);
+
   useEffect(() => {
     // Point & Ask: the floating composer posts through this window's pod connection and streams replies back.
     if (!getDesktopBridge()?.pointAsk) return;

@@ -346,6 +346,8 @@ describe("waiting-on-you visibility", () => {
     expect(html).toMatch(/Main thread.*?>Approval</);
     expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);
+    // The thread header offers a chat debug link for the open thread.
+    expect(html).toContain(`data-copy-debug-link="helm://chat/thread/${main.id}"`);
   });
 
   test("sidebar + AgentsView mark side chats / task threads holding a secret request", () => {

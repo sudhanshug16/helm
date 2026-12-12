@@ -13,7 +13,7 @@ import { PodId } from "./ids";
  */
 
 export const DIAG_AREAS = [
-  "app", "focus", "browser", "permissions", "dictation", "clips", "sidecar", "harness", "mcp", "hub", "renderer",
+  "app", "focus", "browser", "permissions", "dictation", "clips", "sidecar", "harness", "mcp", "hub", "renderer", "studio", "agents",
 ] as const;
 export const DiagArea = z.enum(DIAG_AREAS);
 export type DiagArea = z.infer<typeof DiagArea>;

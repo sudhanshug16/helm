@@ -25,6 +25,7 @@ export * from "./stream";
 export * from "./secret-requests";
 export * from "./diagnostics";
 export * from "./diag-log";
+export * from "./debug-chat";
 export * from "./t3-code";
 export * from "./browser-workspace";
 export * from "./dictation";

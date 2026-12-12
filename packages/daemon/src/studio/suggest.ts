@@ -46,6 +46,7 @@ import { LlmError } from "../llm/types";
 import type { HelmDaemon } from "../server";
 import { errorMessage } from "../util/log";
 import { namedConnections, SAMPLE_CONNECTION } from "./connections";
+import { currentStudioTrace } from "./live";
 
 /**
  * App Builder proposals for Helm Studio (`studio.suggest` and `studio.ask`).
@@ -150,6 +151,7 @@ export async function suggestStudioEdit(
   };
   const user = buildUserMessage({ doc: draft, anchor: req.anchor, prompt: req.prompt, connections, metadata, freshIds, previous });
   const text = await completeOnce(d, role.modelConfig, SYSTEM_PROMPT, user, signal);
+  currentStudioTrace()?.phase("validating");
   return proposalFromReply(draft, req.anchor, text, {
     metadata,
     allowedConnectionIds: connections.map((c) => c.id),
@@ -388,7 +390,7 @@ function summarize(doc: AppDoc, modelSummary: string, ops: readonly StudioOp[], 
 // ---------------------------------------------------------------------------
 
 /** The App Builder role when one exists, else the default agent. */
-function builderRole(d: HelmDaemon): AgentRole | undefined {
+export function builderRole(d: HelmDaemon): AgentRole | undefined {
   const builder = d.core.roles.getBySlug(STUDIO_APP_BUILDER_SLUG);
   if (builder) return builder;
   const id = d.core.getDefaultRoleId();
@@ -598,14 +600,18 @@ Ops apply in order. Create a query before the component that reads it.
 async function completeOnce(d: HelmDaemon, config: ModelConfig, system: string, user: string, signal?: AbortSignal): Promise<string> {
   const timeout = AbortSignal.timeout(STUDIO_SUGGEST_TIMEOUT_MS);
   const bound = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const trace = currentStudioTrace();
+  trace?.configure({ provider: config.provider, model: config.model, harness: config.provider === "acp" ? config.acpPreset ?? config.acpCommand ?? "acp" : `direct-api:${config.provider}` });
   try {
     if (config.provider === "acp") return await completeViaBareAcp(config, `${system}\n\n${user}`, bound);
+    trace?.phase("waiting_llm");
     const res = await d.llm.complete({
       config,
       system,
       messages: [{ role: "user", content: [{ type: "text", text: user }] }],
       tools: [],
       signal: bound,
+      onTextDelta: (delta) => trace?.chars(delta.length),
     });
     if (res.stopReason === "max_tokens") throw new StudioSuggestError("malformed", `The assistant's reply was cut off. Try a smaller request. ${MANUAL_HINT}`);
     if (res.stopReason === "refusal") throw new StudioSuggestError("malformed", `The assistant declined this request. ${MANUAL_HINT}`);
@@ -613,9 +619,10 @@ async function completeOnce(d: HelmDaemon, config: ModelConfig, system: string, 
   } catch (e) {
     if (e instanceof StudioSuggestError) throw e;
     if (signal?.aborted) throw new StudioSuggestError("model_unavailable", `Suggestion cancelled. ${MANUAL_HINT}`);
+    trace?.error(timeout.aborted ? new Error(`timed out after ${STUDIO_SUGGEST_TIMEOUT_MS}ms (last error: ${errorMessage(e)})`) : e);
     if (timeout.aborted) throw new StudioSuggestError("model_unavailable", `The assistant took too long to answer. ${MANUAL_HINT}`);
     const detail = e instanceof LlmError ? e.message : errorMessage(e);
-    d.logger.warn("studio suggest: model request failed", { provider: config.provider, model: config.model, error: detail });
+    d.logger.warn("studio suggest: model request failed", { area: "studio", provider: config.provider, model: config.model, phase: trace?.trace.phase, error: detail });
     throw new StudioSuggestError("model_unavailable", `App Builder suggestions are unavailable (${detail.slice(0, 300)}). ${MANUAL_HINT}`);
   }
 }
@@ -633,8 +640,11 @@ async function completeViaBareAcp(config: ModelConfig, prompt: string, signal: A
   let sessionId: string | undefined;
   let text = "";
   let toolUse: string | undefined;
+  const trace = currentStudioTrace();
   try {
+    trace?.phase("launching_acp");
     const launch = resolveAcpLaunch({ ...config, acpCwd: cwd }, env);
+    trace?.configure({ harness: launch.label });
     let rejectToolUse: (e: Error) => void = () => {};
     const toolUseSeen = new Promise<never>((_, reject) => {
       rejectToolUse = reject;
@@ -659,9 +669,13 @@ async function completeViaBareAcp(config: ModelConfig, prompt: string, signal: A
           const n = params as { sessionId?: string; update?: { sessionUpdate?: string; kind?: string; title?: string; content?: { type?: string; text?: string } } };
           if (!sessionId || n.sessionId !== sessionId) return;
           const u = n.update;
-          if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
+          if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") {
+            text += u.content.text ?? "";
+            trace?.chars(u.content.text?.length ?? 0);
+          }
           if (u?.sessionUpdate === "tool_call" && u.kind !== "think" && !toolUse) {
             toolUse = u.title || u.kind || "a tool";
+            trace?.rejectedToolUse(toolUse);
             rejectToolUse(new Error(`the agent tried to use a tool (${toolUse}); suggestions run without tools`));
           }
         },
@@ -674,7 +688,9 @@ async function completeViaBareAcp(config: ModelConfig, prompt: string, signal: A
     });
     aborted.catch(() => {});
     const race = <T>(p: Promise<T>) => Promise.race([p, aborted, toolUseSeen]);
+    trace?.phase("initializing_acp");
     await race(acp.initialize(live, HELMD_VERSION, 60_000));
+    trace?.phase("creating_session");
     let session;
     try {
       session = await race(acp.newSession(live, launch.cwd, [], 60_000));
@@ -685,6 +701,7 @@ async function completeViaBareAcp(config: ModelConfig, prompt: string, signal: A
     if (!session?.sessionId) throw new Error(`${launch.label} returned no session`);
     sessionId = session.sessionId;
     await race(applyAcpModel(live, session.sessionId, session.configOptions ?? undefined, session.models !== undefined, config));
+    trace?.phase("prompting_acp");
     await race(acp.prompt(live, session.sessionId, [{ type: "text", text: prompt }]));
     return text;
   } finally {

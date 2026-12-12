@@ -3,6 +3,7 @@ import { Activity, Archive, ArrowUpRight, Boxes, Cpu, GitBranch, Inbox, ListTodo
 import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
+import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm, modelSummary } from "../components/AgentForm";
 import { ModelSwitcher } from "../components/ModelSwitcher";
 import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
@@ -105,6 +106,7 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
       {thread?.status === "archived" && <button type="button" className="btn h-7 px-2 text-xs" disabled={forking.busy}
         title="Continue in a new side chat branched from this one" onClick={() => void forking.run(() => onForkThread(thread))}><GitBranch size={12} /> Fork to new chat</button>}
       <div className="ml-1 flex shrink-0 items-center gap-0.5">
+        {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
         {role && !isDefault && <button className="icon-btn" disabled={makeDefault.busy} onClick={() => void makeDefault.run(role)}
           title="Set as default — send Quick Add tasks and unrouted events to this agent" aria-label="Set as default"><Star size={14} /></button>}
         {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}

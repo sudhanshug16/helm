@@ -9,6 +9,7 @@ import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
 import { adminRoutes } from "./routes/admin";
 import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
+import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
@@ -141,6 +142,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", templateRoutes(ctx));
   app.route("/", gitRoutes(ctx));
   app.route("/", clipRoutes(ctx));
+  app.route("/", debugRoutes(ctx));
 
   let server: Server<undefined> | null = null;
 

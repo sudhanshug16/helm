@@ -167,6 +167,10 @@ const bridge: HelmDesktopBridge = {
     onClosed: (listener) => subscribe(EVENTS.pointAskClosed, listener),
   },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
+  deepLinks: {
+    take: () => invoke(IPC.deepLinkTake),
+    onLink: (listener) => subscribe(EVENTS.deepLink, listener),
+  },
   navHistory: {
     input: (direction, source) => ipcRenderer.send(IPC.navHistoryInput, { direction, source }),
     onCommand: (listener) => subscribe(EVENTS.navHistory, listener),

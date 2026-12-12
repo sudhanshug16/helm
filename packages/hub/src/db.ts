@@ -176,6 +176,24 @@ CREATE INDEX hub_clips_user ON hub_clips(user_id, created_at DESC);
 CREATE UNIQUE INDEX hub_clips_pod_clip ON hub_clips(user_id, pod_clip_id) WHERE pod_clip_id IS NOT NULL;
 `,
   },
+  {
+    version: 4,
+    sql: `
+CREATE TABLE hub_debug_snapshots (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  uri TEXT NOT NULL,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX hub_debug_snapshots_expiry ON hub_debug_snapshots(expires_at);
+CREATE INDEX hub_debug_snapshots_user ON hub_debug_snapshots(user_id, created_at DESC);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -207,6 +225,43 @@ export interface HubApiKey {
   lastUsedAt: string | null;
   createdAt: string;
 }
+
+/** A shared chat debug snapshot (`/d/<token>`), redacted before it is stored. */
+export interface HubDebugSnapshotRecord {
+  token: string;
+  userId: string;
+  uri: string;
+  title: string;
+  kind: string;
+  snapshotJson: string;
+  markdown: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+interface DebugSnapshotRow {
+  token: string;
+  user_id: string;
+  uri: string;
+  title: string;
+  kind: string;
+  snapshot_json: string;
+  markdown: string;
+  created_at: string;
+  expires_at: string;
+}
+
+const toDebugSnapshot = (r: DebugSnapshotRow): HubDebugSnapshotRecord => ({
+  token: r.token,
+  userId: r.user_id,
+  uri: r.uri,
+  title: r.title,
+  kind: r.kind,
+  snapshotJson: r.snapshot_json,
+  markdown: r.markdown,
+  createdAt: r.created_at,
+  expiresAt: r.expires_at,
+});
 
 /** A stored Hub clip (files live under `<dataDir>/clips/<id>/`). */
 export interface HubClipRecord {
@@ -549,6 +604,45 @@ export class HubStore {
 
   deleteClip(id: string): boolean {
     return this.raw.query("DELETE FROM hub_clips WHERE id = ?").run(id).changes > 0;
+  }
+
+  // -- chat debug snapshots ------------------------------------------------
+
+  /** Delete expired snapshots; returns how many were removed. */
+  pruneDebugSnapshots(now: string = nowIso()): number {
+    return this.raw.query("DELETE FROM hub_debug_snapshots WHERE expires_at <= ?").run(now).changes;
+  }
+
+  insertDebugSnapshot(record: HubDebugSnapshotRecord): HubDebugSnapshotRecord {
+    this.pruneDebugSnapshots();
+    this.raw
+      .query(
+        `INSERT INTO hub_debug_snapshots (token, user_id, uri, title, kind, snapshot_json, markdown, created_at, expires_at)
+         VALUES ($token, $user, $uri, $title, $kind, $json, $md, $created, $expires)`,
+      )
+      .run({
+        token: record.token,
+        user: record.userId,
+        uri: record.uri,
+        title: record.title,
+        kind: record.kind,
+        json: record.snapshotJson,
+        md: record.markdown,
+        created: record.createdAt,
+        expires: record.expiresAt,
+      });
+    return record;
+  }
+
+  /** A live (unexpired) snapshot; expired rows are pruned first. */
+  getDebugSnapshot(token: string, now: string = nowIso()): HubDebugSnapshotRecord | null {
+    this.pruneDebugSnapshots(now);
+    const row = this.raw.query("SELECT * FROM hub_debug_snapshots WHERE token = ?").get(token) as DebugSnapshotRow | null;
+    return row ? toDebugSnapshot(row) : null;
+  }
+
+  deleteDebugSnapshot(token: string): boolean {
+    return this.raw.query("DELETE FROM hub_debug_snapshots WHERE token = ?").run(token).changes > 0;
   }
 
   // -- settings ------------------------------------------------------------

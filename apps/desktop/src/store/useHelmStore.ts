@@ -4,7 +4,7 @@ import {
   type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
-  type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus,
+  type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
@@ -278,6 +278,16 @@ interface HelmStore extends Snapshot {
   setAppsMode(mode: AppsMode): void;
   /** Go to the Apps section (nav id `macros`), optionally on a given part. */
   openApps(mode?: AppsMode): void;
+  /** A Studio App to open (from a `helm://chat/studio/...` link); Studio consumes and clears it. */
+  studioLink?: { appId: string; pageId?: string; nonce: number };
+  /** Open a Studio App in the Apps section, optionally on a page. */
+  openStudioApp(appId: string, pageId?: string): void;
+  clearStudioLink(nonce: number): void;
+  /**
+   * Route a `helm://chat/...` link: an Agent thread opens in Agents (a task's thread opens its Board task),
+   * a Studio chat opens its App. Returns false for links Helm doesn't understand.
+   */
+  openDeepLink(url: string): boolean;
   /** Selection a section view reports for activity context (selected macro / clip). */
   viewDetail?: { section: Section; entityId: string; title?: string };
   setViewDetail(detail?: { section: Section; entityId: string; title?: string }): void;
@@ -1234,6 +1244,25 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
+    openStudioApp: (appId, pageId) => set({
+      section: "macros", appsMode: "apps", taskId: undefined, ...settleNavScope("global"),
+      studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
+    }),
+    clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
+    openDeepLink: (url) => {
+      const target = parseChatDebugUri(url);
+      if (!target) return false;
+      const state = get();
+      if (target.kind === "studio") {
+        state.openStudioApp(target.appId, target.pageId);
+        return true;
+      }
+      const thread = state.threads.find((item) => item.id === target.threadId);
+      if (thread?.kind === "task_thread" && thread.taskId) state.openTask(thread.taskId);
+      else state.openThread(target.threadId as ThreadId);
+      if (!thread && state.mode === "live") state.notify("That chat isn’t on the connected pod. Switch to the pod that owns it, or ask for its Hub debug link.");
+      return true;
+    },
     openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
     setViewDetail: (viewDetail) => {
       const current = get().viewDetail;

@@ -75,6 +75,35 @@ export interface RunFinishedInfo {
 
 const MAX_RESULT_CHARS = 60_000;
 const MAX_HISTORY = 200;
+/** Tail of streamed text kept per live run for debug inspection. */
+const LIVE_TEXT_CHARS = 8_000;
+/** Most tool calls kept per live run for debug inspection. */
+const LIVE_TOOL_CALLS = 100;
+
+/** Read-only trace of what a run has streamed so far (any harness), kept only while it is active. */
+interface LiveTrace {
+  threadId: string;
+  messageId?: string;
+  text: string;
+  toolCalls: Map<string, ToolCall>;
+  lastEventAt: string;
+}
+
+/** `AgentRuntime.liveRunSnapshot`: the thread's active run plus what it has streamed so far. */
+export interface LiveRunSnapshot {
+  run: AgentRun;
+  /** `direct-api:<provider>`, `codex-app-server`, `claude-cli`, or `acp`. */
+  harness: string;
+  /** Harness session (native / ACP harnesses only). */
+  session?: { sessionId: string; pid: number };
+  /** Streamed text of the current turn so far (tail-bounded). */
+  text: string;
+  /** Tool calls streamed during this run, oldest first; the in-flight one has status `running` / `pending` / `blocked`. */
+  toolCalls: ToolCall[];
+  /** The run's live summary (`⚙ Bash: git status`). */
+  summary?: string;
+  lastEventAt?: string;
+}
 
 /**
  * Flagship-first agent loop. Each run hydrates the role's instructions,
@@ -90,7 +119,10 @@ export class AgentRuntime {
   private readonly active = new Set<string>();
   private readonly hops = new Map<string, number>();
   private readonly finishedListeners = new Set<(info: RunFinishedInfo) => void>();
+  /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
+  private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
+  private unsubscribeLive?: () => void;
   /** Runs roles whose provider is `acp` through local ACP harnesses. */
   readonly acp?: AcpRunner;
 
@@ -118,6 +150,7 @@ export class AgentRuntime {
     const { core } = this.deps;
     if (this.unsubscribe) return;
     this.unsubscribe = core.subscribe((e) => this.onCoreEvent(e));
+    this.unsubscribeLive = this.deps.hub.subscribe((frame) => this.onLiveEvent(frame.event));
     this.acp?.start();
     // Restore local work from the persisted run and decision state.
     for (const run of core.listActiveRuns()) {
@@ -132,6 +165,9 @@ export class AgentRuntime {
   stop(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.unsubscribeLive?.();
+    this.unsubscribeLive = undefined;
+    this.live.clear();
     for (const s of this.states.values()) s.abort.abort(new Error("daemon stopping"));
     this.states.clear();
     this.acp?.stop();
@@ -166,9 +202,82 @@ export class AgentRuntime {
       else if (isTerminalRunStatus(run.status)) {
         this.states.get(run.id)?.abort.abort(new Error(`run ${run.status}`));
         this.states.delete(run.id);
+        this.live.delete(run.id);
         this.acp?.cancel(run.id);
       }
     }
+  }
+
+  /** Record streamed text and tool calls per run, whichever harness (direct API, ACP, Codex, Claude CLI) emits them. */
+  private onLiveEvent(e: HelmStreamEvent): void {
+    if (e.type !== "message.delta" && e.type !== "message.tool_call") return;
+    try {
+      const run = this.deps.core.runs.get(e.runId);
+      // Only this pod's runs: their terminal status (handled in onCoreEvent) is what clears the trace.
+      if (!run || run.podId !== this.deps.core.podId || isTerminalRunStatus(run.status)) {
+        this.live.delete(e.runId);
+        return;
+      }
+      let trace = this.live.get(e.runId);
+      if (!trace) {
+        trace = { threadId: e.threadId, text: "", toolCalls: new Map(), lastEventAt: "" };
+        this.live.set(e.runId, trace);
+        // Safety bound: drop traces of runs that are no longer active (a missed terminal event).
+        if (this.live.size > 64) {
+          const active = new Set<string>(this.deps.core.listActiveRuns().map((r) => r.id));
+          for (const id of this.live.keys()) if (!active.has(id)) this.live.delete(id);
+        }
+      }
+      trace.lastEventAt = new Date().toISOString();
+      if (trace.messageId !== e.messageId) {
+        // A new LLM iteration / ACP turn: the previous text was finalized as its own message.
+        trace.messageId = e.messageId;
+        trace.text = "";
+      }
+      if (e.type === "message.delta") {
+        trace.text = (trace.text + e.delta).slice(-LIVE_TEXT_CHARS);
+      } else {
+        trace.toolCalls.delete(e.toolCall.id);
+        trace.toolCalls.set(e.toolCall.id, e.toolCall);
+        if (trace.toolCalls.size > LIVE_TOOL_CALLS) trace.toolCalls.delete(trace.toolCalls.keys().next().value as string);
+      }
+    } catch {
+      // debug telemetry only
+    }
+  }
+
+  /** Which harness runs `role` on this pod. */
+  harnessFor(role: AgentRole): string {
+    if (role.modelConfig.provider !== "acp") return `direct-api:${role.modelConfig.provider}`;
+    return this.acp?.harnessFor(role) ?? "acp";
+  }
+
+  /**
+   * Read-only view of the thread's active run (newest first when several): streamed text, every tool
+   * call streamed so far (including one still in flight) and the live summary. `undefined` when the
+   * thread has no active run on this pod.
+   */
+  liveRunSnapshot(threadId: string): LiveRunSnapshot | undefined {
+    const { core } = this.deps;
+    const run = core.listActiveRuns().filter((r) => r.threadId === threadId && r.podId === core.podId).at(-1);
+    if (!run) return undefined;
+    const role = core.getRole(run.agentId);
+    const trace = this.live.get(run.id);
+    // The direct-API loop also keeps its own records (covers runs resumed after a decision).
+    const state = this.states.get(run.id);
+    const calls = new Map<string, ToolCall>();
+    for (const c of state?.toolCalls ?? []) calls.set(c.id, c);
+    for (const c of trace?.toolCalls.values() ?? []) calls.set(c.id, c);
+    const session = this.acp?.sessionInfo(threadId);
+    return {
+      run,
+      harness: role ? this.harnessFor(role) : "unknown",
+      ...(session ? { session } : {}),
+      text: trace?.text ?? "",
+      toolCalls: [...calls.values()],
+      ...(run.summary ? { summary: run.summary } : {}),
+      ...(trace?.lastEventAt ? { lastEventAt: trace.lastEventAt } : {}),
+    };
   }
 
   private async reconcileDecision(runId: string): Promise<void> {

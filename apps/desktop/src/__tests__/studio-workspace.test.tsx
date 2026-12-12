@@ -389,6 +389,8 @@ describe("Studio Ask", () => {
       expect(html).toMatch(/aria-label="Send request" disabled=""/);
       expect(html).toContain("Resume unsent request");
       expect(html).not.toContain("Use east");
+      // Chat debug link for this App's page chat.
+      expect(html).toContain(`data-copy-debug-link="helm://chat/studio/${doc.id}?page=${doc.homePageId}"`);
     }
     expect(fake.methods()).not.toContain("studio.ask");
     ask.write(anchor, "West", "publish");

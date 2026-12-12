@@ -12,6 +12,7 @@ import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } f
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { ClipsManager } from "./clips";
+import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
 import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlSummary } from "./diagnostics";
 import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
@@ -43,6 +44,29 @@ let windowState: WindowStatePersistence | undefined;
  * (Never `__dirname`: the bundler inlines it at build time.)
  */
 const appRoot = () => app.getAppPath();
+/** `helm://chat/...` links, buffered until the shell has subscribed (`IPC.deepLinkTake`). */
+const deepLinks = new DeepLinkQueue((url) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  mainWindow.webContents.send(EVENTS.deepLink, { url });
+  return true;
+});
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function openDeepLink(raw: unknown, source: string): boolean {
+  const accepted = deepLinks.push(raw);
+  if (accepted) {
+    diag.info("app", "deep link received", { source, kind: String(raw).split("?")[0]?.split("/").slice(0, 4).join("/") });
+    showMainWindow();
+  }
+  return accepted;
+}
+
 const sidecar = new Sidecar({ findBinary: () => findHelmdBinary(appRoot()), env: () => telemetry.sidecarEnv() });
 
 /** `http:` / `https:` URL with a host and no embedded credentials. */
@@ -96,7 +120,10 @@ function createWindow(): BrowserWindow {
   win.on("blur", () => diag.info("focus", "main window blurred"));
   win.on("unresponsive", () => diag.warn("app", "main window unresponsive"));
   win.on("responsive", () => diag.info("app", "main window responsive again"));
+  // A reload or a crashed renderer drops its deep-link subscription: buffer until it asks again.
+  win.webContents.on("did-navigate", () => deepLinks.reset());
   win.webContents.on("render-process-gone", (_event, details) => {
+    deepLinks.reset();
     diag.error("renderer", "shell render process gone", { reason: details.reason, exitCode: details.exitCode });
   });
   win.webContents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
@@ -227,6 +254,7 @@ const pointAsk = () => {
 };
 
 function registerIpc(): void {
+  handle(IPC.deepLinkTake, () => deepLinks.take());
   handle(IPC.windowMinimize, () => mainWindow?.minimize());
   handle(IPC.windowToggleMaximize, () => {
     if (!mainWindow) return;
@@ -446,14 +474,21 @@ function shutdown(): Promise<void> {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv) => {
     if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    showMainWindow();
+    openDeepLink(deepLinkFromArgv(argv), "second-instance");
   });
 
+  // Cold start with a link on the command line (Linux / Windows `helm://...`).
+  openDeepLink(deepLinkFromArgv(process.argv), "argv");
+
   app.on("open-url", (event, url) => {
+    if (normalizeDeepLink(url)) {
+      event.preventDefault();
+      openDeepLink(url, "open-url");
+      return;
+    }
     if (!/^slack:\/\//i.test(url)) return;
     event.preventDefault();
     if (mainWindow) {
@@ -504,6 +539,11 @@ if (!app.requestSingleInstanceLock()) {
     });
     buildMenu();
     registerIpc();
+    try {
+      if (registerHelmProtocol(app)) diag.info("app", "registered helm:// protocol handler");
+    } catch (error) {
+      diag.warn("app", "could not register helm:// protocol handler", { error: error instanceof Error ? error.message : String(error) });
+    }
     mainWindow = createWindow();
     rewriteShellOrigin(mainWindow);
     permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {

@@ -16,6 +16,7 @@ import { macroSummary } from "../agents/macro-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { suggestStudioEdit } from "../studio/suggest";
+import { inspectChat, publishChatDebug } from "../debug/chat-debug";
 
 type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
 
@@ -293,6 +294,8 @@ export const DaemonMethods = {
     d.reloadConnectors();
     return { ref: `secret:${p.name}` };
   }),
+  "debug.inspectChat": system(DaemonSystemMethods["debug.inspectChat"], (p, d) => inspectChat(d, p.ref)),
+  "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], (p, d) => d.hubClient.configure(p.config)),
   "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config)),

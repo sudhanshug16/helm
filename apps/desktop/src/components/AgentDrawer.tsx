@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { defaultRoleOf, upsert, applyEvent, useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
+import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "./ThreadMessages";
 import { Composer, cx, EmptyState, Kbd, RoleAvatar, type ComposerSeed } from "./ui";
@@ -258,6 +259,7 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
       className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none outline-none after:absolute after:inset-y-0 after:left-[3px] after:w-px after:bg-transparent after:transition-colors hover:after:bg-line-2 focus-visible:after:bg-info" />
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-line pr-2 pl-2">
       <AgentSwitcher roles={roles} role={role} running={running} waiting={waiting} onPick={setAgentDrawerRole} />
+      {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
       {role && <button type="button" className="icon-btn" title="Open full view" aria-label="Open full view" onClick={() => openAgent(role.id)}>
         <ArrowUpRight size={14} /></button>}
       <button type="button" className="icon-btn" title={`Close (${modKey}J)`} aria-label="Close agent drawer" onClick={() => toggleAgentDrawer(false)}><X size={14} /></button>

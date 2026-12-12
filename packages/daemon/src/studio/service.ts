@@ -64,6 +64,7 @@ import { McpOAuthError } from "../tools/mcp-oauth";
 import { errorMessage, type Logger } from "../util/log";
 import { sameAnchor, type StudioAppRecord, StudioNotFoundError, StudioStaleError, StudioStore } from "./store";
 import { StudioAskJobs, type StudioAssistant, type StudioConnection } from "./ask";
+import { StudioLiveTracker } from "./live";
 import { ambiguous, bindingOnly, bindSample, designOnly, matchingResources, namedConnections, SAMPLE_CONNECTION } from "./connections";
 import { checkStudioOps } from "./suggest";
 import { stripeListResult, stripeResources } from "./stripe";
@@ -149,12 +150,15 @@ type Source = { server: StudioConnection; metadata: StudioConnectionMetadata; fr
 export class StudioService {
   readonly store: StudioStore;
   readonly jobs: StudioAskJobs;
+  /** Live phase of Ask requests per App (chat debug links). */
+  readonly live: StudioLiveTracker;
   /** In-flight actions per App component: a second click never sends a second call. */
   private readonly runningActions = new Set<string>();
 
   constructor(private readonly opts: StudioServiceOptions) {
     this.store = new StudioStore({ dataDir: opts.dataDir, clock: opts.clock, logger: opts.logger });
-    this.jobs = new StudioAskJobs(this.store, opts.clock, this.buildAsk.bind(this), opts.logger);
+    this.live = new StudioLiveTracker(opts.clock);
+    this.jobs = new StudioAskJobs(this.store, opts.clock, this.buildAsk.bind(this), opts.logger, this.live);
   }
 
   // ---------------------------------------------------------------------------

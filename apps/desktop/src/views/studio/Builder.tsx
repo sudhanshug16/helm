@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, FileText, MessageCircle, RotateCcw, TriangleAlert, X } from "lucide-react";
 import { type AppDoc, type PageId, studioAskPage, studioAttachedIds, type StudioAskTurn } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
+import { CopyDebugLinkButton } from "../../components/CopyDebugLinkButton";
 import { type Anchor, anchorKey, attachmentTarget, type Ask, pageChat, working } from "./ask";
 import { componentTitle } from "./model";
 import { catalogIcon, catalogLabel } from "./InsertPalette";
@@ -89,6 +90,8 @@ export function Builder({ doc, target: anchor, ask, onOpen, onSent, publishMessa
       <h3 className="shrink-0 text-[13px] font-semibold" aria-label="Chat">Chat</h3>
       <span className="truncate text-xs text-fg-3">{doc.pages[pageId]?.name}</span>
       {last && <span className="ml-auto shrink-0 text-xs"><TurnStatus turn={turns.find(working) ?? last} /></span>}
+      <CopyDebugLinkButton className={last ? "-mr-1.5" : "-mr-1.5 ml-auto"}
+        target={{ kind: "studio", appId: doc.id, pageId, ...((turns.find(working) ?? last) ? { turnId: (turns.find(working) ?? last)!.id } : {}) }} />
     </header>
     {ask.syncError && <p role="alert" className="m-2 rounded-lg bg-warn-soft p-2 text-xs text-fg-2">
       Couldn’t refresh chat. {ask.syncError} <button type="button" className="font-medium underline" onClick={() => void ask.refresh()}>Retry</button>

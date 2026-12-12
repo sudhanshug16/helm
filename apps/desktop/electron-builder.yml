@@ -27,6 +27,10 @@ npmRebuild: false
 nodeGypRebuild: false
 buildDependenciesFromSource: false
 electronLanguages: [en-US]
+# `helm://chat/...` chat debug links (macOS CFBundleURLTypes, Linux .desktop MimeType, Windows registry).
+protocols:
+  - name: Helm
+    schemes: [helm]
 
 mac:
   category: public.app-category.productivity

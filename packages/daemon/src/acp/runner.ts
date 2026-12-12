@@ -227,6 +227,12 @@ export class AcpRunner {
     return undefined;
   }
 
+  /** Which backend runs `role`: `codex-app-server`, `claude-cli`, or generic `acp` (debug reports). */
+  harnessFor(role: AgentRole): "codex-app-server" | "claude-cli" | "acp" {
+    const native = this.nativeRunnerFor(role);
+    return native === this.codex ? "codex-app-server" : native === this.claude ? "claude-cli" : "acp";
+  }
+
   /** Start another run on the thread once its current ACP turn finishes. */
   requestWake(threadId: string): void {
     this.wakeAfter.add(threadId);

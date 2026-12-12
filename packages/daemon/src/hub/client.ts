@@ -19,6 +19,9 @@ import {
   type HubStatus,
   type IssueReport,
   type MacroManifest,
+  HubDebugSnapshotCreatedSchema,
+  type HubDebugSnapshotCreated,
+  type HubDebugSnapshotUpload,
 } from "@helm/protocol";
 import type { z } from "zod";
 import type { MacroHubSync, MacroSyncResult } from "../macros/store";
@@ -587,6 +590,35 @@ export class HubClient {
       return { clip: HubClipSchema.parse(body.clip), hubUrl: base.url };
     } catch (e) {
       throw new Error(redactSecrets(errorMessage(e)));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Publish a redacted chat debug snapshot (`POST /api/debug-snapshots`, same auth as clips) and
+   * return its shareable links. Throws `precondition_failed` when no Hub is configured.
+   */
+  async publishDebugSnapshot(input: HubDebugSnapshotUpload, timeoutMs = 30_000): Promise<HubDebugSnapshotCreated & { hubUrl: string }> {
+    const base = this.active();
+    if (!base) throw new HelmError("precondition_failed", "Helm Hub is not configured. Connect a Hub in Settings → Hub, or share the local helm:// link instead.");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("hub debug snapshot upload timed out")), timeoutMs);
+    try {
+      const res = await this.fetchImpl(`${base.url}/api/debug-snapshots`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${base.apiKey}`, accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify(input),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
+        throw new HelmError(res.status === 413 ? "bad_request" : "unavailable", `hub POST /api/debug-snapshots failed (${res.status})${detail ? `: ${detail}` : ""}`);
+      }
+      return { ...HubDebugSnapshotCreatedSchema.parse(await res.json()), hubUrl: base.url };
+    } catch (e) {
+      if (e instanceof HelmError) throw e;
+      throw new HelmError("unavailable", redactSecrets(errorMessage(e)));
     } finally {
       clearTimeout(timer);
     }

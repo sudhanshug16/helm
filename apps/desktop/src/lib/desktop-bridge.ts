@@ -438,6 +438,14 @@ export interface HelmDesktopBridge {
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
   /** Back / Forward routing between the app stack and tab page history (see `lib/nav-history.ts`). */
   navHistory?: DesktopNavHistoryApi;
+  /** `helm://chat/...` deep links opened from the OS (macOS `open-url`, Linux / Windows argv). */
+  deepLinks?: DesktopDeepLinkApi;
+}
+
+export interface DesktopDeepLinkApi {
+  /** Call once subscribed: returns links that arrived before the shell was ready (cold start). */
+  take(): Promise<string[]>;
+  onLink(listener: (payload: { url: string }) => void): () => void;
 }
 
 /** Main → shell: step the app stack (never a tab's page history; main steps those itself). */
