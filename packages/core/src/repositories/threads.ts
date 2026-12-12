@@ -13,8 +13,10 @@ import {
   type ThreadId,
   type ThreadKind,
   type ThreadMessage,
+  type ThreadSearchHit,
   type ThreadStatus,
   type ToolCall,
+  redactChatDebugText,
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
 import { badRequest, conflict, notFound } from "../util/errors";
@@ -155,6 +157,32 @@ export interface PostTaskMessageInput extends PostMessageInput {
   sourceRef?: string;
 }
 
+/** Lower-cased, de-duplicated query words for `threads.search` (bounded so a pasted paragraph stays cheap). */
+export function threadSearchTokens(query: string): string[] {
+  const words = query.toLowerCase().split(/\s+/).map((word) => word.slice(0, 64)).filter(Boolean);
+  return [...new Set(words)].slice(0, 8);
+}
+
+/** Excerpt length for `threads.search` snippets. */
+export const THREAD_SNIPPET_CHARS = 120;
+
+/**
+ * A ~120-char excerpt of `content` centred on the first matching token (whitespace collapsed,
+ * secrets redacted before slicing so a cut never exposes half a credential).
+ */
+export function threadSearchSnippet(content: string, tokens: readonly string[], width = THREAD_SNIPPET_CHARS): string {
+  const text = redactChatDebugText(content).replace(/\s+/g, " ").trim();
+  if (text.length <= width) return text;
+  const lower = text.toLowerCase();
+  const hits = tokens.map((token) => ({ at: lower.indexOf(token), len: token.length })).filter((hit) => hit.at >= 0);
+  const first = hits.sort((a, b) => a.at - b.at)[0];
+  if (!first) return `${text.slice(0, width - 1).trimEnd()}…`;
+  const center = first.at + Math.floor(first.len / 2);
+  const start = Math.max(0, Math.min(text.length - width, center - Math.floor(width / 2)));
+  const end = Math.min(text.length, start + width);
+  return `${start > 0 ? "…" : ""}${text.slice(start, end).trim()}${end < text.length ? "…" : ""}`;
+}
+
 /** Authors whose messages count as unread for the owner. */
 const countsAsUnread = (t: AuthorType): boolean => t !== "owner";
 
@@ -245,6 +273,59 @@ export class ThreadRepository {
     const t = this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id);
     if (!t || (scope.threadId && t.thread_id !== scope.threadId) || (scope.taskId && t.task_id !== scope.taskId)) return undefined;
     return taskMessageAsThreadMessage(t);
+  }
+
+  /**
+   * `threads.search`: threads whose title, or one of whose messages, contains every query word
+   * (case-insensitive substring, parameterized). One hit per thread with its newest matching message
+   * and a redacted excerpt; title matches rank first, then the most recent match.
+   */
+  search(q: { query: string; limit?: number }): ThreadSearchHit[] {
+    const tokens = threadSearchTokens(q.query);
+    if (!tokens.length) return [];
+    const limit = Math.max(1, Math.min(30, q.limit ?? 12));
+    const all = (column: string) => tokens.map(() => `instr(lower(${column}), ?) > 0`).join(" AND ");
+    const titled = this.ctx.db.all<ThreadRow>(
+      `SELECT * FROM threads WHERE ${all("title")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+      ...tokens,
+      limit,
+    );
+    // Newest matching messages across both stores; scan a bounded window, then keep the best one per thread.
+    const matches = this.ctx.db.all<{ id: string; thread_id: string; content: string; created_at: string }>(
+      `SELECT id, thread_id, content, created_at FROM (
+         SELECT id, thread_id, content, created_at FROM thread_messages WHERE ${all("content")}
+         UNION ALL
+         SELECT id, thread_id, content, created_at FROM task_messages WHERE ${all("content")}
+       ) ORDER BY created_at DESC, id DESC LIMIT ?`,
+      ...tokens,
+      ...tokens,
+      Math.min(600, limit * 20),
+    );
+    const best = new Map<string, (typeof matches)[number]>();
+    for (const row of matches) if (!best.has(row.thread_id)) best.set(row.thread_id, row);
+    const threads = new Map(titled.map((row) => [row.id, row]));
+    const missing = [...best.keys()].filter((id) => !threads.has(id));
+    for (let i = 0; i < missing.length; i += 200) {
+      const chunk = missing.slice(i, i + 200);
+      const rows = this.ctx.db.all<ThreadRow>(`SELECT * FROM threads WHERE id IN (${chunk.map(() => "?").join(", ")})`, ...chunk);
+      for (const row of rows) threads.set(row.id, row);
+    }
+    const titleIds = new Set(titled.map((row) => row.id));
+    const ranked = [...threads.values()].map((row) => {
+      const message = best.get(row.id);
+      const matchedAt = message && message.created_at > row.updated_at ? message.created_at : (message?.created_at ?? row.updated_at);
+      return { row, message, title: titleIds.has(row.id), matchedAt };
+    }).sort((a, b) => Number(b.title) - Number(a.title) || b.matchedAt.localeCompare(a.matchedAt) || b.row.id.localeCompare(a.row.id));
+    return ranked.slice(0, limit).map(({ row, message }) => compact({
+      threadId: row.id as ThreadId,
+      title: row.title,
+      kind: row.kind as ThreadKind,
+      roleId: row.role_id as AgentId,
+      taskId: opt(row.task_id) as TaskId | undefined,
+      messageId: message?.id as MessageId | undefined,
+      snippet: message ? threadSearchSnippet(message.content, tokens) : undefined,
+      updatedAt: row.updated_at,
+    }) as ThreadSearchHit);
   }
 
   /* ------------------------------- writes -------------------------------- */

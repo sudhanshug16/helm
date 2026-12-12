@@ -49,6 +49,15 @@ export type AppsMode = "apps" | "scripted" | "automations";
 /** Settings sub-pages (left rail of the Settings view). */
 export type SettingsTab = "general" | "approvals" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
+/**
+ * A specific item another surface (⌘P) asked a section view to show: the Apps section selects the macro,
+ * Clips opens the clip, Memory selects the working block or opens the episode. The view consumes and clears it.
+ */
+export type EntityLink =
+  | { kind: "macro"; id: string; nonce: number }
+  | { kind: "clip"; id: string; nonce: number }
+  | { kind: "memory_block"; id: string; nonce: number }
+  | { kind: "memory_episode"; id: string; episode: MemoryEpisode; nonce: number };
 
 interface Snapshot {
   /** Every project, archived included (badges still resolve); pickers show only active ones. */
@@ -283,6 +292,17 @@ interface HelmStore extends Snapshot {
   /** Open a Studio App in the Apps section, optionally on a page. */
   openStudioApp(appId: string, pageId?: string): void;
   clearStudioLink(nonce: number): void;
+  /** Item a section view should select once it shows (see `EntityLink`). */
+  entityLink?: EntityLink;
+  clearEntityLink(nonce: number): void;
+  /** Apps section on the macro's part (Scripted for `ui`, Automations for `headless`) with that macro selected. */
+  openMacro(id: string, kind: "ui" | "headless"): void;
+  /** Clips with that clip open. */
+  openClip(id: string): void;
+  /** Memory → Working with that block selected. */
+  openMemoryBlock(id: string): void;
+  /** Memory → Episodic with that episode open in the reader. */
+  openMemoryEpisode(episode: MemoryEpisode): void;
   /**
    * Route a `helm://chat/...` link: an Agent thread opens in Agents (a task's thread opens its Board task),
    * a Studio chat opens its App. Returns false for links Helm doesn't understand.
@@ -473,6 +493,8 @@ interface HelmStore extends Snapshot {
    * when no page is on screen or it has no page history left — it never falls out to the app stack.
    */
   goTabHistory(direction: NavDirection): boolean;
+  /** Jump straight to a recorded location (⌘P "Recently visited"); recorded as a new step like any navigation. */
+  openNavLocation(location: NavLocation): void;
 }
 
 let client: HelmClient | undefined;
@@ -869,6 +891,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     navHistory: EMPTY_NAV_HISTORY,
     goBack: () => runNavStep("back"),
     goForward: () => runNavStep("forward"),
+    openNavLocation: (location) => restoreNavLocation(location),
     goTabHistory: (direction) => {
       const state = get();
       const tab = navTab(state);
@@ -1249,6 +1272,22 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
     }),
     clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
+    clearEntityLink: (nonce) => { if (get().entityLink?.nonce === nonce) set({ entityLink: undefined }); },
+    openMacro: (id, kind) => set({
+      section: "macros", appsMode: kind === "ui" ? "scripted" : "automations", taskId: undefined, ...settleNavScope("global"),
+      entityLink: { kind: "macro", id, nonce: Date.now() + Math.random() },
+    }),
+    openClip: (id) => set({
+      section: "clips", taskId: undefined, ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
+    }),
+    openMemoryBlock: (id) => set({
+      section: "memory", taskId: undefined, memoryEntity: undefined, ...settleNavScope("global"),
+      entityLink: { kind: "memory_block", id, nonce: Date.now() + Math.random() },
+    }),
+    openMemoryEpisode: (episode) => set({
+      section: "memory", taskId: undefined, memoryEntity: undefined, ...settleNavScope("global"),
+      entityLink: { kind: "memory_episode", id: episode.id, episode, nonce: Date.now() + Math.random() },
+    }),
     openDeepLink: (url) => {
       const target = parseChatDebugUri(url);
       if (!target) return false;

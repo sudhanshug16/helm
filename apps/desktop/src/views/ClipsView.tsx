@@ -209,6 +209,15 @@ export function ClipsView() {
     });
   }, [clipsBridge]);
 
+  // ⌘P (or another surface) asked for a specific clip: open it.
+  const entityLink = useHelmStore((s) => s.entityLink);
+  useEffect(() => {
+    if (entityLink?.kind !== "clip") return;
+    useHelmStore.getState().clearEntityLink(entityLink.nonce);
+    setStudioOpen(false);
+    setSelectedId(entityLink.id);
+  }, [entityLink]);
+
   const selectedClip = useMemo(() => clips.find((c) => c.id === selectedId), [clips, selectedId]);
   // Activity context: the clip on screen is what "this clip" means to Talk to Agent / helm_user_activity.
   useEffect(() => {

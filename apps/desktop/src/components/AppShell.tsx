@@ -757,7 +757,7 @@ export function AppShell() {
       </Suspense>
     </main>
     <WindowControls />
-    {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} />}
+    {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} newAgent={() => setNewAgent(true)} />}
     <ProjectModal />
     <WebAppModal />
     {newAgent && <Suspense fallback={null}>

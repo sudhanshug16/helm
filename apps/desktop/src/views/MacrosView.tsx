@@ -664,6 +664,15 @@ export function MacrosWorkspace({ initial, api: apiOverride, kind }: { initial?:
     if (activeTab === "runs" && !runs && !runsLoading) void loadRuns();
   }, [activeTab, loadRuns, runs, runsLoading]);
 
+  // ⌘P (or another surface) asked for a specific macro: select it once this workspace shows.
+  const entityLink = useHelmStore((state) => state.entityLink);
+  useEffect(() => {
+    if (entityLink?.kind !== "macro") return;
+    useHelmStore.getState().clearEntityLink(entityLink.nonce);
+    select(entityLink.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entityLink]);
+
   function select(id: string) {
     if (id === selectedId) return;
     renderSeq.current++;

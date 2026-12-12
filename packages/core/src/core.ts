@@ -402,6 +402,11 @@ export class HelmCore {
     return this.threads.listMessages(threadId, q);
   }
 
+  /** `threads.search`: chats by title and message contents. */
+  searchThreads(q: { query: string; limit?: number }) {
+    return { items: this.threads.search(q) };
+  }
+
   replyToThread(threadId: string, input: PostMessageInput): ThreadMessage {
     const thread = this.threads.require(threadId);
     const message = this.threads.reply(threadId, input);

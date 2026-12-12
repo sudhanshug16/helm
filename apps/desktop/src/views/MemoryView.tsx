@@ -109,11 +109,15 @@ function MemoryBlockEditor({ block }: { block: WorkingMemoryBlock }) {
   </form>;
 }
 
-function WorkingMemory() {
+/** A block / episode ⌘P asked Memory to show (`nonce` re-applies a repeat request for the same item). */
+type MemoryFocus = { blockId?: string; episode?: MemoryEpisode; nonce: number };
+
+function WorkingMemory({ focus }: { focus?: MemoryFocus }) {
   const { blocks: allBlocks, allowances, roles, call, activeProjectId } = useHelmStore(useShallow((state) => ({
     blocks: state.blocks, allowances: state.allowances, roles: state.roles, call: state.call, activeProjectId: state.activeProjectId,
   })));
-  const [selected, setSelected] = useState<WorkingMemoryBlock["id"]>();
+  const [selected, setSelected] = useState<WorkingMemoryBlock["id"] | undefined>(focus?.blockId as WorkingMemoryBlock["id"] | undefined);
+  useEffect(() => { if (focus?.blockId) setSelected(focus.blockId as WorkingMemoryBlock["id"]); }, [focus]);
   const [creating, setCreating] = useState(false);
   const action = useAction();
   // Project selected: its blocks first, then Global / role / task blocks. All projects: everything.
@@ -265,7 +269,7 @@ function FactCard({ fact, matchedBy, trace }: { fact: MemoryFact; matchedBy?: st
   </article>;
 }
 
-function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
+function EpisodicMemory({ trace, focus }: { trace: (entity: string) => void; focus?: MemoryFocus }) {
   const { episodes: allEpisodes, episodeTotal, call, activeProjectId, projects } = useHelmStore(useShallow((state) => ({
     episodes: state.episodes, episodeTotal: state.episodeTotal, call: state.call, activeProjectId: state.activeProjectId, projects: state.projects,
   })));
@@ -280,7 +284,8 @@ function EpisodicMemory({ trace }: { trace: (entity: string) => void }) {
   const [kind, setKind] = useState("all");
   const [results, setResults] = useState<{ hits: MemorySearchHit[]; episodes: MemoryEpisode[] }>();
   const [searching, setSearching] = useState(false);
-  const [reading, setReading] = useState<MemoryEpisode>();
+  const [reading, setReading] = useState<MemoryEpisode | undefined>(focus?.episode);
+  useEffect(() => { if (focus?.episode) setReading(focus.episode); }, [focus]);
   const more = useAction();
   // Live search as you type over facts and episodes; a newer query aborts the older one.
   useEffect(() => {
@@ -437,7 +442,21 @@ export function MemoryView() {
     memoryEntity: state.memoryEntity, call: state.call, loadMemory: state.loadMemory,
     episodeTotal: state.episodeTotal, factTotal: state.factTotal, blockCount: state.blocks.length,
   })));
-  const [tab, setTab] = useState<Tab>(memoryEntity ? "graph" : "episodic");
+  const entityLink = useHelmStore((state) => state.entityLink);
+  const [tab, setTab] = useState<Tab>(entityLink?.kind === "memory_block" ? "working" : memoryEntity ? "graph" : "episodic");
+  const [focus, setFocus] = useState<MemoryFocus>();
+  // ⌘P asked for a specific working block or episode: switch to its tab and select / open it.
+  useEffect(() => {
+    if (entityLink?.kind !== "memory_block" && entityLink?.kind !== "memory_episode") return;
+    useHelmStore.getState().clearEntityLink(entityLink.nonce);
+    if (entityLink.kind === "memory_block") {
+      setTab("working");
+      setFocus({ blockId: entityLink.id, nonce: entityLink.nonce });
+    } else {
+      setTab("episodic");
+      setFocus({ episode: entityLink.episode, nonce: entityLink.nonce });
+    }
+  }, [entityLink]);
   const [entity, setEntity] = useState(memoryEntity ?? "");
   const [entityHistory, setEntityHistory] = useState<MemoryFact[]>();
   const trace = useAction();
@@ -466,9 +485,9 @@ export function MemoryView() {
         { value: "working", label: <><BookOpen size={12} /> Working & allowances</>, count: blockCount },
       ]} />
     </ViewHeader>
-    {tab === "working" ? <WorkingMemory />
+    {tab === "working" ? <WorkingMemory focus={focus} />
       : tab === "graph" ? <KnowledgeGraph entity={entity} setEntity={setEntity} history={entityHistory} tracing={trace.busy} trace={traceEntity}
         clear={() => { setEntityHistory(undefined); setEntity(""); }} />
-        : <EpisodicMemory trace={traceEntity} />}
+        : <EpisodicMemory trace={traceEntity} focus={focus} />}
   </div>;
 }

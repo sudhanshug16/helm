@@ -81,6 +81,7 @@ import {
   AgentRun,
   AgentRunStatus,
   Thread,
+  ThreadKind,
   ThreadMessage,
   ThreadStatus,
 } from "./agents";
@@ -121,6 +122,21 @@ const pageOut = <T extends z.ZodType>(item: T) =>
   z.object({ items: z.array(item), nextCursor: z.string().optional() });
 
 const Empty = z.object({}).default({});
+
+/** One `threads.search` hit: a thread matched by title and/or one of its messages (`messageId` + `snippet`). */
+export const ThreadSearchHit = z.object({
+  threadId: ThreadId,
+  title: z.string(),
+  kind: ThreadKind,
+  roleId: AgentId.optional(),
+  taskId: TaskId.optional(),
+  /** Best (newest) matching message; absent for a title-only match. */
+  messageId: MessageId.optional(),
+  /** ~120-char excerpt centred on the match (secrets redacted). */
+  snippet: z.string().optional(),
+  updatedAt: Timestamp,
+});
+export type ThreadSearchHit = z.infer<typeof ThreadSearchHit>;
 const Ok = z.object({ ok: z.literal(true) });
 
 const method = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O, description: string) => ({
@@ -893,6 +909,14 @@ export const RpcMethods = {
     }),
     z.object({ message: ThreadMessage, runId: RunId.optional() }),
     "Post a message to a thread and optionally start an agent run.",
+  ),
+  "threads.search": method(
+    z.object({
+      query: z.string().trim().min(1).max(200),
+      limit: z.number().int().min(1).max(30).default(12),
+    }),
+    z.object({ items: z.array(ThreadSearchHit) }),
+    "Search chats by title and message contents (every query word must match). One hit per thread, newest first, with the best matching message and a short redacted excerpt.",
   ),
   "threads.markRead": method(z.object({ threadId: ThreadId }), Ok, "Reset unread count."),
   "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread."),
