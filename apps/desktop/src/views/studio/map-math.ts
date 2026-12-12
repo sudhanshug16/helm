@@ -1,5 +1,4 @@
 import {
-  studioMapPins,
   type StudioMapPin,
   type StudioMapWidget,
   type StudioPinIcon,
@@ -469,17 +468,6 @@ export function contrastInk(hex: string): string {
 // ---------------------------------------------------------------------------
 // Protocol pin resolution (uses @helm/protocol's studioMapPins directly)
 // ---------------------------------------------------------------------------
-
-/**
- * Resolve valid pins for a `StudioMapWidget` from manual pins + bound query rows
- * via `@helm/protocol`'s `studioMapPins`, guarding against any invalid coordinates.
- */
-export function resolveStudioMapPins(
-  component: StudioMapWidget,
-  rows: readonly StudioRow[],
-): ResolvedStudioMapPin[] {
-  return studioMapPins(component, rows).filter((pin) => isValidLat(pin.lat) && isValidLng(pin.lng));
-}
 
 /** Match the selected record itself across filtering or reordering, never its old position. */
 export function selectedPinIndex(

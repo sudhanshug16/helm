@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   type AppDoc,
+  applyStudioEdit,
   applyStudioOps,
   type ComponentId,
   isRowSelectable,
@@ -11,6 +12,7 @@ import {
   rowIdOf,
   type StudioConnectionMetadata,
   STUDIO_COMPONENT_CATALOG,
+  STUDIO_LIMITS,
   type StudioOp,
   type StudioTableComponent,
   validateApp,
@@ -19,7 +21,7 @@ import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { Builder } from "../views/studio/Builder";
 import { duplicateOps, duplicateReason } from "../views/studio/duplicate";
 import { AskStore } from "../views/studio/ask";
-import { insertOps } from "../views/studio/InsertPalette";
+import { InsertPalette, insertOps } from "../views/studio/InsertPalette";
 import { DraftController } from "../views/studio/draft";
 import {
   bindTableOps,
@@ -377,6 +379,31 @@ describe("Studio Ask", () => {
     await refresh;
     expect(controller.getSnapshot().draft.pages[doc.homePageId]?.name).toBe("Remote");
     expect(controller.getSnapshot().confirmed).toMatchObject({ name: "Local", revision: 3 });
+  });
+
+  test("a full page keeps Outline available, explains the limit, and accepts another insert after removal", () => {
+    const doc = createOrientationsApp();
+    const pageId = doc.homePageId;
+    const render = (draft: AppDoc) => renderToStaticMarkup(<InsertPalette doc={draft} pageId={pageId}
+      sheet={false} onClose={() => {}} onInsert={() => {}} onSelect={() => {}} />);
+    const slots = STUDIO_LIMITS.maxComponentsPerPage - doc.pages[pageId]!.components.length;
+    const added = Array.from({ length: slots }, () => insertOps(doc, pageId, { type: "divider" }, 0));
+    const full = applyStudioOps(doc, added.flatMap((item) => item.ops));
+    if (!full.ok) throw new Error(full.message);
+    const html = render(full.doc);
+    expect(html).toContain("Outline");
+    expect(html).toContain("This page is full");
+    expect(html).toContain("New page");
+    expect(html).not.toContain("Search components");
+    expect(html).not.toContain("draggable");
+    const { ops } = insertOps(full.doc, pageId, { type: "table" }, 0);
+    const rejected = applyStudioEdit(full.doc, { baseRevision: full.doc.revision, ops });
+    if (rejected.ok) throw new Error("Expected a full page to reject another insert");
+    expect(rejected.message).toContain(`up to ${STUDIO_LIMITS.maxComponentsPerPage} components`);
+    const removed = applyStudioOps(full.doc, [{ op: "removeComponent", componentId: added[0]!.componentId }]);
+    if (!removed.ok) throw new Error(removed.message);
+    expect(render(removed.doc)).toContain("Search components");
+    expect(applyStudioEdit(removed.doc, { baseRevision: removed.doc.revision, ops }).ok).toBe(true);
   });
 
   test("Insert creates valid independent defaults and reusable custom definitions", () => {

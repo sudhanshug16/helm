@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { PageId, QueryId, StudioMapWidget, StudioRow } from "@helm/protocol";
+import { STUDIO_LIMITS, studioMapPins, type PageId, type QueryId, type StudioMapWidget, type StudioRow } from "@helm/protocol";
 import { StudioMap } from "../views/studio/StudioMap";
 import {
   buildGoogleMapsDirectionsUrl,
@@ -12,7 +12,6 @@ import {
   MAX_GOOGLE_WAYPOINTS,
   panViewport,
   projectToViewport,
-  resolveStudioMapPins,
   selectedPinIndex,
   shortestLngDelta,
   visibleOsmTiles,
@@ -177,7 +176,7 @@ describe("StudioMap pin resolution & Google Maps directions", () => {
       { id: "r5", name: "NaN Coords", kind: "stop", coords: { lat: Number.NaN, lng: 10 } },
     ];
 
-    const pins = resolveStudioMapPins(widget, rows);
+    const pins = studioMapPins(widget, rows);
     expect(pins).toHaveLength(3);
     expect(pins[0]).toMatchObject({ lat: 0, lng: 0, label: "Null Island", category: "depot", color: "#34d399", icon: "home" });
     expect(pins[0]?.row).toBeUndefined();
@@ -194,8 +193,8 @@ describe("StudioMap pin resolution & Google Maps directions", () => {
     });
     const first = { id: "a", lat: 1, lng: 1, category: "a" };
     const second = { id: "b", lat: 1, lng: 1, category: "b" };
-    const pins = resolveStudioMapPins(widget, [first, second]);
-    const reordered = resolveStudioMapPins(widget, [second, first]);
+    const pins = studioMapPins(widget, [first, second]);
+    const reordered = studioMapPins(widget, [second, first]);
     expect(selectedPinIndex(reordered, pins[0]!)).toBe(0);
     expect(selectedPinIndex(reordered, pins[1]!)).toBe(2);
     expect(selectedPinIndex(pins.filter((pin) => pin.category === "b"), pins[1]!)).toBe(-1);
@@ -316,6 +315,20 @@ describe("StudioMap rendering & mode safety", () => {
         expect(html).not.toContain("Sample HQ");
       }
     }
+  });
+
+  test("missing coordinates and valid rows beyond the pin limit are reported separately", () => {
+    const widget = baseWidget({
+      query: "qry_stops" as QueryId, latField: "lat", lngField: "lng",
+      pins: [{ lat: 1, lng: 2, label: "Depot" }, { lat: 2, lng: 3, label: "Office" }],
+    });
+    const rows = Array.from({ length: STUDIO_LIMITS.maxPins - 1 }, (_, id) => ({ id, lat: 0, lng: 0 }));
+    const html = renderToStaticMarkup(<StudioMap component={widget} rows={[...rows, { lat: null, lng: 4 }]} mode="preview" />);
+    expect(html).toContain("1 row has missing or invalid coordinates.");
+    expect(html).toContain(`1 more row exceeds the ${STUDIO_LIMITS.maxPins}-pin limit.`);
+    const valid = renderToStaticMarkup(<StudioMap component={widget} rows={rows} mode="live" />);
+    expect(valid).not.toContain("invalid coordinates");
+    expect(valid).toContain("1 more row exceeds");
   });
 
   test("Live mode with empty query results renders no mock pins", () => {

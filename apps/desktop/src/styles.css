@@ -312,9 +312,9 @@
   }
 }
 
-/* Stack secondary fields beneath the name and action when the canvas is too
-   narrow for a full table. Keep the original sort controls and cell links. */
-@container records (width < 900px) {
+/* Stack all tables on phones. Tables with extra columns or row controls
+   need space sooner. Keep the original sort controls and cell links. */
+@container records (width < 540px) or ((width < 900px) and style(--studio-wide-table: 1)) {
   .studio-records, .studio-records thead, .studio-records tbody { display: block; }
   .studio-records tr {
     display: flex;

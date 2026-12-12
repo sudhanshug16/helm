@@ -539,7 +539,9 @@ export const StudioPageSchema = z.strictObject({
   name: z.string().trim().min(1).max(80),
   params: z.record(StudioNameSchema, StudioPageParamSchema).optional(),
   /** Ordered component ids. */
-  components: z.array(ComponentIdSchema).max(STUDIO_LIMITS.maxComponentsPerPage),
+  components: z.array(ComponentIdSchema).max(STUDIO_LIMITS.maxComponentsPerPage, {
+    error: `A page can hold up to ${STUDIO_LIMITS.maxComponentsPerPage} components. Add a page or remove a component to make room.`,
+  }),
   /** Page an explicit Back control returns to (navigation state restores filters, page and row). */
   returnTo: PageIdSchema.optional(),
 });

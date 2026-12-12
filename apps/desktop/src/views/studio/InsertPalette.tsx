@@ -7,7 +7,7 @@ import {
   Braces, CalendarDays, FileCode2, History, ListCollapse, PanelTop, Tags,
 } from "lucide-react";
 import {
-  createStudioComponent, createStudioDefinition, newStudioId, STUDIO_COMPONENT_CATALOG, studioCatalogType,
+  createStudioComponent, createStudioDefinition, newStudioId, STUDIO_COMPONENT_CATALOG, STUDIO_LIMITS, studioCatalogType,
   type AppDoc, type ComponentId, type DefinitionId, type PageId, type StudioCatalogType, type StudioComponent, type StudioOp,
 } from "@helm/protocol";
 import { cx, Modal } from "../../components/ui";
@@ -110,7 +110,12 @@ export function InsertPalette({ doc, pageId, selected, onSelect, onInsert, onClo
           <Icon size={13} className="shrink-0" /><span className="truncate">{componentTitle(doc, id)}</span>
         </button>;
       }) : <p className="p-2 text-xs text-fg-2">Empty page</p>}
-    </div> : <>
+    </div> : page && page.components.length >= STUDIO_LIMITS.maxComponentsPerPage ? (
+      <div role="status" className="rounded-lg border border-line bg-field p-3 text-xs leading-5 text-fg-2">
+        <p className="mb-1 font-medium text-fg">This page is full</p>
+        It has {STUDIO_LIMITS.maxComponentsPerPage} components. Choose <b>New page</b> in the page menu or remove a component to make room.
+      </div>
+    ) : <>
       <label className="relative flex items-center">
         <Search size={13} className="pointer-events-none absolute left-2.5 text-fg-3" />
         <input type="search" aria-label="Search components" placeholder="Search components" className="field h-7 pl-7 text-xs" value={search}

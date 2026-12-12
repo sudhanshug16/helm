@@ -16,6 +16,7 @@ import {
   type StudioIssue,
   type StudioScalar,
   type StudioTextComponent,
+  STUDIO_LIMITS,
   validateApp,
 } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
@@ -244,10 +245,11 @@ export function StudioEditor(props: EditorProps) {
   };
   const askComponent = (componentId: ComponentId) => openBuilder({ kind: "component", componentId });
   const askPage = (id: PageId) => openBuilder({ kind: "page", pageId: id });
+  const page = draft.pages[pageId];
+  const pageFull = (page?.components.length ?? 0) >= STUDIO_LIMITS.maxComponentsPerPage;
   const insert = (item: InsertItem, index?: number, name?: string) => {
-    const page = draft.pages[pageId];
     const entry = catalogEntry(item.type);
-    if (!page || !entry) return;
+    if (!page || !entry || pageFull) return;
     const at = index ?? (selected && page.components.includes(selected) ? page.components.indexOf(selected) + 1 : page.components.length);
     if (item.type === "custom" && !item.definitionId && !name) { setCustomAt(at); return; }
     const { ops, componentId } = insertOps(draft, pageId, item, at, name);
@@ -261,7 +263,6 @@ export function StudioEditor(props: EditorProps) {
     }
   };
   const move = (id: ComponentId, index: number) => {
-    const page = draft.pages[pageId];
     if (!page) return;
     const clamped = Math.max(0, Math.min(index, page.components.length - 1));
     if (page.components.indexOf(id) !== clamped) apply([{ op: "moveComponent", componentId: id, index: clamped }], `Move ${componentTitle(draft, id)}`);
@@ -351,6 +352,7 @@ export function StudioEditor(props: EditorProps) {
   const dragHandlers = mode === "edit" ? {
     onDragOver: (e: DragEvent) => {
       if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+      if (pageFull && e.dataTransfer.effectAllowed !== "move") { setDrop(undefined); return; }
       e.preventDefault();
       e.dataTransfer.dropEffect = e.dataTransfer.effectAllowed === "move" ? "move" : "copy";
       setDrop(dropIndexAt(e.clientY));
@@ -431,7 +433,6 @@ export function StudioEditor(props: EditorProps) {
       }} />
     : <TextView component={component} />;
 
-  const page = draft.pages[pageId];
   const sources = studioConnections(draft).filter((id) => id !== STUDIO_SAMPLE_CONNECTION).map((id) => props.servers.find((s) => s.id === id)?.name ?? id).join(", ");
   const publishedLabel = state.summary.publishedRevision === null ? "Not published" : state.summary.hasUnpublishedChanges ? `Live r${state.summary.publishedRevision} · draft has changes` : `Live r${state.summary.publishedRevision} · up to date`;
   const sampleMode = mode !== "live";

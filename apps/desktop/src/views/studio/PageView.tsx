@@ -408,8 +408,9 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
         {allSelected ? "Clear selection" : "Select all on this page"}
       </button>}
     </div>}
-    <div className="@container/records overflow-x-auto rounded-[10px] border border-line">
-      <table ref={tableRef} className={cx("w-full border-separate border-spacing-0 text-[12.5px]", (rowButtons.length > 0 || table.selection) && "studio-records")} aria-label={title ?? componentTitle(doc, componentId)}
+    <div className={cx("@container/records overflow-x-auto rounded-[10px] border border-line",
+      (rowButtons.length > 0 || table.selection || columns.length >= 5) && "[--studio-wide-table:1]")}>
+      <table ref={tableRef} className="studio-records w-full border-separate border-spacing-0 text-[12.5px]" aria-label={title ?? componentTitle(doc, componentId)}
         aria-busy={state.loading || undefined}>
         <thead>
           <tr>

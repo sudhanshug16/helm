@@ -200,24 +200,33 @@ const coordinate = (value: unknown) => typeof value === "number" ? value
 
 /** Pin order is also route order. Retain the row for same-page links and drill-down. */
 export function studioMapPins(c: StudioMapWidget, rows: readonly StudioRow[]): (StudioMapPin & { row?: StudioRow })[] {
+  return studioMapLocations(c, rows).pins;
+}
+
+/** Count bad coordinates separately from rows beyond the map's capacity, before category filtering. */
+export function studioMapLocations(c: StudioMapWidget, rows: readonly StudioRow[]) {
   const valid = (lat: number, lng: number) => Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
   const pins: (StudioMapPin & { row?: StudioRow })[] = (c.pins ?? []).filter((p) => valid(p.lat, p.lng)).slice(0, STUDIO_LIMITS.maxPins);
+  let invalidRows = 0;
+  let overflowRows = 0;
   if (c.latField && c.lngField) {
+    overflowRows = Math.max(0, rows.length - STUDIO_LIMITS.maxPageSize);
     for (const row of rows.slice(0, STUDIO_LIMITS.maxPageSize)) {
-      if (pins.length === STUDIO_LIMITS.maxPins) break;
       const lat = coordinate(readField(row, c.latField));
       const lng = coordinate(readField(row, c.lngField));
-      if (!valid(lat, lng)) continue;
+      if (!valid(lat, lng)) { invalidRows++; continue; }
+      if (pins.length === STUDIO_LIMITS.maxPins) { overflowRows++; continue; }
       const category = c.categoryField && displayLabel(readField(row, c.categoryField));
       const label = c.labelField && displayLabel(readField(row, c.labelField));
       pins.push({ lat, lng, label: label || `Stop ${pins.length + 1}`, ...(category ? { category } : {}), row });
     }
   }
   const styles = new Map(c.styles?.map((style) => [style.category, style]));
-  return pins.map((pin) => {
+  const styled = pins.map((pin) => {
     const style = pin.category ? styles.get(pin.category) : undefined;
     return style ? { ...pin, color: pin.color ?? style.color, icon: pin.icon ?? style.icon } : pin;
   });
+  return { pins: styled, invalidRows, overflowRows };
 }
 
 /** Distinct non-empty string/number values of `path` across rows, in first-seen order. */

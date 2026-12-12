@@ -27,7 +27,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type { StudioMapWidget, StudioPinIcon, StudioRow } from "@helm/protocol";
+import { STUDIO_LIMITS, studioMapLocations, type StudioMapWidget, type StudioPinIcon, type StudioRow } from "@helm/protocol";
 import { cx, openExternal } from "../../components/ui";
 import {
   buildGoogleMapsDirectionsUrl,
@@ -46,7 +46,6 @@ import {
   projectToViewport,
   resolvePinColor,
   resolvePinIcon,
-  resolveStudioMapPins,
   selectedPinIndex,
   shortestLngDelta,
   visibleOsmTiles,
@@ -243,7 +242,7 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
   const isLive = mode === "live";
   const canFollowRow = mode !== "edit" && Boolean(component.link) && typeof onRow === "function";
 
-  const resolvedPins = useMemo(() => resolveStudioMapPins(component, rows), [component, rows]);
+  const { pins: resolvedPins, invalidRows, overflowRows } = useMemo(() => studioMapLocations(component, rows), [component, rows]);
   const showingSample = !isLive && !component.query && !component.center && !component.pins?.length &&
     !component.latField && !component.lngField && rows.length === 0;
   const allPins = showingSample ? UNBOUND_SAMPLE_PINS : resolvedPins;
@@ -534,10 +533,12 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
       className="card @container/map flex flex-col overflow-hidden"
     >
       {/* Header bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-field px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-field px-3.5 py-2.5">
+        <h3 className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-fg [overflow-wrap:anywhere]">
           <Compass size={14} className="shrink-0 text-fg-3" aria-hidden="true" />
-          <h3 className="truncate text-[13px] font-semibold text-fg">{component.label}</h3>
+          {component.label}
+        </h3>
+        <div className="flex flex-wrap items-center gap-1.5 @max-[560px]/map:order-last @max-[560px]/map:basis-full">
           <span className="pill">{pinCountLabel}</span>
           {!isLive && (
             <span className="pill" title="Street map tiles and external links are disabled outside Live mode">
@@ -552,7 +553,7 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="ml-auto flex items-center empty:hidden">
           {directions && (
             <button
               type="button"
@@ -574,6 +575,13 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
           )}
         </div>
       </div>
+
+      {(invalidRows > 0 || overflowRows > 0) && (
+        <div role="status" className="border-b border-line px-3.5 py-1.5 text-xs text-fg-2">
+          {invalidRows > 0 && <p>{invalidRows} {invalidRows === 1 ? "row has" : "rows have"} missing or invalid coordinates.</p>}
+          {overflowRows > 0 && <p>{overflowRows} more {overflowRows === 1 ? "row exceeds" : "rows exceed"} the {STUDIO_LIMITS.maxPins}-pin limit.</p>}
+        </div>
+      )}
 
       {/* Category legend / filter bar */}
       {categories.length > 0 && (
@@ -683,17 +691,17 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
                 );
               })()}
 
-              {/* Degree labels */}
+              {/* Leave the bottom corners clear for the scale and attribution. */}
               <g fill="var(--c-fg-3)" fontSize="9.5" fontFamily="var(--font-mono)">
                 {graticule.verticals.map((line, i) =>
-                  line.x > 24 && line.x < stageSize.width - 24 ? (
+                  line.x > scaleBar.widthPx + 32 && line.x < stageSize.width - (isLive ? 240 : 170) ? (
                     <text key={`vl-${i}`} x={line.x + 3} y={stageSize.height - 6}>
                       {line.label}
                     </text>
                   ) : null,
                 )}
                 {graticule.horizontals.map((line, i) =>
-                  line.y > 16 && line.y < stageSize.height - 20 ? (
+                  line.y > 16 && line.y < stageSize.height - 40 ? (
                     <text key={`hl-${i}`} x={6} y={line.y - 3}>
                       {line.label}
                     </text>
@@ -903,6 +911,7 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
             <div
               aria-hidden="true"
               className="pointer-events-none absolute bottom-2 left-2.5 z-30 flex flex-col gap-0.5 rounded bg-surface/85 px-1.5 py-0.5 text-2xs text-fg-2 shadow-card backdrop-blur-xs tnum"
+              hidden={stageSize.width < scaleBar.widthPx + (isLive ? 214 : 154)}
             >
               <span>{scaleBar.label}</span>
               <span
