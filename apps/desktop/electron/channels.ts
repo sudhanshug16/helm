@@ -59,6 +59,10 @@ export const IPC = {
   /** Overlay page → main: a user action inside a chrome overlay (validated against the overlay's slot). */
   overlayAction: "helm:overlay:action",
   tabNotification: "helm:tab:notification",
+  /** Tab preload → main: ⌘← / ⌘→ / Alt+← / Alt+→ outside a text field, or a mouse Back / Forward button, on a page (tab history). */
+  tabNavHistory: "helm:tab:nav-history",
+  /** Shell → main: a mouse Back / Forward button or BrowserBack / BrowserForward key on the shell (de-duplicated against `app-command`). */
+  navHistoryInput: "helm:nav-history:input",
   tabBadge: "helm:tab:badge",
   appBadge: "helm:app:badge",
   dictationConfigureShortcut: "helm:dictation:configure-shortcut",
@@ -143,6 +147,8 @@ export const EVENTS = {
   clipHudCommand: "helm-clip-hud-command",
   updateProgress: "helm-client-update-progress",
   shortcut: "helm-shell-shortcut",
+  /** Main → shell: step the app-wide navigation stack (`{ direction }`); never a tab's page history. */
+  navHistory: "helm-nav-history",
   /** Main → shell: send a Point & Ask question (the shell owns the pod connection). */
   pointAskSubmit: "helm-point-ask-submit",
   /** Main → shell: open a Point & Ask thread in Helm. */

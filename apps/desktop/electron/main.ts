@@ -8,6 +8,7 @@ import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEv
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager } from "./browser-manager";
+import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { ClipsManager } from "./clips";
@@ -265,6 +266,17 @@ function registerIpc(): void {
   ipcMain.on(IPC.tabBadge, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabBadge(event.sender, payload);
   });
+  // Back / Forward: a page's ⌘← / Alt+← / mouse thumb button (its preload → that page's history), or the shell's mouse
+  // button / media key (contextual: the page on screen, else the app stack).
+  ipcMain.on(IPC.tabNavHistory, (event, payload) => {
+    if (payload && typeof payload === "object") browserManager?.handleTabNavHistory(event.sender, payload);
+  });
+  ipcMain.on(IPC.navHistoryInput, (event, payload: { direction?: unknown; source?: unknown } | undefined) => {
+    if (!fromShell(event) || !payload || typeof payload !== "object") return;
+    const direction = payload.direction === "back" || payload.direction === "forward" ? payload.direction : undefined;
+    const source = NAV_COMMAND_SOURCES.includes(payload.source as NavCommandSource) ? payload.source as NavCommandSource : undefined;
+    if (direction && source) browserManager?.handleHistoryCommand(direction, source, { scope: "auto" });
+  });
 
   handle(IPC.browserFind, (input: Parameters<BrowserManager["findInPage"]>[0]) => browser().findInPage(input));
   handle(IPC.browserStopFind, (tabId: number) => browser().stopFindInPage(Number(tabId)));
@@ -509,6 +521,17 @@ if (!app.requestSingleInstanceLock()) {
       } catch { /* ignore */ }
     }
     const win = mainWindow;
+    // Mouse Back / Forward thumb buttons and media keys arrive as `app-command` on Windows and Linux; macOS sends
+    // three-finger "Swipe between pages" as `swipe`. Contextual: the Browser / Web App page on screen steps its own
+    // history (no-op at its end); with no page on screen the app stack steps.
+    win.on("app-command", (_event, command) => {
+      const direction = navAppCommand(command);
+      if (direction) browserManager?.handleHistoryCommand(direction, "app-command", { scope: "auto" });
+    });
+    win.on("swipe", (_event, swipe) => {
+      const direction = navSwipe(swipe);
+      if (direction) browserManager?.handleHistoryCommand(direction, "swipe", { scope: "auto" });
+    });
     win.on("close", (event) => {
       // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.
       if (process.platform === "darwin" && !quitting) {

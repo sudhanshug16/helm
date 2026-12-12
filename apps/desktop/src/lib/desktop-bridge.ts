@@ -10,6 +10,7 @@ import type {
 } from "./browser-features";
 import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
+import type { NavCommandSource, NavDirection } from "./nav-history";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type {
   OsPermissionKey,
@@ -435,6 +436,24 @@ export interface HelmDesktopBridge {
   pointAsk?: DesktopPointAskApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
+  /** Back / Forward routing between the app stack and tab page history (see `lib/nav-history.ts`). */
+  navHistory?: DesktopNavHistoryApi;
+}
+
+/** Main → shell: step the app stack (never a tab's page history; main steps those itself). */
+export interface DesktopNavHistoryCommand {
+  direction: NavDirection;
+}
+
+export interface DesktopNavHistoryApi {
+  /**
+   * A mouse Back / Forward button or BrowserBack / BrowserForward key on the shell (contextual scope). Goes through
+   * the main process, which drops the window's matching `app-command` twin, then steps the page on screen's own
+   * history (no-op at its end) or, with no page on screen, sends `onCommand` back for the app stack.
+   */
+  input(direction: NavDirection, source: NavCommandSource): void;
+  /** Main → shell: step the app stack (⌘[ / ⌘] in a page, or a contextual input with no page on screen). */
+  onCommand(listener: (command: DesktopNavHistoryCommand) => void): () => void;
 }
 
 declare global {

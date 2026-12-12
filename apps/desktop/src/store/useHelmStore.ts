@@ -13,7 +13,7 @@ import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
-import { appTabsAfterOpen, buildBrowserStreamUrl, buildDictationStreamUrl, sortTabs } from "../lib/browser";
+import { appTabsAfterOpen, buildBrowserStreamUrl, buildDictationStreamUrl, currentTab, sortTabs } from "../lib/browser";
 import {
   DEFAULT_BROWSER_PREFS,
   type BrowserBookmark,
@@ -30,6 +30,10 @@ import { waitingThreadFor } from "../lib/attention";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
 import { NavScopeLockScheduler, type NavScope } from "../lib/nav-scope";
+import {
+  EMPTY_NAV_HISTORY, locationOf, navLocationLabel, peekNavHistory, recordNavLocation, replaceCurrentLocation, stepNavHistory,
+  type NavDirection, type NavHistory, type NavLocation, type NavWorld,
+} from "../lib/nav-history";
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -380,6 +384,20 @@ interface HelmStore extends Snapshot {
   overlayModalCount: number;
   pushOverlayModal(): void;
   popOverlayModal(): void;
+  /** Whole-app navigation stack (see `lib/nav-history.ts`). In-memory only. */
+  navHistory: NavHistory;
+  /**
+   * App-stack Back: the previous place in Helm (view, Web App, Browser tab, task, thread, Settings page).
+   * Never touches a tab's own page history. Returns whether anything moved.
+   */
+  goBack(): boolean;
+  /** App-stack Forward (never a tab's page history). */
+  goForward(): boolean;
+  /**
+   * Tab-local Back / Forward: the Chromium page history of the Browser / Web App tab on screen. A no-op (false)
+   * when no page is on screen or it has no page history left — it never falls out to the app stack.
+   */
+  goTabHistory(direction: NavDirection): boolean;
 }
 
 let client: HelmClient | undefined;
@@ -388,6 +406,8 @@ let probeTimer: ReturnType<typeof setTimeout> | undefined;
 let connection: AbortController | undefined;
 let epoch = 0;
 let retryProbe: (() => void) | undefined;
+/** Set while Back / Forward restores a location, so the restore itself is not recorded as a new step. */
+let restoringNav = false;
 
 async function allPages<T>(
   request: (cursor?: string) => Promise<{ items: T[]; nextCursor?: string }>,
@@ -678,6 +698,57 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }
   };
 
+  /** Show a history location again with the same actions a click would use (focus follows the tab views). */
+  const restoreNavLocation = (target: NavLocation) => {
+    const state = get();
+    switch (target.section) {
+      case "app":
+        if (target.appId) state.openWebApp(target.appId, target.tabId);
+        return;
+      case "browser":
+        state.openBrowser(target.browserTabId);
+        if (target.browserTabId !== undefined) void state.updateBrowserTab({ tabId: target.browserTabId, active: true }).catch(() => {});
+        return;
+      case "board":
+        state.navigate("board");
+        if (target.taskId) get().openTask(target.taskId as TaskId);
+        return;
+      case "agents":
+        set({
+          section: "agents", agentRoleId: target.roleId as AgentId | undefined, threadId: target.threadId as ThreadId | undefined,
+          messageId: undefined, taskId: undefined,
+        });
+        return;
+      case "settings":
+        state.openSettings(target.settingsTab as SettingsTab | undefined);
+        return;
+      case "macros":
+        state.openApps();
+        return;
+      default:
+        state.navigate(target.section);
+    }
+  };
+  /** One step through the app stack only (pages keep their own history). */
+  const runNavStep = (direction: NavDirection): boolean => {
+    const state = get();
+    const step = stepNavHistory(state.navHistory, direction, navWorld(state), locationOf(state));
+    if (!step.target) {
+      if (step.history !== state.navHistory) set({ navHistory: step.history });
+      return false;
+    }
+    restoringNav = true;
+    try {
+      set({ navHistory: step.history });
+      restoreNavLocation(step.target);
+    } finally {
+      restoringNav = false;
+    }
+    // Record where the step really landed (e.g. the Web App's current sub-tab).
+    set((current) => ({ navHistory: replaceCurrentLocation(current.navHistory, locationOf(current)) }));
+    return true;
+  };
+
   return {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
@@ -704,6 +775,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
+    navHistory: EMPTY_NAV_HISTORY,
+    goBack: () => runNavStep("back"),
+    goForward: () => runNavStep("forward"),
+    goTabHistory: (direction) => {
+      const state = get();
+      const tab = navTab(state);
+      if (!tab || !(direction === "back" ? tab.canGoBack : tab.canGoForward)) return false;
+      void state.navigateBrowserTab({ tabId: tab.tabId, action: direction }).catch((error) => get().notify(errorText(error)));
+      return true;
+    },
     bindNativeBrowser: (api) => {
       unbindNativeBrowser?.();
       if (api) {
@@ -1569,4 +1650,71 @@ export async function markThreadRead(threadId: ThreadId) {
 {
   const native = getDesktopBridge()?.browser;
   if (native) useHelmStore.getState().bindNativeBrowser(native);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Whole-app Back / Forward history (see `lib/nav-history.ts`)              */
+/* ------------------------------------------------------------------------ */
+
+/** What history entries can still land on (and their names for tooltips). */
+export function navWorld(state: HelmState): NavWorld {
+  return {
+    webApps: state.webApps, browserTabs: state.browserTabs, activeAppTabs: state.activeAppTabs,
+    tasks: state.tasks, history: state.history, roles: state.roles, threads: state.threads,
+  };
+}
+
+/**
+ * The Browser / Web App page on screen (its `WebContentsView` is showing): tab-scoped Back / Forward step its own
+ * page history. Undefined on native views, the Browser start page and a popped-out Web App's placeholder.
+ */
+export function navTab(state: HelmState): PodBrowserTab | undefined {
+  if (state.section === "app" && state.activeAppId && state.poppedOutApps.includes(state.activeAppId)) return undefined;
+  return state.section === "app" || state.section === "browser" ? currentTab(state) : undefined;
+}
+
+export interface NavButtonState {
+  /** App stack only — never the tab on screen's `canGoBack` / `canGoForward`. */
+  canBack: boolean;
+  canForward: boolean;
+  /** Where the app-stack step lands (tooltip). */
+  backLabel?: string;
+  forwardLabel?: string;
+}
+
+/** Enabled state + destination names for the sidebar's ‹ › (the app stack only). */
+export function navButtonState(state: HelmState): NavButtonState {
+  const world = navWorld(state);
+  const current = locationOf(state);
+  const back = peekNavHistory(state.navHistory, "back", world, current);
+  const forward = peekNavHistory(state.navHistory, "forward", world, current);
+  return {
+    canBack: !!back, canForward: !!forward,
+    ...(back && { backLabel: navLocationLabel(back, world) }),
+    ...(forward && { forwardLabel: navLocationLabel(forward, world) }),
+  };
+}
+
+const NAV_TRACKED_KEYS = [
+  "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "taskId", "agentRoleId", "threadId", "settingsTab",
+] as const satisfies readonly (keyof HelmState)[];
+
+/** Record one navigation (no-op while Back / Forward is restoring a location). */
+export function recordNavigation(state: HelmState = useHelmStore.getState()): void {
+  if (restoringNav) return;
+  const next = recordNavLocation(state.navHistory, locationOf(state));
+  if (next !== state.navHistory) useHelmStore.setState({ navHistory: next });
+}
+
+/** Follow navigation anywhere in Helm into `navHistory` (call once from the shell). Returns a stop function. */
+export function startNavHistoryTracking(): () => void {
+  let last: Partial<Record<(typeof NAV_TRACKED_KEYS)[number], unknown>> = {};
+  const observe = (state: HelmState) => {
+    // Streaming deltas and other unrelated updates keep every tracked field's identity: skip them cheaply.
+    if (NAV_TRACKED_KEYS.every((key) => last[key] === state[key])) return;
+    last = Object.fromEntries(NAV_TRACKED_KEYS.map((key) => [key, state[key]]));
+    recordNavigation(state);
+  };
+  observe(useHelmStore.getState());
+  return useHelmStore.subscribe(observe);
 }

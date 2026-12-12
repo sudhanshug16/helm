@@ -6,6 +6,7 @@
  */
 import { ipcRenderer, webFrame } from "electron";
 import { EVENTS, IPC } from "./channels";
+import { deepActiveElement, isEditableElement, navHistoryKey, navMouseButton } from "../src/lib/nav-history";
 
 const NONCE = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
 const CLICK_EVENT = `helm-notif-click-${NONCE}`;
@@ -334,6 +335,37 @@ ipcRenderer.on(EVENTS.tabTargetUrl, (_event, url: unknown) => {
 ipcRenderer.on(EVENTS.tabLoading, (_event, loading: unknown) => {
   pendingLoading = Boolean(loading);
   syncTabOverlay();
+});
+
+// ---------------------------------------------------------------------------
+// Back / Forward from the page (see `src/lib/nav-history.ts`). Everything reported here is tab-scoped: it moves only
+// this page's own history, a no-op at its end — never the app stack.
+// ⌘[ / ⌘] (always the app stack) and BrowserBack / BrowserForward are intercepted in the main process
+// (`before-input-event`), which sees them before this page does.
+// The arrow shortcuts are taken here because only the page knows whether a text field has focus:
+// ⌘← / ⌘→ (macOS) and Alt+← / Alt+→ (Linux, Windows) move the caret in Slack's composer, inputs and editors, so
+// they go Back / Forward only when no editable element (through open shadow roots) has focus and the page did not
+// handle the key itself. Focus inside an iframe never reaches this document, so embedded editors are never touched.
+// Mouse thumb buttons (button 3 = Back, 4 = Forward) are reported on `mouseup`; on Windows / Linux the window's
+// `app-command` twin of the same press is dropped in the main process.
+// Listeners are registered before any page script and in the bubble phase, so `defaultPrevented` reflects the page.
+// ---------------------------------------------------------------------------
+const MAC = process.platform === "darwin";
+
+window.addEventListener("keydown", (event) => {
+  const nav = navHistoryKey(event, MAC);
+  if (!nav || nav.kind !== "arrow" || event.defaultPrevented || event.isComposing) return;
+  const target = event.composedPath()[0] ?? event.target;
+  if (document.designMode === "on" || isEditableElement(target) || isEditableElement(deepActiveElement(document))) return;
+  event.preventDefault();
+  ipcRenderer.send(IPC.tabNavHistory, { direction: nav.direction, source: "keyboard" });
+});
+
+window.addEventListener("mouseup", (event) => {
+  const direction = navMouseButton(event.button);
+  if (!direction || event.defaultPrevented) return;
+  event.preventDefault();
+  ipcRenderer.send(IPC.tabNavHistory, { direction, source: "mouse" });
 });
 
 const UNTOUCHED_AUTH_HOST = /(?:^|\.)(?:accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|idmsa\.apple\.com)$/i;

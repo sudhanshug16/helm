@@ -20,7 +20,8 @@ import {
   type BrowserHistoryEntry, type OmniboxSuggestion,
 } from "../lib/browser-features";
 import { activePodName } from "../lib/pod-config";
-import { modKey } from "../lib/presentation";
+import { isMac, modKey } from "../lib/presentation";
+import { navShortcutLabel } from "../lib/nav-history";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
 function ChromeButton({ label, onClick, disabled, active, children }: { label: string; onClick: (event: React.MouseEvent<HTMLButtonElement>) => void; disabled?: boolean; active?: boolean; children: ReactNode }) {
@@ -28,7 +29,10 @@ function ChromeButton({ label, onClick, disabled, active, children }: { label: s
     disabled={disabled} onClick={onClick}>{children}</button>;
 }
 
-/** Back / Forward / Reload-or-Stop for a pod tab. Shift+Click Reload performs a hard cache-bypassing reload. */
+/**
+ * Back / Forward / Reload-or-Stop for a pod tab: the tab's own page history only (bare ← → ↻, unlike the sidebar's
+ * ‹ › app-stack capsule). Shift+Click Reload performs a hard cache-bypassing reload.
+ */
 function NavButtons({ tab }: { tab?: PodBrowserTab }) {
   const navigateBrowserTab = useHelmStore((state) => state.navigateBrowserTab);
   const action = useAction();
@@ -36,8 +40,8 @@ function NavButtons({ tab }: { tab?: PodBrowserTab }) {
     if (tab) void action.run(() => navigateBrowserTab({ tabId: tab.tabId, action: kind }));
   };
   return <div className="flex items-center gap-0.5">
-    <ChromeButton label={`Back (${modKey}[)`} disabled={!tab?.canGoBack} onClick={() => go("back")}><ArrowLeft size={14} /></ChromeButton>
-    <ChromeButton label={`Forward (${modKey}])`} disabled={!tab?.canGoForward} onClick={() => go("forward")}><ArrowRight size={14} /></ChromeButton>
+    <ChromeButton label={`Back in tab (${navShortcutLabel("back", isMac, "tab")})`} disabled={!tab?.canGoBack} onClick={() => go("back")}><ArrowLeft size={14} /></ChromeButton>
+    <ChromeButton label={`Forward in tab (${navShortcutLabel("forward", isMac, "tab")})`} disabled={!tab?.canGoForward} onClick={() => go("forward")}><ArrowRight size={14} /></ChromeButton>
     {tab?.loading
       ? <ChromeButton label="Stop loading (Esc)" onClick={() => go("stop")}><X size={14} /></ChromeButton>
       : <ChromeButton label={`Reload (${modKey}R · Shift+click hard reload)`} disabled={!tab}

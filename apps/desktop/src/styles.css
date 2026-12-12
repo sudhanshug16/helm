@@ -183,6 +183,7 @@
 
 @utility tnum { font-variant-numeric: tabular-nums; }
 @utility drag { -webkit-app-region: drag; }
+@utility no-drag { -webkit-app-region: no-drag; }
 
 /* Window drag regions (Helm Desktop's frameless / hidden-inset title bar). Controls inside stay clickable. */
 [data-drag-region], [data-tauri-drag-region] { -webkit-app-region: drag; }

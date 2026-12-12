@@ -167,6 +167,10 @@ const bridge: HelmDesktopBridge = {
     onClosed: (listener) => subscribe(EVENTS.pointAskClosed, listener),
   },
   onShortcut: (listener) => subscribe(EVENTS.shortcut, listener),
+  navHistory: {
+    input: (direction, source) => ipcRenderer.send(IPC.navHistoryInput, { direction, source }),
+    onCommand: (listener) => subscribe(EVENTS.navHistory, listener),
+  },
 };
 
 contextBridge.exposeInMainWorld("helmDesktop", bridge);

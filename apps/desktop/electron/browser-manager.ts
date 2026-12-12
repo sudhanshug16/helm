@@ -33,6 +33,9 @@ import {
 import { planNotificationIcon } from "../src/lib/notification-icons";
 import { copyableTabUrl, isCopyUrlShortcut } from "../src/lib/browser";
 import {
+  NavCommandDeduper, navAppCommand, navHistoryKey, navKeyScope, navSwipe, resolveNavScope, type NavCommandSource, type NavDirection, type NavScope,
+} from "../src/lib/nav-history";
+import {
   FOCUSABLE_OVERLAY_SLOTS, parseOverlayAction, tabContextMenuItems,
   type DesktopOverlayInput, type OverlaySlot, type TabMenuAction,
 } from "../src/lib/browser-overlays";
@@ -159,6 +162,8 @@ export class BrowserManager {
   private webApps: WebApp[] = [];
   private nextId = 1;
   private visibleId?: number;
+  /** One thumb-button press reaches us as a page `mouseup` AND a window `app-command`: act once. */
+  private readonly navDedupe = new NavCommandDeduper();
   /** Last stage rect the renderer gave a visible tab; new background tabs start at this size. */
   private lastStageBounds?: { x: number; y: number; width: number; height: number };
   /** Who owns keyboard focus between the shell and the visible tab, restored across OS app switches. */
@@ -444,6 +449,15 @@ export class BrowserManager {
     };
     syncPopBounds();
     popWin.on("resize", syncPopBounds);
+    // Mouse thumb buttons / media keys (Windows, Linux) and three-finger swipes (macOS): the page's own history only.
+    popWin.on("app-command", (_event, command) => {
+      const direction = navAppCommand(command);
+      if (direction && this.tabs.has(tabId)) this.handleHistoryCommand(direction, "app-command", { scope: "tab", tab: tab! });
+    });
+    popWin.on("swipe", (_event, swipe) => {
+      const direction = navSwipe(swipe);
+      if (direction && this.tabs.has(tabId)) this.handleHistoryCommand(direction, "swipe", { scope: "tab", tab: tab! });
+    });
     // A pop-out has no UI of its own: its blank webContents must never keep focus after activation.
     const popFocus = new FocusController({
       isWindowFocused: () => !popWin.isDestroyed() && popWin.isFocused(),
@@ -518,6 +532,54 @@ export class BrowserManager {
     if (!this.disposed && !this.win.isDestroyed()) {
       this.win.webContents.send(EVENTS.appPopoutChanged, [...this.popouts.keys()]);
     }
+  }
+
+  /**
+   * Back / Forward routing between the two strictly separate histories (see `src/lib/nav-history.ts`):
+   *
+   * - `scope: "app"` (⌘[ / ⌘], Ctrl+[ / Ctrl+]): always the shell's app stack, even with a page focused — sent to
+   *   the shell as `EVENTS.navHistory`. Never touches the page.
+   * - `scope: "auto"` (⌘← / ⌘→ / Alt+← / Alt+→ from a page, BrowserBack / BrowserForward, mouse thumb buttons,
+   *   `app-command`, swipe): with a Browser / Web App page on screen (the visible tab, or a popped-out window's
+   *   page) only that page's Chromium history moves — a no-op when it has none left, never the app stack;
+   *   with no page on screen (native views, the Browser start page) the shell's app stack steps.
+   * - A popped-out Web App window has no app stack of its own: `app` scope there is a no-op.
+   * - `tab`: the input's page (a hidden page reports `none`; it can only come from one on screen).
+   * - The `app-command` twin of a page / shell `mouseup` is dropped (`NavCommandDeduper`), so one press moves once.
+   */
+  handleHistoryCommand(
+    direction: NavDirection, source: NavCommandSource, opts: { scope?: NavScope; tab?: Tab } = {},
+  ): "tab" | "app" | "duplicate" | "none" {
+    if (this.disposed) return "none";
+    if (!this.navDedupe.accept(direction, source)) return "duplicate";
+    const { tab } = opts;
+    const poppedOut = !!tab && [...this.popouts.values()].some((pop) => pop.tabId === tab.info.tabId);
+    // A key / click can only come from the page on screen; anything else (a tab hidden since) is not a page step.
+    const page = poppedOut ? tab : tab ? (tab.info.tabId === this.visibleId ? tab : undefined)
+      : this.visibleId !== undefined ? this.tabs.get(this.visibleId) : undefined;
+    const contents = page && !page.view.webContents.isDestroyed() ? page.view.webContents : undefined;
+    const scope = resolveNavScope(opts.scope ?? "auto", !!contents);
+    if (scope === "tab") {
+      const history = contents?.navigationHistory;
+      if (direction === "back" && history?.canGoBack()) history.goBack();
+      else if (direction === "forward" && history?.canGoForward()) history.goForward();
+      else return "none";
+      return "tab";
+    }
+    if (poppedOut || this.win.isDestroyed()) return "none";
+    this.win.webContents.send(EVENTS.navHistory, { direction });
+    return "app";
+  }
+
+  /**
+   * ⌘← / ⌘→ / Alt+← / Alt+→ (outside a text field) or a mouse Back / Forward button on a page, from its preload:
+   * that page's own history only (no-op at its end).
+   */
+  handleTabNavHistory(sender: WebContents, raw: { direction?: unknown; source?: unknown }): void {
+    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const direction = raw.direction === "back" || raw.direction === "forward" ? raw.direction : undefined;
+    const source = raw.source === "keyboard" || raw.source === "mouse" ? raw.source : undefined;
+    if (tab && direction && source) this.handleHistoryCommand(direction, source, { scope: "auto", tab });
   }
 
   /** Handle `navigator.setAppBadge` / `clearAppBadge` forwarded from an embedded tab. */
@@ -1757,6 +1819,15 @@ export class BrowserManager {
     if (input.type !== "keyDown") return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     const contents = tab.view.webContents;
+    // ⌘[ / ⌘] (Ctrl+[ / Ctrl+] elsewhere): always the app stack, even with the page focused — intercepted here, before
+    // the page sees it. BrowserBack / BrowserForward: the page's own history. ⌘← / ⌘→ / Alt+← / Alt+→ are left to the
+    // page: its preload takes them only outside text fields (and reports them as tab-scoped).
+    const nav = navHistoryKey({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift }, process.platform === "darwin");
+    if (nav && nav.kind !== "arrow") {
+      event.preventDefault();
+      this.handleHistoryCommand(nav.direction, nav.kind === "media" ? "media-key" : "keyboard", { scope: navKeyScope(nav.kind), tab });
+      return;
+    }
     if (input.key === "F12" || (mod && input.alt && input.key.toLowerCase() === "i")) {
       event.preventDefault();
       contents.openDevTools({ mode: "detach" });
@@ -1793,12 +1864,6 @@ export class BrowserManager {
       event.preventDefault();
       if (input.shift) contents.reloadIgnoringCache();
       else contents.reload();
-    } else if (key === "[" && contents.navigationHistory.canGoBack()) {
-      event.preventDefault();
-      contents.navigationHistory.goBack();
-    } else if (key === "]" && contents.navigationHistory.canGoForward()) {
-      event.preventDefault();
-      contents.navigationHistory.goForward();
     } else if (key === "=" || key === "+") {
       event.preventDefault();
       this.setZoom({ tabId: tab.info.tabId, action: "in" });

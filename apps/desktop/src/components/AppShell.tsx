@@ -2,11 +2,11 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Blocks, Brain, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
+  ArrowDownToLine, ArrowUpFromLine, Blocks, Brain, ChevronLeft, ChevronRight, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
   type LucideIcon,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
-import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
+import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { startActivityTracking } from "../lib/activity-sharing";
 import { cancelDictation, handleDictationHotkey, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, syncPointAsk } from "../lib/point-ask";
@@ -19,7 +19,12 @@ import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attenti
 import { copyableTabUrl, currentTab, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import { isScopeStepUpShortcut, navModifierHeldAfter, navModifierKey, resolveScopedNumber } from "../lib/nav-scope";
-import { defaultRoleOf, errorText, useHelmStore, type HelmState, type Section } from "../store/useHelmStore";
+import {
+  navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
+} from "../lib/nav-history";
+import {
+  defaultRoleOf, errorText, navButtonState, navTab, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section,
+} from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
@@ -28,7 +33,6 @@ import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
 import { cx, Dot, Kbd, ProgressBar, Spinner, useAction } from "./ui";
-import logo from "../../assets/icons/128x128.png";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
 const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));
@@ -343,10 +347,101 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     void state.navigateBrowserTab({ tabId: tab.tabId, action: shift ? "hard-reload" : "reload" }).catch(fail);
     return true;
   }
-  const action = key === "[" ? "back" : key === "]" ? "forward" : undefined;
-  if (!action) return false;
-  void state.navigateBrowserTab({ tabId: tab.tabId, action }).catch(fail);
+  // ⌘[ / ⌘]: always the app stack, never the page's own history (that is ⌘← / ⌘→ and the address bar's ← →).
+  if (key === "[" || key === "]") return runNavHistory(key === "[" ? "back" : "forward", state);
+  return false;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Back / Forward: app stack vs. tab history (see `lib/nav-history.ts`)     */
+/* ------------------------------------------------------------------------ */
+
+/** Back / Forward only from the live shell with no modal / palette on top. */
+function navHistoryAllowed(state: HelmState): boolean {
+  return state.mode === "live" && state.overlayModalCount === 0 && !(typeof document !== "undefined" && document.querySelector("dialog[open]"));
+}
+
+/**
+ * One Back / Forward step in the given scope. True when the input was taken (even if a tab step was a no-op).
+ * - `app` (default; sidebar ‹ ›, ⌘[ / ⌘]): Helm's app stack only, never a tab's page history.
+ * - `tab`: the page on screen's own history only; nothing left → no-op, never the app stack.
+ * - `auto` (⌘← / ⌘→, Alt+← / Alt+→, mouse thumb buttons): `tab` while a Browser / Web App page is on screen, else `app`.
+ */
+export function runNavHistory(direction: NavDirection, state: HelmState, scope: NavScope = "app"): boolean {
+  if (!navHistoryAllowed(state)) return false;
+  if (resolveNavScope(scope, !!navTab(state)) === "tab") {
+    state.goTabHistory(direction);
+    return true;
+  }
+  if (direction === "back") state.goBack();
+  else state.goForward();
   return true;
+}
+
+/**
+ * Back / Forward keys with the shell focused:
+ * - ⌘[ / ⌘] (macOS), Ctrl+[ / Ctrl+] (Linux, Windows): the app stack, always — even while typing (like Chrome).
+ * - ⌘← / ⌘→ (macOS), Alt+← / Alt+→ (Linux, Windows): contextual — the page on screen's history in the Browser / a
+ *   Web App, the app stack on native views. Never in a text field, where they move the caret (Search, Composer,
+ *   address bar…), nor when the focused control already handled the key.
+ * - BrowserBack / BrowserForward keys: contextual, through the main process, which drops the window's `app-command` twin.
+ * Returns true when handled (the caller prevents the default).
+ */
+export function handleNavHistoryKey(
+  event: NavKeyInput & { target: EventTarget | null; defaultPrevented?: boolean },
+  state: HelmState, mac = macKeys, bridge: Pick<HelmDesktopBridge, "navHistory"> | undefined = getDesktopBridge(),
+): boolean {
+  const nav = navHistoryKey(event, mac);
+  if (!nav || event.defaultPrevented || (nav.kind === "arrow" && isEditing(event.target))) return false;
+  if (!navHistoryAllowed(state)) return false;
+  if (nav.kind === "media" && bridge?.navHistory) {
+    bridge.navHistory.input(nav.direction, "media-key");
+    return true;
+  }
+  return runNavHistory(nav.direction, state, navKeyScope(nav.kind));
+}
+
+/**
+ * Mouse Back (button 3) / Forward (button 4) on the shell — contextual, like ⌘← / ⌘→. In Helm Desktop it goes
+ * through the main process, which drops the window's `app-command` twin of the same press (Windows, Linux) and
+ * picks the scope from the tab view actually on screen; in a browser it runs right here.
+ */
+export function handleNavMouseButton(button: number, state: HelmState, bridge: Pick<HelmDesktopBridge, "navHistory"> | undefined = getDesktopBridge()): boolean {
+  const direction = navMouseButton(button);
+  if (!direction || !navHistoryAllowed(state)) return false;
+  if (bridge?.navHistory) {
+    bridge.navHistory.input(direction, "mouse");
+    return true;
+  }
+  return runNavHistory(direction, state, "auto");
+}
+
+/** Sidebar tooltip: "Previous view: Board (⌘[)", "Next view (Ctrl+])"… */
+export function navButtonTitle(direction: NavDirection, nav: NavButtonState, mac = macKeys): string {
+  const name = direction === "back" ? "Previous view" : "Next view";
+  const label = direction === "back" ? nav.backLabel : nav.forwardLabel;
+  return `${name}${label ? `: ${label}` : ""} (${navShortcutLabel(direction, mac, "app")})`;
+}
+
+/**
+ * The sidebar header's app-stack ‹ › (beside the macOS traffic lights): a joined segmented capsule with chevrons,
+ * so it never reads as the Browser address bar's bare ← → ↻ (tab history).
+ */
+export function NavHistoryButtons() {
+  const nav = useHelmStore(useShallow(navButtonState));
+  const segment = "no-drag inline-flex h-[22px] w-[26px] items-center justify-center text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-30";
+  return <div role="group" aria-label="App navigation" data-nav-capsule
+    className="no-drag inline-flex shrink-0 items-center overflow-hidden rounded-md border border-line bg-field/60">
+    <button type="button" className={segment} data-nav-back disabled={!nav.canBack} title={navButtonTitle("back", nav)} aria-label="Previous view"
+      onClick={() => runNavHistory("back", useHelmStore.getState(), "app")}>
+      <ChevronLeft size={13} strokeWidth={2} />
+    </button>
+    <span aria-hidden className="h-3.5 w-px bg-line" />
+    <button type="button" className={segment} data-nav-forward disabled={!nav.canForward} title={navButtonTitle("forward", nav)} aria-label="Next view"
+      onClick={() => runNavHistory("forward", useHelmStore.getState(), "app")}>
+      <ChevronRight size={13} strokeWidth={2} />
+    </button>
+  </div>;
 }
 
 export function AppShell() {
@@ -377,6 +472,28 @@ export function AppShell() {
   useEffect(() => { void start(); return stop; }, [start, stop]);
   // Unified navigation history for agents (helm_user_activity) + Talk to Agent view context.
   useEffect(() => startActivityTracking(), []);
+  // App-stack history (sidebar ‹ ›, ⌘[ / ⌘], and ⌘← / Alt+← / mouse thumb buttons on native views).
+  useEffect(() => startNavHistoryTracking(), []);
+  useEffect(() => {
+    // Mouse thumb buttons on the shell (button 3 = Back, 4 = Forward). `mousedown` is cancelled too, so a browser
+    // (web mode) never leaves the app on its own Back.
+    const down = (event: MouseEvent) => { if (navMouseButton(event.button)) event.preventDefault(); };
+    const up = (event: MouseEvent) => {
+      if (handleNavMouseButton(event.button, useHelmStore.getState())) event.preventDefault();
+    };
+    window.addEventListener("mousedown", down);
+    window.addEventListener("mouseup", up);
+    // Main process → app stack: ⌘[ / ⌘] in a page, or a contextual input (mouse button, `app-command`, swipe,
+    // BrowserBack key) with no page on screen. Tab-scoped steps never come here; main runs those itself.
+    const unsub = getDesktopBridge()?.navHistory?.onCommand(({ direction }) => {
+      runNavHistory(direction, useHelmStore.getState(), "app");
+    });
+    return () => {
+      window.removeEventListener("mousedown", down);
+      window.removeEventListener("mouseup", up);
+      unsub?.();
+    };
+  }, []);
   useThemeEffect();
   useAutocorrectPreference();
   useEffect(() => {
@@ -421,6 +538,10 @@ export function AppShell() {
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (trackNavModifier(event, useHelmStore.getState())) return;
+      if (handleNavHistoryKey(event, useHelmStore.getState())) {
+        event.preventDefault();
+        return;
+      }
       if (handleScopeStepUpShortcut(event, useHelmStore.getState())) {
         event.preventDefault();
         return;
@@ -564,9 +685,8 @@ export function AppShell() {
 
   return <div className="grid h-full grid-cols-[228px_minmax(0,1fr)] bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
     <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
-      <div data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[84px]" : "pl-4")}>
-        <img src={logo} alt="" draggable={false} className="size-[22px] rounded-[6px] shadow-[0_0_0_1px_rgb(255_255_255/0.08)]" />
-        <span data-drag-region className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Helm</span>
+      <div data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[80px]" : "pl-2.5")}>
+        <NavHistoryButtons />
         <button type="button" onClick={() => openSettings("pods")} title={`${streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}\nOpen Settings → Pods & Mesh`}
           className="ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
           <Dot tone={streamOnline ? "ok" : "warn"} />{streamOnline ? "Live" : "Syncing"}
