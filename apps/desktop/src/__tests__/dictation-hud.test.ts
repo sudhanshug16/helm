@@ -603,8 +603,9 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
         return id;
       },
       stop: (id: number) => {
-        active.delete(id);
+        const existed = active.delete(id);
         stopped.push(id);
+        return existed;
       },
       isStarted: (id: number) => active.has(id),
     };
