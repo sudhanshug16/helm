@@ -103,7 +103,7 @@ export class McpServer {
           return isNotification ? undefined : { jsonrpc: "2.0", id, result: {} };
         case "tools/list": {
           const role = roleRef ? this.core.getRole(roleRef) : undefined;
-          const list = role ? this.tools.forRole(role) : this.tools.list();
+          const list = role ? this.tools.forRole(role, threadRef) : this.tools.list();
           return {
             jsonrpc: "2.0",
             id,

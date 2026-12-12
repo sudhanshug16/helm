@@ -1,5 +1,5 @@
 import {
-  isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
+  isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
@@ -601,6 +601,27 @@ export function withoutSecretRequest(items: SecretRequest[], id: string): Secret
   return items.some((item) => item.id === id) ? items.filter((item) => item.id !== id) : items;
 }
 
+/** Only alert once, at the originating conversation. Never toast internal progress. */
+export function chatNotice(state: HelmState, run: AgentRun): string | undefined {
+  const previous = state.runs.find(item => item.id === run.id);
+  if (previous && isTerminalRunStatus(previous.status)) return;
+  const thread = state.threads.find(t => t.id === run.threadId);
+  if (thread?.handoff || run.triggerEventId || run.status === "cancelled") return;
+  if (run.status === "failed") return failedRunNotice(run);
+  if (!previous || run.status !== "completed" || !thread || state.threads.some(t => t.handoff?.originRunId === run.id)) return;
+  return completionNotice(state, thread, run);
+}
+
+function completionNotice(state: HelmState, thread: Thread, run: AgentRun) {
+  const viewingMain = !state.threadId && thread.kind === "role_main" && thread.roleId === (state.agentRoleId ?? state.defaultRoleId);
+  if (state.section === "agents" && (state.threadId === thread.id || viewingMain) ||
+      state.section === "board" && thread.taskId && state.taskId === thread.taskId) return;
+  const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
+  if (request?.authorType !== "owner" || run.triggerEventId) return;
+  try { if (isQuietTime(state.quiet)) return; } catch { return; }
+  return thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${thread.title || "Chat"}`;
+}
+
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
   switch (event.type) {
     case "task.created":
@@ -625,7 +646,13 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };
       delete streaming[id];
-      return { streaming: withoutPersistedTools(streaming, event.message), messages: { ...state.messages, [threadId]: upsert(state.messages[threadId] ?? [], event.message) } };
+      const run = event.message.runId && state.runs.find(r => r.id === event.message.runId);
+      const source = run && state.threads.find(t => t.id === run.threadId);
+      const parent = source && source.handoff && source.parentThreadId === threadId && state.threads.find(t => t.id === threadId);
+      const origin = source && source.handoff && state.runs.find(r => r.id === source.handoff?.originRunId);
+      const notice = run && parent && origin && !origin.triggerEventId && !state.messages[threadId]?.some(m => m.id === id)
+        ? run.status === "failed" ? "Background work needs attention in Chat" : completionNotice(state, parent, origin) : undefined;
+      return { ...(notice && { notices: [...state.notices.slice(-2), notice] }), streaming: withoutPersistedTools(streaming, event.message), messages: { ...state.messages, [threadId]: upsert(state.messages[threadId] ?? [], event.message) } };
     }
     case "message.delta": {
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
@@ -670,12 +697,11 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     }
     case "run.finished": {
       const { run } = event;
-      // Toast once per failure (a replayed frame for an already-failed run stays quiet).
-      const failed = run.status === "failed" && state.runs.find((item) => item.id === run.id)?.status !== "failed";
+      const notice = chatNotice(state, run);
       return {
         runs: upsert(state.runs, run),
         streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)),
-        ...(failed && { notices: [...state.notices.slice(-2), failedRunNotice(run)] }),
+        ...(notice && { notices: [...state.notices.slice(-2), notice] }),
       };
     }
     case "decision.requested":
@@ -1119,7 +1145,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     openAgent: (roleId) => {
       const state = get();
-      const own = state.threads.filter((thread) => thread.roleId === roleId);
+      const own = state.threads.filter((thread) => thread.roleId === roleId && !thread.handoff);
       const thread = waitingThreadFor(state, own, roleId) ?? own.find((item) => item.kind === "role_main");
       set({
         section: "agents",

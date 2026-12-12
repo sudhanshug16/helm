@@ -206,7 +206,7 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     expect(useHelmStore.getState().section).toBe("app");
   });
 
-  test("frameless Web App reclaims full width (no right-edge gutter); Ask Agent moves to sidebar and native views focus on activate", () => {
+  test("frameless Web App reclaims full width (no right-edge gutter); Ask Helm moves to sidebar and native views focus on activate", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp],
       browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
@@ -218,7 +218,7 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
     const shellHtml = renderToStaticMarkup(<AppShell />);
     expect(shellHtml).toContain("data-ask-agent-sidebar");
-    expect(shellHtml).toContain("Ask Agent");
+    expect(shellHtml).toContain("Ask Helm");
 
     const navHtml = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
     expect(navHtml).toContain("lucide-loader-circle animate-spin");
@@ -243,7 +243,7 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(preload).toContain("ServiceWorkerRegistration.prototype.showNotification");
   });
 
-  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox/Macros, then Agents, and respect custom drag order", () => {
+  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox/Macros, then Chat, and respect custom drag order", () => {
     renderState({
       mode: "live",
       sidebarOrder: [],
@@ -268,8 +268,8 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(useHelmStore.getState().section).toBe("macros");
     expect(run("7")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
-    expect(run("8")).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: builder.id });
+    expect(run("8")).toBe(false);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
     expect(run("9")).toBe(false);
 
     // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox → Macros)

@@ -31,6 +31,7 @@ interface ThreadRow {
   title: string;
   kind: string;
   parent_thread_id: string | null;
+  handoff_json: string | null;
   branch_from_message_id: string | null;
   status: string;
   auto_archive_on_task_land: number;
@@ -78,6 +79,7 @@ const threadFromRow = (r: ThreadRow): Thread =>
     taskId: opt(r.task_id) as TaskId | undefined,
     title: r.title,
     kind: r.kind as ThreadKind,
+    handoff: r.handoff_json ? JSON.parse(r.handoff_json) : undefined,
     parentThreadId: opt(r.parent_thread_id) as ThreadId | undefined,
     branchFromMessageId: opt(r.branch_from_message_id) as MessageId | undefined,
     status: r.status as ThreadStatus,
@@ -135,6 +137,7 @@ export interface CreateThreadInput {
   kind?: ThreadKind;
   taskId?: string;
   parentThreadId?: string;
+  handoff?: Thread["handoff"];
   branchFromMessageId?: string;
   /** Defaults to the role's `autoArchiveSideChats` for side chats linked to a task. */
   autoArchiveOnTaskLand?: boolean;
@@ -367,6 +370,7 @@ export class ThreadRepository {
         task_id: input.taskId ?? null,
         title: input.title ?? "",
         kind,
+        ...(input.handoff && { handoff_json: JSON.stringify(input.handoff) }),
         parent_thread_id: input.parentThreadId ?? null,
         branch_from_message_id: input.branchFromMessageId ?? null,
         status: "active",

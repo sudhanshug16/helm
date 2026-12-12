@@ -306,11 +306,10 @@ describe("CommandPalette: tabs, apps, chats", () => {
     expect(keys(search("gmail"))[0]).toBe("app-app_gmail");
   });
 
-  test("agents (permanent + temporary) and threads are listed and open their chat", async () => {
+  test("chat search lists threads without exposing internal roles", async () => {
     const items = build();
-    expect(find(items, "agent-agt_main").subtitle).toBe("Default agent");
-    expect(find(items, "agent-agt_codex").subtitle).toBe("Temporary agent");
-    expect(keys(search("@codex"))[0]).toBe("agent-agt_codex");
+    expect(items.some(item => item.key.startsWith("agent-"))).toBe(false);
+    expect(find(items, "go-agents").title).toBe("Go to Chat");
     await find(items, "thread:thr_side").run();
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: "thr_side" });
     // A task's chat opens its Board task.

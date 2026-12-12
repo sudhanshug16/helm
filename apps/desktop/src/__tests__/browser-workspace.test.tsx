@@ -237,7 +237,7 @@ describe("store actions", () => {
 describe("sidebar layout", () => {
   const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
 
-  test("Web Apps lead by default, then Browser, Board and Inbox, Agents; Memory sits beside Settings; no Projects section", () => {
+  test("Web Apps lead by default, then Browser, Board and Inbox, Chat and Projects; Memory sits beside Settings", () => {
     live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
     const html = renderToStaticMarkup(<AppShell />);
     const at = (needle: string) => {
@@ -245,24 +245,21 @@ describe("sidebar layout", () => {
       expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
       return index;
     };
-    const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Inbox<", 'aria-label="Agents"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
+    const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Inbox<", 'aria-label="Chat and projects"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(html).not.toContain('aria-label="Projects"');
+    expect(html).toContain(">Projects<");
     expect(html).toContain('title="Browser  ');
     // Board keeps its project controls in its own header.
     expect(html).toContain('aria-label="Project filter"');
   });
 
-  test("Agents section lists permanent agents (default first) and temporary agents with a temp badge", () => {
+  test("Chat hides permanent and temporary roles", () => {
     live();
     const html = renderToStaticMarkup(<AgentsNav onCreate={() => {}} />);
-    const names = [orchestrator.name, builder.name, temp.name].map((name) => html.indexOf(`>${name}<`));
-    expect(names.every((index) => index >= 0)).toBe(true);
-    expect(names).toEqual([...names].sort((a, b) => a - b));
-    expect(html).toContain('aria-label="Default agent"');
-    expect(html.match(/data-temp="true"/g)).toHaveLength(1);
-    expect(html).toContain(">temp<");
-    expect(html).toContain('aria-label="New agent"');
+    expect(html).toContain(">Chat<");
+    expect(html).not.toContain("New agent");
+    expect(html).not.toContain("data-temp");
+    for (const role of [builder, temp, orchestrator]) expect(html).not.toContain(`>${role.name}<`);
     expect(sidebarAgents([temp, builder, orchestrator], orchestrator.id).map((role) => role.id)).toEqual([orchestrator.id, builder.id, temp.id]);
   });
 
@@ -317,7 +314,7 @@ describe("BrowserView", () => {
     expect(browserGroup.indexOf('data-browser-tab="5"')).toBeGreaterThan(-1);
     expect(browserGroup.indexOf('data-browser-tab="5"')).toBeLessThan(browserGroup.indexOf('data-browser-tab="3"'));
     expect(nav).not.toContain('data-browser-tab="8"');
-    expect(html).toContain("Ask Agent");
+    expect(html).not.toContain("Ask Agent");
     expect(html).not.toContain('aria-label="Agent drawer"');
     expect(html).toContain("data-browser-canvas");
   });

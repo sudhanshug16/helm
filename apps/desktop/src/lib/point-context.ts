@@ -218,7 +218,7 @@ export function parsePointContext(content: string): ParsedPointContext {
 
 /* ------------------------- hotkey settings (local) ------------------------ */
 
-export const POINT_ASK_DEFAULT_SHORTCUT = "Alt+Shift+Space";
+export const POINT_ASK_DEFAULT_SHORTCUT = "CommandOrControl+J";
 
 export interface PointAskConfig {
   enabled: boolean;
@@ -288,7 +288,7 @@ export interface PointPopoverState {
   phase: "compose" | "chat";
   theme: "dark" | "light";
   isMac: boolean;
-  kind: PointTarget["kind"];
+  kind: PointTarget["kind"] | "plain";
   appLabel: string;
   summary: string;
   snippet: string;

@@ -330,7 +330,7 @@ export class ScreenPointManager {
   private setEscape(active: boolean): void {
     if (active === this.escapeRegistered) return;
     if (active) {
-      try { this.escapeRegistered = globalShortcut.register("Escape", () => this.closeSession("escape")); } catch { this.escapeRegistered = false; }
+      try { this.escapeRegistered = globalShortcut.register("Escape", () => this.cancelPoint()); } catch { this.escapeRegistered = false; }
     } else {
       try { globalShortcut.unregister("Escape"); } catch { /* ignore */ }
       this.escapeRegistered = false;
@@ -339,12 +339,16 @@ export class ScreenPointManager {
 
   /* ------------------------------ session ------------------------------- */
 
-  /** Open the pointing overlay on the display under the cursor. */
+  /** Open Ask without reading or capturing the screen. */
   async start(): Promise<{ ok: boolean; error?: string }> {
     if (this.disposed) return { ok: false, error: "Point & Ask is shutting down." };
     const existing = this.session;
     if (existing?.overlay && !existing.overlay.isDestroyed() && !existing.selected) {
       existing.overlay.focus();
+      return { ok: true };
+    }
+    if (existing?.popover && !existing.popover.isDestroyed()) {
+      existing.popover.focus();
       return { ok: true };
     }
     this.closeSession("restart");
@@ -365,6 +369,25 @@ export class ScreenPointManager {
       shownAt: Date.now(),
     };
     this.session = session;
+    const area = display.workArea;
+    session.popoverState = {
+      phase: "compose", theme: this.config.theme, isMac: this.isMac,
+      kind: "plain", appLabel: "Ask Helm", summary: "", snippet: "",
+      agents: this.config.agents, agentRoleId: this.config.agentRoleId,
+      dictationAvailable: this.config.dictationAvailable,
+    };
+    session.popover = this.createPointWindow(session, {
+      ...COMPOSE_SIZE, x: Math.round(area.x + (area.width - COMPOSE_SIZE.width) / 2),
+      y: Math.round(area.y + (area.height - COMPOSE_SIZE.height) / 3),
+    }, "popover");
+    this.pushPopover(session);
+    return { ok: true };
+  }
+
+  private point(session: PointSession) {
+    if (session.overlay || session.popoverState?.phase !== "compose") return { ok: false };
+    const { display } = session;
+    session.popover?.hide();
     session.overlay = this.createPointWindow(session, display.bounds, "overlay");
     this.setState(session.overlay, { mode: "pointing", theme: this.config.theme, isMac: this.isMac } satisfies PointOverlayState);
     this.setEscape(true);
@@ -425,12 +448,12 @@ export class ScreenPointManager {
       // managers send stray blurs around always-on-top windows, so only Esc / right-click cancel there
       // (Esc is a global shortcut while pointing, so the overlay can never trap you).
       if (!this.isMac || kind !== "overlay" || this.session !== session || session.selected || Date.now() - session.shownAt < 500) return;
-      this.closeSession("blur");
+      this.cancelPoint();
     });
     win.on("closed", () => {
       if (this.session !== session) return;
       if (kind === "popover") this.closeSession("popover-closed");
-      else if (!session.selected) this.closeSession("overlay-closed");
+      else if (!session.selected && session.overlay === win) this.cancelPoint();
     });
     const html = kind === "overlay" ? POINT_OVERLAY_HTML : POINT_POPOVER_HTML;
     void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
@@ -447,6 +470,18 @@ export class ScreenPointManager {
 
   private pushPopover(session: PointSession): void {
     if (session.popoverState) this.setState(session.popover, { ...session.popoverState, agents: [...session.popoverState.agents] });
+  }
+
+  private cancelPoint(): void {
+    const session = this.session;
+    if (!session?.overlay || session.selected) return;
+    const overlay = session.overlay;
+    session.overlay = undefined;
+    this.setEscape(false);
+    this.helper.stop();
+    if (!overlay.isDestroyed()) overlay.destroy();
+    session.popover?.show();
+    session.popover?.focus();
   }
 
   /** Close the overlay + popover, stop the helper and (on cancel) refocus the Helm window you were in. */
@@ -481,6 +516,7 @@ export class ScreenPointManager {
     if (!fromOverlay && !fromPopover) return undefined;
     const payload = raw as Record<string, unknown>;
     switch (payload.op) {
+      case "point": return fromPopover ? this.point(session) : undefined;
       case "hit":
         return fromOverlay && !session.selected ? this.hover(session, Number(payload.x), Number(payload.y)) : {};
       case "select":
@@ -489,6 +525,10 @@ export class ScreenPointManager {
         return fromOverlay ? this.selectRegion(session, payload.rect) : undefined;
       case "cancel":
       case "close":
+        if (fromOverlay && !session.selected) {
+          this.cancelPoint();
+          return { ok: true };
+        }
         this.closeSession(payload.op === "cancel" ? "cancelled" : "closed");
         return { ok: true };
       case "open-accessibility":
@@ -707,7 +747,12 @@ export class ScreenPointManager {
       ...(agentRoleId && { agentRoleId }),
       dictationAvailable: this.config.dictationAvailable,
     };
-    session.popover = this.createPointWindow(session, placed, "popover");
+    if (session.popover && !session.popover.isDestroyed()) {
+      // Reuse the composer and its unsent text after pointing.
+      session.popover.setBounds(placed);
+      session.popover.show();
+      session.popover.focus();
+    } else session.popover = this.createPointWindow(session, placed, "popover");
     this.pushPopover(session);
     diag.info("app", "point & ask selected", {
       kind: target.kind, source: target.source, role: target.role, contextChars: target.contextText?.length ?? 0, screenshot: Boolean(screenshot),
@@ -718,7 +763,7 @@ export class ScreenPointManager {
     const question = typeof rawText === "string" ? rawText.trim().slice(0, 8000) : "";
     const selected = session.selected;
     const state = session.popoverState;
-    if (!question || !selected || !state) return { ok: false };
+    if (!question || !state || (!selected && state.kind !== "plain")) return { ok: false };
     const main = this.opts.mainWindow();
     if (!main || main.isDestroyed()) {
       state.error = "Helm isn't ready yet. Try again in a moment.";
@@ -727,12 +772,12 @@ export class ScreenPointManager {
     }
     if (!session.threadId && typeof rawAgent === "string" && this.config.agents.some((a) => a.id === rawAgent)) session.agentRoleId = rawAgent;
     session.agentRoleId ??= state.agentRoleId;
-    const { thumbDataUrl: _thumb, ...screenshot } = selected.screenshot ?? ({} as Partial<PointScreenshot>);
+    const { thumbDataUrl: _thumb, ...screenshot } = selected?.screenshot ?? ({} as Partial<PointScreenshot>);
     main.webContents.send(EVENTS.pointAskSubmit, {
       sessionId: session.id,
       text: question,
-      target: selected.target,
-      ...(selected.screenshot && { screenshot }),
+      ...(selected && { target: selected.target }),
+      ...(selected?.screenshot && { screenshot }),
       ...(session.agentRoleId && { agentRoleId: session.agentRoleId }),
       ...(session.threadId && { threadId: session.threadId }),
     });

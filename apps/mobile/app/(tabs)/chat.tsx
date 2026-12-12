@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import {
   RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync, useAudioRecorder,
 } from "expo-audio";
@@ -12,7 +12,7 @@ const threadTitle = "Mobile chat";
 const maxRecordingMs = 15_000;
 const threadQuery = (roleId: AgentId) => ({ roleId, status: "active" as const, limit: 40 });
 const messagesQuery = (threadId: Thread["id"]) => ({ threadId, limit: 60 });
-const isMobileChat = (thread: Thread) => thread.kind === "side_chat" && thread.title === threadTitle;
+const isMobileChat = (thread: Thread) => !thread.handoff && thread.kind === "side_chat" && thread.title === threadTitle;
 
 export default function Chat() {
   const { pod, connection, refresh } = useHelm("thread message run");
@@ -34,9 +34,9 @@ export default function Chat() {
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const audioTransition = useRef(false);
   const ready = loadedRevision === connection.revision;
-  const cachedRoles = pod.cached("agents.list", {})?.roles;
-  const visibleRoles = ready ? roles : cachedRoles ?? [];
-  const selection = visibleRoles.find((role) => role.id === roleId) ?? visibleRoles[0];
+  const cached = pod.cached("agents.list", {});
+  const visibleRoles = ready ? roles : cached?.roles ?? [];
+  const selection = visibleRoles.find((role) => role.id === (ready ? roleId : cached?.defaultRoleId)) ?? visibleRoles[0];
   const selectedId = selection?.id;
   const currentThread = ready && thread?.roleId === selectedId ? thread : undefined;
   const threadId = currentThread?.id;
@@ -54,14 +54,16 @@ export default function Chat() {
     let generation = 0;
     const load = () => {
       const request = ++generation;
-      void pod.rpc("agents.list", {}).then(({ roles: items }) => {
+      void pod.rpc("agents.list", {}).then(({ roles: items, defaultRoleId }) => {
         if (active && request === generation) {
+          setRoleId(defaultRoleId ?? undefined);
           setRoles(items);
           setLoadedRevision(connection.revision);
         }
       }).catch((failure) => { if (active && request === generation) setError(errorText(failure)); });
     };
     const off = pod.onEvent((event) => {
+      if (event.type === "agent.default_changed") return load();
       if (event.type !== "agent.deleted") return;
       setRoles((items) => items.filter((item) => item.id !== event.agentId));
       load();
@@ -187,32 +189,24 @@ export default function Chat() {
     }
   }
 
-  if (!live && cachedRoles === undefined) {
-    return <Screen title="Agent Chat" badge="Offline"><ConnectPodCard /></Screen>;
+  if (!live && cached?.roles === undefined) {
+    return <Screen title="Chat" badge="Offline"><ConnectPodCard /></Screen>;
   }
 
   const badge = live ? "Live" : "Cached";
   if (!selection) {
     return (
-      <Screen title="Agent Chat" badge={badge}>
-        {ready || cachedRoles !== undefined
-          ? <Panel title="No roles yet" />
-          : !error && <Panel title="Loading roles…" />}
+      <Screen title="Chat" badge={badge}>
+        {ready || cached?.roles !== undefined
+          ? <Panel title="Connect Helm to a model on desktop" />
+          : !error && <Panel title="Loading Chat…" />}
         <Feedback text={error} error />
       </Screen>
     );
   }
 
   return (
-    <Screen title="Agent Chat" badge={badge}>
-      <View style={ui.stack}>
-        <Text style={ui.label}>Agent</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={ui.actions}>
-          {visibleRoles.map((role) => <Button key={role.id} label={role.name} tone={role.id === selectedId ? "primary" : "normal"}
-            disabled={sending} onPress={() => setRoleId(role.id)} />)}
-        </ScrollView>
-        <Text style={ui.muted}>{selection.description}</Text>
-      </View>
+    <Screen title="Chat" badge={badge}>
       <View style={ui.stack}>
         {visibleMessages.length === 0 && !visibleDelta && (
           <Panel><Text style={ui.muted}>{live ? "Send a message to begin." : "No cached messages"}</Text></Panel>
@@ -221,7 +215,7 @@ export default function Chat() {
           const owner = message.authorType === "owner";
           return (
             <View key={message.id} style={[ui.panel, { maxWidth: "96%", alignSelf: owner ? "flex-end" : "flex-start" }]}>
-              <Text style={ui.mono}>{owner ? "You" : message.authorName || "Helm"}</Text>
+              <Text style={ui.mono}>{owner ? "You" : message.authorType === "agent" ? "Helm" : message.authorName || "Helm"}</Text>
               <Text style={ui.body} selectable>{message.content}</Text>
               {message.attachments.some((item) => item.name === "Voice burst") && <Text style={ui.muted}>Voice burst attached</Text>}
             </View>
@@ -233,7 +227,7 @@ export default function Chat() {
       </View>
       {live && (
         <Panel>
-          <Field label="Message" placeholder={`Ask ${selection.name}…`} multiline
+          <Field label="Message" placeholder="Ask Helm…" multiline
             value={draft} onChangeText={setDraft} maxLength={8_000} />
           {attachment && <View style={ui.spread}>
             <Text style={ui.muted}>Voice burst ready</Text>

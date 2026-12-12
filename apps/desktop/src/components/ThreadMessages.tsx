@@ -322,7 +322,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
       pointContext: point.context ? { context: point.context, summary: point.summary } : undefined,
     };
   }, [owner, message.content]);
-  const authorName = message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
+  const authorName = isAgent ? "Helm" : message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
   const fork = onFork ? () => void action.run(() => onFork(message)) : undefined;
   const attachments = message.attachments.length > 0 && <div className={cx("mt-2 flex flex-wrap gap-1", owner && layout !== "document" && "justify-end")}>
     {message.attachments.map((item) => <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>;
@@ -489,7 +489,7 @@ export function FailedRunBanner({ run }: { run: AgentRun }) {
     <div className="min-w-0 flex-1">
       <p className="text-sm font-semibold text-fg">Agent run failed</p>
       <p className="mt-0.5 line-clamp-4 text-sm whitespace-pre-wrap text-fg-2 selectable" title={run.error}>{run.error?.trim() || "The run stopped without an error message."}</p>
-      {run.finishedAt && <p className="mt-1 text-2xs text-fg-3 tnum">{dateTime(run.finishedAt)} · {run.model}</p>}
+      {run.finishedAt && <p className="mt-1 text-2xs text-fg-3 tnum">{dateTime(run.finishedAt)}</p>}
     </div>
     <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(() => retry(run.threadId))}>
       {action.busy ? <Spinner size={11} /> : <RotateCcw size={12} />} Retry</button>
@@ -505,7 +505,7 @@ export function selectThreadView(threadId?: ThreadId) {
     return {
       messages: threadId ? state.messages[threadId] : undefined,
       agentSlug: agent?.slug,
-      agentName: agent?.name,
+      agentName: agent ? "Helm" : undefined,
       pendingIds: Object.keys(state.streaming).filter((id) => state.streaming[id]!.threadId === threadId).join("\n"),
       hasOlder: !!threadId && !!state.messageCursors[threadId],
       failedRun: run?.status === "failed" ? run : undefined,

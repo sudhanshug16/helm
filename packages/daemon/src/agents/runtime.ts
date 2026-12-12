@@ -19,6 +19,7 @@ import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import type { LlmBlock, LlmMessage, LlmRouter, LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
+import { chatInstructions, routeChat } from "./chat-routing";
 import { postAgentMessage } from "./messages";
 import { publishToolCall } from "./tool-call-stream";
 import { macroPromptSection } from "./macro-tools";
@@ -149,7 +150,7 @@ export class AgentRuntime {
   start(): void {
     const { core } = this.deps;
     if (this.unsubscribe) return;
-    this.unsubscribe = core.subscribe((e) => this.onCoreEvent(e));
+    this.unsubscribe = core.subscribe((e, remote) => this.onCoreEvent(e, remote));
     this.unsubscribeLive = this.deps.hub.subscribe((frame) => this.onLiveEvent(frame.event));
     this.acp?.start();
     // Restore local work from the persisted run and decision state.
@@ -190,7 +191,7 @@ export class AgentRuntime {
     });
   }
 
-  private onCoreEvent(e: HelmStreamEvent): void {
+  private onCoreEvent(e: HelmStreamEvent, remote: boolean): void {
     const { core } = this.deps;
     if (e.type === "decision.resolved" && e.decision.runId) {
       this.defer(() => this.resume(e.decision));
@@ -204,8 +205,24 @@ export class AgentRuntime {
         this.states.delete(run.id);
         this.live.delete(run.id);
         this.acp?.cancel(run.id);
+        if (!remote && e.type === "run.finished" && run.status !== "cancelled") this.returnHandoff(run);
       }
     }
+  }
+
+  private returnHandoff(run: AgentRun): void {
+    const { core } = this.deps;
+    const child = core.getThread(run.threadId);
+    if (!child?.handoff || !child.parentThreadId) return;
+    const parent = core.getThread(child.parentThreadId);
+    if (!parent || parent.status !== "active" || parent.roleId !== child.roleId) return;
+    const answer = core.listThreadMessages(child.id, { limit: 10 }).items.find((m) =>
+      m.runId === run.id && m.authorType === "agent" && m.content.trim());
+    const content = run.status === "failed" ? "This work is blocked. Open the background chat for details."
+      : answer?.content || run.summary || "Finished.";
+    postAgentMessage(core, parent.id, newId("message"), {
+      authorId: child.roleId, authorName: "Helm", content: `**${child.title}**\n\n${content}`, runId: run.id,
+    });
   }
 
   /** Record streamed text and tool calls per run, whichever harness (direct API, ACP, Codex, Claude CLI) emits them. */
@@ -346,10 +363,12 @@ export class AgentRuntime {
     if (run.status !== "queued" && !(run.status === "waiting_decision" && note)) return;
     this.active.add(runId);
     try {
-      const role = core.getRole(run.agentId);
+      const original = core.getRole(run.agentId);
       const thread = core.getThread(run.threadId);
-      if (!role || !thread) throw new Error("run role or thread no longer exists");
+      if (!original || !thread) throw new Error("run role or thread no longer exists");
       const history = core.threads.transcript(thread.id).slice(-MAX_HISTORY);
+      const role = routeChat(original, thread, history);
+      if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
       const hop = this.hopFor(history);
       this.hops.set(run.id, hop);
       if (hop > (this.deps.maxHops ?? 6)) {
@@ -367,7 +386,7 @@ export class AgentRuntime {
         thread,
         requester: requesterOf(history),
         system: this.systemPrompt(role, thread),
-        tools: this.deps.tools.forRole(role).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
+        tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
         messages: toLlmHistory(history, role, note),
         toolCalls: [],
         turns: 0,
@@ -447,17 +466,20 @@ export class AgentRuntime {
 
   private systemPrompt(role: AgentRole, thread: Thread): string {
     const { core } = this.deps;
-    const blocks = core.memory.getContextBlocks({ roleId: role.id, taskId: thread.taskId });
+    const projectId = thread.handoff?.projectId;
+    const blocks = core.memory.getContextBlocks({ roleId: role.id, taskId: thread.taskId, projectId });
     const parts = [
       role.systemInstructions.trim(),
+      chatInstructions(thread),
+      ...(projectId ? [`Working project: ${core.getProject(projectId)?.name ?? ""} (${projectId}). Use this project for related tasks.`] : []),
       [
         "## Helm runtime",
         `You are @${role.slug} (${role.name}), a ${role.kind} agent running inside Helm on pod ${core.podId}.`,
         "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, other agents, memory, decisions, browser, MCP servers, CLIs).",
         "Every side-effecting tool call is checked by the owner's policy engine. If a call needs approval the run pauses until the owner decides; never try to route around a denial.",
         "Messages in history are prefixed with [message id] author (type). Cite message ids as provenance when recording facts or proposing boundaries.",
-        "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. Browser automation is slower and uses more tokens. If the user wants help with a service and no structured integration is configured, use helm_browser_* as needed and briefly suggest setting up the integration for faster, cheaper runs.",
-        "When a message references an attached browser tab or sidebar Web App, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
+        "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
+        "When handling browser work directly in the browser worker or if handoff is unavailable, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
         "When the user refers to what they are looking at or something they checked recently (\"this order\", \"the thread I just had open\", \"the page from a minute ago\"), call helm_user_activity to see their current Helm view and recent navigation (Web Apps, Browser tabs, Board tasks, threads, Macros, Clips) before asking.",
         "Reply with your final answer as plain text when you are done.",
       ].join("\n"),

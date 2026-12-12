@@ -663,6 +663,7 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   { version: 7, name: "macros and issue reports", sql: M007_MACROS_ISSUES },
   { version: 8, name: "user activity history", sql: M008_USER_ACTIVITY },
+  { version: 9, name: "background chat context", sql: "ALTER TABLE threads ADD COLUMN handoff_json TEXT" },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

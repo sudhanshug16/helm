@@ -54,6 +54,7 @@ export class OpenAIResponsesProvider implements LlmProvider {
     const base = (cfg.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "");
     const body: Raw = {
       model: cfg.model,
+      ...(cfg.fast && { service_tier: "priority" }),
       instructions: req.system,
       input: toResponsesInput(req.messages),
       stream: true,

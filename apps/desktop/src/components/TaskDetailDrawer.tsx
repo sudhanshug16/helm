@@ -11,12 +11,12 @@ import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../li
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
-import { ModelSwitcher } from "./ModelSwitcher";
+import { BackgroundWork } from "./BackgroundWork";
 import { DecisionCard } from "./DecisionCard";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { selectStreamSignal, ThreadMessages, useThreadRead } from "./ThreadMessages";
-import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, RoleAvatar, Segmented, Spinner, useAction, useOverlayModal, type Tone } from "./ui";
+import { Composer, cx, EmptyState, Kbd, Markdown, openExternal, Pill, PropRow, Segmented, Spinner, useAction, useOverlayModal, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
@@ -180,7 +180,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     setEditing(undefined);
   });
 
-  const owner = roles.find((role) => role.id === task?.ownerRoleId);
+
   const crumbs = [...(storedCrumbs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   const decisions = [...resolvedDecisions].sort((a, b) => (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt));
   const pr = task?.pr;
@@ -262,7 +262,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                       const actor = roles.find((role) => role.id === crumb.actorId)?.name ?? (crumb.actorId === "system" ? "Helm" : crumb.actorId);
                       return <li key={crumb.id} className="relative flex items-start gap-3 py-1.5">
                         <span className="relative z-[1] grid size-[23px] shrink-0 place-items-center rounded-full border border-line bg-canvas text-fg-3"><Icon size={11} strokeWidth={2} /></span>
-                        <span className="min-w-0 flex-1 pt-0.5 text-sm"><span className="text-fg">{crumb.label}</span>
+                        <span className="min-w-0 flex-1 pt-0.5 text-sm"><span className="text-fg">{crumb.kind === "agent_run_started" ? "Work started" : crumb.label}</span>
                           <span className="text-fg-3"> · {actor}</span></span>
                         <time className="shrink-0 pt-0.5 text-xs text-fg-3 tnum" dateTime={crumb.createdAt} title={dateTime(crumb.createdAt)}>{shortTime(crumb.createdAt)}</time>
                       </li>;
@@ -273,10 +273,11 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
           </div>
           <div className="shrink-0 px-8 pb-5">
             <div className="mx-auto max-w-[720px]">
+              <BackgroundWork parent={threadId} />
               <ActiveRunBar threadId={threadId} taskId={id} />
-              <Composer placeholder={thread?.status === "archived" ? "Thread archived" : `Reply to ${owner?.name ?? "the agent"} — Enter wakes it…`}
+              <Composer placeholder={thread?.status === "archived" ? "Thread archived" : "Reply to Helm…"}
                 disabled={thread?.status === "archived"}
-                actions={owner && <ModelSwitcher role={owner} disabled={thread?.status === "archived"} />}
+
                 send={async (text) => {
                   // Replies land in the thread: show it and follow the streaming answer.
                   setPane("thread");
@@ -305,13 +306,6 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
               </select></div></PropRow>
             <PropRow label="Project"><ProjectSelect value={task.projectId ?? null} disabled={action.busy}
               onChange={(projectId) => void action.run(() => update({ projectId }))} /></PropRow>
-            <PropRow label="Owner"><div className="relative flex items-center">
-              {owner && <span className="pointer-events-none absolute left-1.5"><RoleAvatar slug={owner.slug} size="sm" /></span>}
-              <select className={cx("field h-7 text-sm", owner && "pl-7")} aria-label="Owner role" value={task.ownerRoleId ?? ""} disabled={action.busy}
-                onChange={(e) => void action.run(() => update({ ownerRoleId: (e.target.value || null) as TaskUpdateInput["ownerRoleId"] }))}>
-                <option value="">Unassigned</option>
-                {roles.map((role) => <option key={role.id} value={role.id}>{role.name}</option>)}
-              </select></div></PropRow>
             <PropRow label="Due"><div className="flex items-center gap-1">
               <input key={task.dueAt ?? "none"} type="datetime-local" className="field h-7 min-w-0 flex-1 text-xs tnum" aria-label="Due date" defaultValue={toLocalInput(task.dueAt)}
                 disabled={action.busy} onBlur={(e) => {

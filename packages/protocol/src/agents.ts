@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { Attachment, AuthorType, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
-import { AgentId, EventId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
+import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
 import { PolicyProfile } from "./policy";
 import { TaskDomain } from "./work-graph";
 
@@ -28,6 +28,7 @@ export const ModelConfig = z
       .regex(/^(env|secret):[\w./-]+$/, "use env:VAR or secret:ref, never a raw key")
       .optional(),
     effort: ReasoningEffort.optional(),
+    fast: z.boolean().optional(),
     /** Ignored by providers/models that reject sampling params. */
     temperature: z.number().min(0).max(2).optional(),
     maxTokens: z.number().int().positive().optional(),
@@ -107,6 +108,13 @@ export const Thread = z
     title: z.string(),
     kind: ThreadKind,
     parentThreadId: ThreadId.optional(),
+    /** Only the runtime can mark a background handoff. Ordinary forks remain independent. */
+    handoff: z.object({
+      originRunId: RunId,
+      projectId: ProjectId.optional(),
+      skill: z.enum(["general", "builder", "browser"]),
+      effort: z.enum(["low", "medium", "high", "xhigh"]),
+    }).optional(),
     branchFromMessageId: MessageId.optional(),
     status: ThreadStatus.default("active"),
     autoArchiveOnTaskLand: z.boolean().default(false),

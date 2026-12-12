@@ -9,7 +9,7 @@ import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { startActivityTracking } from "../lib/activity-sharing";
 import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "../lib/dictation-recorder";
-import { installPointAskBridge, syncPointAsk } from "../lib/point-ask";
+import { installPointAskBridge, startPointAsk, syncPointAsk } from "../lib/point-ask";
 import { installDeepLinkBridge } from "../lib/deep-links";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
@@ -29,7 +29,7 @@ import {
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
-import { AgentsNav, NavScopeFrame, PrimaryNav, sidebarAgents } from "./SidebarNav";
+import { AgentsNav, NavScopeFrame, PrimaryNav } from "./SidebarNav";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
@@ -42,7 +42,7 @@ const SettingsView = lazy(() => import("../views/SettingsView").then((module) =>
 const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
 const AppsView = lazy(() => import("../views/AppsView").then((module) => ({ default: module.AppsView })));
 const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ default: module.ClipsView })));
-const AgentForm = lazy(() => import("./AgentForm").then((module) => ({ default: module.AgentForm })));
+
 
 /**
  * Primary nav (⌘1…⌘4). Agents and Sites (Web Apps) have their own sidebar sections; Memory sits beside Settings.
@@ -223,10 +223,10 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
     if (target.kind === "app" || target.sectionId === "browser") state.requestNavScopeLock();
     return true;
   }
-  const agents = sidebarAgents(state.roles, defaultRoleOf(state)?.id);
-  const agentIndex = index - primary.length;
-  if (agentIndex < agents.length) {
-    state.openAgent(agents[agentIndex]!.id);
+  if (index === primary.length) {
+    const role = defaultRoleOf(state);
+    if (role) state.openAgent(role.id);
+    else state.navigate("agents");
     return true;
   }
   return false;
@@ -450,7 +450,7 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
-    agentDrawerOpen: state.agentDrawerOpen, toggleAgentDrawer: state.toggleAgentDrawer,
+
     // Inbox badge: pending decisions, boundary proposals, secure-input requests, and tasks awaiting your answer.
     count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length
       + state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, state.activeProjectId).length,
@@ -460,10 +460,10 @@ export function AppShell() {
     // A native tab is on screen: dock the toast in the sidebar so the WebContentsView can't cover it.
     nativeVisible: !!state.nativeBrowser && (state.section === "browser" || state.section === "app") && state.overlayModalCount === 0,
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, agentDrawerOpen, toggleAgentDrawer, count, agentsWaiting, boardWaiting, nativeVisible } = shell;
+  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
-  const [newAgent, setNewAgent] = useState(false);
+
   const [focus, setFocus] = useState(0);
   const [quietFocus, setQuietFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
@@ -574,11 +574,9 @@ export function AppShell() {
         if (useHelmStore.getState().mode === "live") setPalette((value) => !value);
         return;
       }
-      if (key === "j" && !event.shiftKey) {
-        const { mode, section: current } = useHelmStore.getState();
-        if (mode !== "live" || (current !== "browser" && current !== "app") || document.querySelector("dialog[open]")) return;
+      if (key === "j" && !event.shiftKey && !getDesktopBridge()?.pointAsk) {
         event.preventDefault();
-        useHelmStore.getState().toggleAgentDrawer();
+        useHelmStore.getState().navigate("agents");
         return;
       }
       if (key === ",") {
@@ -608,9 +606,8 @@ export function AppShell() {
     // System-wide Helm Dictation hotkey listener + shortcut sync (stays active even when window is hidden).
     const dictation = getDesktopBridge()?.dictation;
     if (!dictation || mode !== "live") return;
-    // Point & Ask re-syncs after dictation so its hotkey never collides with Dictate & Paste / Talk to Agent.
+    // Register Ask after Dictate & Paste so conflicting shortcuts are detected.
     void syncDictationShortcut().finally(() => { void syncPointAsk(); });
-    // `mode: "agent"` comes from the Talk to Agent hotkey: same capture pipeline, transcript goes to an agent thread.
     const unsubToggle = dictation.onToggle(({ appName, action, mode: voiceMode, view }) => {
       void handleDictationHotkey(action, { appName, mode: voiceMode, ...(view && { osContext: view }) });
     });
@@ -634,7 +631,7 @@ export function AppShell() {
     if (!getDesktopBridge()?.pointAsk) return;
     const uninstall = installPointAskBridge();
     void syncPointAsk();
-    // Agents and theme feed the composer's agent picker / colours.
+    // Keep the default destination and theme in sync.
     const unsubStore = useHelmStore.subscribe((state, prev) => {
       if (state.roles !== prev.roles || state.defaultRoleId !== prev.defaultRoleId) void syncPointAsk();
     });
@@ -712,20 +709,16 @@ export function AppShell() {
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
         <NavScopeFrame>
           <PrimaryNav count={count} boardWaiting={boardWaiting} />
-          <AgentsNav onCreate={() => setNewAgent(true)} />
+          <AgentsNav />
         </NavScopeFrame>
       </div>
       <UpdatePill />
       <SyncProgressPill />
       <div className="flex flex-col gap-1 border-t border-line p-2.5">
-        {(section === "app" || section === "browser") && <button type="button" onClick={() => toggleAgentDrawer()}
-          aria-pressed={agentDrawerOpen} data-ask-agent-sidebar title={`Ask Agent  ${mod}J`}
-          className={cx("flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors",
-            agentDrawerOpen ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-          <Sparkles size={15} strokeWidth={1.75} className={agentDrawerOpen ? "text-fg" : "text-fg-3"} />
-          <span className="flex-1 text-left">Ask Agent</span>
-          <Kbd>{mod}</Kbd><Kbd>J</Kbd>
-        </button>}
+        <button type="button" onClick={() => getDesktopBridge()?.pointAsk ? void startPointAsk().catch(e => useHelmStore.getState().notify(errorText(e))) : navigate("agents")}
+          data-ask-agent-sidebar className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover">
+          <Sparkles size={15} strokeWidth={1.75} />Ask Helm
+        </button>
         <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}
           className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover hover:text-fg">
           <MoonStar size={15} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1 text-left">Quiet Time</span>
@@ -757,12 +750,9 @@ export function AppShell() {
       </Suspense>
     </main>
     <WindowControls />
-    {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} newAgent={() => setNewAgent(true)} />}
+    {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} />}
     <ProjectModal />
     <WebAppModal />
-    {newAgent && <Suspense fallback={null}>
-      <AgentForm close={() => setNewAgent(false)} onSaved={(role) => useHelmStore.getState().openAgent(role.id)} />
-    </Suspense>}
     {toast}
   </div>;
 }

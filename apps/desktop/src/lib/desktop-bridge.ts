@@ -414,7 +414,7 @@ export interface DesktopPointAskRegistration {
 export interface DesktopPointAskSubmit {
   sessionId: string;
   text: string;
-  target: PointTarget;
+  target?: PointTarget;
   screenshot?: Omit<PointScreenshot, "thumbDataUrl">;
   agentRoleId?: string;
   /** Follow-ups reuse the session's thread. */

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Archive, ArrowUpRight, Boxes, Cpu, GitBranch, Inbox, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, Sparkles, Star, Trash2 } from "lucide-react";
+import { Activity, Archive, ArrowUpRight, Boxes, GitBranch, Inbox, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Sparkles } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
-import { AgentForm, modelSummary } from "../components/AgentForm";
-import { ModelSwitcher } from "../components/ModelSwitcher";
+import { AgentForm } from "../components/AgentForm";
+import { BackgroundWork } from "../components/BackgroundWork";
 import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
 import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
@@ -47,13 +47,13 @@ export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "What can you help me with?", icon: Sparkles },
 ];
 
-function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, onEdit, onDelete, isMain, onNewChat, onStarted }: {
+function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, isMain, onNewChat, onStarted }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
   /** Fork the whole (archived) thread into a fresh active side chat. */
   onForkThread: (thread: Thread) => Promise<unknown>;
-  onEdit: () => void; onDelete: () => void; isMain: boolean; onNewChat: () => void; onStarted: (threadId: ThreadId) => void;
+  isMain: boolean; onNewChat: () => void; onStarted: (threadId: ThreadId) => void;
 }) {
-  const { call, callSystem, messageId, defaultRoleId, hasTabs } = useHelmStore(useShallow((state) => ({
+  const { call, callSystem, messageId, hasTabs } = useHelmStore(useShallow((state) => ({
     call: state.call, callSystem: state.callSystem, messageId: state.messageId, defaultRoleId: state.defaultRoleId, hasTabs: state.browserTabs.length > 0,
   })));
   // Full-page chats reference a tab only when the owner attaches one.
@@ -68,8 +68,6 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
     return formatMessageWithTabContext(content, tab, app);
   };
   const tabHint = hasTabs ? <TabContextChip choice={tabChoice} onChange={setTabChoice} /> : undefined;
-  const makeDefault = useSetDefaultAgent();
-  const isDefault = !!role && role.id === defaultRoleId;
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
@@ -80,37 +78,26 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
   };
-  const welcome = role && <ChatWelcome slug={role.slug} title={thread ? `Start a conversation with ${role.name}` : `Chat with ${role.name}`}
+  const welcome = role && <ChatWelcome slug={role.slug} title="How can I help?"
     prompts={thread?.status === "archived" ? undefined : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
     footer={!thread && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New side chat</button>}>
-    {role.description?.trim() || "Brief this agent, explore an idea, or hand off work. Your first message opens its main thread and wakes it."}
+    Ask a question, pick up a project or start something new.
   </ChatWelcome>;
-  const context = !thread ? undefined : isMain ? "Main thread" : thread.kind === "task_thread" ? "Task thread" : "Side chat";
   return <section className="flex min-w-0 flex-1 flex-col">
     <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2 border-b border-line pl-5", showSide ? "pr-3" : "pr-[calc(0.75rem+var(--wc-pad,0px))]")}>
       <RoleAvatar slug={role?.slug} live={running} />
       <div data-drag-region className="flex min-w-0 flex-1 items-baseline gap-2">
         <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
-          <span className="truncate">{isMain || !thread ? role?.name ?? "Agent" : thread.title || "Side chat"}</span>
-          {isDefault && <DefaultPill />}
+          <span className="truncate">{isMain || !thread ? "Chat" : thread.title || "Side chat"}</span>
         </h2>
-        {context && <span className="hidden shrink-0 text-xs text-fg-3 sm:inline">{isMain ? context : `${context} · ${role?.name ?? "Agent"}`}</span>}
+        {thread?.handoff && thread.parentThreadId && <button className="btn btn-ghost text-xs" onClick={() => useHelmStore.getState().openThread(thread.parentThreadId!)}>Back to conversation</button>}
       </div>
       {running && <Pill tone="info" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
-      {role && <span title={modelSummary(role.modelConfig)}
-        className="hidden h-6 max-w-[240px] min-w-0 shrink items-center gap-1.5 rounded-full border border-line bg-field px-2.5 text-2xs font-medium text-fg-2 md:inline-flex">
-        <Cpu size={11} className="shrink-0 text-fg-3" /><span className="truncate">{modelSummary(role.modelConfig)}</span>
-        {role.modelConfig.provider === "acp" && <span className="shrink-0 text-fg-3">ACP</span>}
-      </span>}
       {thread?.status === "archived" && <button type="button" className="btn h-7 px-2 text-xs" disabled={forking.busy}
         title="Continue in a new side chat branched from this one" onClick={() => void forking.run(() => onForkThread(thread))}><GitBranch size={12} /> Fork to new chat</button>}
       <div className="ml-1 flex shrink-0 items-center gap-0.5">
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
-        {role && !isDefault && <button className="icon-btn" disabled={makeDefault.busy} onClick={() => void makeDefault.run(role)}
-          title="Set as default — send Quick Add tasks and unrouted events to this agent" aria-label="Set as default"><Star size={14} /></button>}
-        {role && <button className="icon-btn" onClick={onEdit} title="Edit agent" aria-label="Edit agent"><Pencil size={14} /></button>}
-        {role && <button className="icon-btn hover:text-bad" onClick={onDelete} title="Delete agent" aria-label="Delete agent"><Trash2 size={14} /></button>}
         <span aria-hidden className="mx-1 h-4 w-px bg-line" />
         <button className={cx("icon-btn", showSide && "text-fg-2")} onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
           {showSide ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
@@ -120,10 +107,10 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
     {thread ? <>
       <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} emptyState={welcome} />
       <div className="shrink-0 px-6 pb-5"><div className="mx-auto flex max-w-[740px] flex-col">
+        <BackgroundWork parent={thread.id} />
         <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
-        <Composer key={thread.id} autoFocus seed={seed} placeholder={thread.status === "archived" ? "This thread is archived" : `Message ${role?.name ?? "this agent"}…`}
+        <Composer key={thread.id} autoFocus seed={seed} placeholder={thread.status === "archived" ? "This thread is archived" : "Message Helm…"}
           disabled={thread.status === "archived"} hint={tabHint}
-          actions={role && <ModelSwitcher role={role} disabled={thread.status === "archived"} />}
           send={async (content) => {
             const { message } = await call("threads.send", { threadId: thread.id, content: withTab(content), wake: true });
             useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
@@ -131,18 +118,18 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
       </div></div>
     </> : <>
       <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
-        {welcome || <EmptyState icon={MessageSquare} title="Pick an agent">Choose an agent in the sidebar, or create a new one.</EmptyState>}
+        {welcome || <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>}
       </div>
       {role && <div data-start-chat className="shrink-0 px-6 pb-5"><div className="mx-auto max-w-[740px]">
-        <Composer key={role.id} autoFocus seed={seed} placeholder={`Message ${role.name}…`} hint={tabHint}
-          actions={<ModelSwitcher role={role} />} send={startChat} />
+        <Composer key={role.id} autoFocus seed={seed} placeholder="Message Helm…" hint={tabHint}
+          send={startChat} />
       </div></div>}
     </>}
   </section>;
 }
 
 export function AgentsView() {
-  const { roles, threads, threadId, agentRoleId, fallbackRoleId, openThread, openTask, openAgent, call, deleteAgent, tasks, session, decisions, secretRequests } = useHelmStore(useShallow((state) => ({
+  const { roles, threads, threadId, agentRoleId, fallbackRoleId, openThread, openTask, openAgent, call, tasks, session, decisions, secretRequests } = useHelmStore(useShallow((state) => ({
     roles: state.roles, threads: state.threads, threadId: state.threadId, agentRoleId: state.agentRoleId, fallbackRoleId: defaultRoleOf(state)?.id,
     openThread: state.openThread, openTask: state.openTask, openAgent: state.openAgent, call: state.call,
     deleteAgent: state.deleteAgent, tasks: state.tasks, session: state.session,
@@ -151,24 +138,20 @@ export function AgentsView() {
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
   const [modal, setModal] = useState(false);
-  const [editing, setEditing] = useState<AgentRole>();
-  const [deleteId, setDeleteId] = useState<AgentRole["id"]>();
   const [newChat, setNewChat] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const action = useAction();
-  const deleting = roles.find((item) => item.id === deleteId);
-
   // The sidebar picks the agent (`openAgent`) and thread (`openThread`); follow both.
   useEffect(() => {
     setSelectedId(threadId);
-    if (threadId) setShowSide(true);
+    if (threadId && threads.some((t) => t.id === threadId && t.handoff)) setShowSide(false);
   }, [threadId, agentRoleId]);
   const role = roles.find((item) => item.id === threads.find((thread) => thread.id === selectedId)?.roleId)
     ?? roles.find((item) => item.id === agentRoleId) ?? roles.find((item) => item.id === fallbackRoleId) ?? roles[0];
   const roleThreads = threads.filter((item) => item.roleId === role?.id);
   const main = roleThreads.find((thread) => thread.kind === "role_main");
-  const current = roleThreads.find((thread) => thread.id === selectedId) ?? defaultThreadFor(roleThreads);
-  const side = roleThreads.filter((thread) => thread.kind !== "role_main").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const current = roleThreads.find((thread) => thread.id === selectedId) ?? defaultThreadFor(roleThreads.filter(t => !t.handoff));
+  const side = threads.filter((thread) => !thread.handoff && (thread.kind !== "role_main" || (thread.roleId !== fallbackRoleId && thread.id !== main?.id))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const activeSide = side.filter((thread) => thread.status !== "archived");
   const archivedSide = side.filter((thread) => thread.status === "archived");
   const select = (thread?: Thread) => { setSelectedId(thread?.id); if (thread) openThread(thread.id); };
@@ -223,14 +206,14 @@ export function AgentsView() {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     {!roles.length ? <>
-      <ViewHeader title="Agents" icon={Boxes} />
-      <EmptyState icon={Boxes} title="No agents yet"
-        action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> New Agent</button>}>
-        Create your first agent or start from a Role Pack template.
+      <ViewHeader title="Chat" icon={MessageSquare} />
+      <EmptyState icon={Boxes} title="Set up Helm"
+        action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> Connect a model</button>}>
+        Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1">
       <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
-        onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onEdit={() => setEditing(role)} onDelete={() => setDeleteId(role?.id)} onNewChat={() => setNewChat(true)}
+        onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onNewChat={() => setNewChat(true)}
         onStarted={(id) => { setSelectedId(id); openThread(id); }} />
       {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
         <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
@@ -259,23 +242,12 @@ export function AgentsView() {
       </aside>}
     </div>}
     {modal && <AgentForm close={() => setModal(false)} onSaved={(item) => openAgent(item.id)} />}
-    {editing && roles.some((item) => item.id === editing.id) && <AgentForm role={editing} close={() => setEditing(undefined)} />}
-    {deleting && <Modal title={`Delete ${deleting.name}?`} description="This removes the agent from the mesh. Its chat and run history is kept."
-      onClose={() => { if (!action.busy) setDeleteId(undefined); }} width={420}>
-      <div className="mt-2 flex justify-end gap-2">
-        <button className="btn btn-ghost" autoFocus disabled={action.busy} onClick={() => setDeleteId(undefined)}>Cancel</button>
-        <button className="btn btn-danger" disabled={action.busy} onClick={() => void action.run(async () => {
-          await deleteAgent(deleting.id);
-          setDeleteId(undefined);
-        })}>Delete agent</button>
-      </div>
-    </Modal>}
-    {newChat && <Modal title="New side chat" description={role ? `A focused thread with ${role.name}.` : undefined} onClose={() => setNewChat(false)} width={460}>
+    {newChat && <Modal title="New side chat" description="Keep a separate conversation you can return to." onClose={() => setNewChat(false)} width={460}>
       <form className="flex flex-col gap-4" onSubmit={(e) => {
         e.preventDefault();
         const form = new FormData(e.currentTarget);
         const taskId = tasks.find((item) => item.id === form.get("task"))?.id;
-        void action.run(() => createSide(String(form.get("title")).trim(), main, undefined, taskId));
+        void action.run(() => createSide(String(form.get("title")).trim(), undefined, undefined, taskId));
       }}>
         <label className="label">Title<input className="field" name="title" autoFocus required placeholder="What are you exploring?" /></label>
         <label className="label">Linked task<select className="field" name="task"><option value="">No task</option>

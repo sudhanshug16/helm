@@ -67,8 +67,8 @@ import {
   type MicProfilesState,
 } from "../lib/mic-profiles";
 import { age } from "../lib/presentation";
-import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut, normalizeShortcut, shortcutsCollide } from "../lib/shortcut-recorder";
-import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
+import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut } from "../lib/shortcut-recorder";
+import { errorText, useHelmStore } from "../store/useHelmStore";
 import { syncPointAsk } from "../lib/point-ask";
 import { PointAskSettings } from "./PointAskSettings";
 
@@ -85,21 +85,9 @@ const SHORTCUT_PRESETS = [
   { label: "Option / Alt + D", value: "Alt+D" },
 ] as const;
 
-/** Talk to Agent presets. ⌘ Space is opt-in only (macOS Spotlight owns it by default). */
-const MAC_AGENT_SHORTCUT_PRESETS = [
-  { label: "Right Command (⌘): tap to toggle, hold to talk", value: "RightCommand" },
-] as const;
 
-const AGENT_SHORTCUT_PRESETS = [
-  { label: "Option / Alt + Space", value: "Alt+Space" },
-  { label: "⌘ / Ctrl + Space", value: "CommandOrControl+Space" },
-  { label: "⌘ / Ctrl + Shift + Space", value: "CommandOrControl+Shift+Space" },
-  { label: "Option / Alt + Shift + Space", value: "Alt+Shift+Space" },
-] as const;
 
-const SPOTLIGHT_HINT = "If ⌘ Space is taken by Spotlight, disable Spotlight's shortcut in System Settings → Keyboard or pick Option + Space.";
 
-const isCommandSpace = (shortcut: string, isMac: boolean) => isMac && normalizeShortcut(shortcut, true) === "command+space";
 
 const LANGUAGE_OPTIONS = [
   { value: "", label: "Auto-detect" },
@@ -185,7 +173,7 @@ function fmtDuration(ms: number): string {
 }
 
 /**
- * Global hotkey recorder shared by Dictate & Paste and Talk to Agent: captures any modifier+key combo
+ * Global hotkey recorder shared by Dictate & Paste and Ask Helm: captures any modifier+key combo
  * on keydown, or a bare modifier (e.g. Right Option) on keyup, plus one-click presets.
  */
 export function HotkeyField({
@@ -333,12 +321,11 @@ export function HotkeyField({
 }
 
 export function DictationSettings() {
-  const { callSystem, notify, openSettings, roles, defaultRoleId } = useHelmStore(useShallow((s) => ({
+  const { callSystem, notify, openSettings } = useHelmStore(useShallow((s) => ({
     callSystem: s.callSystem,
     notify: s.notify,
     openSettings: s.openSettings,
-    roles: s.roles,
-    defaultRoleId: s.defaultRoleId,
+
   })));
   const action = useAction();
   const shareContext = useActivitySharing();
@@ -355,11 +342,11 @@ export function DictationSettings() {
     return last && !last.registered ? last.error : undefined;
   });
   const [shortcutNeedsPermission, setShortcutNeedsPermission] = useState(() => getLastShortcutRegistration()?.errorCode === "permission_denied");
-  const [agentShortcutNotice, setAgentShortcutNotice] = useState<string | undefined>(() => getLastShortcutRegistration()?.agentError);
-  const [agentNeedsPermission, setAgentNeedsPermission] = useState(() => getLastShortcutRegistration()?.agentErrorCode === "permission_denied");
+
+
   const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
   const shortcutPresets = isMac ? [...MAC_SHORTCUT_PRESETS, ...SHORTCUT_PRESETS] : SHORTCUT_PRESETS;
-  const agentShortcutPresets = isMac ? [...MAC_AGENT_SHORTCUT_PRESETS, ...AGENT_SHORTCUT_PRESETS] : AGENT_SHORTCUT_PRESETS;
+
 
   // Microphone setups & profiles (Vaani-style hardware memory)
   const [mics, setMics] = useState<AudioInputDevice[]>([]);
@@ -450,9 +437,6 @@ export function DictationSettings() {
       const reg = await syncDictationShortcut(res.config);
       setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
-      const agentFailed = Boolean(reg && res.config.enabled && res.config.agentShortcut && !reg.agentRegistered);
-      setAgentShortcutNotice(agentFailed ? (reg?.agentError ?? `Could not register ${formatAcceleratorLabel(res.config.agentShortcut, isMac)}`) : undefined);
-      setAgentNeedsPermission(reg?.agentErrorCode === "permission_denied");
       void syncPointAsk();
     }
     if (toast) notify(toast);
@@ -466,13 +450,6 @@ export function DictationSettings() {
 
   const commitShortcut = (shortcut: string) => {
     void action.run(() => savePatch({ shortcut }, `Hotkey set to ${formatAcceleratorLabel(shortcut, isMac)}`));
-  };
-
-  const commitAgentShortcut = (agentShortcut: string) => {
-    void action.run(() => savePatch(
-      { agentShortcut },
-      agentShortcut ? `Talk to Agent hotkey set to ${formatAcceleratorLabel(agentShortcut, isMac)}` : "Talk to Agent hotkey turned off",
-    ));
   };
 
   const saveSecretKey = async (secretName: string, providerId: DictationProvider) => {
@@ -585,11 +562,6 @@ export function DictationSettings() {
       action: { kind: "retry", label: "Send again" } as const,
     }
     : classifyDictationIssue(live.lastError.message);
-  // Older pods may not return the Talk to Agent fields yet.
-  const agentShortcut = config.agentShortcut ?? "";
-  const defaultRole = defaultRoleOf({ roles, defaultRoleId });
-  const agentRoleExists = Boolean(config.agentRoleId) && roles.some((role) => role.id === config.agentRoleId);
-  const voiceAgentName = (agentRoleExists ? roles.find((role) => role.id === config.agentRoleId)?.name : defaultRole?.name) ?? "your agent";
   const providerStatusById = new Map((status?.providers ?? []).map((p) => [p.id, p]));
   const activeEngine = status?.activeProvider ?? (config.provider === "auto" ? undefined : config.provider);
   const showSarvamControls = config.provider === "sarvam" || activeEngine === "sarvam" || config.provider === "auto";
@@ -778,111 +750,18 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 1b. Talk to Agent: second global hotkey, transcript goes to an agent thread instead of the cursor */}
-      <Panel
-        title="Talk to Agent (Voice Handoff)"
-        icon={Bot}
-        actions={
-          <button
-            type="button"
-            data-test-voice-handoff
-            className={live.phase === "listening" && live.mode === "agent" ? "btn btn-danger btn-sm" : "btn btn-sm"}
-            onClick={() => void toggleDictation({ appName: "Helm Settings", mode: "agent" })}
-          >
-            {live.phase === "listening" && live.mode === "agent" ? (
-              <><Square size={11} fill="currentColor" /> Stop ({fmtDuration(live.durationMs)})</>
-            ) : (live.phase === "transcribing" || live.phase === "polishing") && live.mode === "agent" ? (
-              <><Spinner /> Sending…</>
-            ) : (
-              <><Bot size={12} /> Test Voice Handoff</>
-            )}
-          </button>
-        }
-      >
-        <div className="flex flex-col gap-4 p-4" data-talk-to-agent>
-          <p className="text-xs text-fg-2">
-            Use a second global hotkey from any app to speak straight to your main agent instead of pasting text.
-          </p>
-          {!config.enabled && agentShortcut && (
-            <Pill tone="warn">Turn on dictation above to use this hotkey</Pill>
-          )}
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <HotkeyField
-              kind="agent"
-              label="Talk to Agent hotkey (works in any OS app)"
-              value={agentShortcut}
-              isMac={isMac}
-              presets={agentShortcutPresets}
-              recordingPrompt={isMac ? "Press any shortcut or tap a single modifier like Right Command (⌘) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
-              onCommit={commitAgentShortcut}
-              onRecordingChange={pauseHotkeys}
-              onNotice={(notice) => { setAgentShortcutNotice(notice); setAgentNeedsPermission(false); }}
-              presetBlockedReason={(value) => (shortcutsCollide(config.shortcut, value, isMac) ? "Already your Dictate & Paste hotkey" : undefined)}
-            >
-              {agentShortcut && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button type="button" className="btn btn-ghost btn-sm" data-agent-shortcut-clear onClick={() => commitAgentShortcut("")}>
-                    <X size={11} /> Disable / Clear
-                  </button>
-                  {isSingleModifierShortcut(agentShortcut) && !agentShortcutNotice && (
-                    <span className="text-2xs text-fg-3">Tap to start or stop · hold to talk, release to send.</span>
-                  )}
-                </div>
-              )}
-              {agentShortcutNotice && (
-                <div className="flex flex-wrap items-center gap-1.5 text-2xs text-warn" data-agent-shortcut-error>
-                  <span>{agentShortcutNotice}</span>
-                  {isCommandSpace(agentShortcut, isMac) && <span>{SPOTLIGHT_HINT}</span>}
-                  {agentNeedsPermission && (
-                    <button type="button" className="btn btn-sm" onClick={() => openSettings("permissions")}>
-                      <ShieldCheck size={11} /> Open Settings → Permissions
-                    </button>
-                  )}
-                </div>
-              )}
-              {!agentShortcutNotice && isCommandSpace(agentShortcut, isMac) && (
-                <span className="text-2xs text-fg-3">{SPOTLIGHT_HINT}</span>
-              )}
-            </HotkeyField>
-
-            <label className="flex flex-col gap-1.5 text-xs">
-              <span className="font-medium text-fg-2">Send to</span>
-              <select
-                aria-label="Voice handoff target agent"
-                data-agent-target
-                className="field h-8 text-xs"
-                value={agentRoleExists ? config.agentRoleId : ""}
-                onChange={(e) => void action.run(() => savePatch({ agentRoleId: e.target.value }))}
-              >
-                <option value="">{defaultRole ? `Default agent (${defaultRole.name})` : "Default agent"}</option>
-                {roles.map((role) => (
-                  <option key={role.id} value={role.id}>{role.name}</option>
-                ))}
-              </select>
-              <span className="text-2xs text-fg-3">Posts to {voiceAgentName}&apos;s main thread and wakes it.</span>
-            </label>
-          </div>
-
-          <div className="rounded-lg border border-line bg-field/40 px-3 py-2.5">
-            <Toggle
-              checked={config.agentOpenOnSend ?? false}
-              onChange={(agentOpenOnSend) => void action.run(() => savePatch({ agentOpenOnSend }))}
-              label="Open Helm & show thread after sending"
-              description="Off: stay in your current app; the floating pill confirms when it's sent"
-            />
-          </div>
-
+      <Panel title="Activity context" icon={Bot}>
+        <div className="p-4">
           <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/40 px-3 py-2.5" data-activity-sharing>
             <Toggle
               name="share-activity-context"
               checked={shareContext}
               onChange={(enabled) => {
                 setActivitySharingEnabled(enabled);
-                notify(enabled ? "Agents will see what you're looking at" : "Stopped sharing screen & navigation context");
+                notify(enabled ? "Helm will see what you're looking at" : "Stopped sharing screen & navigation context");
               }}
-              label="Share screen & navigation context with agents"
-              description="Talk to Agent includes what you were looking at (Web App, tab, task, thread, or frontmost app), and agents can check your recent Helm navigation with helm_user_activity. Stored only on your pod, 14 days max; credentials in URLs are stripped."
+              label="Share navigation context with Helm"
+              description="Helm can check recent navigation when you ask about a tab or task. Stored only on your pod, 14 days max; credentials in URLs are stripped."
             />
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -903,7 +782,7 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 1c. Point & Ask: point at anything on screen and ask an agent about it */}
+      {/* 1c. Ask Helm with optional screen context */}
       <PointAskSettings dictation={config} isMac={isMac} />
 
       {/* 2. Speech Recognition Engine (Gemini Transcribe 1 + Vaani Sarvam AI + others) */}

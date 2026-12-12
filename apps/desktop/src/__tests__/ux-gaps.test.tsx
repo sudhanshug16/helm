@@ -394,3 +394,30 @@ describe("guided connector forms", () => {
     expect(sanitizeSecretSlug("Team Slack!")).toBe("team_slack");
   });
 });
+
+test("only the originating chat announces requested work once, and only when away", () => {
+  const origin = run();
+  const main: Thread = {
+    id: origin.threadId, roleId: origin.agentId, title: "Chat", kind: "role_main", status: "active",
+    autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso(),
+  };
+  const away: HelmState = { ...initial, section: "board", defaultRoleId: main.roleId, threads: [main], runs: [origin],
+    messages: { [main.id]: [{ ...message(main.id, 1), authorType: "owner" }] } };
+  const finish = (state: HelmState, job = origin) => receive(state, { type: "run.finished", run: { ...job, status: "completed" } });
+  expect(finish(away).notices).toEqual(["Your reply is ready in Chat"]);
+  expect(finish({ ...away, section: "agents", threadId: undefined }).notices).toEqual([]);
+  expect(finish(away, { ...origin, triggerEventId: newId("event") }).notices).toEqual([]);
+  const hour = new Date().getUTCHours();
+  expect(finish({ ...away, quiet: { ...initial.quiet, enabled: true, timezone: "UTC", startHour: hour, endHour: (hour + 2) % 24 } }).notices).toEqual([]);
+
+  const worker = run({ agentId: origin.agentId });
+  const child: Thread = { ...main, id: worker.threadId, kind: "side_chat", parentThreadId: main.id,
+    handoff: { originRunId: origin.id, skill: "builder", effort: "high" } };
+  const delegated = finish({ ...away, threads: [main, child], runs: [origin, worker] });
+  expect(delegated.notices).toEqual([]);
+  expect(receive(delegated, { type: "run.finished", run: { ...worker, status: "failed" } }).notices).toEqual([]);
+  const done = finish(delegated, worker);
+  expect(done.notices).toEqual([]);
+  const result = { type: "message.created" as const, message: { ...message(main.id, 2), runId: worker.id } };
+  expect(receive(receive(done, result), result).notices).toEqual(["Your reply is ready in Chat"]);
+});

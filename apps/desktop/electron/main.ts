@@ -199,7 +199,7 @@ function buildMenu(): void {
         ...(DEV_SERVER_URL || !app.isPackaged ? [{ role: "toggleDevTools" as const }, { type: "separator" as const }] : []),
         { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" },
         { type: "separator" },
-        { label: "Point & Ask…", click: () => { void screenPointManager?.start(); } },
+        { label: "Ask Helm…", click: () => { void screenPointManager?.start(); } },
       ],
     },
     // No `Close` (⌘W) accelerator: the shell owns ⌘W (close the active Browser tab, else hide the window on macOS).
@@ -597,7 +597,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     if (process.platform === "darwin") {
       try {
-        app.dock?.setMenu(Menu.buildFromTemplate([{ label: "Point & Ask…", click: () => { void screenPointManager?.start(); } }]));
+        app.dock?.setMenu(Menu.buildFromTemplate([{ label: "Ask Helm…", click: () => { void screenPointManager?.start(); } }]));
       } catch { /* ignore */ }
     }
     const win = mainWindow;

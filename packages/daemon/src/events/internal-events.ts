@@ -30,7 +30,7 @@ export class InternalEvents {
     for (const pod of core.listPods().pods) this.peerStatuses.set(pod.id, pod.status);
     this.unsubscribe = core.subscribe((event, remote) => {
       if (event.type === "run.finished" && event.run.status === "failed") {
-        this.runFailed(event.run, remote);
+        if (!core.getThread(event.run.threadId)?.handoff) this.runFailed(event.run, remote);
       }
       if (!remote && event.type === "task.updated" && event.changed.includes("status")) {
         const { id, key, title, status, updatedAt, ownerRoleId, projectId } = event.task;

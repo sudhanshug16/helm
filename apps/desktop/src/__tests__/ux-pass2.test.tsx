@@ -190,9 +190,9 @@ describe("DecisionCard", () => {
 
 describe("CommandPalette", () => {
   const code = src("components/CommandPalette.tsx");
-  test("Agent drawer toggle command and stable hover", () => {
-    expect(code).toContain(`title: "Toggle Agent drawer", meta: \`\${modKey}J\``);
-    expect(code).toContain("run: () => toggleAgentDrawer()");
+  test("Single Ask command and stable hover", () => {
+    expect(code).toContain('title: "Ask Helm"');
+    expect(code).not.toContain("run: () => toggleAgentDrawer()");
     expect(code).toContain("onMouseEnter={() => setSelected(i)}");
     expect(code).not.toContain("onMouseMove");
   });

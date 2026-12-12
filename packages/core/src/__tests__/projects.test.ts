@@ -37,6 +37,7 @@ function downgradeToV1(path: string): void {
     DROP VIEW IF EXISTS v_decisions; DROP VIEW IF EXISTS v_projects;
     DROP INDEX IF EXISTS idx_tasks_project; DROP INDEX IF EXISTS idx_decisions_project;
     DROP INDEX IF EXISTS idx_memory_facts_project; DROP INDEX IF EXISTS idx_memory_episodes_project;
+    ALTER TABLE threads DROP COLUMN handoff_json;
     ALTER TABLE tasks DROP COLUMN origin_json;
     ALTER TABLE event_routing_rules DROP COLUMN project_id;
     ALTER TABLE tasks DROP COLUMN project_id;
@@ -64,7 +65,7 @@ function downgradeToV1(path: string): void {
   db.close();
 }
 
-describe("migration v1 → v7", () => {
+describe("migration v1 → v9", () => {
   test("a populated v1 database migrates in place, keeping every row Global", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-projects-"));
     dirs.push(dir);
@@ -83,7 +84,7 @@ describe("migration v1 → v7", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(8);
+    expect(LATEST_SCHEMA_VERSION).toBe(9);
     expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
     expect(migrated.oplog.count()).toBe(opsBefore);

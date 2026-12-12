@@ -657,7 +657,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
     <button type="button" class="hbtn icon" id="open" title="Open in Helm" aria-label="Open in Helm">${icon("external", 15)}</button>
     <button type="button" class="hbtn icon" id="close" title="Close (Esc)" aria-label="Close">${icon("x", 15)}</button>
   </header>
-  <div id="ctx"><span class="ctx" id="ctxPill"></span><span class="spacer"></span>
+  <div id="ctx"><button class="hbtn" type="button" id="point" title="Select an element or draw a region">Point at screen</button><span class="ctx" id="ctxPill"></span><span class="spacer"></span>
     <button type="button" class="hbtn icon" id="compose-close" title="Cancel (Esc)" aria-label="Cancel">${icon("x", 14)}</button></div>
   <div id="log" aria-live="polite"></div>
   <div id="err" role="alert"></div>
@@ -724,7 +724,7 @@ ${POINT_MARKDOWN_JS}
   /* ---- agent chip + inline menu ---- */
   function renderAgent() {
     var list = agents(), a = currentAgent();
-    agentBtn.style.display = a ? "" : "none";
+    agentBtn.style.display = "none";
     agentBtn.classList.toggle("single", list.length < 2);
     $("agentAv").textContent = monogram(a && a.name);
     $("agentLabel").textContent = a ? a.name : "";
@@ -814,6 +814,7 @@ ${POINT_MARKDOWN_JS}
     $("agentName").textContent = chat.agentName || (currentAgent() || {}).name || "Helm";
     $("liveDot").className = "dot" + (busy ? " live" : chat.phase === "waiting" ? " wait" : chat.phase === "error" ? " err" : "");
     if (!ctxLine) { ctxLine = document.createElement("div"); ctxLine.className = "ctxline"; var pill = document.createElement("span"); pill.className = "ctx"; fillCtx(pill, state); ctxLine.appendChild(pill); }
+    ctxLine.style.display = state.kind === "plain" ? "none" : "";
     if (log.firstChild !== ctxLine) log.insertBefore(ctxLine, log.firstChild);
     var seen = {};
     var after = ctxLine;
@@ -881,6 +882,8 @@ ${POINT_MARKDOWN_JS}
     body.classList.toggle("up", Boolean(s.growUp));
     var key = [s.icon, s.appLabel, s.snippet, s.summary, s.kind, s.thumb ? s.thumb.length : 0].join("|");
     if (key !== ctxKey) { ctxKey = key; fillCtx($("ctxPill"), s); ctxLine = null; }
+    $("point").style.display = s.kind === "plain" ? "" : "none";
+    if (s.kind === "plain") $("ctxPill").textContent = "Ask Helm";
     mic.style.display = s.dictationAvailable ? "" : "none";
     var list = agents();
     var known = list.some(function (a) { return a.id === agentId; });
@@ -899,7 +902,7 @@ ${POINT_MARKDOWN_JS}
     phase = s.phase;
     body.classList.toggle("compose", phase === "compose");
     body.classList.toggle("chat", phase === "chat");
-    input.placeholder = phase === "chat" ? "Ask a follow-up\u2026" : "Ask anything about this\u2026";
+    input.placeholder = phase === "chat" ? "Ask a follow-up\u2026" : s.kind === "plain" ? "Ask Helm anything…" : "Ask anything about this\u2026";
     if (s.chat) renderChat(s.chat);
     refreshSend();
     fit();
@@ -959,6 +962,7 @@ ${POINT_MARKDOWN_JS}
     }
   });
   $("close").addEventListener("click", function () { api.invoke("close", {}); });
+  $("point").addEventListener("click", function () { api.invoke("point", {}); });
   $("compose-close").addEventListener("click", function () { api.invoke("close", {}); });
   $("open").addEventListener("click", function () { api.invoke("open-thread", {}); });
   $("copy").addEventListener("click", function () {

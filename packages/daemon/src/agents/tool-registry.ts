@@ -112,9 +112,11 @@ export class ToolRegistry {
   }
 
   /** Tools a role may see (its `allowedTools` globs over the tool's policy name). */
-  forRole(role: AgentRole): HelmTool<any>[] {
+  forRole(role: AgentRole, threadId?: string): HelmTool<any>[] {
+    const handoff = threadId ? this.core.getThread(threadId)?.handoff : undefined;
     return this.list().filter((t) => {
-      if (t.ownerOnly) return false;
+      if (t.ownerOnly || (handoff && t.name === "helm_handoff")) return false;
+      if (handoff?.skill === "browser" && !t.name.startsWith("helm_browser_")) return false;
       if (t.visibleTo) return t.visibleTo(role);
       const probe = t.policyProbe ?? (typeof t.policyName === "string" ? t.policyName : undefined);
       if (!probe) return false;
@@ -135,6 +137,9 @@ export class ToolRegistry {
   async invoke(name: string, rawInput: unknown, ctx: ToolContext): Promise<ToolInvocation> {
     const tool = this.tools.get(name);
     if (!tool) return { status: "error", error: `unknown tool ${name}` };
+    if (ctx.threadId && this.core.getThread(ctx.threadId)?.handoff?.skill === "browser" && !name.startsWith("helm_browser_")) {
+      return { status: "denied", reason: "This background chat can only use browser tools." };
+    }
     if (tool.enabled?.() === false) return { status: "error", error: tool.disabledMessage ?? `${name} is disabled` };
     const parsed = tool.input.safeParse(rawInput ?? {});
     if (!parsed.success) {

@@ -91,11 +91,11 @@ describe("transcript messages", () => {
     expect(html).toContain('data-message-role="agent"');
     expect(html).not.toContain("data-owner-bubble");
     expect(html).toContain("markdown-chat");
-    expect(html).toContain(`>${orchestrator.name}</span>`);
+    expect(html).toContain(`>Helm</span>`);
     expect(html).toContain('aria-label="Copy message"');
 
     const continued = renderToStaticMarkup(<MessageRow message={message(3)} focused={false} chat continued />);
-    expect(continued).not.toContain(`>${orchestrator.name}</span>`);
+    expect(continued).not.toContain(`>Helm</span>`);
   });
 
   test("document variant (Task Inspector) stays compact and left-aligned", () => {
@@ -113,7 +113,7 @@ describe("transcript messages", () => {
       streaming: { pending_a: { threadId, runId: "run_1", text: "" } as never },
     });
     const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
-    expect(html.split(`>${orchestrator.name}</span>`)).toHaveLength(2); // one identity line for two consecutive agent turns (+ continuing stream)
+    expect(html.split(`>Helm</span>`)).toHaveLength(2); // one identity line for two consecutive agent turns (+ continuing stream)
     expect(html).toContain("data-thinking");
     expect(html).toContain("Thinking…");
     expect(html).toContain("max-w-[788px]");

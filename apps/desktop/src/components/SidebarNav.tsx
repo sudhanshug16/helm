@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Pin, Plus, RotateCcw, RotateCw, Star, Volume2, VolumeX, X } from "lucide-react";
-import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
+import { FolderOpen, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
+import { type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
 import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
@@ -11,7 +11,7 @@ import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
 import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
 import { WebAppIcon } from "./WebAppIcon";
-import { cx, RoleAvatar, Spinner } from "./ui";
+import { cx, Spinner } from "./ui";
 
 const row = "group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] transition-colors duration-100";
 
@@ -576,46 +576,33 @@ export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: Agent
   return [...roles].sort((a, b) => rank(a) - rank(b));
 }
 
-/** Every agent, one click from its chat. */
-export function AgentsNav({ onCreate }: { onCreate: () => void }) {
-  const { roles, primaryCount, scopeDisplay, modHeld, defaultId, activeRoleId, liveAgents, decisions, secretRequests, unread, openAgent } = useHelmStore(useShallow((state) => ({
-    roles: state.roles, primaryCount: resolveSidebarItems(state.webApps, state.sidebarOrder).length, scopeDisplay: navScopeDisplay(state), modHeld: state.navModHeld, defaultId: defaultRoleOf(state)?.id, decisions: state.decisions, secretRequests: state.secretRequests, openAgent: state.openAgent,
-    activeRoleId: state.section === "agents"
-      ? state.threads.find((thread) => thread.id === state.threadId)?.roleId ?? state.agentRoleId ?? defaultRoleOf(state)?.id : undefined,
-    // Strings (not arrays) so unrelated store updates keep this selector shallow-equal.
-    liveAgents: [...new Set(state.runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.agentId))].sort().join(" "),
-    unread: state.threads.filter((thread) => thread.unreadCount > 0).map((thread) => `${thread.roleId}:${thread.unreadCount}`).sort().join(" "),
+/** Chat and a light project lens on the existing board. */
+export function AgentsNav(_props: { onCreate?: () => void } = {}) {
+  const { roles, primaryCount, modHeld, scopeDisplay, defaultId, section, threads, projects, tasks, activeProjectId,
+    openAgent, navigate, setActiveProject, openProjectModal, decisions, secretRequests } = useHelmStore(useShallow((s) => ({
+    roles: s.roles, primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
+    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), defaultId: defaultRoleOf(s)?.id, section: s.section,
+    threads: s.threads, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
+    openAgent: s.openAgent, navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
+    decisions: s.decisions, secretRequests: s.secretRequests,
   })));
-  const pending = { decisions, secretRequests };
-  const unreadFor = (id: AgentRole["id"]) => unread.split(" ").filter((item) => item.startsWith(`${id}:`))
-    .reduce((sum, item) => sum + Number(item.slice(id.length + 1)), 0);
-  return <nav aria-label="Agents" data-nav-scope={scopeDisplay === "item" ? "item" : "global"} className="mt-4 flex flex-col gap-px px-1.5">
-    <SectionHeader title="Agents" addLabel="New agent" onAdd={onCreate} />
-    {sidebarAgents(roles, defaultId).map((role, index) => {
-      const active = role.id === activeRoleId;
-      const waiting = roleWaiting(pending, role.id);
-      const blocked = isWaiting(waiting);
-      const live = liveAgents.split(" ").includes(role.id);
-      const temp = role.kind !== "permanent";
-      const count = unreadFor(role.id);
-      // Agents continue the top-level ⌘1–9 order right after Apps & Workspace.
-      const shortcutNum = primaryCount + index + 1;
-      const shortcut = shortcutNum <= 9 ? `  ${modKey}${shortcutNum}` : "";
-      const keycap = modHeld && scopeDisplay !== "item" && shortcutNum <= 9;
-      return <button key={role.id} type="button" data-agent-id={role.id} data-waiting={blocked || undefined} data-temp={temp || undefined}
-        aria-current={active ? "page" : undefined} onClick={() => openAgent(role.id)} title={`${role.description || role.name}${shortcut}`}
-        className={cx(row, "pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-        <RoleAvatar slug={role.slug} size="sm" />
-        <span className={cx("min-w-0 flex-1 truncate", temp && "text-fg-3 group-hover:text-fg-2")}>{role.name}</span>
-        {role.id === defaultId && <Star size={10} className="shrink-0 fill-current text-fg-3" aria-label="Default agent" />}
-        {temp && <span className="pill h-4 shrink-0 px-1 text-2xs" title="Temporary agent">temp</span>}
-        {live && <span className="size-1.5 shrink-0 rounded-full bg-ok" role="img" aria-label="Running" title="Running" />}
-        {blocked && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)} />}
-        {keycap ? <ScopeBadge index={shortcutNum - 1} />
-          : count > 0 && !blocked && <span className="tnum rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
-      </button>;
-    })}
-    {!roles.length && <button type="button" onClick={onCreate} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-      <Plus size={13} /><span>New agent</span></button>}
+  const waiting = roles.map(role => roleWaiting({ decisions, secretRequests }, role.id)).filter(isWaiting);
+  const count = threads.reduce((n,t) => n + (t.handoff || t.kind === "task_thread" ? 0 : t.unreadCount), 0);
+  return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
+    <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={section === "agents" ? "page" : undefined}
+      onClick={() => defaultId ? openAgent(defaultId) : navigate("agents")}
+      className={cx(row, section === "agents" ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
+      <MessageSquare size={15} /><span className="flex-1">Chat</span>
+      {waiting.length > 0 && <span className="size-2 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
+      {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} /> : count > 0 && <span className="text-xs text-info">{count}</span>}
+    </button>
+    <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
+    {projects.filter(p => !p.archivedAt).map(p => <button key={p.id} className={cx(row,
+        section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}
+        onClick={() => { setActiveProject(p.id); navigate("board"); }}>
+      <FolderOpen size={14} style={{ color: p.color }} />
+      <span className="min-w-0 flex-1 truncate">{p.name}</span>
+      <span className="text-2xs text-fg-3">{tasks.filter(t => t.projectId === p.id).length || ""}</span>
+    </button>)}
   </nav>;
 }

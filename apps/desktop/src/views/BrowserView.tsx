@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, Sparkles, SquareTerminal, Star, X,
+  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -58,14 +58,6 @@ function TakeoverButton({ tab }: { tab?: PodBrowserTab }) {
     title={tab.paused ? "Let agents act on this tab again" : "Pause agent actions on this tab and drive it yourself"}
     onClick={() => void action.run(() => updateBrowserTab({ tabId: tab.tabId, paused: !tab.paused }))}>
     {tab.paused ? <><Play size={12} /> Resume agent</> : <><Hand size={12} /> Take over</>}
-  </button>;
-}
-
-function AskAgentButton() {
-  const { open, toggle } = useHelmStore(useShallow((state) => ({ open: state.agentDrawerOpen, toggle: state.toggleAgentDrawer })));
-  return <button type="button" aria-pressed={open} onClick={() => toggle()} title={`Ask Agent (${modKey}J)`}
-    className={cx("btn h-7 px-2 text-xs", open ? "btn-primary" : "btn-ghost")}>
-    <Sparkles size={12} /> Ask Agent <span className="ml-0.5 opacity-60">{modKey}J</span>
   </button>;
 }
 
@@ -503,7 +495,7 @@ function BrowserMode() {
         <InspectButton tab={active} />
         <ExternalButton tab={active} />
         <TakeoverButton tab={active} />
-        <AskAgentButton />
+
         <LoadingStrip loading={active.loading} />
       </header>
       // Start page: a minimal draggable header so the window still moves and the window controls keep their space.

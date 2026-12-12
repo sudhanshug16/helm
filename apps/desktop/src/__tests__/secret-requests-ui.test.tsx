@@ -342,7 +342,7 @@ describe("waiting-on-you visibility", () => {
     expect(html).toContain("Approval needed");
     expect(html).toContain("Needs input");
     expect(html).toContain("border-warn/50");
-    expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(3); // two sidebar agents + the main thread row
+    expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(2); // unified Chat + the main thread row
     expect(html).toMatch(/Main thread.*?>Approval</);
     expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);

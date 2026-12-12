@@ -77,13 +77,13 @@ function fmtClock(ms: number): string {
 }
 
 export function ClipsView() {
-  const { origin, podConfig, callSystem, notify, openSettings, toggleAgentDrawer } = useHelmStore(useShallow((s) => ({
+  const { origin, podConfig, callSystem, notify, openSettings, navigate } = useHelmStore(useShallow((s) => ({
     origin: s.origin,
     podConfig: s.podConfig,
     callSystem: s.callSystem,
     notify: s.notify,
     openSettings: s.openSettings,
-    toggleAgentDrawer: s.toggleAgentDrawer,
+    navigate: s.navigate,
   })));
 
   const clipsBridge = getDesktopBridge()?.clips;
@@ -311,14 +311,14 @@ export function ClipsView() {
         onCopyLink={() => void copyWatchLink(selectedClip)}
         hubConnected={hubConnected}
         onSendToAgent={() => {
-          toggleAgentDrawer(true);
+          navigate("agents");
           const snippet = [
             `Clip: ${selectedClip.title} (${fullWatchUrl(selectedClip)})`,
             selectedClip.summary ? `Summary: ${selectedClip.summary}` : "",
             selectedClip.transcript ? `Transcript:\n${selectedClip.transcript}` : "",
           ].filter(Boolean).join("\n\n");
           void navigator.clipboard.writeText(snippet).catch(() => {});
-          notify("Opened Agent drawer & copied clip context to clipboard");
+          notify("Opened Chat & copied clip context to clipboard");
         }}
       />
     );
@@ -937,7 +937,7 @@ function ClipDetailView({
             <Scissors size={12} /> Trim
           </button>
           <button type="button" className="btn btn-sm" onClick={onSendToAgent}>
-            <Bot size={12} /> Send to Agent
+            <Bot size={12} /> Copy to Chat
           </button>
           <button type="button" className="icon-btn hover:text-bad" title="Delete clip" onClick={onDelete}>
             <Trash2 size={14} />
@@ -1158,7 +1158,7 @@ function ClipDetailView({
                       <RefreshCw size={11} /> Regenerate
                     </button>
                     <button type="button" className="btn btn-primary btn-sm" onClick={onSendToAgent}>
-                      <Bot size={11} /> Hand to Agent
+                      <Bot size={11} /> Copy to Chat
                     </button>
                   </div>
                 </>

@@ -73,7 +73,7 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
     {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
     <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} compact /></span>
     <span className="flex items-center gap-1.5 text-2xs text-fg-3">
-      {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">{role.name}</span></> : <span className="truncate">Unassigned</span>}
+      {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">Helm</span></> : <span className="truncate">Unassigned</span>}
       <span className="ml-auto shrink-0 tnum">{age(task.updatedAt)}</span>
     </span>
   </button>;
@@ -95,7 +95,7 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
     {/* Always visible — never folded into the lg-only chip cluster. */}
     <WaitingPill waiting={waiting} />
     <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} compact /></span>
-    {role && <span title={role.name}><RoleAvatar slug={role.slug} size="sm" /></span>}
+    {role && <span title="Helm"><RoleAvatar slug={role.slug} size="sm" /></span>}
     <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{age(task.updatedAt)}</span>
   </button>;
 }
@@ -193,6 +193,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const filtering = !!filter.trim() || waitingFilter;
   const collectionTotal = collection === "active" ? lensTotal : (history[collection] ?? []).filter((task) => matchesProject(task.projectId, activeProjectId)).length;
   const noMatches = filtering && collectionTotal > 0 && ordered.length === 0;
+  const recentWork = activeProject ? threads.filter(t => t.handoff?.projectId === activeProject.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5) : [];
   const clearFilters = () => { setFilter(""); setWaitingOnly(false); };
   const loadingHistory = collection !== "active" && !history[collection];
 
@@ -220,6 +222,11 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     </ViewHeader>
 
     <div className="flex shrink-0 flex-col gap-3 px-5 pt-4 pb-3">
+      {recentWork.length > 0 && <nav aria-label="Recent project work" className="flex items-center gap-2 overflow-x-auto">
+        <span className="shrink-0 text-xs text-fg-3">Recent work</span>
+        {recentWork.map(t => <button key={t.id} type="button" className="btn btn-ghost h-7 max-w-56 shrink-0 text-xs"
+          title={t.title} onClick={() => useHelmStore.getState().openThread(t.id)}><span className="truncate">{t.title}</span></button>)}
+      </nav>}
       <div className="flex items-center gap-3">
         <form ref={quickForm} className="group flex min-h-9 min-w-0 flex-1 items-start gap-2.5 rounded-lg border border-line bg-surface px-3 py-[5px] shadow-card transition-[border-color,box-shadow] focus-within:border-line-2 focus-within:shadow-[0_0_0_3px_var(--c-line)]"
           onSubmit={(event) => {

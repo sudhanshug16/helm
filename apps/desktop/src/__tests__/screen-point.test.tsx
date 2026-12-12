@@ -358,11 +358,11 @@ describe("<helm_point_context>", () => {
     expect(html).not.toContain("Table columns"); // collapsed by default
   });
 
-  test("local settings default to Alt+Shift+Space and tolerate bad storage", () => {
-    expect(POINT_ASK_DEFAULT_SHORTCUT).toBe("Alt+Shift+Space");
-    expect(parsePointAskConfig(undefined)).toEqual({ enabled: true, shortcut: "Alt+Shift+Space" });
+  test("local settings default to CommandOrControl+J and tolerate bad storage", () => {
+    expect(POINT_ASK_DEFAULT_SHORTCUT).toBe("CommandOrControl+J");
+    expect(parsePointAskConfig(undefined)).toEqual({ enabled: true, shortcut: "CommandOrControl+J" });
     expect(parsePointAskConfig({ enabled: false, shortcut: " Control+Alt+P ", agentRoleId: "agt_1" })).toEqual({ enabled: false, shortcut: "Control+Alt+P", agentRoleId: "agt_1" });
-    expect(parsePointAskConfig({ enabled: "yes", shortcut: 4 })).toEqual({ enabled: true, shortcut: "Alt+Shift+Space" });
+    expect(parsePointAskConfig({ enabled: "yes", shortcut: 4 })).toEqual({ enabled: true, shortcut: "CommandOrControl+J" });
   });
 });
 
@@ -545,11 +545,11 @@ describe("Point & Ask hotkey", () => {
 
   test("reserved hotkeys come from enabled Dictation only", () => {
     expect(reservedHotkeys(dictation)).toEqual([
-      { label: "Dictate & Paste", shortcut: "Alt+Space" }, { label: "Talk to Agent", shortcut: "CommandOrControl+Shift+Space" },
+      { label: "Dictate & Paste", shortcut: "Alt+Space" },
     ]);
     expect(reservedHotkeys({ ...dictation, enabled: false })).toEqual([]);
     expect(reservedHotkeys({ enabled: true, shortcut: "RightOption", agentShortcut: "" })).toEqual([{ label: "Dictate & Paste", shortcut: "RightOption" }]);
-    expect(pointShortcutCollision("Command+Shift+Space", reservedHotkeys(dictation), true)?.label).toBe("Talk to Agent");
+    expect(pointShortcutCollision("Command+Shift+Space", reservedHotkeys(dictation), true)).toBeUndefined();
     expect(pointShortcutCollision("Alt+Shift+Space", reservedHotkeys(dictation), true)).toBeUndefined();
   });
 
@@ -567,15 +567,14 @@ describe("Point & Ask hotkey", () => {
     expect(mockGlobalShortcuts.size).toBe(0);
   });
 
-  test("refuses the Dictation and Talk to Agent hotkeys, bare modifiers and taken accelerators", () => {
+  test("reserves only Dictation and refuses, bare modifiers and taken accelerators", () => {
     const manager = make();
     const vsDictation = manager.configure({ enabled: true, shortcut: "Alt+Space", reserved: reservedHotkeys(dictation) });
     expect(vsDictation).toMatchObject({ ok: false, registered: false, errorCode: "conflict" });
     expect(vsDictation.error).toContain("Dictate & Paste");
     const vsAgent = manager.configure({ enabled: true, shortcut: "Command+Shift+Space", reserved: reservedHotkeys(dictation) });
-    expect(vsAgent).toMatchObject({ ok: false, errorCode: "conflict" });
-    expect(vsAgent.error).toContain("Talk to Agent");
-    expect(mockGlobalShortcuts.size).toBe(0);
+    expect(vsAgent).toMatchObject({ ok: true, registered: true });
+    expect(mockGlobalShortcuts.size).toBe(1);
     expect(manager.configure({ enabled: true, shortcut: "RightOption" })).toMatchObject({ ok: false, errorCode: "unsupported" });
     mockGlobalShortcuts.set("Control+Alt+K", () => {});
     expect(manager.configure({ enabled: true, shortcut: "Control+Alt+K" })).toMatchObject({ ok: false, errorCode: "taken" });

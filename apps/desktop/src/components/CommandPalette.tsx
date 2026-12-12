@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowLeft, ArrowRight, Blocks, BookOpen, Bookmark, Boxes, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
-  History, Inbox, KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Network, PanelRight, Pin, Plus, Puzzle, Search, Server,
+  ArrowLeft, ArrowRight, Blocks, BookOpen, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
+  History, Inbox, KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Network, Pin, Plus, Puzzle, Search, Server,
   Settings2, Shield, ShieldAlert, Sparkles, Sun, Undo2, UserPlus, Video, Volume2, Zap,
 } from "lucide-react";
 import {
-  TaskKey, isTerminalRunStatus, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type MacroSummary, type MemoryEpisode, type MemoryFact, type StudioAppSummary, type Task,
+  TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type MacroSummary, type MemoryEpisode, type MemoryFact, type StudioAppSummary, type Task,
   type ThreadSearchHit, type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -25,11 +25,11 @@ import { readPointAskConfig } from "../lib/point-context";
 import { formatAcceleratorLabel } from "../lib/shortcut-recorder";
 import { resolveTheme, useThemePref, type ThemePref } from "../lib/theme";
 import { ProjectDot } from "./ProjectPicker";
-import { defaultRoleOf, navWorld, useHelmStore, type HelmState, type Section, type SettingsTab } from "../store/useHelmStore";
-import { sidebarAgents } from "./SidebarNav";
+import { navWorld, useHelmStore, type HelmState, type Section, type SettingsTab } from "../store/useHelmStore";
+
 import { WebAppIcon } from "./WebAppIcon";
 import { StatusIcon } from "./TaskGlyphs";
-import { cx, Kbd, RoleAvatar, Spinner, useAction, useOverlayModal } from "./ui";
+import { cx, Kbd, Spinner, useAction, useOverlayModal } from "./ui";
 
 /** Palette meta for a section: Inbox leads with what's waiting (e.g. `3 waiting · ⌘3`). */
 export function sectionMeta(id: Section, shortcut: number | undefined, waiting: number, mod = modKey): string | undefined {
@@ -61,7 +61,7 @@ export interface PaletteItem extends PaletteSearchable {
 /** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Apps ⌘4 (id `macros`); Agents and Memory have no number shortcut. */
 const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
-  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "macros", label: "Apps", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Agents", icon: Boxes },
+  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "macros", label: "Apps", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Chat", icon: MessagesSquare },
   { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
 ];
 const sectionIcon = (section: string) => sectionItems.find((item) => item.id === section)?.icon ?? (section === "settings" ? Settings2 : Globe);
@@ -147,7 +147,7 @@ export function currentChatTarget(source: Pick<PaletteSource, "section" | "threa
 export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, opts: PaletteOptions): PaletteItem[] {
   const store = useHelmStore.getState();
   const {
-    openTask, openThread, openFact, navigate, openSettings, openWebApp, openAgent, openBrowser, openBrowserTab, openWebAppModal, toggleAgentDrawer,
+    openTask, openThread, openFact, navigate, openSettings, openWebApp, openBrowser, openBrowserTab, openWebAppModal,
     openProjectModal, setActiveProject, openStudioApp, openMacro, openClip, openMemoryBlock, openMemoryEpisode, openNavLocation, pinPod, setPodMode, notify,
   } = store;
   const items: PaletteItem[] = [];
@@ -196,27 +196,17 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   })));
 
   /* ---- Chats: agents, threads, deep message matches ---- */
-  const live = new Set(source.runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.agentId));
-  const defaultId = defaultRoleOf(source)?.id;
-  push(...sidebarAgents(source.roles, defaultId).map((role): PaletteItem => ({
-    key: `agent-${role.id}`, category: "chats", group: "Agents", title: role.name,
-    subtitle: role.id === defaultId ? "Default agent" : role.kind === "ephemeral" ? "Temporary agent" : clip(role.description, 80),
-    meta: `@${role.slug}`, keywords: [role.slug, "chat with", "agent", role.modelConfig.model, role.modelConfig.provider],
-    boost: role.id === defaultId ? 3 : 1, icon: <RoleAvatar slug={role.slug} size="sm" live={live.has(role.id)} />,
-    badges: live.has(role.id) ? <span className="size-1.5 rounded-full bg-ok" aria-label="Running" /> : undefined,
-    run: () => openAgent(role.id),
-  })));
   const openChat = (thread: { id: string; kind: string; taskId?: string }, messageId?: string) => {
     if (thread.kind === "task_thread" && thread.taskId) openTask(thread.taskId as Task["id"]);
     else openThread(thread.id as ThreadId, messageId as MessageId | undefined);
   };
   const kindLabel = (kind: string) => (kind === "role_main" ? "Main thread" : kind === "task_thread" ? "Task chat" : "Side chat");
   const knownThreads = new Set(source.threads.map((thread) => thread.id));
-  push(...[...source.threads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread): PaletteItem => {
+  push(...source.threads.filter(t => !t.handoff).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread): PaletteItem => {
     const agent = roleName(thread.roleId);
     return {
-      key: `thread:${thread.id}`, category: "chats", group: "Chats", title: thread.title || (agent ? `${agent} · ${kindLabel(thread.kind)}` : "Untitled chat"),
-      subtitle: [agent, kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
+      key: `thread:${thread.id}`, category: "chats", group: "Chats", title: thread.title || kindLabel(thread.kind),
+      subtitle: [kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
       // A task's chat opens the task: the task row itself wins ties.
       keywords: [kindLabel(thread.kind), ...(agent ? [agent] : [])], recencyMs: ms(thread.updatedAt),
       boost: thread.status === "archived" ? -6 : thread.kind === "task_thread" ? -1 : 0,
@@ -224,12 +214,14 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
       run: () => openChat(thread),
     };
   }));
+  const background = new Set(source.threads.filter(t => t.handoff).map(t => t.id));
   for (const hit of remote.threadHits) {
+    if (background.has(hit.threadId)) continue;
     if (!hit.messageId && knownThreads.has(hit.threadId)) continue;
     const agent = roleName(hit.roleId);
     push({
       key: hit.messageId ? `msg:${hit.messageId}` : `thread:${hit.threadId}`, category: "chats", group: hit.messageId ? "Messages" : "Chats",
-      title: hit.title || (agent ? `${agent} · ${kindLabel(hit.kind)}` : "Untitled chat"), subtitle: hit.snippet ?? [agent, kindLabel(hit.kind)].filter(Boolean).join(" · "),
+      title: hit.title || kindLabel(hit.kind), subtitle: hit.snippet ?? kindLabel(hit.kind),
       keywords: [...(agent ? [agent] : [])], recencyMs: ms(hit.updatedAt), remote: true,
       icon: hit.messageId ? <MessagesSquare size={15} /> : <MessageSquare size={15} />, run: () => openChat({ id: hit.threadId, kind: hit.kind, taskId: hit.taskId }, hit.messageId),
     });
@@ -397,12 +389,12 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     { key: "ublock-dashboard", group: "Commands", title: "uBlock Origin: Open Dashboard", keywords: ["ad blocker"], icon: <Shield size={15} />, run: () => useHelmStore.getState().nativeBrowser?.openExtensionOptions?.({ id: "bundled:ublock-origin" }) },
     { key: "record-clip", group: "Commands", title: "Record Clip (Loom)", meta: `⇧${modKey}2`, keywords: ["screen recording", "video"], icon: <Video size={15} />, run: () => navigate("clips") },
     ...(opts.pointAsk ? [{
-      key: "point-ask", group: "Commands", title: "Point & Ask on screen", meta: pointAskMeta(), icon: <Crosshair size={15} />,
+      key: "point-ask", group: "Commands", title: "Ask Helm", meta: pointAskMeta(), icon: <Crosshair size={15} />,
       // Let the palette close (and its focus restore) before the overlay grabs the screen.
       run: () => { window.setTimeout(() => { void startPointAsk().catch((error: Error) => useHelmStore.getState().notify(error.message)); }, 60); },
     }] : []),
     { key: "new-web-app", group: "Commands", title: "Add site", keywords: ["web app", "new site"], icon: <Plus size={15} />, run: () => openWebAppModal({}) },
-    { key: "agent-drawer", group: "Commands", title: "Toggle Agent drawer", meta: `${modKey}J`, quick: true, icon: <PanelRight size={15} />, run: () => toggleAgentDrawer() },
+
     ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
       key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: sectionMeta(id, shortcut, inboxWaiting), quick: true, icon: <Icon size={15} />, run: () => navigate(id),
     })),

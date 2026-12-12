@@ -119,6 +119,43 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   const { core } = s;
   const t = <I>(tool: HelmTool<I>) => reg.register(tool);
 
+  t({
+    name: "helm_handoff",
+    title: "Work in background",
+    description: "Start one independent background chat and return its answer to this chat automatically. Provide a self-contained brief and optionally an existing project id or slug. Use browser for web actions, builder for building, general for other work. Choose effort for the task. Do not poll or repeat the work.",
+    input: z.object({
+      title: z.string().trim().min(1).max(100),
+      brief: z.string().trim().min(1).max(16000),
+      project: ProjectRef.optional(),
+      skill: z.enum(["general", "builder", "browser"]).default("general"),
+      effort: z.enum(["low", "medium", "high", "xhigh"]).default("high"),
+    }),
+    policyName: "helm.thread.handoff",
+    riskClass: "low_write",
+    target: (i) => i.project ?? i.title,
+    run: async (i, ctx) => {
+      const parent = ctx.threadId && core.getThread(ctx.threadId);
+      const origin = ctx.runId && core.runs.get(ctx.runId);
+      if (!parent || !origin || origin.threadId !== parent.id || origin.agentId !== ctx.roleId ||
+          parent.roleId !== ctx.roleId || origin.status !== "running" || parent.status !== "active") {
+        throw new Error("A handoff requires an active conversation.");
+      }
+      if (parent.handoff) throw new Error("Complete this handoff here. Nested handoffs are disabled.");
+      const project = i.project ? projectOf(core, i.project) : undefined;
+      if (project?.archivedAt) throw new Error("Choose an active project.");
+      if (ctx.requester.type !== "owner" && ctx.requester.type !== "team_member") throw new Error("A handoff needs a human requester.");
+      const thread = core.createThread({
+        roleId: parent.roleId, kind: "side_chat", title: i.title, parentThreadId: parent.id,
+        handoff: { originRunId: origin.id, projectId: project?.id, skill: i.skill, effort: i.effort },
+      });
+      const { runId } = core.sendToThread(thread.id, {
+        authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
+        content: i.brief, targetPodId: core.podId, wake: true,
+      });
+      return { threadId: thread.id, runId, project: project?.name, status: "started" };
+    },
+  });
+
   /* ----------------------------- projects -------------------------------- */
 
   t({

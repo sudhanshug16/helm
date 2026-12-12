@@ -323,6 +323,8 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
     expect(live.tasks).toEqual([]);
 
+    // Dispatch returns over HTTP while the first message arrives on a separate event stream.
+    await waitFor(() => useHelmStore.getState().streamOnline, "dispatch stream");
     const task = await live.quickAdd("Verify immediate dispatch");
     expect(task.status).toBe("working");
     expect(task.ownerRoleId).toBe(pod.roles.find((role) => role.slug === "orchestrator")?.id);
@@ -330,7 +332,9 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     expect(pod.threads).toHaveLength(1);
     expect(pod.threads[0]).toMatchObject({ taskId: task.id, kind: "task_thread" });
     expect(pod.messages[0]?.content).toBe("Verify immediate dispatch");
-    expect(useHelmStore.getState().messages[pod.threads[0]!.id]).toHaveLength(1);
+    const received = await waitFor(() => useHelmStore.getState().messages[pod.threads[0]!.id], "dispatched message");
+    expect(received).toHaveLength(1);
+    expect(received[0]?.id).toBe(pod.messages[0]!.id);
     expect(useHelmStore.getState().notices.at(-1)).toContain("dispatched");
   } finally {
     pod.stop();

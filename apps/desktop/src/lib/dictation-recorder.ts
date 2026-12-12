@@ -193,14 +193,7 @@ export async function syncDictationShortcut(config?: DictationConfig): Promise<D
     }
   }
   cachedConfig = cfg;
-  const agentShortcut = cfg.agentShortcut?.trim() ?? "";
-  const agentName = agentShortcut ? resolveVoiceAgent(useHelmStore.getState(), cfg.agentRoleId)?.name : undefined;
-  const result = await desktop.configureShortcut({
-    enabled: cfg.enabled,
-    shortcut: cfg.shortcut,
-    ...(agentShortcut && { agentShortcut }),
-    ...(agentName && { agentName }),
-  });
+  const result = await desktop.configureShortcut({ enabled: cfg.enabled, shortcut: cfg.shortcut });
   lastShortcutRegistration = result;
   return result;
 }

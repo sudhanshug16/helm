@@ -34,7 +34,7 @@ export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: strin
   if (!dictation?.enabled) return [];
   return [
     { label: "Dictate & Paste", shortcut: dictation.shortcut?.trim() ?? "" },
-    { label: "Talk to Agent", shortcut: dictation.agentShortcut?.trim() ?? "" },
+
   ].filter((entry) => entry.shortcut);
 }
 
@@ -56,13 +56,13 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
   if (!api) return undefined;
   const store = useHelmStore.getState();
   const dictation = getCachedDictationConfig();
-  const preferred = resolveVoiceAgent(store, config.agentRoleId || dictation?.agentRoleId);
+  const preferred = resolveVoiceAgent(store);
   try {
     lastRegistration = await api.configure({
       enabled: config.enabled,
       shortcut: config.shortcut,
       reserved: reservedHotkeys(dictation),
-      agents: pointAgentOptions(store.roles, preferred),
+      agents: preferred ? [{ id: preferred.id, name: "Helm" }] : [],
       ...(preferred && { agentRoleId: preferred.id }),
       dictationAvailable: dictation?.enabled === true,
       theme: resolveTheme(useThemePref.getState().theme),
@@ -224,18 +224,18 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
   try {
     const store = useHelmStore.getState();
     if (store.mode !== "live") throw new Error("Helm isn't connected to a pod right now.");
-    const role = resolveVoiceAgent(store, payload.agentRoleId || readPointAskConfig().agentRoleId || getCachedDictationConfig()?.agentRoleId);
-    if (!role && !session.threadId) throw new Error("Create an agent first — there is no default agent to ask.");
-    if (role && !session.agentName) session.agentName = role.name;
+    const role = resolveVoiceAgent(store);
+    if (!role && !session.threadId) throw new Error("Connect Helm to a model before starting a chat.");
+    if (role && !session.agentName) session.agentName = "Helm";
     const first = !session.threadId;
     if (!session.threadId) {
-      const title = `Point & Ask · ${pointAppLabel(payload.target)}`.slice(0, 80);
+      const title = payload.target ? `Ask · ${pointAppLabel(payload.target)}`.slice(0, 80) : text.slice(0, 70);
       const { thread } = await store.call("threads.create", { roleId: role!.id, kind: "side_chat", title });
       useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
       session.threadId = thread.id;
     }
-    const content = first ? formatPointMessage({ question: text, target: payload.target, ...(payload.screenshot && { screenshot: payload.screenshot }) }) : text;
-    const attachments: Attachment[] = first && payload.screenshot ? [{
+    const content = first && payload.target ? formatPointMessage({ question: text, target: payload.target, ...(payload.screenshot && { screenshot: payload.screenshot }) }) : text;
+    const attachments: Attachment[] = first && payload.target && payload.screenshot ? [{
       id: `point_${payload.sessionId}`,
       kind: "screenshot",
       name: `${pointAppLabel(payload.target)} screenshot.png`.slice(0, 120),
@@ -249,7 +249,7 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
     session.optimistic = session.optimistic.filter((item) => item !== text);
     session.sending = false;
     noteDiagnostic("dictation", "point & ask sent", {
-      first, source: payload.target.source, kind: payload.target.kind, chars: content.length, screenshot: Boolean(payload.screenshot),
+      first, source: payload.target?.source, kind: payload.target?.kind, chars: content.length, screenshot: Boolean(payload.screenshot),
     });
   } catch (error) {
     session.sending = false;

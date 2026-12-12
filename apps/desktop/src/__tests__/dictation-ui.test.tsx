@@ -503,7 +503,7 @@ describe("Talk to Agent settings & dispatch", () => {
     delete (globalThis as { window?: unknown }).window;
   });
 
-  test("DictationSettings renders the Talk to Agent card: recorder, presets, target picker and open-on-send toggle", () => {
+  test("DictationSettings shows standalone dictation and one universal composer", () => {
     useHelmStore.setState({ roles, defaultRoleId: roles[0]!.id });
     // Server rendering reads zustand's initial-state snapshot; seed the roles there for this render only.
     const initialState = useHelmStore.getInitialState();
@@ -513,34 +513,20 @@ describe("Talk to Agent settings & dispatch", () => {
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { platform: "MacIntel", userAgent: "Macintosh" } });
     try {
       const html = renderToStaticMarkup(<DictationSettings />);
-      expect(html).toContain("Talk to Agent (Voice Handoff)");
-      expect(html).toContain("Use a second global hotkey from any app to speak straight to your main agent instead of pasting text.");
-      expect(html).toContain("data-agent-shortcut-recorder");
-      expect(html).toContain("data-agent-shortcut-capture");
-      expect(html).toContain("Off · click to record a hotkey");
-      expect(html).toContain("Right Command (⌘)");
-      expect(html).toContain("⌘ Space");
-      expect(html).toContain("⌥ Space");
-      // Alt+Space is the Dictation default, so the matching agent preset is blocked.
-      expect(html).toContain('title="Already your Dictate &amp; Paste hotkey"');
-      expect(html).toContain("Default agent (Main)");
-      expect(html).toContain(">Builder</option>");
-      expect(html).toContain("Open Helm &amp; show thread after sending");
-      expect(html).toContain("Share screen &amp; navigation context with agents");
+      expect(html).toContain("Ask Helm");
+      expect(html).toContain("data-point-shortcut-recorder");
+      expect(html).not.toContain("data-agent-shortcut-recorder");
+      expect(html).not.toContain("Talk to Agent (Voice Handoff)");
+      expect(html).not.toContain("data-point-agent");
       expect(html).toContain("data-clear-activity");
-      expect(html).toContain("Clear activity history");
-      expect(html).toContain("Test Voice Handoff");
       expect(html).toContain("Test Dictation");
-      expect(html.indexOf("Voice Dictation (System-Wide)")).toBeLessThan(html.indexOf("Talk to Agent (Voice Handoff)"));
-      expect(html.indexOf("Talk to Agent (Voice Handoff)")).toBeLessThan(html.indexOf("Speech Engine &amp; API Keys"));
     } finally {
       Object.assign(initialState, saved);
       if (nav) Object.defineProperty(globalThis, "navigator", nav);
     }
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
-    expect(source).toContain("System Settings → Keyboard or pick Option + Space");
-    expect(source).toContain("Disable / Clear");
-    expect(source).toContain('toggleDictation({ appName: "Helm Settings", mode: "agent" })');
+    expect(source).toContain("<PointAskSettings");
+    expect(source).not.toContain('toggleDictation({ appName: "Helm Settings", mode: "agent" })');
   });
 
   test("resolveVoiceAgent prefers an existing explicit agent, else the default agent; pickVoiceAgentThread skips archived & task threads", () => {

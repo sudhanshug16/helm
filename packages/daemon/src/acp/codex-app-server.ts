@@ -834,6 +834,7 @@ export class CodexAppServerRunner {
       threadId: session.codexThreadId,
       input: [{ type: "text", text, text_elements: [] }],
     };
+    if (input.role.modelConfig.fast) params.serviceTier = "priority";
     const model = input.role.modelConfig.model;
     if (model && model !== ACP_DEFAULT_MODEL) params.model = model;
     else if (session.startModel) params.model = session.startModel;

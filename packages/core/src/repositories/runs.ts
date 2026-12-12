@@ -144,6 +144,11 @@ export class RunRepository {
     return this.get(id) as AgentRun;
   }
 
+  setRoutedModel(id: string, model: string): void {
+    const run = this.require(id);
+    if (run.status === "queued" && run.model !== model) this.ctx.oplog.commit("agent_runs", id, "patch", { model });
+  }
+
   /** Add token usage (deltas) and the resulting cost to a run. */
   updateTokens(id: string, delta: TokenUsageDelta): AgentRun {
     for (const v of [delta.inputTokens, delta.outputTokens, delta.cachedTokens, delta.costUsd]) {
