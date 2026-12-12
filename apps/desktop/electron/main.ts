@@ -4,7 +4,7 @@
  * pod config, and the native self-updater.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
-import { BrowserWindow, Menu, app, ipcMain, session, shell, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, type IpcMainInvokeEvent } from "electron";
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager } from "./browser-manager";
@@ -20,6 +20,9 @@ import { Sidecar, findHelmdBinary } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
 import { registerTelemetryIpc } from "./telemetry";
 import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
+import {
+  DEFAULT_WINDOW, attachWindowStatePersistence, loadWindowState, resolveInitialWindowState, type WindowStatePersistence,
+} from "./window-state";
 
 // Crash & error reporting first, before anything else can throw (no-op without a DSN or when the user opted out).
 const telemetry = initMainSentry();
@@ -34,6 +37,7 @@ let dictationManager: DictationManager | undefined;
 let permissionsManager: PermissionsManager | undefined;
 let clipsManager: ClipsManager | undefined;
 let screenPointManager: ScreenPointManager | undefined;
+let windowState: WindowStatePersistence | undefined;
 /**
  * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
  * (Never `__dirname`: the bundler inlines it at build time.)
@@ -52,9 +56,18 @@ export function validExternalUrl(raw: unknown): string {
 
 function createWindow(): BrowserWindow {
   const mac = process.platform === "darwin";
+  // Reopen where the user left it (size, position, maximized / fullscreen), adapted to the monitors connected now.
+  const userData = app.getPath("userData");
+  const saved = loadWindowState(userData);
+  const resolved = resolveInitialWindowState(saved, screen.getAllDisplays(), screen.getPrimaryDisplay(), DEFAULT_WINDOW);
+  diag.info("app", "main window placement", {
+    restored: !!saved, displayId: resolved.displayId, bounds: resolved.bounds,
+    maximized: resolved.isMaximized, fullScreen: resolved.isFullScreen,
+  });
   const win = new BrowserWindow({
     title: "Helm",
-    width: 1440, height: 900, minWidth: 960, minHeight: 620,
+    ...resolved.bounds,
+    minWidth: DEFAULT_WINDOW.minWidth, minHeight: DEFAULT_WINDOW.minHeight,
     backgroundColor: "#090a0d",
     show: false,
     autoHideMenuBar: true,
@@ -68,7 +81,17 @@ function createWindow(): BrowserWindow {
       spellcheck: true,
     },
   });
-  win.once("ready-to-show", () => win.show());
+  win.once("ready-to-show", () => {
+    // Maximize before the first paint (it also shows the window on Windows/Linux); macOS only enters fullscreen once visible.
+    if (resolved.isMaximized) win.maximize();
+    win.show();
+    if (resolved.isFullScreen) win.setFullScreen(true);
+  });
+  windowState = attachWindowStatePersistence(win, userData, screen, {
+    initial: { ...(saved ?? { isMaximized: false, isFullScreen: false }), bounds: resolved.bounds },
+    extraWindows: () => browserManager?.popoutWindows() ?? [],
+    log: (message, fields) => diag.info("app", message, fields),
+  });
   win.on("focus", () => diag.info("focus", "main window focused"));
   win.on("blur", () => diag.info("focus", "main window blurred"));
   win.on("unresponsive", () => diag.warn("app", "main window unresponsive"));
@@ -395,6 +418,9 @@ let shutdownPromise: Promise<void> | undefined;
 /** Stop the app-managed helmd (never an external one) and close every tab. */
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
+    // Save size / position first: the updater path ends in `app.exit()`, which skips window `close` events.
+    windowState?.dispose();
+    windowState = undefined;
     screenPointManager?.dispose();
     screenPointManager = undefined;
     clipsManager?.dispose();
@@ -439,6 +465,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("before-quit", (event) => {
+    windowState?.flush();
     if (quitting) return;
     event.preventDefault();
     quitting = true;

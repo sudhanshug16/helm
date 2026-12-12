@@ -516,6 +516,11 @@ export class BrowserManager {
     return { poppedOut: [...this.popouts.keys()] };
   }
 
+  /** Live popped-out Web App windows (kept on-screen across monitor changes by the window-state tracker). */
+  popoutWindows(): BrowserWindow[] {
+    return [...this.popouts.values()].map((item) => item.window).filter((popWin) => !popWin.isDestroyed());
+  }
+
   private reloadApp(appId: string): void {
     const tab = [...this.tabs.values()].find((item) => item.info.appId === appId);
     if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
