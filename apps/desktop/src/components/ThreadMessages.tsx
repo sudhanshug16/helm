@@ -7,7 +7,7 @@ import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/brow
 import { dateTime, latestRun, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
-import { markThreadRead, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { cx, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
@@ -66,9 +66,12 @@ const toolStatusTone: Record<ToolCall["status"], Tone> = { pending: "quiet", run
 const toolStatusLabel: Record<ToolCall["status"], string> = { pending: "pending", running: "running", succeeded: "done", blocked: "needs decision", failed: "failed" };
 
 function ToolStatusMark({ status }: { status: ToolCall["status"] }) {
-  return status === "running"
-    ? <Spinner size={11} className="shrink-0 text-info" />
-    : <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", toolDotClass[status])} />;
+  // Fixed-size slot so a spinner swapping to a dot never shifts the tool name.
+  return <span className="grid size-[11px] shrink-0 place-items-center">
+    {status === "running"
+      ? <Spinner size={11} className="shrink-0 text-info" />
+      : <span aria-hidden className={cx("size-1.5 rounded-full", toolDotClass[status])} />}
+  </span>;
 }
 
 function InspectorBlock({ label, children, tone }: { label: string; children: ReactNode; tone?: "bad" }) {
@@ -78,16 +81,48 @@ function InspectorBlock({ label, children, tone }: { label: string; children: Re
   </div>;
 }
 
-function ToolCallRow({ call, defaultOpen = false }: { call: ToolCall; defaultOpen?: boolean }) {
+/** Compact elapsed time: `850ms`, `4s`, `1m 12s`, `2h 5m`. */
+export function formatToolDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+/** Re-render once a second while `active`, so a running call's elapsed time ticks. */
+function useTicker(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+function ToolElapsed({ call }: { call: ToolCall }) {
+  const running = call.status === "running";
+  const now = useTicker(running);
+  const start = call.startedAt ? Date.parse(call.startedAt) : NaN;
+  const end = call.finishedAt ? Date.parse(call.finishedAt) : running ? Math.max(now, start) : NaN;
+  const label = formatToolDuration(end - start);
+  return label ? <span data-tool-elapsed className="shrink-0 text-2xs text-fg-3 tnum">{label}</span> : null;
+}
+
+export function ToolCallRow({ call, defaultOpen = false, live = false }: { call: ToolCall; defaultOpen?: boolean; live?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const preview = toolArgsPreview(call.input);
-  return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status}>
+  return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status} {...(live && { "data-live-tool-call": call.id })}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       title={call.error ?? `${call.tool} · ${call.status}`}
       className="group/tool flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-hover">
       <ToolStatusMark status={call.status} />
       <span className="shrink-0 font-mono text-[11.5px] text-fg-2 group-hover/tool:text-fg">{call.tool}</span>
       <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{preview}</span>
+      {live && <ToolElapsed call={call} />}
       {call.status !== "succeeded" && <Pill tone={toolStatusTone[call.status]} className="h-[18px] px-1.5">{toolStatusLabel[call.status]}</Pill>}
       <ChevronRight size={11} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-90")} />
     </button>
@@ -357,13 +392,64 @@ export function ThinkingIndicator() {
   </span>;
 }
 
-const StreamingRow = memo(function StreamingRow({ id, slug, name, continued = false }: { id: string; slug?: string; name?: string; continued?: boolean }) {
-  const text = useHelmStore((state) => state.streaming[id]?.text ?? "");
+/**
+ * Tool activity of a reply that is still streaming: every call visible as it happens on a quiet rail
+ * (no disclosure to open). Clicking a row opens its Input / Output / Error inspector mid-run.
+ */
+export function LiveToolFeed({ calls }: { calls: readonly ToolCall[] }) {
+  if (!calls.length) return null;
+  return <div data-live-tool-feed={calls.length} className="my-1.5 ml-1 flex min-w-0 max-w-full flex-col gap-px border-l border-line pl-2.5 animate-fade-in first:mt-0 last:mb-0">
+    {calls.map((call) => <ToolCallRow key={call.id} call={call} live />)}
+  </div>;
+}
+
+export type StreamBlock =
+  | { kind: "text"; key: string; text: string }
+  | { kind: "tools"; key: string; calls: ToolCall[] };
+
+/** A tool call the run is still working on (or parked on an open decision), as opposed to a settled one. */
+export function toolCallUnsettled(call: ToolCall): boolean {
+  return call.status === "running" || call.status === "pending" || (call.status === "blocked" && !call.error && !call.finishedAt);
+}
+
+/** Streaming segments → render blocks: text runs, and consecutive tool calls merged into one live feed. */
+export function streamBlocks(stream: Pick<StreamingMessage, "text"> & Partial<Pick<StreamingMessage, "segments" | "toolCalls">>): StreamBlock[] {
+  const segments = stream.segments ?? (stream.text ? [{ kind: "text" as const, text: stream.text }] : []);
+  const calls = stream.toolCalls ?? {};
+  const out: StreamBlock[] = [];
+  segments.forEach((segment, index) => {
+    const prev = out.at(-1);
+    if (segment.kind === "text") {
+      if (!segment.text) return;
+      if (prev?.kind === "text") prev.text += segment.text;
+      else out.push({ kind: "text", key: `text:${index}`, text: segment.text });
+      return;
+    }
+    const call = calls[segment.toolCallId];
+    if (!call) return;
+    if (prev?.kind === "tools") prev.calls.push(call);
+    else out.push({ kind: "tools", key: `tools:${segment.toolCallId}`, calls: [call] });
+  });
+  return out;
+}
+
+const StreamingRow = memo(function StreamingRow({ id, slug, name, continued = false, last = true }: {
+  id: string; slug?: string; name?: string; continued?: boolean;
+  /** The newest live row: only it shows a trailing "Thinking…" once its tools have settled. */
+  last?: boolean;
+}) {
+  const stream = useHelmStore((state) => state.streaming[id]);
+  const blocks = useMemo(() => stream ? streamBlocks(stream) : [], [stream]);
+  const busy = blocks.some((block) => block.kind === "tools" && block.calls.some(toolCallUnsettled));
+  const tail = blocks.at(-1);
   return <article aria-live="polite" aria-busy="true" data-streaming className="flex min-w-0 flex-col">
     {!continued && <AuthorLine slug={slug} name={name ?? "Agent"} live />}
-    {text
-      ? <div className="streaming-caret min-w-0"><Markdown content={text} className="markdown-chat" /></div>
-      : <ThinkingIndicator />}
+    {!blocks.length && <ThinkingIndicator />}
+    {blocks.map((block) => block.kind === "text"
+      ? <div key={block.key} className={cx("min-w-0", block === tail && !busy && "streaming-caret")}>
+        <Markdown content={block.text} className="markdown-chat" /></div>
+      : <LiveToolFeed key={block.key} calls={block.calls} />)}
+    {last && tail?.kind === "tools" && !busy && <div className="mt-1.5 flex"><ThinkingIndicator /></div>}
   </article>;
 });
 
@@ -428,11 +514,24 @@ export function selectThreadView(threadId?: ThreadId) {
   };
 }
 
-/** Bytes streamed so far on a thread (a cheap, comparable signal for auto-scroll). */
+const toolStatusWeight: Record<ToolCall["status"], number> = { pending: 1, running: 2, blocked: 3, succeeded: 4, failed: 5 };
+
+/**
+ * A cheap, comparable signal for auto-scroll that changes whenever a thread's live replies grow:
+ * bytes of text streamed, plus each live tool call's arrival, status changes and output / error size.
+ */
 export function selectStreamSignal(threadId?: ThreadId) {
   return (state: HelmState) => {
     let size = 0;
-    for (const item of Object.values(state.streaming)) if (item.threadId === threadId) size += item.text.length + 1;
+    for (const item of Object.values(state.streaming)) {
+      if (item.threadId !== threadId) continue;
+      size += item.text.length + 1;
+      for (const call of Object.values(item.toolCalls ?? {})) {
+        size += 7 * toolStatusWeight[call.status] + 1;
+        if (call.output !== undefined) size += typeof call.output === "string" ? call.output.length : 1;
+        if (call.error) size += call.error.length;
+      }
+    }
     return size;
   };
 }
@@ -521,7 +620,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
         Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>
       : <p className="text-sm text-fg-3">{threadId ? "No messages yet. Reply below to brief the agent." : "No thread yet. Your first reply creates one and dispatches the owner role."}</p>)}
     {rows}
-    {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} />)}
+    {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;
 

@@ -20,6 +20,7 @@ import type { LlmBlock, LlmMessage, LlmRouter, LlmToolDef } from "../llm/router"
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { postAgentMessage } from "./messages";
+import { publishToolCall } from "./tool-call-stream";
 import { macroPromptSection } from "./macro-tools";
 import { roleHasMcpTools, type McpServerAccessInfo } from "./mcp-access";
 import { toolJsonSchema, type ToolContext, type ToolRegistry } from "./tool-registry";
@@ -43,6 +44,8 @@ interface RunState {
   tools: LlmToolDef[];
   messages: LlmMessage[];
   toolCalls: ToolCall[];
+  /** Message id of the current LLM iteration: its `message.delta` and live `message.tool_call` frames share it. */
+  messageId?: MessageId;
   turns: number;
   hop: number;
   abort: AbortController;
@@ -402,6 +405,7 @@ export class AgentRuntime {
       if (state.abort.signal.aborted) return;
       state.turns++;
       const messageId = newId("message") as MessageId;
+      state.messageId = messageId;
       const res = await llm.complete({
         config: state.role.modelConfig,
         system: state.system,
@@ -478,6 +482,7 @@ export class AgentRuntime {
       const startedAt = new Date().toISOString();
       let result: ToolResult;
       const record: ToolCall = { id: call.id, tool: call.name, input: call.input, status: "running", startedAt };
+      const live = () => this.publishToolCall(state, record);
       if (i === start && override) {
         result = override;
         record.status = "blocked";
@@ -487,6 +492,7 @@ export class AgentRuntime {
         record.status = "failed";
         record.error = "invalid JSON input";
       } else {
+        live();
         const inv = await this.deps.tools.invoke(call.name, call.input, this.ctxFor(state));
         if (state.abort.signal.aborted) return "parked";
         if (inv.status === "needs_approval") {
@@ -494,6 +500,7 @@ export class AgentRuntime {
           record.status = "blocked";
           record.decisionId = inv.decision.id;
           state.toolCalls.push(record);
+          live();
           core.updateRunStatus(state.run.id, "waiting_decision", { summary: `Waiting for decision ${inv.decision.id}: ${inv.decision.summary}`.slice(0, 300) });
           return "parked";
         }
@@ -510,10 +517,20 @@ export class AgentRuntime {
       }
       record.finishedAt = new Date().toISOString();
       state.toolCalls.push(record);
+      live();
       results.push(result);
     }
     state.messages.push({ role: "user", content: results });
     return "continued";
+  }
+
+  /**
+   * Stream a tool call live under the current iteration's message id. The persisted copy lands on the
+   * run's final message; clients drop the live row once a `message.created` carries the same call id.
+   */
+  private publishToolCall(state: RunState, call: ToolCall): void {
+    if (!state.messageId || state.abort.signal.aborted) return;
+    publishToolCall(this.deps.hub, { threadId: state.thread.id, runId: state.run.id, messageId: state.messageId }, call);
   }
 
   /** Continue a parked run after its decision is resolved. */

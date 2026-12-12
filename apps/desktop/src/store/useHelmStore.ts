@@ -4,7 +4,7 @@ import {
   type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
-  type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput,
+  type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
@@ -160,6 +160,71 @@ export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
 
 export type HelmState = HelmStore;
 
+/** One chronological piece of a streaming reply: a run of text, or a live tool call (by id). */
+export type StreamSegment =
+  | { kind: "text"; text: string }
+  | { kind: "tool"; toolCallId: string };
+
+/** A reply still streaming from the pod, keyed by its message id; finalized by `message.created`. */
+export interface StreamingMessage {
+  threadId: ThreadId;
+  runId: AgentRun["id"];
+  /** All text so far, concatenated. */
+  text: string;
+  /** Text and tool calls in the order they happened. */
+  segments: StreamSegment[];
+  /** Latest live state of every tool call in `segments`. */
+  toolCalls: Record<string, ToolCall>;
+}
+
+const emptyStream = (threadId: ThreadId, runId: AgentRun["id"]): StreamingMessage => ({ threadId, runId, text: "", segments: [], toolCalls: {} });
+
+/** Append a text delta: extends the last text segment, or opens a new one after a tool call. */
+export function appendStreamText(stream: StreamingMessage, delta: string): StreamingMessage {
+  const segments = stream.segments ?? (stream.text ? [{ kind: "text" as const, text: stream.text }] : []);
+  const last = segments.at(-1);
+  const next = last?.kind === "text"
+    ? [...segments.slice(0, -1), { kind: "text" as const, text: last.text + delta }]
+    : [...segments, { kind: "text" as const, text: delta }];
+  return { ...stream, text: stream.text + delta, segments: next, toolCalls: stream.toolCalls ?? {} };
+}
+
+/** Upsert a live tool call: updates keep their original place; a new call is appended in order. */
+export function upsertStreamTool(stream: StreamingMessage, call: ToolCall): StreamingMessage {
+  const segments = stream.segments ?? (stream.text ? [{ kind: "text" as const, text: stream.text }] : []);
+  const known = segments.some((segment) => segment.kind === "tool" && segment.toolCallId === call.id);
+  return {
+    ...stream,
+    segments: known ? segments : [...segments, { kind: "tool", toolCallId: call.id }],
+    toolCalls: { ...stream.toolCalls, [call.id]: call },
+  };
+}
+
+/** Drop live tool calls a persisted message now carries; drops an entry left with nothing to show. */
+function withoutPersistedTools(streaming: Record<string, StreamingMessage>, message: ThreadMessage): Record<string, StreamingMessage> {
+  if (!message.toolCalls?.length) return streaming;
+  const persisted = new Set(message.toolCalls.map((call) => call.id));
+  let changed = false;
+  const out: Record<string, StreamingMessage> = {};
+  for (const [id, item] of Object.entries(streaming)) {
+    const tools = item.toolCalls ?? {};
+    if (item.threadId !== message.threadId || !Object.keys(tools).some((key) => persisted.has(key))) {
+      out[id] = item;
+      continue;
+    }
+    changed = true;
+    const segments = (item.segments ?? []).filter((segment) => segment.kind === "text" || !persisted.has(segment.toolCallId));
+    if (!segments.length && !item.text) continue;
+    out[id] = { ...item, segments, toolCalls: Object.fromEntries(Object.entries(tools).filter(([key]) => !persisted.has(key))) };
+  }
+  return changed ? out : streaming;
+}
+
+/** Whether a persisted message in the thread already carries this tool call (a late live frame must not resurrect it). */
+function toolPersisted(messages: readonly ThreadMessage[] | undefined, call: ToolCall): boolean {
+  return !!messages?.some((message) => message.toolCalls?.some((item) => item.id === call.id));
+}
+
 interface HelmStore extends Snapshot {
   origin: string;
   /** auto: connect to the fastest reachable pod and fail over · pinned: stay on the chosen pod. */
@@ -228,7 +293,7 @@ interface HelmStore extends Snapshot {
    * `undefined` means the full history is loaded; a missing key means not loaded yet.
    */
   messageCursors: Record<string, string | undefined>;
-  streaming: Record<string, { threadId: ThreadId; runId: AgentRun["id"]; text: string }>;
+  streaming: Record<string, StreamingMessage>;
   history: Record<HistoryStatus, Task[] | undefined>;
   counts: Partial<Record<HistoryStatus, number>>;
   call: HelmTransport["call"];
@@ -528,12 +593,21 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };
       delete streaming[id];
-      return { streaming, messages: { ...state.messages, [threadId]: upsert(state.messages[threadId] ?? [], event.message) } };
+      return { streaming: withoutPersistedTools(streaming, event.message), messages: { ...state.messages, [threadId]: upsert(state.messages[threadId] ?? [], event.message) } };
     }
     case "message.delta": {
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
-      const text = state.streaming[event.messageId]?.text ?? "";
-      return { streaming: { ...state.streaming, [event.messageId]: { threadId: event.threadId, runId: event.runId, text: text + event.delta } } };
+      const current = state.streaming[event.messageId] ?? emptyStream(event.threadId, event.runId);
+      return { streaming: { ...state.streaming, [event.messageId]: appendStreamText(current, event.delta) } };
+    }
+    case "message.tool_call": {
+      // A direct-API run posts an iteration's text before its tools run, so tool frames may follow that
+      // message's `message.created`: they still stream (as their own live row) until a message carries them.
+      if (toolPersisted(state.messages[event.threadId], event.toolCall)) return {};
+      const run = state.runs.find((item) => item.id === event.runId);
+      if (run && isTerminalRunStatus(run.status)) return {};
+      const current = state.streaming[event.messageId] ?? emptyStream(event.threadId, event.runId);
+      return { streaming: { ...state.streaming, [event.messageId]: upsertStreamTool(current, event.toolCall) } };
     }
     case "project.created":
     case "project.updated":
@@ -553,8 +627,15 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "agent.default_changed":
       return { defaultRoleId: event.defaultRoleId ?? undefined };
     case "run.started":
-    case "run.updated":
-      return { runs: upsert(state.runs, event.run) };
+    case "run.updated": {
+      const { run } = event;
+      // A run that ended without finalizing its reply (cancelled mid-tool-call) must not leave a live row behind.
+      const orphaned = isTerminalRunStatus(run.status) && Object.values(state.streaming).some((item) => item.runId === run.id);
+      return {
+        runs: upsert(state.runs, run),
+        ...(orphaned && { streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)) }),
+      };
+    }
     case "run.finished": {
       const { run } = event;
       // Toast once per failure (a replayed frame for an already-failed run stays quiet).

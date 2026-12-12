@@ -80,6 +80,9 @@ const roleTemplate = (slug: string): AgentRoleTemplate => ({
   isDefaultPack: false,
 });
 
+const toolEvents = (runId: string) =>
+  events.filter((e): e is Extract<HelmStreamEvent, { type: "message.tool_call" }> => e.type === "message.tool_call" && e.runId === runId);
+
 function newThread(): Thread {
   return core.createThread({ roleId: role.id, title: "codex" });
 }
@@ -255,6 +258,29 @@ describe("CodexAppServerRunner", () => {
     const res = await done;
     expect(res.text).toBe('approval: "decline"');
     expect(res.toolCalls[0]).toMatchObject({ status: "blocked", decisionId: decision.id });
+  });
+
+  test("tool items stream live as message.tool_call under the turn's message id (running → succeeded)", async () => {
+    mode = "open";
+    const { runId, done } = startTurn(newThread(), "hello codex");
+    const res = await done;
+    const live = toolEvents(runId);
+    expect(live.map((e) => e.toolCall.status)).toEqual(["running", "succeeded"]);
+    expect(new Set(live.map((e) => e.messageId))).toEqual(new Set([res.messageId]));
+    expect(live[0]!.toolCall).toMatchObject({ tool: "acp.execute", input: { title: "ls -la" } });
+    expect(live.at(-1)!.toolCall).toEqual(res.toolCalls[0]!);
+  });
+
+  test("manual mode: the call streams as blocked while its decision is open, then resumes running and completes", async () => {
+    mode = "manual";
+    const { runId, done } = startTurn(newThread(), "APPROVE_CMD please");
+    const decision = await until(() => core.listDecisions({ status: ["pending"] }).items.find((d) => d.runId === runId));
+    const blocked = await until(() => toolEvents(runId).find((e) => e.toolCall.status === "blocked"));
+    expect(blocked.toolCall).toMatchObject({ tool: "acp.execute", decisionId: decision.id });
+    core.resolveDecision(decision.id, { kind: "approve_once" });
+    const res = await done;
+    expect(toolEvents(runId).map((e) => e.toolCall.status)).toEqual(["running", "blocked", "running", "succeeded"]);
+    expect(toolEvents(runId).every((e) => e.messageId === res.messageId)).toBe(true);
   });
 
   test("file change approvals reuse the item's paths for policy (allowed without a decision)", async () => {

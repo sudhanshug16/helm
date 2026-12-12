@@ -57,7 +57,7 @@ import { PodDiagnosticsBundle } from "./diag-log";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
 import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
 import { SecretRequestCreatedEvent, SecretRequestResolvedEvent, UpdateClientCommandEvent, UpdateStatusEvent } from "./stream";
-import { Attachment, Timestamp } from "./common";
+import { Attachment, Timestamp, ToolCall } from "./common";
 import {
   AgentId,
   AllowanceId,
@@ -1115,6 +1115,18 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     runId: RunId,
     messageId: MessageId,
     delta: z.string(),
+  }),
+  /**
+   * Live tool call state while a run streams (created, input updated, blocked on a decision,
+   * finished). Upserted by `toolCall.id` under the same `messageId` as `message.delta`;
+   * finalized by `message.created` (or the run reaching a terminal status).
+   */
+  z.object({
+    type: z.literal("message.tool_call"),
+    threadId: ThreadId,
+    runId: RunId,
+    messageId: MessageId,
+    toolCall: ToolCall,
   }),
   z.object({ type: z.literal("agent.deleted"), agentId: AgentId }),
   z.object({ type: z.literal("agent.default_changed"), defaultRoleId: AgentId.nullable() }),

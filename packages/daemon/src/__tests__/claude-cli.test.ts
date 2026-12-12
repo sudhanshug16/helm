@@ -292,6 +292,24 @@ describe("ClaudeCliRunner", () => {
     expect(h.runner.ownsDecision("dec_1")).toBe(false);
   });
 
+  test("tool_use / tool_result stream live as message.tool_call under the turn's message id", async () => {
+    const h = harness();
+    h.say("Is the repo clean?");
+    const input = h.turn();
+    const res = await h.runner.runTurn(input);
+    const live = h.events.filter((e): e is Extract<HelmStreamEvent, { type: "message.tool_call" }> => e.type === "message.tool_call");
+    expect(live.length).toBeGreaterThanOrEqual(2);
+    expect(live.every((e) => e.messageId === res.messageId && e.runId === input.run.id && e.toolCall.id === "toolu_1")).toBe(true);
+    expect(live[0]!.toolCall).toMatchObject({ tool: "acp.execute", status: "running" });
+    // The block start carries no input; the full assistant message fills it in, updating the same call.
+    expect(live.some((e) => e.toolCall.status === "running" && (e.toolCall.input as any).input?.command === "git status")).toBe(true);
+    expect(live.at(-1)!.toolCall).toMatchObject({ status: "succeeded", output: "On branch main", finishedAt: expect.any(String) });
+    // Text before the tool streams before it; text after streams after it.
+    const order = h.events.flatMap((e) => (e.type === "message.delta" && e.delta.trim() ? [e.delta.trim()] : e.type === "message.tool_call" ? ["tool"] : []));
+    expect(order.indexOf("Let me check.")).toBeLessThan(order.indexOf("tool"));
+    expect(order.lastIndexOf("tool")).toBeLessThan(order.indexOf("All clean."));
+  });
+
   test("follow-up turn resumes the Claude session and sends only new messages", async () => {
     const h = harness();
     h.say("First question");

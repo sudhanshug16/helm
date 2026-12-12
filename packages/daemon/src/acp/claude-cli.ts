@@ -39,6 +39,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
@@ -699,6 +700,7 @@ export class ClaudeCliRunner {
           status: prev?.status ?? "running",
           startedAt: prev?.startedAt ?? new Date().toISOString(),
         });
+        this.publishToolCall(turn, ev.id);
         // content_block_start arrives first (no input yet); the full assistant message repeats it with input.
         if (!prev || (ev.input !== undefined && prevInput === undefined)) {
           this.telemetry(turn, `⚙ ${toolTitle(ev.name, ev.input)}`, true);
@@ -718,11 +720,17 @@ export class ClaudeCliRunner {
           finishedAt: now,
           ...(ev.isError ? { error: typeof ev.output === "string" ? ev.output.slice(0, 1000) : "tool failed" } : { output: ev.output }),
         });
+        this.publishToolCall(turn, ev.toolUseId);
         return;
       }
       default:
         return;
     }
+  }
+
+  /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
+  private publishToolCall(turn: Turn, id: string): void {
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
   }
 
   private emitText(turn: Turn, text: string): void {

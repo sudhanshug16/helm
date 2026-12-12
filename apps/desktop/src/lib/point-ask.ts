@@ -124,7 +124,10 @@ export function buildPointChatSnapshot(input: {
 
   const runs = threadId ? state.runs.filter((run) => run.threadId === threadId) : [];
   const latest = [...runs].sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? "")).at(-1);
-  const runningTool = [...thread].reverse().flatMap((message) => message.toolCalls).find((call) => call.status === "running");
+  // Live tool calls of the streaming reply first (newest wins), then any persisted running call.
+  const liveTools = streams.flatMap(([, item]) => Object.values(item.toolCalls ?? {}));
+  const runningTool = [...liveTools].reverse().find((call) => call.status === "running")
+    ?? [...thread].reverse().flatMap((message) => message.toolCalls).find((call) => call.status === "running");
   const blockedTool = [...thread].reverse().flatMap((message) => message.toolCalls).find((call) => call.status === "blocked");
   const lastIsOwner = messages.at(-1)?.role === "owner";
   if (latest?.status === "waiting_decision" || (blockedTool && latest && !ACTIVE_RUN.has(latest.status) && latest.status !== "completed")) {
@@ -132,7 +135,7 @@ export function buildPointChatSnapshot(input: {
   }
   if (latest?.status === "failed") return { ...base, phase: "error", error: latest.error ?? "The agent run failed.", messages };
   if (latest && ACTIVE_RUN.has(latest.status)) {
-    const status = runningTool ? pointToolStatus(runningTool.tool) : streams.length ? undefined : "Thinking…";
+    const status = runningTool ? pointToolStatus(runningTool.tool) : streams.some(([, item]) => item.text.trim()) ? undefined : "Thinking…";
     return { ...base, phase: "working", ...(status && { status }), messages };
   }
   // Woken but the run hasn't been reported yet.

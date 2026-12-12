@@ -66,6 +66,12 @@ const lastAgentMessage = (threadId: string) =>
     .filter((m) => m.authorType === "agent")
     .at(-1);
 
+const toolEvents = (runId: string) =>
+  stream.frames
+    .filter((f): f is Extract<typeof f, { kind: "event" }> => f.kind === "event" && f.event.type === "message.tool_call")
+    .map((f) => f.event as Extract<HelmStreamEvent, { type: "message.tool_call" }>)
+    .filter((e) => e.runId === runId);
+
 async function send(threadId: string, content: string) {
   const r = await t.rpc("threads.send", { threadId, content });
   return r.runId as string;
@@ -278,6 +284,39 @@ describe("ACP agent runs inside Helm", () => {
       .filter((f) => f.kind === "event" && f.event.type === "run.updated" && f.event.run.id === runId)
       .map((f) => (f as any).event.run.summary);
     expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 0/1: Greet", "⚙ Read README.md"]));
+  });
+
+  test("tool calls stream live as message.tool_call under the reply's message id (start → complete)", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "live tools" });
+    const runId = await send(thread.id, "say hello");
+    expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+    const created = await stream.waitEvent("message.created", (e) => e.message.runId === runId);
+    const live = toolEvents(runId);
+    expect(live.map((e) => e.toolCall.status)).toEqual(["running", "succeeded"]);
+    expect(new Set(live.map((e) => e.messageId))).toEqual(new Set([created.message.id]));
+    expect(live[0]).toMatchObject({ threadId: thread.id, toolCall: { tool: "acp.read", input: { title: "Read README.md" } } });
+    expect(live[1]!.toolCall).toMatchObject({ id: live[0]!.toolCall.id, output: { bytes: 42 }, finishedAt: expect.any(String) });
+    // Live frames are ephemeral: never kept in the replay ring.
+    expect(t.daemon.hub.replay(0).some((f) => f.event.type === "message.tool_call")).toBe(false);
+  });
+
+  test("a tool call parked on an owner decision streams as blocked, then resumes and completes live", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "live perm" });
+    const runId = await send(thread.id, "PERMISSION:execute");
+    await t.daemon.runtime.waitForRun(runId, ["waiting_decision"]);
+    const decision = (await t.rpc("decisions.list", { status: ["pending"] })).items.find((d: any) => d.runId === runId);
+    const blocked = await stream.waitEvent("message.tool_call", (e) => e.runId === runId && e.toolCall.status === "blocked");
+    expect(blocked.toolCall).toMatchObject({ tool: "acp.execute", decisionId: decision.id });
+    expect(blocked.toolCall.error).toBeUndefined();
+    await t.rpc("decisions.resolve", { id: decision.id, resolution: { kind: "approve_once" } });
+    expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+    const created = await stream.waitEvent("message.created", (e) => e.message.runId === runId);
+    const statuses = toolEvents(runId).map((e) => e.toolCall.status);
+    expect(statuses[0]).toBe("pending");
+    expect(statuses).toContain("blocked");
+    expect(statuses.at(-1)).toBe("succeeded");
+    expect(statuses.indexOf("blocked")).toBeLessThan(statuses.lastIndexOf("pending"));
+    expect(new Set(toolEvents(runId).map((e) => e.messageId))).toEqual(new Set([created.message.id]));
   });
 
   test("commentary separated by a tool_call starts a new paragraph in deltas and the final message", async () => {

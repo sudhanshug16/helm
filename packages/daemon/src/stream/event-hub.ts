@@ -1,5 +1,8 @@
 import { streamTopicOf, type HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
 
+/** Live-only frames: sequenced and fanned out, never kept for replay. */
+const EPHEMERAL: ReadonlySet<HelmStreamEvent["type"]> = new Set(["message.delta", "message.tool_call", "system.update.client_command"]);
+
 export type EventFrame = Extract<HelmServerFrame, { kind: "event" }>;
 
 /**
@@ -7,7 +10,8 @@ export type EventFrame = Extract<HelmServerFrame, { kind: "event" }>;
  * a bounded replay ring, so reconnecting clients resume from `sinceSeq`.
  *
  * - Durable events get the next sequence number and are retained for replay.
- * - `message.delta` gets a sequence number but is not retained (finalized by `message.created`).
+ * - `message.delta` / `message.tool_call` get a sequence number but are not retained (finalized by
+ *   `message.created`; a busy run's tool updates would otherwise flush durable frames from the ring).
  * - `heartbeat` reuses the current sequence (never advances the cursor, never retained).
  */
 export class EventHub {
@@ -32,7 +36,7 @@ export class EventHub {
       at: this.clock().toISOString(),
       event,
     };
-    if (!heartbeat && event.type !== "message.delta" && event.type !== "system.update.client_command") {
+    if (!heartbeat && !EPHEMERAL.has(event.type)) {
       this.ring.push(frame);
       if (this.ring.length > this.capacity) this.ring.splice(0, this.ring.length - this.capacity);
     }

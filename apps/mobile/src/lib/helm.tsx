@@ -47,7 +47,7 @@ export function useHelm(topics = '') {
     if (!topics) return;
     const names = new Set(topics.split(" "));
     return pod.onEvent((event) => {
-      if (event.type !== "message.delta" && names.has(event.type.split(".")[0]!)) {
+      if (event.type !== "message.delta" && event.type !== "message.tool_call" && names.has(event.type.split(".")[0]!)) {
         setRefresh((count) => count + 1);
       }
     });

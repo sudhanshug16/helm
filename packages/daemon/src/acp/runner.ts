@@ -15,6 +15,7 @@ import {
 } from "@helm/protocol";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
+import { publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { DecisionModelGate } from "../policy/decision-model";
 import type { EventHub } from "../stream/event-hub";
@@ -730,6 +731,7 @@ export class AcpRunner {
           ...(u.rawOutput !== undefined ? { output: preview(u.rawOutput) } : {}),
           ...(done ? { finishedAt: new Date().toISOString() } : {}),
         });
+        this.publishToolCall(turn, id);
         if (u.sessionUpdate === "tool_call") this.telemetry(turn, `⚙ ${meta.title}`, true);
         return;
       }
@@ -750,6 +752,11 @@ export class AcpRunner {
       default:
         return;
     }
+  }
+
+  /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
+  private publishToolCall(turn: Turn, id: string): void {
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
   }
 
   /** Live run telemetry via the run summary (`run.updated`), throttled. */
@@ -805,6 +812,7 @@ export class AcpRunner {
     }
     const target = targetOf(tc.locations ?? known?.locations, rawInput, title);
     const input = rawInput && typeof rawInput === "object" ? rawInput as Record<string, unknown> : undefined;
+    const before = tc.toolCallId ? turn.toolCalls.get(tc.toolCallId)?.status : undefined;
     const gate = await this.gate(turn, {
       tool: `acp.${kind}`,
       target,
@@ -819,19 +827,36 @@ export class AcpRunner {
       },
       riskClass: riskFor(kind, target, rawInput),
       what: title,
+      // Parked on the owner: show the call as blocked live while the decision is open.
+      onDecision: (decisionId) => {
+        if (!tc.toolCallId) return;
+        const prev = turn.toolCalls.get(tc.toolCallId);
+        turn.toolCalls.set(tc.toolCallId, {
+          ...prev,
+          id: tc.toolCallId,
+          tool: `acp.${kind}`,
+          input: prev?.input ?? { title, ...(rawInput !== undefined ? { input: preview(rawInput) } : {}) },
+          status: "blocked",
+          startedAt: prev?.startedAt ?? new Date().toISOString(),
+          decisionId,
+        });
+        this.publishToolCall(turn, tc.toolCallId);
+      },
     });
     if (tc.toolCallId) {
       const prev = turn.toolCalls.get(tc.toolCallId);
+      const resumed = before && before !== "blocked" ? before : "pending";
       turn.toolCalls.set(tc.toolCallId, {
         ...prev,
         id: tc.toolCallId,
         tool: `acp.${kind}`,
         input: prev?.input ?? { title, ...(rawInput !== undefined ? { input: preview(rawInput) } : {}) },
-        status: gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : (prev?.status ?? "pending"),
+        status: gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : prev?.status === "blocked" ? resumed : (prev?.status ?? "pending"),
         startedAt: prev?.startedAt ?? new Date().toISOString(),
         ...(gate.decisionId ? { decisionId: gate.decisionId } : {}),
         ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
       });
+      if (!turn.cancelled) this.publishToolCall(turn, tc.toolCallId);
     }
     let optionId: string | undefined;
     if (gate.verdict === "allow") optionId = pick("allow_once", "allow_always");
@@ -877,7 +902,7 @@ export class AcpRunner {
    * `needs_approval` a typed decision in the Decision Inbox with the run
    * parked in `waiting_decision` until the owner resolves it.
    */
-  private async gate(turn: Turn, a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string }): Promise<GateOutcome> {
+  private async gate(turn: Turn, a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string; onDecision?: (decisionId: string) => void }): Promise<GateOutcome> {
     const { core } = this.opts;
     const input = {
       roleId: turn.role.id,
@@ -930,6 +955,7 @@ export class AcpRunner {
       ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
     });
     this.ownedDecisions.add(decision.id);
+    if (decision.status === "pending") a.onDecision?.(decision.id);
     const run = core.runs.get(turn.runId);
     if (run?.status === "running") {
       core.updateRunStatus(turn.runId, "waiting_decision", { summary: `Waiting for decision ${decision.id}: ${decision.summary}`.slice(0, 300) });

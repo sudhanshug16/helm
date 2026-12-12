@@ -40,6 +40,7 @@ import type { Subprocess } from "bun";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
@@ -505,6 +506,8 @@ export interface CodexGateRequest {
   what: string;
   /** True once the Helm run was cancelled (stop waiting). */
   cancelled: () => boolean;
+  /** Called when the gate parks the call on an owner decision (the live tool call shows as blocked). */
+  onDecision?: (decisionId: string) => void;
 }
 
 export type CodexGateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string; decisionId?: string };
@@ -1176,7 +1179,13 @@ export class CodexAppServerRunner {
       ...(d.error ? { error: d.error } : {}),
       ...(done ? { finishedAt: new Date().toISOString() } : {}),
     });
+    this.publishToolCall(turn, item.id);
     if (!completed) this.telemetry(turn, `⚙ ${d.title}`, true);
+  }
+
+  /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
+  private publishToolCall(turn: Turn, id: string): void {
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
   }
 
   /** Live run telemetry via the run summary (`run.updated`), throttled. */
@@ -1302,17 +1311,30 @@ export class CodexAppServerRunner {
       what: a.what,
       cancelled: () => turn.cancelled,
     };
-    const gate = this.opts.gatePermission ? await this.opts.gatePermission(req) : await this.gate(turn, req);
-    if (typeof itemId === "string" && itemId) {
-      const prev = turn.toolCalls.get(itemId);
-      const meta = turn.itemMeta.get(itemId);
-      turn.toolCalls.set(itemId, {
+    const id = typeof itemId === "string" && itemId ? itemId : undefined;
+    const before = id ? turn.toolCalls.get(id)?.status : undefined;
+    const record = (status: ToolCallStatus, extra: Partial<ToolCall> = {}) => {
+      if (!id) return;
+      const prev = turn.toolCalls.get(id);
+      const meta = turn.itemMeta.get(id);
+      turn.toolCalls.set(id, {
         ...prev,
-        id: itemId,
+        id,
         tool: prev?.tool ?? a.tool,
         input: prev?.input ?? { title: meta?.title ?? a.what, ...(a.rawInput !== undefined ? { input: preview(a.rawInput) } : {}) },
-        status: gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : (prev?.status ?? "pending"),
+        status,
         startedAt: prev?.startedAt ?? new Date().toISOString(),
+        ...extra,
+      });
+      if (!turn.cancelled) this.publishToolCall(turn, id);
+    };
+    // Parked on the owner: show the call as blocked live while the decision is open.
+    req.onDecision = (decisionId) => record("blocked", { decisionId });
+    const gate = this.opts.gatePermission ? await this.opts.gatePermission(req) : await this.gate(turn, req);
+    if (id) {
+      const prev = turn.toolCalls.get(id)?.status;
+      const resumed: ToolCallStatus = before && before !== "blocked" ? before : "pending";
+      record(gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : prev === "blocked" ? resumed : (prev ?? "pending"), {
         ...(gate.decisionId ? { decisionId: gate.decisionId } : {}),
         ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
       });
@@ -1377,6 +1399,7 @@ export class CodexAppServerRunner {
       ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
     });
     this.ownedDecisions.add(decision.id);
+    if (decision.status === "pending") a.onDecision?.(decision.id);
     const run = core.runs.get(turn.runId);
     if (run?.status === "running") {
       core.updateRunStatus(turn.runId, "waiting_decision", { summary: `Waiting for decision ${decision.id}: ${decision.summary}`.slice(0, 300) });
