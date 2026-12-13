@@ -702,8 +702,8 @@ export function AppShell() {
       </div>
       <div className="px-2.5 pt-1 pb-3">
         <button type="button" onClick={() => setPalette(true)}
-          className="flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-field px-2.5 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
-          <Search size={14} /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
+          className="flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
+          <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
         </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
@@ -714,14 +714,14 @@ export function AppShell() {
       </div>
       <UpdatePill />
       <SyncProgressPill />
-      <div className="flex flex-col gap-1 border-t border-line p-2.5">
+      <div className="flex flex-col gap-px border-t border-line p-2.5">
         <button type="button" onClick={() => getDesktopBridge()?.pointAsk ? void startPointAsk().catch(e => useHelmStore.getState().notify(errorText(e))) : navigate("agents")}
-          data-ask-agent-sidebar className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover">
-          <Sparkles size={15} strokeWidth={1.75} />Ask Helm
+          data-ask-agent-sidebar className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+          <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
         </button>
         <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}
-          className="flex h-[30px] items-center gap-2.5 rounded-md px-2 text-[13px] text-fg-2 hover:bg-hover hover:text-fg">
-          <MoonStar size={15} strokeWidth={1.75} className="text-fg-3" /><span className="flex-1 text-left">Quiet Time</span>
+          className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+          <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
           <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
         </button>
         <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} onClick={() => navigate("clips")} />

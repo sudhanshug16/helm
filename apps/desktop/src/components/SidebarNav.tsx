@@ -13,12 +13,12 @@ import { useBrowserTabMenu } from "./BrowserTabMenu";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
 
-const row = "group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] transition-colors duration-100";
+const row = "group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] font-medium transition-colors duration-100";
 
 function SectionHeader({ title, addLabel, onAdd }: { title: string; addLabel: string; onAdd: () => void }) {
   return <div className="group/header flex h-6 items-center px-2">
     <h2 className="section-title flex-1">{title}</h2>
-    <button type="button" className="icon-btn size-5 opacity-60 group-hover/header:opacity-100 focus-visible:opacity-100" title={addLabel} aria-label={addLabel} onClick={onAdd}><Plus size={12} /></button>
+    <button type="button" className="icon-btn -mr-0.5 size-5 opacity-60 group-hover/header:opacity-100 focus-visible:opacity-100" title={addLabel} aria-label={addLabel} onClick={onAdd}><Plus size={12} /></button>
   </div>;
 }
 
@@ -79,7 +79,7 @@ export function BrowserTabCount({ count }: { count: number }) {
   if (count <= 0) return null;
   const label = `${count} open browser ${count === 1 ? "tab" : "tabs"}`;
   return <span data-browser-tab-count aria-label={label} title={label}
-    className="tnum shrink-0 text-2xs text-fg-3 tabular-nums">{count}</span>;
+    className="tnum shrink-0 text-2xs text-fg-3 tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">{count}</span>;
 }
 
 /**
@@ -256,12 +256,12 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             <button type="button" aria-current={headerActive ? "page" : undefined}
               onClick={(event) => { event.currentTarget.blur(); openBrowser(); }}
               title={`${meta.label}${shortcut}${locked ? `\n${stepUpHint}` : ""}\nDrag to reorder`}
-              className={cx(row, "pr-7 font-medium", section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
-              <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
-              <span className="flex-1 text-left">{meta.label}</span>
+              className={cx(row, !modHeld && "group-hover:pr-7", section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+              <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={cx("shrink-0", section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+              <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
               {badge ?? <BrowserTabCount count={browserTabCount} />}
             </button>
-            <div className="absolute right-1 flex items-center gap-0.5">
+            <div className="absolute right-1.5 flex items-center gap-0.5">
               <button type="button" className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
                 title={`New browser tab  ${modKey}T`} aria-label="New browser tab" onClick={newBrowserTab}>
                 <Plus size={11} />
@@ -269,7 +269,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             </div>
           </div>
           {browserTabsOrdered.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
-            className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
+            className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
             {browserTabsOrdered.map((tab, tabIndex) => <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
               badgeIndex={itemBadges && locked ? tabIndex : undefined} audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
               onSelect={() => selectBrowserTab(tab.tabId)}
@@ -288,12 +288,11 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           className={cx("rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
           <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
             title={`${meta.label}${shortcut}\nDrag to reorder`}
-            // pr-7 keeps the trailing badges in one column with the app / Browser rows (whose right edge holds the hover +).
-            className={cx(row, "pr-7 font-medium", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-            <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
-            <span className="flex-1 text-left">{meta.label}</span>
-            {!badge && entry.sectionId === "inbox" && count > 0 && <span className="tnum rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
-            {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
+            className={cx(row, active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+            <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+            <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
+            {!badge && entry.sectionId === "inbox" && count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
+            {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
             {badge}
           </button>
         </div>;
@@ -334,7 +333,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
             title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options · Drag to reorder`}
-            className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            className={cx(row, !modHeld && "group-hover:pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {poppedOut && <ExternalLink size={11} className="shrink-0 text-fg-3 group-hover:opacity-0" aria-label="Open in separate window" />}
@@ -345,7 +344,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                 : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
                   aria-label="An agent is using this site" title="An agent is using this site" />}
           </button>
-          <div className="absolute right-1 flex items-center gap-0.5">
+          <div className="absolute right-1.5 flex items-center gap-0.5">
             <button type="button"
               className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
               title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
@@ -390,7 +389,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         </SidebarMenu>}
 
         {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
-          className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
+          className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
           {subTabs.map((subTab, subIndex) => {
             const subActive = app.id === activeAppId && activeTabId === subTab.tabId;
             const subLabel = subTab.title || urlHost(subTab.url) || app.name;
@@ -403,14 +402,15 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                 <button type="button" aria-current={subActive ? "page" : undefined}
                   onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, subTab.tabId); }}
                   title={`${subLabel}\n${subTab.url}`}
-                  className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-6 pl-1.5 text-left text-xs transition-colors",
+                  className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pl-1.5 text-left text-xs transition-colors",
+                    itemBadges && locked ? "pr-2" : "pr-2 group-hover/sub:pr-6",
                     subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
                   <SubTabFavicon tab={subTab} />
                   <span className="min-w-0 flex-1 truncate">{subLabel}</span>
                   {itemBadges && locked && <ScopeBadge index={subIndex + 1} />}
                 </button>
                 <button type="button"
-                  className={cx("icon-btn absolute right-0.5 size-5", hoverAction(modHeld, "group/sub"))}
+                  className={cx("icon-btn absolute right-1 size-5", hoverAction(modHeld, "group/sub"))}
                   title={`Close ${subLabel}`} aria-label={`Close ${subLabel}`}
                   onClick={() => void closeBrowserTab(subTab.tabId).catch(fail)}>
                   <X size={10} />
@@ -478,19 +478,19 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelec
       onClick={(event) => { event.currentTarget.blur(); onSelect(); }}
       title={`${label}\n${tab.url}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
       className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pl-1.5 text-left text-xs transition-colors",
-        showAudio ? "pr-11" : "pr-6", active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
+        badgeIndex !== undefined ? "pr-2" : showAudio ? "pr-11" : "pr-2 group-hover/sub:pr-6", active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
       <SubTabFavicon tab={tab} />
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
       {tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
       {badgeIndex !== undefined && <ScopeBadge index={badgeIndex} />}
     </button>
-    {showAudio && <button type="button" className="icon-btn absolute right-6 size-5 text-fg-3 hover:text-fg"
+    {showAudio && badgeIndex === undefined && <button type="button" className="icon-btn absolute right-6 size-5 text-fg-3 hover:text-fg"
       title={muted ? "Unmute tab" : "Mute tab"} aria-label={muted ? `Unmute ${label}` : `Mute ${label}`} onClick={onToggleMute}>
       {muted ? <VolumeX size={10} className="text-warn" /> : <Volume2 size={10} />}
     </button>}
     {!tab.pinned && <button type="button"
-      className={cx("icon-btn absolute right-0.5 size-5", hoverAction(badgeIndex !== undefined, "group/sub"))}
+      className={cx("icon-btn absolute right-1 size-5", hoverAction(badgeIndex !== undefined, "group/sub"))}
       title={`Close ${label}`} aria-label={`Close ${label}`} onClick={onClose}>
       <X size={10} />
     </button>}
@@ -530,7 +530,7 @@ export function AppsNav() {
       return <div key={app.id} data-app-id={app.id} className="flex flex-col">
         <div className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
           <button type="button" aria-current={mainActive ? "page" : undefined} onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
-            className={cx(row, "pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            className={cx(row, "group-hover:pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {unread > 0
@@ -538,14 +538,14 @@ export function AppsNav() {
               : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
                 aria-label="An agent is using this site" title="An agent is using this site" />}
           </button>
-          <div className="absolute right-1 flex items-center gap-0.5">
+          <div className="absolute right-1.5 flex items-center gap-0.5">
             <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
               title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
               onClick={() => void newWebAppTab(app.id).catch(fail)}><Plus size={11} /></button>
           </div>
         </div>
         {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
-          className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
+          className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
           {subTabs.map((subTab) => {
             const subActive = app.id === activeAppId && activeTabId === subTab.tabId;
             const subLabel = subTab.title || urlHost(subTab.url) || app.name;
@@ -591,18 +591,19 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
     <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={section === "agents" ? "page" : undefined}
       onClick={() => defaultId ? openAgent(defaultId) : navigate("agents")}
-      className={cx(row, section === "agents" ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
-      <MessageSquare size={15} /><span className="flex-1">Chat</span>
-      {waiting.length > 0 && <span className="size-2 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
-      {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} /> : count > 0 && <span className="text-xs text-info">{count}</span>}
+      className={cx(row, section === "agents" ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+      <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+      <span className="min-w-0 flex-1 truncate text-left">Chat</span>
+      {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
+      {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} /> : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
     </button>
     <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
     {projects.filter(p => !p.archivedAt).map(p => <button key={p.id} className={cx(row,
-        section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}
+        section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}
         onClick={() => { setActiveProject(p.id); navigate("board"); }}>
-      <FolderOpen size={14} style={{ color: p.color }} />
+      <FolderOpen size={15} strokeWidth={1.75} className="shrink-0" style={{ color: p.color }} />
       <span className="min-w-0 flex-1 truncate">{p.name}</span>
-      <span className="text-2xs text-fg-3">{tasks.filter(t => t.projectId === p.id).length || ""}</span>
+      <span className="tnum shrink-0 text-2xs text-fg-3">{tasks.filter(t => t.projectId === p.id).length || ""}</span>
     </button>)}
   </nav>;
 }

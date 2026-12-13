@@ -401,7 +401,7 @@ describe("Arc-style Browser tabs in the sidebar", () => {
     expect(group.slice(group.indexOf('data-browser-tab="31"'))).toContain("animate-spin");
     expect(group).toContain("Right-click for tab options");
     // Same visual pattern as Web App sub-tabs.
-    expect(group).toMatch(/^aria-label="Browser tabs" data-browser-tabs="true" class="mt-0\.5 mb-1 ml-3\.5 flex flex-col gap-px border-l border-line pl-2"/);
+    expect(group).toMatch(/^aria-label="Browser tabs" data-browser-tabs="true" class="mt-0\.5 mb-1 ml-\[15px\] flex flex-col gap-px border-l border-line pl-2"/);
   });
 
   test("the active Browser tab carries the highlight; the header highlights only on the start page", () => {
@@ -710,7 +710,7 @@ describe("visual scope highlighting", () => {
     expect(browser).toContain('data-scope-locked="true"');
     expect(badges(browser)).toEqual(["1", "2", "3"]);
     expect(browser.indexOf('data-scope-badge="1"')).toBeGreaterThan(browser.indexOf('data-browser-tab="32"'));
-    expect(browser).toMatch(/class="icon-btn absolute right-0\.5 size-5 pointer-events-none opacity-0"[^>]*aria-label="Close Docs"/);
+    expect(browser).toMatch(/class="icon-btn absolute right-1 size-5 pointer-events-none opacity-0"[^>]*aria-label="Close Docs"/);
     expect(renderToStaticMarkup(<BrowserView />)).toMatch(/data-browser-chrome="true" class="[^"]*shadow-\[inset_0_1px_0_color-mix/);
   });
 
@@ -769,5 +769,17 @@ describe("visual scope highlighting", () => {
     expect(shortcutBadge(8)).toBe("9");
     expect(shortcutBadge(9)).toBeUndefined();
     expect(shortcutBadge(-1)).toBeUndefined();
+  });
+
+  test("all top-level sidebar rows align trailing ⌘1…⌘9 badges cleanly on one right edge", () => {
+    liveShell({ section: "board", navScope: "global", navModHeld: true });
+    Object.assign(serverState, { section: "board", navScope: "global", navModHeld: true });
+    const primary = renderToStaticMarkup(<PrimaryNav count={3} boardWaiting={false} />);
+    const agents = renderToStaticMarkup(<AgentsNav />);
+    // No permanent `pr-7` gutter pushing Workspace rows' ⌘1–⌘6 left of Chat's ⌘7.
+    expect(primary).not.toMatch(/\bpr-7\b/);
+    expect(agents).not.toMatch(/\bpr-7\b/);
+    expect(badges(primary)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(badges(agents)).toEqual(["7"]);
   });
 });

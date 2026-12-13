@@ -286,7 +286,7 @@ describe("Browser sidebar item: muted open-tab counter", () => {
     const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
     const browserRow = html.slice(html.indexOf('data-sidebar-key="section:browser"'));
     expect(browserRow).toContain('data-browser-tab-count="true" aria-label="2 open browser tabs" title="2 open browser tabs"');
-    expect(browserRow).toMatch(/data-browser-tab-count="true"[^>]*class="tnum shrink-0 text-2xs text-fg-3 tabular-nums">2</);
+    expect(browserRow).toMatch(/data-browser-tab-count="true"[^>]*class="tnum shrink-0 text-2xs text-fg-3 tabular-nums[^"]*">2</);
     // Muted: no alert pill / colored background like the Inbox badge.
     expect(browserRow.slice(0, browserRow.indexOf("</button>"))).not.toContain("bg-warn-soft");
   });
