@@ -869,7 +869,7 @@ export const RpcMethods = {
 
   /* threads */
   "threads.list": method(
-    Page.extend({ roleId: AgentId.optional(), taskId: TaskId.optional(), status: ThreadStatus.optional() }),
+    Page.extend({ roleId: AgentId.optional(), taskId: TaskId.optional(), status: ThreadStatus.optional(), includeQuestions: z.boolean().optional() }),
     pageOut(Thread),
     "List threads.",
   ),

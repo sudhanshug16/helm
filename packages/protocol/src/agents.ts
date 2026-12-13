@@ -107,6 +107,8 @@ export const Thread = z
     taskId: TaskId.optional(),
     title: z.string(),
     kind: ThreadKind,
+    /** Optional redacted list preview for automatically titled chats. Never persisted. */
+    firstQuestion: z.string().optional(),
     parentThreadId: ThreadId.optional(),
     /** Only the runtime can mark a background handoff. Ordinary forks remain independent. */
     handoff: z.object({

@@ -214,7 +214,7 @@ export class ThreadRepository {
   }
 
   list(
-    q: { roleId?: string; taskId?: string; status?: ThreadStatus; kind?: ThreadKind; limit?: number; cursor?: string } = {},
+    q: { roleId?: string; taskId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; limit?: number; cursor?: string } = {},
   ): { items: Thread[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
@@ -224,14 +224,24 @@ export class ThreadRepository {
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
     if (q.status) (where.push("status = ?"), params.push(q.status));
     if (q.kind) (where.push("kind = ?"), params.push(q.kind));
-    const rows = this.ctx.db.all<ThreadRow>(
-      `SELECT * FROM threads ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+    // One indexed lookup per auto-titled chat, with no transcript or screen context in the response.
+    const question = q.includeQuestions ? `, CASE WHEN handoff_json IS NULL AND kind != 'task_thread'
+      AND (title LIKE 'Point & Ask · %' OR title LIKE 'Ask · %' OR title IN ('Main', ''))
+      THEN (SELECT content FROM thread_messages WHERE thread_id = threads.id AND author_type = 'owner'
+        ORDER BY created_at, id LIMIT 1) END AS question` : "";
+    const rows = this.ctx.db.all<ThreadRow & { question?: string }>(
+      `SELECT *${question} FROM threads ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
        ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
       ...params,
       limit + 1,
       offset,
     );
-    return pageResult(rows.map(threadFromRow), limit, offset);
+    return pageResult(rows.map(row => {
+      const thread = threadFromRow(row);
+      const text = row.question?.split("<helm_point_context>", 1)[0]?.trim();
+      if (text) thread.firstQuestion = threadSearchSnippet(text, []);
+      return thread;
+    }), limit, offset);
   }
 
   /** `threads.messages`: newest first by default (protocol contract); `order: "asc"` for transcripts. */

@@ -530,7 +530,7 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal, nati
     call("agents.list", {}),
     call("projects.list", { includeArchived: true }).then(({ projects }) => projects, () => undefined),
     Promise.allSettled([
-      allPages((cursor) => call("threads.list", { cursor, limit: 500 })),
+      allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })),
       allPages((cursor) => call("decisions.list", { cursor, limit: 500 })),
       allPages((cursor) => call("runs.list", { cursor, limit: 500 })),
       call("mesh.pods.list", {}), call("quietTime.get", {}),
@@ -640,8 +640,10 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return { breadcrumbs: { ...state.breadcrumbs, [taskId]: upsert(state.breadcrumbs[taskId] ?? [], event.breadcrumb) } };
     }
     case "thread.created":
-    case "thread.updated":
-      return { threads: upsert(state.threads, event.thread) };
+    case "thread.updated": {
+      const firstQuestion = state.threads.find(t => t.id === event.thread.id)?.firstQuestion;
+      return { threads: upsert(state.threads, firstQuestion ? { ...event.thread, firstQuestion } : event.thread) };
+    }
     case "message.created": {
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };

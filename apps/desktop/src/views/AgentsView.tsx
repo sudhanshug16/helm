@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Archive, ArrowUpRight, Boxes, GitBranch, Inbox, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Sparkles } from "lucide-react";
-import { isTerminalRunStatus, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { Activity, Archive, ArrowUpRight, Boxes, GitBranch, Inbox, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, X } from "lucide-react";
+import { isTerminalRunStatus, redactChatDebugText, type ThreadSearchHit, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
 import { BackgroundWork } from "../components/BackgroundWork";
 import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
-import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
+import { Composer, cx, EmptyState, Modal, Pill, RoleAvatar, Segmented, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
 import { resolveTabContext, TabContextChip, type TabContextChoice } from "../components/AgentDrawer";
 import { isWaiting, threadWaiting } from "../lib/attention";
 import { formatMessageWithTabContext } from "../lib/browser";
-import { age } from "../lib/presentation";
+import { dateTime, shortTime } from "../lib/presentation";
 import { applyEvent, defaultRoleOf, upsert, useHelmStore } from "../store/useHelmStore";
 
 /** The role's main thread, or — before one exists — its most recently active chat. */
@@ -68,13 +68,14 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
     return formatMessageWithTabContext(content, tab, app);
   };
   const tabHint = hasTabs ? <TabContextChip choice={tabChoice} onChange={setTabChoice} /> : undefined;
+  const firstMessage = useHelmStore(s => thread && s.messages[thread.id]?.find(m => m.authorType === "owner")?.content);
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
   const startChat = async (content: string) => {
     if (!role) return;
     const { threadId } = await callSystem("run.dispatch", { agent: role.id, content: withTab(content) });
-    const { items } = await call("threads.list", { roleId: role.id, limit: 100 });
+    const { items } = await call("threads.list", { roleId: role.id, limit: 100, includeQuestions: true });
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
   };
@@ -88,7 +89,7 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
       <RoleAvatar slug={role?.slug} live={running} />
       <div data-drag-region className="flex min-w-0 flex-1 items-baseline gap-2">
         <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
-          <span className="truncate">{isMain || !thread ? "Chat" : thread.title || "Side chat"}</span>
+          <span className="truncate">{isMain || !thread ? "Chat" : chatLabel(thread, firstMessage).title}</span>
         </h2>
         {thread?.handoff && thread.parentThreadId && <button className="btn btn-ghost text-xs" onClick={() => useHelmStore.getState().openThread(thread.parentThreadId!)}>Back to conversation</button>}
       </div>
@@ -128,6 +129,25 @@ function ChatCanvas({ role, thread, showSide, toggleSide, onFork, onForkThread, 
   </section>;
 }
 
+export function chatLabel(thread: Thread, firstMessage?: string) {
+  const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
+  const generic = source || !thread.title || thread.title === "Main";
+  const question = generic && (thread.firstQuestion || (firstMessage &&
+    redactChatDebugText(firstMessage.split("<helm_point_context>", 1)[0]!).replace(/\s+/g, " ").trim().slice(0, 120)));
+  return { title: question || source || thread.title || "Untitled chat", source: question ? source : undefined };
+}
+
+export function chatPeriod(timestamp: string, now = new Date()) {
+  const boundary = new Date(now);
+  boundary.setHours(0, 0, 0, 0);
+  const time = Date.parse(timestamp);
+  if (time >= boundary.getTime()) return "Today";
+  boundary.setDate(boundary.getDate() - 1);
+  if (time >= boundary.getTime()) return "Yesterday";
+  boundary.setDate(boundary.getDate() - 5);
+  return time >= boundary.getTime() ? "Previous 7 days" : "Older";
+}
+
 export function AgentsView() {
   const { roles, threads, threadId, agentRoleId, fallbackRoleId, openThread, openTask, openAgent, call, tasks, session, decisions, secretRequests } = useHelmStore(useShallow((state) => ({
     roles: state.roles, threads: state.threads, threadId: state.threadId, agentRoleId: state.agentRoleId, fallbackRoleId: defaultRoleOf(state)?.id,
@@ -139,7 +159,28 @@ export function AgentsView() {
   const [showSide, setShowSide] = useState(true);
   const [modal, setModal] = useState(false);
   const [newChat, setNewChat] = useState(false);
-  const [showArchived, setShowArchived] = useState(false);
+  const [filter, setFilter] = useState<"active" | "unread" | "archived">("active");
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const [matches, setMatches] = useState<{ query: string; hits: ThreadSearchHit[]; failed?: boolean }>();
+  const [limit, setLimit] = useState(60);
+  const list = useRef<HTMLDivElement>(null);
+  const messages = useHelmStore(s => s.messages);
+  useEffect(() => {
+    setLimit(60);
+    if (list.current) list.current.scrollTop = 0;
+  }, [query, filter]);
+  useEffect(() => {
+    setMatches(undefined);
+    if (!query || !showSide) return;
+    let ignore = false;
+    const timer = setTimeout(() => {
+      void call("threads.search", { query, limit: 30 }).then(({ items }) => {
+        if (!ignore) setMatches({ query, hits: items });
+      }).catch(() => { if (!ignore) setMatches({ query, hits: [], failed: true }); });
+    }, 250);
+    return () => { ignore = true; clearTimeout(timer); };
+  }, [query, call, session, showSide]);
   const action = useAction();
   // The sidebar picks the agent (`openAgent`) and thread (`openThread`); follow both.
   useEffect(() => {
@@ -149,18 +190,47 @@ export function AgentsView() {
   const role = roles.find((item) => item.id === threads.find((thread) => thread.id === selectedId)?.roleId)
     ?? roles.find((item) => item.id === agentRoleId) ?? roles.find((item) => item.id === fallbackRoleId) ?? roles[0];
   const roleThreads = threads.filter((item) => item.roleId === role?.id);
-  const main = roleThreads.find((thread) => thread.kind === "role_main");
+  const main = threads.find(t => t.kind === "role_main" && t.roleId === fallbackRoleId)
+    ?? roleThreads.find(t => t.kind === "role_main");
   const current = roleThreads.find((thread) => thread.id === selectedId) ?? defaultThreadFor(roleThreads.filter(t => !t.handoff));
-  const side = threads.filter((thread) => !thread.handoff && (thread.kind !== "role_main" || (thread.roleId !== fallbackRoleId && thread.id !== main?.id))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const activeSide = side.filter((thread) => thread.status !== "archived");
-  const archivedSide = side.filter((thread) => thread.status === "archived");
-  const select = (thread?: Thread) => { setSelectedId(thread?.id); if (thread) openThread(thread.id); };
+  const pending = { decisions, secretRequests };
+  const taskById = new Map(tasks.map(task => [task.id, task]));
+  const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
+  const label = (t: Thread) => chatLabel(t, messages[t.id]?.find(m => m.authorType === "owner")?.content);
+  const terms = query.split(/\s+/);
+  const results = threads.filter(t => {
+    if (t.handoff || t.id === main?.id) return false;
+    if (filter === "archived" ? t.status !== "archived" : t.status === "archived") return false;
+    if (filter === "unread" && !t.unreadCount) return false;
+    if (!query || hits.has(t.id)) return true;
+    const task = t.taskId && taskById.get(t.taskId);
+    const text = [t.title, label(t).title, task?.key, task?.title].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
+  }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  // A pending decision must stay reachable even when it is older than the first page.
+  const waiting = new Set(results.filter(t => isWaiting(threadWaiting(pending, t))).map(t => t.id));
+  if (waiting.size) results.sort((a, b) => Number(waiting.has(b.id)) - Number(waiting.has(a.id)));
+  const groups = new Map<string, Thread[]>();
+  const now = new Date();
+  for (const t of results.slice(0, limit)) {
+    const group = waiting.has(t.id) ? "Needs you" : chatPeriod(t.updatedAt, now);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group)!.push(t);
+  }
+  const select = (thread?: Thread) => {
+    setSelectedId(thread?.id);
+    if (thread) openThread(thread.id, thread.id === main?.id ? undefined : hits.get(thread.id)?.messageId);
+    else if (role) openAgent(role.id);
+  };
   const createSide = async (title: string, source?: Thread, message?: ThreadMessage, taskId?: Thread["taskId"]) => {
     if (!role) return;
     const { thread } = await call("threads.create", {
       roleId: role.id, kind: "side_chat", title, taskId: taskId ?? source?.taskId, parentThreadId: source?.id, branchFromMessageId: message?.id,
     });
     useHelmStore.setState((s) => ({ threads: upsert(s.threads, thread) }));
+    setSearch("");
+    setFilter("active");
+    if (list.current) list.current.scrollTop = 0;
     select(thread);
     setShowSide(true);
     setNewChat(false);
@@ -172,34 +242,40 @@ export function AgentsView() {
     const { current: source, role: owner, createSide: create } = forkSource.current;
     return create(`Branch · ${source?.title || owner?.name}`, source, message);
   }, [forkSource]);
-  const pending = { decisions, secretRequests };
-
   const sideItem = (thread: Thread) => {
-    const task = tasks.find((item) => item.id === thread.taskId);
+    const task = thread.taskId && taskById.get(thread.taskId);
     const active = current?.id === thread.id;
     const waiting = threadWaiting(pending, thread);
     const blocked = isWaiting(waiting);
-    return <div key={thread.id} data-waiting={blocked || undefined} className={cx("group rounded-lg border px-3 py-2.5 transition-colors",
-      blocked ? cx("border-warn/50", active ? "bg-active" : "bg-warn/5 hover:bg-hover") : active ? "border-line-2 bg-active" : "border-transparent hover:bg-hover")}>
-      <button className="flex w-full items-start gap-2 text-left" onClick={() => select(thread)}>
-        {thread.parentThreadId ? <GitBranch size={13} className="mt-0.5 shrink-0 text-fg-3" /> : <MessageSquare size={13} className="mt-0.5 shrink-0 text-fg-3" />}
-        <span className="min-w-0 flex-1"><span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{thread.title || "Untitled side chat"}</span>
-          <span className="mt-1 flex flex-wrap items-center gap-1 text-2xs text-fg-3">
+    const { title, source } = label(thread);
+    const excerpt = !source && hits.get(thread.id)?.snippet?.split("<helm_point_context>", 1)[0];
+    const secondary = excerpt || [source, task?.key, thread.autoArchiveOnTaskLand && thread.status === "active" && "Archives on ship"].filter(Boolean).join(" · ");
+    const Icon = thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
+    return <div key={thread.id} data-waiting={blocked || undefined} className={cx("group relative rounded-lg",
+      active ? "bg-active" : "hover:bg-hover focus-within:bg-hover", blocked && "bg-warn/5")}>
+      <button type="button" aria-current={active ? "page" : undefined} title={title} className="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left"
+        onClick={() => select(thread)}>
+        <Icon size={14} className={cx("mt-0.5 shrink-0", active ? "text-info" : "text-fg-3")} />
+        <span className="min-w-0 flex-1">
+          <span className={cx("block truncate text-[13px] leading-[18px]", active || thread.unreadCount ? "font-semibold text-fg" : "text-fg-2")}>{title}</span>
+          {(blocked || secondary) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
             <WaitingPill waiting={waiting} label={waiting.approvals ? "Approval" : "Secret"} className="h-4 px-1.5 text-2xs" />
-            {task && <span className="font-mono">{task.key}</span>}
-            <span className="tnum">{age(thread.updatedAt)}</span>
-            {thread.status !== "archived" && thread.autoArchiveOnTaskLand && <Pill className="h-4 px-1">Auto-archives on ship</Pill>}
-          </span></span>
-        {thread.unreadCount > 0 && <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread" />}
+            <span className="truncate">{secondary}</span>
+          </span>}
+        </span>
+        <span className="flex h-[18px] shrink-0 items-center gap-1.5 group-hover:opacity-0 group-focus-within:opacity-0">
+          {thread.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" aria-label="Unread" />}
+          <time className="text-2xs text-fg-3 tnum" title={dateTime(thread.updatedAt)} dateTime={thread.updatedAt}>{shortTime(thread.updatedAt)}</time>
+        </span>
       </button>
-      <div className="mt-1.5 flex gap-0.5 pl-5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-[active=true]:opacity-100" data-active={active}>
-        <button className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${thread.title}`, thread))}><GitBranch size={11} /> Fork</button>
-        {thread.status !== "archived" && <button className="btn btn-ghost h-6 px-1.5 text-2xs" disabled={action.busy} onClick={() => void action.run(async () => {
+      <div className={cx("pointer-events-none absolute right-1 top-1 flex rounded-md opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-hover:pointer-events-auto group-focus-within:pointer-events-auto", active ? "bg-active" : "bg-hover")}>
+        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={13} /></button>}
+        <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
+        {thread.status !== "archived" && thread.kind !== "role_main" && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(async () => {
           await call("threads.archive", { threadId: thread.id });
           useHelmStore.setState((s) => ({ threads: s.threads.map((item) => item.id === thread.id ? { ...item, status: "archived" } : item) }));
           if (active) select(main);
-        })}><Archive size={11} /> Archive</button>}
-        {thread.taskId && <button className="btn btn-ghost h-6 px-1.5 text-2xs" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={11} /> Task</button>}
+        })}><Archive size={13} /></button>}
       </div>
     </div>;
   };
@@ -212,15 +288,24 @@ export function AgentsView() {
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1">
-      <ChatCanvas key={session} role={role} thread={current} isMain={current?.kind === "role_main"} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
+      <ChatCanvas key={session} role={role} thread={current} isMain={current?.id === main?.id} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
         onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onNewChat={() => setNewChat(true)}
         onStarted={(id) => { setSelectedId(id); openThread(id); }} />
-      {showSide && <aside className="flex w-[288px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
+      {showSide && <aside className="flex w-[304px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
         <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
-          <h2 className="text-sm font-semibold">Side chats</h2><span className="text-xs text-fg-3 tnum">{activeSide.length}</span>
-          <button className="icon-btn ml-auto" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={14} /></button>
+          <h2 className="text-sm font-semibold">Chats</h2>
+          <button className="btn btn-ghost ml-auto h-7 px-2 text-xs" title="New side chat" aria-label="New side chat" disabled={!role} onClick={() => setNewChat(true)}><Plus size={14} /> New chat</button>
         </header>
-        <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2">
+        <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-2">
+          <div className="relative">
+            <Search size={14} className="pointer-events-none absolute left-2.5 top-2 text-fg-3" />
+            <input aria-label="Search chats and messages" className="field h-[30px] w-full px-8 text-xs" placeholder="Search chats and messages" maxLength={200}
+              value={search} onChange={e => setSearch(e.target.value)} onKeyDown={e => {
+                if (e.key === "Escape" && search) { e.stopPropagation(); setSearch(""); }
+                if (e.key === "Enter" && results[0]) select(results[0]);
+              }} />
+            {search && <button className="icon-btn absolute right-1 top-1 size-[22px]" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
+          </div>
           {main && (() => {
             const waiting = threadWaiting(pending, main);
             const blocked = isWaiting(waiting);
@@ -232,12 +317,23 @@ export function AgentsView() {
                 {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
               </span></button>;
           })()}
-          {main && activeSide.length > 0 && <div className="my-1 h-px bg-line" />}
-          {activeSide.map(sideItem)}
-          {!activeSide.length && <EmptyState compact title="No side chats">Explore an idea without cluttering the main thread. Task chats archive themselves when the task ships.</EmptyState>}
-          {archivedSide.length > 0 && <button className="mt-2 px-3 text-left text-xs text-fg-3 hover:text-fg-2" onClick={() => setShowArchived(!showArchived)}>
-            {showArchived ? "Hide" : "Show"} archived <span className="tnum">({archivedSide.length})</span></button>}
-          {showArchived && archivedSide.map(sideItem)}
+          <Segmented label="Chat filter" size="sm" value={filter} onChange={setFilter} options={[
+            { value: "active", label: "Recent" }, { value: "unread", label: "Unread" }, { value: "archived", label: "Archived" },
+          ]} />
+        </div>
+        <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+          {query && matches?.failed && <p className="px-2 text-xs text-warn">Message search unavailable. Showing title matches.</p>}
+          {["Needs you", "Today", "Yesterday", "Previous 7 days", "Older"].map(name => {
+            const rows = groups.get(name);
+            return rows && <section key={name}>
+              <h3 className="px-2.5 pt-3 pb-1 text-2xs font-medium text-fg-3">{name}</h3>
+              {rows.map(sideItem)}
+            </section>;
+          })}
+          {results.length > limit && <button className="btn btn-ghost mt-2 w-full text-xs" onClick={() => setLimit(limit + 60)}>Show more chats</button>}
+          {!results.length && <p role="status" className="px-3 py-6 text-center text-xs text-fg-3">
+            {query ? matches?.query === query ? "No matches in this view" : "Searching…" : filter === "unread" ? "You’re all caught up" : filter === "archived" ? "No archived chats" : "Your new chats will appear here"}
+          </p>}
         </div>
       </aside>}
     </div>}
