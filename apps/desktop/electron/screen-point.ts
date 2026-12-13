@@ -42,6 +42,7 @@ import {
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
+import { preventPanelActivation } from "./mac-panel";
 import { buildDomHitScript, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
 import { normalizeBounds, ScreenPointHelper, ScreenPointHelperError, findScreenPointBinary, type ScreenPointElementHit } from "./screen-point-helper";
 
@@ -387,7 +388,11 @@ export class ScreenPointManager {
   private point(session: PointSession) {
     if (session.overlay || session.popoverState?.phase !== "compose") return { ok: false };
     const { display } = session;
-    session.popover?.hide();
+    // The composer vanishes at once, but on macOS it stays ordered in (invisible, click-through) until the
+    // overlay is up: dropping the only visible panel first leaves nothing of Helm's in front, and the next
+    // window shown could activate Helm. `parkPopover` hides it for real once the overlay shows.
+    if (this.isMac) this.fadePopover(session);
+    else session.popover?.hide();
     session.overlay = this.createPointWindow(session, display.bounds, "overlay");
     this.setState(session.overlay, { mode: "pointing", theme: this.config.theme, isMac: this.isMac } satisfies PointOverlayState);
     this.setEscape(true);
@@ -424,6 +429,9 @@ export class ScreenPointManager {
       },
     });
     this.windows.set(win, { loaded: false });
+    // Before the first show: clicking an Electron 45 panel activates Helm on macOS 26+ unless the window
+    // prevents activation natively (`mac-panel.ts`, electron/electron#53889).
+    if (this.isMac) preventPanelActivation(win, { appRoot: this.opts.appRoot, platform: this.platform });
     // Never show up in screenshots / screen shares (incl. our own cropped capture).
     try { win.setContentProtection(true); } catch { /* unsupported platform */ }
     try { win.setAlwaysOnTop(true, "screen-saver"); } catch { /* ignore */ }
@@ -442,6 +450,7 @@ export class ScreenPointManager {
       win.show();
       win.focus();
       session.shownAt = Date.now();
+      if (kind === "overlay" && session.overlay === win && !session.selected) this.parkPopover(session);
     });
     win.on("blur", () => {
       // macOS: pointing ends when another app activates (⌘Tab, Mission Control, …). Elsewhere window
@@ -472,6 +481,30 @@ export class ScreenPointManager {
     if (session.popoverState) this.setState(session.popover, { ...session.popoverState, agents: [...session.popoverState.agents] });
   }
 
+  /** Pointing starts: make the composer invisible and click-through without ordering it out yet. */
+  private fadePopover(session: PointSession): void {
+    const popover = session.popover;
+    if (!popover || popover.isDestroyed()) return;
+    try { popover.setOpacity(0); } catch { /* ignore */ }
+    try { popover.setIgnoreMouseEvents(true); } catch { /* ignore */ }
+  }
+
+  /** The overlay is up: order the (already invisible) composer out. */
+  private parkPopover(session: PointSession): void {
+    const popover = session.popover;
+    if (popover && !popover.isDestroyed() && popover.isVisible()) popover.hide();
+  }
+
+  /** Bring the composer back (opaque, clickable, key) after pointing is cancelled or something is picked. */
+  private revealPopover(session: PointSession): void {
+    const popover = session.popover;
+    if (!popover || popover.isDestroyed()) return;
+    try { popover.setOpacity(1); } catch { /* ignore */ }
+    try { popover.setIgnoreMouseEvents(false); } catch { /* ignore */ }
+    popover.show();
+    popover.focus();
+  }
+
   private cancelPoint(): void {
     const session = this.session;
     if (!session?.overlay || session.selected) return;
@@ -480,8 +513,7 @@ export class ScreenPointManager {
     this.setEscape(false);
     this.helper.stop();
     if (!overlay.isDestroyed()) overlay.destroy();
-    session.popover?.show();
-    session.popover?.focus();
+    this.revealPopover(session);
   }
 
   /** Close the overlay + popover, stop the helper and (on cancel) refocus the Helm window you were in. */
@@ -750,8 +782,7 @@ export class ScreenPointManager {
     if (session.popover && !session.popover.isDestroyed()) {
       // Reuse the composer and its unsent text after pointing.
       session.popover.setBounds(placed);
-      session.popover.show();
-      session.popover.focus();
+      this.revealPopover(session);
     } else session.popover = this.createPointWindow(session, placed, "popover");
     this.pushPopover(session);
     diag.info("app", "point & ask selected", {

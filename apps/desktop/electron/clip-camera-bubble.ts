@@ -15,6 +15,7 @@
  * recording, so the bubble only appears while Helm's window is unfocused / minimized / hidden.
  */
 import { floatingBubbleBounds, type CameraBubbleCorner, type Rect } from "../src/lib/clip-bubble-geometry";
+import { preventPanelActivation } from "./mac-panel";
 
 export type CameraBubbleMode = "screen-cam" | "camera";
 
@@ -37,6 +38,8 @@ export interface CameraBubbleShowResult {
 
 export interface BubbleWindowLike {
   isDestroyed(): boolean;
+  /** macOS: the content `NSView*` (`BrowserWindow#getNativeWindowHandle`), for `preventPanelActivation`. */
+  getNativeWindowHandle?(): Buffer;
   isVisible(): boolean;
   setBounds(bounds: Rect, animate?: boolean): void;
   setContentProtection(enable: boolean): void;
@@ -136,6 +139,9 @@ export class ClipCameraBubble {
     if (this.win && !this.win.isDestroyed()) return this.win;
     this.ready = false;
     const win = this.deps.createWindow();
+    // Before the first `showInactive()`: on macOS 26+ an Electron 45 panel activates Helm when clicked
+    // unless the window prevents activation natively (`mac-panel.ts`, electron/electron#53889).
+    if (this.deps.platform === "darwin") preventPanelActivation(win, { platform: "darwin" });
     // Keep the live preview out of the recording where the OS supports it (macOS NSWindowSharingNone,
     // Windows WDA_EXCLUDEFROMCAPTURE); elsewhere the composite covers it (see FLOATING_BUBBLE_INSET).
     try { win.setContentProtection(true); } catch { /* unsupported */ }

@@ -20,6 +20,7 @@ import type {
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
+import { preventPanelActivation } from "./mac-panel";
 import {
   dictationHudAnchor, dictationHudBounds, dictationHudCanDrag, dictationHudDragMode, dictationHudPopoverHeight,
   HUD_PILL_HEIGHT, HUD_WIDTH, hudHtml, type HudDragLayout, type HudExpansion, type HudRect,
@@ -463,6 +464,9 @@ export class DictationManager {
     this.hudLayout = undefined;
     this.picker = undefined;
     this.drag = undefined;
+    // Before the first `showInactive()`: on macOS 26+ an Electron 45 panel still activates Helm when
+    // clicked unless the window prevents activation natively (`mac-panel.ts`, electron/electron#53889).
+    if (this.platform === "darwin") preventPanelActivation(hud, { appRoot: this.opts.appRoot, platform: this.platform });
     try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
     if (this.platform === "darwin") {
       // CRITICAL: `skipTransformProcessType: true` prevents Electron from switching Helm's entire macOS

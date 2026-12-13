@@ -12,7 +12,8 @@
  * macOS targets built on a Mac also get `resources/bin/helm-modifier-key`, the CGEventTap helper that
  * lets a bare modifier (Right Option, Fn, …) act as the Dictation hotkey (`electron/modifier-hotkey.ts`), and
  * `resources/bin/helm-screen-point`, the Accessibility element hit-tester behind Point & Ask
- * (`electron/screen-point-helper.ts`).
+ * (`electron/screen-point-helper.ts`), and `resources/bin/helm-mac-panel.node`, the Node-API addon that
+ * keeps Helm's floating panels from activating the app when clicked (`electron/mac-panel.ts`).
  */
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -124,6 +125,44 @@ function buildSwiftHelper(name: MacSwiftHelper, target: SidecarTarget): void {
   chmodSync(plan.outfile, 0o755);
 }
 
+/** Node-API addon (`scripts/helm-mac-panel.mm`) loaded by `electron/mac-panel.ts`. */
+export const MAC_PANEL_ADDON = "helm-mac-panel.node";
+
+/**
+ * `clang++` invocation for the non-activating panel addon; undefined when the target or host is not macOS.
+ * No node-gyp / Node headers: the addon declares the ABI-stable Node-API symbols it uses, which resolve
+ * against Electron at load time (`-undefined dynamic_lookup`).
+ */
+export function macPanelAddonPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
+  if (!target.startsWith("darwin") || hostPlatform !== "darwin") return undefined;
+  const arch = target === "darwin-arm64" ? "arm64" : "x86_64";
+  const outfile = join(desktopDir, "resources", "bin", MAC_PANEL_ADDON);
+  const source = join(desktopDir, "scripts", "helm-mac-panel.mm");
+  return {
+    source,
+    outfile,
+    command: [
+      "clang++", "-O2", "-std=c++17", "-ObjC++", "-fobjc-arc", "-bundle", "-undefined", "dynamic_lookup",
+      "-target", `${arch}-apple-macos13.0`, "-framework", "Cocoa", "-o", outfile, source,
+    ],
+  };
+}
+
+function buildMacPanelAddon(target: SidecarTarget): void {
+  const plan = macPanelAddonPlan(target);
+  if (!plan) {
+    console.log(`${MAC_PANEL_ADDON}: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
+    return;
+  }
+  if (!existsSync(plan.source)) throw new Error(`Missing ${plan.source}`);
+  console.log(`${MAC_PANEL_ADDON} -> ${plan.outfile}`);
+  const result = Bun.spawnSync(plan.command, { stdio: ["inherit", "inherit", "inherit"] });
+  if (result.exitCode !== 0 || !existsSync(plan.outfile)) {
+    console.error(`${MAC_PANEL_ADDON} build failed (exit ${result.exitCode ?? "signal"})`);
+    process.exit(result.exitCode || 1);
+  }
+}
+
 function buildModifierKeyHelper(target: SidecarTarget): void {
   buildSwiftHelper("helm-modifier-key", target);
 }
@@ -162,6 +201,7 @@ if (import.meta.main) {
 
   buildModifierKeyHelper(target);
   buildScreenPointHelper(target);
+  buildMacPanelAddon(target);
 
   // Bundle pre-installed browser extensions (uBlock Origin) into resources/extensions/ for extraResources.
   await prepareBundledExtensions(DESKTOP_DIR);

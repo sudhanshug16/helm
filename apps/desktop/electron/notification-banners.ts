@@ -12,6 +12,7 @@
  */
 import { execFile } from "node:child_process";
 import { BrowserWindow, screen } from "electron";
+import { preventPanelActivation } from "./mac-panel";
 import { buildBannerHtml, type BannerNotificationOptions } from "./notification-banner-html";
 
 export type { BannerNotificationOptions } from "./notification-banner-html";
@@ -82,6 +83,8 @@ export class NotificationBannerManager {
       },
     });
 
+    // Before `showInactive()`: clicking an Electron 45 panel activates Helm on macOS 26+ otherwise (`mac-panel.ts`).
+    preventPanelActivation(win);
     try { win.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
     if (process.platform === "darwin") {
       // CRITICAL: `skipTransformProcessType: true` prevents Electron from hiding Helm from Dock / Cmd+Tab.
