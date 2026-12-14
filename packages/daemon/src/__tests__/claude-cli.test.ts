@@ -49,6 +49,8 @@ if (mode === "hang") {
   out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working" } } });
   if (process.env.MOCK_CLAUDE_IGNORE_SIGINT) process.on("SIGINT", () => {});
   setInterval(() => {}, 1000);
+} else if (mode === "silent") {
+  setInterval(() => {}, 1000);
 } else if (mode === "error") {
   out({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login", total_cost_usd: 0 });
 } else {
@@ -132,11 +134,19 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
   } as unknown as AgentRole;
   const thread = { id: "thr_1", roleId: role.id, status: "active" } as unknown as Thread;
   const history: ThreadMessage[] = [];
-  const say = (content: string, authorType: ThreadMessage["authorType"] = "owner", authorId = "owner") => {
-    history.push({ id: `msg_${String(++n).padStart(4, "0")}`, content, authorType, authorId, authorName: authorType === "owner" ? "Owner" : "Coder" } as ThreadMessage);
+  const say = (content: string, authorType: ThreadMessage["authorType"] = "owner", authorId = "owner", runId?: string) => {
+    const m = { id: `msg_${String(++n).padStart(4, "0")}`, content, authorType, authorId, authorName: authorType === "owner" ? "Owner" : "Coder", ...(runId ? { runId } : {}) } as ThreadMessage;
+    history.push(m);
+    return m;
+  };
+  /** A run on another thread (e.g. the parent chat that messages this one with helm_thread_send). */
+  const foreignRun = (threadId = "thr_parent") => {
+    const run = { id: `run_${++n}`, podId: "pod_1", status: "completed", threadId } as unknown as AgentRun;
+    runs.set(run.id, run);
+    return run;
   };
   const newRun = () => {
-    const run = { id: `run_${++n}`, podId: "pod_1", status: "queued" } as unknown as AgentRun;
+    const run = { id: `run_${++n}`, podId: "pod_1", status: "queued", threadId: "thr_1" } as unknown as AgentRun;
     runs.set(run.id, run);
     return run;
   };
@@ -148,7 +158,7 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
     system,
     requester: { type: "owner", id: "owner", name: "Owner" } as AcpTurnInput["requester"],
   });
-  return { runner, events, statuses, tokens, role, thread, say, turn };
+  return { runner, events, statuses, tokens, role, thread, say, turn, foreignRun };
 }
 
 beforeEach(() => rmSync(LOG, { force: true }));
@@ -313,9 +323,10 @@ describe("ClaudeCliRunner", () => {
   test("follow-up turn resumes the Claude session and sends only new messages", async () => {
     const h = harness();
     h.say("First question");
-    await h.runner.runTurn(h.turn());
+    const first = h.turn();
+    await h.runner.runTurn(first);
     const sessionId = h.runner.sessionInfo("thr_1")!.sessionId;
-    h.say("All clean.", "agent", "role_1");
+    h.say("All clean.", "agent", "role_1", first.run.id);
     h.say("Second question");
     const res = await h.runner.runTurn(h.turn());
     expect(res.stopReason).toBe("end_turn");
@@ -331,6 +342,67 @@ describe("ClaudeCliRunner", () => {
 
     h.runner.dropSession("thr_1");
     expect(h.runner.hasSession("thr_1")).toBe(false);
+  });
+
+  test("same-role messages sent from another thread are delivered and labelled; own replies are not echoed", async () => {
+    const h = harness();
+    h.say("First question");
+    const first = h.turn();
+    await h.runner.runTurn(first);
+    h.say("All clean.", "agent", "role_1", first.run.id);
+    // The parent chat runs the same role and steers this thread via helm_thread_send.
+    const parent = h.foreignRun("thr_parent");
+    h.say("URGENT: stop and use the background tab instead", "agent", "role_1", parent.id);
+    h.say("No run id on this one", "agent", "role_1");
+    const res = await h.runner.runTurn(h.turn());
+    expect(res.stopReason).toBe("end_turn");
+    const stdin = calls()[1]!.stdin;
+    expect(stdin).toContain("(agent, from another thread thr_parent): URGENT: stop and use the background tab instead");
+    expect(stdin).toContain("(agent, from another thread): No run id on this one");
+    expect(stdin).not.toContain("All clean.");
+    expect(stdin).not.toContain("[system] Continue.");
+  });
+
+  test("cancel after output (case A): the next turn gets messages that arrived meanwhile, not the cancelled reply or the answered prompt", async () => {
+    const h = harness({ MOCK_CLAUDE_MODE: "hang" });
+    const m1 = h.say("M1 do the long browser job");
+    const input = h.turn();
+    const p = h.runner.runTurn(input);
+    const start = Date.now();
+    while (!h.events.some((e) => e.type === "message.delta") && Date.now() - start < 10_000) await Bun.sleep(20);
+    // M2 arrives from the parent thread (same role) while run 1 is busy.
+    const parent = h.foreignRun("thr_parent");
+    const m2 = h.say("M2 STOP, owner changed their mind", "agent", "role_1", parent.id);
+    expect(h.runner.cancel(input.run.id)).toBe(true);
+    const res = await p;
+    expect(res).toMatchObject({ stopReason: "cancelled", text: "Working" });
+    // The runtime persists run 1's partial reply under the run id.
+    h.say(res.text, "agent", "role_1", input.run.id);
+    (h.runner as any).opts.env.MOCK_CLAUDE_MODE = "normal";
+    expect((await h.runner.runTurn(h.turn())).stopReason).toBe("end_turn");
+    const stdin = calls()[1]!.stdin;
+    expect(stdin).toContain(`[${m2.id}]`);
+    expect(stdin).toContain("M2 STOP, owner changed their mind");
+    expect(stdin).not.toContain(m1.content);
+    expect(stdin).not.toContain("Working");
+    expect(stdin).toContain("previous turn was stopped");
+  });
+
+  test("cancel before any output (case B): the unanswered message is delivered again", async () => {
+    const h = harness({ MOCK_CLAUDE_MODE: "silent" });
+    const m1 = h.say("M1 please answer me");
+    const input = h.turn();
+    const p = h.runner.runTurn(input);
+    const start = Date.now();
+    while (!h.runner.sessionInfo("thr_1") && Date.now() - start < 10_000) await Bun.sleep(20);
+    expect(h.runner.cancel(input.run.id)).toBe(true);
+    const res = await p;
+    expect(res).toMatchObject({ stopReason: "cancelled", text: "", toolCalls: [] });
+    (h.runner as any).opts.env.MOCK_CLAUDE_MODE = "normal";
+    expect((await h.runner.runTurn(h.turn())).stopReason).toBe("end_turn");
+    const second = calls()[1]!;
+    expect(second.args).toContain("--resume");
+    expect(second.stdin).toContain(`[${m1.id}] Owner (owner): M1 please answer me`);
   });
 
   test("starts a fresh session when the stored one is gone", async () => {
@@ -368,7 +440,9 @@ describe("ClaudeCliRunner", () => {
     expect(h.runner.cancel(input.run.id)).toBe(true);
     const res = await p;
     expect(res.stopReason).toBe("cancelled");
-    expect(res.text).toBe("");
+    // What streamed before Stop comes back so the runtime can persist it.
+    expect(res.text).toBe("Working");
+    expect(res.messageId).toBe(h.events.find((e) => e.type === "message.delta")!.messageId);
     expect(() => process.kill(pid, 0)).toThrow();
     expect(existsSync(calls()[0]!.mcpPath)).toBe(false);
     expect(h.runner.cancel(input.run.id)).toBe(false);

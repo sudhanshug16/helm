@@ -2,7 +2,8 @@
 /**
  * A real ACP agent process for tests: JSON-RPC 2.0 over NDJSON on stdio.
  * Every inbound frame is appended to $MOCK_ACP_LOG. Prompt keywords drive
- * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, FSWRITE:<abs path>; a decision
+ * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, SLOWTOOLS (text + tool calls, then
+ * waits for cancel), SILENT (first turn: no output until cancel), FSWRITE:<abs path>; a decision
  * judge prompt ("Evaluate this tool call") answers YES, or NO for `rm -rf /`
  * (JUDGE_PERMISSION first asks for a permission and reports the outcome);
  * anything else streams a greeting with thought/tool/plan/usage updates.
@@ -133,6 +134,27 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
     update(sid, { sessionUpdate: "tool_call", toolCallId: `para-b-${s.turns}`, title: "Click", kind: "fetch", status: "completed" });
     chunk(sid, "\nDone.");
     return done("end_turn");
+  }
+
+  const waitCancel = () => new Promise<void>((r) => {
+    s.onCancel = r;
+    if (s.cancelled) r();
+  });
+
+  if (text.includes("SILENT") && s.turns === 1) {
+    // First turn only: no output at all until cancelled.
+    await waitCancel();
+    return done("cancelled");
+  }
+
+  if (text.includes("SLOWTOOLS")) {
+    // Commentary, one finished tool call, one still running, then wait for cancel.
+    chunk(sid, "Driving the browser.");
+    update(sid, { sessionUpdate: "tool_call", toolCallId: `bt-a-${s.turns}`, title: "helm_browser_action click", kind: "fetch", status: "in_progress" });
+    update(sid, { sessionUpdate: "tool_call_update", toolCallId: `bt-a-${s.turns}`, status: "completed", rawOutput: { ok: true } });
+    update(sid, { sessionUpdate: "tool_call", toolCallId: `bt-b-${s.turns}`, title: "helm_browser_action snapshot", kind: "fetch", status: "in_progress" });
+    await waitCancel();
+    return done("cancelled");
   }
 
   if (text.includes("SLOW")) {

@@ -487,6 +487,7 @@ export class HelmDaemon {
       cli: this.cli,
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
+      cancelRun: (runId) => this.runtime.cancelRun(runId),
     });
     registerSelfConfigTools(this.tools, {
       core: this.core,

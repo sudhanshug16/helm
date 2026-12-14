@@ -122,6 +122,32 @@ describe("useHelmStore: live tool calls", () => {
     expect(state.streaming[messageId]).toBeUndefined();
   });
 
+  test("a cancelled run's persisted tool-only reply replaces its live rows once, with no duplicate and nothing hidden", () => {
+    let state = receive(initial, tool(call("c1")));
+    state = receive(state, tool(call("c1", { status: "succeeded" })));
+    state = receive(state, tool(call("c2")));
+    // Stop: the run goes cancelled first (live rows cleared) and the salvaged reply arrives after.
+    state = receive(state, { type: "run.finished", run: run("cancelled") });
+    expect(state.streaming).toEqual({});
+    const salvaged = persisted({
+      content: "",
+      toolCalls: [call("c1", { status: "succeeded" }), call("c2", { status: "failed", error: "Cancelled: the run was stopped before this call finished." })],
+    });
+    state = receive(state, { type: "message.created", message: salvaged });
+    expect(state.messages[threadId]).toHaveLength(1);
+    expect(state.streaming).toEqual({});
+    // A straggling live frame for an already persisted call does not bring back a second row.
+    state = receive(state, tool(call("c2", { status: "running" })));
+    expect(state.streaming).toEqual({});
+    expect(receive(state, { type: "message.created", message: salvaged }).messages[threadId]).toHaveLength(1);
+
+    renderState({ roles: [orchestrator], threads: [mainThread], runs: [run("cancelled")], messageCursors: {}, streaming: {}, messages: state.messages });
+    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    expect(html).toContain('data-tool-calls-group="2"');
+    expect(html).toContain("2 tool calls · 1 failed");
+    expect(html).not.toContain("data-live-tool-feed");
+  });
+
   test("selectStreamSignal changes as live tool calls appear, change status and gain output", () => {
     const signal = (state: HelmState) => selectStreamSignal(threadId)(state);
     let state = receive(initial, tool(call("c1")));

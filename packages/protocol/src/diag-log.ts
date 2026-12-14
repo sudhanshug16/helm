@@ -66,13 +66,14 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, (_m, scheme: string) => `${scheme} ${REDACTED}`],
   // JWTs.
   [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, REDACTED],
-  // Provider keys: OpenAI / Anthropic (sk-, sk-ant-), Google (AIza), GitHub (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_), Slack (xox?-), Helm (helm_).
+  // Provider keys: OpenAI / Anthropic (sk-, sk-ant-), Google (AIza), GitHub (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_), Slack (xox?-),
+  // Helm (`helm_` + random body; Helm tool names and tags such as `helm_browser_action` / `<helm_point_context>` stay readable).
   [/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED],
   [/\bAIza[0-9A-Za-z_-]{16,}/g, REDACTED],
   [/\bgh[pousr]_[A-Za-z0-9]{12,}/g, REDACTED],
   [/\bgithub_pat_[A-Za-z0-9_]{12,}/g, REDACTED],
   [/\bxox[abposre]-[A-Za-z0-9-]{6,}/g, REDACTED],
-  [/\bhelm_[A-Za-z0-9_-]{8,}/g, REDACTED],
+  [/\bhelm_[A-Za-z0-9_-]{8,}/g, (m) => (isHelmSecret(m) ? REDACTED : m)],
   // URLs: drop credentials, query strings and fragments (keep scheme, host, path).
   [/\b([a-z][a-z0-9+.-]{1,20}):\/\/([^\s"'<>`/?#@]*@)?([^\s"'<>`?#]*)(\?[^\s"'<>`#]*)?(#[^\s"'<>`]*)?/gi,
     (_m, scheme: string, _cred: string | undefined, rest: string, query: string | undefined, hash: string | undefined) =>
@@ -87,6 +88,21 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
   // Email addresses.
   [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "<email>"],
 ];
+
+/**
+ * True for `helm_`-prefixed values that look like credentials rather than identifiers. Helm tool names,
+ * settings keys and tags are lowercase snake_case words (`helm_thread_send`, `helm_t3_thread_send`,
+ * `helm_point_context`); tokens carry random material: uppercase letters (base64 / base64url), a long
+ * segment mixing letters and digits or made of digits (hex, ULIDs), or one very long segment.
+ */
+export function isHelmSecret(value: string): boolean {
+  if (!value.startsWith("helm_")) return false;
+  const body = value.slice(5);
+  if (body.length < 8) return false;
+  if (/[A-Z]/.test(body)) return true;
+  return body.split(/[_-]/).some((seg) =>
+    seg.length >= 24 || (seg.length >= 6 && /\d/.test(seg) && /[a-z]/.test(seg)) || (seg.length >= 8 && /^\d+$/.test(seg)));
+}
 
 /** Strip tokens, API keys, URL query strings, home-directory user names and emails from free text. */
 export function redactDiagText(text: string): string {

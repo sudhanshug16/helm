@@ -1,0 +1,113 @@
+import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
+
+/** What the prompt helpers need from core: which thread a run belongs to, and thread lineage. */
+export interface PromptCore {
+  runs: { get(id: string): { threadId: string } | undefined };
+  getThread?(id: string): Pick<Thread, "id" | "parentThreadId" | "branchFromMessageId"> | undefined;
+}
+
+/** Who a history message came from, relative to the agent running this thread. */
+export type MessageOrigin = "own" | "same_role_elsewhere" | "other";
+
+/**
+ * Classify thread messages for one agent turn. A message is this thread's **own** prior reply only
+ * when the thread's role wrote it from a run of this thread (or of a thread this one was forked
+ * from, whose copied history it inherits). A message the same role posted from another thread
+ * (`helm_thread_send` / `helm_thread_reply` from a parent or sibling chat, a handoff result) is an
+ * incoming message, never the agent's own utterance, even though `authorId` matches.
+ */
+export function messageOrigins(core: PromptCore, role: Pick<AgentRole, "id">, thread: Pick<Thread, "id">): {
+  origin: (m: ThreadMessage) => MessageOrigin;
+  /** Thread the same-role message was sent from, when known. */
+  sourceThread: (m: ThreadMessage) => string | undefined;
+} {
+  const own = new Set<string>([thread.id]);
+  // Forks carry copies of the parent's history (with the parent's run ids) up to the branch point.
+  let cur = core.getThread?.(thread.id);
+  for (let depth = 0; cur?.branchFromMessageId && cur.parentThreadId && depth < 20; depth++) {
+    own.add(cur.parentThreadId);
+    cur = core.getThread?.(cur.parentThreadId);
+  }
+  const runThread = (runId: string): string | undefined => {
+    try {
+      return core.runs.get(runId)?.threadId;
+    } catch {
+      return undefined;
+    }
+  };
+  const origin = (m: ThreadMessage): MessageOrigin => {
+    if (m.authorType !== "agent" || m.authorId !== role.id) return "other";
+    if (!m.runId) return "same_role_elsewhere";
+    const t = runThread(m.runId);
+    // An unknown run (pruned / remote) cannot be proven foreign: keep the historical "own" reading.
+    return t === undefined || own.has(t) ? "own" : "same_role_elsewhere";
+  };
+  return { origin, sourceThread: (m) => (m.runId ? runThread(m.runId) : undefined) };
+}
+
+export interface PromptCursor {
+  /** First prompt of a harness session: send the whole transcript. */
+  fresh: boolean;
+  /** Last thread message the harness session already processed. */
+  lastMessageId?: string;
+  /** The session's previous turn was cancelled / interrupted before it finished. */
+  interrupted?: boolean;
+}
+
+/**
+ * The prompt lines for one harness turn (shared by generic ACP, `codex app-server` and the `claude`
+ * CLI): the whole transcript on a fresh session, else every message after `lastMessageId` except
+ * this thread's own prior replies (the harness already has those). Messages the same role sent
+ * from another thread are always delivered and labelled so the model reads them as instructions.
+ */
+export function promptLines(
+  input: { history: ThreadMessage[]; note?: string; role: Pick<AgentRole, "id">; thread: Pick<Thread, "id"> },
+  cursor: PromptCursor,
+  core: PromptCore,
+): string[] {
+  const { origin, sourceThread } = messageOrigins(core, input.role, input.thread);
+  const fmt = (m: ThreadMessage): string => {
+    const o = origin(m);
+    let tag: string = m.authorType;
+    if (o === "own") tag = `${m.authorType}, you`;
+    else if (o === "same_role_elsewhere") {
+      const from = sourceThread(m);
+      tag = `${m.authorType}, from another thread${from && from !== input.thread.id ? ` ${from}` : ""}`;
+    }
+    return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${m.content}`;
+  };
+  let msgs: ThreadMessage[];
+  if (cursor.fresh) {
+    msgs = input.history.filter((m) => m.content.trim());
+  } else {
+    const last = cursor.lastMessageId;
+    const idx = last ? input.history.findIndex((m) => m.id === last) : -1;
+    const after = idx >= 0 ? input.history.slice(idx + 1) : last ? input.history.filter((m) => m.id > last) : input.history;
+    msgs = after.filter((m) => m.content.trim() && origin(m) !== "own");
+  }
+  const lines: string[] = [];
+  if (!cursor.fresh && cursor.interrupted) {
+    lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");
+  }
+  lines.push(...msgs.map(fmt));
+  if (input.note) lines.push(`[system] ${input.note}`);
+  if (!msgs.length && !input.note) {
+    lines.push(cursor.fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
+  }
+  return lines;
+}
+
+/**
+ * Where a harness session's cursor lands after a turn. A completed turn processed everything up to
+ * `lastSeen`. A cancelled / failed turn only counts as having processed its prompt when it already
+ * produced output (text or tool calls); otherwise the next turn re-delivers those messages.
+ * Messages that arrived during the turn are newer than `lastSeen`, so they are always delivered next.
+ */
+export function nextCursor(
+  previous: string | undefined,
+  lastSeen: string | undefined,
+  outcome: { completed: boolean; producedOutput: boolean },
+): string | undefined {
+  if (!lastSeen) return previous;
+  return outcome.completed || outcome.producedOutput ? lastSeen : previous;
+}

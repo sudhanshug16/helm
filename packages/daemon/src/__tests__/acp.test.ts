@@ -408,7 +408,8 @@ describe("ACP agent runs inside Helm", () => {
     const cancelled = await t.daemon.runtime.waitForRun(r3);
     expect(cancelled.status).toBe("cancelled");
     await until(() => !t.daemon.runtime.acp?.busy(thread.id));
-    expect(t.daemon.core.threads.transcript(thread.id).some((m) => m.runId === r3)).toBe(false);
+    // What streamed before Stop stays in the transcript (same id as the live deltas).
+    expect(t.daemon.core.threads.transcript(thread.id).filter((m) => m.runId === r3).map((m) => m.content)).toEqual(["working…"]);
 
     // Cancel while parked on a decision: the pending permission request is answered `cancelled`.
     const r4 = await send(thread.id, "PERMISSION:delete");

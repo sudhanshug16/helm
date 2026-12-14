@@ -15,7 +15,7 @@ import {
 } from "@helm/protocol";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { publishToolCall } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { DecisionModelGate } from "../policy/decision-model";
 import type { EventHub } from "../stream/event-hub";
@@ -39,6 +39,7 @@ import {
 import { ClaudeCliRunner } from "./claude-cli";
 import { CodexAppServerRunner } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
+import { nextCursor, promptLines } from "./prompt";
 import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
@@ -94,8 +95,12 @@ interface Session {
   caps: Pick<AcpNewSessionResult, "configOptions" | "models" | "modes">;
   model: string;
   effort?: AgentRole["modelConfig"]["effort"];
-  /** Last thread message already sent to the agent. */
+  /** Last thread message the agent has processed. */
   lastMessageId?: string;
+  /** The session already received Helm's context block (first prompt sent). */
+  primed?: boolean;
+  /** The previous turn was cancelled before it finished. */
+  interrupted?: boolean;
   lastCostUsd: number;
   lastUsed: number;
 }
@@ -390,12 +395,20 @@ export class AcpRunner {
     conn.turns.set(session.sessionId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const prompt = this.buildPrompt(session, input);
+    session.primed = true;
+    session.interrupted = false;
     const lastSeen = input.history.at(-1)?.id;
     const startCost = session.lastCostUsd;
+    // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
+    const partial = (): AcpTurnResult => {
+      session.interrupted = true;
+      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: false, producedOutput: !!turn.text.trim() || turn.toolCalls.size > 0 });
+      return { text: turn.text.trim(), messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+    };
     try {
       const res = await acp.prompt(conn.proc, session.sessionId, prompt);
-      if (lastSeen) session.lastMessageId = lastSeen;
-      if (turn.cancelled) return { ...cancelled(), toolCalls: [...turn.toolCalls.values()] };
+      if (turn.cancelled || res?.stopReason === "cancelled") return partial();
+      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
       const usage = res?.usage ?? undefined;
       const costUsd = Math.max(0, session.lastCostUsd - startCost);
       if (usage || costUsd) {
@@ -409,7 +422,8 @@ export class AcpRunner {
       const stopReason: AcpStopReason = res?.stopReason ?? "end_turn";
       return { text: turn.text.trim(), messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
     } catch (e) {
-      if (turn.cancelled) return { ...cancelled(), toolCalls: [...turn.toolCalls.values()] };
+      if (turn.cancelled) return partial();
+      session.interrupted = true;
       if (!conn.proc.alive) this.dropAcpSession(input.thread.id);
       throw e;
     } finally {
@@ -421,20 +435,8 @@ export class AcpRunner {
   }
 
   private buildPrompt(session: Session, input: AcpTurnInput): AcpContentBlock[] {
-    const fresh = !session.lastMessageId;
-    const fmt = (m: ThreadMessage) =>
-      `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}${m.authorType === "agent" && m.authorId === input.role.id ? ", you" : ""}): ${m.content}`;
-    let msgs: ThreadMessage[];
-    if (fresh) {
-      msgs = input.history.filter((m) => m.content.trim());
-    } else {
-      const idx = input.history.findIndex((m) => m.id === session.lastMessageId);
-      const after = idx >= 0 ? input.history.slice(idx + 1) : input.history.filter((m) => m.id > (session.lastMessageId as string));
-      msgs = after.filter((m) => m.content.trim() && !(m.authorType === "agent" && m.authorId === input.role.id));
-    }
-    const lines = msgs.map(fmt);
-    if (input.note) lines.push(`[system] ${input.note}`);
-    if (!lines.length) lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
+    const fresh = !session.primed;
+    const lines = promptLines(input, { fresh: !session.lastMessageId, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core);
     const blocks: AcpContentBlock[] = [];
     if (fresh) {
       blocks.push({

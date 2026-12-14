@@ -46,6 +46,8 @@ export interface ToolServices {
   cli: CliRunner;
   android: AndroidCommandQueue;
   slack: () => SlackConnector | undefined;
+  /** Cancel a run through the agent runtime (same path as the owner's Stop button). Defaults to `core.cancelRun`. */
+  cancelRun?: (runId: string) => unknown;
 }
 
 const TaskRef = z.string().min(1).describe("Task id (task_...) or key (T-12)");
@@ -401,12 +403,37 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_thread_send",
     title: "Message thread agent",
-    description: "Post to a thread and wake its agent (message another agent).",
-    input: z.object({ threadId: ThreadId, content: z.string().min(1), wake: z.boolean().default(true) }),
+    description:
+      "Post to a thread and wake its agent (message another agent). If that agent is mid-turn, the message normally queues until " +
+      "the turn ends; pass interrupt: true for an urgent correction or stop so its current run is cancelled and it restarts at once " +
+      "with this message. The result reports interruptedRunIds and queuedBehindActiveRun.",
+    input: z.object({
+      threadId: ThreadId,
+      content: z.string().min(1),
+      wake: z.boolean().default(true),
+      interrupt: z.boolean().default(false).describe("Cancel the thread's running turn(s) first so this message takes effect immediately"),
+    }),
     policyName: "helm.thread.send",
     riskClass: "low_write",
     target: (i) => i.threadId,
-    run: async (i, ctx) => core.sendToThread(i.threadId, { ...authorOf(core, ctx), content: i.content, wake: i.wake }),
+    run: async (i, ctx) => {
+      // Never cancel the calling run itself (an agent messaging its own thread).
+      const active = core.listActiveRuns().filter((r) => r.threadId === i.threadId && r.id !== ctx.runId);
+      const interruptedRunIds: string[] = [];
+      if (i.interrupt) {
+        for (const run of active) {
+          try {
+            (s.cancelRun ?? ((id: string) => core.cancelRun(id)))(run.id);
+            interruptedRunIds.push(run.id);
+          } catch {
+            // finished concurrently
+          }
+        }
+      }
+      const result = core.sendToThread(i.threadId, { ...authorOf(core, ctx), content: i.content, wake: i.wake });
+      const stillActive = core.listActiveRuns().some((r) => r.threadId === i.threadId && r.id !== ctx.runId && r.id !== result.runId);
+      return { ...result, interruptedRunIds, queuedBehindActiveRun: !!result.runId && stillActive };
+    },
   });
 
   t({

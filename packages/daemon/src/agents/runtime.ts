@@ -15,13 +15,14 @@ import {
   type ThreadMessage,
   type ToolCall,
 } from "@helm/protocol";
+import { messageOrigins, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import type { LlmBlock, LlmMessage, LlmRouter, LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
 import { postAgentMessage } from "./messages";
-import { publishToolCall } from "./tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall } from "./tool-call-stream";
 import { macroPromptSection } from "./macro-tools";
 import { roleHasMcpTools, type McpServerAccessInfo } from "./mcp-access";
 import { toolJsonSchema, type ToolContext, type ToolRegistry } from "./tool-registry";
@@ -47,6 +48,12 @@ interface RunState {
   toolCalls: ToolCall[];
   /** Message id of the current LLM iteration: its `message.delta` and live `message.tool_call` frames share it. */
   messageId?: MessageId;
+  /** Text streamed so far in the current LLM iteration (salvaged when the run is cancelled). */
+  partialText: string;
+  /** Tool call currently executing (not yet in `toolCalls`). */
+  inflight?: ToolCall;
+  /** A cancelled run's partial output was already persisted. */
+  salvaged?: boolean;
   turns: number;
   hop: number;
   abort: AbortController;
@@ -201,8 +208,11 @@ export class AgentRuntime {
       if (e.type === "run.started" && run.status === "queued") this.defer(() => this.execute(run.id));
       else if (run.status === "waiting_decision" && !this.active.has(run.id)) this.defer(() => this.reconcileDecision(run.id));
       else if (isTerminalRunStatus(run.status)) {
-        this.states.get(run.id)?.abort.abort(new Error(`run ${run.status}`));
+        const state = this.states.get(run.id);
+        state?.abort.abort(new Error(`run ${run.status}`));
         this.states.delete(run.id);
+        // Direct-API run stopped mid-flight / parked: keep what it streamed (text + tool calls) in the transcript.
+        if (state && run.status === "cancelled") this.defer(async () => this.salvageCancelled(state));
         this.live.delete(run.id);
         this.acp?.cancel(run.id);
         if (!remote && e.type === "run.finished" && run.status !== "cancelled") this.returnHandoff(run);
@@ -353,6 +363,15 @@ export class AgentRuntime {
     });
   }
 
+  /**
+   * Cancel a run exactly like the owner's Stop button (`runs.cancel`): the run goes `cancelled`, and
+   * this runtime reacts to that status by aborting the direct-API loop or cancelling the harness turn.
+   * Whatever the run streamed so far is persisted to the transcript as it unwinds.
+   */
+  cancelRun(runId: string): AgentRun {
+    return this.deps.core.cancelRun(runId);
+  }
+
   /* ------------------------------ execution ------------------------------ */
 
   async execute(runId: string, note?: string): Promise<void> {
@@ -387,8 +406,9 @@ export class AgentRuntime {
         requester: requesterOf(history),
         system: this.systemPrompt(role, thread),
         tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
-        messages: toLlmHistory(history, role, note),
+        messages: toLlmHistory(history, role, thread, core, note),
         toolCalls: [],
+        partialText: "",
         turns: 0,
         hop,
         abort: new AbortController(),
@@ -417,11 +437,14 @@ export class AgentRuntime {
       requester: requesterOf(history),
     });
     const now = core.runs.get(run.id);
-    if (!now || isTerminalRunStatus(now.status)) return;
-    if (res.stopReason === "cancelled") {
-      core.updateRunStatus(run.id, "cancelled", { summary: "Cancelled by the ACP agent" });
+    if (!now) return;
+    if (now.status === "cancelled" || res.stopReason === "cancelled") {
+      // Stopped (owner / interrupt) or cancelled by the harness: keep the streamed text + tool calls.
+      this.persistCancelled({ run, role, thread, toolCalls: res.toolCalls }, res.text, res.messageId);
+      if (!isTerminalRunStatus(now.status)) core.updateRunStatus(run.id, "cancelled", { summary: "Cancelled by the ACP agent" });
       return;
     }
+    if (isTerminalRunStatus(now.status)) return;
     const state: FinishState = { run, role, thread, toolCalls: res.toolCalls };
     if (res.stopReason === "refusal") this.finish(state, res.text || "The agent declined this request.", res.messageId, "refusal");
     else if (res.stopReason === "max_turn_requests") this.finish(state, res.text || "Stopped: the ACP agent hit its turn limit.", res.messageId, "turn_limit");
@@ -480,6 +503,8 @@ export class AgentRuntime {
         "Messages in history are prefixed with [message id] author (type). Cite message ids as provenance when recording facts or proposing boundaries.",
         "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
         "When handling browser work directly in the browser worker or if handoff is unavailable, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
+        "To steer another thread's agent while it is running (an urgent correction, \"stop\", a changed requirement), call helm_thread_send with interrupt: true: its current turn is cancelled and it restarts immediately with your message. Without interrupt the message queues until that turn finishes; the result's queuedBehindActiveRun tells you when that happened.",
+        "When driving the owner's own browser (helm_browser_open mode \"user-chrome\") in the background, open a background sub-tab (newTab: true, activate: false) instead of taking over the owner's active tab, and close it when you are done.",
         "When the user refers to what they are looking at or something they checked recently (\"this order\", \"the thread I just had open\", \"the page from a minute ago\"), call helm_user_activity to see their current Helm view and recent navigation (Web Apps, Browser tabs, Board tasks, threads, Macros, Clips) before asking.",
         "Reply with your final answer as plain text when you are done.",
       ].join("\n"),
@@ -537,6 +562,7 @@ export class AgentRuntime {
       state.turns++;
       const messageId = newId("message") as MessageId;
       state.messageId = messageId;
+      state.partialText = "";
       const res = await llm.complete({
         config: state.role.modelConfig,
         system: state.system,
@@ -545,6 +571,7 @@ export class AgentRuntime {
         signal: state.abort.signal,
         onTextDelta: (delta) => {
           if (!state.abort.signal.aborted) {
+            state.partialText += delta;
             hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta });
           }
         },
@@ -624,8 +651,16 @@ export class AgentRuntime {
         record.error = "invalid JSON input";
       } else {
         live();
+        state.inflight = record;
         const inv = await this.deps.tools.invoke(call.name, call.input, this.ctxFor(state));
-        if (state.abort.signal.aborted) return "parked";
+        if (state.abort.signal.aborted) {
+          // Cancelled while the tool ran: record its real outcome for the salvaged message.
+          if (inv.status === "ok") Object.assign(record, { status: "succeeded", output: inv.output });
+          else if (inv.status !== "needs_approval") Object.assign(record, { status: inv.status === "denied" ? "blocked" : "failed", error: inv.status === "denied" ? `DENIED by policy: ${inv.reason}` : `ERROR: ${inv.error}` });
+          if (inv.status !== "needs_approval") record.finishedAt = new Date().toISOString();
+          return "parked";
+        }
+        state.inflight = undefined;
         if (inv.status === "needs_approval") {
           state.pending = { calls, index: i, results, decisionId: inv.decision.id };
           record.status = "blocked";
@@ -745,6 +780,43 @@ export class AgentRuntime {
   }
 
   /**
+   * Persist a cancelled run's partial reply (streamed text and / or tool calls) under the message id
+   * its live frames used, so Stop never wipes the transcript. In-flight calls are settled as failed
+   * ("Cancelled"); the run keeps its terminal `cancelled` status. No-op when there is nothing to keep
+   * or the message already exists.
+   */
+  private persistCancelled(state: FinishState, text: string, messageId: MessageId): ThreadMessage | undefined {
+    const { core, logger } = this.deps;
+    const content = text.trim();
+    if (!content && !state.toolCalls.length) return undefined;
+    try {
+      if (core.threads.getMessage(messageId)) return undefined;
+      return postAgentMessage(core, state.thread.id, messageId, {
+        content,
+        authorId: state.role.id,
+        authorName: state.role.name,
+        runId: state.run.id,
+        toolCalls: finalizeCancelledToolCalls(state.toolCalls),
+      });
+    } catch (e) {
+      logger.warn("persisting cancelled run output failed", { runId: state.run.id, error: errorMessage(e) });
+      return undefined;
+    }
+  }
+
+  /** Direct-API run cancelled: persist the current iteration's streamed text and every tool call it ran. */
+  private salvageCancelled(state: RunState): void {
+    if (state.salvaged) return;
+    state.salvaged = true;
+    const toolCalls = [...state.toolCalls];
+    if (state.inflight && !toolCalls.some((c) => c.id === state.inflight?.id)) toolCalls.push(state.inflight);
+    // An iteration's commentary is posted before its tools run: then only the calls are new.
+    const posted = state.messageId ? !!this.deps.core.threads.getMessage(state.messageId) : true;
+    const messageId = posted || !state.messageId ? (newId("message") as MessageId) : state.messageId;
+    this.persistCancelled({ ...state, toolCalls }, posted ? "" : state.partialText, messageId);
+  }
+
+  /**
    * Side chats linked to a task: when the task landed during the run (core
    * auto-archived the chat) or an ephemeral agent finished its side chat,
    * archive it and post the outcome to the Task Board.
@@ -782,7 +854,8 @@ function requesterOf(history: ThreadMessage[]): { type: RequesterType; id: strin
   return { type: last.authorType as RequesterType, id: last.authorId, name: last.authorName || last.authorId };
 }
 
-function toLlmHistory(history: ThreadMessage[], role: AgentRole, note?: string): LlmMessage[] {
+function toLlmHistory(history: ThreadMessage[], role: AgentRole, thread: Thread, core: PromptCore, note?: string): LlmMessage[] {
+  const { origin, sourceThread } = messageOrigins(core, role, thread);
   const out: LlmMessage[] = [];
   const push = (r: "user" | "assistant", text: string) => {
     const last = out.at(-1);
@@ -791,8 +864,13 @@ function toLlmHistory(history: ThreadMessage[], role: AgentRole, note?: string):
   };
   for (const m of history) {
     if (!m.content.trim()) continue;
-    if (m.authorType === "agent" && m.authorId === role.id) push("assistant", m.content);
-    else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${m.content}`);
+    const o = origin(m);
+    if (o === "own") push("assistant", m.content);
+    else if (o === "same_role_elsewhere") {
+      // The same role writing from another thread (parent / sibling chat): an incoming instruction, not this thread's reply.
+      const from = sourceThread(m);
+      push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}, from another thread${from && from !== thread.id ? ` ${from}` : ""}): ${m.content}`);
+    } else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${m.content}`);
   }
   while (out[0]?.role === "assistant") out.shift();
   if (note) push("user", `[system] ${note}`);

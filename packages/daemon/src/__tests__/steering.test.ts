@@ -1,0 +1,313 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  ACP_DEFAULT_ALLOWED_TOOLS,
+  BUILDER_ROLE,
+  DEFAULT_RISK_VERDICTS,
+  type AgentRole,
+  type AgentRoleTemplate,
+  type HelmStreamEvent,
+  type RunId,
+  type ThreadId,
+  type ThreadMessage,
+} from "@helm/protocol";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { messageOrigins, nextCursor, promptLines } from "../acp/prompt";
+import { CANCELLED_TOOL_CALL_ERROR, finalizeCancelledToolCalls } from "../agents/tool-call-stream";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+/**
+ * Steering a running agent from another thread (same role on both sides, as in a parent chat and
+ * its background subtask), cancelled turns keeping their streamed output, and prompt cursors.
+ */
+
+const MOCK_AGENT = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
+const work = mkdtempSync(join(tmpdir(), "helm-steering-"));
+const LOG = join(work, "acp.log");
+
+let t: TestDaemon;
+let acpRole: AgentRole;
+let directRole: AgentRole;
+const events: HelmStreamEvent[] = [];
+
+const acpTemplate: AgentRoleTemplate = {
+  slug: "steer",
+  name: "Orchestrator",
+  description: "Same role on parent and child threads",
+  kind: "permanent",
+  defaultDomain: "engineering",
+  systemInstructions: "You orchestrate.",
+  modelConfig: { provider: "acp", model: "mock-large", acpCommand: process.execPath, acpArgs: [MOCK_AGENT], acpCwd: work, acpPreset: "custom" },
+  allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
+  allowedMcpServers: [],
+  policyProfile: { name: "steer", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
+  autoArchiveSideChats: true,
+  isDefaultPack: false,
+};
+
+type Frame = { dir: "in" | "out"; m: { method?: string; params?: any } };
+const prompts = (sessionId?: string): string[] =>
+  (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Frame) : [])
+    .filter((f) => f.dir === "in" && f.m.method === "session/prompt" && (!sessionId || f.m.params.sessionId === sessionId))
+    .map((f) => (f.m.params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n"));
+const sessionOf = (threadId: string) => t.daemon.runtime.acp?.sessionInfo(threadId)?.sessionId;
+const transcript = (threadId: string) => t.daemon.core.threads.transcript(threadId);
+const toolEvents = (runId: string) =>
+  events.filter((e): e is Extract<HelmStreamEvent, { type: "message.tool_call" }> => e.type === "message.tool_call" && e.runId === runId);
+
+async function ownerSend(threadId: string, content: string): Promise<string> {
+  return (await t.rpc("threads.send", { threadId, content })).runId as string;
+}
+
+/** A parent thread of the same role with one completed run (its run id marks messages it sends). */
+async function parentThread(role: AgentRole): Promise<{ threadId: string; runId: string }> {
+  const parent = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "parent" });
+  const runId = await ownerSend(parent.id, "hi from the owner");
+  expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+  return { threadId: parent.id, runId };
+}
+
+/** Post as the same role from the parent's run, exactly like `helm_thread_send` / `helm_thread_reply` do. */
+function postFromParent(threadId: string, role: AgentRole, parentRunId: string, content: string, wake = false) {
+  return t.daemon.core.sendToThread(threadId, {
+    authorType: "agent", authorId: role.id, authorName: role.name, runId: parentRunId as RunId, content, wake,
+  });
+}
+
+beforeAll(async () => {
+  t = await startDaemon({
+    env: { PATH: process.env.PATH ?? "", HOME: work, MOCK_ACP_LOG: LOG },
+    script: async (req, index) => {
+      const asked = JSON.stringify(req.messages);
+      if (asked.includes("HANG_AFTER_TOOL")) {
+        // Iteration 1 runs a tool; iteration 2 streams part of an answer and hangs until cancelled.
+        if (!asked.includes("tool_result")) return { toolCalls: [{ id: "toolu_list", name: "helm_task_list", input: {} }] };
+        req.onTextDelta?.("Half an ans");
+        await new Promise<void>((resolve) => {
+          if (req.signal?.aborted) resolve();
+          req.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("aborted");
+      }
+      return { text: `direct reply ${index}` };
+    },
+  });
+  acpRole = t.daemon.core.upsertRole({ role: acpTemplate }).role;
+  directRole = t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "steer-direct", name: "Orchestrator Direct" } }).role;
+  t.daemon.hub.subscribe((frame) => void events.push(frame.event));
+});
+
+afterAll(async () => {
+  await t.stop();
+  cleanupDirs();
+  rmSync(work, { recursive: true, force: true });
+});
+
+describe("prompt helpers", () => {
+  const role = { id: "agt_1" } as Pick<AgentRole, "id">;
+  const runs = new Map<string, { threadId: string }>([["run_own", { threadId: "thr_c" }], ["run_parent", { threadId: "thr_p" }], ["run_fork_src", { threadId: "thr_src" }]]);
+  const core = {
+    runs: { get: (id: string) => runs.get(id) },
+    getThread: (id: string) => (id === "thr_fork" ? { id, parentThreadId: "thr_src", branchFromMessageId: "msg_x" } : { id }),
+  } as any;
+  const msg = (id: string, content: string, extra: Partial<ThreadMessage> = {}) =>
+    ({ id, threadId: "thr_c", authorType: "agent", authorId: "agt_1", authorName: "Orchestrator", content, attachments: [], toolCalls: [], createdAt: "", ...extra }) as ThreadMessage;
+
+  test("own replies are only this thread's (or its fork source's) runs; same-role messages from elsewhere are incoming", () => {
+    const { origin } = messageOrigins(core, role, { id: "thr_c" });
+    expect(origin(msg("msg_1", "a", { runId: "run_own" as RunId }))).toBe("own");
+    expect(origin(msg("msg_2", "b", { runId: "run_parent" as RunId }))).toBe("same_role_elsewhere");
+    expect(origin(msg("msg_3", "c"))).toBe("same_role_elsewhere");
+    expect(origin(msg("msg_4", "d", { authorId: "agt_other" }))).toBe("other");
+    expect(origin(msg("msg_5", "e", { authorType: "owner", authorId: "owner" }))).toBe("other");
+    // Unknown run (pruned / remote): cannot prove it foreign.
+    expect(origin(msg("msg_6", "f", { runId: "run_gone" as RunId }))).toBe("own");
+    // A fork's copied history keeps the source thread's run ids: still the agent's own replies.
+    expect(messageOrigins(core, role, { id: "thr_fork" }).origin(msg("msg_7", "g", { runId: "run_fork_src" as RunId }))).toBe("own");
+  });
+
+  test("follow-up prompts keep same-role steering messages and label them; never a bare Continue", () => {
+    const history = [
+      msg("msg_1", "M1 owner asks", { authorType: "owner", authorId: "owner", authorName: "Owner" }),
+      msg("msg_2", "my earlier answer", { runId: "run_own" as RunId }),
+      msg("msg_3", "URGENT: stop", { runId: "run_parent" as RunId }),
+    ];
+    const lines = promptLines({ history, role, thread: { id: "thr_c" } }, { fresh: false, lastMessageId: "msg_1" }, core);
+    expect(lines).toEqual(["[msg_3] Orchestrator (agent, from another thread thr_p): URGENT: stop"]);
+    const fresh = promptLines({ history, role, thread: { id: "thr_c" } }, { fresh: true }, core);
+    expect(fresh).toEqual([
+      "[msg_1] Owner (owner): M1 owner asks",
+      "[msg_2] Orchestrator (agent, you): my earlier answer",
+      "[msg_3] Orchestrator (agent, from another thread thr_p): URGENT: stop",
+    ]);
+    const interrupted = promptLines({ history: history.slice(0, 2), role, thread: { id: "thr_c" } }, { fresh: false, lastMessageId: "msg_1", interrupted: true }, core);
+    expect(interrupted[0]).toMatch(/previous turn was stopped/);
+    expect(interrupted.at(-1)).toBe("[system] Continue.");
+  });
+
+  test("cursor: completed turns advance; cancelled turns advance only once they produced output", () => {
+    expect(nextCursor("msg_0", "msg_1", { completed: true, producedOutput: false })).toBe("msg_1");
+    expect(nextCursor("msg_0", "msg_1", { completed: false, producedOutput: true })).toBe("msg_1");
+    expect(nextCursor("msg_0", "msg_1", { completed: false, producedOutput: false })).toBe("msg_0");
+    expect(nextCursor(undefined, "msg_1", { completed: false, producedOutput: false })).toBeUndefined();
+  });
+
+  test("finalizeCancelledToolCalls settles in-flight calls as failed and keeps finished ones", () => {
+    const out = finalizeCancelledToolCalls([
+      { id: "a", tool: "x", input: {}, status: "succeeded", startedAt: "t0", finishedAt: "t1" },
+      { id: "b", tool: "x", input: {}, status: "running", startedAt: "t0" },
+      { id: "c", tool: "x", input: {}, status: "pending", startedAt: "t0" },
+      { id: "d", tool: "x", input: {}, status: "blocked", startedAt: "t0", decisionId: "dec_1" },
+    ], "t9");
+    expect(out.map((c) => c.status)).toEqual(["succeeded", "failed", "failed", "blocked"]);
+    expect(out[1]).toMatchObject({ error: CANCELLED_TOOL_CALL_ERROR, finishedAt: "t9" });
+    expect(out[0]).toEqual({ id: "a", tool: "x", input: {}, status: "succeeded", startedAt: "t0", finishedAt: "t1" });
+  });
+});
+
+describe("ACP: same-role steering and cancelled turns", () => {
+  test("a same-role message from the parent thread reaches the child's reused session (not '[system] Continue.')", async () => {
+    const parent = await parentThread(acpRole);
+    const child = t.daemon.core.createThread({ roleId: acpRole.id, kind: "side_chat", title: "child" });
+    expect((await t.daemon.runtime.waitForRun(await ownerSend(child.id, "start the subtask"))).status).toBe("completed");
+    const sid = sessionOf(child.id)!;
+    const sent = postFromParent(child.id, acpRole, parent.runId, "URGENT from parent: use a background tab", true);
+    expect((await t.daemon.runtime.waitForRun(sent.runId!)).status).toBe("completed");
+    const prompt = prompts(sid).at(-1)!;
+    expect(prompt).toContain(`[${sent.message.id}] Orchestrator (agent, from another thread ${parent.threadId}): URGENT from parent: use a background tab`);
+    expect(prompt).not.toContain("[system] Continue.");
+    expect(prompt).not.toContain("start the subtask");
+  });
+
+  test("case A: Stop keeps streamed text + tool calls; the next turn gets the message that arrived meanwhile", async () => {
+    const parent = await parentThread(acpRole);
+    const child = t.daemon.core.createThread({ roleId: acpRole.id, kind: "side_chat", title: "case A" });
+    expect((await t.daemon.runtime.waitForRun(await ownerSend(child.id, "warm up"))).status).toBe("completed");
+    const sid = sessionOf(child.id)!;
+    const r1 = await ownerSend(child.id, "M1 SLOWTOOLS refund the order");
+    await until(() => toolEvents(r1).find((e) => e.toolCall.status === "running" && (e.toolCall.input as any)?.title?.includes("snapshot")));
+    const m2 = postFromParent(child.id, acpRole, parent.runId, "M2 owner changed their mind: stop").message;
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await t.daemon.runtime.waitForRun(r1)).status).toBe("cancelled");
+    const saved = await until(() => transcript(child.id).find((m) => m.runId === r1));
+    expect(saved.content).toBe("Driving the browser.");
+    expect(saved.id).toBe(toolEvents(r1)[0]!.messageId);
+    expect(saved.toolCalls.map((c) => [c.input && (c.input as any).title, c.status])).toEqual([
+      ["helm_browser_action click", "succeeded"],
+      ["helm_browser_action snapshot", "failed"],
+    ]);
+    expect(saved.toolCalls[1]!.error).toBe(CANCELLED_TOOL_CALL_ERROR);
+    expect(transcript(child.id).filter((m) => m.runId === r1)).toHaveLength(1);
+    expect(t.daemon.core.runs.get(r1)?.status).toBe("cancelled");
+    await until(() => !t.daemon.runtime.acp?.busy(child.id));
+
+    const r2 = t.daemon.core.startRun({ agentId: acpRole.id, threadId: child.id as ThreadId }).id;
+    expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
+    const prompt = prompts(sid).at(-1)!;
+    expect(prompt).toContain(`[${m2.id}]`);
+    expect(prompt).toContain("M2 owner changed their mind: stop");
+    expect(prompt).toContain("previous turn was stopped");
+    expect(prompt).not.toContain("M1 SLOWTOOLS");
+    expect(prompt).not.toContain("Driving the browser.");
+  });
+
+  test("case B: a turn cancelled before any output does not skip its unanswered message", async () => {
+    const child = t.daemon.core.createThread({ roleId: acpRole.id, kind: "side_chat", title: "case B" });
+    const r1 = await ownerSend(child.id, "M1 SILENT please answer");
+    await until(() => sessionOf(child.id) && prompts(sessionOf(child.id)).length === 1);
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await t.daemon.runtime.waitForRun(r1)).status).toBe("cancelled");
+    await until(() => !t.daemon.runtime.acp?.busy(child.id));
+    expect(transcript(child.id).some((m) => m.runId === r1)).toBe(false);
+    const m1 = transcript(child.id).find((m) => m.content.startsWith("M1 SILENT"))!;
+    const r2 = t.daemon.core.startRun({ agentId: acpRole.id, threadId: child.id as ThreadId }).id;
+    expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
+    const all = prompts(sessionOf(child.id));
+    expect(all).toHaveLength(2);
+    expect(all[1]).toContain(`[${m1.id}] Owner (owner): M1 SILENT please answer`);
+    // The session already has Helm's context: it is not re-sent.
+    expect(all[1]).not.toContain("<helm-context>");
+  });
+});
+
+describe("helm_thread_send", () => {
+  const invoke = (input: Record<string, unknown>, from: { threadId: string; runId: string }) =>
+    t.daemon.tools.invoke("helm_thread_send", input, {
+      roleId: acpRole.id,
+      runId: from.runId as RunId,
+      threadId: from.threadId as ThreadId,
+      requester: { type: "owner", id: "owner", name: "Owner" },
+    });
+
+  test("interrupt: true cancels the running turn and immediately runs a new one with the steering message", async () => {
+    const parent = await parentThread(acpRole);
+    const child = t.daemon.core.createThread({ roleId: acpRole.id, kind: "side_chat", title: "interrupt" });
+    expect((await t.daemon.runtime.waitForRun(await ownerSend(child.id, "warm up"))).status).toBe("completed");
+    const sid = sessionOf(child.id)!;
+    const r1 = await ownerSend(child.id, "SLOWTOOLS keep clicking");
+    await until(() => toolEvents(r1).some((e) => e.toolCall.status === "running"));
+
+    const res = await invoke({ threadId: child.id, content: "STOP: owner says use a background tab", interrupt: true }, parent);
+    expect(res.status).toBe("ok");
+    const out = (res as { output: any }).output;
+    const r2 = out.runId as string;
+    expect(typeof r2).toBe("string");
+    expect(r2).not.toBe(r1);
+    expect(out.interruptedRunIds).toEqual([r1]);
+    expect(out.queuedBehindActiveRun).toBe(false);
+    expect(t.daemon.core.runs.get(r1)?.status).toBe("cancelled");
+    expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
+    const prompt = prompts(sid).at(-1)!;
+    expect(prompt).toContain(`(agent, from another thread ${parent.threadId}): STOP: owner says use a background tab`);
+    expect(prompt).not.toContain("SLOWTOOLS");
+    // The interrupted turn's streamed work stays in the transcript.
+    expect(transcript(child.id).find((m) => m.runId === r1)?.toolCalls).toHaveLength(2);
+  });
+
+  test("without interrupt the message queues behind the running turn, and says so", async () => {
+    const parent = await parentThread(acpRole);
+    const child = t.daemon.core.createThread({ roleId: acpRole.id, kind: "side_chat", title: "queued" });
+    const r1 = await ownerSend(child.id, "SLOWTOOLS long job");
+    await until(() => toolEvents(r1).some((e) => e.toolCall.status === "running"));
+    const res = await invoke({ threadId: child.id, content: "FYI: also check the invoice" }, parent);
+    const out = (res as { output: any }).output;
+    const r2 = out.runId as string;
+    expect(out.interruptedRunIds).toEqual([]);
+    expect(out.queuedBehindActiveRun).toBe(true);
+    expect(t.daemon.core.runs.get(r2)?.status).toBe("queued");
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
+    expect(prompts(sessionOf(child.id)).at(-1)).toContain("FYI: also check the invoice");
+  });
+});
+
+describe("direct-API runtime", () => {
+  test("same-role messages from another thread are user turns, not the agent's own assistant turns", async () => {
+    const parent = await parentThread(directRole);
+    const child = t.daemon.core.createThread({ roleId: directRole.id, kind: "side_chat", title: "direct child" });
+    expect((await t.daemon.runtime.waitForRun(await ownerSend(child.id, "start"))).status).toBe("completed");
+    const sent = postFromParent(child.id, directRole, parent.runId, "URGENT: switch approach", true);
+    expect((await t.daemon.runtime.waitForRun(sent.runId!)).status).toBe("completed");
+    const req = t.llm.requests.at(-1)!;
+    const last = req.messages.at(-1)!;
+    expect(last.role).toBe("user");
+    expect(JSON.stringify(last.content)).toContain(`(agent, from another thread ${parent.threadId}): URGENT: switch approach`);
+    // The child's own earlier reply stays an assistant turn.
+    expect(req.messages.some((m) => m.role === "assistant" && JSON.stringify(m.content).includes("direct reply"))).toBe(true);
+  });
+
+  test("Stop mid-answer persists the streamed text and earlier tool calls under the live message id", async () => {
+    const thread = t.daemon.core.createThread({ roleId: directRole.id, kind: "side_chat", title: "direct cancel" });
+    const runId = await ownerSend(thread.id, "HANG_AFTER_TOOL please");
+    const delta = await until(() => events.find((e): e is Extract<HelmStreamEvent, { type: "message.delta" }> => e.type === "message.delta" && e.runId === runId));
+    await t.rpc("runs.cancel", { runId });
+    const saved = await until(() => transcript(thread.id).find((m) => m.runId === runId));
+    expect(saved.id).toBe(delta.messageId);
+    expect(saved.content).toBe("Half an ans");
+    expect(saved.toolCalls).toEqual([expect.objectContaining({ id: "toolu_list", tool: "helm_task_list", status: "succeeded" })]);
+    await Bun.sleep(50);
+    expect(transcript(thread.id).filter((m) => m.runId === runId)).toHaveLength(1);
+    expect(t.daemon.core.runs.get(runId)?.status).toBe("cancelled");
+  });
+});

@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DIAG_LOG_MAX_BYTES, DIAG_LOG_TOTAL_CAP_BYTES, DiagRing, formatDiagEntry, makeDiagEntry, parseDiagJsonl, redactDiagEntry, redactDiagText, redactDiagValue,
+  DIAG_LOG_MAX_BYTES, DIAG_LOG_TOTAL_CAP_BYTES, DiagRing, formatDiagEntry, isHelmSecret, makeDiagEntry, parseDiagJsonl, redactDiagEntry, redactDiagText, redactDiagValue,
   RotatingDiagLog, toDiagArea, type DiagLogEntry, type DiagLogFs,
 } from "../diag-log";
 import { openDiagLog } from "../diag-log-node";
@@ -39,6 +39,34 @@ describe("redaction", () => {
       expect(out).not.toContain(secret);
     }
     expect(out).toContain("Bearer [redacted]");
+  });
+
+  test("keeps Helm tool names and tags readable while redacting real helm_ tokens", () => {
+    const names = [
+      "helm_browser_action", "helm_browser_open", "helm_browser_close", "helm_browser_tabs", "helm_thread_send", "helm_thread_reply",
+      "helm_task_get", "helm_task_create", "helm_debug_chat", "helm_user_activity", "helm_dictation_dictionary_add",
+      "helm_t3_thread_send", "helm_t3_thread_start", "helm_handoff", "helm_hub_info", "helm_point_context",
+    ];
+    const text = `called ${names.join(", ")} and <helm_point_context>page</helm_point_context> then mcp__helm__helm_task_get`;
+    expect(redactDiagText(text)).toBe(text);
+    for (const name of names) expect(isHelmSecret(name)).toBe(false);
+
+    const tokens = [
+      "helm_live_0123456789abcdef",
+      "helm_0123456789abcdef0123456789abcdef",
+      "helm_Zx9-Qa_3kLmN0pR7sTuVwXyZ12345abcdeFGHIJ",
+      "helm_test_01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "helm_pat_12345678901234",
+      "helm_sk_abcdefghijklmnopqrstuvwxyzabcd",
+    ];
+    for (const token of tokens) {
+      expect(isHelmSecret(token)).toBe(true);
+      const out = redactDiagText(`token ${token} used by helm_thread_send`);
+      expect(out).toBe("token [redacted] used by helm_thread_send");
+    }
+    // Structured values: tool names survive, token-looking strings do not.
+    expect(redactDiagValue({ tool: "helm_browser_action", note: "key helm_live_0123456789abcdef" }))
+      .toEqual({ tool: "helm_browser_action", note: "key [redacted]" });
   });
 
   test("drops URL query strings, fragments and credentials but keeps scheme, host and path", () => {

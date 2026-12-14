@@ -32,7 +32,6 @@ import {
   type ReasoningEffort,
   type RiskClass,
   type Thread,
-  type ThreadMessage,
   type ToolCall,
   type ToolCallStatus,
 } from "@helm/protocol";
@@ -40,12 +39,13 @@ import type { Subprocess } from "bun";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { publishToolCall } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
+import { nextCursor, promptLines } from "./prompt";
 import { riskFor, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
@@ -541,7 +541,10 @@ interface Session {
   startModel?: string;
   startEffort?: string;
   approvalMode: ApprovalMode;
+  /** Last thread message the Codex thread has processed. */
   lastMessageId?: string;
+  /** The previous turn was cancelled / failed before it finished. */
+  interrupted?: boolean;
   usageTotal?: CodexTokenUsageBreakdown;
   lastUsed: number;
 }
@@ -798,26 +801,37 @@ export class CodexAppServerRunner {
     conn.turns.set(session.codexThreadId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const lastSeen = input.history.at(-1)?.id;
+    // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
+    const partial = (): AcpTurnResult => {
+      const text = this.turnText(turn);
+      session.interrupted = true;
+      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: false, producedOutput: !!text || turn.toolCalls.size > 0 });
+      return { text, messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+    };
     try {
-      const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", this.turnStartParams(session, input), { timeoutMs: this.timeout() });
+      const params = this.turnStartParams(session, input);
+      session.interrupted = false;
+      const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
       if (res?.turn?.id) {
         turn.turnId = res.turn.id;
         if (turn.interruptPending) this.interrupt(turn);
       }
       const done = await turn.completed;
-      if (lastSeen) session.lastMessageId = lastSeen;
       const toolCalls = [...turn.toolCalls.values()];
       this.recordUsage(turn);
-      if (turn.cancelled || done.status === "interrupted") return cancelled(toolCalls);
+      if (turn.cancelled || done.status === "interrupted") return partial();
       if (done.status === "failed") {
+        session.interrupted = true;
         const msg = done.error?.message || turn.lastError || "turn failed";
         throw new Error(`Codex: ${msg}${/(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
+      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
       return { text: this.turnText(turn), messageId, toolCalls, stopReason: "end_turn" };
     } catch (e) {
-      if (turn.cancelled) return cancelled([...turn.toolCalls.values()]);
+      if (turn.cancelled) return partial();
+      session.interrupted = true;
       if (!conn.proc.alive) this.forgetConn(conn);
       throw e;
     } finally {
@@ -853,19 +867,7 @@ export class CodexAppServerRunner {
 
   private buildPrompt(session: Session, input: AcpTurnInput): string {
     const fresh = !session.lastMessageId;
-    const fmt = (m: ThreadMessage) =>
-      `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}${m.authorType === "agent" && m.authorId === input.role.id ? ", you" : ""}): ${m.content}`;
-    let msgs: ThreadMessage[];
-    if (fresh) {
-      msgs = input.history.filter((m) => m.content.trim());
-    } else {
-      const idx = input.history.findIndex((m) => m.id === session.lastMessageId);
-      const after = idx >= 0 ? input.history.slice(idx + 1) : input.history.filter((m) => m.id > (session.lastMessageId as string));
-      msgs = after.filter((m) => m.content.trim() && !(m.authorType === "agent" && m.authorId === input.role.id));
-    }
-    const lines = msgs.map(fmt);
-    if (input.note) lines.push(`[system] ${input.note}`);
-    if (!lines.length) lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
+    const lines = promptLines(input, { fresh, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core);
     return fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
   }
 

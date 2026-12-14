@@ -30,7 +30,6 @@ import {
   type AgentRun,
   type ApprovalMode,
   type MessageId,
-  type ThreadMessage,
   type ToolCall,
 } from "@helm/protocol";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -39,12 +38,13 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { publishToolCall } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
 import { findExecutable, type Env } from "./presets";
+import { nextCursor, promptLines, type PromptCore } from "./prompt";
 import type { AcpRunnerOptions, AcpTurnInput, AcpTurnResult } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
@@ -306,7 +306,10 @@ interface Session {
   threadId: string;
   key: string;
   claudeSessionId: string;
+  /** Last thread message the Claude session has processed. */
   lastMessageId?: string;
+  /** The previous turn was cancelled / failed before it finished. */
+  interrupted?: boolean;
   pid: number;
   lastUsed: number;
 }
@@ -526,7 +529,16 @@ export class ClaudeCliRunner {
         attempt = await this.attempt(turn, input, { command, cwd, env, key, mcpConfigPath, config });
       }
       const toolCalls = [...turn.toolCalls.values()];
-      if (turn.cancelled) return cancelled(toolCalls);
+      if (turn.cancelled) {
+        // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
+        const text = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
+        const s = this.sessions.get(input.thread.id);
+        if (s) {
+          s.interrupted = true;
+          s.lastMessageId = nextCursor(s.lastMessageId, lastSeen, { completed: false, producedOutput: !!text || toolCalls.length > 0 });
+        }
+        return { text, messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
+      }
       const res = attempt.result;
       if (!res) {
         throw new Error(`Claude Code exited (${attempt.exit}) without a result${attempt.stderr ? `: ${attempt.stderr.trim().slice(-1000)}` : ""}`);
@@ -542,10 +554,14 @@ export class ClaudeCliRunner {
         });
       }
       if (res.isError || (res.subtype !== "success" && res.subtype !== "error_max_turns")) {
+        if (session) session.interrupted = true;
         const detail = res.errors.join("; ") || res.text || res.subtype;
         throw new Error(`Claude Code failed: ${detail}`.slice(0, 1000));
       }
-      if (session && lastSeen) session.lastMessageId = lastSeen;
+      if (session) {
+        session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
+        session.interrupted = false;
+      }
       const text = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim() || res.text.trim();
       return { text, messageId, toolCalls, stopReason: mapStopReason(res.subtype, res.stopReason) };
     } finally {
@@ -588,7 +604,7 @@ export class ClaudeCliRunner {
       approvalMode: this.opts.decisionGate?.getConfig().mode ?? "open",
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
     });
-    const prompt = buildClaudePrompt(input, fresh ? undefined : existing.lastMessageId);
+    const prompt = buildClaudePrompt(input, fresh ? {} : { lastMessageId: existing.lastMessageId, interrupted: existing.interrupted }, this.opts.core);
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
@@ -607,6 +623,7 @@ export class ClaudeCliRunner {
         key: l.key,
         claudeSessionId: sessionId,
         ...(s?.lastMessageId && s.claudeSessionId === sessionId ? { lastMessageId: s.lastMessageId } : {}),
+        ...(s?.interrupted && s.claudeSessionId === sessionId ? { interrupted: true } : {}),
         pid: child.pid ?? 0,
         lastUsed: Date.now(),
       });
@@ -766,22 +783,17 @@ export function helmSystemPrompt(system: string): string {
   ].join("\n");
 }
 
-/** stdin prompt: the whole thread on a fresh session, else only messages after `lastMessageId` (minus the agent's own). */
-export function buildClaudePrompt(input: Pick<AcpTurnInput, "history" | "note" | "role" | "thread">, lastMessageId?: string): string {
-  const fresh = !lastMessageId;
-  const fmt = (m: ThreadMessage) =>
-    `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}${m.authorType === "agent" && m.authorId === input.role.id ? ", you" : ""}): ${m.content}`;
-  let msgs: ThreadMessage[];
-  if (fresh) {
-    msgs = input.history.filter((m) => m.content.trim());
-  } else {
-    const idx = input.history.findIndex((m) => m.id === lastMessageId);
-    const after = idx >= 0 ? input.history.slice(idx + 1) : input.history.filter((m) => m.id > lastMessageId);
-    msgs = after.filter((m) => m.content.trim() && !(m.authorType === "agent" && m.authorId === input.role.id));
-  }
-  const lines = msgs.map(fmt);
-  if (input.note) lines.push(`[system] ${input.note}`);
-  if (!lines.length) lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
+/**
+ * stdin prompt: the whole thread on a fresh session, else only messages after `lastMessageId` minus
+ * this thread's own prior replies (same-role messages sent from other threads are always delivered).
+ */
+export function buildClaudePrompt(
+  input: Pick<AcpTurnInput, "history" | "note" | "role" | "thread">,
+  cursor: { lastMessageId?: string; interrupted?: boolean },
+  core: PromptCore,
+): string {
+  const fresh = !cursor.lastMessageId;
+  const lines = promptLines(input, { fresh, ...cursor }, core);
   return fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
 }
 
