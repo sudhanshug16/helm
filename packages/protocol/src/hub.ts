@@ -417,6 +417,8 @@ export const HubMasterTemplateSchema = z.object({
   name: z.string().trim().min(1).max(120).default("Workspace Template"),
   description: z.string().max(2000).optional(),
   updatedAt: z.string().optional(),
+  /** Route direct-API LLM requests through the hub proxy (CLIProxyAPI or vendor keys). Defaults to `dictation.proxyViaHub` when unset; only turned on once per pod. */
+  proxyLlm: z.boolean().optional(),
   webApps: z.array(HubTemplateWebAppSchema).default([]),
   agents: z.array(HubTemplateAgentSchema).default([]),
   routingRules: z.array(HubTemplateRoutingRuleSchema).default([]),
