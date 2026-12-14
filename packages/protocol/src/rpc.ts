@@ -81,6 +81,7 @@ import {
   AgentRun,
   AgentRunStatus,
   Thread,
+  ThreadBulkAction,
   ThreadKind,
   ThreadMessage,
   ThreadStatus,
@@ -919,7 +920,17 @@ export const RpcMethods = {
     "Search chats by title and message contents (every query word must match). One hit per thread, newest first, with the best matching message and a short redacted excerpt.",
   ),
   "threads.markRead": method(z.object({ threadId: ThreadId }), Ok, "Reset unread count."),
-  "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread."),
+  "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread (also clears its unread count)."),
+  "threads.unarchive": method(
+    z.object({ threadId: ThreadId }),
+    z.object({ thread: Thread }),
+    "Restore an archived thread to active, keeping its last-activity time.",
+  ),
+  "threads.bulk": method(
+    z.object({ threadIds: z.array(ThreadId).min(1).max(500), action: ThreadBulkAction }),
+    z.object({ updated: z.number().int().min(0), threadIds: z.array(ThreadId) }),
+    "Mark read, archive or unarchive many threads in one transaction. Unknown ids and no-op rows are skipped; role main threads are never archived. Returns the ids that changed.",
+  ),
 
   /* agents & runs */
   "agents.list": method(

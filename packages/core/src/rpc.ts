@@ -75,6 +75,11 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       core.archiveThread(p.threadId);
       return { ok: true as const };
     },
+    "threads.unarchive": async (p) => ({ thread: core.unarchiveThread(p.threadId) }),
+    "threads.bulk": async (p) => {
+      const changed = core.bulkUpdateThreads(p.threadIds, p.action);
+      return { updated: changed.length, threadIds: changed.map((thread) => thread.id) };
+    },
 
     "agents.list": async () => {
       const defaultRoleId = core.getDefaultRoleId();

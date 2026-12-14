@@ -3,7 +3,7 @@ import {
   type ClientUpdateRegistration, type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
   type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -27,6 +27,7 @@ import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAuto
 import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabNavigateInput, type DesktopTabOpenInput } from "../lib/desktop-bridge";
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
+import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
 import { NavScopeLockScheduler, type NavScope } from "../lib/nav-scope";
@@ -280,6 +281,21 @@ interface HelmStore extends Snapshot {
   threadId?: ThreadId;
   messageId?: ThreadMessage["id"];
   memoryEntity?: string;
+  /** The Chat view's Chats rail filter (`Recent` / `Unread` / `Archived`). */
+  chatListFilter: ChatListFilter;
+  /** Bumped by `openChatList` so the Chat view reopens its Chats rail. */
+  chatListNonce: number;
+  setChatListFilter(filter: ChatListFilter): void;
+  /** Show Chat with its Chats rail open on a filter (the sidebar's `+N more unread` opens `Unread`). */
+  openChatList(filter?: ChatListFilter): void;
+  /**
+   * Mark read / archive / unarchive many chats in one `threads.bulk` call (one pod transaction), falling back to
+   * per-thread `threads.markRead` / `threads.archive` on pods that predate it. Updates `threads` as soon as it lands;
+   * archiving the chat on screen moves Chat back to the main thread.
+   */
+  bulkUpdateThreads(threadIds: readonly ThreadId[], action: ThreadBulkAction): Promise<{ updated: number; threadIds: ThreadId[] }>;
+  /** Restore one archived chat. */
+  unarchiveThread(threadId: ThreadId): Promise<Thread>;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
   /** Active part of the Apps section; survives leaving and returning to the section. */
@@ -896,6 +912,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    chatListFilter: "active", chatListNonce: 0,
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
@@ -1295,6 +1312,52 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
+    setChatListFilter: (chatListFilter) => set({ chatListFilter }),
+    openChatList: (filter) => {
+      const state = get();
+      if (state.section !== "agents") {
+        const roleId = defaultRoleOf(state)?.id;
+        if (roleId) state.openAgent(roleId);
+        else state.navigate("agents");
+      }
+      set((current) => ({ ...(filter && { chatListFilter: filter }), chatListNonce: current.chatListNonce + 1 }));
+    },
+    bulkUpdateThreads: async (threadIds, action) => {
+      const ids = [...new Set(threadIds)];
+      if (!ids.length) return { updated: 0, threadIds: [] };
+      const state = get();
+      let changed: ThreadId[];
+      try {
+        const chunks: ThreadId[][] = [];
+        for (let i = 0; i < ids.length; i += 500) chunks.push(ids.slice(i, i + 500));
+        changed = [];
+        for (const chunk of chunks) changed.push(...(await state.call("threads.bulk", { threadIds: chunk, action })).threadIds);
+      } catch (error) {
+        if (!isMethodMissing(error)) throw error;
+        changed = await bulkFallback(state, ids, action);
+      }
+      if (changed.length) {
+        set((current) => {
+          const threads = applyThreadBulk(current.threads, changed, action, nowIso());
+          // Archiving the chat on screen lands on the default agent's main thread instead of a read-only transcript.
+          const away = action === "archive" && current.threadId && changed.includes(current.threadId);
+          const main = away ? threads.find((thread) => thread.kind === "role_main" && thread.roleId === defaultRoleOf(current)?.id) : undefined;
+          return { threads, ...(away && { threadId: main?.id, messageId: undefined }) };
+        });
+      }
+      return { updated: changed.length, threadIds: changed };
+    },
+    unarchiveThread: async (threadId) => {
+      const state = get();
+      try {
+        const { thread } = await state.call("threads.unarchive", { threadId });
+        set((current) => ({ threads: upsert(current.threads, { ...thread, ...keepFirstQuestion(current.threads, thread.id) }) }));
+        return thread;
+      } catch (error) {
+        if (isMethodMissing(error)) throw new Error("This pod can’t restore archived chats yet. Update Helm on it, or fork the chat instead.");
+        throw error;
+      }
+    },
     openStudioApp: (appId, pageId) => set({
       section: "macros", appsMode: "apps", taskId: undefined, ...settleNavScope("global"),
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
@@ -1810,6 +1873,39 @@ export function failedRunNotice(run: Pick<AgentRun, "error">) {
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** An older pod that doesn't know an RPC method yet (`unknown method …`). */
+export function isMethodMissing(error: unknown): boolean {
+  return /unknown method|method_not_found/i.test(errorText(error));
+}
+
+const keepFirstQuestion = (threads: readonly Thread[], id: ThreadId) => {
+  const firstQuestion = threads.find((thread) => thread.id === id)?.firstQuestion;
+  return firstQuestion ? { firstQuestion } : {};
+};
+
+/**
+ * `threads.bulk` on a pod that predates it: one `threads.markRead` / `threads.archive` per chat that would change
+ * (a few at a time). Returns the ids that succeeded; throws only when none did. Unarchive has no older equivalent.
+ */
+async function bulkFallback(state: Pick<HelmState, "call" | "threads">, ids: readonly ThreadId[], action: ThreadBulkAction): Promise<ThreadId[]> {
+  if (action === "unarchive") throw new Error("This pod can’t restore archived chats yet. Update Helm on it, or fork the chat instead.");
+  const byId = new Map(state.threads.map((thread) => [thread.id, thread]));
+  const targets = ids.filter((id) => { const thread = byId.get(id); return !!thread && bulkActionApplies(thread, action); });
+  const done: ThreadId[] = [];
+  let failure: unknown;
+  for (let i = 0; i < targets.length; i += 8) {
+    const batch = targets.slice(i, i + 8);
+    const results = await Promise.allSettled(batch.map((threadId) => action === "mark_read"
+      ? state.call("threads.markRead", { threadId }) : state.call("threads.archive", { threadId })));
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") done.push(batch[index]!);
+      else failure ??= result.reason;
+    });
+  }
+  if (failure && !done.length) throw failure;
+  return done;
 }
 
 export async function markThreadRead(threadId: ThreadId) {

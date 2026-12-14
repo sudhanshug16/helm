@@ -344,7 +344,10 @@ describe("waiting-on-you visibility", () => {
     expect(html).toContain("border-warn/50");
     expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(2); // unified Chat + the main thread row
     expect(html).toMatch(/Main thread.*?>Approval</);
-    expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
+    // Scoped to the Chats rail: the sidebar also lists "Deploy notes" (nested under Chat) before the view's Main thread row.
+    expect(renderToStaticMarkup(<AgentsView />)).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
+    expect(renderToStaticMarkup(<AgentsNav />)).toMatch(new RegExp(`data-sidebar-chat="${side.id}"(?:(?!data-sidebar-chat=).)*?>Deploy notes<`));
+    expect(renderToStaticMarkup(<AgentsNav />)).not.toMatch(new RegExp(`data-sidebar-chat="${side.id}"(?:(?!data-sidebar-chat=).)*bg-warn`));
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);
     // The thread header offers a chat debug link for the open thread.
     expect(html).toContain(`data-copy-debug-link="helm://chat/thread/${main.id}"`);

@@ -36,6 +36,7 @@ import {
   type TaskThreadMessage,
   type TaskUpdateInput,
   type Thread,
+  type ThreadBulkAction,
   type ThreadMessage,
 } from "@helm/protocol";
 import { HelmDatabase } from "./db/database";
@@ -484,13 +485,29 @@ export class HelmCore {
   }
 
   markThreadRead(threadId: string): void {
+    const before = this.threads.require(threadId);
     this.threads.markRead(threadId);
+    // Other clients (desktop windows, mobile) drop the unread badge right away.
+    if (before.unreadCount > 0) this.emit({ type: "thread.updated", thread: this.threads.require(threadId) });
   }
 
   archiveThread(threadId: string): Thread {
     const thread = this.threads.archive(threadId);
     this.emit({ type: "thread.updated", thread });
     return thread;
+  }
+
+  unarchiveThread(threadId: string): Thread {
+    const thread = this.threads.unarchive(threadId);
+    this.emit({ type: "thread.updated", thread });
+    return thread;
+  }
+
+  /** Mass mark read / archive / unarchive in one transaction; emits `thread.updated` per changed thread. */
+  bulkUpdateThreads(threadIds: readonly string[], action: ThreadBulkAction): Thread[] {
+    const changed = this.threads.bulk(threadIds, action);
+    for (const thread of changed) this.emit({ type: "thread.updated", thread });
+    return changed;
   }
 
   autoArchiveThreadsForTask(idOrKey: string): Thread["id"][] {

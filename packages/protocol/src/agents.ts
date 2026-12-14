@@ -100,6 +100,10 @@ export type ThreadKind = z.infer<typeof ThreadKind>;
 export const ThreadStatus = z.enum(["active", "archived"]);
 export type ThreadStatus = z.infer<typeof ThreadStatus>;
 
+/** Mass action over many chats at once (`threads.bulk`). */
+export const ThreadBulkAction = z.enum(["mark_read", "archive", "unarchive"]);
+export type ThreadBulkAction = z.infer<typeof ThreadBulkAction>;
+
 export const Thread = z
   .object({
     id: ThreadId,

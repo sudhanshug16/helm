@@ -1,14 +1,15 @@
 import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { FolderOpen, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
-import { type AgentRole, type PodBrowserTab, type WebApp } from "@helm/protocol";
+import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
+import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { isWaiting, roleWaiting, waitingLabel } from "../lib/attention";
+import { isWaiting, roleWaiting, threadWaiting, waitingLabel } from "../lib/attention";
+import { chatLabel, sidebarRecentChats } from "../lib/chat-list";
 import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
-import { defaultRoleOf, errorText, useHelmStore } from "../store/useHelmStore";
+import { defaultRoleOf, errorText, markThreadRead, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
@@ -576,27 +577,85 @@ export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: Agent
   return [...roles].sort((a, b) => rank(a) - rank(b));
 }
 
+/**
+ * One recent / unread chat nested under the sidebar's `Chat` entry (Arc-style, like a Browser tab row): live
+ * spinner or kind icon, title, waiting / unread dot, and a hover quick action (Mark read when unread, else Archive).
+ */
+export function SidebarChatRow({ thread, title, active, live, waiting, onOpen, onMarkRead, onArchive }: {
+  thread: Thread; title: string; active: boolean; live: boolean; waiting?: string;
+  onOpen: () => void; onMarkRead: () => void; onArchive: () => void;
+}) {
+  const Icon = thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
+  const unread = thread.unreadCount > 0;
+  return <div data-sidebar-chat={thread.id} data-unread={unread || undefined}
+    className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
+    <button type="button" aria-current={active ? "page" : undefined} title={title}
+      onClick={(event) => { event.currentTarget.blur(); onOpen(); }}
+      className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-2 pl-1.5 text-left text-xs transition-colors group-hover/sub:pr-6",
+        active || unread ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2", unread && "font-medium")}>
+      {live ? <Spinner size={12} className="shrink-0" /> : <Icon size={12} strokeWidth={1.75} className={cx("shrink-0", active ? "text-info" : "text-fg-3")} />}
+      <span className="min-w-0 flex-1 truncate">{title}</span>
+      {(waiting || unread) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
+        {waiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label={waiting} title={waiting} />}
+        {unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
+      </span>}
+    </button>
+    {unread
+      ? <button type="button" className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+        title="Mark read" aria-label={`Mark ${title} read`} onClick={onMarkRead}><Check size={11} /></button>
+      : <button type="button" className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+        title="Archive chat" aria-label={`Archive ${title}`} onClick={onArchive}><Archive size={10} /></button>}
+  </div>;
+}
+
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
-  const { roles, primaryCount, modHeld, scopeDisplay, defaultId, section, threads, projects, tasks, activeProjectId,
-    openAgent, navigate, setActiveProject, openProjectModal, decisions, secretRequests } = useHelmStore(useShallow((s) => ({
+  const { roles, primaryCount, modHeld, scopeDisplay, defaultId, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
+    openAgent, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, decisions, secretRequests } = useHelmStore(useShallow((s) => ({
     roles: s.roles, primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
-    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), defaultId: defaultRoleOf(s)?.id, section: s.section,
-    threads: s.threads, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
-    openAgent: s.openAgent, navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
+    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), defaultId: defaultRoleOf(s)?.id, section: s.section, threadId: s.threadId,
+    threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
+    openAgent: s.openAgent, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
+    navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
     decisions: s.decisions, secretRequests: s.secretRequests,
   })));
-  const waiting = roles.map(role => roleWaiting({ decisions, secretRequests }, role.id)).filter(isWaiting);
-  const count = threads.reduce((n,t) => n + (t.handoff || t.kind === "task_thread" ? 0 : t.unreadCount), 0);
+  const pending = { decisions, secretRequests };
+  const waiting = roles.map(role => roleWaiting(pending, role.id)).filter(isWaiting);
+  // Unread chats, the same set the Chats rail's `Unread` tab lists (plus main threads, which `Chat` itself opens).
+  const recent = sidebarRecentChats(threads);
+  const count = recent.totalUnread;
+  const live = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
+  const fail = (error: unknown) => notify(errorText(error));
+  // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread) the `Chat` row does.
+  const chatOpen = section === "agents" && recent.items.some((thread) => thread.id === threadId);
+  const headerActive = section === "agents" && !chatOpen;
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
-    <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={section === "agents" ? "page" : undefined}
+    <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
       onClick={() => defaultId ? openAgent(defaultId) : navigate("agents")}
-      className={cx(row, section === "agents" ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+      className={cx(row, headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
       <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
       <span className="min-w-0 flex-1 truncate text-left">Chat</span>
       {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
-      {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} /> : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info">{count}</span>}
+      {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} />
+        : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
     </button>
+    {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats
+      className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
+      {recent.items.map((thread) => {
+        const blocked = threadWaiting(pending, thread);
+        const { title } = chatLabel(thread, messages[thread.id]?.find((message) => message.authorType === "owner")?.content);
+        return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id)}
+          active={section === "agents" && threadId === thread.id} waiting={isWaiting(blocked) ? waitingLabel(blocked) : undefined}
+          onOpen={() => openThread(thread.id)}
+          onMarkRead={() => void markThreadRead(thread.id).catch(fail)}
+          onArchive={() => void bulkUpdateThreads([thread.id], "archive").catch(fail)} />;
+      })}
+      {recent.overflowUnread > 0 && <button type="button" data-sidebar-chats-more onClick={() => openChatList("unread")}
+        title="Show every unread chat"
+        className="flex h-[22px] w-full items-center rounded-md pl-[26px] text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
+        +{recent.overflowUnread} more unread
+      </button>}
+    </div>}
     <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
     {projects.filter(p => !p.archivedAt).map(p => <button key={p.id} className={cx(row,
         section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}

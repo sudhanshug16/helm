@@ -10,6 +10,7 @@ import {
   type TaskId,
   type TaskThreadMessage,
   type Thread,
+  type ThreadBulkAction,
   type ThreadId,
   type ThreadKind,
   type ThreadMessage,
@@ -576,12 +577,53 @@ export class ThreadRepository {
     this.ctx.oplog.commit("threads", threadId, "patch", { unread_count: 0, last_read_at: now });
   }
 
+  /** Archive a thread. Archived chats never keep an unread count (no phantom badges). */
   archive(threadId: string): Thread {
     const t = this.require(threadId);
-    if (t.status === "archived") return t;
+    if (t.status === "archived" && t.unreadCount <= 0) return t;
+    if (t.status === "archived") {
+      this.ctx.oplog.commit("threads", threadId, "patch", { unread_count: 0 });
+      return this.require(threadId);
+    }
     const now = nowOf(this.ctx);
-    this.ctx.oplog.commit("threads", threadId, "patch", { status: "archived", archived_at: now, updated_at: now });
+    this.ctx.oplog.commit("threads", threadId, "patch", {
+      status: "archived", archived_at: now, updated_at: now, ...(t.unreadCount > 0 ? { unread_count: 0, last_read_at: now } : {}),
+    });
     return this.require(threadId);
+  }
+
+  /** Restore an archived thread. `updated_at` is kept so a restored chat doesn't pose as new activity. */
+  unarchive(threadId: string): Thread {
+    const t = this.require(threadId);
+    if (t.status !== "archived") return t;
+    this.ctx.oplog.commit("threads", threadId, "patch", { status: "active", archived_at: null });
+    return this.require(threadId);
+  }
+
+  /**
+   * Apply one mass action to many threads in a single transaction. Unknown ids, duplicates and rows the
+   * action would not change are skipped; role main threads are never archived. Returns the changed threads.
+   */
+  bulk(threadIds: readonly string[], action: ThreadBulkAction): Thread[] {
+    return this.ctx.db.tx(() => {
+      const changed: Thread[] = [];
+      for (const id of new Set(threadIds)) {
+        const t = this.get(id);
+        if (!t) continue;
+        if (action === "mark_read") {
+          if (t.unreadCount <= 0) continue;
+          this.markRead(id);
+        } else if (action === "archive") {
+          if (t.kind === "role_main" || t.status === "archived") continue;
+          this.archive(id);
+        } else {
+          if (t.status !== "archived") continue;
+          this.unarchive(id);
+        }
+        changed.push(this.require(id));
+      }
+      return changed;
+    });
   }
 
   /** Archive the active side chats linked to a task that opted into auto-archive. Returns archived ids. */
