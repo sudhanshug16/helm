@@ -164,26 +164,35 @@ const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 const isScreenshot = (v: unknown): v is Screenshot => isRecord(v) && typeof v.mimeType === "string" && typeof v.base64 === "string";
 
 /**
+ * Above this many characters of serialized output, `tools/call` results carry
+ * the payload only once (in `content[0].text`). Some MCP clients feed the whole
+ * result, `structuredContent` included, to the model, so a duplicate copy
+ * doubles every large read and pushes it over client truncation limits.
+ */
+export const STRUCTURED_CONTENT_MAX_CHARS = 1500;
+
+type ToolCallResult = { content: Record<string, unknown>[]; structuredContent?: Record<string, unknown>; isError: boolean };
+
+/**
  * `tools/call` result for a tool that ran. Outputs reporting `ok: false` (e.g.
  * a failed browser action) are tool errors; a `screenshot` becomes a real MCP
  * image block next to the metadata instead of base64 inside JSON text.
+ * `structuredContent` mirrors the text only for small outputs (see
+ * `STRUCTURED_CONTENT_MAX_CHARS`).
  */
-export function okResult(output: unknown): { content: Record<string, unknown>[]; structuredContent: Record<string, unknown>; isError: boolean } {
+export function okResult(output: unknown): ToolCallResult {
   const isError = isRecord(output) && output.ok === false;
+  const withStructured = (text: string, structured: Record<string, unknown>, extra: Record<string, unknown>[] = []): ToolCallResult => ({
+    content: [{ type: "text", text }, ...extra],
+    ...(text.length <= STRUCTURED_CONTENT_MAX_CHARS ? { structuredContent: structured } : {}),
+    isError,
+  });
   if (isRecord(output) && isScreenshot(output.screenshot)) {
     const { mimeType, base64 } = output.screenshot;
     const meta = { ...output, screenshot: { mimeType, bytes: Math.floor((base64.length * 3) / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0) } };
-    return {
-      content: [{ type: "text", text: JSON.stringify(meta) }, { type: "image", data: base64, mimeType }],
-      structuredContent: meta,
-      isError,
-    };
+    return withStructured(JSON.stringify(meta), meta, [{ type: "image", data: base64, mimeType }]);
   }
-  return {
-    content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }],
-    structuredContent: wrap(output),
-    isError,
-  };
+  return withStructured(typeof output === "string" ? output : JSON.stringify(output), wrap(output));
 }
 
 const wrap = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : { result: v });

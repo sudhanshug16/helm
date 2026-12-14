@@ -36,6 +36,7 @@ import { registerSlackTools } from "../slack/tools";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpClientManager } from "../tools/mcp-client";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
+import { compactMcpCallResult, compactToolSummary, promptToolNames } from "./mcp-compact";
 import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface ToolServices {
@@ -1046,8 +1047,12 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "mcp_list_tools",
     title: "List MCP tools",
     description:
-      "List enabled MCP servers and the tools they expose. Servers you may not call are listed with error \"not_allowed_for_agent\" (an agent setting the owner changes in Edit Agent → MCP servers — not a sign-in problem).",
-    input: z.object({ server: z.string().optional() }),
+      "List enabled MCP servers and the tools they expose. Returns one compact line per tool by default (\"name(param*, optional): summary\", * = required); pass tool: \"<name>\" for a single tool's full JSON schema (full: true for every schema). Servers you may not call are listed with error \"not_allowed_for_agent\" (an agent setting the owner changes in Edit Agent → MCP servers — not a sign-in problem).",
+    input: z.object({
+      server: z.string().optional(),
+      tool: z.string().optional().describe("Return full inputSchema for this tool (exact name, else substring match)"),
+      full: z.boolean().optional().describe("Return every tool's full inputSchema (large)"),
+    }),
     policyName: "mcp.list",
     riskClass: "read",
     readOnly: true,
@@ -1064,11 +1069,22 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
           continue;
         }
         try {
-          out[m.id] = (await s.mcp.discoverTools(m.id)).map((x) => ({ name: x.name, description: x.description, inputSchema: x.inputSchema }));
+          const tools = await s.mcp.discoverTools(m.id);
+          const wanted = i.tool?.trim();
+          if (wanted) {
+            const exact = tools.filter((x) => x.name === wanted);
+            const matched = exact.length ? exact : tools.filter((x) => x.name.toLowerCase().includes(wanted.toLowerCase()));
+            if (matched.length) out[m.id] = matched.map((x) => ({ name: x.name, description: x.description, inputSchema: x.inputSchema }));
+            // Without a server filter, only servers that have the tool are worth reporting.
+            else if (i.server) out[m.id] = { error: "tool_not_found", message: `No tool matching "${wanted}". Tools: ${promptToolNames(tools.map((x) => x.name), 60)}` };
+          } else {
+            out[m.id] = i.full ? tools.map((x) => ({ name: x.name, description: x.description, inputSchema: x.inputSchema })) : tools.map(compactToolSummary);
+          }
         } catch (e) {
           out[m.id] = { error: (e as Error).message };
         }
       }
+      if (i.tool && !i.server && !Object.keys(out).length) return { servers: out, error: "tool_not_found", message: `No enabled MCP server exposes a tool matching "${i.tool}".` };
       return { servers: out };
     },
   });
@@ -1076,7 +1092,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "mcp_call",
     title: "Call MCP tool",
-    description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>; the server must be in this agent's allowedMcpServers).",
+    description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>; the server must be in this agent's allowedMcpServers). Returns { result } (the tool's structured/JSON output) or { text }, plus isError / _meta when set.",
     input: z.object({ server: z.string().min(1), tool: z.string().min(1), arguments: z.record(z.string(), z.unknown()).default({}) }),
     policyName: (i) => `mcp.${i.server}.${i.tool}`,
     policyProbe: "mcp.x.y",
@@ -1087,7 +1103,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         const role = core.getRole(ctx.roleId);
         if (!(role && roleAllowsMcpServer(role, i.server))) throw new Error(mcpAccessDeniedMessage(role?.slug ?? String(ctx.roleId), [i.server]));
       }
-      return s.mcp.callTool(i.server, i.tool, i.arguments);
+      return compactMcpCallResult(await s.mcp.callTool(i.server, i.tool, i.arguments));
     },
   });
 

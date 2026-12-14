@@ -305,6 +305,8 @@ export class McpClientManager {
   private servers = new Map<string, McpServerConfig>();
   private readonly connections = new Map<string, Promise<Connection>>();
   private readonly toolCache = new Map<string, McpToolInfo[]>();
+  /** Last background `tools/list` attempt per server (see `warmTools`). */
+  private readonly warmAttempts = new Map<string, number>();
 
   constructor(
     private readonly secrets: SecretStore,
@@ -398,6 +400,7 @@ export class McpClientManager {
     const conn = this.connections.get(id);
     this.connections.delete(id);
     this.toolCache.delete(id);
+    this.warmAttempts.delete(id);
     void conn?.then((c) => c.close()).catch(() => undefined);
   }
 
@@ -444,6 +447,23 @@ export class McpClientManager {
     } while (cursor);
     this.toolCache.set(id, tools);
     return tools;
+  }
+
+  /** Tools discovered for `id` since its last (re)connect, without connecting. */
+  cachedTools(id: string): readonly McpToolInfo[] | undefined {
+    return this.toolCache.get(id);
+  }
+
+  /**
+   * Discover `id`'s tools in the background so later prompts can list them
+   * (`cachedTools`). Never blocks; a failed attempt is retried after `retryMs`.
+   */
+  warmTools(id: string, retryMs = 5 * 60_000): void {
+    if (this.toolCache.has(id) || !this.servers.get(id)?.enabled) return;
+    const last = this.warmAttempts.get(id);
+    if (last !== undefined && Date.now() - last < retryMs) return;
+    this.warmAttempts.set(id, Date.now());
+    void this.discoverTools(id).catch(() => undefined);
   }
 
   /**

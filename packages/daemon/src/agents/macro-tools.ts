@@ -14,6 +14,7 @@ import type { HubClient } from "../hub/client";
 import type { MacroRunner, MacroServerGuard } from "../macros/runner";
 import type { MacroStore } from "../macros/store";
 import type { McpClientManager } from "../tools/mcp-client";
+import { promptToolNames } from "./mcp-compact";
 import { mcpAccessDeniedMessage, mcpServerInventory, roleAllowsMcpServer, roleHasMcpTools, type McpOAuthStatusFn, type McpServerAccessInfo } from "./mcp-access";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
@@ -68,7 +69,7 @@ export function macroPromptSection(opts: MacroPromptOptions = {}): string {
     "## Macros & Anti-N+1 Guidelines",
     "- Dashboards, admin screens, tables, list views, reports, internal tools: build a Helm UI Macro (manifest kind \"ui\"; uiMode \"structured\" returning header/metrics/filters/table/detail/form/chart blocks from render(ctx), or uiMode \"sandbox\"). Save it with helm_macro_save (it appears in Helm's Macros sidebar tab), then verify it live with helm_macro_render: real rows, no error, and zero N+1 warnings in telemetry before handing it to the owner. Do not propose standalone backend endpoints or static snapshots when a registered MCP server already exposes the data.",
     canCallMcpTools
-      ? "- Discover tools first: call mcp_list_tools on the relevant MCP server (and schema_describe via mcp_call when it exposes generic introspected read tools like records_query / records_aggregate) before writing macro code."
+      ? "- Before writing macro code, know the tools: use the server's tools line below when present, else call mcp_list_tools (compact; pass tool for one full schema). Call schema_describe via mcp_call when the server has generic read tools like records_query / records_aggregate."
       : "- You cannot call mcp_list_tools / mcp_call directly (your allowed tools do not include mcp.*); reach MCP servers through macros (ctx.mcp.call) and ask the owner to grant MCP tools if you need to explore a server's tools.",
     "- For repeatable or scheduled work, prefer a Deterministic Macro (TypeScript calling stateless MCP tools via ctx.mcp.call, saved with helm_macro_save) over re-running LLM loops. Test it with helm_macro_run and inspect helm_macro_runs.",
     "- Never call ctx.mcp.call inside a loop over rows (N+1). Use one batch/aggregate/filter tool call; macros are capped by budget.maxMcpCalls and maxCallsPerTool.",
@@ -83,7 +84,9 @@ export function macroPromptSection(opts: MacroPromptOptions = {}): string {
   } else {
     for (const s of mcpServers) {
       lines.push(`- ${s.id} (${s.name}, ${s.transport}): auth ${s.auth}${s.oauthState && s.auth !== "authorized" ? ` [${s.oauthState}]` : ""}; agent access ${accessLabel(s)}`);
+      if (s.tools?.length && s.access !== "not_allowed") lines.push(`  tools: ${promptToolNames(s.tools)}`);
     }
+    if (canCallMcpTools) lines.push("- Query MCP records/versions/comments in small pages (page_size 10-15) or by specific ids, not 50-row dumps.");
     lines.push("- \"sign-in required\" means the owner must sign in on the server's card in Integrations; \"not in allowedMcpServers\" is an agent setting, not a login problem.");
   }
   return lines.join("\n");

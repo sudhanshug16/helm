@@ -158,7 +158,9 @@ describe("chat debug: Agent threads", () => {
     expect(md.result.content[0].text).not.toContain(SECRET_KEY);
 
     const json = await mcp({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "helm_debug_chat", arguments: { ref: threadId, format: "json" } } });
-    expect(json.result.structuredContent.snapshot.activeRun.toolCalls.some((c: { id: string }) => c.id === "toolu_hang")).toBe(true);
+    // Large outputs travel once, as text (no structuredContent duplicate).
+    expect(json.result.structuredContent).toBeUndefined();
+    expect(JSON.parse(json.result.content[0].text).snapshot.activeRun.toolCalls.some((c: { id: string }) => c.id === "toolu_hang")).toBe(true);
     release();
   });
 });

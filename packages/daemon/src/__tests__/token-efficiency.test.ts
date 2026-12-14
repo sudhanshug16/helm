@@ -1,6 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { DEFAULT_MAIN_AGENT_ID, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, type AgentRole, type McpServerConfig, type Thread, type ThreadMessage } from "@helm/protocol";
 import { chatInstructions, isDeepPrompt, routeChat } from "../agents/chat-routing";
+import { macroPromptSection } from "../agents/macro-tools";
+import { mcpServerInventory } from "../agents/mcp-access";
+import { compactMcpCallResult, compactToolParams, compactToolSummary, promptToolNames } from "../agents/mcp-compact";
+import { okResult, STRUCTURED_CONTENT_MAX_CHARS } from "../mcp/server";
+import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import { connectorSummaryLine, summarizeGuide } from "../agents/runtime";
 import { capAriaSnapshot, clipUrl, compactMemoryHit, compactTab, compactWebApp, userActivityView } from "../agents/tools";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -214,5 +219,178 @@ describe("compact tool outputs", () => {
     } finally {
       await t.stop();
     }
+  });
+});
+
+/* ------------------------------ MCP payloads ------------------------------ */
+
+const NOSCRUBS_RECORD = {
+  id: 71478,
+  status: "delivered",
+  customer: { id: 9912, name: "Ada Lovelace", email: "ada@example.com", phone: "+1 555 0100" },
+  items: Array.from({ length: 24 }, (_, i) => ({ sku: `SKU-${i}`, name: `Scrub set "${i}"`, qty: i + 1, price: 19.5 + i })),
+  notes: "Leave at the front desk.\nRing twice.",
+  createdAt: "2026-12-01T10:00:00Z",
+};
+
+function noscrubsTools(n = 30): McpToolInfo[] {
+  return Array.from({ length: n }, (_, i) => ({
+    name: i === 0 ? "records_get" : i === 1 ? "record_versions" : `tool_${i}`,
+    description: `Reads backend records of kind ${i} by id or filter, with optional includes. ${"Supports pagination, sorting and field selection. ".repeat(4)}`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        resource: { type: "string", description: "Resource name, e.g. orders. ".repeat(6) },
+        id: { anyOf: [{ type: "string" }, { type: "number" }], description: "Record id" },
+        includes: { type: "array", items: { type: "string", enum: ["customer", "items", "payments", "events"] } },
+        page_size: { type: "integer", minimum: 1, maximum: 200, default: 25 },
+      },
+      required: ["resource", "id"],
+      additionalProperties: false,
+    },
+  }));
+}
+
+describe("MCP payload size", () => {
+  const upstream = (r: McpCallResult): McpCallResult => r;
+
+  test("mcp_call unwraps structuredContent once and drops its duplicate text + meta alias", () => {
+    const meta = { helm: { sqlCount: 2, durationMs: 14 } };
+    const raw = upstream({ content: [{ type: "text", text: JSON.stringify(NOSCRUBS_RECORD) }], structuredContent: NOSCRUBS_RECORD, _meta: meta, meta });
+    const out = compactMcpCallResult(raw);
+    expect(out).toEqual({ result: NOSCRUBS_RECORD, _meta: meta });
+    // Before: the raw result went through okResult (content text + structuredContent) → ~4× the record.
+    const record = JSON.stringify(NOSCRUBS_RECORD).length;
+    const before = JSON.stringify(okResultLegacy(raw)).length;
+    const after = JSON.stringify(okResult(out)).length;
+    const textBefore = String(okResultLegacy(raw).content[0]!.text).length;
+    const textAfter = String(okResult(out).content[0]!.text).length;
+    console.log(`mcp_call (${record}-char record): wire ${before} → ${after} chars; content text ${textBefore} → ${textAfter} chars`);
+    expect(record).toBeGreaterThan(STRUCTURED_CONTENT_MAX_CHARS);
+    expect(before).toBeGreaterThan(record * 4);
+    // JSON-RPC escaping of the one text copy is the only overhead left.
+    expect(after).toBeLessThan(record * 1.4);
+    expect(textAfter).toBeLessThan(record + 100);
+    // The model-facing text is the record itself, not JSON escaped inside JSON.
+    expect(String(okResult(out).content[0]!.text)).not.toContain('\\"id\\"');
+  });
+
+  test("mcp_call parses a lone JSON text block once, keeps plain text, isError, prose and images", () => {
+    expect(compactMcpCallResult({ content: [{ type: "text", text: JSON.stringify([{ id: 1 }]) }] })).toEqual({ result: [{ id: 1 }] });
+    expect(compactMcpCallResult({ content: [{ type: "text", text: "Not found: order 9" }], isError: true })).toEqual({ ok: false, isError: true, text: "Not found: order 9" });
+    expect(compactMcpCallResult({ content: [{ type: "text", text: "{broken" }] })).toEqual({ text: "{broken" });
+    expect(compactMcpCallResult({ content: [{ type: "text", text: "Found 1 order" }], structuredContent: { rows: [1] } })).toEqual({ result: { rows: [1] }, text: "Found 1 order" });
+    expect(compactMcpCallResult({ content: [] })).toEqual({ result: null });
+    const withImage = compactMcpCallResult({
+      content: [{ type: "text", text: "chart" }, { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }, { type: "resource", resource: { uri: "file:///a" } }],
+    });
+    expect(withImage).toEqual({ text: "chart", screenshot: { mimeType: "image/png", base64: "iVBORw0KGgo=" }, content: [{ type: "resource", resource: { uri: "file:///a" } }] });
+    const mcp = okResult(withImage);
+    expect(mcp.content[1]).toEqual({ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" });
+    expect(String(mcp.content[0]!.text)).not.toContain("iVBORw0KGgo=");
+  });
+
+  test("okResult mirrors structuredContent only for small outputs", () => {
+    const small = okResult({ ok: true, id: 1 });
+    expect(small.structuredContent).toEqual({ ok: true, id: 1 });
+    const big = { rows: Array.from({ length: 40 }, (_, i) => ({ id: i, name: `row ${i}`, status: "delivered" })) };
+    const res = okResult(big);
+    expect(JSON.stringify(big).length).toBeGreaterThan(STRUCTURED_CONTENT_MAX_CHARS);
+    expect(res).not.toHaveProperty("structuredContent");
+    expect(JSON.parse(String(res.content[0]!.text))).toEqual(big);
+    expect(okResult({ ok: false, error: "x".repeat(2000) }).isError).toBe(true);
+  });
+
+  test("mcp_list_tools is compact by default and returns full schemas on request", async () => {
+    const t = await startDaemon();
+    try {
+      await t.rpc("mcp.servers.register", { id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp" });
+      const tools = noscrubsTools(30);
+      (t.daemon.mcpClients as unknown as { discoverTools: () => Promise<McpToolInfo[]> }).discoverTools = async () => tools;
+      const legacy = JSON.stringify({ servers: { noscrubs: tools.map((x) => ({ name: x.name, description: x.description, inputSchema: x.inputSchema })) } }).length;
+
+      const compact = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: { server: "noscrubs" } });
+      const summaries = compact.output.servers.noscrubs;
+      expect(summaries).toHaveLength(30);
+      expect(summaries[0]).toBe("records_get(resource*, id*, includes, page_size): Reads backend records of kind 0 by id or filter, with optional includes.");
+      const size = JSON.stringify(compact.output).length;
+      console.log(`mcp_list_tools (30 tools): legacy ${legacy} chars → compact ${size} chars`);
+      expect(size).toBeLessThan(4000);
+      expect(size).toBeLessThan(legacy / 5);
+
+      const one = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: { server: "noscrubs", tool: "record_versions" } });
+      expect(one.output.servers.noscrubs).toEqual([{ name: "record_versions", description: tools[1]!.description, inputSchema: tools[1]!.inputSchema }]);
+      const fuzzy = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: { tool: "RECORD" } });
+      expect(fuzzy.output.servers.noscrubs.map((x: { name: string }) => x.name)).toEqual(["records_get", "record_versions"]);
+      const missing = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: { server: "noscrubs", tool: "nope" } });
+      expect(missing.output.servers.noscrubs).toMatchObject({ error: "tool_not_found" });
+      const full = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: { server: "noscrubs", full: true } });
+      expect(full.output.servers.noscrubs[5].inputSchema).toEqual(tools[5]!.inputSchema);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("mcp_call returns the unwrapped upstream result", async () => {
+    const t = await startDaemon();
+    try {
+      await t.rpc("mcp.servers.register", { id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp" });
+      (t.daemon.mcpClients as unknown as { callTool: () => Promise<McpCallResult> }).callTool = async () =>
+        ({ content: [{ type: "text", text: JSON.stringify(NOSCRUBS_RECORD) }], structuredContent: NOSCRUBS_RECORD, _meta: { helm: { sqlCount: 1 } }, meta: { helm: { sqlCount: 1 } } });
+      const res = await t.rpc("tools.call", { name: "mcp_call", arguments: { server: "noscrubs", tool: "records_get", arguments: { resource: "orders", id: 71478 } } });
+      expect(res.output).toEqual({ result: NOSCRUBS_RECORD, _meta: { helm: { sqlCount: 1 } } });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("the prompt names cached MCP tools on one line for allowed servers only", () => {
+    const servers: McpServerConfig[] = [
+      { id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp", enabled: true, env: {}, headers: {}, args: [] } as unknown as McpServerConfig,
+      { id: "crm", name: "CRM", transport: "http", url: "https://crm.test/mcp", enabled: true, env: {}, headers: {}, args: [] } as unknown as McpServerConfig,
+    ];
+    const names = ["schema_describe", "records_get", "records_list", "record_versions", "record_comments"];
+    const inv = mcpServerInventory(servers, undefined, { allowedMcpServers: ["noscrubs"] }, (id) => (id === "noscrubs" || id === "crm" ? names : undefined));
+    expect(inv[0]!.tools).toEqual(names);
+    expect(inv[1]).not.toHaveProperty("tools");
+    const prompt = macroPromptSection({ mcpServers: inv, canCallMcpTools: true });
+    expect(prompt).toContain("- noscrubs (NoScrubs, http): auth static auth; agent access allowed\n  tools: schema_describe, records_get, records_list, record_versions, record_comments");
+    expect(prompt.match(/ {2}tools: /g)).toHaveLength(1);
+    expect(prompt).toContain("page_size 10-15");
+    const many = Array.from({ length: 40 }, (_, i) => `t${i}`);
+    expect(promptToolNames(many)).toBe(`${many.slice(0, 25).join(", ")} …(+15)`);
+  });
+
+  test("system prompt lists tools the daemon already discovered", async () => {
+    const t = await startDaemon();
+    try {
+      await t.rpc("mcp.servers.register", { id: "noscrubs", name: "NoScrubs", transport: "http", url: "https://api.noscrubs.test/mcp" });
+      (t.daemon.mcpClients as unknown as { toolCache: Map<string, McpToolInfo[]> }).toolCache.set("noscrubs", noscrubsTools(3));
+      expect(t.daemon.mcpClients.cachedTools("noscrubs")?.map((x) => x.name)).toEqual(["records_get", "record_versions", "tool_2"]);
+      const index = t.llm.requests.length;
+      const { runId } = t.daemon.runtime.dispatch({ agent: DEFAULT_MAIN_AGENT_ID, content: "Look up order 71478 in noscrubs" });
+      await t.daemon.runtime.waitForRun(runId);
+      const { system } = await until(() => t.llm.requests[index]);
+      expect(system).toContain("- noscrubs (NoScrubs, http): auth static auth; agent access allowed\n  tools: records_get, record_versions, tool_2");
+    } finally {
+      await t.stop();
+    }
+  });
+});
+
+/** The pre-fix `okResult` (always mirrors structuredContent), to measure the old payload. */
+function okResultLegacy(output: unknown) {
+  const text = JSON.stringify(output);
+  return { content: [{ type: "text", text }], structuredContent: output, isError: false };
+}
+
+describe("compact MCP tool summaries", () => {
+  test("required params come first with *, descriptions keep only the first sentence", () => {
+    expect(compactToolParams({ type: "object", properties: { a: {}, b: {}, c: {} }, required: ["c"] })).toEqual(["c*", "a", "b"]);
+    expect(compactToolParams(undefined as unknown as Record<string, unknown>)).toEqual([]);
+    expect(compactToolSummary({ name: "ping", inputSchema: { type: "object" } })).toBe("ping()");
+    const long = compactToolSummary({ name: "x", description: "a".repeat(300), inputSchema: {} });
+    expect(long.length).toBeLessThanOrEqual("x(): ".length + 100);
+    expect(long.endsWith("…")).toBe(true);
   });
 });

@@ -30,26 +30,37 @@ export interface McpServerAccessInfo {
   /** Raw OAuth state for OAuth servers (`authorized`, `expired`, `disconnected`, ...). */
   oauthState?: McpOAuthStatus["state"];
   access: McpAgentAccess;
+  /** Tool names already discovered for this server (cached; omitted when not discovered yet or not allowed). */
+  tools?: string[];
 }
 
 export type McpOAuthStatusFn = (serverId: string) => Pick<McpOAuthStatus, "state"> | undefined;
+/** Cached tool names for a server, or undefined when they have not been discovered yet. */
+export type McpToolNamesFn = (serverId: string) => readonly string[] | undefined;
 
-/** Enabled MCP servers with auth status and (when `role` is given) whether that agent may call them. */
+/**
+ * Enabled MCP servers with auth status and (when `role` is given) whether that agent may call them.
+ * `toolNames` adds already-discovered tool names for servers the caller may use.
+ */
 export function mcpServerInventory(
   servers: readonly McpServerConfig[],
   oauthStatus?: McpOAuthStatusFn,
   role?: Pick<AgentRole, "allowedMcpServers">,
+  toolNames?: McpToolNamesFn,
 ): McpServerAccessInfo[] {
   return servers.filter((s) => s.enabled).map((s) => {
     const oauth = s.transport === "http" && s.oauth?.enabled;
     const state = oauth ? oauthStatus?.(s.id)?.state ?? "disconnected" : undefined;
+    const access: McpAgentAccess = !role ? "owner" : roleAllowsMcpServer(role, s.id) ? "allowed" : "not_allowed";
+    const tools = access === "not_allowed" ? undefined : toolNames?.(s.id);
     return {
       id: s.id,
       name: s.name || s.id,
       transport: s.transport,
       auth: !oauth ? "static auth" : state === "authorized" ? "authorized" : "sign-in required",
       ...(state ? { oauthState: state } : {}),
-      access: !role ? "owner" : roleAllowsMcpServer(role, s.id) ? "allowed" : "not_allowed",
+      access,
+      ...(tools?.length ? { tools: [...tools] } : {}),
     };
   });
 }

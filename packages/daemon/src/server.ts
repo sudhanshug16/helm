@@ -533,7 +533,12 @@ export class HelmDaemon {
           : slack.canPost || slack.events ? "configured" : "not configured";
         return `Connectors: slack (${slackState}), github (${this.github.configured ? "configured" : "not configured"}). Check helm_connector_list only if this looks stale.`;
       },
-      mcpInventory: (role) => mcpServerInventory(this.mcpClients.list(), (serverId) => this.mcpOAuth.status(serverId), role),
+      mcpInventory: (role) => {
+        const inventory = mcpServerInventory(this.mcpClients.list(), (serverId) => this.mcpOAuth.status(serverId), role, (serverId) => this.mcpClients.cachedTools(serverId)?.map((x) => x.name));
+        // Discover tools for usable servers in the background so the next prompt can name them.
+        for (const s of inventory) if (s.access !== "not_allowed" && s.auth !== "sign-in required" && !s.tools) this.mcpClients.warmTools(s.id);
+        return inventory;
+      },
       acp: {
         mcpUrl: () => `${this.url}/mcp`,
         ownerToken: this.config.ownerToken,
