@@ -552,6 +552,12 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
       expect(byName.has("slack_post_message")).toBe(true);
     }
 
+    // Legacy `slack.read_*` roles (like the default Orchestrator) see all 10 read tools via policyAlias, never writes.
+    const orch = { ...role, allowedTools: ["helm.*", "slack.read_*"] };
+    const orchNames = new Set(t.daemon.tools.forRole(orch).map((x) => x.name));
+    for (const name of SLACK_READ_TOOLS) expect(orchNames.has(name)).toBe(true);
+    for (const name of SLACK_WRITE_TOOLS) expect(orchNames.has(name)).toBe(false);
+
     // Owner calls run directly; an agent's read is auto-approved; an agent's send goes through the policy gate.
     const read = await t.rpc("tools.call", { name: "slack_read", arguments: { target: "C0ABC123" } });
     expect(read.status).toBe("ok");

@@ -29,7 +29,15 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
   const enabled = () => client.session.available;
   const disabledMessage = "Slack is not connected. Sign in to Slack in Helm (Settings → Integrations → Slack Workspace Tools) to use Slack tools.";
   const read = <I>(tool: Omit<HelmTool<I>, "readOnly" | "riskClass" | "enabled">) =>
-    reg.register<I>({ ...tool, readOnly: true, riskClass: "read", enabled, disabledMessage });
+    reg.register<I>({
+      ...tool,
+      readOnly: true,
+      riskClass: "read",
+      // Matches legacy `slack.read_*` patterns on existing roles (e.g. default Orchestrator) without granting writes.
+      policyAlias: (primary) => primary.replace(/^slack\./, "slack.read_"),
+      enabled,
+      disabledMessage,
+    });
   const write = <I>(tool: Omit<HelmTool<I>, "readOnly" | "enabled"> & { riskClass: RiskClass | ((input: I) => RiskClass | undefined) }) =>
     reg.register<I>({ ...tool, readOnly: false, enabled, disabledMessage });
 
