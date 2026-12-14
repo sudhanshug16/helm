@@ -347,6 +347,7 @@ function registerIpc(): void {
   handle(IPC.browserCloseRight, (tabId: number) => browser().closeTabsToRight(Number(tabId)));
   handle(IPC.browserPrint, (tabId: number) => browser().printTab(Number(tabId)));
   handle(IPC.browserTabMeta, () => browser().getTabMeta());
+  handle(IPC.browserSlackSession, () => browser().extractSlackSession());
   handle(IPC.browserBookmarksList, () => browser().listBookmarks());
   handle(IPC.browserBookmarksToggle, (input: Parameters<BrowserManager["toggleBookmark"]>[0]) => browser().toggleBookmark(input));
   handle(IPC.browserBookmarksUpdate, (input: Parameters<BrowserManager["updateBookmark"]>[0]) => browser().updateBookmark(input));

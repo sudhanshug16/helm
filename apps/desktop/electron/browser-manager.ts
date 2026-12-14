@@ -59,6 +59,8 @@ import { FocusController } from "./focus-controller";
 import { TabFocusTracker, type TabFocusInputs } from "./tab-focus-state";
 import { ChromeOverlays, type OverlayView } from "./chrome-overlay";
 import { chromeOverlayUrl } from "./chrome-overlay-html";
+import { isSlackUrl, mergeSlackWorkspaces, parseSlackPageExtract, SLACK_EXTRACT_SCRIPT, SlackSessionChangeDetector, validSlackCookie } from "./slack-session";
+import type { DesktopSlackSession } from "../src/lib/desktop-bridge";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
 /** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
@@ -214,6 +216,9 @@ export class BrowserManager {
   private metaTimer?: ReturnType<typeof setTimeout>;
   private sessionTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
+  /** Signed-in Slack session change detection (fingerprint only; values are never kept or logged here). */
+  private readonly slackSession = new SlackSessionChangeDetector();
+  private slackTimer?: ReturnType<typeof setTimeout>;
   /** Agent actions run through playwright-core over Helm's filtered CDP relay (lazy; see playwright-driver.ts). */
   private readonly driver: PlaywrightDesktopDriver;
   /** Set once playwright-core failed to load: actions use the built-in CDP runner from then on. */
@@ -1339,6 +1344,7 @@ export class BrowserManager {
     clearTimeout(this.emitTimer);
     clearTimeout(this.metaTimer);
     clearTimeout(this.sessionTimer);
+    clearTimeout(this.slackTimer);
     this.focus.dispose();
     this.overlays.dispose();
     this.banners.dispose();
@@ -1583,6 +1589,44 @@ export class BrowserManager {
     this.changed();
   }
 
+  /** A Slack page loaded or navigated in-page: re-read its session shortly after (Slack writes localStorage after boot). */
+  private scheduleSlackSessionCheck(url: string): void {
+    if (this.disposed || !isSlackUrl(url)) return;
+    clearTimeout(this.slackTimer);
+    this.slackTimer = setTimeout(() => {
+      void this.extractSlackSession().then((session) => {
+        if (!session || this.disposed || this.win.isDestroyed() || !this.slackSession.changed(session)) return;
+        diag.info("browser", "slack session detected", { workspaces: session.workspaces.length });
+        this.win.webContents.send(EVENTS.slackSessionDetected, session);
+      }, () => undefined);
+    }, 2_000);
+  }
+
+  /**
+   * The signed-in Slack web session in Helm's browser: the `d` cookie from this session's cookie jar plus the
+   * `xoxc-` workspace tokens from every open Slack tab. Null when Slack isn't signed in. Never logged.
+   */
+  async extractSlackSession(): Promise<DesktopSlackSession | null> {
+    if (this.disposed) return null;
+    const cookies = await this.ses.cookies.get({ domain: "slack.com", name: "d" }).catch(() => []);
+    const cookieD = cookies.map((cookie) => validSlackCookie(cookie.value)).find((value): value is string => !!value);
+    if (!cookieD) return null;
+    const lists = [];
+    for (const tab of this.tabs.values()) {
+      const contents = tab.view.webContents;
+      if (contents.isDestroyed() || !isSlackUrl(contents.getURL())) continue;
+      try {
+        const raw: unknown = await contents.executeJavaScript(SLACK_EXTRACT_SCRIPT, false);
+        // The page may have navigated away while the script ran.
+        if (!contents.isDestroyed() && isSlackUrl(contents.getURL())) lists.push(parseSlackPageExtract(raw));
+      } catch {
+        // A crashed or loading Slack tab: try the others.
+      }
+    }
+    const workspaces = mergeSlackWorkspaces(...lists);
+    return workspaces.length ? { cookieD, workspaces } : null;
+  }
+
   /** Push lightweight overlay state (hover link preview, frameless loading bar) directly into the tab's isolated preload so overlays float above the page with zero layout shift. */
   private sendTabOverlay(tab: Tab, channel: string, payload: unknown): void {
     if (this.disposed || tab.view.webContents.isDestroyed()) return;
@@ -1627,7 +1671,9 @@ export class BrowserManager {
       if (!tab.info.appId) this.storage.recordVisit({ url: tab.info.url, title: tab.info.title });
       this.scheduleSaveSession();
     });
+    contents.on("did-finish-load", () => this.scheduleSlackSessionCheck(contents.getURL()));
     contents.on("did-navigate-in-page", () => {
+      this.scheduleSlackSessionCheck(contents.getURL());
       refresh();
       if (!tab.info.appId) this.storage.recordVisit({ url: tab.info.url, title: tab.info.title, favIconUrl: tab.info.favIconUrl });
       this.scheduleSaveSession();

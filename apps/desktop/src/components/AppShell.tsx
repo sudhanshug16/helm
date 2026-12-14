@@ -11,6 +11,7 @@ import { startActivityTracking } from "../lib/activity-sharing";
 import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, startPointAsk, syncPointAsk } from "../lib/point-ask";
 import { installDeepLinkBridge } from "../lib/deep-links";
+import { startSlackSessionSync } from "../lib/slack-session";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
@@ -666,6 +667,11 @@ export function AppShell() {
         ? `Connected to Helm Hub${status.identity ? ` as ${status.identity.name}` : ""}`
         : `Helm Hub saved${status.error ? ` · ${status.error}` : ""}. Check Settings → Helm Hub.`);
     }, (error) => notify(`Helm Hub setup failed: ${errorText(error)}. Finish it in Settings → Helm Hub.`));
+  }, [mode, session]);
+  useEffect(() => {
+    // Helm-native Slack tools: hand the signed-in Slack tab's session to the live pod (silently; re-runs on reconnect).
+    if (mode !== "live") return;
+    return startSlackSessionSync();
   }, [mode, session]);
   useEffect(() => {
     // Show Helm's Inbox attention count on Helm's single OS Dock badge.

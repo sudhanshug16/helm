@@ -58,6 +58,8 @@ export const IPC = {
   browserOverlay: "helm:browser:overlay",
   /** Shell → main: pop up the native tab right-click menu. */
   browserTabContextMenu: "helm:browser:tab-context-menu",
+  /** Shell → main: read the signed-in Slack session from open Slack tabs (for Helm's native Slack tools). */
+  browserSlackSession: "helm:browser:slack-session",
   /** Overlay page → main: a user action inside a chrome overlay (validated against the overlay's slot). */
   overlayAction: "helm:overlay:action",
   tabNotification: "helm:tab:notification",
@@ -141,6 +143,8 @@ export const EVENTS = {
   browserOverlayAction: "helm-browser-overlay-action",
   /** An item picked from the native tab right-click menu. */
   browserTabContextAction: "helm-browser-tab-context-action",
+  /** Main → shell: a Slack tab's signed-in session appeared or changed (payload holds secrets: forward to the pod only). */
+  slackSessionDetected: "helm-slack-session-detected",
   /** Main → overlay page: the latest render state. */
   overlayState: "helm-overlay-state",
   tabNotificationClick: "helm-tab-notification-click",

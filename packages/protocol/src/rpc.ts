@@ -259,6 +259,50 @@ export type MeshSyncStats = z.infer<typeof MeshSyncStats>;
 
 const optionalText = z.string().trim().min(1).optional();
 
+/* ------------------------------ Slack workspace session ------------------------------ */
+
+/** Where the pod's Slack workspace credentials came from. */
+export const SlackSessionSource = z.enum(["browser", "bot", "manual"]);
+export type SlackSessionSource = z.infer<typeof SlackSessionSource>;
+
+/** A Slack workspace the pod can act in. Never carries a token or the `d` cookie. */
+export const SlackWorkspaceSummary = z.object({
+  teamId: z.string(),
+  name: z.string().optional(),
+  domain: z.string().optional(),
+  url: z.string().optional(),
+  /** Token family only (`xoxc` browser session, `xoxb` bot, `xoxp` user). */
+  tokenType: z.enum(["xoxc", "xoxb", "xoxp"]).optional(),
+});
+export type SlackWorkspaceSummary = z.infer<typeof SlackWorkspaceSummary>;
+
+/** One workspace in `slack.session.sync` (raw credentials: pod-local secret store only). */
+export const SlackSessionWorkspaceInput = z.object({
+  teamId: z.string().trim().min(1).max(64),
+  name: z.string().trim().max(200).optional(),
+  domain: z.string().trim().max(200).optional(),
+  url: z.string().trim().max(500).optional(),
+  token: z.string().trim().min(1).max(512),
+});
+export type SlackSessionWorkspaceInput = z.infer<typeof SlackSessionWorkspaceInput>;
+
+export const SlackSessionSyncInput = z.object({
+  /** Slack's `d` session cookie (`xoxd-…`); required for `xoxc-` browser tokens. */
+  cookieD: z.string().trim().max(4096),
+  workspaces: z.array(SlackSessionWorkspaceInput).min(1).max(50),
+  source: z.enum(["browser", "manual"]).default("browser"),
+});
+export type SlackSessionSyncInput = z.input<typeof SlackSessionSyncInput>;
+
+export const SlackSessionStatus = z.object({
+  connected: z.boolean(),
+  source: SlackSessionSource.optional(),
+  cookiePresent: z.boolean(),
+  updatedAt: z.string().optional(),
+  workspaces: z.array(SlackWorkspaceSummary),
+});
+export type SlackSessionStatus = z.infer<typeof SlackSessionStatus>;
+
 /** Owner-facing system operations backed by the daemon runtime. */
 export const DaemonSystemMethods = {
   "system.diagnostics": method(Empty, DiagnosticsResult, "Check pod health and configuration."),
@@ -527,6 +571,28 @@ export const DaemonSystemMethods = {
     }),
     "Verify the T3 Code CLI connection (and optional project thread listing) without modifying saved settings.",
   ),
+  "slack.session.sync": method(
+    SlackSessionSyncInput,
+    z.object({ ok: z.literal(true), workspaces: z.array(SlackWorkspaceSummary), updatedAt: z.string() }),
+    "Store the owner's signed-in Slack session (xoxc tokens + d cookie) in the pod-local secret store for Helm's native Slack tools.",
+  ),
+  "slack.session.status": method(Empty, SlackSessionStatus, "Non-secret Slack workspace session status (never returns tokens or cookies)."),
+  "slack.session.test": method(
+    z.object({ workspace: optionalText }).default({}),
+    z.object({
+      ok: z.boolean(),
+      results: z.array(z.object({
+        teamId: z.string(),
+        name: z.string().optional(),
+        ok: z.boolean(),
+        user: z.string().optional(),
+        userId: z.string().optional(),
+        error: z.string().optional(),
+      })),
+    }),
+    "Call Slack auth.test for each synced workspace (or one).",
+  ),
+  "slack.session.clear": method(Empty, Ok, "Forget the stored Slack browser session."),
   "dictation.get": method(
     z.object({}).default({}),
     z.object({

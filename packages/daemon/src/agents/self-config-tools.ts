@@ -12,7 +12,7 @@ import type { HelmDaemon } from "../server";
 
 const Empty = z.object({});
 const Id = z.string().min(1);
-const TOKEN = /\b(?:xox[baprs]-|xapp-|gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+/gi;
+const TOKEN = /\b(?:xox[a-z]-|xapp-|gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+/gi;
 const SECRET_KEY = /(token|secret|password|api[_-]?key|private[_-]?key|signing[_-]?key|authorization)$/i;
 const useSecretCard = "Use helm_request_secret to collect credentials, then supply a secret:name reference.";
 

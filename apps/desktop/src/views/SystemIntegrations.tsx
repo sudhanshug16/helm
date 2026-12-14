@@ -16,6 +16,7 @@ import {
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
+import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
@@ -560,6 +561,8 @@ export function IntegrationsSettings() {
           : <EmptyState compact icon={GitFork} title="No routing rules">Events stay Pending until a routing rule matches. Add a catch-all rule or route specific channels and repos to an agent.</EmptyState>}
       </Panel>
     </div>
+
+    <SlackWorkspacePanel />
 
     <T3CodeIntegrationPanel />
 

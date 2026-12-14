@@ -31,6 +31,8 @@ import type { WebAppsStore } from "../browser/web-apps";
 import type { ExtensionHub } from "../browser/extension-hub";
 import { BrowserMode, type BrowserRouter } from "../browser/router";
 import type { SlackConnector } from "../events/connectors/slack";
+import type { SlackWorkspaceClient } from "../slack/client";
+import { registerSlackTools } from "../slack/tools";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpClientManager } from "../tools/mcp-client";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
@@ -46,6 +48,8 @@ export interface ToolServices {
   cli: CliRunner;
   android: AndroidCommandQueue;
   slack: () => SlackConnector | undefined;
+  /** Helm-native Slack tools over the owner's Helm browser session (or the bot token); registers `slack_*`. */
+  slackWorkspace?: SlackWorkspaceClient;
   /** Cancel a run through the agent runtime (same path as the owner's Stop button). Defaults to `core.cancelRun`. */
   cancelRun?: (runId: string) => unknown;
 }
@@ -1131,10 +1135,17 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     target: (i) => i.channel,
     run: async (i) => {
       const slack = s.slack();
-      if (!slack) throw new Error("Slack connector is not configured");
-      return slack.postMessage(i);
+      if (slack) return slack.postMessage(i);
+      // No bot token: post as the owner through the synced Helm browser session.
+      if (s.slackWorkspace?.session.hasSession) {
+        const sent = await s.slackWorkspace.sendMessage({ target: i.channel, text: i.text, ...(i.threadTs ? { threadTs: i.threadTs } : {}) });
+        return { ok: true, channel: sent.channel, ...("ts" in sent && sent.ts ? { ts: sent.ts } : {}) };
+      }
+      throw new Error("Slack connector is not configured");
     },
   });
+
+  if (s.slackWorkspace) registerSlackTools(reg, s.slackWorkspace);
 
   /* ------------------------------ Android -------------------------------- */
 

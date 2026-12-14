@@ -17,6 +17,7 @@ import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { suggestStudioEdit } from "../studio/suggest";
 import { inspectChat, publishChatDebug } from "../debug/chat-debug";
+import { SlackSessionError } from "../slack/session";
 
 type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
 
@@ -350,6 +351,30 @@ export const DaemonMethods = {
     return { ...(current ? { current } : {}), entries: d.core.activity.list(p) };
   }),
   "activity.clear": system(DaemonSystemMethods["activity.clear"], (_p, d) => ({ ok: true as const, cleared: d.core.activity.clear() })),
+  "slack.session.sync": system(DaemonSystemMethods["slack.session.sync"], (p, d) => {
+    try {
+      const { workspaces, updatedAt } = d.slackSession.sync(p);
+      d.logger.info("slack session synced", { source: p.source, workspaces: workspaces.map((w) => w.name ?? w.domain ?? w.teamId), count: workspaces.length });
+      return { ok: true as const, workspaces, updatedAt };
+    } catch (e) {
+      if (e instanceof SlackSessionError) throw new HelmError("bad_request", e.message);
+      throw e;
+    }
+  }),
+  "slack.session.status": system(DaemonSystemMethods["slack.session.status"], (_p, d) => d.slackSession.status()),
+  "slack.session.test": system(DaemonSystemMethods["slack.session.test"], async (p, d) => {
+    try {
+      return await d.slackWorkspace.testAll(p.workspace);
+    } catch (e) {
+      if (e instanceof SlackSessionError) return { ok: false, results: [] };
+      throw e;
+    }
+  }),
+  "slack.session.clear": system(DaemonSystemMethods["slack.session.clear"], (_p, d) => {
+    d.slackSession.clear();
+    d.logger.info("slack session cleared");
+    return { ok: true as const };
+  }),
   "secrets.list": system(DaemonSystemMethods["secrets.list"], (_p, d) => ({ names: d.secrets.names() })),
   "secrets.delete": system(DaemonSystemMethods["secrets.delete"], (p, d) => {
     const existed = d.secrets.names().includes(p.name);

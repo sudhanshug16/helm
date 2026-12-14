@@ -251,10 +251,31 @@ export interface DesktopBrowserApi {
   setOverlay?(input: DesktopOverlayInput): void;
   /** A user action inside an overlay (pick a suggestion, type in Find, Take over…). */
   onOverlayAction?(listener: (event: DesktopOverlayActionEvent) => void): () => void;
+  /* --- Slack workspace session (for Helm's native Slack tools) --- */
+  /** Read the signed-in Slack session (d cookie + xoxc workspace tokens) from open Slack tabs; null when not signed in. */
+  extractSlackSession?(): Promise<DesktopSlackSession | null>;
+  /** Emitted when a Slack tab's session appears or changes (new login, workspace added, token rotated). */
+  onSlackSession?(listener: (session: DesktopSlackSession) => void): () => void;
+
   /** Pop up the native tab right-click menu at window coordinates. */
   showTabContextMenu?(input: { tabId: number; x: number; y: number }): void;
   /** An item chosen from the native tab right-click menu. */
   onTabContextAction?(listener: (event: { tabId: number; action: TabMenuAction }) => void): () => void;
+}
+
+/** One Slack workspace signed in inside Helm's browser. `token` is a secret (`xoxc-…`). */
+export interface DesktopSlackWorkspace {
+  teamId: string;
+  name?: string;
+  domain?: string;
+  url?: string;
+  token: string;
+}
+
+/** The owner's Slack web session: the `d` cookie (`xoxd-…`, secret) and every signed-in workspace. */
+export interface DesktopSlackSession {
+  cookieD: string;
+  workspaces: DesktopSlackWorkspace[];
 }
 
 export interface DesktopPermissionsApi {

@@ -59,6 +59,8 @@ import { InternalEvents } from "./events/internal-events";
 import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
 import { SlackConnector } from "./events/connectors/slack";
+import { SlackSessionStore } from "./slack/session";
+import { SlackWorkspaceClient, slackFilesDir } from "./slack/client";
 import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
@@ -182,6 +184,9 @@ export class HelmDaemon {
   readonly bus: EventBus;
   readonly internalEvents: InternalEvents;
   readonly slack: SlackConnector;
+  /** Owner's Slack browser session (pod-local secret) + bot-token fallback for the native `slack_*` tools. */
+  readonly slackSession: SlackSessionStore;
+  readonly slackWorkspace: SlackWorkspaceClient;
   readonly github: GithubConnector;
   readonly cron: CronScheduler;
   readonly mesh: SyncManager;
@@ -427,6 +432,14 @@ export class HelmDaemon {
       WebSocketImpl: opts.slackWebSocket,
       clock: () => this.core.clock(),
     });
+    this.slackSession = new SlackSessionStore(this.secrets, { botToken: () => this.slack.botToken(), clock: () => this.core.clock() });
+    this.slackWorkspace = new SlackWorkspaceClient({
+      session: this.slackSession,
+      filesDir: slackFilesDir(this.config.dataDir),
+      fetch: opts.fetch,
+      // A custom Slack API base (tests / proxies) also disables per-workspace browser endpoints.
+      ...(this.config.slack.apiBaseUrl.replace(/\/$/, "") !== "https://slack.com/api" ? { apiBaseUrl: this.config.slack.apiBaseUrl } : {}),
+    });
     this.github = new GithubConnector({
       core: this.core,
       bus: this.bus,
@@ -487,6 +500,7 @@ export class HelmDaemon {
       cli: this.cli,
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
+      slackWorkspace: this.slackWorkspace,
       cancelRun: (runId) => this.runtime.cancelRun(runId),
     });
     registerSelfConfigTools(this.tools, {

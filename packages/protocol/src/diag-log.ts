@@ -72,7 +72,10 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
   [/\bAIza[0-9A-Za-z_-]{16,}/g, REDACTED],
   [/\bgh[pousr]_[A-Za-z0-9]{12,}/g, REDACTED],
   [/\bgithub_pat_[A-Za-z0-9_]{12,}/g, REDACTED],
-  [/\bxox[abposre]-[A-Za-z0-9-]{6,}/g, REDACTED],
+  // Slack: `d` session cookies (`xoxd-`, often %-encoded) first, then every `xox?-` token (xoxc / xoxb / xoxp / xoxe / xoxa / xoxr …) and app tokens.
+  [/\bxoxd-[A-Za-z0-9%+/=_-]+/g, REDACTED],
+  [/\bxox[a-z]-[A-Za-z0-9-]+/g, REDACTED],
+  [/\bxapp-[A-Za-z0-9-]+/g, REDACTED],
   [/\bhelm_[A-Za-z0-9_-]{8,}/g, (m) => (isHelmSecret(m) ? REDACTED : m)],
   // URLs: drop credentials, query strings and fragments (keep scheme, host, path).
   [/\b([a-z][a-z0-9+.-]{1,20}):\/\/([^\s"'<>`/?#@]*@)?([^\s"'<>`?#]*)(\?[^\s"'<>`#]*)?(#[^\s"'<>`]*)?/gi,

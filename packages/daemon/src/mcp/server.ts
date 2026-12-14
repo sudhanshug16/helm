@@ -95,7 +95,7 @@ export class McpServer {
               capabilities: { tools: { listChanged: false } },
               serverInfo: { name: "helmd", title: "Helm", version: HELMD_VERSION },
               instructions:
-                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*), agents (helm_agent_*), memory (helm_memory_*), decisions (helm_decision_*), browser (helm_browser_*), MCP servers, CLIs. Send X-Helm-Role to act under an agent role's policy.",
+                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*), agents (helm_agent_*), memory (helm_memory_*), decisions (helm_decision_*), browser (helm_browser_*), Slack via the owner's Helm session (slack_*), MCP servers, CLIs. Send X-Helm-Role to act under an agent role's policy.",
             },
           };
         }

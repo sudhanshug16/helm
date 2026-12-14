@@ -99,6 +99,11 @@ export class SlackConnector {
     };
   }
 
+  /** The enabled connector's bot token (fallback credentials for Helm's native Slack tools). Daemon-internal only. */
+  botToken(): string | undefined {
+    return this.secret(this.connector, "botToken");
+  }
+
   get connectionStatus(): string {
     return this.status;
   }
