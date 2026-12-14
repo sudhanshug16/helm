@@ -109,6 +109,24 @@ export function isEditing(target: EventTarget | null) {
   return target instanceof HTMLElement && !!target.closest("input, textarea, select, [contenteditable=true], dialog");
 }
 
+/** Token counts as a quiet readout: `842`, `14.2k`, `1.6M`, `2B`. */
+export function formatTokenCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(Math.round(n));
+  const units = [["k", 1e3], ["M", 1e6], ["B", 1e9]] as const;
+  let index = n < 1e6 ? 0 : n < 1e9 ? 1 : 2;
+  if (index < 2 && Number((n / units[index]![1]).toFixed(1)) >= 1000) index++;
+  const [suffix, size] = units[index]!;
+  const value = n / size;
+  return `${value >= 100 ? Math.round(value) : String(Number(value.toFixed(1)))}${suffix}`;
+}
+
+/** Token totals of a run: `input` excludes cache reads, which `cached` counts. */
+export function runTokenUsage(run: Pick<AgentRun, "inputTokens" | "outputTokens" | "cachedTokens">) {
+  const input = run.inputTokens ?? 0, cached = run.cachedTokens ?? 0, output = run.outputTokens ?? 0;
+  return { input, cached, output, total: input + cached + output };
+}
+
 export const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 export const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
 

@@ -85,6 +85,9 @@ const preview = (v: unknown, max = 4000): Record<string, unknown> => {
  * code-enforced policy gate (`core.evaluateToolCall`) before execution;
  * `needs_approval` opens a typed decision in the Decision Inbox.
  */
+/** Tools a browser handoff worker may use: browser tools plus the read-only on-demand guide reader. */
+export const browserWorkerTool = (name: string): boolean => name.startsWith("helm_browser_") || name === "helm_memory_block_read";
+
 export class ToolRegistry {
   private readonly tools = new Map<string, HelmTool<any>>();
 
@@ -116,7 +119,7 @@ export class ToolRegistry {
     const handoff = threadId ? this.core.getThread(threadId)?.handoff : undefined;
     return this.list().filter((t) => {
       if (t.ownerOnly || (handoff && t.name === "helm_handoff")) return false;
-      if (handoff?.skill === "browser" && !t.name.startsWith("helm_browser_")) return false;
+      if (handoff?.skill === "browser" && !browserWorkerTool(t.name)) return false;
       if (t.visibleTo) return t.visibleTo(role);
       const probe = t.policyProbe ?? (typeof t.policyName === "string" ? t.policyName : undefined);
       if (!probe) return false;
@@ -137,7 +140,7 @@ export class ToolRegistry {
   async invoke(name: string, rawInput: unknown, ctx: ToolContext): Promise<ToolInvocation> {
     const tool = this.tools.get(name);
     if (!tool) return { status: "error", error: `unknown tool ${name}` };
-    if (ctx.threadId && this.core.getThread(ctx.threadId)?.handoff?.skill === "browser" && !name.startsWith("helm_browser_")) {
+    if (ctx.threadId && this.core.getThread(ctx.threadId)?.handoff?.skill === "browser" && !browserWorkerTool(name)) {
       return { status: "denied", reason: "This background chat can only use browser tools." };
     }
     if (tool.enabled?.() === false) return { status: "error", error: tool.disabledMessage ?? `${name} is disabled` };

@@ -1,10 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, Eye, GitBranch, Globe, History, Paperclip, RotateCcw, Sparkles, Wrench } from "lucide-react";
-import type { AgentRun, ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
-import { dateTime, latestRun, shortTime } from "../lib/presentation";
+import { dateTime, formatTokenCount, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
@@ -287,6 +287,19 @@ export function MessageActions({ copyText, createdAt, onFork, forking = false, a
   </div>;
 }
 
+/** Quiet token readout for a finished run (`14.2k tok`); the tooltip breaks it down. Nothing for live or empty runs. */
+export function RunUsage({ run, toolCount = 0, className }: {
+  run?: Pick<AgentRun, "status" | "inputTokens" | "outputTokens" | "cachedTokens">; toolCount?: number; className?: string;
+}) {
+  if (!run || !isTerminalRunStatus(run.status)) return null;
+  const usage = runTokenUsage(run);
+  if (!usage.total) return null;
+  const detail = [`Input ${formatTokenCount(usage.input)}`, `cached ${formatTokenCount(usage.cached)}`, `output ${formatTokenCount(usage.output)}`,
+    ...(toolCount ? [`${toolCount} tool call${toolCount === 1 ? "" : "s"}`] : [])].join(" · ");
+  return <span data-run-usage className={cx("px-1 text-2xs text-fg-3 tnum", className)} title={detail} aria-label={`${formatTokenCount(usage.total)} tokens: ${detail}`}>
+    {formatTokenCount(usage.total)} tok</span>;
+}
+
 /** Small identity line above agent prose: avatar + name, no bold header noise. */
 function AuthorLine({ slug, name, system = false, live = false }: { slug?: string; name: string; system?: boolean; live?: boolean }) {
   return <header className="mb-1.5 flex h-5 min-w-0 items-center gap-2">
@@ -296,8 +309,10 @@ function AuthorLine({ slug, name, system = false, live = false }: { slug?: strin
   </header>;
 }
 
-export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, variant, onFork, hideToolCalls = false, continued = false }: {
+export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, variant, onFork, hideToolCalls = false, continued = false, runToolCount }: {
   message: ThreadMessage; fallbackSlug?: string; focused: boolean;
+  /** Set on a run's last message: show that run's token readout (with this many tool calls in its tooltip). */
+  runToolCount?: number;
   /** Legacy switch: `true` = chat transcript, `false` = document. `variant` wins when given. */
   chat?: boolean;
   variant?: TranscriptVariant;
@@ -309,6 +324,8 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const layout: TranscriptVariant = variant ?? (chat ? "chat" : "document");
   const isAgent = message.authorType === "agent";
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
+  const run = useHelmStore((state) => runToolCount !== undefined && message.runId ? state.runs.find((item) => item.id === message.runId) : undefined);
+  const usage = <RunUsage run={run} toolCount={runToolCount} />;
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
   const { tabRef, body, viewContext, pointContext } = useMemo(() => {
@@ -338,6 +355,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
           <strong className="truncate text-sm font-semibold text-fg">{authorName}</strong>
           {message.authorType === "system" && <Pill>system</Pill>}
           <time className="text-2xs text-fg-3 tnum" title={dateTime(message.createdAt)}>{shortTime(message.createdAt)}</time>
+          {usage}
           {fork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100" type="button" title="Branch a side chat from here"
             aria-label="Branch from this message" disabled={action.busy} onClick={fork}><GitBranch size={12} /></button>}
         </header>
@@ -380,7 +398,10 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
     <Markdown content={body} className="markdown-chat" />
     {toolCalls}
     {attachments}
-    <MessageActions className="mt-1" copyText={message.content} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
+    <div className="mt-1 flex h-6 items-center">
+      <MessageActions copyText={message.content} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
+      {usage}
+    </div>
   </article>;
 });
 
@@ -568,6 +589,19 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
   }, [focusMessageId, messagesForThread]);
   const items = useMemo(() => [...(messagesForThread ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)), [messagesForThread]);
   const timelineItems = useMemo(() => groupTranscriptItems(items), [items]);
+  // Each run's token readout sits on its last message; the tooltip counts the run's tool calls.
+  const runUsage = useMemo(() => {
+    const byRun = new Map<string, { last?: string; tools: number }>();
+    for (const message of items) {
+      if (!message.runId) continue;
+      const entry = byRun.get(message.runId) ?? { tools: 0 };
+      entry.tools += message.toolCalls.length;
+      // Anchor on the run's last rendered agent reply (tool-only turns fold into tool groups).
+      if (message.authorType === "agent" && (message.content.trim() || message.attachments.length)) entry.last = message.id;
+      byRun.set(message.runId, entry);
+    }
+    return new Map([...byRun.values()].flatMap((entry) => entry.last ? [[entry.last, entry.tools] as const] : []));
+  }, [items]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 
@@ -607,7 +641,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
     const continued = message.authorType !== "owner" && (lastAuthor === key || (lastAuthor === AGENT_TURN && message.authorType === "agent"));
     lastAuthor = key;
     return <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
-      variant={variant} onFork={onFork} hideToolCalls continued={continued} />;
+      variant={variant} onFork={onFork} hideToolCalls continued={continued} runToolCount={runUsage.get(message.id)} />;
   });
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
 

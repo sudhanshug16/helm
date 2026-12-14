@@ -1,7 +1,6 @@
 import type { HelmCore } from "@helm/core";
 import {
   ActivityKindFilter,
-  ACTIVITY_LIST_DEFAULT_LIMIT,
   ACTIVITY_LIST_MAX_LIMIT,
   activityLabel,
   AgentId,
@@ -23,6 +22,7 @@ import {
   type AgentRole,
   type AgentRoleTemplate,
   type Task,
+  type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AndroidCommandQueue } from "../android/command-queue";
@@ -97,18 +97,114 @@ const compactTask = (t: Task) => ({
   updatedAt: t.updatedAt,
 });
 
+/* --------------------- compact high-frequency tool outputs --------------------- */
+// Tool results replay into every later model turn, and some harnesses spill results over ~4 KB
+// into files the agent then re-reads. Keep the hot read tools small: no favicons, no default
+// flags, no query-string bloat.
+
+/** Default `helm_user_activity` history size (the RPC keeps its own, larger default). */
+export const USER_ACTIVITY_TOOL_LIMIT = 10;
+/** Cap for URLs / titles in compact tool outputs. */
+export const COMPACT_TEXT_CHARS = 140;
+/** Cap for a tab URL in `helm_browser_tabs`. */
+export const COMPACT_URL_CHARS = 160;
+/** Cap per fact in `helm_memory_search` unless `full: true`. */
+export const MEMORY_HIT_CHARS = 300;
+/** Cap for one `snapshot_aria` result from `helm_browser_action`. */
+export const ARIA_SNAPSHOT_CHARS = 24_000;
+
+export const clipText = (text: string, max = COMPACT_TEXT_CHARS): string => text.length > max ? `${text.slice(0, max - 1)}…` : text;
+
+/** Shorten a URL: drop a long query string / fragment first, then cut. */
+export function clipUrl(url: string, max = COMPACT_TEXT_CHARS): string {
+  if (url.length <= max) return url;
+  const bare = url.replace(/[?#].*$/, "");
+  return bare.length < url.length && bare.length + 2 <= max ? `${bare}?…` : clipText(url, max);
+}
+
+/** Drop `undefined`, `null`, `""` and (unless `keepFalse`) `false` fields: schema defaults agents never need. */
+function pruned<T extends Record<string, unknown>>(value: T, keepFalse = false): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== null && v !== "" && (keepFalse || v !== false))) as Partial<T>;
+}
+
+/** A pod / delegated tab without favicon or default-false flags, with a bounded URL and title. */
+export function compactTab<T extends { url?: string; title?: string; favIconUrl?: string }>(tab: T) {
+  const { favIconUrl: _favIconUrl, ...rest } = tab;
+  return pruned({
+    ...rest,
+    ...(typeof tab.url === "string" && { url: clipUrl(tab.url, COMPACT_URL_CHARS) }),
+    ...(typeof tab.title === "string" && { title: clipText(tab.title) }),
+  });
+}
+
+/** A sidebar Web App as agents need it; an inline favicon data URL is never useful in a prompt. */
+export function compactWebApp<T extends { icon?: string }>(app: T): T {
+  if (!app.icon || app.icon.length <= 16) return app;
+  const { icon: _icon, ...rest } = app;
+  return rest as T;
+}
+
+/** One `helm_memory_search` hit with the fact text bounded and empty provenance dropped. */
+export function compactMemoryHit<H extends { fact: { object: string; provenanceMessageIds?: unknown[] } }>(hit: H): H {
+  const { provenanceMessageIds, ...fact } = hit.fact;
+  return {
+    ...hit,
+    fact: {
+      ...fact,
+      object: clipText(fact.object, MEMORY_HIT_CHARS),
+      ...(provenanceMessageIds?.length ? { provenanceMessageIds } : {}),
+    },
+  };
+}
+
+/** Bound an ARIA snapshot at a line boundary and say how much was cut. */
+export function capAriaSnapshot<R>(result: R, max = ARIA_SNAPSHOT_CHARS): R {
+  const snap = (result as { ariaSnapshot?: unknown } | undefined)?.ariaSnapshot;
+  if (typeof snap !== "string" || snap.length <= max) return result;
+  const cut = snap.lastIndexOf("\n", max);
+  const kept = snap.slice(0, cut > 0 ? cut : max);
+  const omitted = snap.slice(kept.length).split("\n").filter(Boolean).length;
+  return {
+    ...result,
+    ariaSnapshot: `${kept}\n… [${omitted} more lines omitted; scroll or act on a visible ref, then snapshot again]`,
+  };
+}
+
+/** `helm_memory_blocks` listing entry for a `guide:*` runbook: metadata + one line, not the body. */
+function guideListing(block: WorkingMemoryBlock) {
+  const { content, ...rest } = block;
+  const heading = content.split("\n").map((l) => l.trim()).find((l) => /^#{1,6}\s/.test(l))?.replace(/^#+\s*/, "");
+  return { ...rest, summary: clipText(heading ?? content.replace(/\s+/g, " ").trim()), contentLength: content.length };
+}
+
 /** `helm_user_activity` output: current view + newest-first visits with readable ages and follow-up handles. */
 export function userActivityView(core: HelmCore, q: { limit?: number; sinceMinutes?: number; kind?: ActivityKindFilter; query?: string }) {
   const nowMs = core.clock().getTime();
   const agoSec = (ts: string) => Math.max(0, Math.round((nowMs - Date.parse(ts)) / 1000));
   const current = core.activity.current();
-  const entries = core.activity.list(q).map(({ source: _source, section: _section, ...entry }) => ({
-    agoSec: agoSec(entry.ts),
-    label: activityLabel(entry),
-    ...entry,
-  }));
+  const entries = core.activity.list(q).map(({ source: _source, section: _section, ts, title, subtitle, appName, url, ...entry }) => {
+    const label = activityLabel({ kind: entry.kind, title, subtitle, appName });
+    return pruned({
+      agoSec: agoSec(ts),
+      label: clipText(label),
+      ...entry,
+      // The label already carries title / subtitle / app name in nearly every kind.
+      ...(title && !label.includes(title.trim()) && { title: clipText(title) }),
+      ...(subtitle && !label.includes(subtitle.trim()) && { subtitle: clipText(subtitle) }),
+      ...(url && { url: clipUrl(url) }),
+    });
+  });
   return {
-    ...(current ? { current: { ...current, agoSec: agoSec(current.capturedAt) } } : {}),
+    ...(current ? {
+      current: pruned({
+        ...current,
+        agoSec: agoSec(current.capturedAt),
+        ...(current.url && { url: clipUrl(current.url) }),
+        ...(current.title && { title: clipText(current.title) }),
+        ...(current.entityTitle && { entityTitle: clipText(current.entityTitle) }),
+        ...(current.focusedOsWindowTitle && { focusedOsWindowTitle: clipText(current.focusedOsWindowTitle) }),
+      }, true),
+    } : {}),
     entries,
     ...(!current && !entries.length
       ? { note: "No activity recorded yet (the user may have turned off sharing navigation context in Helm Settings → Dictation)." }
@@ -130,7 +226,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       brief: z.string().trim().min(1).max(16000),
       project: ProjectRef.optional(),
       skill: z.enum(["general", "builder", "browser"]).default("general"),
-      effort: z.enum(["low", "medium", "high", "xhigh"]).default("high"),
+      effort: z.enum(["low", "medium", "high", "xhigh"]).optional().describe("Reasoning effort (default: low for browser, high otherwise)"),
     }),
     policyName: "helm.thread.handoff",
     riskClass: "low_write",
@@ -148,7 +244,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       if (ctx.requester.type !== "owner" && ctx.requester.type !== "team_member") throw new Error("A handoff needs a human requester.");
       const thread = core.createThread({
         roleId: parent.roleId, kind: "side_chat", title: i.title, parentThreadId: parent.id,
-        handoff: { originRunId: origin.id, projectId: project?.id, skill: i.skill, effort: i.effort },
+        handoff: { originRunId: origin.id, projectId: project?.id, skill: i.skill, effort: i.effort ?? (i.skill === "browser" ? "low" : "high") },
       });
       const { runId } = core.sendToThread(thread.id, {
         authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
@@ -550,19 +646,27 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Search memory",
     description:
       "Hybrid (full-text + vector + graph) search over current memory facts. Searches every project + Global by default; pass `project` to focus on one project (+ Global).",
-    input: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10), scopeRoleId: AgentId.optional(), ...ProjectScopeInput }),
+    input: z.object({
+      query: z.string().min(1),
+      limit: z.number().int().min(1).max(50).default(10),
+      scopeRoleId: AgentId.optional(),
+      full: z.boolean().default(false).describe(`Return full fact text (default: each fact capped at ${MEMORY_HIT_CHARS} chars)`),
+      ...ProjectScopeInput,
+    }),
     policyName: "memory.search",
     riskClass: "read",
     readOnly: true,
-    run: async (i, ctx) =>
-      core.memory.searchMemory({
+    run: async (i, ctx) => {
+      const res = await core.memory.searchMemory({
         query: i.query,
         limit: i.limit,
         scopeRoleId: i.scopeRoleId ?? ctx.roleId,
         projectId: i.project ? projectOf(core, i.project).id : undefined,
         includeGlobal: i.includeGlobal,
         includeAllProjects: i.includeAllProjects,
-      }),
+      });
+      return i.full ? res : { hits: res.hits.map(compactMemoryHit) };
+    },
   });
 
   t({
@@ -625,19 +729,65 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_memory_blocks",
     title: "List working memory",
-    description: "List working-memory blocks (global, project, role, task). All blocks unless `project` narrows to that project + non-project blocks.",
-    input: z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional(), ...ProjectScopeInput }),
+    description:
+      "List working-memory blocks (global, project, role, task). All blocks unless `project` narrows to that project + non-project blocks. " +
+      "Pass `label` for one block. Guides (`guide:*`) are listed as a one-line summary; read one with helm_memory_block_read.",
+    input: z.object({ scope: MemoryScope.optional(), scopeId: z.string().optional(), label: z.string().min(1).optional(), ...ProjectScopeInput }),
     policyName: "memory.blocks.list",
     riskClass: "read",
     readOnly: true,
-    run: async (i) =>
-      core.memory.listWorkingBlocks({
+    run: async (i) => {
+      const { blocks } = core.memory.listWorkingBlocks({
         scope: i.scope,
         scopeId: i.scopeId,
         projectId: i.project ? projectOf(core, i.project).id : undefined,
         includeGlobal: i.includeGlobal,
         includeAllProjects: i.includeAllProjects,
-      }),
+      });
+      const matched = i.label ? blocks.filter((b) => b.label === i.label) : blocks;
+      // A label lookup returns full content; a listing keeps guide runbooks to their summary.
+      return { blocks: i.label ? matched : matched.map((b) => b.label.startsWith("guide:") ? guideListing(b) : b) };
+    },
+  });
+
+  t({
+    name: "helm_memory_block_read",
+    title: "Read working memory block",
+    description:
+      'Read one working-memory block\'s full content by label (e.g. a guide: helm_memory_block_read({ label: "guide:vendor-payments" })). ' +
+      "Searches this agent's task, role, project and Global blocks unless `scope` narrows it.",
+    input: z.object({
+      label: z.string().min(1),
+      scope: z.enum(["global", "project", "role", "task"]).optional(),
+      project: ProjectRef.optional().describe("Project id/slug for project-scoped blocks (default: the thread's project)"),
+    }),
+    policyName: "memory.blocks.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async (i, ctx) => {
+      const thread = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
+      const projectId = i.project ? projectOf(core, i.project).id : thread?.handoff?.projectId;
+      const scopes: [MemoryScope, string | undefined][] = [
+        ["task", ctx.taskId ?? thread?.taskId],
+        ["role", ctx.roleId],
+        ["project", projectId],
+        ["global", "global"],
+      ];
+      for (const [scope, scopeId] of scopes) {
+        if (i.scope && i.scope !== scope) continue;
+        const block = scopeId ? core.memory.getWorkingBlock({ scope, scopeId, label: i.label }) : undefined;
+        if (block) return { id: block.id, label: block.label, scope: block.scope, scopeId: block.scopeId, version: block.version, content: block.content };
+      }
+      // Any project's block when the label is unique there (e.g. read without the thread's project).
+      if (!i.scope || i.scope === "project") {
+        const hits = core.memory.listWorkingBlocks({ scope: "project" }).blocks.filter((b) => b.label === i.label);
+        if (hits.length === 1) {
+          const [b] = hits as [WorkingMemoryBlock];
+          return { id: b.id, label: b.label, scope: b.scope, scopeId: b.scopeId, version: b.version, content: b.content };
+        }
+      }
+      throw new Error(`unknown working-memory block "${i.label}"${i.scope ? ` in scope ${i.scope}` : ""}; list labels with helm_memory_blocks`);
+    },
   });
 
   t({
@@ -755,7 +905,11 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     policyAlias: browserAlias,
     riskClass: "read",
     readOnly: true,
-    run: async () => ({ apps: s.webApps.listApps(), tabs: await s.cdpBrowser.listTabs(), chromeTabs: s.extHub.tabs() }),
+    run: async () => ({
+      apps: s.webApps.listApps().map(compactWebApp),
+      tabs: (await s.cdpBrowser.listTabs()).map(compactTab),
+      chromeTabs: s.extHub.tabs().map(compactTab),
+    }),
   });
 
   t({
@@ -845,7 +999,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     policyProbe: "browser.navigate",
     riskClass: (i) => (i.action.kind === "snapshot_aria" || i.action.kind === "screenshot" ? "read" : "low_write"),
     target: (i) => (i.action.kind === "navigate" ? i.action.url : i.tabId !== undefined ? `tab:${i.tabId}` : i.mode),
-    run: async (i, ctx) => s.browser.route({ ...i, ...(ctx.runId ? { runId: ctx.runId } : {}) }),
+    run: async (i, ctx) => capAriaSnapshot(await s.browser.route({ ...i, ...(ctx.runId ? { runId: ctx.runId } : {}) })),
   });
 
   t({
@@ -871,7 +1025,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "Inspect what the user is currently looking at in Helm (active Web App, Browser tab, Board task, Agent thread, Macro, Clip, or frontmost OS app) and their recent navigation history across all of Helm — not just web pages, including every Helm section, task, thread, macro, and clip they visited. Use it when the user says \"what I'm looking at\", \"this page/order/task\", or \"the thing I checked a minute ago\". Entries are newest first with `agoSec`; follow up with helm_browser_action(tabId), helm_thread_read(entityId), or helm_task_get(entityId).",
     input: z.object({
-      limit: z.number().int().min(1).max(ACTIVITY_LIST_MAX_LIMIT).default(ACTIVITY_LIST_DEFAULT_LIMIT).describe("Max history entries (default 25, max 100)"),
+      limit: z.number().int().min(1).max(ACTIVITY_LIST_MAX_LIMIT).default(USER_ACTIVITY_TOOL_LIMIT).describe(`Max history entries (default ${USER_ACTIVITY_TOOL_LIMIT}, max ${ACTIVITY_LIST_MAX_LIMIT})`),
       sinceMinutes: z.number().positive().max(20_160).optional().describe("Only visits from the last N minutes"),
       kind: ActivityKindFilter.default("all").describe("all | web (Web Apps + Browser tabs) | helm (Helm sections) | one kind: web_app, browser_tab, board, task, agent, thread, inbox, macro, clip, memory, settings, os_app"),
       query: z.string().trim().max(200).optional().describe("Case-insensitive match on title, URL, app name, or entity id"),

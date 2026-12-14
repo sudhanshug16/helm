@@ -5,6 +5,7 @@ import {
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
+  type ConnectorConfig,
   type DecisionRequest,
   type HelmStreamEvent,
   type MessageId,
@@ -14,6 +15,7 @@ import {
   type Thread,
   type ThreadMessage,
   type ToolCall,
+  type WorkingMemoryBlock,
 } from "@helm/protocol";
 import { messageOrigins, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
@@ -82,6 +84,35 @@ export interface RunFinishedInfo {
 }
 
 const MAX_RESULT_CHARS = 60_000;
+/** Max chars of a guide's one-line description in the on-demand guide index. */
+const GUIDE_SUMMARY_CHARS = 140;
+/** Guides a browser handoff worker may need. */
+const BROWSER_GUIDE = /browser|login|log[- ]?in|sign[- ]?in|\btabs?\b|chrome|web ?app/i;
+
+/** Imported runbooks (`guide:<slug>`) load on demand instead of riding along in every prompt. */
+export const isGuideLabel = (label: string): boolean => label.startsWith("guide:");
+
+const oneLine = (text: string, max: number): string => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+};
+
+/** Default one-line connector status for the prompt (Slack and GitHub: the integrations agents most often probe for). */
+export function connectorSummaryLine(connectors: readonly Pick<ConnectorConfig, "kind" | "enabled" | "status">[]): string {
+  const state = (kind: ConnectorConfig["kind"]) => {
+    const c = connectors.find((x) => x.kind === kind);
+    return !c ? "not configured" : !c.enabled ? "disabled" : c.status;
+  };
+  return `Connectors: slack (${state("slack")}), github (${state("github")}). Check helm_connector_list only if this looks stale.`;
+}
+
+/** Fallback guide summary: its first `# Heading` plus the first body line. */
+export function summarizeGuide(content: string): string {
+  const lines = content.replace(/^---\n[\s\S]*?\n---\n?/, "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const heading = lines.find((l) => /^#{1,6}\s/.test(l))?.replace(/^#+\s*/, "");
+  const body = lines.find((l) => !/^#{1,6}\s/.test(l) && !/^```/.test(l))?.replace(/^[-*>]\s*/, "");
+  return oneLine([heading, body].filter(Boolean).join(" — ") || "Guide", GUIDE_SUMMARY_CHARS);
+}
 const MAX_HISTORY = 200;
 /** Tail of streamed text kept per live run for debug inspection. */
 const LIVE_TEXT_CHARS = 8_000;
@@ -148,6 +179,8 @@ export class AgentRuntime {
       hubWebhookUrl?: () => string | undefined;
       /** Enabled MCP servers with OAuth status and whether `role` may call each one (prompt inventory). */
       mcpInventory?: (role: AgentRole) => McpServerAccessInfo[];
+      /** One compact line of connector status (`Connectors: slack (connected), github (not configured)`), saving a discovery round-trip. */
+      connectorSummary?: () => string | undefined;
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger">;
     },
   ) {
@@ -509,13 +542,23 @@ export class AgentRuntime {
         "Reply with your final answer as plain text when you are done.",
       ].join("\n"),
     ];
-    if (blocks.length) {
+    const browserWorker = thread.handoff?.skill === "browser";
+    const pinned = blocks.filter((b) => !isGuideLabel(b.label) && b.content.trim());
+    if (pinned.length) {
       parts.push(
         [
           "## Working memory",
-          ...blocks.filter((b) => b.content.trim()).map((b) => `### ${b.label} [${b.scope}${b.scope === "global" ? "" : `:${b.scopeId}`}; ${b.id} v${b.version}]\n${b.content.trim()}`),
+          ...pinned.map((b) => `### ${b.label} [${b.scope}${b.scope === "global" ? "" : `:${b.scopeId}`}; ${b.id} v${b.version}]\n${b.content.trim()}`),
         ].join("\n\n"),
       );
+    }
+    const guides = this.guideIndex(role, blocks.filter((b) => isGuideLabel(b.label) && b.content.trim()), browserWorker);
+    if (guides) parts.push(guides);
+    let connectors: string | undefined;
+    try {
+      connectors = (this.deps.connectorSummary?.() ?? connectorSummaryLine(core.listConnectors().connectors))?.trim();
+    } catch {
+      connectors = undefined;
     }
     const ctx = [`## Context`, `Thread: ${thread.id} (${thread.kind}${thread.title ? `, "${thread.title}"` : ""})`];
     if (thread.taskId) {
@@ -535,7 +578,10 @@ export class AgentRuntime {
         // task removed
       }
     }
+    if (connectors) ctx.push(connectors);
     parts.push(ctx.join("\n"));
+    // A browser worker only reads / drives tabs: it never authors macros or launches coding threads.
+    if (browserWorker) return parts.join("\n\n");
     let webhookUrl: string | undefined;
     try {
       webhookUrl = this.deps.hubWebhookUrl?.();
@@ -552,6 +598,35 @@ export class AgentRuntime {
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();
     if (augmentation) parts.push(augmentation);
     return parts.join("\n\n");
+  }
+
+  /**
+   * `## Available guides (on demand)`: one line per imported `guide:*` runbook instead of its full body.
+   * Agents load a guide with `helm_memory_block_read` only when the task matches it. Browser workers
+   * see only browser / login guides.
+   */
+  private guideIndex(role: AgentRole, guides: WorkingMemoryBlock[], browserOnly: boolean): string | undefined {
+    if (!guides.length) return undefined;
+    const lines: string[] = [];
+    for (const b of guides) {
+      const description = this.guideDescription(role, b);
+      if (browserOnly && !BROWSER_GUIDE.test(`${b.label} ${description}`)) continue;
+      lines.push(`- ${b.label}: ${description}`);
+    }
+    if (!lines.length) return undefined;
+    return ["## Available guides (on demand)", "Call helm_memory_block_read with the guide's label only when the current task matches it.", ...lines].join("\n");
+  }
+
+  private guideDescription(role: AgentRole, block: WorkingMemoryBlock): string {
+    let described: string | undefined;
+    try {
+      described = this.deps.core.memory
+        .getCurrentFacts({ entity: block.label, predicate: "description", scopeRoleId: role.id })
+        .find((f) => f.object.trim())?.object;
+    } catch {
+      described = undefined;
+    }
+    return oneLine(described ?? summarizeGuide(block.content), GUIDE_SUMMARY_CHARS);
   }
 
   private async loop(state: RunState): Promise<void> {

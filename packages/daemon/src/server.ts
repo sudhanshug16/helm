@@ -513,6 +513,12 @@ export class HelmDaemon {
       maxTurns: this.config.maxAgentTurns,
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
+      connectorSummary: () => {
+        const slack = this.slack.configured;
+        const slackState = slack.socketMode ? `${this.slack.connectionStatus}${slack.canPost ? "" : ", no bot token"}`
+          : slack.canPost || slack.events ? "configured" : "not configured";
+        return `Connectors: slack (${slackState}), github (${this.github.configured ? "configured" : "not configured"}). Check helm_connector_list only if this looks stale.`;
+      },
       mcpInventory: (role) => mcpServerInventory(this.mcpClients.list(), (serverId) => this.mcpOAuth.status(serverId), role),
       acp: {
         mcpUrl: () => `${this.url}/mcp`,

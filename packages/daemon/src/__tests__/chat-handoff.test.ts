@@ -55,7 +55,7 @@ test("Main creates project context and the browser worker gets only browser tool
     await until(() => core.listThreadMessages(parent.threadId).items.some(m => m.content.includes("Review complete.")));
     const worker = t.llm.requests.find(r => r.system.includes("Complete the supplied brief"))!;
     expect(worker.tools.length).toBeGreaterThan(0);
-    expect(worker.tools.every(tool => tool.name.startsWith("helm_browser_"))).toBe(true);
+    expect(worker.tools.every(tool => tool.name.startsWith("helm_browser_") || tool.name === "helm_memory_block_read")).toBe(true);
     expect(core.listThreads().items.find(t => t.handoff)?.handoff?.projectId).toBeDefined();
   } finally { await t.stop(); }
 });
