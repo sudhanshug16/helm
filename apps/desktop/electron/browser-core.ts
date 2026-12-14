@@ -12,6 +12,7 @@ import {
   BrowserActionRequest,
   CHROME_EXT_PROTOCOL_VERSION,
   ChromeExtMessage,
+  HELM_DESKTOP_BROWSER,
   type BrowserAction,
   type BrowserActionResult,
   type BrowserTabInfo,
@@ -440,8 +441,16 @@ export async function runBrowserAction(ctx: ActionContext, action: BrowserAction
 /* helmd bridge (ChromeExtMessage client)                                    */
 /* ------------------------------------------------------------------------ */
 
-export const BRIDGE_BROWSER = "helm-electron";
+export const BRIDGE_BROWSER = HELM_DESKTOP_BROWSER;
 export const BRIDGE_PROFILE_LABEL = "Helm Desktop";
+
+/** helmd `open_tab`: a URL, or a Web App (`newTab` for a fresh sub-tab of it). Background unless `activate`. */
+export interface BridgeOpenTabInput {
+  url?: string;
+  appId?: string;
+  newTab?: boolean;
+  activate: boolean;
+}
 
 /** What the bridge needs from the tab host (the Electron browser manager, or a test fake). */
 export interface BridgeHost {
@@ -452,6 +461,10 @@ export interface BridgeHost {
   setPaused(tabId: number, paused: boolean): void;
   /** Emergency stop from helmd: cancel in-flight actions. */
   stopAll(reason?: string): void;
+  /** Open a tab for an agent (without stealing focus unless `activate`). Hosts without it refuse `open_tab`. */
+  openTab?(input: BridgeOpenTabInput): PodBrowserTab | Promise<PodBrowserTab>;
+  /** Close a tab an agent opened; throws for any other tab. Hosts without it refuse `close_tab`. */
+  closeTab?(tabId: number): void | Promise<void>;
 }
 
 /** Minimal WebSocket surface (the WHATWG `WebSocket` satisfies it). */
@@ -608,6 +621,12 @@ export class PodBridge {
       case "action":
         await this.action(msg.request);
         break;
+      case "open_tab":
+        await this.openTab(msg);
+        break;
+      case "close_tab":
+        await this.closeTab(msg);
+        break;
       case "human_takeover": {
         // Record first so the host's change notification does not echo it back as a human takeover.
         const sent = this.sent.get(msg.tabId);
@@ -643,6 +662,39 @@ export class PodBridge {
       }
     }
     this.send({ type: "action_result", result });
+  }
+
+  private async openTab(msg: Extract<ChromeExtMessage, { type: "open_tab" }>): Promise<void> {
+    const { requestId } = msg;
+    const fail = (error: string) => this.send({ type: "open_tab_result", requestId, ok: false, error });
+    if (!this.opts.host.openTab) return fail("This Helm Desktop cannot open tabs for agents");
+    let tab: PodBrowserTab;
+    try {
+      tab = await this.opts.host.openTab({
+        ...(msg.url && { url: msg.url }), ...(msg.appId && { appId: msg.appId }), ...(msg.newTab && { newTab: true }),
+        activate: msg.activate === true,
+      });
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+    // An existing tab the owner withdrew (stop_all / revoke) stays withdrawn.
+    if (this.revoked.has(tab.tabId)) return fail(`tab ${tab.tabId} is not delegated to Helm`);
+    // Delegate it now (not on the next coalesced sync) so the agent can act on it right away.
+    this.syncTabs();
+    this.send({ type: "open_tab_result", requestId, ok: true, tab: tabInfo(tab) });
+  }
+
+  private async closeTab(msg: Extract<ChromeExtMessage, { type: "close_tab" }>): Promise<void> {
+    const { requestId } = msg;
+    const fail = (error: string) => this.send({ type: "close_tab_result", requestId, ok: false, error });
+    if (!this.opts.host.closeTab) return fail("This Helm Desktop cannot close tabs for agents");
+    try {
+      await this.opts.host.closeTab(msg.tabId);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+    this.syncTabs();
+    this.send({ type: "close_tab_result", requestId, ok: true });
   }
 
   private open(): void {

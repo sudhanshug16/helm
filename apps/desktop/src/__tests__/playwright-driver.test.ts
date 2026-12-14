@@ -295,4 +295,83 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
       other.close();
     }
   });
+
+  test("detachTab withdraws the tab and detaches its debugger; the next action re-attaches it", async () => {
+    await snap();
+    const page = await driver.pageFor(1);
+    expect(dbg.isAttached()).toBe(true);
+    driver.detachTab(1);
+    expect(driver.relay.isExposed(1)).toBe(false);
+    expect(driver.relay.hasTab(1)).toBe(true);
+    expect(dbg.isAttached()).toBe(false);
+    for (let i = 0; i < 50 && !page.isClosed(); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(page.isClosed()).toBe(true);
+    // Still connected; the tab comes back on the next action.
+    expect(driver.connected).toBe(true);
+    expect(await snap()).toContain('button "Go"');
+    expect(driver.relay.isExposed(1)).toBe(true);
+    expect(dbg.isAttached()).toBe(true);
+    expect(await driver.pageFor(1)).not.toBe(page);
+  });
+
+  test("detachTab cuts a hung action loose instead of letting it run out its timeout", async () => {
+    await snap();
+    const started = Date.now();
+    const hung = run({ kind: "wait", text: "Never shows up", ms: 8_000 }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 300));
+    driver.detachTab(1);
+    const error = await hung;
+    expect(error).toBeInstanceOf(Error);
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(dbg.isAttached()).toBe(false);
+    expect(await snap()).toContain('button "Go"');
+  });
+
+  test("detachAll disconnects Playwright and detaches every tab; the next action reconnects", async () => {
+    await snap();
+    expect(driver.connected).toBe(true);
+    await driver.detachAll();
+    expect(driver.connected).toBe(false);
+    expect(driver.relay.exposedTabIds()).toEqual([]);
+    for (let i = 0; i < 50 && driver.relay.clientCount; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(driver.relay.clientCount).toBe(0);
+    expect(dbg.isAttached()).toBe(false);
+    expect(await snap()).toContain('button "Go"');
+    expect(driver.connected).toBe(true);
+    expect(dbg.isAttached()).toBe(true);
+  });
+
+  test("idle auto-detach: never mid-action, and only after idleDisconnectMs with nothing running", async () => {
+    await driver.dispose();
+    driver = new PlaywrightDesktopDriver({ relayOptions: { chromeVersion: "140.0.0.0" }, idleDisconnectMs: 250 });
+    driver.addTab({ tabId: 1, debugger: dbg, url: () => `${origin}/`, title: () => "Driver page" });
+    await snap();
+    // A long action outlives the idle window without being detached.
+    const waiting = run({ kind: "wait", ms: 700 });
+    await new Promise((r) => setTimeout(r, 500));
+    expect(driver.activeActions).toBe(1);
+    expect(driver.connected).toBe(true);
+    expect(dbg.isAttached()).toBe(true);
+    await waiting;
+    expect(driver.activeActions).toBe(0);
+    expect(driver.connected).toBe(true);
+    for (let i = 0; i < 100 && (driver.connected || dbg.isAttached()); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(driver.connected).toBe(false);
+    expect(dbg.isAttached()).toBe(false);
+    expect(driver.relay.isExposed(1)).toBe(false);
+    // Lazily reconnects and re-exposes.
+    expect(await snap()).toContain('button "Go"');
+    expect(driver.connected).toBe(true);
+    expect(dbg.isAttached()).toBe(true);
+  });
+
+  test("idleDisconnectMs: 0 keeps the connection", async () => {
+    await driver.dispose();
+    driver = new PlaywrightDesktopDriver({ relayOptions: { chromeVersion: "140.0.0.0" }, idleDisconnectMs: 0 });
+    driver.addTab({ tabId: 1, debugger: dbg, url: () => `${origin}/`, title: () => "Driver page" });
+    await snap();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(driver.connected).toBe(true);
+    expect(dbg.isAttached()).toBe(true);
+  });
 });

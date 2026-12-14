@@ -427,6 +427,113 @@ describe("CdpRelay protocol", () => {
     expect(dbg.detachCalls).toBe(0);
     expect(dbg.attachCalls).toEqual([]);
   });
+
+  test("unexposeTab detaches every session and the debugger, forgets child sessions, and allows a clean re-expose", async () => {
+    relay = new CdpRelay();
+    const dbg = new FakeDebugger();
+    relay.addTab(tab(1, dbg));
+    relay.addTab(tab(2));
+    client = await Client.open(await relay.start());
+    await client.call("Target.setDiscoverTargets", { discover: true });
+    await client.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    await client.call("Page.enable", {}, "helm-session-1");
+    dbg.emit("Target.attachedToTarget", { sessionId: "WORKER", targetInfo: { targetId: "W1", type: "service_worker" }, waitingForDebugger: true });
+    await client.waitFor((m) => m.method === "Target.attachedToTarget" && m.params.sessionId === "WORKER");
+    expect(relay.childSessionCount(1)).toBe(1);
+    expect(dbg.attached).toBe(true);
+
+    expect(relay.unexposeTab(1)).toBe(true);
+    await client.waitFor((m) => m.method === "Target.targetDestroyed");
+    expect(client.events("Target.detachedFromTarget").map((m) => m.params)).toEqual([{ sessionId: "helm-session-1", targetId: "helm-tab-1" }]);
+    expect(client.events("Target.targetDestroyed").map((m) => m.params)).toEqual([{ targetId: "helm-tab-1" }]);
+    expect(dbg.attached).toBe(false);
+    expect(dbg.detachCalls).toBe(1);
+    expect(relay.childSessionCount(1)).toBe(0);
+    expect(relay.isExposed(1)).toBe(false);
+    expect(relay.hasTab(1)).toBe(true);
+    expect(relay.exposedTabIds()).toEqual([2]);
+    expect((await client.call("Page.enable", {}, "helm-session-1")).error.code).toBe(-32001);
+    expect((await client.call("Runtime.evaluate", {}, "WORKER")).error.code).toBe(-32001);
+    expect((await client.call("Target.getTargets")).result.targetInfos.map((t: any) => t.targetId)).toEqual(["helm-tab-2"]);
+    // Idempotent.
+    expect(relay.unexposeTab(1)).toBe(true);
+    expect(client.events("Target.targetDestroyed")).toHaveLength(1);
+    expect(relay.unexposeTab(99)).toBe(false);
+
+    // Re-expose: announced again, a fresh session, and the debugger attaches lazily on the next command.
+    expect(relay.exposeTab(1)).toBe(true);
+    await client.waitFor((m) => m.method === "Target.attachedToTarget" && m.params.sessionId === "helm-session-1" && client.events("Target.attachedToTarget").filter((e) => e.params.sessionId === "helm-session-1").length === 2);
+    expect(client.events("Target.targetCreated").filter((m) => m.params.targetInfo.targetId === "helm-tab-1")).toHaveLength(2);
+    expect((await client.call("Page.enable", {}, "helm-session-1")).result).toEqual({ ok: true });
+    expect(dbg.attachCalls).toEqual(["1.3", "1.3"]);
+  });
+
+  test("unexposeTab on a debugger attached by someone else undoes auto-attach and resumes paused children", async () => {
+    relay = new CdpRelay();
+    const dbg = new FakeDebugger();
+    dbg.attached = true;
+    relay.addTab(tab(1, dbg));
+    client = await Client.open(await relay.start());
+    await client.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    await client.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, "helm-session-1");
+    dbg.emit("Target.attachedToTarget", { sessionId: "FRAME", targetInfo: { targetId: "F1", type: "iframe" }, waitingForDebugger: true });
+    await client.waitFor((m) => m.params?.sessionId === "FRAME");
+    dbg.sent.length = 0;
+    relay.unexposeTab(1);
+    await tick();
+    expect(dbg.sent).toEqual([
+      { method: "Target.setAutoAttach", params: { autoAttach: false, waitForDebuggerOnStart: false, flatten: true } },
+      { method: "Runtime.runIfWaitingForDebugger", params: {}, sessionId: "FRAME" },
+      { method: "Target.detachFromTarget", params: { sessionId: "FRAME" } },
+    ]);
+    expect(dbg.attached).toBe(true);
+    expect(dbg.detachCalls).toBe(0);
+    expect(relay.childSessionCount()).toBe(0);
+  });
+
+  test("a client detaching a paused child (service worker) resumes it first and never leaks the child session", async () => {
+    relay = new CdpRelay();
+    const dbg = new FakeDebugger();
+    relay.addTab(tab(1, dbg));
+    client = await Client.open(await relay.start());
+    await client.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    await client.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, "helm-session-1");
+    dbg.emit("Target.attachedToTarget", { sessionId: "SW", targetInfo: { targetId: "S1", type: "service_worker" }, waitingForDebugger: true });
+    dbg.emit("Target.attachedToTarget", { sessionId: "SW2", targetInfo: { targetId: "S2", type: "service_worker" }, waitingForDebugger: true });
+    await client.waitFor((m) => m.params?.sessionId === "SW2");
+    expect(relay.childSessionCount(1)).toBe(2);
+    dbg.sent.length = 0;
+
+    // Playwright drops a service worker it does not track: detach without runIfWaitingForDebugger.
+    expect((await client.call("Target.detachFromTarget", { sessionId: "SW" }, "helm-session-1")).result).toEqual({ ok: true });
+    expect(dbg.sent).toEqual([
+      { method: "Runtime.runIfWaitingForDebugger", params: {}, sessionId: "SW" },
+      { method: "Target.detachFromTarget", params: { sessionId: "SW" } },
+    ]);
+    expect(relay.childSessionCount(1)).toBe(1);
+
+    // The browser already dropped it: still cleaned up, and the client gets a success.
+    dbg.reply = (method) => { if (method === "Target.detachFromTarget") throw new Error("No session with given id"); return {}; };
+    expect((await client.call("Target.detachFromTarget", { sessionId: "SW2" }, "helm-session-1")).result).toEqual({});
+    expect(relay.childSessionCount(1)).toBe(0);
+    expect((await client.call("Runtime.evaluate", {}, "SW2")).error.code).toBe(-32001);
+  });
+
+  test("child sessions are forgotten once the relay releases the debugger", async () => {
+    relay = new CdpRelay();
+    const dbg = new FakeDebugger();
+    relay.addTab(tab(1, dbg));
+    client = await Client.open(await relay.start());
+    await client.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    await client.call("Page.enable", {}, "helm-session-1");
+    dbg.emit("Target.attachedToTarget", { sessionId: "CHILD", targetInfo: { targetId: "F1", type: "iframe" }, waitingForDebugger: false });
+    await client.waitFor((m) => m.params?.sessionId === "CHILD");
+    expect(relay.childSessionCount()).toBe(1);
+    client.close();
+    for (let i = 0; i < 50 && relay.clientCount; i++) await tick();
+    expect(dbg.attached).toBe(false);
+    expect(relay.childSessionCount()).toBe(0);
+  });
 });
 
 /* ------------------------------------------------------------------------ */

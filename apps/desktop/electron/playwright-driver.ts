@@ -13,6 +13,12 @@
  *   locator (`locator.evaluate`), never through Playwright's input pipeline.
  * - JavaScript dialogs never hang a tab: they are tracked from the debugger's
  *   `Page.javascriptDialog*` events and answered with `{ kind: "dialog" }`.
+ * - Never left attached: once no action has run for `idleDisconnectMs` every
+ *   tab is withdrawn from Playwright (its `webContents.debugger` detached, so
+ *   `Page` / `Runtime` / `Network` domains and auto-attach stop touching the
+ *   user's page) and the client disconnects. `detachTab` / `detachAll` do the
+ *   same immediately (Take Over, Stop all, a timed-out action). The next action
+ *   reconnects and re-exposes its tab.
  */
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol";
 import type { Browser, BrowserContext, Dialog, Locator, Page } from "playwright-core";
@@ -64,8 +70,15 @@ export interface PlaywrightDesktopDriverOptions {
   /** Loads `playwright-core` (default: vendored copy, then the workspace dependency). */
   load?: () => PlaywrightCore;
   connectTimeoutMs?: number;
+  /**
+   * Detach every tab and disconnect Playwright once no action has run for this long
+   * (default {@link DEFAULT_IDLE_DISCONNECT_MS}; `0` disables).
+   */
+  idleDisconnectMs?: number;
   log?(message: string): void;
 }
+
+export const DEFAULT_IDLE_DISCONNECT_MS = 15_000;
 
 /** Fold CDP modifier bits (Alt=1, Control=2, Meta=4, Shift=8) into a Playwright chord. */
 export function playwrightChord(key: string, modifiers = 0): string {
@@ -103,6 +116,9 @@ export class PlaywrightDesktopDriver {
   private readonly pageTabs = new WeakMap<Page, number>();
   private readonly pageDialogs = new WeakMap<Page, Dialog>();
   private readonly wiredPages = new WeakSet<Page>();
+  /** Actions currently running (the idle detach waits for zero). */
+  private inFlight = 0;
+  private idleTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly opts: PlaywrightDesktopDriverOptions = {}) {
     const relayOptions = opts.relayOptions ?? {};
@@ -119,6 +135,11 @@ export class PlaywrightDesktopDriver {
     return !!this.browser?.isConnected();
   }
 
+  /** Actions currently running. */
+  get activeActions(): number {
+    return this.inFlight;
+  }
+
   /* -------------------------------- tabs -------------------------------- */
 
   addTab(tab: RelayTab): void {
@@ -130,6 +151,31 @@ export class PlaywrightDesktopDriver {
     const state = this.states.get(tabId);
     this.states.delete(tabId);
     if (state?.page) this.pageTabs.delete(state.page);
+  }
+
+  /**
+   * Withdraw one tab from Playwright right away (Take Over, a timed-out or aborted action): its page
+   * closes on the Playwright side, any CDP command still pending on it rejects, and the relay detaches
+   * the tab's debugger. The tab stays registered; the next action on it re-exposes it.
+   */
+  detachTab(tabId: number): void {
+    const state = this.states.get(tabId);
+    if (state) {
+      if (state.page) {
+        this.pageTabs.delete(state.page);
+        this.pageDialogs.delete(state.page);
+      }
+      state.page = undefined;
+      state.dialog = undefined;
+    }
+    this.relay.unexposeTab(tabId);
+  }
+
+  /** Withdraw every tab and disconnect the Playwright client (Stop all, idle). Reconnects lazily. */
+  async detachAll(): Promise<void> {
+    this.clearIdleTimer();
+    for (const tabId of new Set([...this.relay.exposedTabIds(), ...this.states.keys()])) this.detachTab(tabId);
+    await this.disconnect();
   }
 
   updateTab(tabId: number): void {
@@ -228,6 +274,28 @@ export class PlaywrightDesktopDriver {
     await browser?.close().catch(() => {});
   }
 
+  /* -------------------------------- idle -------------------------------- */
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer === undefined) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private scheduleIdleDetach(): void {
+    this.clearIdleTimer();
+    const ms = this.opts.idleDisconnectMs ?? DEFAULT_IDLE_DISCONNECT_MS;
+    if (!(ms > 0) || this.disposed) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.inFlight > 0 || this.disposed) return;
+      if (!this.browser && this.relay.exposedTabIds().length === 0) return;
+      this.opts.log?.(`browser automation idle for ${ms}ms; detaching from every tab`);
+      void this.detachAll().catch(() => { /* best effort */ });
+    }, ms);
+    (this.idleTimer as { unref?(): void }).unref?.();
+  }
+
   private async tabIdOf(context: BrowserContext, page: Page): Promise<number | undefined> {
     const known = this.pageTabs.get(page);
     if (known !== undefined) return known;
@@ -252,18 +320,21 @@ export class PlaywrightDesktopDriver {
         try { id = await this.tabIdOf(context, page); } catch { id = undefined; }
         if (id === tabId) return page;
       }
-      if (Date.now() >= deadline || !browser.isConnected()) return undefined;
+      if (Date.now() >= deadline || !browser.isConnected() || !this.relay.isExposed(tabId)) return undefined;
       await sleep(25);
     }
   }
 
   /** The Playwright `Page` for a Helm tab (exposing it to Playwright first). Reconnects once if it cannot be found. */
-  async pageFor(tabId: number, timeoutMs = PAGE_LOOKUP_MS): Promise<Page> {
+  async pageFor(tabId: number, timeoutMs = PAGE_LOOKUP_MS, check?: () => void): Promise<Page> {
     const state = this.state(tabId);
-    if (state.page && !state.page.isClosed() && this.browser?.isConnected()) return state.page;
+    if (state.page && !state.page.isClosed() && this.browser?.isConnected() && this.relay.isExposed(tabId)) return state.page;
     if (!this.relay.exposeTab(tabId)) throw new Error(`Tab ${tabId} is not registered with the browser driver`);
     for (let attempt = 0; attempt < 2; attempt++) {
       const browser = await this.connect();
+      check?.();
+      // Detached meanwhile (Take Over / Stop all): never re-expose behind the owner's back.
+      if (!this.relay.isExposed(tabId)) throw new Error("Browser automation on this tab was stopped");
       const page = await this.findPage(browser, tabId, Date.now() + Math.max(500, Math.min(timeoutMs, PAGE_LOOKUP_MS)));
       if (page) {
         this.wirePage(page);
@@ -280,6 +351,7 @@ export class PlaywrightDesktopDriver {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.clearIdleTimer();
     await this.connecting?.catch(() => {});
     await this.disconnect();
     await this.relay.stop();
@@ -289,9 +361,20 @@ export class PlaywrightDesktopDriver {
   /* ------------------------------- actions ------------------------------ */
 
   async runAction(tabId: number, action: BrowserAction, opts: DriverActionOptions): Promise<Partial<BrowserActionResult>> {
+    this.inFlight++;
+    this.clearIdleTimer();
+    try {
+      return await this.runTracked(tabId, action, opts);
+    } finally {
+      this.inFlight--;
+      if (this.inFlight === 0) this.scheduleIdleDetach();
+    }
+  }
+
+  private async runTracked(tabId: number, action: BrowserAction, opts: DriverActionOptions): Promise<Partial<BrowserActionResult>> {
     const started = Date.now();
     const remaining = () => Math.max(1, opts.timeoutMs - (Date.now() - started));
-    const page = await this.pageFor(tabId, remaining());
+    const page = await this.pageFor(tabId, remaining(), opts.check);
     opts.check();
     const state = this.state(tabId);
     if (action.kind === "dialog") return await this.answerDialog(page, state, action);

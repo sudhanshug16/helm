@@ -12,7 +12,7 @@ import {
 } from "electron";
 import { existsSync, rmSync } from "node:fs";
 import { extname, join } from "node:path";
-import type { BrowserActionRequest, BrowserActionResult, PodBrowserTab, WebApp } from "@helm/protocol";
+import type { BrowserAction, BrowserActionRequest, BrowserActionResult, PodBrowserTab, WebApp } from "@helm/protocol";
 import {
   buildSearchUrl,
   searchEngineOf,
@@ -40,7 +40,7 @@ import {
   type DesktopOverlayInput, type OverlaySlot, type TabMenuAction,
 } from "../src/lib/browser-overlays";
 import {
-  PodBridge, TakeoverError, attachSignInIdentity, browserIdentity, guardedCdp, isLoopbackOrigin, normalizeTabUrl, requestUserAgent, runBrowserAction,
+  PodBridge, TakeoverError, attachSignInIdentity, type BridgeOpenTabInput, browserIdentity, guardedCdp, isLoopbackOrigin, normalizeTabUrl, requestUserAgent, runBrowserAction,
   userAgentForUrl, windowOpenKind, type BridgeSocket, type BrowserIdentity,
 } from "./browser-core";
 import { BrowserStorage } from "./browser-storage";
@@ -114,6 +114,10 @@ interface Tab {
   /** Bumped on takeover / stop-all so an in-flight agent action aborts. */
   generation: number;
   meta: BrowserTabMeta;
+  /** Cancels the agent action running on this tab right away (Take Over, Stop all, tab closed). */
+  abortAction?: (error: Error) => void;
+  /** Work of a timed-out / aborted action that has not settled yet; the next action waits for it. */
+  orphan?: Promise<void>;
 }
 
 export interface BrowserManagerOptions {
@@ -161,8 +165,25 @@ const TAB_UNFOCUS_COALESCE_MS = 50;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Agent actions that start a page load (a stuck one is stopped when the action times out or is aborted). */
+const NAVIGATION_ACTIONS: ReadonlySet<BrowserAction["kind"]> = new Set(["navigate", "reload", "go_back", "go_forward"]);
+/** How long a new action waits for a timed-out predecessor's (already cut off) work to unwind. */
+const ORPHAN_SETTLE_MS = 2_000;
+const TIMEOUT_ERROR = /\btimed out\b|\bTimeout \d+ms exceeded\b/i;
+
+/** Whether `promise` settles within `ms`. */
+const settlesWithin = (promise: Promise<unknown>, ms: number): Promise<boolean> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.then(() => true, () => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), ms); }),
+  ]).finally(() => clearTimeout(timer));
+};
+
 export class BrowserManager {
   private readonly tabs = new Map<number, Tab>();
+  /** Tabs agents opened through the pod bridge: the only tabs an agent may close. */
+  private readonly agentOpenedTabs = new Set<number>();
   private readonly closedTabs: ClosedTabRecord[] = [];
   private readonly activeDownloads = new Map<string, DownloadItem>();
   private readonly popouts = new Map<string, { window: BrowserWindow; tabId: number }>();
@@ -356,6 +377,8 @@ export class BrowserManager {
         runAction: (request) => this.runAction(request),
         setPaused: (tabId, paused) => this.setPaused(tabId, paused),
         stopAll: () => this.stopAll(),
+        openTab: (input) => this.openAgentTab(input),
+        closeTab: (tabId) => this.closeAgentTab(tabId),
       },
       createSocket: (url) => new WebSocket(url) as unknown as BridgeSocket,
     });
@@ -739,8 +762,10 @@ export class BrowserManager {
       if (this.closedTabs.length > MAX_CLOSED_TABS) this.closedTabs.length = MAX_CLOSED_TABS;
     }
     this.tabs.delete(tabId);
+    this.agentOpenedTabs.delete(tabId);
     this.tabFocus.forget(tabId);
     tab.generation++;
+    tab.abortAction?.(new Error("Tab was closed"));
     for (const [appId, popped] of this.popouts) {
       if (popped.tabId !== tabId) continue;
       this.popouts.delete(appId);
@@ -776,7 +801,7 @@ export class BrowserManager {
     }
     if (input.paused !== undefined && input.paused !== tab.info.paused) {
       tab.info.paused = input.paused;
-      if (input.paused) tab.generation++;
+      if (input.paused) this.takeOver(tab);
       else this.bridge.restore(input.tabId);
     }
     this.changed();
@@ -1358,12 +1383,75 @@ export class BrowserManager {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.info.paused === paused) return;
     tab.info.paused = paused;
-    if (paused) tab.generation++;
+    if (paused) this.takeOver(tab);
     this.changed();
   }
 
+  /** Human Take Over: cancel the agent's action and hand the page back with no debugger attached. */
+  private takeOver(tab: Tab): void {
+    tab.generation++;
+    tab.abortAction?.(new TakeoverError());
+    this.releaseAutomation(tab);
+  }
+
   private stopAll(): void {
-    for (const tab of this.tabs.values()) tab.generation++;
+    for (const tab of this.tabs.values()) {
+      tab.generation++;
+      tab.abortAction?.(new TakeoverError("Emergency stop: agent actions were cancelled"));
+    }
+    void this.driver.detachAll().catch(() => { /* best effort */ });
+    for (const tab of this.tabs.values()) this.detachDebugger(tab);
+  }
+
+  /** Withdraw a tab from Playwright / the CDP relay and detach its `webContents.debugger` (if anything left it attached). */
+  private releaseAutomation(tab: Tab): void {
+    try { this.driver.detachTab(tab.info.tabId); } catch { /* tab gone */ }
+    this.detachDebugger(tab);
+  }
+
+  private detachDebugger(tab: Tab): void {
+    const contents = tab.view.webContents;
+    try { if (!contents.isDestroyed() && contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
+  }
+
+  /**
+   * After a timed-out or aborted action: stop a page load it left running (otherwise the tab stays
+   * `isLoading()` with the loading bar pinned) and cut every pending CDP / Playwright call loose by
+   * detaching the tab, so nothing orphaned keeps wedging it for the next action.
+   */
+  private recoverTab(tab: Tab, action: BrowserAction): void {
+    const contents = tab.view.webContents;
+    if (NAVIGATION_ACTIONS.has(action.kind)) {
+      try { if (!contents.isDestroyed() && contents.isLoading()) contents.stop(); } catch { /* destroyed meanwhile */ }
+    }
+    this.releaseAutomation(tab);
+  }
+
+  /** `open_tab` from the pod bridge: a background tab (or a fresh Web App sub-tab) the agent may later close. */
+  private openAgentTab(input: BridgeOpenTabInput): PodBrowserTab {
+    if (input.appId && !this.webApps.some((app) => app.id === input.appId)) throw new Error(`Unknown Web App: ${input.appId}`);
+    if (!input.appId && !input.url) throw new Error("Pass a url or an appId");
+    const activate = input.activate === true;
+    const existing = new Set(this.tabs.keys());
+    const { tab } = this.openTab({
+      ...(input.url && { url: input.url }),
+      ...(input.appId && { appId: input.appId }),
+      ...(input.newTab && { newTab: true }),
+      activate,
+    });
+    if (!existing.has(tab.tabId)) this.agentOpenedTabs.add(tab.tabId);
+    if (activate) {
+      if (tab.appId) this.emitAppRoute(tab.appId, tab.tabId);
+      else this.revealBrowserTab(tab.tabId);
+    }
+    return { ...this.require(tab.tabId).info };
+  }
+
+  /** `close_tab` from the pod bridge: only tabs an agent opened; never the owner's own tabs. */
+  private closeAgentTab(tabId: number): void {
+    if (!this.tabs.has(tabId)) throw new Error(`Tab ${tabId} is not open`);
+    if (!this.agentOpenedTabs.has(tabId)) throw new Error("Only agent-opened tabs can be closed via user-chrome");
+    this.closeTab(tabId);
   }
 
   async runAction(request: BrowserActionRequest): Promise<BrowserActionResult> {
@@ -1372,62 +1460,87 @@ export class BrowserManager {
     const base = { requestId: request.id };
     if (tab.info.paused) return { ...base, ok: false, error: "Human takeover is active on this tab" };
     if (tab.info.agentActive) return { ...base, ok: false, error: "Another agent action is active on this tab" };
-    const generation = tab.generation;
-    const contents = tab.view.webContents;
-    const check = () => {
-      if (!this.tabs.has(request.tabId) || contents.isDestroyed()) throw new Error("Tab was closed");
-      if (tab.info.paused || tab.generation !== generation) throw new TakeoverError();
-      if (Date.now() - started >= request.timeoutMs) throw new Error("Browser action timed out");
-    };
-    const cdp = guardedCdp(contents.debugger);
-    const send = <T>(method: string, params?: Record<string, unknown>) => { check(); return cdp<T>(method, params); };
-    const waitForLoad = async () => {
-      const deadline = Math.min(started + request.timeoutMs, Date.now() + 15_000);
-      await sleep(50);
-      while (contents.isLoading() && Date.now() < deadline) { check(); await sleep(100); }
-    };
-    const isVisible = () => {
-      try { return tab.view.getVisible(); } catch { return true; }
-    };
-    // Hidden / background tabs are throttled (timers, rAF); keep them live while the agent drives them.
-    const throttleToggle = typeof contents.setBackgroundThrottling === "function";
-    if (throttleToggle) contents.setBackgroundThrottling(false);
+    // One action per tab: claim the tab before anything awaits.
     tab.info.agentActive = true;
     this.changed();
-    const remaining = () => Math.max(1, request.timeoutMs - (Date.now() - started));
-    const legacy = () => runBrowserAction({ send, check, sleep, waitForLoad, isVisible }, request.action);
-    const perform = async () => {
-      if (this.playwrightUnavailable) return await legacy();
-      try {
-        return await this.driver.runAction(request.tabId, request.action, { timeoutMs: remaining(), isVisible, check });
-      } catch (error) {
-        if (!(error instanceof DriverUnavailableError)) throw error;
-        if (error.permanent) this.playwrightUnavailable = true;
-        if (!this.warnedPlaywrightFallback) {
-          this.warnedPlaywrightFallback = true;
-          console.warn(`[helm-browser] playwright-core unavailable, using the built-in CDP runner: ${error.message}`);
-        }
-        return await legacy();
-      }
-    };
+    const contents = tab.view.webContents;
+    const throttleToggle = typeof contents.setBackgroundThrottling === "function";
+    let throttled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let aborted: Error | undefined;
+    let work: Promise<Partial<BrowserActionResult>> | undefined;
+    let workSettled = false;
+    const abort = new Promise<never>((_, reject) => {
+      tab.abortAction = (error) => { aborted ??= error; reject(error); };
+      timer = setTimeout(() => {
+        aborted ??= new Error("Browser action timed out");
+        reject(aborted);
+      }, Math.max(0, request.timeoutMs - (Date.now() - started)));
+    });
+    abort.catch(() => { /* raced below */ });
     try {
-      const result = await Promise.race([
-        perform(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Browser action timed out")), Math.max(0, request.timeoutMs - (Date.now() - started)));
-        }),
-      ]);
+      // A timed-out predecessor was cut off (detached) but may still be unwinding: never overlap it.
+      if (tab.orphan && !(await Promise.race([settlesWithin(tab.orphan, ORPHAN_SETTLE_MS), abort]))) {
+        return { ...base, ok: false, error: "A previous agent action on this tab is still unwinding; retry shortly", durationMs: Date.now() - started };
+      }
+      const generation = tab.generation;
+      const check = () => {
+        if (!this.tabs.has(request.tabId) || contents.isDestroyed()) throw new Error("Tab was closed");
+        if (tab.info.paused || tab.generation !== generation) throw new TakeoverError();
+        if (aborted) throw aborted;
+        if (Date.now() - started >= request.timeoutMs) throw new Error("Browser action timed out");
+      };
+      const cdp = guardedCdp(contents.debugger);
+      const send = <T>(method: string, params?: Record<string, unknown>) => { check(); return cdp<T>(method, params); };
+      const waitForLoad = async () => {
+        const deadline = Math.min(started + request.timeoutMs, Date.now() + 15_000);
+        await sleep(50);
+        while (contents.isLoading() && Date.now() < deadline) { check(); await sleep(100); }
+      };
+      const isVisible = () => {
+        try { return tab.view.getVisible(); } catch { return true; }
+      };
+      // Hidden / background tabs are throttled (timers, rAF); keep them live while the agent drives them.
+      if (throttleToggle) { contents.setBackgroundThrottling(false); throttled = true; }
+      const remaining = () => Math.max(1, request.timeoutMs - (Date.now() - started));
+      const legacy = () => runBrowserAction({ send, check, sleep, waitForLoad, isVisible }, request.action);
+      const perform = async () => {
+        if (this.playwrightUnavailable) return await legacy();
+        try {
+          return await this.driver.runAction(request.tabId, request.action, { timeoutMs: remaining(), isVisible, check });
+        } catch (error) {
+          if (!(error instanceof DriverUnavailableError)) throw error;
+          if (error.permanent) this.playwrightUnavailable = true;
+          if (!this.warnedPlaywrightFallback) {
+            this.warnedPlaywrightFallback = true;
+            console.warn(`[helm-browser] playwright-core unavailable, using the built-in CDP runner: ${error.message}`);
+          }
+          return await legacy();
+        }
+      };
+      work = perform();
+      void work.then(() => { workSettled = true; }, () => { workSettled = true; });
+      const result = await Promise.race([work, abort]);
       check();
       return { ...base, ...result, ok: true, url: contents.getURL(), title: contents.getTitle(), durationMs: Date.now() - started };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // Timed out / taken over / stopped: the action's work is cut off, not left running against the tab.
+      if (aborted || (NAVIGATION_ACTIONS.has(request.action.kind) && TIMEOUT_ERROR.test(message))) {
+        if (this.tabs.has(request.tabId)) this.recoverTab(tab, request.action);
+      }
       return {
-        ...base, ok: false, error: error instanceof Error ? error.message : String(error), durationMs: Date.now() - started,
+        ...base, ok: false, error: message, durationMs: Date.now() - started,
         ...(error instanceof DialogPendingError && { dialog: error.dialog }),
       };
     } finally {
       clearTimeout(timer);
-      if (throttleToggle && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
+      tab.abortAction = undefined;
+      if (work && !workSettled) {
+        const orphan: Promise<void> = work.then(() => {}, () => {}).finally(() => { if (tab.orphan === orphan) tab.orphan = undefined; });
+        tab.orphan = orphan;
+      }
+      if (throttled && throttleToggle && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
       tab.info.agentActive = false;
       if (this.tabs.has(request.tabId)) this.changed();
     }

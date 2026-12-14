@@ -305,6 +305,9 @@ export type BrowserActionResult = z.infer<typeof BrowserActionResult>;
 
 export const CHROME_EXT_PROTOCOL_VERSION = 1;
 
+/** `hello.browser` of Helm Desktop's pod bridge (its tabs are `WebContentsView`s sharing the owner's logins). */
+export const HELM_DESKTOP_BROWSER = "helm-electron";
+
 /** Every frame on the helmd <-> extension socket. Comments mark which side sends each frame. */
 export const ChromeExtMessage = z.discriminatedUnion("type", [
   // ext -> helmd
@@ -346,6 +349,28 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
   // both: emergency stop — cancel in-flight actions and revoke all delegations
   z.object({ type: z.literal("stop_all"), reason: z.string().optional() }),
   z.object({ type: z.literal("error"), message: z.string(), requestId: z.string().optional() }),
+  // helmd -> ext: open a tab for an agent (Helm Desktop only). Background unless `activate`;
+  // `appId` + `newTab` opens a fresh sub-tab of that Web App, sharing its logged-in session.
+  z.object({
+    type: z.literal("open_tab"),
+    requestId: z.string(),
+    url: z.string().optional(),
+    appId: z.string().optional(),
+    newTab: z.boolean().optional(),
+    activate: z.boolean().optional(),
+  }),
+  // ext -> helmd
+  z.object({
+    type: z.literal("open_tab_result"),
+    requestId: z.string(),
+    ok: z.boolean(),
+    tab: BrowserTabInfo.optional(),
+    error: z.string().optional(),
+  }),
+  // helmd -> ext: close a tab an agent opened (the owner's own tabs are refused)
+  z.object({ type: z.literal("close_tab"), requestId: z.string(), tabId: z.number().int() }),
+  // ext -> helmd
+  z.object({ type: z.literal("close_tab_result"), requestId: z.string(), ok: z.boolean(), error: z.string().optional() }),
 ]);
 export type ChromeExtMessage = z.infer<typeof ChromeExtMessage>;
 export type ChromeExtMessageType = ChromeExtMessage["type"];

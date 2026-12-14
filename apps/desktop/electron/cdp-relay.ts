@@ -120,6 +120,8 @@ interface TabEntry {
   relayAttached: boolean;
   /** Visible to clients as a target. Hidden tabs are registered but not yet handed to Playwright. */
   exposed: boolean;
+  /** A client command reached this tab's debugger since it was last exposed. */
+  forwarded: boolean;
   onMessage: (...args: any[]) => void;
   onDetach: (...args: any[]) => void;
 }
@@ -335,6 +337,8 @@ export class CdpRelay {
   private readonly clients = new Set<RelayClient>();
   /** Real child sessions (OOPIFs, workers) reported by a tab debugger → owning tab. */
   private readonly childSessions = new Map<string, number>();
+  /** Child sessions reported with `waitingForDebugger: true` that nobody resumed yet. */
+  private readonly waitingChildren = new Set<string>();
   private sessionCounter = 0;
 
   constructor(private readonly opts: CdpRelayOptions = {}) {}
@@ -400,6 +404,7 @@ export class CdpRelay {
       tab,
       relayAttached: false,
       exposed: options.exposed !== false,
+      forwarded: false,
       onMessage: (_event: unknown, method: string, params: Json, sessionId?: string) => this.onDebuggerEvent(tab.tabId, method, params, sessionId),
       onDetach: () => this.onDebuggerDetached(tab.tabId),
     };
@@ -424,6 +429,69 @@ export class CdpRelay {
     return this.tabs.get(tabId)?.exposed === true;
   }
 
+  /** Tab ids currently visible to clients. */
+  exposedTabIds(): number[] {
+    return this.exposedTabs().map((entry) => entry.tab.tabId);
+  }
+
+  /**
+   * Withdraw a tab from every client (the inverse of {@link exposeTab}): end their sessions on it
+   * (`Target.detachedFromTarget`), tell discovering clients it is gone (`Target.targetDestroyed`),
+   * forget its child sessions and detach the debugger if the relay attached it. That drops every bit
+   * of Playwright state on the page (`Page.enable`, `Network.enable`, auto-attach, init scripts) and
+   * rejects any CDP command still pending on it. The tab stays registered: `exposeTab` re-attaches it.
+   */
+  unexposeTab(tabId: number): boolean {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    const wasExposed = entry.exposed;
+    entry.exposed = false;
+    this.detachAllSessions(tabId);
+    if (wasExposed) {
+      for (const client of this.clients) {
+        if (client.discover) client.send({ method: "Target.targetDestroyed", params: { targetId: targetIdFor(tabId) } });
+      }
+    }
+    if (!entry.relayAttached) this.resetSharedDebugger(entry);
+    this.forgetChildSessions(tabId);
+    this.releaseDebugger(entry);
+    return true;
+  }
+
+  /**
+   * Someone else attached the tab's debugger, so it stays attached: at least undo what clients set up
+   * through the relay that could freeze the page (auto-attach with `waitForDebuggerOnStart` pauses every
+   * new worker / OOPIF until a resume nobody will send now). Best effort, never awaited.
+   */
+  private resetSharedDebugger(entry: TabEntry): void {
+    if (!entry.forwarded) return;
+    entry.forwarded = false;
+    const dbg = entry.tab.debugger;
+    try { if (!dbg.isAttached()) return; } catch { return; }
+    const quiet = (method: string, params: Json, sessionId?: string) => {
+      try { void dbg.sendCommand(method, params, sessionId).catch(() => {}); } catch { /* tab gone */ }
+    };
+    quiet("Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
+    for (const [child, owner] of this.childSessions) {
+      if (owner !== entry.tab.tabId) continue;
+      if (this.waitingChildren.has(child)) quiet("Runtime.runIfWaitingForDebugger", {}, child);
+      quiet("Target.detachFromTarget", { sessionId: child });
+    }
+  }
+
+  /** Child sessions (OOPIFs, workers) currently tracked for a tab (diagnostics / tests). */
+  childSessionCount(tabId?: number): number {
+    return [...this.childSessions.values()].filter((owner) => tabId === undefined || owner === tabId).length;
+  }
+
+  private forgetChildSessions(tabId: number): void {
+    for (const [child, owner] of this.childSessions) {
+      if (owner !== tabId) continue;
+      this.childSessions.delete(child);
+      this.waitingChildren.delete(child);
+    }
+  }
+
   private announce(entry: TabEntry): void {
     const info = this.targetInfo(entry);
     for (const client of this.clients) {
@@ -446,7 +514,7 @@ export class CdpRelay {
     for (const client of this.clients) {
       if (client.discover && entry.exposed) client.send({ method: "Target.targetDestroyed", params: { targetId: targetIdFor(tabId) } });
     }
-    for (const [child, owner] of this.childSessions) if (owner === tabId) this.childSessions.delete(child);
+    this.forgetChildSessions(tabId);
     this.releaseDebugger(entry);
   }
 
@@ -649,7 +717,38 @@ export class CdpRelay {
       return { targetInfo: this.targetInfo(entry) };
     }
     this.ensureAttached(entry);
+    entry.forwarded = true;
+    if (childSession && method === "Runtime.runIfWaitingForDebugger") this.waitingChildren.delete(childSession);
+    if (method === "Target.detachFromTarget" && typeof params.sessionId === "string") {
+      return await this.detachChildTarget(entry, params.sessionId, params, childSession);
+    }
     return await entry.tab.debugger.sendCommand(method, params, childSession);
+  }
+
+  /**
+   * A client detaching a child target (e.g. Playwright's `_FrameSession` drops a `service_worker` it
+   * auto-attached without ever sending `Runtime.runIfWaitingForDebugger`). Resume a child still paused
+   * on start first so it never stays frozen, and always forget it: the debugger may not report the
+   * detach (or may fail the command because the child is already gone).
+   */
+  private async detachChildTarget(entry: TabEntry, child: string, params: Json, via?: string): Promise<unknown> {
+    const owned = this.childSessions.get(child) === entry.tab.tabId;
+    try {
+      if (owned && this.waitingChildren.has(child)) {
+        this.waitingChildren.delete(child);
+        await entry.tab.debugger.sendCommand("Runtime.runIfWaitingForDebugger", {}, child).catch(() => {});
+      }
+      return await entry.tab.debugger.sendCommand("Target.detachFromTarget", params, via);
+    } catch (error) {
+      // Already gone on the browser side: detaching it is done.
+      if (owned) return {};
+      throw error;
+    } finally {
+      if (owned) {
+        this.childSessions.delete(child);
+        this.waitingChildren.delete(child);
+      }
+    }
   }
 
   private requireTarget(targetId: unknown): TabEntry {
@@ -669,6 +768,8 @@ export class CdpRelay {
   private releaseDebugger(entry: TabEntry): void {
     if (!entry.relayAttached) return;
     entry.relayAttached = false;
+    // Detaching the debugger ends every child session (OOPIFs, workers) it auto-attached.
+    this.forgetChildSessions(entry.tab.tabId);
     try { if (entry.tab.debugger.isAttached()) entry.tab.debugger.detach(); } catch { /* tab gone */ }
   }
 
@@ -700,7 +801,10 @@ export class CdpRelay {
   }
 
   private onDebuggerEvent(tabId: number, method: string, params: Json, sessionId?: string): void {
-    if (method === "Target.attachedToTarget" && typeof params?.sessionId === "string") this.childSessions.set(params.sessionId, tabId);
+    if (method === "Target.attachedToTarget" && typeof params?.sessionId === "string") {
+      this.childSessions.set(params.sessionId, tabId);
+      if (params.waitingForDebugger === true) this.waitingChildren.add(params.sessionId);
+    }
     try { this.opts.onTabEvent?.(tabId, method, params ?? {}, sessionId || undefined); } catch { /* observer bug must not break relaying */ }
     for (const client of this.clients) {
       const sessions = client.sessionsFor(tabId);
@@ -711,13 +815,16 @@ export class CdpRelay {
         for (const session of sessions) client.send({ sessionId: session.sessionId, method, params });
       }
     }
-    if (method === "Target.detachedFromTarget" && typeof params?.sessionId === "string") this.childSessions.delete(params.sessionId);
+    if (method === "Target.detachedFromTarget" && typeof params?.sessionId === "string") {
+      this.childSessions.delete(params.sessionId);
+      this.waitingChildren.delete(params.sessionId);
+    }
   }
 
   private onDebuggerDetached(tabId: number): void {
     const entry = this.tabs.get(tabId);
     if (entry) entry.relayAttached = false;
-    for (const [child, owner] of this.childSessions) if (owner === tabId) this.childSessions.delete(child);
+    this.forgetChildSessions(tabId);
     this.detachAllSessions(tabId);
     // Something else detached the debugger (e.g. DevTools): hand auto-attaching clients a fresh session.
     if (entry?.exposed) for (const client of this.clients) if (client.autoAttach) this.attachClient(client, entry);
