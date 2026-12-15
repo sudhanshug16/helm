@@ -9,6 +9,8 @@ import {
   filterNoise,
   isNoise,
   MEMORY_WRITER_MAX_CANDIDATES,
+  MEMORY_WRITER_MAX_ITEMS,
+  MEMORY_WRITER_MAX_WAIT_MS,
   MemoryWriter,
   MemoryWriterPlanSchema,
   selectCandidates,
@@ -30,7 +32,7 @@ afterAll(() => {
 
 type Planner = (input: CompleteInput<unknown>, call: number) => MemoryWriterPlan | Promise<MemoryWriterPlan> | Error;
 
-function harness(planner: Planner, settleMs = 20) {
+function harness(planner: Planner, settleMs = 20, maxWaitMs?: number) {
   const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
   const calls: CompleteInput<unknown>[] = [];
   const complete = async <T,>(input: CompleteInput<T>): Promise<CompleteResult<T>> => {
@@ -40,7 +42,7 @@ function harness(planner: Planner, settleMs = 20) {
     const json = MemoryWriterPlanSchema.parse(out) as T;
     return { text: JSON.stringify(out), json, runId: "run_x" as never, threadId: "thr_x", backend: "cloud", harness: "test", model: "fast" };
   };
-  const writer = new MemoryWriter({ core, complete, logger: silentLogger, settleMs });
+  const writer = new MemoryWriter({ core, complete, logger: silentLogger, settleMs, maxWaitMs });
   const role = core.roles.list()[0]!;
   const thread = (title = "Chat", extra: Partial<Parameters<HelmCore["createThread"]>[0]> = {}): Thread =>
     core.createThread({ roleId: role.id, title, kind: "side_chat", ...extra });
@@ -297,6 +299,49 @@ describe("debounce, cursor, events", () => {
       h.say(hidden.id, "Never deploy on Fridays");
       expect(await h.writer.flushThread(hidden.id)).toEqual({ status: "empty" });
       expect(h.calls).toHaveLength(1);
+    } finally {
+      h.done();
+    }
+  });
+
+  test("5-minute max-wait throttle flushes continuous chats even when the 30s settle timer keeps resetting", async () => {
+    expect(MEMORY_WRITER_MAX_WAIT_MS).toBe(5 * 60_000);
+    const h = harness(() => create("Ongoing project", "Active chat flushed by max-wait throttle", [1]), 80, 120);
+    try {
+      const th = h.thread();
+      h.say(th.id, "We are migrating billing to Stripe v2 next week.");
+      // Keep resetting the 80ms settle timer every 30ms; max-wait (120ms) must still flush.
+      const keepBusy = setInterval(() => h.writer.schedule(th.id), 30);
+      try {
+        h.writer.schedule(th.id);
+        await until(() => h.calls.length === 1, 1000);
+        expect(h.core.matters.list().items).toHaveLength(1);
+      } finally {
+        clearInterval(keepBusy);
+      }
+    } finally {
+      h.done();
+    }
+  });
+
+  test("owner messages arm the max-wait throttle and batches >40 messages chunk without dropping any", async () => {
+    const h = harness((_req, call) => create(`Chunk ${call + 1}`, `Processed chunk ${call + 1}`, [1]), 500, 60);
+    try {
+      h.writer.start();
+      const th = h.thread();
+      for (let i = 1; i <= MEMORY_WRITER_MAX_ITEMS + 5; i++) {
+        h.say(th.id, `Important detail number ${i} about the rollout.`);
+      }
+      expect(h.writer.pending()).toContain(th.id);
+      await until(() => h.calls.length === 1, 1000);
+      // Chunk 1 processed the first 40 items and rescheduled the remaining 5.
+      expect(h.calls[0]!.user).toContain("Important detail number 1 ");
+      expect(h.calls[0]!.user).toContain(`Important detail number ${MEMORY_WRITER_MAX_ITEMS} `);
+      expect(h.calls[0]!.user).not.toContain(`Important detail number ${MEMORY_WRITER_MAX_ITEMS + 1} `);
+      const out2 = await h.writer.flushThread(th.id);
+      expect(out2.status).toBe("applied");
+      expect(h.calls[1]!.user).toContain(`Important detail number ${MEMORY_WRITER_MAX_ITEMS + 5} `);
+      expect(await h.writer.flushThread(th.id)).toEqual({ status: "empty" });
     } finally {
       h.done();
     }

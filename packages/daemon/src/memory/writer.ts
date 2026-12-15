@@ -21,7 +21,9 @@ import { errorMessage, type Logger } from "../util/log";
 
 export const MEMORY_WRITER_MAX_CANDIDATES = 10;
 export const MEMORY_WRITER_SETTLE_MS = 30_000;
-/** Messages per thread batch (newest kept). */
+/** Maximum wait before flushing an active thread / event queue even if messages keep arriving (5 min). */
+export const MEMORY_WRITER_MAX_WAIT_MS = 5 * 60_000;
+/** Messages per thread batch (processed oldest-first so none are skipped). */
 export const MEMORY_WRITER_MAX_ITEMS = 40;
 const ITEM_CHARS = 1500;
 const EVIDENCE_CHARS = 6000;
@@ -293,6 +295,8 @@ export interface MemoryWriterOptions {
   logger: Logger;
   /** Per-thread debounce after the last finished run / event (default 30s). */
   settleMs?: number;
+  /** Maximum wait before flushing an active chat / queue even while messages keep arriving (default 5m). */
+  maxWaitMs?: number;
 }
 
 export type WriterOutcome =
@@ -303,24 +307,30 @@ const EVENTS_KEY = "\u0000events";
 
 export class MemoryWriter {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly maxWaitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly inflight = new Map<string, Promise<WriterOutcome>>();
   private readonly pendingEvents = new Map<string, InboundEvent>();
   private readonly abort = new AbortController();
   private readonly settleMs: number;
+  private readonly maxWaitMs: number;
   private unsubscribe?: () => void;
   private stopped = false;
 
   constructor(private readonly opts: MemoryWriterOptions) {
     this.settleMs = opts.settleMs ?? MEMORY_WRITER_SETTLE_MS;
+    this.maxWaitMs = opts.maxWaitMs ?? MEMORY_WRITER_MAX_WAIT_MS;
   }
 
-  /** Listen for finished local foreground runs and locally ingested events. */
+  /** Listen for finished local foreground runs, owner messages (max-wait throttle), and locally ingested events. */
   start(): void {
     this.unsubscribe = this.opts.core.subscribe((e, remote) => {
       if (remote || this.stopped) return;
-      if (e.type === "run.finished" && e.run.status === "completed") {
+      if (e.type === "run.finished" && (e.run.status === "completed" || e.run.status === "cancelled")) {
         const thread = this.opts.core.getThread(e.run.threadId);
         if (thread && thread.kind !== "system_internal") this.schedule(thread.id);
+      } else if (e.type === "message.created" && e.message.authorType === "owner") {
+        const thread = this.opts.core.getThread(e.message.threadId);
+        if (thread && thread.kind !== "system_internal") this.ensureMaxWait(thread.id);
       } else if (e.type === "event.received" && e.event.status !== "filtered" && e.event.source !== "internal") {
         this.pendingEvents.set(e.event.id, e.event);
         this.schedule(EVENTS_KEY);
@@ -332,39 +342,59 @@ export class MemoryWriter {
     this.stopped = true;
     this.unsubscribe?.();
     for (const t of this.timers.values()) clearTimeout(t);
+    for (const t of this.maxWaitTimers.values()) clearTimeout(t);
     this.timers.clear();
+    this.maxWaitTimers.clear();
     this.abort.abort(new Error("memory writer stopped"));
   }
 
-  /** (Re)start the settle timer for a thread (or the event queue). */
+  private clearTimers(key: string): void {
+    const t = this.timers.get(key);
+    if (t) (clearTimeout(t), this.timers.delete(key));
+    const mw = this.maxWaitTimers.get(key);
+    if (mw) (clearTimeout(mw), this.maxWaitTimers.delete(key));
+  }
+
+  /** Start the max-wait throttle timer if not already running (never resets an active window). */
+  private ensureMaxWait(key: string): void {
+    if (this.stopped || this.maxWaitMs <= 0 || this.maxWaitTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      this.clearTimers(key);
+      void this.run(key);
+    }, this.maxWaitMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.maxWaitTimers.set(key, timer);
+  }
+
+  /** (Re)start the trailing settle timer for a thread (or the event queue) and ensure the max-wait throttle is armed. */
   schedule(key: string): void {
     if (this.stopped) return;
     const prev = this.timers.get(key);
     if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
-      this.timers.delete(key);
+      this.clearTimers(key);
       void this.run(key);
     }, this.settleMs);
     (timer as { unref?: () => void }).unref?.();
     this.timers.set(key, timer);
+    this.ensureMaxWait(key);
   }
 
-  /** Keys with a pending settle timer (tests / diagnostics). */
+  /** Keys with a pending settle or max-wait timer (tests / diagnostics). */
   pending(): string[] {
-    return [...this.timers.keys()].map((k) => (k === EVENTS_KEY ? "events" : k));
+    const keys = new Set<string>([...this.timers.keys(), ...this.maxWaitTimers.keys()]);
+    return [...keys].map((k) => (k === EVENTS_KEY ? "events" : k));
   }
 
-  /** Process a thread now (skipping its settle timer). */
+  /** Process a thread now (skipping its settle / max-wait timers). */
   flushThread(threadId: string): Promise<WriterOutcome> {
-    const t = this.timers.get(threadId);
-    if (t) (clearTimeout(t), this.timers.delete(threadId));
+    this.clearTimers(threadId);
     return this.run(threadId);
   }
 
   /** Process queued inbound events now. */
   flushEvents(): Promise<WriterOutcome> {
-    const t = this.timers.get(EVENTS_KEY);
-    if (t) (clearTimeout(t), this.timers.delete(EVENTS_KEY));
+    this.clearTimers(EVENTS_KEY);
     return this.run(EVENTS_KEY);
   }
 
@@ -417,9 +447,10 @@ export class MemoryWriter {
       const at = transcript.findIndex((m) => m.id === cursor.lastMessageId);
       fresh = at >= 0 ? transcript.slice(at + 1) : transcript.filter((m) => m.id > cursor.lastMessageId);
     }
-    const last = fresh[fresh.length - 1];
+    const chunk = fresh.slice(0, MEMORY_WRITER_MAX_ITEMS);
+    const last = chunk[chunk.length - 1];
     if (!last) return { status: "empty" };
-    const items: WriterItem[] = fresh.slice(-MEMORY_WRITER_MAX_ITEMS).map((m) => ({
+    const items: WriterItem[] = chunk.map((m) => ({
       kind: "thread_message",
       id: m.id,
       author: m.authorName || m.authorId,
@@ -432,8 +463,11 @@ export class MemoryWriter {
     if (projectId) sourceFacts.push({ entityType: "project", entityId: projectId });
     if (thread.taskId) sourceFacts.push({ entityType: "task", entityId: thread.taskId });
     const outcome = await this.plan({ items, thread, sourceFacts }, `thread ${threadId}`);
-    // Retry stale / unavailable batches on the next settle; everything else is done.
-    if (outcome.status !== "stale" && outcome.status !== "unavailable" && outcome.status !== "failed") this.advance(threadId, last.id);
+    // Retry stale / unavailable batches on the next settle; everything else advances past this chunk.
+    if (outcome.status !== "stale" && outcome.status !== "unavailable" && outcome.status !== "failed") {
+      this.advance(threadId, last.id);
+      if (fresh.length > MEMORY_WRITER_MAX_ITEMS) this.schedule(threadId);
+    }
     return outcome;
   }
 
