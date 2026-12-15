@@ -5,7 +5,7 @@ This folder runs two containers on a private bridge network (`helm-net`):
 | Service | What it does | Exposed |
 | --- | --- | --- |
 | `helm-hub` | Helm's team server: users and API keys, the metered LLM/dictation proxy, webhooks, Git smart-HTTP, `/dashboard` | `${HELM_HUB_PORT:-4343}` on the host |
-| `cliproxyapi` | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (`eceasy/cli-proxy-api:latest`): serves Claude / OpenAI / Gemini APIs from OAuth-logged-in accounts | only on `helm-net` |
+| `cliproxyapi` | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (`eceasy/cli-proxy-api:latest`): serves Claude / OpenAI / Gemini APIs from OAuth-logged-in accounts | `127.0.0.1:${CLIPROXY_PORT:-8317}` (loopback only) + `helm-net` |
 
 Helm Desktop users call `helm-hub` with their personal `hk_…` key. For `anthropic`, `openai` and `gemini` LLM calls (set by `HELM_HUB_CLIPROXY_PROVIDERS`), the hub forwards to `http://cliproxyapi:8317` with the shared `CLIPROXY_API_KEY`. Hub guardrails still apply to those calls: `allowedProviders`, `monthlyTokenLimit` (429), SSE streaming and per-user token/cost metering. Dictation (Sarvam / Groq / Whisper), and any provider you leave off the list, goes straight to the vendor with the direct keys in `.env`.
 
@@ -44,7 +44,7 @@ docker compose restart cliproxyapi   # pick up the new accounts
 
 Open the printed URL in a browser. The provider then redirects to `http://localhost:<port>/…`. If the server is remote, forward that port first, e.g. `ssh -L 54545:127.0.0.1:54545 you@server`. Run a login several times to add more accounts; CLIProxyAPI round-robins across them.
 
-You can also log in through CLIProxyAPI's web UI. Uncomment `127.0.0.1:8317:8317` under `cliproxyapi.ports`, run `docker compose up -d`, then open `http://127.0.0.1:8317/management.html` (through an SSH tunnel if the server is remote) and use the management key.
+You can also log in through CLIProxyAPI's web UI — port `8317` is published on host loopback (`127.0.0.1:8317`) by default. Open `http://127.0.0.1:8317/management.html` (via `ssh -L 8317:127.0.0.1:8317 you@server` if the server is remote) and sign in with `CLIPROXY_MANAGEMENT_KEY`.
 
 ## 4. Create the first user
 

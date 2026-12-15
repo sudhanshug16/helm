@@ -847,7 +847,10 @@ describe("CLIProxyAPI upstream", () => {
     expect(hubSvc.build.dockerfile).toBe("packages/hub/Dockerfile");
     expect(Object.keys(hubSvc.depends_on)).toContain("cliproxyapi");
     expect(cpSvc.image).toBe("eceasy/cli-proxy-api:latest");
-    expect(cpSvc.ports ?? []).toEqual([]);
+    // Management UI is published on host loopback only — never bound publicly.
+    expect(cpSvc.ports).toEqual([
+      expect.objectContaining({ host_ip: "127.0.0.1", published: "8317", target: 8317 }),
+    ]);
     expect(Object.keys(cpSvc.networks)).toEqual(["helm-net"]);
     expect(Object.keys(hubSvc.networks)).toEqual(["helm-net"]);
   });
