@@ -9,7 +9,7 @@ import { buildSandboxDocument, createSandboxBridge, AppSandboxFrame, SANDBOX_CSP
 import { IssueFiledNotice, IssueReportModal } from "../components/IssueReportModal";
 import { hubAutomationsApi, mcpOAuthApi, type CallSystemFn, type HubAutomationsApi } from "../lib/helm-client";
 import { mcpOAuthBadge, McpOAuthControls, parseScopes, pollMcpOAuth, showsMcpOAuth, signInMcpOAuth } from "../components/McpOAuth";
-import { IntegrationsSettings, McpAgentAccess, RegisterMcpDialog } from "../views/SystemIntegrations";
+import { IntegrationsSettings, RegisterMcpDialog } from "../views/SystemIntegrations";
 import { DEFAULT_MAIN_AGENT_ID, instantiateRole, mainAgentTemplate, McpServerConfig, type AgentRole, type AgentRoleTemplate, type McpOAuthStatus } from "@helm/protocol";
 import { AgentForm, McpServerAccessPicker } from "../components/AgentForm";
 import {
@@ -343,7 +343,7 @@ describe("HubSettings", () => {
 const masterTemplate = HubMasterTemplateSchema.parse({
   version: "2.1.0", name: "Acme Onboarding", description: "Starter bundle for every Acme pod", updatedAt: "2026-12-10T09:00:00.000Z",
   webApps: [{ id: "chat", name: "Team Chat", url: "https://chat.example.com" }, { id: "docs", name: "Docs", url: "https://docs.example.com" }, { id: "crm", name: "CRM", url: "https://crm.example.com" }],
-  agents: [{ slug: "triage", name: "Triage", systemPrompt: "Triage." }, { slug: "reviewer", name: "Reviewer", systemPrompt: "Review." }],
+  routingRules: [{ id: "r1", name: "Support", source: "slack", pattern: "#support:**" }, { id: "r2", name: "PRs", source: "github", pattern: "**" }],
   mcpServers: [{ id: "tracker", name: "Tracker", transport: "http", url: "https://mcp.example.com",
     requiredSecrets: [{ key: "tracker_token", label: "Tracker token", target: "header", name: "Authorization", prefix: "Bearer " }] }],
   memory: { facts: [{ id: "f1", content: "Deploys on Tuesdays." }], workingBlocks: [{ id: "b1", title: "Glossary", content: "ACV" }] },
@@ -358,7 +358,7 @@ const checklist = [
 ];
 const templateState: HubTemplateState = { template: masterTemplate, appliedVersion: null, checklist, error: null };
 const applyResult: HubTemplateApplyResult = {
-  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedAgents: 2, addedRoutingRules: 0, addedMcpServers: 1, addedMemoryItems: 0,
+  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedRoutingRules: 2, addedMcpServers: 1, addedMemoryItems: 0,
   addedDictionaryWords: 12, addedSnippets: 1, skippedExisting: 4, checklist,
 };
 
@@ -380,12 +380,12 @@ describe("Org Master Template & Onboarding Checklist", () => {
   });
 
   test("apply summary and template counts", () => {
-    expect(templateApplySummary(applyResult)).toBe("+3 sites · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
-    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 site");
-    expect(templateApplySummary({ ...applyResult, addedWebApps: 0, addedAgents: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 }))
+    expect(templateApplySummary(applyResult)).toBe("+3 sites · +2 routing rules · +1 MCP server · +12 dictation words · +1 snippet");
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedRoutingRules: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 site");
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 }))
       .toBe("Everything is already in place");
     expect(templateCounts(masterTemplate)).toEqual([
-      { label: "Sites", value: 3 }, { label: "Agents", value: 2 }, { label: "MCP servers", value: 1 }, { label: "Memory items", value: 2 }, { label: "Dictation words", value: 4 },
+      { label: "Sites", value: 3 }, { label: "Routing rules", value: 2 }, { label: "MCP servers", value: 1 }, { label: "Memory items", value: 2 }, { label: "Dictation words", value: 4 },
     ]);
   });
 
@@ -397,7 +397,8 @@ describe("Org Master Template & Onboarding Checklist", () => {
     expect(html).toContain("v2.1.0");
     expect(html).toContain("Starter bundle for every Acme pod");
     expect(html).toContain("Not applied yet");
-    for (const label of ["Sites", "Agents", "MCP servers", "Memory items", "Dictation words"]) expect(html).toContain(label);
+    for (const label of ["Sites", "Routing rules", "MCP servers", "Memory items", "Dictation words"]) expect(html).toContain(label);
+    expect(html).not.toContain(">Agents<");
     expect(html).toContain("Apply / Sync Template");
     expect(html).toContain("Preview");
     expect(html).toContain("Onboarding Checklist");
@@ -420,7 +421,7 @@ describe("Org Master Template & Onboarding Checklist", () => {
     const api = hubAutomationsApi(callSystem);
     const applied = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ ...templateState, appliedVersion: "2.1.0" }} initialApply={applyResult} />);
     expect(applied).toContain("Applied v2.1.0");
-    expect(applied).toContain("+3 sites · +2 agents · +1 MCP server · +12 dictation words · +1 snippet");
+    expect(applied).toContain("+3 sites · +2 routing rules · +1 MCP server · +12 dictation words · +1 snippet");
     expect(applied).toContain("4 already present or customized");
     expect(applied).not.toContain("Not applied yet");
 
@@ -448,7 +449,6 @@ describe("Org Master Template & Onboarding Checklist", () => {
 const snapshotTemplate = HubMasterTemplateSchema.parse({
   version: "1.0.0", name: "Workspace Template", proxyLlm: true,
   webApps: [{ id: "wiki", name: "Wiki", url: "https://wiki.example.com" }],
-  agents: [{ slug: "ops", name: "Ops", systemPrompt: "Run ops." }],
   mcpServers: [{ id: "gh", name: "GitHub", transport: "http", url: "https://api.example.com/mcp", requiredSecrets: [{ key: "gh_authorization", label: "Authorization header for gh", target: "header", name: "Authorization", prefix: "Bearer " }] }],
   memory: { facts: [{ id: "f", content: "Deploys on Tuesdays" }], workingBlocks: [] },
   dictation: { proxyViaHub: true, dictionaryWords: ["Terraform", "Helm"], snippets: [{ trigger: "sig", expansion: "Thanks!" }] },
@@ -456,7 +456,7 @@ const snapshotTemplate = HubMasterTemplateSchema.parse({
 });
 const snapshot = {
   template: snapshotTemplate,
-  counts: { webApps: 1, agents: 1, routingRules: 0, mcpServers: 1, requiredSecrets: 1, memoryFacts: 1, workingBlocks: 0, dictionaryWords: 2, snippets: 1, onboardingSteps: 1 },
+  counts: { webApps: 1, routingRules: 0, mcpServers: 1, requiredSecrets: 1, memoryFacts: 1, workingBlocks: 0, dictionaryWords: 2, snippets: 1, onboardingSteps: 1 },
   redactedSecrets: 2,
 };
 
@@ -476,7 +476,7 @@ describe("Populate Master Template from this pod", () => {
 
   test("selection → include flags, version bump, and merge into the Hub's existing template", () => {
     expect(snapshotInclude({ ...ALL_SNAPSHOT_SECTIONS, memory: false, proxy: false })).toEqual({
-      webApps: true, agents: true, routingRules: true, mcpServers: true, memory: false, dictation: true, proxyLlm: false, proxyDictation: false, onboardingSteps: true,
+      webApps: true, routingRules: true, mcpServers: true, memory: false, dictation: true, proxyLlm: false, proxyDictation: false, onboardingSteps: true,
     });
     expect(bumpTemplateVersion("2.1.9")).toBe("2.1.10");
     expect(bumpTemplateVersion("v2")).toBe("v2");
@@ -502,8 +502,8 @@ describe("Populate Master Template from this pod", () => {
     const api = hubAutomationsApi(fakeCallSystem(() => snapshot).callSystem);
     const html = renderToStaticMarkup(<HubTemplateSnapshotPanel api={api} hubUrl="https://hub.team.dev" isAdmin connected initial={{ open: true, full: snapshot, existing: masterTemplate }} />);
     expect(html).toContain("Populate Template from this Pod");
-    for (const label of ["Web apps", "Agents", "Routing rules", "MCP servers", "Memory", "Dictation &amp; dictionary", "Proxy LLM &amp; Dictation via Hub"]) expect(html).toContain(label);
-    expect(html.match(/<input type="checkbox"[^>]*name="snapshot-[^"]+"/g)).toHaveLength(7);
+    for (const label of ["Web apps", "Routing rules", "MCP servers", "Memory", "Dictation &amp; dictionary", "Proxy LLM &amp; Dictation via Hub"]) expect(html).toContain(label);
+    expect(html.match(/<input type="checkbox"[^>]*name="snapshot-[^"]+"/g)).toHaveLength(6);
     expect(html).toContain("LLM + Dictation");
     expect(html).toContain("2 credentials stripped → per-user prompts");
     expect(html).toContain("1 per-teammate secret prompt");
@@ -836,28 +836,14 @@ describe("agent MCP access", () => {
     expect(inputTag(renderToStaticMarkup(<AgentForm role={orchestrator} close={noop} />), "mcpAll")).toContain("checked");
   });
 
-  test("Integrations: agent access indicator + Allow for all agents", () => {
-    const none = renderToStaticMarkup(<McpAgentAccess serverId="noscrubs" serverName="NoScrubs" roles={[legacyMain, builder]} onAllowAll={noop} />);
-    expect(none).toContain("No agents have access");
-    expect(none).toContain('aria-label="Allow NoScrubs for all agents"');
-    const some = renderToStaticMarkup(<McpAgentAccess serverId="noscrubs" serverName="NoScrubs" roles={[orchestrator, builder]} onAllowAll={noop} />);
-    expect(some).toContain("1 of 2 agents");
-    expect(some).toContain("Allow for all agents");
-    const all = renderToStaticMarkup(<McpAgentAccess serverId="noscrubs" serverName="NoScrubs" roles={[orchestrator]} onAllowAll={noop} />);
-    expect(all).toContain("All agents");
-    expect(all).not.toContain("Allow for all agents");
-
+  test("Integrations: MCP server cards and dialog omit legacy per-role agent access pickers", () => {
     Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, builder], callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
     const panel = renderToStaticMarkup(<IntegrationsSettings />);
-    expect(panel).toContain("No agents have access");
-    expect(panel).toContain('aria-label="Allow NoScrubs for all agents"');
-    // Inline per-agent toggle chips right on each MCP server card.
-    expect(panel).toContain('aria-label="Allow NoScrubs for Helm"');
-    expect(panel).toContain('aria-label="Allow NoScrubs for Builder"');
-    Object.assign(serverState, { mcpServers: servers, roles: [orchestrator, builder] });
-    const partial = renderToStaticMarkup(<IntegrationsSettings />);
-    expect(partial).toContain('aria-label="Revoke NoScrubs for Orchestrator"');
-    expect(partial).toContain('aria-label="Allow NoScrubs for Builder"');
+    expect(panel).toContain("NoScrubs");
+    expect(panel).not.toContain("No agents have access");
+    expect(panel).not.toContain("Allow for all agents");
+    expect(panel).not.toContain("Revoke NoScrubs for");
+    expect(panel).not.toContain("Target role");
   });
 
   test("granting adds the server only where missing; revoking expands wildcard cleanly", async () => {
@@ -892,18 +878,13 @@ describe("agent MCP access", () => {
     ]);
   });
 
-  test("Register / Edit MCP dialog includes per-agent access checkboxes (defaults pre-checked for new, current access for edit)", () => {
+  test("Register / Edit MCP dialog omits per-agent access checkboxes (Helm is one assistant)", () => {
     Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, orchestrator, builder] });
     const fresh = renderToStaticMarkup(<RegisterMcpDialog close={noop} onSaved={noop} />);
-    expect(fresh).toContain("Agent access");
-    expect(inputTag(fresh, `agentAccess-${legacyMain.id}`)).toContain("checked");
-    expect(inputTag(fresh, `agentAccess-${orchestrator.id}`)).toContain("checked");
-    expect(inputTag(fresh, `agentAccess-${builder.id}`)).not.toContain("checked");
+    expect(fresh).not.toContain("Agent access");
+    expect(fresh).not.toContain(`agentAccess-${legacyMain.id}`);
 
     const editing = renderToStaticMarkup(<RegisterMcpDialog server={servers[0]} close={noop} onSaved={noop} />);
-    expect(editing).toContain("Agent access");
-    expect(inputTag(editing, `agentAccess-${legacyMain.id}`)).not.toContain("checked");
-    expect(inputTag(editing, `agentAccess-${orchestrator.id}`)).toContain("checked");
-    expect(inputTag(editing, `agentAccess-${builder.id}`)).not.toContain("checked");
+    expect(editing).not.toContain("Agent access");
   });
 });

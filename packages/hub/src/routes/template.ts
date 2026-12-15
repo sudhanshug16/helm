@@ -14,31 +14,16 @@ export const MASTER_TEMPLATE_SETTING_KEY = "master_template";
 export const STARTER_MASTER_TEMPLATE: HubMasterTemplateInput = {
   version: "1.0.0",
   name: "Workspace Template",
-  description: "Everything a new teammate's Helm pod should start with: apps, agents, tools, shared context, and dictation vocabulary.",
+  description: "Everything a new teammate's Helm pod should start with: apps, routing rules, tools, shared context, and dictation vocabulary.",
   proxyLlm: false,
   webApps: [
     { id: "team-chat", name: "Team Chat", url: "https://app.slack.com/client", showInTray: true, silentNotifications: true },
     { id: "issue-tracker", name: "Issue Tracker", url: "https://linear.app" },
     { id: "team-docs", name: "Team Docs", url: "https://docs.example.com" },
   ],
-  agents: [
-    {
-      slug: "triage",
-      name: "Triage",
-      description: "Sorts inbound requests, files tasks, and routes work to the right agent.",
-      systemPrompt: "You are Triage. Read each inbound request, summarize it in one line, file or update a task, and hand it to the most specific agent. Ask the owner when ownership is unclear.",
-    },
-    {
-      slug: "reviewer",
-      name: "Code Reviewer",
-      description: "Reviews pull requests for correctness, tests, and team conventions.",
-      systemPrompt: "You are Code Reviewer. Review pull requests for correctness bugs, missing tests, and deviations from team conventions. Be concise and cite file:line.",
-      allowedMcpServers: ["github"],
-    },
-  ],
   routingRules: [
-    { id: "github-prs", name: "GitHub PRs → Code Reviewer", source: "github", pattern: "**", targetAgentSlug: "reviewer", priority: 10 },
-    { id: "support-channel", name: "#support → Triage", source: "slack", pattern: "#support:**", targetAgentSlug: "triage", priority: 5 },
+    { id: "github-prs", name: "GitHub PRs", source: "github", pattern: "**", priority: 10 },
+    { id: "support-channel", name: "#support", source: "slack", pattern: "#support:**", priority: 5 },
   ],
   mcpServers: [
     {

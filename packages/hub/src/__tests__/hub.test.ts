@@ -991,10 +991,10 @@ describe("master template", () => {
     // Validation errors come back as 400 with Zod issues, and nothing is stored.
     const bad = await call(hub, "PUT", "/api/admin/template", {
       key: hub.adminKey,
-      body: { webApps: [{ id: "x", name: "X", url: "not a url" }], agents: [{ slug: "Bad Slug", name: "B", systemPrompt: "p" }] },
+      body: { webApps: [{ id: "x", name: "X", url: "not a url" }], routingRules: [{ id: "", name: "", source: "slack", pattern: "**" }] },
     });
     expect(bad.status).toBe(400);
-    expect(bad.json.issues.map((i: { path: unknown[] }) => i.path.join("."))).toEqual(expect.arrayContaining(["webApps.0.url", "agents.0.slug"]));
+    expect(bad.json.issues.map((i: { path: unknown[] }) => i.path.join("."))).toEqual(expect.arrayContaining(["webApps.0.url", "routingRules.0.id"]));
     expect(hub.store.getSetting(MASTER_TEMPLATE_SETTING_KEY)).toBeUndefined();
     expect((await call(hub, "PUT", "/api/admin/template", { key: hub.adminKey, body: "{nope", headers: { "content-type": "application/json" } })).status).toBe(400);
 
@@ -1005,8 +1005,9 @@ describe("master template", () => {
     });
     expect(saved.status).toBe(200);
     const template = HubMasterTemplateSchema.parse(saved.json.template);
-    expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", agents: [], memory: { facts: [], workingBlocks: [] } });
+    expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", routingRules: [], memory: { facts: [], workingBlocks: [] } });
     expect(saved.json.template).not.toHaveProperty("extraneous");
+    expect(saved.json.template).not.toHaveProperty("agents");
     expect(Date.parse(template.updatedAt ?? "")).toBeGreaterThan(0);
 
     const read = await call(hub, "GET", "/api/template", { key: member.key });
@@ -1048,7 +1049,8 @@ describe("master template schema-driven form", () => {
     const res = await call(hub, "GET", "/api/template/schema", { key: member.key });
     expect(res.status).toBe(200);
     expect(res.json.schema).toEqual(getHubMasterTemplateJsonSchema());
-    expect(res.json.schema.properties.agents).toMatchObject({ type: "array", title: "Agents", "x-ui": { itemLabel: "Agent" } });
+    expect(res.json.schema.properties).not.toHaveProperty("agents");
+    expect(res.json.schema.properties.routingRules).toMatchObject({ type: "array", title: "Routing Rules", "x-ui": { itemLabel: "Routing Rule" } });
   });
 
   test("dashboard embeds the schema, the form engine, Form / Raw JSON modes and #template deep links", async () => {
@@ -1070,12 +1072,12 @@ describe("master template schema-driven form", () => {
 
     const draft = JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE));
     const html = form.renderForm(schema, draft, { isItemOpen: () => true });
-    for (const key of ["webApps.0.url", "agents.1.systemPrompt", "mcpServers.0.requiredSecrets.0.key", "memory.facts.0.content", "dictation.defaultProvider", "onboardingSteps.3.kind"]) {
+    for (const key of ["webApps.0.url", "routingRules.0.pattern", "mcpServers.0.requiredSecrets.0.key", "memory.facts.0.content", "dictation.defaultProvider", "onboardingSteps.3.kind"]) {
       expect(html).toContain(`data-sf-path="${key}"`);
     }
     expect(html).toContain('data-sf-tags="dictation.dictionaryWords"');
     expect(html).toContain("+ Add MCP Server");
-    expect(html).toContain('<datalist id="sf-dl-agents_0_provider">');
+    expect(html).toContain('<datalist id="sf-dl-routingRules_0_source">');
     expect(html).toContain("Enable OAuth 2.1");
     expect(html).not.toContain('data-sf-path="updatedAt"');
     // visibleWhen: an http server shows url / oauth, not command / args.
@@ -1087,11 +1089,11 @@ describe("master template schema-driven form", () => {
     expect(stdio).not.toContain('data-sf-path="mcpServers.0.url"');
 
     // Validation issues land on the offending field and flag its item + section.
-    const errors = form.issueMap([{ path: ["agents", 0, "slug"], message: "slug must be lowercase" }]);
+    const errors = form.issueMap([{ path: ["routingRules", 0, "pattern"], message: "pattern is required" }]);
     const withErr = form.renderForm(schema, JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)), { errors, isItemOpen: () => true });
-    expect(withErr).toMatch(/sf-has-err" data-sf-field="agents\.0\.slug"/);
-    expect(withErr).toContain("slug must be lowercase");
-    expect(withErr).toMatch(/class="sf-item open sf-has-err" data-sf-item="agents\.0"/);
+    expect(withErr).toMatch(/sf-has-err" data-sf-field="routingRules\.0\.pattern"/);
+    expect(withErr).toContain("pattern is required");
+    expect(withErr).toMatch(/class="sf-item open sf-has-err" data-sf-item="routingRules\.0"/);
   });
 
   test("defaults and pruning produce schema-valid templates and keep unknown fields", () => {
@@ -1103,12 +1105,10 @@ describe("master template schema-driven form", () => {
     const draft = {
       ...JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)),
       futureFlag: { keep: true },
-      agents: [{ slug: "ops", name: "Ops", systemPrompt: "Run ops.", description: "", provider: "", model: "", allowedMcpServers: [] }],
       mcpServers: [{ id: "db", name: "DB", transport: "stdio", command: "db-mcp", url: "https://stale.example.com", args: ["--ro", " "] }],
-      routingRules: [{ id: "r", name: "R", source: "slack", pattern: "**", targetAgentSlug: "ops", priority: "" }],
+      routingRules: [{ id: "r", name: "R", source: "slack", pattern: "**", priority: "" }],
     };
     const pruned = form.prune(draft, schema, schema);
-    expect(pruned.agents[0]).toEqual({ slug: "ops", name: "Ops", systemPrompt: "Run ops." });
     expect(pruned.mcpServers[0]).toEqual({ id: "db", name: "DB", transport: "stdio", command: "db-mcp", args: ["--ro"] });
     expect(pruned.routingRules[0]).not.toHaveProperty("priority");
     expect(pruned.futureFlag).toEqual({ keep: true });

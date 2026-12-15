@@ -6,7 +6,7 @@ import {
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
-import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
+import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { isDesktop } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
@@ -329,12 +329,11 @@ export function LocalEnginePanel() {
 
 const finishedTone: Partial<Record<AgentRun["status"], Tone>> = { completed: "ok", failed: "bad", cancelled: "quiet" };
 
-function RecentRunRow({ run, role, task, pod, openThread }: {
-  run: AgentRun; role?: { name: string; slug: string }; task?: { key: string; title: string }; pod?: PodNode; openThread: (id: AgentRun["threadId"]) => void;
+function RecentRunRow({ run, task, pod, openThread }: {
+  run: AgentRun; task?: { key: string; title: string }; pod?: PodNode; openThread: (id: AgentRun["threadId"]) => void;
 }) {
   return <tr className="group border-b border-line align-top last:border-0 hover:bg-hover">
-    <td className="px-4 py-2.5"><span className="flex items-center gap-2"><RoleAvatar slug={role?.slug} size="sm" />
-      <span className="min-w-0"><span className="block truncate font-medium">{role?.name ?? "Agent"}</span><span className="block truncate font-mono text-2xs text-fg-3">{run.model}</span></span></span></td>
+    <td className="max-w-[200px] px-4 py-2.5"><span className="block truncate font-mono text-xs text-fg">{run.model}</span></td>
     <td className="max-w-[300px] px-4 py-2.5">
       <button className="flex max-w-full items-center gap-1.5 text-left hover:text-fg" title="Open thread" onClick={() => openThread(run.threadId)}>
         {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
@@ -351,10 +350,10 @@ function RecentRunRow({ run, role, task, pod, openThread }: {
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** KPIs + live / recent run registry + usage by role. */
+/** KPIs + live / recent run registry + usage by model. */
 function RunsOverview() {
-  const { runs, roles, tasks, pods, call, openTask, openThread, streamOnline } = useHelmStore(useShallow((state) => ({
-    runs: state.runs, roles: state.roles, tasks: state.tasks, pods: state.pods, call: state.call,
+  const { runs, tasks, pods, call, openTask, openThread, streamOnline } = useHelmStore(useShallow((state) => ({
+    runs: state.runs, tasks: state.tasks, pods: state.pods, call: state.call,
     openTask: state.openTask, openThread: state.openThread, streamOnline: state.streamOnline,
   })));
   const [runView, setRunView] = useState<"active" | "recent">("active");
@@ -369,10 +368,16 @@ function RunsOverview() {
   }), { tokens: 0, cached: 0, cost: 0 });
   const allTokens = runs.reduce((sum, run) => sum + run.inputTokens + run.outputTokens, 0);
   const online = pods.filter((pod) => pod.status === "online").length;
-  const usage = roles.map((role) => {
-    const roleRuns = runs.filter((run) => run.agentId === role.id);
-    return { role, tokens: roleRuns.reduce((sum, run) => sum + run.inputTokens + run.outputTokens, 0), cost: roleRuns.reduce((sum, run) => sum + run.estimatedCostUsd, 0), count: roleRuns.length };
-  }).filter((item) => item.count > 0).sort((a, b) => b.tokens - a.tokens);
+  const byModel = new Map<string, { model: string; tokens: number; cost: number; count: number }>();
+  for (const run of runs) {
+    const model = run.model || "Unknown model";
+    const entry = byModel.get(model) ?? { model, tokens: 0, cost: 0, count: 0 };
+    entry.tokens += run.inputTokens + run.outputTokens;
+    entry.cost += run.estimatedCostUsd;
+    entry.count += 1;
+    byModel.set(model, entry);
+  }
+  const usage = [...byModel.values()].sort((a, b) => b.tokens - a.tokens || b.count - a.count);
 
   return <>
     <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -388,14 +393,14 @@ function RunsOverview() {
       ]} />}>
         {runView === "active" ? active.length ? <div className="overflow-x-auto"><table className="w-full text-sm">
           <thead><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
-            <th className="px-4 py-2 font-medium">Agent</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
+            <th className="px-4 py-2 font-medium">Model</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
             <th className="px-4 py-2 font-medium">Status</th><th className="px-4 py-2 text-right font-medium">Tokens</th><th className="w-20 px-4 py-2" /></tr></thead>
           <tbody>{active.map((run) => {
-            const role = roles.find((item) => item.id === run.agentId);
             const task = tasks.find((item) => item.id === run.taskId);
             return <tr key={run.id} className="group border-b border-line last:border-0 hover:bg-hover">
-              <td className="px-4 py-2.5"><span className="flex items-center gap-2"><RoleAvatar slug={role?.slug} size="sm" live={run.status === "running"} />
-                <span className="min-w-0"><span className="block truncate font-medium">{role?.name ?? "Agent"}</span><span className="block truncate font-mono text-2xs text-fg-3">{run.model}</span></span></span></td>
+              <td className="max-w-[200px] px-4 py-2.5"><span className="flex items-center gap-2">
+                {run.status === "running" && <span className="size-1.5 shrink-0 rounded-full bg-info" />}
+                <span className="min-w-0 truncate font-mono text-xs text-fg">{run.model}</span></span></td>
               <td className="max-w-[260px] px-4 py-2.5"><button className="flex max-w-full items-center gap-1.5 text-left hover:text-fg" onClick={() => run.taskId ? openTask(run.taskId) : openThread(run.threadId)}>
                 {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
                 <span className="truncate text-fg-2">{task?.title ?? run.summary ?? "Thread run"}</span><ArrowUpRight size={11} className="shrink-0 text-fg-3" /></button></td>
@@ -409,19 +414,21 @@ function RunsOverview() {
               })}><Square size={9} fill="currentColor" /> Stop</button></td>
             </tr>;
           })}</tbody>
-        </table></div> : <EmptyState compact icon={Activity} title="No runs in flight">Agents start runs when you dispatch a task, message them, or an event routes to them.</EmptyState>
+        </table></div> : <EmptyState compact icon={Activity} title="No runs in flight">Helm starts runs when you dispatch a task, send a message, or an event triggers a rule.</EmptyState>
           : recent.length ? <div className="max-h-[420px] overflow-auto"><table className="w-full text-sm">
             <thead className="sticky top-0 bg-surface"><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
-              <th className="px-4 py-2 font-medium">Agent</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
+              <th className="px-4 py-2 font-medium">Model</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
               <th className="px-4 py-2 font-medium">Status</th><th className="px-4 py-2 text-right font-medium">Duration</th><th className="px-4 py-2 text-right font-medium">Finished</th></tr></thead>
-            <tbody>{recent.map((run) => <RecentRunRow key={run.id} run={run} role={roles.find((item) => item.id === run.agentId)}
+            <tbody>{recent.map((run) => <RecentRunRow key={run.id} run={run}
               task={tasks.find((item) => item.id === run.taskId)} pod={pods.find((pod) => pod.id === run.podId)} openThread={openThread} />)}</tbody>
           </table></div> : <EmptyState compact icon={Activity} title="No finished runs loaded">Completed, failed and cancelled runs show up here with their errors.</EmptyState>}
       </Panel>
-      <Panel title="Usage by role" icon={Cpu}>
-        {usage.length ? <div className="flex flex-col gap-3 p-4">{usage.map(({ role, tokens, cost }) => <div key={role.id} className="flex flex-col gap-1.5">
-          <div className="flex items-center gap-2 text-sm"><RoleAvatar slug={role.slug} size="sm" /><span className="flex-1 truncate">{role.name}</span>
-            <span className="text-xs text-fg-2 tnum">{compact.format(tokens)}</span><span className="w-14 text-right text-xs text-fg-3 tnum">{usd.format(cost)}</span></div>
+      <Panel title="Usage by model" icon={Cpu}>
+        {usage.length ? <div className="flex flex-col gap-3 p-4">{usage.map(({ model, tokens, cost, count }) => <div key={model} className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-2 text-sm"><span className="min-w-0 flex-1 truncate font-mono text-xs text-fg" title={model}>{model}</span>
+            <span className="text-2xs text-fg-3 tnum">{integer.format(count)} {count === 1 ? "run" : "runs"}</span>
+            <span className="text-xs text-fg-2 tnum">{compact.format(tokens)}</span>
+            {cost > 0 && <span className="w-14 text-right text-xs text-fg-3 tnum">{usd.format(cost)}</span>}</div>
           <div className="h-1 overflow-hidden rounded-full bg-field"><div className="h-full rounded-full bg-fg-2" style={{ width: `${Math.max(2, (tokens / (allTokens || 1)) * 100)}%` }} /></div>
         </div>)}</div> : <EmptyState compact icon={Cpu} title="No usage yet" />}
       </Panel>

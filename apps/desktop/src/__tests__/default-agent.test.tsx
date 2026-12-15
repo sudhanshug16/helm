@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, mainAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type AgentRoleTemplate, type EventRoutingRule, type RpcInput, type RpcMethod, type Task } from "@helm/protocol";
 import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { applyEvent, defaultRoleOf, snapshot, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { DefaultPill } from "../views/AgentsView";
 import { routingSourceLabel, ruleDraftForEvent } from "../views/SystemIntegrations";
 
 const initial = useHelmStore.getInitialState();
@@ -119,9 +117,5 @@ describe("routing UI helpers", () => {
   test("Route… pre-fills source and a channel glob from a Pending event", () => {
     expect(ruleDraftForEvent({ source: "slack", channelOrRepo: "#support" })).toEqual({ name: "Slack #support", source: "slack", matchPattern: "#support:**" });
     expect(ruleDraftForEvent({ source: "cron", channelOrRepo: "" })).toEqual({ name: "All Cron events", source: "cron", matchPattern: "**" });
-  });
-
-  test("Default pill renders", () => {
-    expect(renderToStaticMarkup(<DefaultPill />)).toContain(">Default<");
   });
 });

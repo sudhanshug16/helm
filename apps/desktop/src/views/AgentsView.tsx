@@ -26,24 +26,6 @@ export function defaultThreadFor(roleThreads: readonly Thread[]): Thread | undef
     ?? [...roleThreads].filter((thread) => thread.status === "active").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
 }
 
-/** "Default" marker for the agent that gets Quick Add tasks and unrouted events. */
-export function DefaultPill() {
-  return <Pill tone="info" className="h-4 shrink-0 px-1.5 text-2xs" title="Gets new Quick Add tasks and events no other routing rule claims">Default</Pill>;
-}
-
-/** Make an agent the default, with a confirmation toast. */
-export function useSetDefaultAgent() {
-  const setDefaultAgent = useHelmStore((state) => state.setDefaultAgent);
-  const action = useAction();
-  return {
-    busy: action.busy,
-    run: (role: AgentRole) => action.run(async () => {
-      await setDefaultAgent(role.id);
-      useHelmStore.getState().notify(`${role.name} is now the default agent`);
-    }),
-  };
-}
-
 /** Starter chips for an agent conversation with no messages yet. */
 export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "What needs my attention?", icon: Inbox },

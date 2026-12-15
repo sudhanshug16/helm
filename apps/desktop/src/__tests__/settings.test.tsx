@@ -165,4 +165,35 @@ describe("SettingsView", () => {
       expect(html).toMatch(new RegExp(`aria-current="page"[^>]*>.*?${tab.label.replace("&", "&amp;")}`));
     }
   });
+
+  test("Harnesses & Runs shows Usage by model (no Usage by role or Agent column)", () => {
+    const now = new Date().toISOString();
+    const runs = [
+      {
+        id: "run_00000000000000000000000001" as const, agentId: "agt_00000000000000000000000001" as const, threadId: "thr_00000000000000000000000001" as const,
+        podId: "pod_00000000000000000000000001" as const, status: "completed" as const, model: "claude-opus-4-6",
+        inputTokens: 1200, outputTokens: 300, cachedTokens: 0, estimatedCostUsd: 0.42, startedAt: now, finishedAt: now,
+      },
+      {
+        id: "run_00000000000000000000000002" as const, agentId: "agt_00000000000000000000000001" as const, threadId: "thr_00000000000000000000000001" as const,
+        podId: "pod_00000000000000000000000001" as const, status: "running" as const, model: "gpt-5.4",
+        inputTokens: 500, outputTokens: 100, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now,
+      },
+    ];
+    const prevRuns = initial.runs;
+    initial.runs = runs;
+    try {
+      useHelmStore.setState({ runs });
+      const html = renderToStaticMarkup(<SettingsLayout tab="harnesses" onSelect={() => {}} />);
+      expect(html).toContain("Usage by model");
+      expect(html).not.toContain("Usage by role");
+      expect(html).toContain("claude-opus-4-6");
+      expect(html).toContain("gpt-5.4");
+      expect(html).toContain("$0.42");
+      expect(html).toContain(">Model<");
+      expect(html).not.toContain(">Agent<");
+    } finally {
+      initial.runs = prevRuns;
+    }
+  });
 });

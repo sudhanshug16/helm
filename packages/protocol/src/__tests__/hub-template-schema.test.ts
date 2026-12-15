@@ -3,7 +3,6 @@ import {
   DaemonSystemMethods,
   getHubMasterTemplateJsonSchema,
   HubMasterTemplateSchema,
-  HubTemplateAgentSchema,
   HubTemplateDictationSchema,
   HubTemplateHarnessSchema,
   HubTemplateMcpSecretSchema,
@@ -42,7 +41,6 @@ describe("Master Template JSON Schema", () => {
     const shapes: [string[], { shape: Record<string, unknown> }][] = [
       [[], HubMasterTemplateSchema],
       [["webApps", "[]"], HubTemplateWebAppSchema],
-      [["agents", "[]"], HubTemplateAgentSchema],
       [["routingRules", "[]"], HubTemplateRoutingRuleSchema],
       [["mcpServers", "[]"], HubTemplateMcpServerSchema as unknown as { shape: Record<string, unknown> }],
       [["mcpServers", "[]", "requiredSecrets", "[]"], HubTemplateMcpSecretSchema],
@@ -65,10 +63,8 @@ describe("Master Template JSON Schema", () => {
     expect(at(["memory"])).toMatchObject({ default: { facts: [], workingBlocks: [] }, title: "Memory", required: ["facts", "workingBlocks"] });
     expect(at(["webApps"])).toMatchObject({ type: "array", default: [], "x-ui": { itemLabel: "Web App", summaryFields: ["name", "url"] } });
     expect(at(["webApps", "[]", "url"])).toMatchObject({ type: "string", format: "uri" });
-    expect(at(["agents", "[]"]).required).toEqual(["slug", "name", "systemPrompt"]);
-    expect(at(["agents", "[]", "slug"]).pattern).toBe("^[a-z][a-z0-9-]{1,31}$");
-    expect(at(["agents", "[]", "systemPrompt"])["x-ui"]).toMatchObject({ widget: "textarea" });
-    expect(at(["agents", "[]", "provider"])["x-ui"].suggestions).toEqual(["anthropic", "openai", "gemini", "openrouter", "groq"]);
+    expect(schema.properties).not.toHaveProperty("agents");
+    expect(at(["routingRules", "[]"]).required).toEqual(["id", "name", "source", "pattern"]);
     expect(at(["routingRules", "[]", "source"])["x-ui"].suggestions).toEqual(["all", "slack", "github", "webhook", "gmail", "linear"]);
     expect(at(["dictation", "defaultProvider"])["x-ui"].suggestions).toEqual(["sarvam", "groq", "openai", "gemini"]);
     expect(at(["dictation", "defaultPolishProvider"])["x-ui"].suggestions).toEqual(["auto", "anthropic", "openai", "gemini", "none"]);

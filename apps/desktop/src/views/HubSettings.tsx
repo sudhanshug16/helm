@@ -126,11 +126,10 @@ export type HubTemplateState = DaemonSystemOutput<"hub.template.get">;
 
 const plural = (n: number, one: string, many: string) => `+${formatInt(n)} ${n === 1 ? one : many}`;
 
-/** One-line summary of a template apply (`+3 sites · +12 dictation words · +2 agents`). */
+/** One-line summary of a template apply (`+3 sites · +12 dictation words · +2 routing rules`). */
 export function templateApplySummary(result: HubTemplateApplyResult): string {
   const parts: [number, string, string][] = [
     [result.addedWebApps, "site", "sites"],
-    [result.addedAgents, "agent", "agents"],
     [result.addedRoutingRules, "routing rule", "routing rules"],
     [result.addedMcpServers, "MCP server", "MCP servers"],
     [result.addedMemoryItems, "memory item", "memory items"],
@@ -144,7 +143,7 @@ export function templateApplySummary(result: HubTemplateApplyResult): string {
 export function templateCounts(template: HubMasterTemplate): { label: string; value: number }[] {
   return [
     { label: "Sites", value: template.webApps.length },
-    { label: "Agents", value: template.agents.length },
+    { label: "Routing rules", value: template.routingRules.length },
     { label: "MCP servers", value: template.mcpServers.length },
     { label: "Memory items", value: template.memory.facts.length + template.memory.workingBlocks.length },
     { label: "Dictation words", value: template.dictation.dictionaryWords.length },
@@ -270,7 +269,7 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
     {error || state?.error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error || state?.error}</p>
       : !state ? <div className="grid h-20 place-items-center"><Spinner /></div>
       : !template ? <EmptyState compact icon={LayoutTemplate} title="No Master Template yet">
-          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles sites, agents, MCP servers, shared memory and dictation words for every teammate.
+          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles sites, routing rules, MCP servers, shared memory and dictation words for every teammate.
         </EmptyState>
       : <div className="flex flex-col">
           <div className="flex flex-col gap-3 p-4">
@@ -316,13 +315,12 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
 /* Populate the Master Template from this pod                                */
 /* ------------------------------------------------------------------------ */
 
-export type SnapshotSection = "webApps" | "agents" | "routingRules" | "mcpServers" | "memory" | "dictation" | "proxy";
+export type SnapshotSection = "webApps" | "routingRules" | "mcpServers" | "memory" | "dictation" | "proxy";
 export type SnapshotSelection = Record<SnapshotSection, boolean>;
 
 /** The checkboxes of "Populate from this pod", with how each one counts items in an export. */
 export const SNAPSHOT_SECTIONS: { key: SnapshotSection; label: string; count: (c: Record<string, number>, t: HubMasterTemplate) => string }[] = [
   { key: "webApps", label: "Web apps", count: (c) => formatInt(c.webApps ?? 0) },
-  { key: "agents", label: "Agents", count: (c) => formatInt(c.agents ?? 0) },
   { key: "routingRules", label: "Routing rules", count: (c) => formatInt(c.routingRules ?? 0) },
   { key: "mcpServers", label: "MCP servers", count: (c) => formatInt(c.mcpServers ?? 0) },
   { key: "memory", label: "Memory", count: (c) => formatInt((c.memoryFacts ?? 0) + (c.workingBlocks ?? 0)) },
@@ -333,12 +331,12 @@ export const SNAPSHOT_SECTIONS: { key: SnapshotSection; label: string; count: (c
   },
 ];
 
-export const ALL_SNAPSHOT_SECTIONS: SnapshotSelection = { webApps: true, agents: true, routingRules: true, mcpServers: true, memory: true, dictation: true, proxy: true };
+export const ALL_SNAPSHOT_SECTIONS: SnapshotSelection = { webApps: true, routingRules: true, mcpServers: true, memory: true, dictation: true, proxy: true };
 
 /** Checkbox selection → `hub.template.export` include flags (onboarding steps follow what is exported). */
 export function snapshotInclude(selection: SnapshotSelection): HubTemplateExportInclude {
   return {
-    webApps: selection.webApps, agents: selection.agents, routingRules: selection.routingRules, mcpServers: selection.mcpServers,
+    webApps: selection.webApps, routingRules: selection.routingRules, mcpServers: selection.mcpServers,
     memory: selection.memory, dictation: selection.dictation, proxyLlm: selection.proxy, proxyDictation: selection.proxy, onboardingSteps: true,
   };
 }
@@ -359,7 +357,6 @@ export function mergeSnapshotIntoTemplate(existing: HubMasterTemplate | null | u
   const { updatedAt: _stamped, ...base } = existing;
   const out: HubMasterTemplate = { ...base, name: snapshot.name, version: snapshot.version, ...(snapshot.description ? { description: snapshot.description } : {}) };
   if (selection.webApps) out.webApps = snapshot.webApps;
-  if (selection.agents) out.agents = snapshot.agents;
   if (selection.routingRules) out.routingRules = snapshot.routingRules;
   if (selection.mcpServers) out.mcpServers = snapshot.mcpServers;
   if (selection.memory) out.memory = snapshot.memory;
@@ -387,7 +384,7 @@ export interface SnapshotPanelInitial {
 }
 
 /**
- * Settings → Helm Hub → "Populate from this pod": snapshot this pod's apps, agents, routing rules, MCP
+ * Settings → Helm Hub → "Populate from this pod": snapshot this pod's apps, routing rules, MCP
  * servers (credentials stripped), memory and dictation into a Master Template, then copy it or (Hub
  * admins) publish it and fine-tune it in the Hub's schema-driven form.
  */
@@ -467,7 +464,7 @@ export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, init
     <button type="button" className="btn h-7 px-2.5 text-xs" aria-expanded={open} onClick={toggleOpen}>
       {loading.busy ? <Spinner size={12} /> : <ChevronDown size={12} className={cx("transition-transform", open && "rotate-180")} />} {open ? "Hide" : "Snapshot this pod"}</button>}>
     {!open ? <p className="p-4 text-xs text-fg-3">
-      Already set this pod up the way the team should work? Snapshot its sites, agents, routing rules, MCP servers, memory and dictation into a Master Template — credentials are never copied.
+      Already set this pod up the way the team should work? Snapshot its sites, routing rules, MCP servers, memory and dictation into a Master Template — credentials are never copied.
     </p>
     : !full ? (error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error}</p> : <div className="grid h-20 place-items-center"><Spinner /></div>)
     : <div className="flex flex-col gap-4 p-4">

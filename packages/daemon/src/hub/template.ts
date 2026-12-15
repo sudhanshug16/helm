@@ -1,26 +1,20 @@
 import type { HelmCore } from "@helm/core";
 import {
   DEFAULT_CATCH_ALL_RULE_ID,
-  DEFAULT_FLAGSHIP_MODEL,
   DEFAULT_MAIN_AGENT_ID,
-  HELM_AGENT_SLUG,
   DictationPolishProvider,
   DictationProvider,
   HUB_TEMPLATE_APPLIED_KEY,
   HubMasterTemplateSchema,
   HubTemplateAppliedStateSchema,
-  mainAgentTemplate,
-  ModelConfig,
   RoutingSource,
   type DictationConfig,
   type DictationConfigPatch,
   type HubConfig,
   type HubConfigPatch,
   type HubMasterTemplate,
-  type HubTemplateAgent,
   type HubTemplateAppliedState,
   type HubTemplateApplyResult,
-  type AgentRole,
   type HubMasterTemplateInput,
   type HubTemplateChecklistItem,
   type HubTemplateExportInput,
@@ -251,16 +245,6 @@ export function normalizeTemplateUrl(url: string): string {
   }
 }
 
-function agentModelConfig(agent: HubTemplateAgent, base: ModelConfig): ModelConfig {
-  if (!agent.provider && !agent.model) return base;
-  const sameProvider = !agent.provider || agent.provider === base.provider;
-  const candidate = sameProvider
-    ? { ...base, ...(agent.model ? { model: agent.model } : {}) }
-    : { provider: agent.provider, model: agent.model };
-  const parsed = ModelConfig.safeParse(candidate);
-  return parsed.success ? parsed.data : base;
-}
-
 /** Secret reference for one MCP credential: `secret:<key>`, or `<prefix>${secret:<key>}`. */
 export function templateSecretRef(secret: { key: string; prefix?: string | undefined }): string {
   return secret.prefix ? `${secret.prefix}\${secret:${secret.key}}` : `secret:${secret.key}`;
@@ -271,7 +255,7 @@ export interface ApplyHubTemplateOptions {
 }
 
 /**
- * Apply the Master Template: add missing web apps, agents, routing rules, MCP
+ * Apply the Master Template: add missing web apps, routing rules, MCP
  * servers, memory and dictation vocabulary. Never overwrites or deletes; items
  * this pod already applied once (even if since removed) are skipped.
  */
@@ -286,7 +270,7 @@ export async function applyHubMasterTemplate(
   const applied = new Set(prior?.appliedIds ?? []);
   const failures: HubTemplateChecklistItem[] = [];
   const counts = {
-    addedWebApps: 0, addedAgents: 0, addedRoutingRules: 0, addedMcpServers: 0,
+    addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0,
     addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0, skippedExisting: 0,
   };
   const skip = (key: string) => {
@@ -332,38 +316,9 @@ export async function applyHubMasterTemplate(
     }
   }
 
-  /* agents */
-  const plannedAgents = new Set<string>();
-  const defaultRoleId = core.getDefaultRoleId();
-  const baseModel = (defaultRoleId ? core.roles.get(defaultRoleId)?.modelConfig : undefined) ?? DEFAULT_FLAGSHIP_MODEL;
-  for (const agent of template.agents) {
-    const key = `agent:${agent.slug}`;
-    if (applied.has(key) || core.roles.getBySlug(agent.slug)) {
-      skip(key);
-      continue;
-    }
-    const ok = attempt(key, `agent @${agent.slug}`, () => {
-      const modelConfig = agentModelConfig(agent, baseModel);
-      const role = {
-        ...mainAgentTemplate(modelConfig),
-        slug: agent.slug,
-        name: agent.name,
-        description: agent.description ?? "",
-        systemInstructions: agent.systemPrompt,
-        allowedMcpServers: agent.allowedMcpServers ?? [],
-      };
-      if (dryRun) return;
-      const { role: created } = core.upsertRole({ role });
-      const configured = core.getConfiguredDefaultRoleId();
-      if (agent.setAsDefault && (!configured || configured === DEFAULT_MAIN_AGENT_ID)) core.setDefaultAgent(created.id);
-    });
-    if (ok) {
-      counts.addedAgents++;
-      plannedAgents.add(agent.slug);
-    }
-  }
-
-  /* routing rules */
+  /* routing rules (all route to Helm's single canonical agent) */
+  const defaultRoleId = core.getDefaultRoleId() ?? DEFAULT_MAIN_AGENT_ID;
+  const targetRole = core.roles.get(defaultRoleId) ?? core.roles.list()[0];
   const rules = core.listRoutingRules().rules;
   for (const rule of template.routingRules) {
     const key = `rule:${rule.id}`;
@@ -371,23 +326,22 @@ export async function applyHubMasterTemplate(
       skip(key);
       continue;
     }
-    const target = core.roles.getBySlug(rule.targetAgentSlug);
     const source = RoutingSource.safeParse(rule.source);
-    if (target && source.success && rules.some((r) => r.name === rule.name ||
-      (r.source === source.data && r.matchPattern === rule.pattern && r.targetRoleId === target.id))) {
+    if (targetRole && source.success && rules.some((r) => r.name === rule.name ||
+      (r.source === source.data && r.matchPattern === rule.pattern && r.targetRoleId === targetRole.id))) {
       skip(key);
       continue;
     }
     const ok = attempt(key, `routing rule ${rule.name}`, () => {
       if (!source.success) throw new Error(`unknown routing source "${rule.source}"`);
-      if (!target && !(dryRun && plannedAgents.has(rule.targetAgentSlug))) throw new Error(`no agent with slug @${rule.targetAgentSlug}`);
-      if (dryRun || !target) return;
+      if (!targetRole) throw new Error("pod has no configured Helm agent");
+      if (dryRun) return;
       core.upsertRoutingRule({
         rule: {
           name: rule.name,
           source: source.data,
           matchPattern: rule.pattern,
-          targetRoleId: target.id,
+          targetRoleId: targetRole.id,
           action: "wake_role",
           priority: rule.priority ?? 0,
           enabled: rule.enabled ?? true,
@@ -578,7 +532,7 @@ export interface HubTemplateExportDeps {
   hub?: { getConfig(): HubConfig };
 }
 
-const EXPORT_SECTIONS = ["webApps", "agents", "routingRules", "mcpServers", "memory", "dictation", "proxyLlm", "proxyDictation", "onboardingSteps"] as const;
+const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyLlm", "proxyDictation", "onboardingSteps"] as const;
 const MAX_EXPORT_FACTS = 200;
 /** Fact types that describe how the team works (not the owner's personal graph). */
 const EXPORT_FACT_TYPES = new Set(["rule", "source_of_record"]);
@@ -643,36 +597,6 @@ function scrubUrl(url: string): { url: string | undefined; redacted: number } {
   }
   if (looksLikeCredential(parsed.host) || looksLikeCredential(parsed.pathname)) return { url: undefined, redacted: redacted + 1 };
   return { url: parsed.toString(), redacted };
-}
-
-/**
- * The role is a stock seed nobody edited: the canonical Helm agent, or a legacy default role pack
- * (Orchestrator / Builder / ...) left over from before Helm became one agent. Those packs are no
- * longer shipped, so they never travel in a Master Template.
- */
-function isStockRole(role: AgentRole): boolean {
-  if (role.id === DEFAULT_MAIN_AGENT_ID || role.slug === HELM_AGENT_SLUG || role.slug === "main") {
-    const stock = mainAgentTemplate(role.modelConfig);
-    return role.systemInstructions.trim() === stock.systemInstructions.trim() && role.name === stock.name;
-  }
-  return role.isDefaultPack;
-}
-
-function exportAgent(role: AgentRole, isDefault: boolean): HubTemplateAgent {
-  const slug = /^[a-z][a-z0-9-]{1,31}$/.test(role.slug) ? role.slug : `a-${slugify(role.slug || role.name, "agent", 30)}`.slice(0, 32).replace(/-+$/, "");
-  const model = role.modelConfig;
-  // ACP / openai-compatible models need machine-local config (commands, base URLs) that does not travel.
-  const portableModel = model.provider !== "acp" && model.provider !== "openai-compatible";
-  return {
-    slug,
-    name: truncate(role.name.trim() || slug, 80),
-    ...(role.description.trim() ? { description: truncate(role.description.trim(), 500) } : {}),
-    systemPrompt: role.systemInstructions,
-    ...(portableModel && model.provider ? { provider: model.provider } : {}),
-    ...(portableModel && model.model ? { model: model.model } : {}),
-    ...(role.allowedMcpServers.length ? { allowedMcpServers: [...role.allowedMcpServers] } : {}),
-    ...(isDefault ? { setAsDefault: true } : {}),
-  };
 }
 
 interface McpExport {
@@ -808,35 +732,16 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
     input.webApps = webApps;
   }
 
-  /* agents (custom or customized only) */
-  const exportedRoles = new Map<string, string>(); // role id → slug
-  if (include.agents || include.routingRules) {
-    const defaultId = deps.core.getConfiguredDefaultRoleId();
-    const agents: HubTemplateAgent[] = [];
-    const slugs = new Set<string>();
-    for (const role of deps.core.roles.list()) {
-      if (role.kind === "ephemeral" || isStockRole(role)) continue;
-      const agent = exportAgent(role, role.id === defaultId);
-      if (slugs.has(agent.slug)) continue;
-      slugs.add(agent.slug);
-      agents.push(agent);
-      exportedRoles.set(role.id, agent.slug);
-    }
-    if (include.agents) input.agents = agents;
-    else exportedRoles.clear();
-  }
-
-  /* routing rules targeting an exported agent */
+  /* routing rules (all non-catch-all rules route into Helm) */
   if (include.routingRules) {
     const ids = new Set<string>();
     input.routingRules = deps.core.listRoutingRules().rules
-      .filter((rule) => rule.id !== DEFAULT_CATCH_ALL_RULE_ID && exportedRoles.has(rule.targetRoleId))
+      .filter((rule) => rule.id !== DEFAULT_CATCH_ALL_RULE_ID)
       .map((rule) => ({
         id: uniqueId(slugify(rule.name, "rule", 100), ids),
         name: truncate(rule.name, 120),
         source: rule.source,
         pattern: rule.matchPattern,
-        targetAgentSlug: exportedRoles.get(rule.targetRoleId)!,
         ...(rule.priority ? { priority: rule.priority } : {}),
         ...(rule.enabled === false ? { enabled: false } : {}),
       }));
@@ -918,7 +823,6 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
   const template = HubMasterTemplateSchema.parse(input);
   const counts: Record<string, number> = {
     webApps: template.webApps.length,
-    agents: template.agents.length,
     routingRules: template.routingRules.length,
     mcpServers: template.mcpServers.length,
     requiredSecrets: template.mcpServers.reduce((n, s) => n + (s.requiredSecrets?.length ?? 0), 0),

@@ -22,11 +22,7 @@ const TEMPLATE: HubMasterTemplateInput = {
     { id: "chat", name: "Team Chat", url: "https://chat.example.com/app", showInTray: true, silentNotifications: true },
     { id: "docs", name: "Docs", url: "https://DOCS.example.com/" },
   ],
-  agents: [
-    { slug: "triage", name: "Triage", description: "Routes inbound work", systemPrompt: "You triage requests.", setAsDefault: true },
-    { slug: "reviewer", name: "Reviewer", systemPrompt: "You review pull requests.", provider: "anthropic", model: "claude-sonnet-5-5", allowedMcpServers: ["tracker"] },
-  ],
-  routingRules: [{ id: "prs", name: "PRs → Reviewer", source: "github", pattern: "acme/**", targetAgentSlug: "reviewer", priority: 7 }],
+  routingRules: [{ id: "prs", name: "GitHub PRs", source: "github", pattern: "acme/**", priority: 7 }],
   mcpServers: [
     {
       id: "tracker", name: "Tracker", transport: "http", url: "https://mcp.example.com/mcp",
@@ -137,12 +133,11 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
 
       // -- Dry run: counts only, nothing written.
       const expected = {
-        appliedVersion: "2.1.0", addedWebApps: 1, addedAgents: 2, addedRoutingRules: 1, addedMcpServers: 2,
+        appliedVersion: "2.1.0", addedWebApps: 1, addedRoutingRules: 1, addedMcpServers: 2,
         addedMemoryItems: 3, addedDictionaryWords: 2, addedSnippets: 1,
       };
       const dry = (await d.rpc("hub.template.apply", { dryRun: true })).result;
       expect(dry).toMatchObject({ ...expected, dryRun: true });
-      expect(core.roles.getBySlug("triage")).toBeUndefined();
       expect((await d.rpc("browser.apps.list")).apps.map((a: { id: string }) => a.id)).toEqual(["my-docs"]);
       expect((await d.rpc("mcp.servers.list")).servers).toEqual([]);
       expect((await d.rpc("hub.template.get")).appliedVersion).toBeNull();
@@ -157,14 +152,8 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(apps.map((a: { id: string }) => a.id).sort()).toEqual(["chat", "my-docs"]);
       expect(apps.find((a: { id: string }) => a.id === "chat")).toMatchObject({ showInDock: true, silentNotifications: true });
 
-      const triage = core.roles.getBySlug("triage")!;
-      const reviewer = core.roles.getBySlug("reviewer")!;
-      expect(triage).toMatchObject({ name: "Triage", systemInstructions: "You triage requests.", kind: "permanent" });
-      expect(reviewer.modelConfig).toMatchObject({ provider: "anthropic", model: "claude-sonnet-5-5" });
-      expect(reviewer.allowedMcpServers).toEqual(["tracker"]);
-      expect(core.getDefaultRoleId()).toBe(triage.id);
-      expect(core.listRoutingRules().rules.find((r) => r.name === "PRs → Reviewer")).toMatchObject({
-        source: "github", matchPattern: "acme/**", targetRoleId: reviewer.id, priority: 7, enabled: true,
+      expect(core.listRoutingRules().rules.find((r) => r.name === "GitHub PRs")).toMatchObject({
+        source: "github", matchPattern: "acme/**", targetRoleId: core.getDefaultRoleId(), priority: 7, enabled: true,
       });
 
       const servers = (await d.rpc("mcp.servers.list")).servers as { id: string; headers: Record<string, string>; env: Record<string, string>; args: string[]; registeredBy: string }[];
@@ -185,7 +174,6 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect((await d.rpc("hub.template.get")).appliedVersion).toBe("2.1.0");
 
       // -- User customizations and deletions survive a re-sync.
-      core.upsertRole({ id: triage.id, role: { ...triage, name: "My Triage", systemInstructions: "Custom prompt" } });
       await d.rpc("browser.apps.delete", { id: "chat" });
       await d.rpc("dictation.set", { config: { dictionary: ["kubernetes", "Helm"], provider: "auto" } });
       await d.rpc("mcp.servers.remove", { id: "local-db" });
@@ -193,18 +181,15 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
 
       const second = (await d.rpc("hub.template.apply", {})).result;
       expect(second).toMatchObject({
-        addedWebApps: 0, addedAgents: 0, addedRoutingRules: 0, addedMcpServers: 0, addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0,
+        addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0, addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0,
       });
       expect(second.skippedExisting).toBeGreaterThan(first.skippedExisting);
-      expect(core.roles.getBySlug("triage")).toMatchObject({ name: "My Triage", systemInstructions: "Custom prompt" });
-      expect(core.roles.list().filter((r) => r.slug === "triage" || r.slug === "reviewer")).toHaveLength(2);
       expect((await d.rpc("browser.apps.list")).apps.map((a: { id: string }) => a.id)).toEqual(["my-docs"]);
       expect((await d.rpc("dictation.get")).config).toMatchObject({ dictionary: ["kubernetes", "Helm"], provider: "auto" });
       expect((await d.rpc("mcp.servers.list")).servers.map((s: { id: string }) => s.id)).toEqual(["tracker"]);
       expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false, proxyLlm: false });
-      expect(core.listRoutingRules().rules.filter((r) => r.name === "PRs → Reviewer")).toHaveLength(1);
+      expect(core.listRoutingRules().rules.filter((r) => r.name === "GitHub PRs")).toHaveLength(1);
       expect(core.memory.getCurrentFacts({ entity: TEMPLATE_FACT_ENTITY })).toHaveLength(2);
-      expect(core.getDefaultRoleId()).toBe(triage.id);
 
       // -- Live checklist turns green as the user stores secrets (the raw value never leaves the secret store).
       await d.rpc("secrets.set", { name: "tracker_token", value: "trk_live_value" });

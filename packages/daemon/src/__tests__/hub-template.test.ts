@@ -54,41 +54,37 @@ describe("Hub Master Template engine", () => {
       .toEqual({ Authorization: "Bearer ${secret:tok}" });
   });
 
-  test("dry run resolves rules to agents it would create; bad rules surface as checklist errors without blocking the rest", async () => {
+  test("dry run validates routing rules against Helm; bad rules surface as checklist errors without blocking the rest", async () => {
     const { core, deps } = setup();
     const template = tpl({
-      agents: [{ slug: "ops", name: "Ops", systemPrompt: "Run ops.", provider: "nope", model: "x" }],
       routingRules: [
-        { id: "ok", name: "Alerts → Ops", source: "webhook", pattern: "**", targetAgentSlug: "ops" },
-        { id: "ghost", name: "Ghost", source: "slack", pattern: "**", targetAgentSlug: "ghost" },
-        { id: "bad-src", name: "Bad source", source: "carrier-pigeon", pattern: "**", targetAgentSlug: "ops" },
+        { id: "ok", name: "Alerts", source: "webhook", pattern: "**" },
+        { id: "bad-src", name: "Bad source", source: "carrier-pigeon", pattern: "**" },
       ],
     });
     const dry = await applyHubMasterTemplate(template, deps, { dryRun: true });
-    expect(dry).toMatchObject({ dryRun: true, addedAgents: 1, addedRoutingRules: 1 });
-    expect(dry.checklist.filter((i) => i.kind === "error").map((i) => i.refId)).toEqual(["rule:ghost", "rule:bad-src"]);
-    expect(core.roles.getBySlug("ops")).toBeUndefined();
+    expect(dry).toMatchObject({ dryRun: true, addedRoutingRules: 1 });
+    expect(dry.checklist.filter((i) => i.kind === "error").map((i) => i.refId)).toEqual(["rule:bad-src"]);
     expect(core.settings.get(HUB_TEMPLATE_APPLIED_KEY, null)).toBeNull();
 
     const real = await applyHubMasterTemplate(template, deps);
-    expect(real).toMatchObject({ addedAgents: 1, addedRoutingRules: 1 });
-    // An unknown provider falls back to the default agent's model instead of failing.
-    expect(core.roles.getBySlug("ops")?.modelConfig).toMatchObject({ provider: DEFAULT_FLAGSHIP_MODEL.provider, model: DEFAULT_FLAGSHIP_MODEL.model });
+    expect(real).toMatchObject({ addedRoutingRules: 1 });
+    expect(core.listRoutingRules().rules.find((r) => r.name === "Alerts")?.targetRoleId).toBe(core.getDefaultRoleId());
     const state = core.settings.get<{ appliedIds: string[] }>(HUB_TEMPLATE_APPLIED_KEY, { appliedIds: [] });
     expect(state.appliedIds).toContain("rule:ok");
-    expect(state.appliedIds).not.toContain("rule:ghost"); // failed items are retried on the next sync
+    expect(state.appliedIds).not.toContain("rule:bad-src"); // failed items are retried on the next sync
   });
 
-  test("setAsDefault never overrides a default the user picked; dictation caps and fill-only-unset defaults", async () => {
+  test("dictation caps and fill-only-unset defaults are respected; legacy template agents are ignored", async () => {
     const { core, deps } = setup();
-    const mine = core.upsertRole({ role: { ...core.roles.get(core.getDefaultRoleId()!)!, slug: "mine", name: "Mine" } }).role;
-    core.setDefaultAgent(mine.id);
     deps.dictation.setConfig({ dictionary: Array.from({ length: 199 }, (_, i) => `w${i}`), polishModel: "user-model" });
-    const result = await applyHubMasterTemplate(tpl({
+    const parsed = HubMasterTemplateSchema.parse({
       agents: [{ slug: "lead", name: "Lead", systemPrompt: "Lead.", setAsDefault: true }],
       dictation: { dictionaryWords: ["alpha", "beta"], defaultPolishModel: "org-model", defaultProvider: "not-a-provider", snippets: [] },
-    }), deps);
-    expect(core.getDefaultRoleId()).toBe(mine.id);
+    });
+    expect(parsed).not.toHaveProperty("agents");
+    const result = await applyHubMasterTemplate(parsed, deps);
+    expect(core.roles.getBySlug("lead")).toBeUndefined();
     expect(result.addedDictionaryWords).toBe(1);
     expect(deps.dictation.getConfig()).toMatchObject({ polishModel: "user-model", provider: "auto" });
     expect(deps.dictation.getConfig().dictionary).toHaveLength(200);
@@ -107,7 +103,7 @@ describe("Hub Master Template engine", () => {
   test("fetchHubTemplate parses the hub response and returns null when none is published", async () => {
     expect(await fetchHubTemplate({ requestJson: async <T,>() => ({ template: null }) as T })).toBeNull();
     const parsed = await fetchHubTemplate({ requestJson: async <T,>() => ({ template: { name: "X", extra: 1 } }) as T });
-    expect(parsed).toMatchObject({ name: "X", version: "1.0.0", agents: [] });
+    expect(parsed).toMatchObject({ name: "X", version: "1.0.0", routingRules: [] });
   });
 });
 
@@ -127,12 +123,8 @@ function seedAuthorPod() {
   deps.webApps.upsertApp({ id: "chat", name: "Team Chat", url: "https://chat.example.com/app?token=qp-token-value-123&tab=home", showInDock: true, silentNotifications: true });
   deps.webApps.upsertApp({ id: "docs", name: "Docs", url: "https://docs.example.com/" });
   const main = core.roles.get(core.getDefaultRoleId()!)!;
-  const triage = core.upsertRole({ role: { ...main, slug: "triage", name: "Triage", description: "Routes inbound work", systemInstructions: "You triage requests.", allowedMcpServers: ["tracker"] } }).role;
-  const local = core.upsertRole({ role: { ...main, slug: "local-bot", name: "Local", systemInstructions: "Local.", modelConfig: { provider: "acp", model: "x", acpCommand: "my-agent" } as never } }).role;
-  core.setDefaultAgent(triage.id);
-  core.upsertRoutingRule({ rule: { name: "#support → Triage", source: "slack", matchPattern: "#support:**", targetRoleId: triage.id, action: "wake_role", priority: 5 } });
-  core.upsertRoutingRule({ rule: { name: "Everything → Main", source: "github", matchPattern: "**", targetRoleId: main.id, action: "wake_role" } });
-  expect(local.slug).toBe("local-bot");
+  core.upsertRoutingRule({ rule: { name: "#support", source: "slack", matchPattern: "#support:**", targetRoleId: main.id, action: "wake_role", priority: 5 } });
+  core.upsertRoutingRule({ rule: { name: "GitHub PRs", source: "github", matchPattern: "**", targetRoleId: main.id, action: "wake_role" } });
 
   // The real MCP manager only accepts references; the export must also survive hand-edited / legacy raw values.
   const mcpServers = [
@@ -165,12 +157,12 @@ describe("Hub Master Template export (snapshot this pod)", () => {
       { id: "docs", name: "Docs", url: "https://docs.example.com/" },
     ]);
 
-    // Only custom agents (stock Main skipped); machine-local ACP model config is not exported.
-    expect(template.agents.map((a) => a.slug)).toEqual(["triage", "local-bot"]);
-    expect(template.agents[0]).toMatchObject({ name: "Triage", description: "Routes inbound work", systemPrompt: "You triage requests.", allowedMcpServers: ["tracker"], setAsDefault: true });
-    expect(template.agents[1]).not.toHaveProperty("provider");
-    // Rules only when they target an exported agent.
-    expect(template.routingRules).toEqual([{ id: "support-triage", name: "#support → Triage", source: "slack", pattern: "#support:**", targetAgentSlug: "triage", priority: 5 }]);
+    // Non-catch-all routing rules export without role slugs (Helm is one assistant).
+    expect(template).not.toHaveProperty("agents");
+    expect(template.routingRules).toEqual([
+      { id: "support", name: "#support", source: "slack", pattern: "#support:**", priority: 5 },
+      { id: "github-prs", name: "GitHub PRs", source: "github", pattern: "**" },
+    ]);
 
     const byId = Object.fromEntries(template.mcpServers.map((s) => [s.id, s]));
     expect(Object.keys(byId)).toEqual(["tracker", "gh", "db", "notion"]);
@@ -200,7 +192,7 @@ describe("Hub Master Template export (snapshot this pod)", () => {
 
     // web app token + gh api_key + gh Authorization + gh Cookie + db --token value + db --api-key + DB_PASSWORD
     expect(result.redactedSecrets).toBe(7);
-    expect(result.counts).toMatchObject({ webApps: 2, agents: 2, routingRules: 1, mcpServers: 4, requiredSecrets: 5, memoryFacts: 1, workingBlocks: 1, dictionaryWords: 2, snippets: 1, onboardingSteps: 8 });
+    expect(result.counts).toMatchObject({ webApps: 2, routingRules: 2, mcpServers: 4, requiredSecrets: 5, memoryFacts: 1, workingBlocks: 1, dictionaryWords: 2, snippets: 1, onboardingSteps: 8 });
     const serialized = JSON.stringify(result);
     for (const raw of [...RAW_SECRETS, "debug", "acme\""]) expect(serialized).not.toContain(raw);
   });
@@ -208,9 +200,9 @@ describe("Hub Master Template export (snapshot this pod)", () => {
   test("section flags limit what is exported", () => {
     const { exportDeps } = seedAuthorPod();
     const { template, counts } = exportHubMasterTemplate(exportDeps, {
-      include: { webApps: false, agents: false, mcpServers: false, memory: false, proxyLlm: false, onboardingSteps: false },
+      include: { webApps: false, routingRules: false, mcpServers: false, memory: false, proxyLlm: false, onboardingSteps: false },
     });
-    expect(template).toMatchObject({ webApps: [], agents: [], routingRules: [], mcpServers: [], memory: { facts: [], workingBlocks: [] }, onboardingSteps: [] });
+    expect(template).toMatchObject({ webApps: [], routingRules: [], mcpServers: [], memory: { facts: [], workingBlocks: [] }, onboardingSteps: [] });
     expect(template).not.toHaveProperty("proxyLlm");
     expect(template.dictation.dictionaryWords).toEqual(["Helm", "Kubernetes"]);
     expect(counts.dictionaryWords).toBe(2);
@@ -224,14 +216,13 @@ describe("Hub Master Template export (snapshot this pod)", () => {
     const fresh = setup();
     const result = await applyHubMasterTemplate(template, fresh.deps);
     expect(result.checklist.filter((i) => i.kind === "error")).toEqual([]);
-    expect(result).toMatchObject({ addedWebApps: 2, addedAgents: 2, addedRoutingRules: 1, addedMcpServers: 4, addedMemoryItems: 2, addedDictionaryWords: 2, addedSnippets: 1 });
-    expect(fresh.core.roles.getBySlug("triage")?.systemInstructions).toBe("You triage requests.");
+    expect(result).toMatchObject({ addedWebApps: 2, addedRoutingRules: 2, addedMcpServers: 4, addedMemoryItems: 2, addedDictionaryWords: 2, addedSnippets: 1 });
     expect(fresh.deps.mcp.get("gh")?.headers).toEqual({ Authorization: "Bearer ${secret:gh_authorization}", Cookie: "secret:gh_cookie" });
     expect(fresh.deps.mcp.get("db")?.env).toEqual({ DB_PASSWORD: "secret:db_db_password", LINEAR_KEY: "secret:linear_key" });
     expect(fresh.deps.mcp.get("notion")?.oauth).toMatchObject({ enabled: true, scopes: ["read"] });
     // A re-export of the fresh pod is stable (same sections, nothing new to add).
     const again = await applyHubMasterTemplate(template, fresh.deps);
-    expect(again).toMatchObject({ addedWebApps: 0, addedAgents: 0, addedMcpServers: 0 });
+    expect(again).toMatchObject({ addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0 });
   });
 
   test("exportMcpServer drops servers without a usable endpoint", () => {
