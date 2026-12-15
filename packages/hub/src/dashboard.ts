@@ -7,7 +7,9 @@
  * hold it in a plain TS template string.
  */
 
+import { getHubMasterTemplateJsonSchema } from "@helm/protocol";
 import { STARTER_MASTER_TEMPLATE } from "./routes/template";
+import { TEMPLATE_FORM_SCRIPT, TEMPLATE_FORM_STYLE } from "./template-schema-form";
 
 const STYLE = `
 :root {
@@ -147,7 +149,11 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, templateDraft: null, templateMsg: null, cliproxy: null, cliproxyLoading: false };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, templateMsg: null, cliproxy: null, cliproxyLoading: false };
+  // Master Template editor: draft object (Form) and text (Raw JSON) kept in sync on mode switch.
+  var tpl = { saved: null, draft: null, mode: "form", jsonText: "", jsonError: "", errors: {}, sections: {}, stash: {} };
+  var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
+  var SF = HelmSchemaForm;
   var root = document.getElementById("app");
 
   function esc(v) {
@@ -466,23 +472,19 @@ const SCRIPT = `
     return '<div class="filters">' + filters + "</div>" + card("Issue & feedback reports", data.issues.length, list);
   }
 
-  function starterTemplate() {
-    var el = document.getElementById("helm-starter-template");
+  function readJsonScript(id) {
+    var el = document.getElementById(id);
     try { return el ? JSON.parse(el.textContent) : {}; } catch (e) { return {}; }
   }
+  function starterTemplate() { return readJsonScript("helm-starter-template"); }
+  var TEMPLATE_SCHEMA = readJsonScript("helm-template-schema");
+
   function templateCounts(t) {
-    var mem = t.memory || {}, dict = t.dictation || {};
-    return [
-      ["Web apps", (t.webApps || []).length],
-      ["Agents", (t.agents || []).length],
-      ["Routing rules", (t.routingRules || []).length],
-      ["MCP servers", (t.mcpServers || []).length],
-      ["Harnesses", (t.recommendedHarnesses || []).length],
-      ["Memory items", (mem.facts || []).length + (mem.workingBlocks || []).length],
-      ["Dictation words", (dict.dictionaryWords || []).length],
-      ["Snippets", (dict.snippets || []).length],
-      ["Onboarding steps", (t.onboardingSteps || []).length],
-    ];
+    // Schema-driven: one KPI per top-level section, so new sections show up automatically.
+    var root = SF.resolve(TEMPLATE_SCHEMA, TEMPLATE_SCHEMA);
+    return SF.layout(TEMPLATE_SCHEMA).sections.map(function (k) {
+      return [SF.labelOf(k, SF.resolve(root.properties[k], TEMPLATE_SCHEMA)), SF.countOf(t[k]) || 0];
+    });
   }
   function templateMsg() {
     var m = state.templateMsg;
@@ -497,26 +499,229 @@ const SCRIPT = `
     return (issues || []).slice(0, 8).map(function (i) { return "• " + ((i.path || []).join(".") || "(root)") + ": " + i.message; }).join("\\n");
   }
 
+  // ---- Master Template: schema-driven form ---------------------------------
+
+  function blankTemplate() { return SF.defaultFor(TEMPLATE_SCHEMA, TEMPLATE_SCHEMA); }
+  function prunedDraft() { return SF.prune(tpl.draft, TEMPLATE_SCHEMA, TEMPLATE_SCHEMA); }
+  function prettyDraft() { return JSON.stringify(prunedDraft(), null, 2); }
+  function setDraft(value) {
+    tpl.draft = SF.isObj(value) ? value : blankTemplate();
+    tpl.errors = {};
+    tpl.jsonError = "";
+    tpl.jsonText = prettyDraft();
+  }
+  function isItemOpen(item) { return !!openItems && SF.isObj(item) && openItems.get(item) === true; }
+  function setItemOpen(item, open) { if (openItems && SF.isObj(item)) openItems.set(item, !!open); }
+  function formCtx() {
+    return { errors: tpl.errors, isItemOpen: isItemOpen, isSectionOpen: function (k) { return tpl.sections[k] !== false; } };
+  }
+  /** Open the section and every array item on the way to path (for validation errors). */
+  function expandTo(path) {
+    if (!path.length) return;
+    tpl.sections[path[0]] = true;
+    for (var i = 1; i < path.length; i++) {
+      if (typeof path[i] === "number") setItemOpen(SF.getAt(tpl.draft, path.slice(0, i + 1)), true);
+    }
+  }
+  function editorHtml() {
+    if (tpl.mode === "json") {
+      return '<textarea id="template-json" class="json-editor" spellcheck="false" autocomplete="off" placeholder="{ &quot;name&quot;: &quot;Workspace Template&quot;, &quot;webApps&quot;: [] }">' + esc(tpl.jsonText) + "</textarea>" +
+        (tpl.jsonError ? '<div class="tpl-json-err" role="alert">' + esc(tpl.jsonError) + "</div>" : "");
+    }
+    return '<div id="sf-root">' + SF.renderForm(TEMPLATE_SCHEMA, tpl.draft, formCtx()) + "</div>";
+  }
+  function toolbarHtml() {
+    return '<div class="tpl-toolbar"><div class="tpl-modes" role="tablist" aria-label="Editor mode">' +
+      '<button type="button" role="tab" data-act="template-mode" data-mode="form" class="' + (tpl.mode === "form" ? "on" : "") + '" aria-selected="' + (tpl.mode === "form") + '">Form</button>' +
+      '<button type="button" role="tab" data-act="template-mode" data-mode="json" class="' + (tpl.mode === "json" ? "on" : "") + '" aria-selected="' + (tpl.mode === "json") + '">Raw JSON</button></div>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn small" data-act="template-import">Import JSON</button>' +
+      '<input type="file" id="template-import-file" accept="application/json,.json" class="hidden">' +
+      '<button class="btn small" data-act="template-starter">Load Starter Example</button>' +
+      (tpl.mode === "json" ? '<button class="btn small" data-act="template-format">Format JSON</button>' : "") +
+      (tpl.saved ? '<button class="btn small ghost" data-act="template-revert">Revert to saved</button>' : "") + "</div>";
+  }
+  /** Re-render the editor in place, keeping focus and the caret on the same field. */
+  function paintTemplate() {
+    var host = document.getElementById("tpl-editor");
+    if (!host) return;
+    var a = document.activeElement;
+    var focusSel = null, caret = null;
+    if (a && a.dataset) {
+      if (a.dataset.sfPath && a.dataset.sfKind) focusSel = '[data-sf-path="' + a.dataset.sfPath + '"][data-sf-kind="' + a.dataset.sfKind + '"]';
+      else if (a.dataset.sfTags) focusSel = '[data-sf-tags="' + a.dataset.sfTags + '"]';
+      try { caret = a.selectionStart; } catch (e) { caret = null; }
+    }
+    var tb = document.getElementById("tpl-toolbar");
+    if (tb) tb.innerHTML = toolbarHtml();
+    host.innerHTML = editorHtml();
+    if (focusSel) {
+      var el = host.querySelector(focusSel);
+      if (el) { el.focus(); try { if (caret != null && el.setSelectionRange) el.setSelectionRange(caret, caret); } catch (e) {} }
+    }
+  }
+  function focusIn(selector) {
+    var el = document.querySelector(selector);
+    if (!el) return;
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "smooth" });
+    var input = el.matches("input,textarea,select") ? el : el.querySelector("input,textarea,select");
+    if (input) input.focus({ preventScroll: true });
+  }
+  function clearErrorsUnder(key) {
+    Object.keys(tpl.errors).forEach(function (k) { if (k === key || k.indexOf(key + ".") === 0) delete tpl.errors[k]; });
+  }
+  function fieldSchema(path) { return SF.schemaAt(TEMPLATE_SCHEMA, path); }
+  function addTags(key, text) {
+    var path = SF.parsePath(key);
+    var itemSchema = fieldSchema(path.concat(0));
+    var numeric = itemSchema.type === "number" || itemSchema.type === "integer";
+    var list = (SF.getAt(tpl.draft, path) || []).slice();
+    var added = 0;
+    String(text || "").split(/[\\n\\r,]+/).map(function (v) { return v.trim(); }).filter(Boolean).forEach(function (v) {
+      var val = numeric ? Number(v) : v;
+      if (numeric && !isFinite(val)) return;
+      if (list.indexOf(val) >= 0) return;
+      list.push(val); added++;
+    });
+    SF.setAt(tpl.draft, path, list);
+    clearErrorsUnder(key);
+    paintTemplate();
+    var input = document.querySelector('[data-sf-tags="' + key + '"]');
+    if (input) { input.value = ""; input.focus(); }
+    return added;
+  }
+  function moveItem(path, delta) {
+    var listPath = path.slice(0, -1), i = path[path.length - 1];
+    var list = SF.getAt(tpl.draft, listPath);
+    var j = i + delta;
+    if (!Array.isArray(list) || j < 0 || j >= list.length) return;
+    var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+    clearErrorsUnder(SF.pathKey(listPath));
+  }
+  function updateSummary(path) {
+    // Live-update the collapsed header of the closest array item containing this field.
+    for (var n = path.length - 1; n > 0; n--) {
+      if (typeof path[n] !== "number") continue;
+      var itemPath = path.slice(0, n + 1);
+      var el = document.querySelector('[data-sf-summary="' + SF.pathKey(itemPath) + '"]');
+      if (!el) return;
+      var text = SF.summaryText(fieldSchema(itemPath.slice(0, -1)), TEMPLATE_SCHEMA, SF.getAt(tpl.draft, itemPath));
+      el.innerHTML = text ? esc(text) : '<span class="muted">untitled</span>';
+      return;
+    }
+  }
+  function onFieldInput(t) {
+    var path = SF.parsePath(t.dataset.sfPath);
+    var kind = t.dataset.sfKind;
+    if (kind === "text" || kind === "url" || kind === "textarea") SF.setAt(tpl.draft, path, t.value);
+    else if (kind === "number" || kind === "integer") SF.setAt(tpl.draft, path, t.value === "" ? undefined : Number(t.value));
+    else if (kind === "json") {
+      try { SF.setAt(tpl.draft, path, t.value.trim() ? JSON.parse(t.value) : undefined); delete tpl.errors[t.dataset.sfPath]; } catch (e) { tpl.errors[t.dataset.sfPath] = "Not valid JSON: " + e.message; }
+      return;
+    } else return;
+    var key = t.dataset.sfPath;
+    if (tpl.errors[key]) {
+      delete tpl.errors[key];
+      var field = t.closest("[data-sf-field]");
+      if (field) { field.classList.remove("sf-has-err"); var msg = field.querySelector(":scope > .sf-error"); if (msg) msg.remove(); }
+    }
+    updateSummary(path);
+  }
+  function onFieldChange(t) {
+    var key = t.dataset.sfPath, path = SF.parsePath(key), kind = t.dataset.sfKind;
+    if (kind === "select") SF.setAt(tpl.draft, path, t.value === "" ? undefined : t.value);
+    else if (kind === "boolean") SF.setAt(tpl.draft, path, t.checked);
+    else if (kind === "objtoggle") {
+      if (t.checked) SF.setAt(tpl.draft, path, tpl.stash[key] !== undefined ? tpl.stash[key] : SF.defaultFor(fieldSchema(path), TEMPLATE_SCHEMA));
+      else { tpl.stash[key] = SF.getAt(tpl.draft, path); SF.setAt(tpl.draft, path, undefined); }
+    } else if (kind === "json") { paintTemplate(); return; }
+    else return;
+    clearErrorsUnder(key);
+    paintTemplate();
+  }
+  function switchMode(mode) {
+    if (mode === tpl.mode) return;
+    if (mode === "json") {
+      tpl.jsonText = prettyDraft();
+      tpl.jsonError = "";
+      tpl.mode = "json";
+      return paintTemplate();
+    }
+    var parsed;
+    try { parsed = JSON.parse(tpl.jsonText || "{}"); } catch (e) {
+      tpl.jsonError = "Fix the JSON before switching to Form: " + e.message;
+      return paintTemplate();
+    }
+    if (!SF.isObj(parsed)) { tpl.jsonError = "The template must be a JSON object."; return paintTemplate(); }
+    tpl.draft = parsed;
+    tpl.jsonError = "";
+    tpl.mode = "form";
+    paintTemplate();
+  }
+  /** The body to save: the pruned form draft, or the parsed Raw JSON. */
+  function templateBody() {
+    if (tpl.mode === "form") return prunedDraft();
+    var parsed = JSON.parse(tpl.jsonText);
+    tpl.draft = SF.isObj(parsed) ? parsed : tpl.draft;
+    return parsed;
+  }
+  async function saveTemplate() {
+    var body;
+    try { body = templateBody(); } catch (e) { tpl.jsonError = ""; return setTemplateMsg("bad", "Not valid JSON: " + e.message); }
+    try {
+      var saved = await api("PUT", "/api/admin/template", body);
+      tpl.saved = saved.template;
+      setDraft(JSON.parse(JSON.stringify(saved.template)));
+      state.templateMsg = { tone: "ok", text: "Saved " + saved.template.name + " v" + saved.template.version + "." };
+      toast("Template saved");
+      return render();
+    } catch (e) {
+      if (!e.issues) return setTemplateMsg("bad", e.message);
+      tpl.errors = SF.issueMap(e.issues);
+      e.issues.forEach(function (i) { expandTo(i.path || []); });
+      var n = e.issues.length;
+      setTemplateMsg("bad", e.message + " — " + n + " field" + (n === 1 ? "" : "s") + " need" + (n === 1 ? "s" : "") + " fixing" +
+        (tpl.mode === "json" ? " (switch to Form to see them highlighted)" : "") + ":\\n" + issuesText(e.issues));
+      paintTemplate();
+      if (tpl.mode === "form") {
+        var first = (e.issues[0] && e.issues[0].path) || [];
+        for (var len = first.length; len >= 0; len--) {
+          var key = SF.pathKey(first.slice(0, len));
+          if (document.querySelector('[data-sf-field="' + key + '"]')) { focusIn('[data-sf-field="' + key + '"]'); break; }
+          if (document.querySelector('[data-sf-item="' + key + '"]')) { focusIn('[data-sf-item="' + key + '"]'); break; }
+        }
+      }
+    }
+  }
+  function importTemplateText(text, name) {
+    var parsed;
+    try { parsed = JSON.parse(text); } catch (e) { return setTemplateMsg("bad", "Could not import " + (name || "JSON") + ": " + e.message); }
+    if (!SF.isObj(parsed)) return setTemplateMsg("bad", "Could not import " + (name || "JSON") + ": expected a JSON object.");
+    var inner = SF.isObj(parsed.template) ? parsed.template : parsed;
+    setDraft(inner);
+    paintTemplate();
+    setTemplateMsg("", "Imported " + (name || "JSON") + " — review it, then Validate & Save.");
+  }
+
   async function viewTemplate() {
     var data = await api("GET", "/api/template");
     var t = data.template;
+    tpl.saved = t;
+    if (tpl.draft == null) setDraft(t ? JSON.parse(JSON.stringify(t)) : blankTemplate());
     var meta = t
       ? '<div class="tpl-meta"><strong>' + esc(t.name) + '</strong><span class="badge accent">v' + esc(t.version) + "</span>" +
         (t.updatedAt ? '<span class="muted">updated ' + ago(t.updatedAt) + "</span>" : "") + "</div>" +
         (t.description ? '<p class="dim" style="margin:0 0 12px">' + esc(t.description) + "</p>" : "") +
         '<div class="grid kpis">' + templateCounts(t).map(function (c) { return kpi(c[0], num(c[1]), ""); }).join("") + "</div>"
-      : '<div class="empty">No Master Template yet. ' + (state.session.isAdmin ? "Load the starter example below, adapt it, then Validate &amp; Save." : "Ask a Hub admin to publish one.") + "</div>";
+      : '<div class="empty">No Master Template yet. ' + (state.session.isAdmin ? "Fill in the form below (or load the starter example), then Validate &amp; Save." : "Ask a Hub admin to publish one.") + "</div>";
     var html = card("Master Template", null, '<div class="body">' + meta +
-      '<p class="muted" style="margin:12px 0 0">Every connected pod can preview and apply this template from Settings → Helm Hub. Applying only adds what is missing and never overwrites a teammate&#39;s own changes.</p></div>');
+      '<p class="muted" style="margin:12px 0 0">Every connected pod can preview and apply this template from Settings → Helm Hub. Applying only adds what is missing and never overwrites a teammate&#39;s own changes. Admins can also snapshot a configured pod there (Populate from this pod).</p></div>');
     if (!state.session.isAdmin) {
       return html + (t ? '<div style="height:14px"></div>' + card("Template JSON", null, '<div class="body"><pre>' + esc(JSON.stringify(t, null, 2)) + "</pre></div>") : "");
     }
-    var text = state.templateDraft != null ? state.templateDraft : t ? JSON.stringify(t, null, 2) : "";
-    html += '<div style="height:14px"></div>' + card("Edit template", null, '<div class="body">' +
-      '<textarea id="template-json" class="json-editor" spellcheck="false" autocomplete="off" placeholder="{ &quot;name&quot;: &quot;Workspace Template&quot;, &quot;webApps&quot;: [] }">' + esc(text) + "</textarea>" +
-      '<div class="form-row" style="margin-top:10px"><button class="btn" data-act="template-starter">Load Starter Example</button>' +
-      '<button class="btn" data-act="template-format">Format JSON</button>' +
-      (t ? '<button class="btn ghost" data-act="template-revert">Revert to saved</button>' : "") +
+    html += '<div style="height:14px"></div>' + card("Edit template", null, '<div class="body"><div id="tpl-toolbar">' + toolbarHtml() + "</div>" +
+      '<div id="tpl-editor">' + editorHtml() + "</div>" +
+      '<div class="form-row" style="margin-top:14px"><span class="muted" style="font-size:12px">Fields come straight from the template schema; blank optional fields are left out.</span>' +
       '<span class="spacer"></span><button class="btn primary" data-act="template-save">Validate &amp; Save</button></div>' + templateMsg() + "</div>");
     return html;
   }
@@ -587,42 +792,140 @@ const SCRIPT = `
   });
 
   document.addEventListener("input", function (ev) {
-    if (ev.target && ev.target.id === "template-json") state.templateDraft = ev.target.value;
+    var t = ev.target;
+    if (!t) return;
+    if (t.id === "template-json") { tpl.jsonText = t.value; return; }
+    if (t.dataset && t.dataset.sfPath && t.dataset.sfKind) onFieldInput(t);
+  });
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t) return;
+    if (t.id === "template-import-file") {
+      var file = t.files && t.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () { importTemplateText(String(reader.result || ""), file.name); };
+      reader.onerror = function () { setTemplateMsg("bad", "Could not read " + file.name); };
+      reader.readAsText(file);
+      t.value = "";
+      return;
+    }
+    if (t.dataset && t.dataset.sfPath && t.dataset.sfKind) onFieldChange(t);
+  });
+  document.addEventListener("keydown", function (ev) {
+    var t = ev.target;
+    if (!t || !t.dataset || !t.dataset.sfTags) return;
+    if (ev.key === "Enter" || ev.key === ",") {
+      ev.preventDefault();
+      if (t.value.trim()) addTags(t.dataset.sfTags, t.value);
+    } else if (ev.key === "Backspace" && !t.value) {
+      var path = SF.parsePath(t.dataset.sfTags);
+      var list = SF.getAt(tpl.draft, path);
+      if (Array.isArray(list) && list.length) { list.pop(); paintTemplate(); }
+    }
+  });
+  document.addEventListener("paste", function (ev) {
+    var t = ev.target;
+    if (!t || !t.dataset || !t.dataset.sfTags) return;
+    var text = (ev.clipboardData || window.clipboardData).getData("text");
+    if (!/[\\n\\r,]/.test(text)) return;
+    ev.preventDefault();
+    var n = addTags(t.dataset.sfTags, t.value + "," + text);
+    toast("Added " + n + " item" + (n === 1 ? "" : "s"));
+  });
+  // Schema-form structural actions (sections, array items, tags, unset).
+  document.addEventListener("click", function (ev) {
+    var el = ev.target.closest("[data-sf-act]");
+    if (!el || !tpl.draft) return;
+    var act = el.dataset.sfAct;
+    var key = el.dataset.sfPath || "";
+    var path = SF.parsePath(key);
+    if (act === "jump") {
+      ev.preventDefault();
+      if (el.dataset.sfKey !== "general") tpl.sections[el.dataset.sfKey] = true;
+      paintTemplate();
+      var sec = document.getElementById("sf-sec-" + el.dataset.sfKey);
+      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    if (act === "section") { tpl.sections[el.dataset.sfKey] = tpl.sections[el.dataset.sfKey] === false; return paintTemplate(); }
+    if (act === "item-toggle") { var it = SF.getAt(tpl.draft, path); setItemOpen(it, !isItemOpen(it)); return paintTemplate(); }
+    if (act === "item-add") {
+      var list = SF.getAt(tpl.draft, path);
+      if (!Array.isArray(list)) { list = []; SF.setAt(tpl.draft, path, list); }
+      var item = SF.defaultFor(fieldSchema(path.concat(0)), TEMPLATE_SCHEMA);
+      list.push(item);
+      setItemOpen(item, true);
+      tpl.sections[path[0]] = true;
+      paintTemplate();
+      return focusIn('[data-sf-item="' + SF.pathKey(path.concat(list.length - 1)) + '"] .sf-item-body');
+    }
+    if (act === "item-up" || act === "item-down") { moveItem(path, act === "item-up" ? -1 : 1); return paintTemplate(); }
+    if (act === "item-dup") {
+      var plist = SF.getAt(tpl.draft, path.slice(0, -1));
+      var copyItem = JSON.parse(JSON.stringify(plist[path[path.length - 1]]));
+      plist.splice(path[path.length - 1] + 1, 0, copyItem);
+      setItemOpen(copyItem, true);
+      clearErrorsUnder(SF.pathKey(path.slice(0, -1)));
+      return paintTemplate();
+    }
+    if (act === "item-remove") {
+      var rlist = SF.getAt(tpl.draft, path.slice(0, -1));
+      rlist.splice(path[path.length - 1], 1);
+      clearErrorsUnder(SF.pathKey(path.slice(0, -1)));
+      return paintTemplate();
+    }
+    if (act === "tag-add") { var input = document.querySelector('[data-sf-tags="' + key + '"]'); if (input && input.value.trim()) addTags(key, input.value); return; }
+    if (act === "tag-remove") {
+      var tags = SF.getAt(tpl.draft, path);
+      if (Array.isArray(tags)) tags.splice(Number(el.dataset.sfIndex), 1);
+      clearErrorsUnder(key);
+      return paintTemplate();
+    }
+    if (act === "tag-clear") { if (confirm("Remove all items?")) { SF.setAt(tpl.draft, path, []); clearErrorsUnder(key); paintTemplate(); } return; }
+    if (act === "unset") { SF.setAt(tpl.draft, path, undefined); clearErrorsUnder(key); return paintTemplate(); }
   });
 
   document.addEventListener("click", async function (ev) {
     var el = ev.target.closest("[data-tab],[data-act],[data-copy]");
     if (!el) return;
     if (el.dataset.copy !== undefined) return copy(el.dataset.copy);
-    if (el.dataset.tab) { state.tab = el.dataset.tab; return render(); }
+    if (el.dataset.tab) {
+      state.tab = el.dataset.tab;
+      try { history.replaceState(null, "", "#" + state.tab); } catch (e) {}
+      return render();
+    }
     var act = el.dataset.act;
     try {
-      if (act === "logout") { saveKey(null); state.key = null; state.session = null; state.reveal = null; state.cliproxy = null; state.lastOverview = null; return renderLogin(); }
+      if (act === "logout") {
+        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.cliproxy = null; state.lastOverview = null;
+        tpl.draft = null; tpl.saved = null; tpl.errors = {};
+        return renderLogin();
+      }
       if (act === "refresh") { state.cliproxy = null; return render(); }
       if (act === "cliproxy-refresh") return refreshCliProxy();
       if (act === "dismiss-reveal") { state.reveal = null; return render(); }
       if (act === "issue-filter") { state.issueFilter = el.dataset.status; return render(); }
-      if (act === "template-starter" || act === "template-format" || act === "template-revert" || act === "template-save") {
-        var editor = document.getElementById("template-json");
-        if (act === "template-starter") {
-          if (editor.value.trim() && !confirm("Replace the editor contents with the starter example?")) return;
-          editor.value = state.templateDraft = JSON.stringify(starterTemplate(), null, 2);
-          return setTemplateMsg("", "Starter example loaded — adapt it, then Validate & Save.");
-        }
-        if (act === "template-revert") { state.templateDraft = null; state.templateMsg = null; return render(); }
-        var parsed;
-        try { parsed = JSON.parse(editor.value); } catch (e) { return setTemplateMsg("bad", "Not valid JSON: " + e.message); }
-        if (act === "template-format") { editor.value = state.templateDraft = JSON.stringify(parsed, null, 2); return setTemplateMsg("", ""); }
-        try {
-          var saved = await api("PUT", "/api/admin/template", parsed);
-          state.templateDraft = null;
-          state.templateMsg = { tone: "ok", text: "Saved " + saved.template.name + " v" + saved.template.version + "." };
-          toast("Template saved");
-          return render();
-        } catch (e) {
-          return setTemplateMsg("bad", e.message + (e.issues ? "\\n" + issuesText(e.issues) : ""));
-        }
+      if (act === "template-mode") return switchMode(el.dataset.mode);
+      if (act === "template-import") { var picker = document.getElementById("template-import-file"); if (picker) picker.click(); return; }
+      if (act === "template-starter") {
+        if ((tpl.saved || tpl.mode === "json" && tpl.jsonText.trim()) && !confirm("Replace the current draft with the starter example?")) return;
+        setDraft(starterTemplate());
+        paintTemplate();
+        return setTemplateMsg("", "Starter example loaded — adapt it, then Validate & Save.");
       }
+      if (act === "template-revert") {
+        setDraft(tpl.saved ? JSON.parse(JSON.stringify(tpl.saved)) : blankTemplate());
+        state.templateMsg = null;
+        paintTemplate();
+        return setTemplateMsg("", "Reverted to the saved template.");
+      }
+      if (act === "template-format") {
+        try { tpl.jsonText = JSON.stringify(JSON.parse(tpl.jsonText), null, 2); tpl.jsonError = ""; } catch (e) { return setTemplateMsg("bad", "Not valid JSON: " + e.message); }
+        paintTemplate();
+        return setTemplateMsg("", "");
+      }
+      if (act === "template-save") return saveTemplate();
       if (act === "issue-status") { await api("PATCH", "/api/issues/" + encodeURIComponent(el.dataset.issue), { status: el.dataset.status }); toast("Issue " + el.dataset.status); return render(); }
       if (act === "revoke") {
         if (!confirm("Revoke this API key? Pods using it will lose access.")) return;
@@ -645,6 +948,14 @@ const SCRIPT = `
     } catch (e) { toast(e.message); }
   });
 
+  // Deep links: /dashboard#template opens the Master Template tab (e.g. from Helm Desktop).
+  function tabFromHash() { var h = (location.hash || "").replace(/^#/, ""); return VIEWS[h] ? h : null; }
+  state.tab = tabFromHash() || state.tab;
+  window.addEventListener("hashchange", function () {
+    var t = tabFromHash();
+    if (t && t !== state.tab) { state.tab = t; if (state.session) render(); }
+  });
+
   var saved = loadKey();
   if (saved) connect(saved); else renderLogin();
 })();
@@ -662,13 +973,15 @@ export function renderDashboardHtml(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Helm Hub</title>
-<style>${STYLE}</style>
+<style>${STYLE}${TEMPLATE_FORM_STYLE}</style>
 </head>
 <body>
 <div id="app"></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script id="helm-starter-template" type="application/json">${inlineJson(STARTER_MASTER_TEMPLATE)}</script>
-<script>${SCRIPT}</script>
+<script id="helm-template-schema" type="application/json">${inlineJson(getHubMasterTemplateJsonSchema())}</script>
+<script>${TEMPLATE_FORM_SCRIPT}
+${SCRIPT}</script>
 </body>
 </html>`;
 }

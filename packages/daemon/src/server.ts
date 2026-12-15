@@ -2,7 +2,7 @@ import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerMacroAndHubTools } from "./agents/macro-tools";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
-import { applyHubMasterTemplate, evaluateTemplateChecklist, fetchHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
+import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
 import { MacroCronRunner } from "./macros/cron";
 import { MacroRunner } from "./macros/runner";
 import { MacroStore } from "./macros/store";
@@ -32,6 +32,8 @@ import {
   type HubMasterTemplate,
   type HubTemplateApplyResult,
   type HubTemplateChecklistItem,
+  type HubTemplateExportInput,
+  type HubTemplateExportResult,
   type ModelConfig,
   type RpcHandlers,
 } from "@helm/protocol";
@@ -892,6 +894,16 @@ export class HelmDaemon {
     const template = await fetchHubTemplate(this.hubClient);
     if (!template) throw new HelmError("not_found", "Helm Hub has no Master Template yet");
     return applyHubMasterTemplate(template, this.hubTemplateDeps(), opts);
+  }
+
+  /** `hub.template.export`: snapshot this pod into a Master Template (credential values never leave the pod). */
+  hubTemplateExport(opts: HubTemplateExportInput = {}): HubTemplateExportResult {
+    return exportHubMasterTemplate({ core: this.core, webApps: this.webApps, mcp: this.mcpClients, dictation: this.dictation, hub: this.hubClient }, opts);
+  }
+
+  /** `hub.template.publish`: `PUT /api/admin/template` on Helm Hub (Hub admins only). */
+  hubTemplatePublish(template: HubMasterTemplate): Promise<HubMasterTemplate> {
+    return publishHubTemplate(this.hubClient, template);
   }
 
   /** `system.diagnostics_bundle`: runtime facts + the newest redacted diagnostic log lines. */

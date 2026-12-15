@@ -121,6 +121,11 @@ export function hubMacrosApi(callSystem: CallSystemFn) {
     /** Apply (or preview with `dryRun`) the Hub Master Template; only adds what is missing. */
     hubTemplateApply: (dryRun?: boolean, signal?: AbortSignal) =>
       callSystem("hub.template.apply", dryRun === undefined ? {} : { dryRun }, signal),
+    /** Snapshot this pod into a Master Template (credential values become per-teammate `requiredSecrets`). */
+    hubTemplateExport: (input: Params<"hub.template.export"> = {}, signal?: AbortSignal) => callSystem("hub.template.export", input, signal),
+    /** Publish a Master Template to Helm Hub (Hub admins only). */
+    hubTemplatePublish: (template: Params<"hub.template.publish">["template"], signal?: AbortSignal) =>
+      callSystem("hub.template.publish", { template }, signal),
     /** Store a secret value write-only in the pod's secret store; returns its `secret:` reference. */
     secretsSet: (name: string, value: string, signal?: AbortSignal) => callSystem("secrets.set", { name, value }, signal),
     ...mcpOAuthApi(callSystem),
@@ -227,7 +232,7 @@ export class HelmClient implements HelmTransport {
       : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
       : method === "acp.models" ? 30_000
       : method === "macros.run" || method === "macros.renderUi" || method === "macros.runUiAction" || method === "macros.publish" ? 90_000
-      : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" ? 30_000
+      : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" || method === "hub.template.publish" ? 30_000
       : method === "mcp.oauth.start" || method === "mcp.oauth.refresh" || method === "mcp.oauth.disconnect" ? 30_000
       // Studio: the App Builder model request is bounded at 120s in helmd; discovery and Live reach MCP servers.
       : method === "studio.suggest" ? 130_000

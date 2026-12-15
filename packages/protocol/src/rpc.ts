@@ -17,6 +17,8 @@ import {
   HubStatusSchema,
   HubTemplateApplyResultSchema,
   HubTemplateChecklistItemSchema,
+  HubTemplateExportInputSchema,
+  HubTemplateExportResultSchema,
   IssueKindSchema,
   IssueReportInputSchema,
   IssueReportSchema,
@@ -706,6 +708,16 @@ export const DaemonSystemMethods = {
     z.object({ dryRun: z.boolean().optional() }).default({}),
     z.object({ result: HubTemplateApplyResultSchema }),
     "Apply (or preview with dryRun) the Hub Master Template: adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
+  ),
+  "hub.template.export": method(
+    HubTemplateExportInputSchema.default({}),
+    HubTemplateExportResultSchema,
+    "Snapshot this pod (web apps, custom agents, routing rules, MCP servers, memory, dictation, Hub proxy flags) into a schema-valid Master Template. Raw credentials are never exported: they become per-teammate requiredSecrets prompts.",
+  ),
+  "hub.template.publish": method(
+    z.object({ template: HubMasterTemplateSchema }),
+    z.object({ template: HubMasterTemplateSchema }),
+    "Publish a Master Template to Helm Hub (`PUT /api/admin/template`; Hub admins only) and return the stored template.",
   ),
   "issues.list": method(
     z.object({

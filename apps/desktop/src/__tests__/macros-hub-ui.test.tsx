@@ -25,7 +25,10 @@ import {
   runIssueContext, sortRows, telemetrySummary,
 } from "../lib/macros";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { hubPatch, HubSettings, HubTemplatePanel, templateApplySummary, templateCounts, type HubTemplateState } from "../views/HubSettings";
+import {
+  ALL_SNAPSHOT_SECTIONS, bumpTemplateVersion, hubPatch, HubSettings, HubTemplatePanel, HubTemplateSnapshotPanel, mergeSnapshotIntoTemplate, snapshotInclude, templateApplySummary,
+  templateCounts, type HubTemplateState,
+} from "../views/HubSettings";
 import { MacrosView, runMacroNow } from "../views/MacrosView";
 import { SETTINGS_TABS } from "../views/SettingsView";
 import { resolveSidebarItems } from "../lib/sidebar-order";
@@ -443,6 +446,97 @@ describe("Org Master Template & Onboarding Checklist", () => {
     expect(connected).toContain("Acme Onboarding");
     const disconnected = renderToStaticMarkup(<HubSettings initial={{ status: { ...hubStatus, connected: false }, issues: [] }} />);
     expect(disconnected).not.toContain("Org Master Template");
+  });
+});
+
+const snapshotTemplate = HubMasterTemplateSchema.parse({
+  version: "1.0.0", name: "Workspace Template", proxyLlm: true,
+  webApps: [{ id: "wiki", name: "Wiki", url: "https://wiki.example.com" }],
+  agents: [{ slug: "ops", name: "Ops", systemPrompt: "Run ops." }],
+  mcpServers: [{ id: "gh", name: "GitHub", transport: "http", url: "https://api.example.com/mcp", requiredSecrets: [{ key: "gh_authorization", label: "Authorization header for gh", target: "header", name: "Authorization", prefix: "Bearer " }] }],
+  memory: { facts: [{ id: "f", content: "Deploys on Tuesdays" }], workingBlocks: [] },
+  dictation: { proxyViaHub: true, dictionaryWords: ["Terraform", "Helm"], snippets: [{ trigger: "sig", expansion: "Thanks!" }] },
+  onboardingSteps: [{ id: "secret-gh-authorization", title: "Add your Authorization header for gh", kind: "secret", refId: "gh_authorization" }],
+});
+const snapshot = {
+  template: snapshotTemplate,
+  counts: { webApps: 1, agents: 1, routingRules: 0, mcpServers: 1, requiredSecrets: 1, memoryFacts: 1, workingBlocks: 0, dictionaryWords: 2, snippets: 1, onboardingSteps: 1 },
+  redactedSecrets: 2,
+};
+
+describe("Populate Master Template from this pod", () => {
+  test("API helpers call hub.template.export / hub.template.publish", async () => {
+    const { calls, callSystem } = fakeCallSystem((method) => method === "hub.template.export" ? snapshot : { template: snapshotTemplate });
+    const api = hubMacrosApi(callSystem);
+    expect(await api.hubTemplateExport()).toEqual(snapshot);
+    await api.hubTemplateExport({ include: { memory: false }, name: "Acme", version: "2.0.0" });
+    expect(await api.hubTemplatePublish(snapshotTemplate)).toEqual({ template: snapshotTemplate });
+    expect(calls).toEqual([
+      { method: "hub.template.export", input: {} },
+      { method: "hub.template.export", input: { include: { memory: false }, name: "Acme", version: "2.0.0" } },
+      { method: "hub.template.publish", input: { template: snapshotTemplate } },
+    ]);
+  });
+
+  test("selection → include flags, version bump, and merge into the Hub's existing template", () => {
+    expect(snapshotInclude({ ...ALL_SNAPSHOT_SECTIONS, memory: false, proxy: false })).toEqual({
+      webApps: true, agents: true, routingRules: true, mcpServers: true, memory: false, dictation: true, proxyLlm: false, proxyDictation: false, onboardingSteps: true,
+    });
+    expect(bumpTemplateVersion("2.1.9")).toBe("2.1.10");
+    expect(bumpTemplateVersion("v2")).toBe("v2");
+    expect(bumpTemplateVersion(undefined)).toBe("1.0.0");
+
+    expect(mergeSnapshotIntoTemplate(null, snapshotTemplate, ALL_SNAPSHOT_SECTIONS)).toBe(snapshotTemplate);
+    const existing = HubMasterTemplateSchema.parse({ ...masterTemplate, onboardingSteps: [...masterTemplate.onboardingSteps, { id: "secret-gh-authorization", title: "old", kind: "secret" }] });
+    const merged = mergeSnapshotIntoTemplate(existing, { ...snapshotTemplate, version: "2.1.1" }, { ...ALL_SNAPSHOT_SECTIONS, memory: false, dictation: false });
+    expect(merged).not.toHaveProperty("updatedAt");
+    expect(merged.version).toBe("2.1.1");
+    expect(merged.webApps).toEqual(snapshotTemplate.webApps);
+    expect(merged.memory).toEqual(masterTemplate.memory); // unselected → kept
+    expect(merged.recommendedHarnesses).toEqual(masterTemplate.recommendedHarnesses);
+    expect(merged.dictation).toEqual({ ...masterTemplate.dictation, proxyViaHub: true }); // only the proxy flag changes
+    expect(merged.proxyLlm).toBe(true);
+    // Hand-written steps survive; regenerated ones replace their old copies.
+    expect(merged.onboardingSteps.map((step) => step.id)).toEqual([...masterTemplate.onboardingSteps.map((step) => step.id), "secret-gh-authorization"]);
+    expect(merged.onboardingSteps.at(-1)?.title).toBe("Add your Authorization header for gh");
+    expect(HubMasterTemplateSchema.safeParse(merged).success).toBe(true);
+  });
+
+  test("renders section checkboxes with live counts, the stripped-credentials note, and admin actions", () => {
+    const api = hubMacrosApi(fakeCallSystem(() => snapshot).callSystem);
+    const html = renderToStaticMarkup(<HubTemplateSnapshotPanel api={api} hubUrl="https://hub.team.dev" isAdmin connected initial={{ open: true, full: snapshot, existing: masterTemplate }} />);
+    expect(html).toContain("Populate Template from this Pod");
+    for (const label of ["Web apps", "Agents", "Routing rules", "MCP servers", "Memory", "Dictation &amp; dictionary", "Proxy LLM &amp; Dictation via Hub"]) expect(html).toContain(label);
+    expect(html.match(/<input type="checkbox"[^>]*name="snapshot-[^"]+"/g)).toHaveLength(7);
+    expect(html).toContain("LLM + Dictation");
+    expect(html).toContain("2 credentials stripped → per-user prompts");
+    expect(html).toContain("1 per-teammate secret prompt");
+    expect(html).toContain("Copy Template JSON");
+    expect(html).toContain("Publish to Hub");
+    expect(html).toContain("Edit in Hub Form");
+    // Prefilled from the Hub's template with the next version.
+    expect(html).toContain('value="Acme Onboarding"');
+    expect(html).toContain('value="2.1.1"');
+
+    const member = renderToStaticMarkup(<HubTemplateSnapshotPanel api={api} hubUrl="https://hub.team.dev" isAdmin={false} connected initial={{ open: true, full: snapshot }} />);
+    expect(member).toContain("Copy Template JSON");
+    expect(member).not.toContain("Publish to Hub");
+    expect(member).toContain("Only Hub admins can publish");
+
+    const confirm = renderToStaticMarkup(<HubTemplateSnapshotPanel api={api} hubUrl="https://hub.team.dev" isAdmin connected initial={{ open: true, full: snapshot, existing: masterTemplate, confirming: true }} />);
+    expect(confirm).toContain("Replace on Hub");
+    expect(confirm).toContain("Acme Onboarding v2.1.0");
+
+    const closed = renderToStaticMarkup(<HubTemplateSnapshotPanel api={api} hubUrl="" isAdmin connected />);
+    expect(closed).toContain("Snapshot this pod");
+    expect(closed).not.toContain("Copy Template JSON");
+  });
+
+  test("HubSettings offers the snapshot panel once Hub is configured", () => {
+    const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [], template: templateState }} />);
+    expect(html).toContain("Populate Template from this Pod");
+    const unconfigured = renderToStaticMarkup(<HubSettings initial={{ status: { ...hubStatus, configured: false, connected: false }, issues: [] }} />);
+    expect(unconfigured).not.toContain("Populate Template from this Pod");
   });
 });
 

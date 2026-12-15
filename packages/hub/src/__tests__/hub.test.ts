@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import {
+  getHubMasterTemplateJsonSchema,
   HubEventClaimResponseSchema,
   HubIdentitySchema,
   HubMasterTemplateSchema,
@@ -13,6 +15,7 @@ import {
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { sha256Hex } from "../auth";
 import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
+import { loadTemplateSchemaForm } from "../template-schema-form";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -1032,6 +1035,142 @@ describe("master template", () => {
     expect(res.text).toContain("Validate &amp; Save");
     const json = /<script id="helm-starter-template" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
     expect(HubMasterTemplateSchema.safeParse(JSON.parse(json)).success).toBe(true);
+  });
+});
+
+describe("master template schema-driven form", () => {
+  const form = loadTemplateSchemaForm();
+
+  test("GET /api/template/schema requires auth and returns the annotated JSON Schema", async () => {
+    const { hub } = makeHub();
+    const member = await createUser(hub, "member@example.com");
+    expect((await call(hub, "GET", "/api/template/schema")).status).toBe(401);
+    const res = await call(hub, "GET", "/api/template/schema", { key: member.key });
+    expect(res.status).toBe(200);
+    expect(res.json.schema).toEqual(getHubMasterTemplateJsonSchema());
+    expect(res.json.schema.properties.agents).toMatchObject({ type: "array", title: "Agents", "x-ui": { itemLabel: "Agent" } });
+  });
+
+  test("dashboard embeds the schema, the form engine, Form / Raw JSON modes and #template deep links", async () => {
+    const { hub } = makeHub();
+    const res = await call(hub, "GET", "/dashboard");
+    const json = /<script id="helm-template-schema" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
+    expect(JSON.parse(json)).toEqual(getHubMasterTemplateJsonSchema());
+    for (const text of ["HelmSchemaForm", "renderForm", "Raw JSON", "Import JSON", "Revert to saved", "Format JSON", "Load Starter Example", "hashchange", "template-import-file"]) {
+      expect(res.text).toContain(text);
+    }
+  });
+
+  test("renders every section of the real template from the schema (no field list)", () => {
+    const schema = getHubMasterTemplateJsonSchema();
+    const lay = form.layout(schema);
+    expect(lay.general).toEqual(["version", "name", "description", "proxyLlm"]); // updatedAt is readOnly
+    const props = Object.keys((schema as { properties: object }).properties);
+    expect([...lay.general, ...lay.sections, "updatedAt"].sort()).toEqual([...props].sort());
+
+    const draft = JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE));
+    const html = form.renderForm(schema, draft, { isItemOpen: () => true });
+    for (const key of ["webApps.0.url", "agents.1.systemPrompt", "mcpServers.0.requiredSecrets.0.key", "memory.facts.0.content", "dictation.defaultProvider", "onboardingSteps.3.kind"]) {
+      expect(html).toContain(`data-sf-path="${key}"`);
+    }
+    expect(html).toContain('data-sf-tags="dictation.dictionaryWords"');
+    expect(html).toContain("+ Add MCP Server");
+    expect(html).toContain('<datalist id="sf-dl-agents_0_provider">');
+    expect(html).toContain("Enable OAuth 2.1");
+    expect(html).not.toContain('data-sf-path="updatedAt"');
+    // visibleWhen: an http server shows url / oauth, not command / args.
+    expect(html).toContain('data-sf-path="mcpServers.0.url"');
+    expect(html).not.toContain('data-sf-path="mcpServers.0.command"');
+    draft.mcpServers[0].transport = "stdio";
+    const stdio = form.renderForm(schema, draft, { isItemOpen: () => true });
+    expect(stdio).toContain('data-sf-path="mcpServers.0.command"');
+    expect(stdio).not.toContain('data-sf-path="mcpServers.0.url"');
+
+    // Validation issues land on the offending field and flag its item + section.
+    const errors = form.issueMap([{ path: ["agents", 0, "slug"], message: "slug must be lowercase" }]);
+    const withErr = form.renderForm(schema, JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)), { errors, isItemOpen: () => true });
+    expect(withErr).toMatch(/sf-has-err" data-sf-field="agents\.0\.slug"/);
+    expect(withErr).toContain("slug must be lowercase");
+    expect(withErr).toMatch(/class="sf-item open sf-has-err" data-sf-item="agents\.0"/);
+  });
+
+  test("defaults and pruning produce schema-valid templates and keep unknown fields", () => {
+    const schema = getHubMasterTemplateJsonSchema();
+    const blank = form.defaultFor(schema, schema);
+    expect(HubMasterTemplateSchema.safeParse(blank).success).toBe(true);
+    expect(form.defaultFor(form.schemaAt(schema, ["mcpServers", 0]), schema)).toEqual({ id: "", name: "", transport: "http" });
+
+    const draft = {
+      ...JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)),
+      futureFlag: { keep: true },
+      agents: [{ slug: "ops", name: "Ops", systemPrompt: "Run ops.", description: "", provider: "", model: "", allowedMcpServers: [] }],
+      mcpServers: [{ id: "db", name: "DB", transport: "stdio", command: "db-mcp", url: "https://stale.example.com", args: ["--ro", " "] }],
+      routingRules: [{ id: "r", name: "R", source: "slack", pattern: "**", targetAgentSlug: "ops", priority: "" }],
+    };
+    const pruned = form.prune(draft, schema, schema);
+    expect(pruned.agents[0]).toEqual({ slug: "ops", name: "Ops", systemPrompt: "Run ops." });
+    expect(pruned.mcpServers[0]).toEqual({ id: "db", name: "DB", transport: "stdio", command: "db-mcp", args: ["--ro"] });
+    expect(pruned.routingRules[0]).not.toHaveProperty("priority");
+    expect(pruned.futureFlag).toEqual({ keep: true });
+    expect(HubMasterTemplateSchema.safeParse(pruned).success).toBe(true);
+  });
+
+  test("anti-drift: brand-new fields and sections are handled with zero form changes", () => {
+    const Future = HubMasterTemplateSchema.extend({
+      ownerTeam: z.string().min(1).optional().meta({ title: "Owner team", description: "Who maintains this template" }),
+      strictMode: z.boolean().optional().meta({ title: "Strict mode" }),
+      maxSeats: z.number().int().min(1).max(500).optional(),
+      billing: z.object({
+        plan: z.enum(["free", "pro", "enterprise"]),
+        notes: z.string().max(4000).optional(),
+        contacts: z.array(z.string()).default([]),
+      }).optional(),
+      playbooks: z.array(z.object({
+        id: z.string().min(1),
+        title: z.string().min(1),
+        steps: z.array(z.object({ text: z.string().min(1), done: z.boolean().optional() })).default([]),
+        link: z.url().optional(),
+      })).default([]).meta({ title: "Playbooks", "x-ui": { itemLabel: "Playbook", summaryFields: ["title"] } }),
+    });
+    const schema = z.toJSONSchema(Future, { target: "draft-2020-12", unrepresentable: "any" });
+    const lay = form.layout(schema);
+    expect(lay.general).toEqual(expect.arrayContaining(["ownerTeam", "strictMode", "maxSeats"]));
+    expect(lay.sections).toEqual(expect.arrayContaining(["billing", "playbooks"]));
+    expect(form.kindOf(form.schemaAt(schema, ["billing", "plan"]), schema)).toBe("select");
+    expect(form.kindOf(form.schemaAt(schema, ["billing", "notes"]), schema)).toBe("textarea");
+    expect(form.kindOf(form.schemaAt(schema, ["billing", "contacts"]), schema)).toBe("tags");
+    expect(form.kindOf(form.schemaAt(schema, ["playbooks", 0, "link"]), schema)).toBe("url");
+    expect(form.kindOf(form.schemaAt(schema, ["maxSeats"]), schema)).toBe("integer");
+
+    const draft = form.defaultFor(schema, schema) as Record<string, any>;
+    draft.ownerTeam = "Platform";
+    draft.strictMode = true;
+    draft.billing = { plan: "pro", notes: "", contacts: ["ops@example.com"] };
+    draft.playbooks.push({ ...(form.defaultFor(form.schemaAt(schema, ["playbooks", 0]), schema) as object), id: "p1", title: "Incident", steps: [{ text: "Page on-call" }] });
+    const html = form.renderForm(schema, draft, { isItemOpen: () => true });
+    for (const key of ["ownerTeam", "strictMode", "maxSeats", "billing.plan", "billing.notes", "playbooks.0.title", "playbooks.0.steps.0.text", "playbooks.0.link"]) {
+      expect(html).toContain(`data-sf-path="${key}"`);
+    }
+    expect(html).toContain('data-sf-tags="billing.contacts"');
+    expect(html).toContain("+ Add Playbook");
+    expect(html).toContain('href="#sf-sec-playbooks"');
+    const pruned = form.prune(draft, schema, schema);
+    expect(pruned.billing).toEqual({ plan: "pro", contacts: ["ops@example.com"] });
+    expect(Future.safeParse(pruned).success).toBe(true);
+  });
+
+  test("resolves $ref / $defs and nullable anyOf schemas", () => {
+    const schema = {
+      type: "object",
+      properties: { owner: { $ref: "#/$defs/Person" }, people: { type: "array", items: { $ref: "#/$defs/Person" } }, nick: { anyOf: [{ type: "string" }, { type: "null" }] } },
+      $defs: { Person: { type: "object", title: "Person", properties: { name: { type: "string", minLength: 1 }, site: { type: "string", format: "uri" } }, required: ["name"] } },
+    };
+    expect(form.layout(schema)).toEqual({ general: ["nick"], sections: ["owner", "people"] });
+    expect(form.kindOf(form.schemaAt(schema, ["people", 0, "site"]), schema)).toBe("url");
+    expect(form.itemLabelOf(form.schemaAt(schema, ["people"]), schema)).toBe("Person");
+    const html = form.renderForm(schema, { owner: { name: "A" }, people: [{ name: "B" }] }, { isItemOpen: () => true });
+    expect(html).toContain('data-sf-path="owner.name"');
+    expect(html).toContain('data-sf-path="people.0.site"');
   });
 });
 

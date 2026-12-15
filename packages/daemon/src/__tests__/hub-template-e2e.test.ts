@@ -253,4 +253,45 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       await hub.close();
     }
   }, 30_000);
+  test("snapshot this pod → publish to the Hub (admins only) → another pod applies it", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "helm-hub-e2e-"));
+    dirs.push(dataDir);
+    const hub = createHubServer({ dataDir, env: {}, log: () => {} });
+    hub.listen(0);
+    let author: TestDaemon | undefined;
+    let member: TestDaemon | undefined;
+    try {
+      const lead = await hubCall(hub, "POST", "/api/admin/users", hub.adminKey, { email: "lead@acme.test", role: "admin" });
+      const dev = await hubCall(hub, "POST", "/api/admin/users", hub.adminKey, { email: "dev@acme.test" });
+      author = await startDaemon({ env: { HUB_KEY: lead.json.apiKey.key } });
+      await author.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true, proxyDictation: true } });
+      await author.rpc("browser.apps.upsert", { app: { id: "chat", name: "Team Chat", url: "https://chat.example.com" } });
+      await author.rpc("dictation.set", { config: { dictionary: ["Terraform"] } });
+      author.daemon.mcpClients.register({ id: "tracker", name: "Tracker", transport: "http", url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer ${secret:tracker_token}" } });
+
+      const exported = await author.rpc("hub.template.export", { name: "Acme Snapshot", version: "3.0.0" });
+      expect(exported.template).toMatchObject({ name: "Acme Snapshot", version: "3.0.0", webApps: [{ id: "chat" }], dictation: { dictionaryWords: ["Terraform"], proxyViaHub: true } });
+      expect(exported.template.mcpServers[0].requiredSecrets[0]).toMatchObject({ key: "tracker_token", prefix: "Bearer " });
+      expect(exported.counts).toMatchObject({ webApps: 1, mcpServers: 1, requiredSecrets: 1 });
+
+      const published = await author.rpc("hub.template.publish", { template: exported.template });
+      expect(published.template).toMatchObject({ name: "Acme Snapshot", version: "3.0.0" });
+      expect(Date.parse(published.template.updatedAt)).toBeGreaterThan(0);
+      expect((await hubCall(hub, "GET", "/api/template", dev.json.apiKey.key)).json.template).toEqual(published.template);
+
+      // Members can snapshot (to copy JSON) but the hub refuses their publish.
+      member = await startDaemon({ env: { HUB_KEY: dev.json.apiKey.key } });
+      await member.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true } });
+      const denied = await member.rpcRaw("hub.template.publish", { template: exported.template });
+      expect(denied.body).toMatchObject({ ok: false });
+      expect(JSON.stringify(denied.body)).toContain("403");
+
+      const applied = await member.rpc("hub.template.apply", {});
+      expect(applied.result).toMatchObject({ appliedVersion: "3.0.0", addedWebApps: 1, addedMcpServers: 1, addedDictionaryWords: 1 });
+    } finally {
+      await author?.stop();
+      await member?.stop();
+      await hub.close();
+    }
+  }, 30_000);
 });

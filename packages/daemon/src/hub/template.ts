@@ -1,7 +1,9 @@
 import type { HelmCore } from "@helm/core";
 import {
+  DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_FLAGSHIP_MODEL,
   DEFAULT_MAIN_AGENT_ID,
+  DEFAULT_ROLE_PACKS,
   DictationPolishProvider,
   DictationProvider,
   HUB_TEMPLATE_APPLIED_KEY,
@@ -18,8 +20,14 @@ import {
   type HubTemplateAgent,
   type HubTemplateAppliedState,
   type HubTemplateApplyResult,
+  type AgentRole,
+  type HubMasterTemplateInput,
   type HubTemplateChecklistItem,
+  type HubTemplateExportInput,
+  type HubTemplateExportResult,
+  type HubTemplateMcpSecret,
   type HubTemplateMcpServer,
+  type HubTemplateOnboardingStep,
   type McpOAuthState,
   type McpServerConfig,
   type WebApp,
@@ -68,6 +76,16 @@ export async function fetchHubTemplate(hubClient: { requestJson<T>(path: string)
   const body = await hubClient.requestJson<{ template?: unknown }>("/api/template");
   if (body?.template === null || body?.template === undefined) return null;
   return HubMasterTemplateSchema.parse(body.template);
+}
+
+/** Publish a template to the hub (`PUT /api/admin/template`, admin only) and return what it stored. */
+export async function publishHubTemplate(
+  hubClient: { requestJson<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> },
+  template: HubMasterTemplate,
+): Promise<HubMasterTemplate> {
+  const { updatedAt: _stamped, ...body } = HubMasterTemplateSchema.parse(template);
+  const res = await hubClient.requestJson<{ template?: unknown }>("/api/admin/template", { method: "PUT", body });
+  return HubMasterTemplateSchema.parse(res?.template);
 }
 
 export function readAppliedState(core: Pick<HelmCore, "settings">): HubTemplateAppliedState | null {
@@ -545,4 +563,367 @@ export async function applyHubMasterTemplate(
     ...counts,
     checklist: [...evaluateTemplateChecklist(template, deps), ...failures],
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Export: snapshot this pod into a Master Template                            */
+/* -------------------------------------------------------------------------- */
+
+/** What `exportHubMasterTemplate` reads (nothing is written). */
+export interface HubTemplateExportDeps {
+  core: Pick<HelmCore, "roles" | "memory" | "listRoutingRules" | "getConfiguredDefaultRoleId">;
+  webApps: { listApps(): WebApp[] };
+  mcp: { list(): McpServerConfig[] };
+  dictation: { getConfig(): DictationConfig };
+  hub?: { getConfig(): HubConfig };
+}
+
+const EXPORT_SECTIONS = ["webApps", "agents", "routingRules", "mcpServers", "memory", "dictation", "proxyLlm", "proxyDictation", "onboardingSteps"] as const;
+const MAX_EXPORT_FACTS = 200;
+/** Fact types that describe how the team works (not the owner's personal graph). */
+const EXPORT_FACT_TYPES = new Set(["rule", "source_of_record"]);
+
+/** Header names whose values are credentials. */
+const SENSITIVE_HEADER = /^(authorization|proxy-authorization|cookie|x-api-key|api-key|apikey|x-auth-token|x-access-token|private-token)$|(token|secret|password|passwd|api[-_]?key|auth)/i;
+/** Env var names whose values are credentials. */
+const SENSITIVE_ENV = /(token|key|secret|password|passwd|auth|credential|cookie|session)/i;
+/** `${secret:name}` / `${env:NAME}` placeholders embedded in a value. */
+const EMBEDDED_REF_RE = /\$\{(secret|env):([^}]+)\}/;
+/** Well-known credential formats, wherever they appear (args, URLs). */
+const CREDENTIAL_SHAPES = [
+  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}/, /\bhk_[A-Za-z0-9_-]{6,}/, /\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{6,}/, /\bgh[pousr]_[A-Za-z0-9]{16,}/,
+  /\bgithub_pat_[A-Za-z0-9_]{16,}/, /\bglpat-[A-Za-z0-9_-]{10,}/, /\bAIza[0-9A-Za-z_-]{20,}/, /\b(?:lin|pk|rk)_(?:api|live|test)_[A-Za-z0-9]{10,}/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+];
+const SENSITIVE_ARG_FLAG = /^--?[\w-]*(token|secret|password|passwd|api[-_]?key|auth|credential)[\w-]*$/i;
+const SENSITIVE_ARG_INLINE = /^--?[\w-]*(token|secret|password|passwd|api[-_]?key|auth|credential)[\w-]*=/i;
+const SENSITIVE_QUERY = /(token|secret|password|passwd|key|auth|sig|signature|session|code)/i;
+
+const looksLikeCredential = (value: string) => CREDENTIAL_SHAPES.some((re) => re.test(value));
+
+/** Lowercase id made of `[a-z0-9-]` (`fallback` when nothing is left). */
+function slugify(value: string, fallback: string, max = 64): string {
+  const slug = value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/g, "");
+  return slug || fallback;
+}
+
+/** `base`, `base-2`, `base-3`, … — unique within `taken`. */
+function uniqueId(base: string, taken: Set<string>, max = 120): string {
+  let id = base.slice(0, max);
+  for (let n = 2; taken.has(id); n++) id = `${base.slice(0, max - String(n).length - 1)}-${n}`;
+  taken.add(id);
+  return id;
+}
+
+const truncate = (value: string, max: number) => (value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value);
+
+/** Drop credential-looking query parameters (and userinfo) from a URL; `undefined` if it is not a URL. */
+function scrubUrl(url: string): { url: string | undefined; redacted: number } {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { url: undefined, redacted: 0 };
+  }
+  let redacted = 0;
+  if (parsed.username || parsed.password) {
+    parsed.username = "";
+    parsed.password = "";
+    redacted++;
+  }
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (SENSITIVE_QUERY.test(key) || looksLikeCredential(parsed.searchParams.get(key) ?? "")) {
+      parsed.searchParams.delete(key);
+      redacted++;
+    }
+  }
+  if (parsed.hash && (SENSITIVE_QUERY.test(parsed.hash) || looksLikeCredential(parsed.hash))) {
+    parsed.hash = "";
+    redacted++;
+  }
+  if (looksLikeCredential(parsed.host) || looksLikeCredential(parsed.pathname)) return { url: undefined, redacted: redacted + 1 };
+  return { url: parsed.toString(), redacted };
+}
+
+/** The role is a stock seed (Main / a default role pack) nobody edited. */
+function isStockRole(role: AgentRole): boolean {
+  if (role.id === DEFAULT_MAIN_AGENT_ID || role.slug === "main") {
+    const stock = mainAgentTemplate(role.modelConfig);
+    return role.systemInstructions.trim() === stock.systemInstructions.trim() && role.name === stock.name;
+  }
+  const pack = DEFAULT_ROLE_PACKS.find((p) => p.slug === role.slug);
+  return !!pack && role.isDefaultPack && role.systemInstructions.trim() === pack.systemInstructions.trim();
+}
+
+function exportAgent(role: AgentRole, isDefault: boolean): HubTemplateAgent {
+  const slug = /^[a-z][a-z0-9-]{1,31}$/.test(role.slug) ? role.slug : `a-${slugify(role.slug || role.name, "agent", 30)}`.slice(0, 32).replace(/-+$/, "");
+  const model = role.modelConfig;
+  // ACP / openai-compatible models need machine-local config (commands, base URLs) that does not travel.
+  const portableModel = model.provider !== "acp" && model.provider !== "openai-compatible";
+  return {
+    slug,
+    name: truncate(role.name.trim() || slug, 80),
+    ...(role.description.trim() ? { description: truncate(role.description.trim(), 500) } : {}),
+    systemPrompt: role.systemInstructions,
+    ...(portableModel && model.provider ? { provider: model.provider } : {}),
+    ...(portableModel && model.model ? { model: model.model } : {}),
+    ...(role.allowedMcpServers.length ? { allowedMcpServers: [...role.allowedMcpServers] } : {}),
+    ...(isDefault ? { setAsDefault: true } : {}),
+  };
+}
+
+interface McpExport {
+  server: HubTemplateMcpServer;
+  /** Raw credential values stripped (each became a `requiredSecrets` placeholder). */
+  redacted: number;
+}
+
+/** Turn one value (header / env) into a template secret, or `null` when it carries nothing to keep. */
+function secretFromValue(serverId: string, target: "header" | "env", name: string, value: string): { secret: HubTemplateMcpSecret | null; redacted: boolean } {
+  const sensitive = (target === "header" ? SENSITIVE_HEADER : SENSITIVE_ENV).test(name);
+  const label = target === "header" ? `${name} header` : name;
+  const whole = /^(secret|env):(.+)$/.exec(value.trim());
+  const embedded = EMBEDDED_REF_RE.exec(value);
+  const keyFrom = (ref: string) => ref.trim().replace(/[^\w./-]+/g, "_").slice(0, 120) || `${serverId}_${name}`;
+  if (whole || embedded) {
+    const [, kind, ref] = (whole ?? embedded) as RegExpExecArray;
+    const key = kind === "env" ? keyFrom(ref!.toLowerCase()) : keyFrom(ref!);
+    const prefix = embedded && !whole ? value.slice(0, embedded.index) : "";
+    return {
+      secret: { key, label: truncate(`${label} for ${serverId}`, 120), target, name, ...(prefix ? { prefix: prefix.slice(0, 40) } : {}) },
+      redacted: false,
+    };
+  }
+  if (!sensitive && !looksLikeCredential(value)) return { secret: null, redacted: false };
+  const bearer = /^(bearer|token|basic)\s+/i.exec(value);
+  return {
+    secret: {
+      key: `${serverId}_${name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "")}`.slice(0, 120),
+      label: truncate(`${label} for ${serverId}`, 120),
+      hint: "Converted from a shared credential on the template author's pod — add your own.",
+      target,
+      name,
+      ...(bearer ? { prefix: bearer[0].slice(0, 40) } : {}),
+    },
+    redacted: true,
+  };
+}
+
+/** One MCP server, credentials reduced to per-teammate `requiredSecrets` (never values). */
+export function exportMcpServer(cfg: McpServerConfig): McpExport | null {
+  let redacted = 0;
+  const secrets = new Map<string, HubTemplateMcpSecret>();
+  const add = (target: "header" | "env", entries: Record<string, string>) => {
+    for (const [name, value] of Object.entries(entries)) {
+      const result = secretFromValue(cfg.id, target, name, value);
+      if (result.redacted) redacted++;
+      if (result.secret && !secrets.has(`${target}:${name}`)) secrets.set(`${target}:${name}`, result.secret);
+    }
+  };
+  let url: string | undefined;
+  if (cfg.transport === "http") {
+    if (!cfg.url) return null;
+    const scrubbed = scrubUrl(cfg.url);
+    if (!scrubbed.url) return null;
+    url = scrubbed.url;
+    redacted += scrubbed.redacted;
+    add("header", cfg.headers);
+  } else {
+    add("env", cfg.env);
+  }
+  const args: string[] = [];
+  if (cfg.transport === "stdio") {
+    for (let i = 0; i < cfg.args.length; i++) {
+      const arg = cfg.args[i]!;
+      if (SENSITIVE_ARG_FLAG.test(arg) && i + 1 < cfg.args.length) {
+        args.push(arg);
+        i++; // drop the flag's value
+        redacted++;
+        continue;
+      }
+      if (SENSITIVE_ARG_INLINE.test(arg) || looksLikeCredential(arg)) {
+        redacted++;
+        continue;
+      }
+      args.push(arg);
+    }
+  }
+  const command = cfg.command?.trim();
+  if (cfg.transport === "stdio" && !command) return null;
+  const requiredSecrets = [...secrets.values()];
+  const oauth = cfg.transport === "http" && cfg.oauth && cfg.oauth.enabled !== false
+    ? { enabled: true, ...(cfg.oauth.scopes.length ? { scopes: [...cfg.oauth.scopes] } : {}) }
+    : undefined;
+  return {
+    server: {
+      id: cfg.id,
+      name: truncate(cfg.name.trim() || cfg.id, 120),
+      transport: cfg.transport,
+      ...(url ? { url } : {}),
+      ...(cfg.transport === "stdio" ? { command: command!, ...(args.length ? { args } : {}) } : {}),
+      ...(requiredSecrets.length ? { requiredSecrets } : {}),
+      ...(oauth ? { oauth } : {}),
+    },
+    redacted,
+  };
+}
+
+/**
+ * Snapshot this pod into a Master Template an admin can publish to Helm Hub: sidebar web apps,
+ * custom (non-stock) agents, routing rules that target them, MCP servers, global memory, dictation
+ * vocabulary and Hub proxy flags, plus generated onboarding steps.
+ *
+ * Security: credential values never leave the pod. Secret references become `requiredSecrets`
+ * (each teammate adds their own value); raw credential-looking headers, env vars, args and URL
+ * query parameters are stripped and counted in `redactedSecrets`.
+ */
+export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTemplateExportInput = {}): HubTemplateExportResult {
+  const include = Object.fromEntries(EXPORT_SECTIONS.map((k) => [k, opts.include?.[k] ?? true])) as Record<(typeof EXPORT_SECTIONS)[number], boolean>;
+  let redactedSecrets = 0;
+  const input: HubMasterTemplateInput = {
+    ...(opts.name ? { name: opts.name } : {}),
+    ...(opts.version ? { version: opts.version } : {}),
+    ...(opts.description ? { description: opts.description } : {}),
+  };
+
+  /* web apps */
+  const webApps: NonNullable<HubMasterTemplateInput["webApps"]> = [];
+  if (include.webApps) {
+    for (const app of [...deps.webApps.listApps()].sort((a, b) => a.order - b.order)) {
+      const scrubbed = scrubUrl(app.url);
+      redactedSecrets += scrubbed.redacted;
+      if (!scrubbed.url) continue;
+      webApps.push({
+        id: app.id,
+        name: app.name,
+        url: scrubbed.url,
+        ...(app.icon ? { iconUrl: app.icon } : {}),
+        ...((app.showInDock ?? app.showInTray) !== undefined ? { showInTray: app.showInDock ?? app.showInTray } : {}),
+        ...(app.silentNotifications !== undefined ? { silentNotifications: app.silentNotifications } : {}),
+      });
+    }
+    input.webApps = webApps;
+  }
+
+  /* agents (custom or customized only) */
+  const exportedRoles = new Map<string, string>(); // role id → slug
+  if (include.agents || include.routingRules) {
+    const defaultId = deps.core.getConfiguredDefaultRoleId();
+    const agents: HubTemplateAgent[] = [];
+    const slugs = new Set<string>();
+    for (const role of deps.core.roles.list()) {
+      if (role.kind === "ephemeral" || isStockRole(role)) continue;
+      const agent = exportAgent(role, role.id === defaultId);
+      if (slugs.has(agent.slug)) continue;
+      slugs.add(agent.slug);
+      agents.push(agent);
+      exportedRoles.set(role.id, agent.slug);
+    }
+    if (include.agents) input.agents = agents;
+    else exportedRoles.clear();
+  }
+
+  /* routing rules targeting an exported agent */
+  if (include.routingRules) {
+    const ids = new Set<string>();
+    input.routingRules = deps.core.listRoutingRules().rules
+      .filter((rule) => rule.id !== DEFAULT_CATCH_ALL_RULE_ID && exportedRoles.has(rule.targetRoleId))
+      .map((rule) => ({
+        id: uniqueId(slugify(rule.name, "rule", 100), ids),
+        name: truncate(rule.name, 120),
+        source: rule.source,
+        pattern: rule.matchPattern,
+        targetAgentSlug: exportedRoles.get(rule.targetRoleId)!,
+        ...(rule.priority ? { priority: rule.priority } : {}),
+        ...(rule.enabled === false ? { enabled: false } : {}),
+      }));
+  }
+
+  /* MCP servers */
+  const mcpServers: HubTemplateMcpServer[] = [];
+  if (include.mcpServers) {
+    for (const cfg of deps.mcp.list()) {
+      if (cfg.enabled === false) continue;
+      const exported = exportMcpServer(cfg);
+      if (!exported) continue;
+      redactedSecrets += exported.redacted;
+      mcpServers.push(exported.server);
+    }
+    input.mcpServers = mcpServers;
+  }
+
+  /* memory: global team rules + non-empty global working blocks */
+  if (include.memory) {
+    const factIds = new Set<string>();
+    const facts = deps.core.memory.getCurrentFacts({})
+      .filter((f) => !f.scopeRoleId && !f.scopeProjectId && EXPORT_FACT_TYPES.has(f.factType) && f.object.trim())
+      .slice(0, MAX_EXPORT_FACTS)
+      .map((f) => {
+        const fromTemplate = f.entity === TEMPLATE_FACT_ENTITY && f.predicate.startsWith("template.");
+        const content = fromTemplate ? f.object.trim() : `${f.entity} ${f.predicate.replace(/[_.]+/g, " ")} ${f.object}`.trim();
+        return {
+          id: uniqueId(fromTemplate ? f.predicate.slice("template.".length) : slugify(`${f.entity}-${f.predicate}`, "fact", 100), factIds),
+          content: truncate(content, 4000),
+          ...(fromTemplate || f.entity === TEMPLATE_FACT_ENTITY ? {} : { tags: [truncate(f.entity, 60)] }),
+        };
+      });
+    const blockIds = new Set<string>();
+    const workingBlocks = deps.core.memory.listWorkingBlocks({ scope: "global" }).blocks
+      .filter((b) => b.content.trim())
+      .map((b) => ({ id: uniqueId(slugify(b.label, "block", 100), blockIds), title: truncate(b.label, 120), content: b.content.slice(0, 20_000) }));
+    input.memory = { facts, workingBlocks };
+  }
+
+  /* dictation + Hub proxy flags */
+  const hubCfg = deps.hub?.getConfig();
+  if (include.dictation || include.proxyDictation) {
+    const d = deps.dictation.getConfig();
+    input.dictation = {
+      ...(include.dictation ? {
+        ...(d.provider !== "auto" ? { defaultProvider: d.provider } : {}),
+        ...(d.polishProvider !== "auto" ? { defaultPolishProvider: d.polishProvider } : {}),
+        ...(d.polishModel ? { defaultPolishModel: d.polishModel } : {}),
+        dictionaryWords: [...new Set(d.dictionary)],
+        snippets: d.snippets.map((sn) => ({ trigger: sn.trigger, expansion: sn.replacement })),
+      } : { dictionaryWords: [], snippets: [] }),
+      ...(include.proxyDictation && hubCfg ? { proxyViaHub: hubCfg.proxyDictation } : {}),
+    };
+  }
+  if (include.proxyLlm && hubCfg) input.proxyLlm = hubCfg.proxyLlm;
+
+  /* onboarding steps for what teammates must finish themselves */
+  if (include.onboardingSteps) {
+    const ids = new Set<string>();
+    const steps: HubTemplateOnboardingStep[] = [];
+    for (const app of webApps) {
+      steps.push({ id: uniqueId(`web-app-${slugify(app.id, "app", 100)}`, ids), title: truncate(`Sign in to ${app.name}`, 160), description: `Open ${app.name} in Helm's sidebar and sign in.`, kind: "web_app", refId: app.id });
+    }
+    const seenSecrets = new Set<string>();
+    for (const server of mcpServers) {
+      for (const secret of server.requiredSecrets ?? []) {
+        if (seenSecrets.has(secret.key)) continue;
+        seenSecrets.add(secret.key);
+        steps.push({ id: uniqueId(`secret-${slugify(secret.key, "secret", 100)}`, ids), title: truncate(`Add your ${secret.label}`, 160), description: truncate(`Needed by the ${server.name} MCP server. Stored write-only in your pod's secret store.`, 1000), kind: "secret", refId: secret.key });
+      }
+      if (server.oauth) {
+        steps.push({ id: uniqueId(`mcp-${slugify(server.id, "mcp", 100)}`, ids), title: truncate(`Sign in to ${server.name}`, 160), description: `Connect your own ${server.name} account (OAuth 2.1) — no shared API keys.`, kind: "mcp", refId: server.id });
+      }
+    }
+    input.onboardingSteps = steps;
+  }
+
+  const template = HubMasterTemplateSchema.parse(input);
+  const counts: Record<string, number> = {
+    webApps: template.webApps.length,
+    agents: template.agents.length,
+    routingRules: template.routingRules.length,
+    mcpServers: template.mcpServers.length,
+    requiredSecrets: template.mcpServers.reduce((n, s) => n + (s.requiredSecrets?.length ?? 0), 0),
+    memoryFacts: template.memory.facts.length,
+    workingBlocks: template.memory.workingBlocks.length,
+    dictionaryWords: template.dictation.dictionaryWords.length,
+    snippets: template.dictation.snippets.length,
+    onboardingSteps: template.onboardingSteps.length,
+  };
+  return { template, counts, redactedSecrets };
 }
