@@ -18,6 +18,7 @@ import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtoco
 import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlSummary } from "./diagnostics";
 import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
+import { createQuitGuard, interceptQuitShortcut, type QuitGuardController } from "./quit-guard";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { Sidecar, findHelmdBinary } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
@@ -42,6 +43,8 @@ let permissionsManager: PermissionsManager | undefined;
 let clipsManager: ClipsManager | undefined;
 let screenPointManager: ScreenPointManager | undefined;
 let windowState: WindowStatePersistence | undefined;
+/** Double-tap ⌘Q guard ("Warn Before Quitting"); created once the app is ready. */
+let quitGuard: QuitGuardController<Electron.BaseWindow> | undefined;
 /** Per-window size / position / maximized / fullscreen persistence for live pop-out windows. */
 const popoutWindowStates = new Map<BrowserWindow, WindowStatePersistence>();
 /** Pop-out shell windows (the same React shell with `?popout=<key>`); the main window is `mainWindow`. */
@@ -124,6 +127,8 @@ function registerShellContents(win: BrowserWindow): void {
   const id = win.webContents.id;
   shellWebContentsIds.add(id);
   win.webContents.once("destroyed", () => shellWebContentsIds.delete(id));
+  // ⌘Q in the shell goes through the quit guard here too (pages in tabs do the same in `BrowserManager.handleInput`).
+  win.webContents.on("before-input-event", (event, input) => { interceptQuitShortcut(event, input, win, handleQuitShortcut); });
 }
 
 /**
@@ -274,9 +279,51 @@ function rewriteShellOrigin(): void {
   ses.webRequest.onErrorOccurred(filter, forget);
 }
 
+/**
+ * ⌘Q from the menu accelerator or a page's `before-input-event`. A keyboard ⌘Q is guarded by the double-tap HUD;
+ * a mouse click on Quit (no `triggeredByAccelerator`) quits straight away.
+ */
+function handleQuitShortcut(event: Electron.KeyboardEvent | { triggeredByAccelerator?: boolean } | undefined, win?: Electron.BaseWindow): void {
+  if (!quitGuard) {
+    app.quit();
+    return;
+  }
+  const outcome = quitGuard.handleQuitAccelerator(event, win);
+  if (outcome !== "ignored") diag.info("app", "quit shortcut", { outcome, keyboard: Boolean(event?.triggeredByAccelerator) });
+}
+
+/** macOS application menu: the standard items, with Quit routed through the quit guard. */
+function macAppMenu(): Electron.MenuItemConstructorOptions {
+  return {
+    label: app.name,
+    submenu: [
+      { role: "about" },
+      { type: "separator" },
+      { role: "services" },
+      { type: "separator" },
+      { role: "hide" },
+      { role: "hideOthers" },
+      { role: "unhide" },
+      { type: "separator" },
+      {
+        label: "Warn Before Quitting (\u2318Q)",
+        type: "checkbox",
+        checked: quitGuard?.isEnabled() ?? true,
+        click: (item) => quitGuard?.setEnabled(item.checked),
+      },
+      { type: "separator" },
+      {
+        label: `Quit ${app.name}`,
+        accelerator: "CommandOrControl+Q",
+        click: (_item, win, event) => handleQuitShortcut(event, win),
+      },
+    ],
+  };
+}
+
 function buildMenu(): void {
   const template: Electron.MenuItemConstructorOptions[] = [
-    ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
+    ...(process.platform === "darwin" ? [macAppMenu()] : []),
     { role: "editMenu" },
     {
       label: "View",
@@ -609,6 +656,7 @@ function shutdown(): Promise<void> {
     popoutWindowStates.clear();
     windowState?.dispose();
     windowState = undefined;
+    quitGuard?.dispose();
     screenPointManager?.dispose();
     screenPointManager = undefined;
     clipsManager?.dispose();
@@ -690,6 +738,11 @@ if (!app.requestSingleInstanceLock()) {
       version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, osRelease: release(),
       electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node,
     });
+    quitGuard = createQuitGuard<Electron.BaseWindow>({
+      userDataDir: app.getPath("userData"),
+      onQuit: () => app.quit(),
+      fallbackWindows: () => [BrowserWindow.getFocusedWindow(), mainWindow],
+    });
     buildMenu();
     registerIpc();
     try {
@@ -731,6 +784,7 @@ if (!app.requestSingleInstanceLock()) {
       permissions: permissionsManager,
       nativeUserAgent,
       onPointAsk: () => { void screenPointManager?.start(); },
+      onQuitShortcut: handleQuitShortcut,
       createPopoutWindow,
     });
     dictationManager = new DictationManager(mainWindow, {

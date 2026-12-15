@@ -58,6 +58,7 @@ import { DialogPendingError, DriverUnavailableError, PlaywrightDesktopDriver } f
 import type { RelayDebugger } from "./cdp-relay";
 import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
+import { interceptQuitShortcut, type QuitAcceleratorEvent } from "./quit-guard";
 import { diag, urlSummary } from "./diagnostics";
 import { FocusController } from "./focus-controller";
 import { TabFocusTracker, type TabFocusInputs } from "./tab-focus-state";
@@ -176,6 +177,11 @@ export interface BrowserManagerOptions {
   nativeUserAgent?: string;
   /** Start Point & Ask (tray menu item). */
   onPointAsk?: () => void;
+  /**
+   * ⌘Q pressed inside a page (macOS): handed to the quit guard instead of the page, which could otherwise swallow it
+   * before the Quit menu accelerator sees it. Without it, ⌘Q is left to the page and the menu.
+   */
+  onQuitShortcut?: (event: QuitAcceleratorEvent, window: BrowserWindow) => void;
   /**
    * Create a pop-out shell window (the React shell with `?popout=<key>`). Without it (minimal tests) a pop-out
    * is a bare window whose visible tab fills it.
@@ -2410,6 +2416,8 @@ export class BrowserManager {
       return;
     }
     if (input.type !== "keyDown") return;
+    // ⌘Q: the quit guard's double-tap HUD, same as the Quit menu item (`quit-guard.ts`).
+    if (interceptQuitShortcut(event, input, host.window, this.opts?.onQuitShortcut)) return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     const contents = tab.view.webContents;
     // ⌘[ / ⌘] (Ctrl+[ / Ctrl+] elsewhere): always the app stack, even with the page focused — intercepted here, before
