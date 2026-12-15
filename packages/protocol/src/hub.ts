@@ -269,8 +269,166 @@ export const HubUsageSummaryRowSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   audioSeconds: z.number().nonnegative(),
   estimatedCostUsd: z.number().nonnegative(),
+  /** Prompt tokens served from the provider's prompt cache (included in `inputTokens`). */
+  cacheReadTokens: z.number().int().nonnegative().optional(),
+  /** Prompt tokens written to the provider's prompt cache (included in `inputTokens`). */
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
+  /** Reasoning / thinking tokens (included in `outputTokens`). */
+  reasoningTokens: z.number().int().nonnegative().optional(),
+  /** `cacheReadTokens / inputTokens`, or null when there was no input. */
+  cacheHitRate: z.number().min(0).max(1).nullable().optional(),
+  avgLatencyMs: z.number().nonnegative().nullable().optional(),
+  errorCount: z.number().int().nonnegative().optional(),
 });
 export type HubUsageSummaryRow = z.infer<typeof HubUsageSummaryRowSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Usage analytics (GET /api/usage/analytics, GET /api/usage/logs)             */
+/* -------------------------------------------------------------------------- */
+
+export const HubUsageUpstreamSchema = z.enum(["cliproxyapi", "direct", ""]);
+export type HubUsageUpstream = z.infer<typeof HubUsageUpstreamSchema>;
+export const HubUsageBucketSchema = z.enum(["hour", "day"]);
+export type HubUsageBucket = z.infer<typeof HubUsageBucketSchema>;
+
+const tokenCount = z.number().int().nonnegative();
+const hitRate = z.number().min(0).max(1).nullable();
+const usd = z.number();
+
+/** Token + cost counters shared by every analytics breakdown row. */
+export const HubUsageCountersSchema = z.object({
+  requests: tokenCount,
+  errors: tokenCount,
+  inputTokens: tokenCount,
+  outputTokens: tokenCount,
+  cacheReadTokens: tokenCount,
+  cacheWriteTokens: tokenCount,
+  reasoningTokens: tokenCount,
+  cacheHitRate: hitRate,
+  audioSeconds: z.number().nonnegative(),
+  estimatedCostUsd: usd,
+  estimatedCacheSavingsUsd: usd,
+});
+export type HubUsageCounters = z.infer<typeof HubUsageCountersSchema>;
+
+export const HubUsageAnalyticsTotalsSchema = HubUsageCountersSchema.extend({
+  errorRate: z.number().min(0).max(1),
+  avgLatencyMs: z.number().nonnegative().nullable(),
+  p95LatencyMs: z.number().nonnegative().nullable(),
+  avgTtftMs: z.number().nonnegative().nullable(),
+  activeUsers: tokenCount,
+  activeModels: tokenCount,
+  /** Requests / spend split by upstream route (CLIProxyAPI vs direct vendor API). */
+  cliProxyCostUsd: usd,
+  directCostUsd: usd,
+});
+export type HubUsageAnalyticsTotals = z.infer<typeof HubUsageAnalyticsTotalsSchema>;
+
+/** One time bucket; `bucket` is the bucket's start instant as a UTC ISO timestamp. */
+export const HubUsageTimeseriesPointSchema = HubUsageCountersSchema.extend({ bucket: z.string() });
+export type HubUsageTimeseriesPoint = z.infer<typeof HubUsageTimeseriesPointSchema>;
+
+/** One non-empty hour (start instant, UTC ISO) — the browser folds these into a local time-of-day chart. */
+export const HubUsageHourlyPointSchema = z.object({
+  hourIso: z.string(),
+  requests: tokenCount,
+  errors: tokenCount,
+  inputTokens: tokenCount,
+  outputTokens: tokenCount,
+  cacheReadTokens: tokenCount,
+  estimatedCostUsd: usd,
+});
+export type HubUsageHourlyPoint = z.infer<typeof HubUsageHourlyPointSchema>;
+
+export const HubUsageByUserSchema = HubUsageCountersSchema.extend({
+  userId: z.string(),
+  userName: z.string(),
+  email: z.string(),
+  monthlyTokenLimit: z.number().int().nonnegative().nullable(),
+  usedThisMonth: tokenCount,
+  topModels: z.array(z.object({ provider: z.string(), model: z.string(), tokens: tokenCount, requests: tokenCount })),
+  lastUsedAt: z.string().nullable(),
+});
+export type HubUsageByUser = z.infer<typeof HubUsageByUserSchema>;
+
+export const HubUsageByModelSchema = HubUsageCountersSchema.extend({
+  provider: z.string(),
+  model: z.string(),
+  kind: HubUsageKindSchema,
+  avgLatencyMs: z.number().nonnegative().nullable(),
+});
+export type HubUsageByModel = z.infer<typeof HubUsageByModelSchema>;
+
+export const HubUsageByServiceTierSchema = HubUsageCountersSchema.extend({ serviceTier: z.string() });
+export const HubUsageByUpstreamSchema = HubUsageCountersSchema.extend({ upstream: z.string() });
+
+export const HubUsageFilterOptionsSchema = z.object({
+  users: z.array(z.object({ id: z.string(), name: z.string(), email: z.string() })),
+  providers: z.array(z.string()),
+  models: z.array(z.string()),
+  kinds: z.array(z.string()),
+  serviceTiers: z.array(z.string()),
+  upstreams: z.array(z.string()),
+});
+export type HubUsageFilterOptions = z.infer<typeof HubUsageFilterOptionsSchema>;
+
+export const HubUsageQuotaSchema = z.object({
+  monthlyTokenLimit: z.number().int().nonnegative().nullable(),
+  usedThisMonth: tokenCount,
+});
+
+export const HubUsageAnalyticsSchema = z.object({
+  since: z.string(),
+  until: z.string(),
+  bucket: HubUsageBucketSchema,
+  /** Minutes east of UTC used for day/hour bucket boundaries (e.g. 330 for IST). */
+  tzOffsetMinutes: z.number().int(),
+  totals: HubUsageAnalyticsTotalsSchema,
+  timeseries: z.array(HubUsageTimeseriesPointSchema),
+  hourlySeries: z.array(HubUsageHourlyPointSchema),
+  byUser: z.array(HubUsageByUserSchema),
+  byModel: z.array(HubUsageByModelSchema),
+  byServiceTier: z.array(HubUsageByServiceTierSchema),
+  byUpstream: z.array(HubUsageByUpstreamSchema),
+  filterOptions: HubUsageFilterOptionsSchema,
+  quota: HubUsageQuotaSchema.optional(),
+});
+export type HubUsageAnalytics = z.infer<typeof HubUsageAnalyticsSchema>;
+
+/** One proxied request, as recorded in `hub_usage_logs`. */
+export const HubUsageLogRowSchema = z.object({
+  id: z.string(),
+  createdAt: z.string(),
+  userId: z.string(),
+  userName: z.string(),
+  email: z.string(),
+  kind: HubUsageKindSchema,
+  provider: z.string(),
+  model: z.string(),
+  serviceTier: z.string(),
+  upstream: z.string(),
+  statusCode: z.number().int(),
+  requests: tokenCount,
+  inputTokens: tokenCount,
+  outputTokens: tokenCount,
+  cacheReadTokens: tokenCount,
+  cacheWriteTokens: tokenCount,
+  reasoningTokens: tokenCount,
+  cacheHitRate: hitRate,
+  audioSeconds: z.number().nonnegative(),
+  estimatedCostUsd: usd,
+  latencyMs: z.number().int().nonnegative(),
+  ttftMs: z.number().int().nonnegative().nullable(),
+});
+export type HubUsageLogRow = z.infer<typeof HubUsageLogRowSchema>;
+
+export const HubUsageLogsSchema = z.object({
+  total: tokenCount,
+  limit: tokenCount,
+  offset: tokenCount,
+  rows: z.array(HubUsageLogRowSchema),
+});
+export type HubUsageLogs = z.infer<typeof HubUsageLogsSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Master Template — an org-wide, company-agnostic onboarding & starter bundle */

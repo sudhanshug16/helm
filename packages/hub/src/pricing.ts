@@ -79,27 +79,60 @@ function longestPrefix<T>(table: [string, T][], model: string): T | undefined {
   return best?.[1];
 }
 
-export function estimateCostUsd(input: {
+/** Cache reads bill at a fraction of the input rate (Anthropic, OpenAI and Gemini list ~0.1x). */
+export const CACHE_READ_MULTIPLIER = 0.1;
+/** Anthropic bills 5-minute cache writes at 1.25x input; other providers do not surcharge writes. */
+export const ANTHROPIC_CACHE_WRITE_MULTIPLIER = 1.25;
+
+export interface CostInput {
   provider: ProxyProvider;
   model: string;
+  /** Total prompt tokens, *including* cache reads and cache writes. */
   inputTokens: number;
   outputTokens: number;
   audioSeconds: number;
+  /** Prompt tokens served from cache (part of `inputTokens`). */
+  cacheReadTokens?: number | undefined;
+  /** Prompt tokens written to cache (part of `inputTokens`). */
+  cacheWriteTokens?: number | undefined;
   /** Cost the upstream reported itself (OpenRouter `usage.cost`), preferred when present. */
   reportedCostUsd?: number | undefined;
-}): number {
+}
+
+const cacheWriteMultiplier = (provider: ProxyProvider, model: string): number =>
+  provider === "anthropic" || model.startsWith("claude") ? ANTHROPIC_CACHE_WRITE_MULTIPLIER : 1;
+
+/** List-price token cost; `cached` false prices every input token at the full rate. */
+function listTokenCost(input: CostInput, model: string, cached: boolean): number {
+  if (input.inputTokens <= 0 && input.outputTokens <= 0) return 0;
+  const price = longestPrefix(MODEL_PRICES, model) ?? PROVIDER_DEFAULTS[input.provider];
+  const read = cached ? Math.max(0, input.cacheReadTokens ?? 0) : 0;
+  const write = cached ? Math.max(0, input.cacheWriteTokens ?? 0) : 0;
+  const uncached = Math.max(0, input.inputTokens - read - write);
+  const inputCost =
+    uncached * price.input + read * price.input * CACHE_READ_MULTIPLIER + write * price.input * cacheWriteMultiplier(input.provider, model);
+  return (inputCost + input.outputTokens * price.output) / 1_000_000;
+}
+
+export function estimateCostUsd(input: CostInput): number {
   if (input.reportedCostUsd !== undefined && Number.isFinite(input.reportedCostUsd)) return round(input.reportedCostUsd);
   const model = normalizeModel(input.model);
-  let cost = 0;
-  if (input.inputTokens > 0 || input.outputTokens > 0) {
-    const price = longestPrefix(MODEL_PRICES, model) ?? PROVIDER_DEFAULTS[input.provider];
-    cost += (input.inputTokens * price.input + input.outputTokens * price.output) / 1_000_000;
-  }
+  let cost = listTokenCost(input, model, true);
   if (input.audioSeconds > 0) {
     const perMinute = longestPrefix(AUDIO_PER_MINUTE, model) ?? 0.006;
     cost += (input.audioSeconds / 60) * perMinute;
   }
   return round(cost);
+}
+
+/**
+ * Estimated USD the prompt cache saved versus sending every prompt token uncached
+ * (list prices). Negative when cache-write surcharges outweighed the read discount.
+ */
+export function estimateCacheSavingsUsd(input: CostInput): number {
+  if (!(input.cacheReadTokens ?? 0) && !(input.cacheWriteTokens ?? 0)) return 0;
+  const model = normalizeModel(input.model);
+  return round(listTokenCost(input, model, false) - listTokenCost(input, model, true));
 }
 
 const round = (n: number): number => Math.round(n * 1e8) / 1e8;

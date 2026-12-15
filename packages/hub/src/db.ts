@@ -19,7 +19,8 @@ import {
  * macro run telemetry, issue reports, and proxy usage logs.
  */
 
-const MIGRATIONS: { version: number; sql: string }[] = [
+/** Ordered schema migrations; `PRAGMA user_version` records the last one applied. Exported for upgrade tests. */
+export const HUB_MIGRATIONS: readonly { version: number; sql: string }[] = [
   {
     version: 1,
     sql: `
@@ -192,6 +193,23 @@ CREATE TABLE hub_debug_snapshots (
 );
 CREATE INDEX hub_debug_snapshots_expiry ON hub_debug_snapshots(expires_at);
 CREATE INDEX hub_debug_snapshots_user ON hub_debug_snapshots(user_id, created_at DESC);
+`,
+  },
+  {
+    // Rich per-request telemetry for the Usage analytics page. Every column has a
+    // default so rows logged before this migration stay valid (and read as "unknown").
+    version: 5,
+    sql: `
+ALTER TABLE hub_usage_logs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hub_usage_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hub_usage_logs ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hub_usage_logs ADD COLUMN service_tier TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_usage_logs ADD COLUMN upstream TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_usage_logs ADD COLUMN status_code INTEGER NOT NULL DEFAULT 200;
+ALTER TABLE hub_usage_logs ADD COLUMN latency_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hub_usage_logs ADD COLUMN ttft_ms INTEGER;
+ALTER TABLE hub_usage_logs ADD COLUMN cache_savings_usd REAL NOT NULL DEFAULT 0;
+CREATE INDEX hub_usage_provider_model_time ON hub_usage_logs(provider, model, created_at);
 `,
   },
 ];
@@ -495,23 +513,84 @@ export interface UsageTotals {
   outputTokens: number;
   audioSeconds: number;
   estimatedCostUsd: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  /** `cacheReadTokens / inputTokens`, null without input tokens. */
+  cacheHitRate: number | null;
+  /** Mean upstream latency over requests that recorded one (null when none did). */
+  avgLatencyMs: number | null;
+  /** Requests whose upstream answered with HTTP status >= 400. */
+  errorCount: number;
 }
 
-interface UsageAggRow {
+/** One proxied request to record in `hub_usage_logs`. */
+export interface UsageLogInput {
+  userId: string;
+  kind: HubUsageKind;
+  provider: string;
+  model: string;
+  requests?: number;
+  inputTokens: number;
+  outputTokens: number;
+  audioSeconds: number;
+  estimatedCostUsd: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+  estimatedCacheSavingsUsd?: number;
+  /** Normalized (trimmed, lowercase) service tier; '' when unknown. */
+  serviceTier?: string;
+  /** `cliproxyapi` | `direct`; '' when unknown. */
+  upstream?: string;
+  statusCode?: number;
+  latencyMs?: number;
+  ttftMs?: number | null;
+  /** Override the timestamp (imports / seeding); defaults to now. */
+  createdAt?: string;
+}
+
+/** SQL aggregate columns every usage rollup selects (alias-free column names). */
+export const USAGE_AGG_SQL = `SUM(requests) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+  SUM(audio_seconds) AS audio_seconds, SUM(estimated_cost_usd) AS cost, SUM(cache_read_tokens) AS cache_read_tokens,
+  SUM(cache_write_tokens) AS cache_write_tokens, SUM(reasoning_tokens) AS reasoning_tokens, SUM(cache_savings_usd) AS cache_savings,
+  SUM(CASE WHEN status_code >= 400 THEN requests ELSE 0 END) AS errors,
+  AVG(CASE WHEN latency_ms > 0 THEN latency_ms END) AS avg_latency`;
+
+export interface UsageAggRow {
   requests: number | null;
   input_tokens: number | null;
   output_tokens: number | null;
   audio_seconds: number | null;
   cost: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cache_savings?: number | null;
+  errors?: number | null;
+  avg_latency?: number | null;
 }
 
-const toTotals = (r: UsageAggRow | null | undefined): UsageTotals => ({
-  requests: r?.requests ?? 0,
-  inputTokens: r?.input_tokens ?? 0,
-  outputTokens: r?.output_tokens ?? 0,
-  audioSeconds: r?.audio_seconds ?? 0,
-  estimatedCostUsd: Math.round((r?.cost ?? 0) * 1e6) / 1e6,
-});
+export const roundUsd = (n: number): number => Math.round(n * 1e6) / 1e6;
+export const cacheHitRate = (cacheRead: number, input: number): number | null => (input > 0 ? Math.min(1, cacheRead / input) : null);
+
+const toTotals = (r: UsageAggRow | null | undefined): UsageTotals => {
+  const input = r?.input_tokens ?? 0;
+  const cacheRead = r?.cache_read_tokens ?? 0;
+  return {
+    requests: r?.requests ?? 0,
+    inputTokens: input,
+    outputTokens: r?.output_tokens ?? 0,
+    audioSeconds: r?.audio_seconds ?? 0,
+    estimatedCostUsd: roundUsd(r?.cost ?? 0),
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: r?.cache_write_tokens ?? 0,
+    reasoningTokens: r?.reasoning_tokens ?? 0,
+    cacheHitRate: cacheHitRate(cacheRead, input),
+    avgLatencyMs: r?.avg_latency == null ? null : Math.round(r.avg_latency),
+    errorCount: r?.errors ?? 0,
+  };
+};
 
 // ---------------------------------------------------------------------------
 // Store
@@ -531,7 +610,7 @@ export class HubStore {
 
   private migrate(): void {
     const current = (this.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-    for (const m of MIGRATIONS) {
+    for (const m of HUB_MIGRATIONS) {
       if (m.version <= current) continue;
       this.raw.transaction(() => {
         this.raw.exec(m.sql);
@@ -1086,22 +1165,14 @@ export class HubStore {
 
   // -- usage ---------------------------------------------------------------
 
-  logUsage(input: {
-    userId: string;
-    kind: HubUsageKind;
-    provider: string;
-    model: string;
-    requests?: number;
-    inputTokens: number;
-    outputTokens: number;
-    audioSeconds: number;
-    estimatedCostUsd: number;
-  }): void {
+  logUsage(input: UsageLogInput): void {
     this.raw
       .query(
         `INSERT INTO hub_usage_logs (id, user_id, kind, provider, model, requests, input_tokens, output_tokens, audio_seconds,
-           estimated_cost_usd, created_at)
-         VALUES ($id, $user, $kind, $provider, $model, $requests, $input, $output, $audio, $cost, $now)`,
+           estimated_cost_usd, cache_read_tokens, cache_write_tokens, reasoning_tokens, cache_savings_usd, service_tier, upstream,
+           status_code, latency_ms, ttft_ms, created_at)
+         VALUES ($id, $user, $kind, $provider, $model, $requests, $input, $output, $audio, $cost, $cacheRead, $cacheWrite, $reasoning,
+           $savings, $tier, $upstream, $status, $latency, $ttft, $now)`,
       )
       .run({
         id: newHubId("use"),
@@ -1114,7 +1185,16 @@ export class HubStore {
         output: input.outputTokens,
         audio: input.audioSeconds,
         cost: input.estimatedCostUsd,
-        now: nowIso(),
+        cacheRead: Math.max(0, Math.round(input.cacheReadTokens ?? 0)),
+        cacheWrite: Math.max(0, Math.round(input.cacheWriteTokens ?? 0)),
+        reasoning: Math.max(0, Math.round(input.reasoningTokens ?? 0)),
+        savings: input.estimatedCacheSavingsUsd ?? 0,
+        tier: input.serviceTier ?? "",
+        upstream: input.upstream ?? "",
+        status: input.statusCode ?? 200,
+        latency: Math.max(0, Math.round(input.latencyMs ?? 0)),
+        ttft: input.ttftMs == null ? null : Math.max(0, Math.round(input.ttftMs)),
+        now: input.createdAt ?? nowIso(),
       });
   }
 
@@ -1127,8 +1207,7 @@ export class HubStore {
   }
 
   usageTotals(since: string, userId?: string): UsageTotals {
-    const sql = `SELECT SUM(requests) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
-        SUM(audio_seconds) AS audio_seconds, SUM(estimated_cost_usd) AS cost
+    const sql = `SELECT ${USAGE_AGG_SQL}
       FROM hub_usage_logs WHERE created_at >= $since ${userId ? "AND user_id = $user" : ""}`;
     const params: Record<string, string> = { since };
     if (userId) params.user = userId;
@@ -1137,9 +1216,7 @@ export class HubStore {
 
   /** Usage grouped by user × provider × model × kind since `since`. */
   usageSummary(since: string, userId?: string): HubUsageSummaryRow[] {
-    const sql = `SELECT l.user_id, u.name AS user_name, l.provider, l.model, l.kind,
-        SUM(l.requests) AS requests, SUM(l.input_tokens) AS input_tokens, SUM(l.output_tokens) AS output_tokens,
-        SUM(l.audio_seconds) AS audio_seconds, SUM(l.estimated_cost_usd) AS cost
+    const sql = `SELECT l.user_id, MAX(u.name) AS user_name, l.provider, l.model, l.kind, ${USAGE_AGG_SQL}
       FROM hub_usage_logs l LEFT JOIN hub_users u ON u.id = l.user_id
       WHERE l.created_at >= $since ${userId ? "AND l.user_id = $user" : ""}
       GROUP BY l.user_id, l.provider, l.model, l.kind ORDER BY cost DESC, requests DESC`;
@@ -1166,8 +1243,7 @@ export class HubStore {
   usageBy(dimension: "user_id" | "provider", since: string): ({ key: string } & UsageTotals)[] {
     const rows = this.raw
       .query(
-        `SELECT ${dimension} AS key, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
-           SUM(audio_seconds) AS audio_seconds, SUM(estimated_cost_usd) AS cost
+        `SELECT ${dimension} AS key, ${USAGE_AGG_SQL}
          FROM hub_usage_logs WHERE created_at >= ? GROUP BY ${dimension} ORDER BY cost DESC`,
       )
       .all(since) as (UsageAggRow & { key: string })[];

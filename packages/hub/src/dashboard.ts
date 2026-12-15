@@ -10,6 +10,7 @@
 import { getHubMasterTemplateJsonSchema } from "@helm/protocol";
 import { STARTER_MASTER_TEMPLATE } from "./routes/template";
 import { TEMPLATE_FORM_SCRIPT, TEMPLATE_FORM_STYLE } from "./template-schema-form";
+import { USAGE_DASHBOARD_SCRIPT, USAGE_DASHBOARD_STYLE } from "./usage-dashboard";
 
 const STYLE = `
 :root {
@@ -154,6 +155,9 @@ const SCRIPT = `
   var tpl = { saved: null, draft: null, mode: "form", jsonText: "", jsonError: "", errors: {}, sections: {}, stash: {} };
   var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
   var SF = HelmSchemaForm;
+  var HU = HelmUsage;
+  // Usage tab: range preset, dimension filters, chart metric, recent-requests page.
+  var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, seq: 0 };
   var root = document.getElementById("app");
 
   function esc(v) {
@@ -254,20 +258,6 @@ const SCRIPT = `
         '<span class="spacer"></span><span class="muted">' + (e.userId ? esc(e.userId) + " · " : "") + ago(e.receivedAt) + "</span></div>" +
         "<details><summary>Payload</summary><pre>" + esc(JSON.stringify(e.payload, null, 2)) + "</pre></details></div>";
     }).join("") + "</div>";
-  }
-
-  function usageTable(rows) {
-    var max = rows.reduce(function (m, r) { return Math.max(m, r.estimatedCostUsd || 0); }, 0) || 1;
-    return table(
-      [{ label: "User" }, { label: "Provider" }, { label: "Model" }, { label: "Kind" }, { label: "Requests", num: true }, { label: "Input tok", num: true }, { label: "Output tok", num: true }, { label: "Audio s", num: true }, { label: "Est. cost", num: true }, { label: "" }],
-      rows.map(function (r) {
-        return "<tr><td>" + esc(r.userName || r.userId) + "</td><td>" + esc(r.provider) + '</td><td class="mono">' + esc(r.model || "—") + '</td><td class="dim">' + esc(r.kind) +
-          '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens) + '</td><td class="num">' + num(r.outputTokens) +
-          '</td><td class="num">' + num(Math.round(r.audioSeconds || 0)) + '</td><td class="num">' + usd(r.estimatedCostUsd) +
-          '</td><td style="width:90px"><div class="bar"><span style="width:' + Math.round(100 * (r.estimatedCostUsd || 0) / max) + '%"></span></div></td></tr>';
-      }),
-      "No proxied usage this month"
-    );
   }
 
   function chips(list, emptyMsg) {
@@ -410,15 +400,76 @@ const SCRIPT = `
     return html;
   }
 
+  // ---- Usage analytics (HelmUsage renders; this wires data + events) ---------
+
+  function usageUi() { return { range: usage.range, filters: usage.filters, metric: usage.metric, isAdmin: !!state.session.isAdmin }; }
+  function usageQuery(extra) { return HU.buildQuery(usage.range, usage.filters, extra); }
+  async function fetchUsage() {
+    var res = await Promise.all([
+      api("GET", "/api/usage/analytics" + usageQuery()),
+      api("GET", "/api/usage/logs" + usageQuery({ limit: usage.pageSize, offset: usage.offset })),
+    ]);
+    usage.data = res[0];
+    usage.logs = res[1];
+  }
   async function viewUsage() {
-    var u = await api("GET", "/api/usage");
-    return '<div class="grid kpis">' +
-      kpi("Requests", num(u.totals.requests), "since " + esc(u.since.slice(0, 10))) +
-      kpi("Input tokens", num(u.totals.inputTokens), "") +
-      kpi("Output tokens", num(u.totals.outputTokens), "") +
-      kpi("Audio", num(Math.round(u.totals.audioSeconds / 60)) + " min", "dictation") +
-      kpi("Est. cost", usd(u.totals.estimatedCostUsd), "list-price estimate") +
-      "</div>" + card("Token & API usage by user / provider", u.rows.length, usageTable(u.rows));
+    await fetchUsage();
+    return '<div id="usage-root">' + HU.render(usage.data, usage.logs, usageUi()) + "</div>";
+  }
+  function paintUsageCharts() {
+    if (state.tab === "usage") HU.paintCharts(document.getElementById("usage-root"), usage.data, usageUi());
+  }
+  function syncUsageHash() {
+    try { history.replaceState(null, "", HU.stateToHash(usage.range, usage.filters)); } catch (e) {}
+  }
+  /** Re-query with the current range / filters and repaint the tab in place (keeps scroll). */
+  async function refreshUsage(resetPage) {
+    if (resetPage) usage.offset = 0;
+    syncUsageHash();
+    var seq = ++usage.seq;
+    var host = document.getElementById("usage-root");
+    if (host) host.classList.add("u-busy");
+    try {
+      await fetchUsage();
+      if (seq !== usage.seq) return;
+      host = document.getElementById("usage-root");
+      if (!host) return;
+      HU.hideTip();
+      host.innerHTML = HU.render(usage.data, usage.logs, usageUi());
+      paintUsageCharts();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      if (host) host.classList.remove("u-busy");
+    }
+  }
+  async function pageUsageLogs(dir) {
+    usage.offset = Math.max(0, usage.offset + dir * usage.pageSize);
+    try {
+      usage.logs = await api("GET", "/api/usage/logs" + usageQuery({ limit: usage.pageSize, offset: usage.offset }));
+      var slot = document.getElementById("u-logs");
+      if (slot) slot.innerHTML = HU.logsCard(usage.logs, usageUi());
+    } catch (e) { toast(e.message); }
+  }
+  async function exportUsageCsv() {
+    var rows = [], offset = 0, total = 0;
+    toast("Preparing CSV…");
+    try {
+      do {
+        var page = await api("GET", "/api/usage/logs" + usageQuery({ limit: 200, offset: offset }));
+        total = page.total;
+        rows = rows.concat(page.rows);
+        offset += page.rows.length;
+      } while (page.rows.length && offset < total && rows.length < 10000);
+    } catch (e) { return toast(e.message); }
+    var blob = new Blob([HU.logsCsv(rows)], { type: "text/csv;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "helm-hub-usage-" + usage.range + "-" + new Date().toISOString().slice(0, 10) + ".csv";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    toast("Exported " + rows.length + " request" + (rows.length === 1 ? "" : "s") + (rows.length < total ? " (first " + rows.length + " of " + total + ")" : ""));
   }
 
   async function viewMacros() {
@@ -746,6 +797,7 @@ const SCRIPT = `
     var view = document.getElementById("view");
     try {
       view.innerHTML = await VIEWS[state.tab]();
+      if (state.tab === "usage") paintUsageCharts();
       if (state.tab === "overview" && state.session.isAdmin && state.lastOverview && state.lastOverview.cliProxy && state.lastOverview.cliProxy.enabled && !state.cliproxy) refreshCliProxy();
     } catch (e) {
       view.innerHTML = '<div class="empty" style="color:var(--danger)">' + esc(e.message) + "</div>";
@@ -800,6 +852,10 @@ const SCRIPT = `
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t) return;
+    if (t.dataset && t.dataset.uFilter) {
+      if (t.value) usage.filters[t.dataset.uFilter] = t.value; else delete usage.filters[t.dataset.uFilter];
+      return refreshUsage(true);
+    }
     if (t.id === "template-import-file") {
       var file = t.files && t.files[0];
       if (!file) return;
@@ -886,13 +942,47 @@ const SCRIPT = `
     if (act === "unset") { SF.setAt(tpl.draft, path, undefined); clearErrorsUnder(key); return paintTemplate(); }
   });
 
+  // Usage tab actions: range presets, metric switch, filter chips, cross-filter rows, paging, CSV.
+  function usageAction(el) {
+    var act = el.dataset.uAct;
+    if (act === "range") { usage.range = el.dataset.uRange; return refreshUsage(true); }
+    if (act === "metric") {
+      usage.metric = el.dataset.uMetric;
+      var root = document.getElementById("usage-root");
+      if (root) root.innerHTML = HU.render(usage.data, usage.logs, usageUi());
+      return paintUsageCharts();
+    }
+    if (act === "clear") { delete usage.filters[el.dataset.uKey]; return refreshUsage(true); }
+    if (act === "reset") { usage.filters = {}; return refreshUsage(true); }
+    if (act === "xf") {
+      var set = {};
+      try { set = JSON.parse(el.dataset.uSet || "{}"); } catch (e) {}
+      Object.keys(set).forEach(function (k) { if (set[k] != null && set[k] !== "") usage.filters[k] = set[k]; });
+      return refreshUsage(true);
+    }
+    if (act === "page") return pageUsageLogs(Number(el.dataset.uDir) || 0);
+    if (act === "export") return exportUsageCsv();
+  }
+  document.addEventListener("click", function (ev) {
+    var el = ev.target.closest("[data-u-act]");
+    if (el && !el.disabled) usageAction(el);
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    var el = ev.target && ev.target.closest ? ev.target.closest("tr[data-u-act]") : null;
+    if (el) { ev.preventDefault(); usageAction(el); }
+  });
+  HU.attachTooltips(document);
+  var resizeTimer = null;
+  window.addEventListener("resize", function () { clearTimeout(resizeTimer); resizeTimer = setTimeout(paintUsageCharts, 150); });
+
   document.addEventListener("click", async function (ev) {
     var el = ev.target.closest("[data-tab],[data-act],[data-copy]");
     if (!el) return;
     if (el.dataset.copy !== undefined) return copy(el.dataset.copy);
     if (el.dataset.tab) {
       state.tab = el.dataset.tab;
-      try { history.replaceState(null, "", "#" + state.tab); } catch (e) {}
+      try { history.replaceState(null, "", state.tab === "usage" ? HU.stateToHash(usage.range, usage.filters) : "#" + state.tab); } catch (e) {}
       return render();
     }
     var act = el.dataset.act;
@@ -900,6 +990,7 @@ const SCRIPT = `
       if (act === "logout") {
         saveKey(null); state.key = null; state.session = null; state.reveal = null; state.cliproxy = null; state.lastOverview = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
+        usage.data = null; usage.logs = null; usage.offset = 0;
         return renderLogin();
       }
       if (act === "refresh") { state.cliproxy = null; return render(); }
@@ -948,12 +1039,23 @@ const SCRIPT = `
     } catch (e) { toast(e.message); }
   });
 
-  // Deep links: /dashboard#template opens the Master Template tab (e.g. from Helm Desktop).
-  function tabFromHash() { var h = (location.hash || "").replace(/^#/, ""); return VIEWS[h] ? h : null; }
+  // Deep links: /dashboard#template opens the Master Template tab (e.g. from Helm Desktop);
+  // /dashboard#usage?range=7d&provider=anthropic opens Usage with those filters.
+  function tabFromHash() { var h = (location.hash || "").replace(/^#/, "").split("?")[0]; return VIEWS[h] ? h : null; }
+  function usageFromHash() {
+    if (tabFromHash() !== "usage") return false;
+    var st = HU.hashToState(location.hash);
+    var changed = st.range !== usage.range || JSON.stringify(st.filters) !== JSON.stringify(usage.filters);
+    usage.range = st.range; usage.filters = st.filters;
+    return changed;
+  }
   state.tab = tabFromHash() || state.tab;
+  usageFromHash();
   window.addEventListener("hashchange", function () {
     var t = tabFromHash();
+    var usageChanged = usageFromHash();
     if (t && t !== state.tab) { state.tab = t; if (state.session) render(); }
+    else if (t === "usage" && usageChanged && state.session) refreshUsage(true);
   });
 
   var saved = loadKey();
@@ -973,7 +1075,7 @@ export function renderDashboardHtml(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Helm Hub</title>
-<style>${STYLE}${TEMPLATE_FORM_STYLE}</style>
+<style>${STYLE}${TEMPLATE_FORM_STYLE}${USAGE_DASHBOARD_STYLE}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -981,6 +1083,7 @@ export function renderDashboardHtml(): string {
 <script id="helm-starter-template" type="application/json">${inlineJson(STARTER_MASTER_TEMPLATE)}</script>
 <script id="helm-template-schema" type="application/json">${inlineJson(getHubMasterTemplateJsonSchema())}</script>
 <script>${TEMPLATE_FORM_SCRIPT}
+${USAGE_DASHBOARD_SCRIPT}
 ${SCRIPT}</script>
 </body>
 </html>`;
