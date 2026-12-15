@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import {
   type HubEventScope,
-  type HubMacroRunReport,
+  type HubAutomationRunReport,
   type HubNPlusOneWarning,
   type HubQueuedEvent,
   type HubRole,
@@ -15,8 +15,8 @@ import {
 
 /**
  * Hub storage: one SQLite file (WAL) holding users, hashed API keys, the
- * durable webhook event queue + per-device cursors + atomic macro claims,
- * macro run telemetry, issue reports, and proxy usage logs.
+ * durable webhook event queue + per-device cursors + atomic automation claims,
+ * automation run telemetry, issue reports, and proxy usage logs.
  */
 
 /** Ordered schema migrations; `PRAGMA user_version` records the last one applied. Exported for upgrade tests. */
@@ -212,6 +212,32 @@ ALTER TABLE hub_usage_logs ADD COLUMN cache_savings_usd REAL NOT NULL DEFAULT 0;
 CREATE INDEX hub_usage_provider_model_time ON hub_usage_logs(provider, model, created_at);
 `,
   },
+  {
+    // Apps & Automations rename: run telemetry, event claims, issues and the
+    // Master Template's pinned list move off the retired "macro" naming.
+    version: 6,
+    sql: `
+ALTER TABLE hub_macro_runs RENAME TO hub_automation_runs;
+ALTER TABLE hub_automation_runs RENAME COLUMN macro_id TO automation_id;
+ALTER TABLE hub_automation_runs RENAME COLUMN macro_name TO automation_name;
+DROP INDEX IF EXISTS hub_macro_runs_macro;
+DROP INDEX IF EXISTS hub_macro_runs_user;
+CREATE INDEX IF NOT EXISTS hub_automation_runs_automation ON hub_automation_runs(automation_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS hub_automation_runs_user ON hub_automation_runs(user_id, started_at DESC);
+
+ALTER TABLE hub_event_claims RENAME COLUMN macro_id TO automation_id;
+
+ALTER TABLE hub_issues RENAME COLUMN macro_id TO automation_id;
+UPDATE hub_issues SET kind = 'automation_bug' WHERE kind = 'macro_bug';
+
+UPDATE hub_settings
+SET value_json = json_remove(
+  json_set(value_json, '$.pinnedSharedAutomations', json(json_extract(value_json, '$.pinnedSharedMacros'))),
+  '$.pinnedSharedMacros'
+)
+WHERE json_valid(value_json) AND json_type(value_json, '$.pinnedSharedMacros') = 'array';
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -381,8 +407,8 @@ interface EventRow {
 
 interface RunRow {
   run_id: string;
-  macro_id: string;
-  macro_name: string;
+  automation_id: string;
+  automation_name: string;
   user_id: string | null;
   device_id: string;
   trigger_kind: string;
@@ -405,7 +431,7 @@ interface IssueRow {
   severity: string;
   title: string;
   description: string;
-  macro_id: string | null;
+  automation_id: string | null;
   run_id: string | null;
   mcp_server_id: string | null;
   mcp_tool: string | null;
@@ -463,11 +489,11 @@ const toEvent = (r: EventRow): StoredHubEvent => ({
   receivedAt: r.received_at,
 });
 
-const toRun = (r: RunRow): HubMacroRunReport =>
+const toRun = (r: RunRow): HubAutomationRunReport =>
   ({
     runId: r.run_id,
-    macroId: r.macro_id,
-    macroName: r.macro_name,
+    automationId: r.automation_id,
+    automationName: r.automation_name,
     ...(r.user_id ? { userId: r.user_id } : {}),
     deviceId: r.device_id,
     triggerKind: r.trigger_kind,
@@ -480,7 +506,7 @@ const toRun = (r: RunRow): HubMacroRunReport =>
     sqlCount: r.sql_count,
     nPlusOneWarnings: parseJson<HubNPlusOneWarning[]>(r.n_plus_one_json, []),
     error: r.error,
-  }) as HubMacroRunReport;
+  }) as HubAutomationRunReport;
 
 const toIssue = (r: IssueRow): IssueReport =>
   ({
@@ -489,7 +515,7 @@ const toIssue = (r: IssueRow): IssueReport =>
     severity: r.severity,
     title: r.title,
     description: r.description,
-    ...(r.macro_id ? { macroId: r.macro_id } : {}),
+    ...(r.automation_id ? { automationId: r.automation_id } : {}),
     ...(r.run_id ? { runId: r.run_id } : {}),
     ...(r.mcp_server_id ? { mcpServerId: r.mcp_server_id } : {}),
     ...(r.mcp_tool ? { mcpTool: r.mcp_tool } : {}),
@@ -957,21 +983,21 @@ export class HubStore {
     return this.getCursor(userId, deviceId);
   }
 
-  /** Atomic first-writer-wins claim of (macro, event). */
-  claimEvent(input: { macroId: string; eventId: string; userId: string; deviceId: string }): {
+  /** Atomic first-writer-wins claim of (automation, event). */
+  claimEvent(input: { automationId: string; eventId: string; userId: string; deviceId: string }): {
     claimed: boolean;
     claimedByUserId: string;
     claimedByDeviceId: string;
   } {
     this.raw
       .query(
-        `INSERT OR IGNORE INTO hub_event_claims (macro_id, event_id, claimed_by_user_id, claimed_by_device_id, claimed_at)
-         VALUES ($macro, $event, $user, $device, $now)`,
+        `INSERT OR IGNORE INTO hub_event_claims (automation_id, event_id, claimed_by_user_id, claimed_by_device_id, claimed_at)
+         VALUES ($automation, $event, $user, $device, $now)`,
       )
-      .run({ macro: input.macroId, event: input.eventId, user: input.userId, device: input.deviceId, now: nowIso() });
+      .run({ automation: input.automationId, event: input.eventId, user: input.userId, device: input.deviceId, now: nowIso() });
     const row = this.raw
-      .query("SELECT claimed_by_user_id, claimed_by_device_id FROM hub_event_claims WHERE macro_id = ? AND event_id = ?")
-      .get(input.macroId, input.eventId) as { claimed_by_user_id: string; claimed_by_device_id: string };
+      .query("SELECT claimed_by_user_id, claimed_by_device_id FROM hub_event_claims WHERE automation_id = ? AND event_id = ?")
+      .get(input.automationId, input.eventId) as { claimed_by_user_id: string; claimed_by_device_id: string };
     return {
       claimed: row.claimed_by_user_id === input.userId && row.claimed_by_device_id === input.deviceId,
       claimedByUserId: row.claimed_by_user_id,
@@ -983,22 +1009,22 @@ export class HubStore {
     return (this.raw.query("SELECT COUNT(*) AS n FROM hub_events").get() as { n: number }).n;
   }
 
-  // -- macro runs ----------------------------------------------------------
+  // -- automation runs ----------------------------------------------------------
 
   /** Insert a run report; re-reporting the same `runId` is a no-op (returns false). */
-  insertRun(report: HubMacroRunReport): boolean {
+  insertRun(report: HubAutomationRunReport): boolean {
     const result = this.raw
       .query(
-        `INSERT INTO hub_macro_runs (run_id, macro_id, macro_name, user_id, device_id, trigger_kind, status, started_at, finished_at,
+        `INSERT INTO hub_automation_runs (run_id, automation_id, automation_name, user_id, device_id, trigger_kind, status, started_at, finished_at,
            duration_ms, mcp_calls, rows_returned, sql_count, n_plus_one_count, n_plus_one_json, error, received_at)
-         VALUES ($run, $macro, $name, $user, $device, $trigger, $status, $started, $finished,
+         VALUES ($run, $automation, $name, $user, $device, $trigger, $status, $started, $finished,
            $duration, $calls, $rows, $sql, $n1count, $n1json, $error, $now)
          ON CONFLICT (run_id) DO NOTHING`,
       )
       .run({
         run: report.runId,
-        macro: report.macroId,
-        name: report.macroName,
+        automation: report.automationId,
+        name: report.automationName,
         user: report.userId ?? null,
         device: report.deviceId,
         trigger: report.triggerKind,
@@ -1017,22 +1043,22 @@ export class HubStore {
     return result.changes > 0;
   }
 
-  listRuns(filter: { userId?: string | undefined; macroId?: string | undefined; limit: number }): HubMacroRunReport[] {
+  listRuns(filter: { userId?: string | undefined; automationId?: string | undefined; limit: number }): HubAutomationRunReport[] {
     const where: string[] = [];
     const params: Record<string, string | number> = { limit: filter.limit };
     if (filter.userId) {
       where.push("user_id = $user");
       params.user = filter.userId;
     }
-    if (filter.macroId) {
-      where.push("macro_id = $macro");
-      params.macro = filter.macroId;
+    if (filter.automationId) {
+      where.push("automation_id = $automation");
+      params.automation = filter.automationId;
     }
-    const sql = `SELECT * FROM hub_macro_runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started_at DESC LIMIT $limit`;
+    const sql = `SELECT * FROM hub_automation_runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started_at DESC LIMIT $limit`;
     return (this.raw.query(sql).all(params) as RunRow[]).map(toRun);
   }
 
-  runStats(since: string): { total: number; sinceCount: number; errorsSince: number; nPlusOneRunsSince: number; nPlusOneWarningsSince: number; activeMacros: number } {
+  runStats(since: string): { total: number; sinceCount: number; errorsSince: number; nPlusOneRunsSince: number; nPlusOneWarningsSince: number; activeAutomations: number } {
     const row = this.raw
       .query(
         `SELECT COUNT(*) AS total,
@@ -1040,8 +1066,8 @@ export class HubStore {
            SUM(CASE WHEN started_at >= $since AND status != 'ok' THEN 1 ELSE 0 END) AS errors_since,
            SUM(CASE WHEN started_at >= $since AND n_plus_one_count > 0 THEN 1 ELSE 0 END) AS n1_runs,
            SUM(CASE WHEN started_at >= $since THEN n_plus_one_count ELSE 0 END) AS n1_warnings,
-           COUNT(DISTINCT CASE WHEN started_at >= $since THEN macro_id END) AS active_macros
-         FROM hub_macro_runs`,
+           COUNT(DISTINCT CASE WHEN started_at >= $since THEN automation_id END) AS active_automations
+         FROM hub_automation_runs`,
       )
       .get({ since }) as Record<string, number | null>;
     return {
@@ -1050,14 +1076,14 @@ export class HubStore {
       errorsSince: row.errors_since ?? 0,
       nPlusOneRunsSince: row.n1_runs ?? 0,
       nPlusOneWarningsSince: row.n1_warnings ?? 0,
-      activeMacros: row.active_macros ?? 0,
+      activeAutomations: row.active_automations ?? 0,
     };
   }
 
-  /** Per-macro rollup over runs since `since`, most recently run first. */
-  macroSummaries(since: string, limit: number): {
-    macroId: string;
-    macroName: string;
+  /** Per-automation rollup over runs since `since`, most recently run first. */
+  automationSummaries(since: string, limit: number): {
+    automationId: string;
+    automationName: string;
     runs: number;
     errors: number;
     nPlusOneWarnings: number;
@@ -1067,15 +1093,15 @@ export class HubStore {
   }[] {
     const rows = this.raw
       .query(
-        `SELECT macro_id, MAX(macro_name) AS macro_name, COUNT(*) AS runs,
+        `SELECT automation_id, MAX(automation_name) AS automation_name, COUNT(*) AS runs,
            SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors,
            SUM(n_plus_one_count) AS n1, AVG(duration_ms) AS avg_ms, MAX(started_at) AS last_run_at,
-           (SELECT status FROM hub_macro_runs r2 WHERE r2.macro_id = r.macro_id ORDER BY started_at DESC LIMIT 1) AS last_status
-         FROM hub_macro_runs r WHERE started_at >= $since GROUP BY macro_id ORDER BY last_run_at DESC LIMIT $limit`,
+           (SELECT status FROM hub_automation_runs r2 WHERE r2.automation_id = r.automation_id ORDER BY started_at DESC LIMIT 1) AS last_status
+         FROM hub_automation_runs r WHERE started_at >= $since GROUP BY automation_id ORDER BY last_run_at DESC LIMIT $limit`,
       )
       .all({ since, limit }) as {
-      macro_id: string;
-      macro_name: string;
+      automation_id: string;
+      automation_name: string;
       runs: number;
       errors: number;
       n1: number;
@@ -1084,8 +1110,8 @@ export class HubStore {
       last_status: string;
     }[];
     return rows.map((r) => ({
-      macroId: r.macro_id,
-      macroName: r.macro_name,
+      automationId: r.automation_id,
+      automationName: r.automation_name,
       runs: r.runs,
       errors: r.errors,
       nPlusOneWarnings: r.n1,
@@ -1101,12 +1127,12 @@ export class HubStore {
   upsertIssue(issue: IssueReport): IssueReport {
     this.raw
       .query(
-        `INSERT INTO hub_issues (id, user_id, device_id, kind, severity, title, description, macro_id, run_id, mcp_server_id,
+        `INSERT INTO hub_issues (id, user_id, device_id, kind, severity, title, description, automation_id, run_id, mcp_server_id,
            mcp_tool, status, attachments_json, created_at, updated_at)
-         VALUES ($id, $user, $device, $kind, $severity, $title, $description, $macro, $run, $server, $tool, $status,
+         VALUES ($id, $user, $device, $kind, $severity, $title, $description, $automation, $run, $server, $tool, $status,
            $attachments, $created, $updated)
          ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, severity = excluded.severity, title = excluded.title,
-           description = excluded.description, macro_id = excluded.macro_id, run_id = excluded.run_id,
+           description = excluded.description, automation_id = excluded.automation_id, run_id = excluded.run_id,
            mcp_server_id = excluded.mcp_server_id, mcp_tool = excluded.mcp_tool,
            attachments_json = excluded.attachments_json, updated_at = excluded.updated_at
          WHERE IFNULL(hub_issues.user_id, '') = IFNULL(excluded.user_id, '')`,
@@ -1119,7 +1145,7 @@ export class HubStore {
         severity: issue.severity,
         title: issue.title,
         description: issue.description,
-        macro: issue.macroId ?? null,
+        automation: issue.automationId ?? null,
         run: issue.runId ?? null,
         server: issue.mcpServerId ?? null,
         tool: issue.mcpTool ?? null,

@@ -2,15 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  BUILDER_ROLE, newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type DecisionRequest,
-  type Thread, type ThreadId, type ThreadMessage, type WebApp,
-} from "@helm/protocol";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type SecretRequest, type Thread, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { Toast, toastPlacement } from "../components/AppShell";
-import { AgentDrawer, AgentSwitcher, clampDrawerWidth, DRAWER_DEFAULT_WIDTH } from "../components/AgentDrawer";
+import { AgentDrawer, clampDrawerWidth, DRAWER_DEFAULT_WIDTH, HelmDrawerTitle } from "../components/AgentDrawer";
 import { MessageRow } from "../components/ThreadMessages";
 import { BrowserView, LoadingStrip } from "../views/BrowserView";
 import { BrowserTabRow } from "../components/SidebarNav";
@@ -168,18 +166,16 @@ describe("agent drawer", () => {
     expect(clampDrawerWidth(Number.NaN)).toBe(DRAWER_DEFAULT_WIDTH);
   });
 
-  test("flags agents waiting on an approval with a static dot and a labelled option", () => {
-    const decision = {
-      id: newId("decision"), roleId: builder.id, requesterType: "agent", requesterName: "Builder", actionTool: "github.merge", actionTarget: "x",
-      actionDigest: "abc", riskClass: "code_merge", summary: "Merge", previewPayload: {}, urgentBypass: false, status: "pending", createdAt: nowIso(),
-    } as unknown as DecisionRequest;
-    renderState({ mode: "live", roles: [orchestrator, builder], defaultRoleId: orchestrator.id, decisions: [decision] });
+  test("flags Helm waiting on secure input with a static dot", () => {
+    const request = {
+      id: "sreq_1", roleId: builder.id, title: "Connect Linear", reason: "Need a key.", delivery: "secretRef", status: "pending", createdAt: nowIso(),
+      fields: [{ name: "api_key", label: "API key", secret: true, required: true }],
+    } as unknown as SecretRequest;
+    renderState({ mode: "live", roles: [orchestrator, builder], defaultRoleId: orchestrator.id, secretRequests: [request] });
     const html = renderToStaticMarkup(<AgentDrawer />);
     expect(html).toContain("data-drawer-waiting");
-    const list = renderToStaticMarkup(<AgentSwitcher roles={[orchestrator, builder]} role={orchestrator} waiting={new Set([builder.id])} onPick={() => {}} defaultOpen />);
-    expect(list).toContain(`aria-label="${builder.name}, needs approval"`);
-    expect(list).toContain("Needs approval");
-    expect(list).not.toContain(`aria-label="${orchestrator.name}, needs approval"`);
+    expect(html).toContain('aria-label="Helm needs your input"');
+    expect(renderToStaticMarkup(<HelmDrawerTitle role={orchestrator} />)).not.toContain("data-drawer-waiting");
     const source = readFileSync(join(import.meta.dir, "..", "components/AgentDrawer.tsx"), "utf8");
     expect(source).not.toMatch(/bg-warn[^"]*animate-/);
     expect(source).toContain('"helm.agentDrawerWidth"');

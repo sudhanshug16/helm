@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  newId, nowIso, ORCHESTRATOR_ROLE, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread,
-  type ThreadId, type ThreadMessage, type ToolCall,
-} from "@helm/protocol";
+import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { applyEvent, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import {
   formatToolDuration, LiveToolFeed, selectStreamSignal, streamBlocks, ThreadMessages, ToolCallRow, toolCallUnsettled,

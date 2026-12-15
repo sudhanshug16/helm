@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentId, MemoryFactType, MemoryScope, MuseBundleFile, MuseImportSummary } from "@helm/protocol";
+import { slugifySkillName, type AgentId, type MemoryFactType, type MemoryScope, type MuseBundleFile, type MuseImportSummary } from "@helm/protocol";
 import type { HelmCore } from "../core";
 import { sha256Hex } from "../util/canonical";
 import { HelmError } from "../util/errors";
@@ -12,11 +12,12 @@ import { importHelmV1FromJson, importHelmV1FromSqlite, type HelmV1ImportReport }
 /* A Muse handoff export is a directory like:                                 */
 /*   tasks.json | helm-v1.json | board.sqlite      task board (Helm v1 shape) */
 /*   MEMORY.md AGENTS.md USER.md TOOLS.md WORKFLOW.md owner-queue.md          */
-/*   custom-skills/<name>/SKILL.md                 living guides              */
+/*   custom-skills/<name>/SKILL.md                 skills (`skills` table)    */
 /*   memory/YYYY-MM-DD.md memory/people/*.md memory/groups/*.md               */
 /* Every document lands in all three memory tiers: a lossless Tier 1 episode */
 /* (FTS5 + vector searchable), Tier 2 facts with file/section provenance,    */
-/* and (for guides / core docs) a Tier 3 working-memory block. Everything is */
+/* and (for core docs) a Tier 3 working-memory block; SKILL.md files become  */
+/* first-class skills instead. Everything is                                 */
 /* written through the op log, so it replicates to every mesh pod.           */
 /* -------------------------------------------------------------------------- */
 
@@ -67,7 +68,7 @@ export function isSecretFileName(name: string): boolean {
 
 /* ------------------------------- markdown -------------------------------- */
 
-type FactMode = "rules" | "memory" | "profile" | "queue" | "skill" | "daily" | "person" | "group" | "note";
+type FactMode = "rules" | "memory" | "profile" | "queue" | "daily" | "person" | "group" | "note";
 
 interface Bullet {
   /** Heading path, outermost first (without the doc title). */
@@ -228,7 +229,7 @@ function factsFor(doc: ParsedDoc, ctx: { path: string; subject: string; mode: Fa
       });
       continue;
     }
-    if (rule || ctx.mode === "rules" || ctx.mode === "skill") {
+    if (rule || ctx.mode === "rules") {
       specs.push({
         entity: ctx.subject,
         predicate: sectionSlug ? `rule:${sectionSlug}` : "rule",
@@ -278,7 +279,7 @@ function factsFor(doc: ParsedDoc, ctx: { path: string; subject: string; mode: Fa
 interface DocPlan {
   path: string;
   content: string;
-  kind: "core_doc" | "skill_guide" | "daily_note" | "person_note" | "group_note" | "note";
+  kind: "core_doc" | "daily_note" | "person_note" | "group_note" | "note";
   mode: FactMode;
   subject: string;
   title: string;
@@ -310,6 +311,7 @@ const emptySummary = (): MuseImportSummary => ({
   episodesImported: 0,
   factsImported: 0,
   workingBlocksUpdated: 0,
+  skillsUpserted: 0,
   skippedSecretFiles: [],
   documentsUnchanged: 0,
   factsRetracted: 0,
@@ -321,45 +323,12 @@ const posix = (p: string) => p.replace(/\\/g, "/").replace(/^\.?\/+/, "");
 const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
 const dirName = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 
-function resolveSkillRole(core: HelmCore, name: string, doc: ParsedDoc): AgentId | undefined {
-  const declared = doc.frontmatter.role ?? doc.frontmatter.roles ?? doc.frontmatter.agent ?? doc.frontmatter.owner_role;
-  const roles = core.roles.list();
-  const candidates = [
-    ...(declared ? declared.replace(/[[\]]/g, "").split(/[,\s]+/) : []),
-    ...name.toLowerCase().split(/[^a-z0-9]+/),
-  ].filter(Boolean);
-  for (const c of candidates) {
-    const hit = roles.find((r) => r.slug === c.toLowerCase() || r.name.toLowerCase() === c.toLowerCase());
-    if (hit) return hit.id;
-  }
-  return undefined;
-}
-
 /** Decide how a markdown file is imported, or `undefined` to ignore it. */
-function planDocument(core: HelmCore, path: string, content: string): DocPlan | undefined {
+function planDocument(path: string, content: string): DocPlan | undefined {
   const name = baseName(path);
   const dir = dirName(path);
   const segments = path.split("/");
   const parsed = parseMarkdown(content);
-
-  const skill = /(?:^|\/)(?:custom-skills|skills)\/([^/]+)\/SKILL\.md$/i.exec(path);
-  if (skill) {
-    const skillName = parsed.frontmatter.name || skill[1]!;
-    const roleId = resolveSkillRole(core, skillName, parsed);
-    return {
-      path,
-      content,
-      kind: "skill_guide",
-      mode: "skill",
-      subject: `guide:${slug(skillName)}`,
-      title: parsed.title ?? skillName,
-      scopeRoleId: roleId,
-      block: roleId ? { scope: "role", scopeId: roleId, label: `guide:${slug(skillName)}` } : { scope: "global", scopeId: "global", label: `guide:${slug(skillName)}` },
-      extraFacts: parsed.frontmatter.description
-        ? [{ entity: `guide:${slug(skillName)}`, predicate: "description", object: parsed.frontmatter.description, factType: "entity", multiValued: false }]
-        : [],
-    };
-  }
 
   const memIdx = segments.indexOf("memory");
   if (memIdx >= 0 && /\.md$/i.test(name)) {
@@ -613,10 +582,43 @@ export function importMuseBundle(core: HelmCore, bundle: MuseBundle): MuseImport
   return summary;
 }
 
+/* --------------------------------- skills -------------------------------- */
+
+const SKILL_PATH = /(?:^|\/)(?:custom-skills|skills)\/([^/]+)\/SKILL\.md$/i;
+
+/**
+ * `custom-skills/<name>/SKILL.md` → a first-class skill (slug from the frontmatter `name` or the
+ * directory). Written straight to `skills` (no memory episode, facts or working block); re-importing
+ * identical content is a no-op, changed content updates the skill in place.
+ */
+function importSkill(core: HelmCore, path: string, content: string, summary: MuseImportSummary): boolean {
+  const match = SKILL_PATH.exec(path);
+  if (!match) return false;
+  const parsed = parseMarkdown(content);
+  const name = parsed.frontmatter.name || match[1]!;
+  const slug = slugifySkillName(name);
+  const body = content.replace(/\r\n?/g, "\n").trim();
+  const title = (parsed.title ?? name).slice(0, 120);
+  const description = (parsed.frontmatter.description ?? "").slice(0, 500);
+  const existing = core.skills.getBySlug(slug);
+  if (existing && !existing.archivedAt && existing.body === body && existing.title === title && existing.description === description) {
+    summary.documentsUnchanged++;
+    return true;
+  }
+  if (existing?.builtin) {
+    summary.warnings.push(`${path}: skill "${slug}" is built in; rename the imported skill to keep both`);
+    return true;
+  }
+  core.skills.upsert({ slug, title, description, body });
+  summary.skillsUpserted = (summary.skillsUpserted ?? 0) + 1;
+  return true;
+}
+
 function importPlanned(core: HelmCore, path: string, content: string, summary: MuseImportSummary): void {
   if (!content.trim()) return;
   try {
-    const plan = planDocument(core, path, content);
+    if (importSkill(core, path, content, summary)) return;
+    const plan = planDocument(path, content);
     if (plan) importDocument(core, plan, summary);
   } catch (e) {
     summary.warnings.push(`${path}: ${(e as Error).message}`);

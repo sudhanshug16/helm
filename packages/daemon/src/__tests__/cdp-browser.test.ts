@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { BrowserAction, BrowserStreamClientMessage, newId, ORCHESTRATOR_ROLE, WEB_APPS_SETTING_KEY, type WebApp } from "@helm/protocol";
+import { BrowserAction, BrowserStreamClientMessage, newId, WEB_APPS_SETTING_KEY, type WebApp } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";

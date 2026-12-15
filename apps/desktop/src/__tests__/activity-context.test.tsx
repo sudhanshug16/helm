@@ -99,11 +99,11 @@ describe("deriveActivityView", () => {
     expect(deriveActivityView(snapshot({ section: "agents", agentRoleId: "agt_builder" as never })))
       .toEqual({ kind: "agent", section: "agents", title: "Builder", subtitle: "@builder", entityId: "agt_builder" });
     expect(deriveActivityView(snapshot({ section: "inbox" }))).toEqual({ kind: "inbox", section: "inbox", title: "Inbox" });
-    expect(deriveActivityView(snapshot({ section: "macros" }))).toEqual({ kind: "macro", section: "macros", title: "Apps" });
-    expect(deriveActivityView(snapshot({ section: "macros", viewDetail: { section: "macros", entityId: "refund-lookup", title: "Refund lookup" } })))
-      .toEqual({ kind: "macro", section: "macros", title: "Refund lookup", entityId: "refund-lookup" });
+    expect(deriveActivityView(snapshot({ section: "apps" }))).toEqual({ kind: "app", section: "apps", title: "Apps" });
+    expect(deriveActivityView(snapshot({ section: "apps", viewDetail: { section: "apps", entityId: "refund-lookup", title: "Refund lookup" } })))
+      .toEqual({ kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" });
     // A stale selection from another section is ignored.
-    expect(deriveActivityView(snapshot({ section: "clips", viewDetail: { section: "macros", entityId: "x" } })))
+    expect(deriveActivityView(snapshot({ section: "clips", viewDetail: { section: "apps", entityId: "x" } })))
       .toEqual({ kind: "clip", section: "clips", title: "Clips" });
     expect(deriveActivityView(snapshot({ section: "memory", memoryEntity: "acme" })))
       .toEqual({ kind: "memory", section: "memory", title: "Memory", subtitle: "acme", entityId: "acme" });
@@ -115,19 +115,19 @@ describe("deriveActivityView", () => {
 /* -------------------------------- tracker ---------------------------------- */
 
 describe("ActivityTracker", () => {
-  test("records visits across Web Apps, Browser, Board/Task, threads, Macros, Clips and Settings with dwell times", async () => {
+  test("records visits across Web Apps, Browser, Board/Task, threads, Automations, Clips and Settings with dwell times", async () => {
     const h = harness();
     await h.go({ section: "app", activeAppId: "app_slack" }, 5_000);
     await h.go({ section: "app", activeAppId: "app_admin" }, 10_000);
     await h.go({ section: "browser", activeBrowserTabId: 9 }, 2_000);
     await h.go({ section: "board", taskId: "task_01" as never }, 3_000);
     await h.go({ section: "agents", threadId: "thr_01" as never }, 4_000);
-    await h.go({ section: "macros", viewDetail: { section: "macros", entityId: "refund-lookup", title: "Refund lookup" } }, 1_000);
+    await h.go({ section: "apps", viewDetail: { section: "apps", entityId: "refund-lookup", title: "Refund lookup" } }, 1_000);
     await h.go({ section: "clips" }, 1_000);
     await h.go({ section: "settings", settingsTab: "dictation" }, 1_000);
 
     const recent = h.tracker.getRecentActivity(20);
-    expect(recent.map((e) => e.kind)).toEqual(["settings", "clip", "macro", "thread", "task", "browser_tab", "web_app", "web_app"]);
+    expect(recent.map((e) => e.kind)).toEqual(["settings", "clip", "app", "thread", "task", "browser_tab", "web_app", "web_app"]);
     expect(recent.map((e) => e.dwellMs)).toEqual([undefined, 1_000, 1_000, 4_000, 3_000, 2_000, 10_000, 5_000]);
     expect(recent.at(-1)).toMatchObject({ appName: "Slack", tabId: 3, ts: new Date(T0).toISOString(), source: "desktop" });
 
@@ -244,7 +244,7 @@ const recentFixture: UserActivityInput[] = [
   { id: "c", ts: iso(130), kind: "task", section: "board", title: "Fix refund webhook", subtitle: "T-12", entityId: "task_01" },
   { id: "d", ts: iso(200), kind: "web_app", section: "app", title: "#ops", appId: "app_slack", appName: "Slack", tabId: 3, url: "https://app.slack.com/client/T1/C1" },
   { id: "e", ts: iso(300), kind: "thread", section: "agents", title: "Deploy plan", subtitle: "@builder", entityId: "thr_01" },
-  { id: "f", ts: iso(400), kind: "macro", section: "macros", title: "Refund lookup", entityId: "refund-lookup" },
+  { id: "f", ts: iso(400), kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" },
 ];
 
 describe("formatTalkToAgentMessage", () => {
@@ -263,7 +263,7 @@ describe("formatTalkToAgentMessage", () => {
       '- 15s ago: Slack — "#ops" (tabId=3)',
       '- 2m ago: Board task "Fix refund webhook" (T-12, taskId=task_01)',
       '- 5m ago: Agent thread "Deploy plan" with @builder (threadId=thr_01)',
-      '- 6m ago: Macro "Refund lookup" (macroId=refund-lookup)',
+      '- 6m ago: App "Refund lookup" (appId=refund-lookup)',
       "(Captured when I started talking. Fuller history: helm_user_activity.)",
       "</helm_view_context>",
     ].join("\n"));

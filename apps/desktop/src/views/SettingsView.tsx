@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  Activity, ArrowUpRight, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, Play, Plug, Plus, RefreshCw, Server, Settings2, ShieldCheck, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, Play, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -10,12 +10,14 @@ import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, RoleAvatar, Segme
 import { isDesktop } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
-import { ApprovalSettings } from "./ApprovalSettings";
 import { BrowserSettings } from "./BrowserSettings";
 import { DictationSettings } from "./DictationSettings";
+import { HabitsSettings } from "./HabitsSettings";
 import { PermissionsSettings } from "./PermissionsSettings";
 import { HubSettings } from "./HubSettings";
+import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
+import { SkillsSettings } from "./SkillsSettings";
 import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
 import { errorText, upsert, useHelmStore, type SettingsTab } from "../store/useHelmStore";
@@ -429,14 +431,15 @@ function RunsOverview() {
 
 export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
-  { id: "approvals", label: "Approvals", icon: ShieldCheck, description: "How agent actions get approved: open & automatic, a decision model, or you." },
+  { id: "habits", label: "Habits", icon: Repeat, description: "What Helm may do without asking. High-impact actions are confirmed in plain chat unless a habit allows them." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "OS hardware access (mic, camera, screen), per-site allow/block rules, and live OS-vs-site activity log." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
   { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
   { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, universal webhooks, LLM / dictation proxy, shared scripts, and issue reports." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
-  { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Local ACP harnesses, run registry, and token spend." },
+  { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
+  { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
   { id: "secrets", label: "Secrets & Data", icon: KeyRound, description: "Write-only pod secrets and history imports." },
   { id: "updates", label: "Updates", icon: Download, description: "Helm releases for every pod and connected client." },
 ] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; description: string }[];
@@ -445,14 +448,15 @@ export const SETTINGS_TABS = [
 function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
     case "general": return <GeneralSettings />;
-    case "approvals": return <ApprovalSettings />;
+    case "habits": return <HabitsSettings />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
     case "browser": return <BrowserSettings />;
     case "pods": return <><LocalEnginePanel /><PodsPanel /><BrowserControlPanel /></>;
     case "hub": return <HubSettings />;
     case "integrations": return <IntegrationsSettings />;
-    case "harnesses": return <><HarnessesPanel /><RunsOverview /><CliPanel /></>;
+    case "skills": return <SkillsSettings />;
+    case "harnesses": return <><InternalModelSettings /><HarnessesPanel /><RunsOverview /><CliPanel /></>;
     case "secrets": return <><SecretsPanel /><ImportersPanel /></>;
     case "updates": return <SystemUpdates />;
   }

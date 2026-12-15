@@ -222,12 +222,12 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 }
 
 export function AgentsView() {
-  const { roles, threads, threadId, agentRoleId, fallbackRoleId, openThread, openTask, openAgent, call, tasks, session, decisions, secretRequests,
+  const { roles, threads, threadId, agentRoleId, fallbackRoleId, openThread, openTask, openAgent, call, tasks, session, secretRequests,
     filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify } = useHelmStore(useShallow((state) => ({
     roles: state.roles, threads: state.threads, threadId: state.threadId, agentRoleId: state.agentRoleId, fallbackRoleId: defaultRoleOf(state)?.id,
     openThread: state.openThread, openTask: state.openTask, openAgent: state.openAgent, call: state.call,
     deleteAgent: state.deleteAgent, tasks: state.tasks, session: state.session,
-    decisions: state.decisions, secretRequests: state.secretRequests,
+    secretRequests: state.secretRequests,
     filter: state.chatListFilter, setFilter: state.setChatListFilter, chatListNonce: state.chatListNonce,
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
   })));
@@ -284,7 +284,7 @@ export function AgentsView() {
   const main = threads.find(t => t.kind === "role_main" && t.roleId === fallbackRoleId)
     ?? roleThreads.find(t => t.kind === "role_main");
   const current = roleThreads.find((thread) => thread.id === selectedId) ?? defaultThreadFor(roleThreads.filter(t => !t.handoff));
-  const pending = { decisions, secretRequests };
+  const pending = { secretRequests };
   const taskById = new Map(tasks.map(task => [task.id, task]));
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
   const label = (t: Thread) => chatLabel(t, messages[t.id]?.find(m => m.authorType === "owner")?.content);
@@ -384,7 +384,7 @@ export function AgentsView() {
         <span className="min-w-0 flex-1">
           <span className={cx("block truncate text-[13px] leading-[18px]", active || thread.unreadCount ? "font-semibold text-fg" : "text-fg-2")}>{title}</span>
           {(blocked || secondary) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
-            <WaitingPill waiting={waiting} label={waiting.approvals ? "Approval" : "Secret"} className="h-4 px-1.5 text-2xs" />
+            <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
             <span className="truncate">{secondary}</span>
           </span>}
         </span>
@@ -449,7 +449,7 @@ export function AgentsView() {
               blocked ? "border-warn/50" : "border-transparent",
               current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
               <span className="ml-auto flex items-center gap-1.5">
-                <WaitingPill waiting={waiting} label={waiting.approvals ? "Approval" : "Secret"} className="h-4 px-1.5 text-2xs" />
+                <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
                 {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
               </span></button>;
           })()}

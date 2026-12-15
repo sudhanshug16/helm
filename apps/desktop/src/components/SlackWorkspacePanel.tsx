@@ -59,7 +59,7 @@ export function SlackWorkspacePanel() {
       <p className="text-sm text-fg" data-testid="slack-workspace-status">{error ? `Couldn’t load Slack status: ${error}` : status ? slackStatusLine(status) : <Spinner size={12} />}</p>
       <p className="text-2xs text-fg-3">
         Agents and Helm’s /mcp server get slack_read, slack_search, slack_unreads, slack_file_download, drafts, canvases and more.
-        Reads run automatically; sending, editing, deleting and reacting go through your approval policy.
+        Reads run automatically; before sending, editing, deleting or reacting, Helm asks you in chat unless a habit allows it.
         {status?.updatedAt ? ` Last synced ${shortTime(status.updatedAt)}.` : ""}
       </p>
       <div className="flex flex-wrap items-center gap-1.5">

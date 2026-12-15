@@ -29,7 +29,7 @@ export type PendingTask = {
   state: "queued" | "sending" | "failed";
 };
 
-const eventTopics = ["task", "decision", "memory", "thread", "message", "agent", "run", "pod"] as const;
+const eventTopics = ["task", "habit", "memory", "thread", "message", "agent", "run", "pod"] as const;
 
 async function readSecret() {
   if (Platform.OS === "web") return globalThis.sessionStorage?.getItem(TOKEN_KEY) ?? null;

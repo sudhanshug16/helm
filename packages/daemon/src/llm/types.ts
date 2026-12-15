@@ -51,6 +51,12 @@ export interface LlmRequest {
   signal?: AbortSignal;
   /** Called with each streamed text fragment. */
   onTextDelta?: (delta: string) => void;
+  /**
+   * Ask for a JSON reply matching `schema` (JSON Schema) where the provider supports structured output
+   * (OpenAI Responses / chat-completions `json_schema`, Gemini JSON mode). Others ignore it; callers
+   * still validate the reply.
+   */
+  responseFormat?: { name: string; schema: Record<string, unknown> };
 }
 
 export interface LlmResponse {

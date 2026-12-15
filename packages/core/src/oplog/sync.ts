@@ -41,6 +41,13 @@ export const SYNCED_TABLES = {
   event_routing_rules: "id",
   connectors: "id",
   projects: "id",
+  matters: "id",
+  matter_events: "id",
+  matter_event_links: "id",
+  matter_associations: "id",
+  matter_links: "id",
+  skills: "id",
+  user_habits: "id",
 } as const;
 export type SyncedTable = keyof typeof SYNCED_TABLES;
 

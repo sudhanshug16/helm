@@ -40,7 +40,7 @@ export interface ActivitySnapshot {
   roles: readonly Pick<AgentRole, "id" | "name" | "slug">[];
   settingsTab?: string;
   memoryEntity?: string;
-  /** Selection a view reported (selected macro / clip) for the section it belongs to. */
+  /** Selection a view reported (selected automation / clip) for the section it belongs to. */
   viewDetail?: { section: string; entityId: string; title?: string };
 }
 
@@ -48,7 +48,7 @@ export interface ActivitySnapshot {
 export type ActivityView = Omit<UserActivityInput, "id" | "ts" | "dwellMs" | "source">;
 
 const SETTINGS_LABELS: Record<string, string> = {
-  general: "General", approvals: "Approvals", permissions: "Permissions", dictation: "Dictation", browser: "Browser",
+  general: "General", habits: "Habits", permissions: "Permissions", dictation: "Dictation", browser: "Browser",
   pods: "Pods & Mesh", hub: "Helm Hub", integrations: "Integrations", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 
@@ -103,11 +103,11 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
     }
     case "inbox":
       return view({ kind: "inbox", section: "inbox", title: "Inbox", subtitle: project?.name, projectId: project?.id });
-    case "macros":
+    case "apps":
     case "clips": {
-      const kind: ActivityKind = s.section === "macros" ? "macro" : "clip";
+      const kind: ActivityKind = s.section === "apps" ? "app" : "clip";
       const detail = s.viewDetail?.section === s.section ? s.viewDetail : undefined;
-      const fallback = s.section === "macros" ? "Apps" : "Clips";
+      const fallback = s.section === "apps" ? "Apps" : "Clips";
       return view({ kind, section: s.section, title: detail?.title || fallback, entityId: detail?.entityId });
     }
     case "memory":
@@ -329,7 +329,7 @@ export class ActivityTracker {
     if (!view) {
       return os ? compact({ capturedAt, helmFocused: os.helmFocused, section: "unknown", focusedOsApp: os.focusedOsApp, focusedOsWindowTitle: os.focusedOsWindowTitle }) as UserViewContext : undefined;
     }
-    const entityTitle = view.entityId && (view.kind === "task" || view.kind === "thread" || view.kind === "macro" || view.kind === "clip" || view.kind === "agent")
+    const entityTitle = view.entityId && (view.kind === "task" || view.kind === "thread" || view.kind === "app" || view.kind === "clip" || view.kind === "agent")
       ? view.title : undefined;
     const helmFocused = os?.helmFocused ?? true;
     return compact({

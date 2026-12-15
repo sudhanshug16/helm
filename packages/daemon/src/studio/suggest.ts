@@ -1,9 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { HelmError } from "@helm/core";
 import {
-  ACP_DEFAULT_MODEL,
   analyzeAppLinks,
   type AgentRole,
   type AppDoc,
@@ -38,11 +34,8 @@ import {
   validateApp,
 } from "@helm/protocol";
 import { z } from "zod";
-import { ACP_ERRORS, AcpProcess, AcpRpcError, acp, type AcpConfigOption, type AcpRequestPermissionParams } from "../acp/client";
-import { resolveAcpLaunch, type Env } from "../acp/presets";
+import { InternalCompleteError, internalModelFromRole } from "../agents/internal-model";
 import { roleAllowsMcpServer } from "../agents/mcp-access";
-import { HELMD_VERSION } from "../config";
-import { LlmError } from "../llm/types";
 import type { HelmDaemon } from "../server";
 import { errorMessage } from "../util/log";
 import { namedConnections, SAMPLE_CONNECTION } from "./connections";
@@ -52,10 +45,11 @@ import { currentStudioTrace } from "./live";
  * App Builder proposals for Helm Studio (`studio.suggest` and `studio.ask`).
  *
  * One bounded request to the owner's configured model (the App Builder role
- * when one exists, else the default agent) through Helm's own routing: the
- * direct LLM router with no tools, or a bare ACP session with no MCP servers,
- * an empty working directory and every permission / fs / terminal request
- * refused. The model sees only design context: the App document (which holds
+ * when one exists, else the default agent) through `AgentRuntime.complete()`
+ * (purpose `studio_suggest`): the direct LLM router with no tools, the native
+ * Codex app-server on an ephemeral read-only thread, or a warm bare ACP session
+ * with no MCP servers, an empty working directory and every permission / fs /
+ * terminal request refused. The model sees only design context: the App document (which holds
  * no rows or credentials), the anchor, the connection ids its role is granted
  * and schema metadata for those connections.
  *
@@ -150,7 +144,7 @@ export async function suggestStudioEdit(
     definition: Array.from({ length: FRESH_IDS.definition }, () => newStudioId("definition")),
   };
   const user = buildUserMessage({ doc: draft, anchor: req.anchor, prompt: req.prompt, connections, metadata, freshIds, previous });
-  const text = await completeOnce(d, role.modelConfig, SYSTEM_PROMPT, user, signal);
+  const text = await completeOnce(d, role.modelConfig, SYSTEM_PROMPT, user, signal, role.id);
   currentStudioTrace()?.phase("validating");
   return proposalFromReply(draft, req.anchor, text, {
     metadata,
@@ -596,142 +590,32 @@ Ops apply in order. Create a query before the component that reads it.
 // The one bounded model request
 // ---------------------------------------------------------------------------
 
-/** One completion through the owner's configured routing. Never exposes tools. */
-async function completeOnce(d: HelmDaemon, config: ModelConfig, system: string, user: string, signal?: AbortSignal): Promise<string> {
-  const timeout = AbortSignal.timeout(STUDIO_SUGGEST_TIMEOUT_MS);
-  const bound = signal ? AbortSignal.any([signal, timeout]) : timeout;
+/**
+ * One tool-less completion through Helm's canonical runtime (`AgentRuntime.complete`, purpose
+ * `studio_suggest`) on the App Builder's model: a recorded run on a hidden internal thread, with no
+ * tools, no MCP servers and (for local harnesses) an empty temp working directory.
+ */
+async function completeOnce(d: HelmDaemon, config: ModelConfig, system: string, user: string, signal?: AbortSignal, roleId?: string): Promise<string> {
   const trace = currentStudioTrace();
-  trace?.configure({ provider: config.provider, model: config.model, harness: config.provider === "acp" ? config.acpPreset ?? config.acpCommand ?? "acp" : `direct-api:${config.provider}` });
+  const model = internalModelFromRole(config);
+  trace?.configure({ provider: config.provider, model: config.model, harness: model.mode === "cloud" ? `direct-api:${config.provider}` : model.mode === "codex" ? "codex-app-server" : config.acpPreset ?? config.acpCommand ?? "acp" });
+  trace?.phase(model.mode === "cloud" ? "waiting_llm" : "prompting_acp");
   try {
-    if (config.provider === "acp") return await completeViaBareAcp(config, `${system}\n\n${user}`, bound);
-    trace?.phase("waiting_llm");
-    const res = await d.llm.complete({
-      config,
-      system,
-      messages: [{ role: "user", content: [{ type: "text", text: user }] }],
-      tools: [],
-      signal: bound,
-      onTextDelta: (delta) => trace?.chars(delta.length),
-    });
-    if (res.stopReason === "max_tokens") throw new StudioSuggestError("malformed", `The assistant's reply was cut off. Try a smaller request. ${MANUAL_HINT}`);
-    if (res.stopReason === "refusal") throw new StudioSuggestError("malformed", `The assistant declined this request. ${MANUAL_HINT}`);
-    return res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+    const res = await d.runtime.complete({ purpose: "studio_suggest", system, user, model, timeoutMs: STUDIO_SUGGEST_TIMEOUT_MS, ...(signal ? { signal } : {}), ...(roleId ? { roleId } : {}) });
+    trace?.configure({ harness: res.harness });
+    trace?.chars(res.text.length);
+    return res.text;
   } catch (e) {
-    if (e instanceof StudioSuggestError) throw e;
-    if (signal?.aborted) throw new StudioSuggestError("model_unavailable", `Suggestion cancelled. ${MANUAL_HINT}`);
-    trace?.error(timeout.aborted ? new Error(`timed out after ${STUDIO_SUGGEST_TIMEOUT_MS}ms (last error: ${errorMessage(e)})`) : e);
-    if (timeout.aborted) throw new StudioSuggestError("model_unavailable", `The assistant took too long to answer. ${MANUAL_HINT}`);
-    const detail = e instanceof LlmError ? e.message : errorMessage(e);
+    if (e instanceof InternalCompleteError) {
+      if (e.reason === "tool_use") trace?.rejectedToolUse(e.message);
+      if (e.reason === "cancelled") throw new StudioSuggestError("model_unavailable", `Suggestion cancelled. ${MANUAL_HINT}`);
+      trace?.error(e);
+      if (e.reason === "timeout") throw new StudioSuggestError("model_unavailable", `The assistant took too long to answer. ${MANUAL_HINT}`);
+      if (/cut off/.test(e.message)) throw new StudioSuggestError("malformed", `The assistant's reply was cut off. Try a smaller request. ${MANUAL_HINT}`);
+      if (/declined/.test(e.message)) throw new StudioSuggestError("malformed", `The assistant declined this request. ${MANUAL_HINT}`);
+    } else trace?.error(e);
+    const detail = errorMessage(e);
     d.logger.warn("studio suggest: model request failed", { area: "studio", provider: config.provider, model: config.model, phase: trace?.trace.phase, error: detail });
     throw new StudioSuggestError("model_unavailable", `App Builder suggestions are unavailable (${detail.slice(0, 300)}). ${MANUAL_HINT}`);
-  }
-}
-
-/**
- * A single prompt to a bare ACP session: no MCP servers, an empty working
- * directory, secrets stripped from the environment, every permission, fs and
- * terminal request refused, and the session torn down on the first tool call.
- */
-async function completeViaBareAcp(config: ModelConfig, prompt: string, signal: AbortSignal): Promise<string> {
-  const env: Env = { ...process.env };
-  for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
-  const cwd = mkdtempSync(join(tmpdir(), "helm-studio-suggest-"));
-  let proc: AcpProcess | undefined;
-  let sessionId: string | undefined;
-  let text = "";
-  let toolUse: string | undefined;
-  const trace = currentStudioTrace();
-  try {
-    trace?.phase("launching_acp");
-    const launch = resolveAcpLaunch({ ...config, acpCwd: cwd }, env);
-    trace?.configure({ harness: launch.label });
-    let rejectToolUse: (e: Error) => void = () => {};
-    const toolUseSeen = new Promise<never>((_, reject) => {
-      rejectToolUse = reject;
-    });
-    toolUseSeen.catch(() => {});
-    proc = new AcpProcess({
-      command: launch.command,
-      args: launch.args,
-      cwd: launch.cwd,
-      env,
-      handlers: {
-        request: async (method, params) => {
-          if (method === "session/request_permission") {
-            const p = params as AcpRequestPermissionParams;
-            const reject = (p.options ?? []).find((o) => o.kind === "reject_once") ?? (p.options ?? []).find((o) => o.kind === "reject_always");
-            return reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
-          }
-          throw new AcpRpcError(ACP_ERRORS.methodNotFound, `Helm App Builder suggestions have no tools (${method} rejected)`);
-        },
-        notification: (method, params) => {
-          if (method !== "session/update") return;
-          const n = params as { sessionId?: string; update?: { sessionUpdate?: string; kind?: string; title?: string; content?: { type?: string; text?: string } } };
-          if (!sessionId || n.sessionId !== sessionId) return;
-          const u = n.update;
-          if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") {
-            text += u.content.text ?? "";
-            trace?.chars(u.content.text?.length ?? 0);
-          }
-          if (u?.sessionUpdate === "tool_call" && u.kind !== "think" && !toolUse) {
-            toolUse = u.title || u.kind || "a tool";
-            trace?.rejectedToolUse(toolUse);
-            rejectToolUse(new Error(`the agent tried to use a tool (${toolUse}); suggestions run without tools`));
-          }
-        },
-      },
-    });
-    const live = proc;
-    const aborted = new Promise<never>((_, reject) => {
-      if (signal.aborted) reject(new Error("aborted"));
-      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-    });
-    aborted.catch(() => {});
-    const race = <T>(p: Promise<T>) => Promise.race([p, aborted, toolUseSeen]);
-    trace?.phase("initializing_acp");
-    await race(acp.initialize(live, HELMD_VERSION, 60_000));
-    trace?.phase("creating_session");
-    let session;
-    try {
-      session = await race(acp.newSession(live, launch.cwd, [], 60_000));
-    } catch (e) {
-      if (e instanceof AcpRpcError && e.code === ACP_ERRORS.authRequired) throw new Error(`${launch.label} needs you to sign in first`);
-      throw e;
-    }
-    if (!session?.sessionId) throw new Error(`${launch.label} returned no session`);
-    sessionId = session.sessionId;
-    await race(applyAcpModel(live, session.sessionId, session.configOptions ?? undefined, session.models !== undefined, config));
-    trace?.phase("prompting_acp");
-    await race(acp.prompt(live, session.sessionId, [{ type: "text", text: prompt }]));
-    return text;
-  } finally {
-    if (proc && sessionId && proc.alive) {
-      try {
-        void Promise.resolve(acp.cancel(proc, sessionId)).catch(() => {});
-      } catch {
-        // already gone
-      }
-    }
-    proc?.kill();
-    rmSync(cwd, { recursive: true, force: true });
-  }
-}
-
-async function applyAcpModel(proc: AcpProcess, sessionId: string, options: AcpConfigOption[] | undefined, hasModels: boolean, config: ModelConfig): Promise<void> {
-  const values = (o: AcpConfigOption): string[] => (o.options ?? []).flatMap((x) => ("value" in x ? [x.value] : (x.options ?? []).map((y) => y.value)));
-  try {
-    if (config.model && config.model !== ACP_DEFAULT_MODEL) {
-      const opt = options?.find((o) => o.category === "model");
-      if (opt) await acp.setConfigOption(proc, sessionId, opt.id, config.model);
-      else if (hasModels) await acp.setModel(proc, sessionId, config.model);
-    }
-  } catch {
-    // Keep the harness's own model.
-  }
-  try {
-    const opt = options?.find((o) => o.category === "thought_level");
-    if (opt && config.effort && values(opt).includes(config.effort)) await acp.setConfigOption(proc, sessionId, opt.id, config.effort);
-  } catch {
-    // Keep the harness's own effort.
   }
 }

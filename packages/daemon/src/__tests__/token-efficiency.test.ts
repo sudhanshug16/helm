@@ -1,13 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DEFAULT_MAIN_AGENT_ID, type AgentRole, type McpServerConfig, type Thread, type ThreadMessage } from "@helm/protocol";
 import { chatInstructions, isDeepPrompt, routeChat } from "../agents/chat-routing";
-import { macroPromptSection } from "../agents/macro-tools";
+import { appsAndAutomationsPromptSection } from "../agents/automation-tools";
 import { mcpServerInventory } from "../agents/mcp-access";
 import { compactMcpCallResult, compactToolParams, compactToolSummary, promptToolNames } from "../agents/mcp-compact";
 import { okResult, STRUCTURED_CONTENT_MAX_CHARS } from "../mcp/server";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
-import { connectorSummaryLine, summarizeGuide } from "../agents/runtime";
-import { capAriaSnapshot, clipUrl, compactMemoryHit, compactTab, compactWebApp, userActivityView } from "../agents/tools";
+import { connectorSummaryLine, skillIndexSection, summarizeSkill } from "../agents/runtime";
+import { capAriaSnapshot, clipUrl, compactMatterHit, compactTab, compactWebApp, userActivityView } from "../agents/tools";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
@@ -16,45 +16,68 @@ const GUIDE_BODY = "Step 7: open the S2B portal and approve the batch. GUIDE_BOD
 const BROWSER_GUIDE_BODY = "# Slack browser login\n\nOpen the Slack web app and sign in with SSO.\n\nBROWSER_GUIDE_BODY_MARKER";
 
 function seedMemory(t: TestDaemon) {
-  const { memory } = t.daemon.core;
+  const { memory, skills } = t.daemon.core;
   const write = (label: string, content: string) => {
     const block = memory.ensureWorkingBlock({ scope: "global", scopeId: "global", label, updatedBy: "owner" });
     return memory.updateWorkingBlock({ id: block.id, content, expectedVersion: block.version, updatedBy: "owner" });
   };
   write("owner-prefs", "Prefers terse replies. PINNED_MARKER");
+  // A legacy guide:* runbook (+ its description fact) migrates into a skill; another is authored directly.
   write("guide:s2b-vendor-payments", `# Vendor payments\n\n${GUIDE_BODY}`);
-  write("guide:slack-browser-login", BROWSER_GUIDE_BODY);
   memory.upsertFact({ entity: "guide:s2b-vendor-payments", predicate: "description", object: "Pay vendors through the S2B portal" });
+  skills.migrateLegacyGuides();
+  skills.upsert({ slug: "slack-browser-login", body: BROWSER_GUIDE_BODY });
+  skills.upsert({ slug: "old-runbook", body: "# Old\nARCHIVED_SKILL_MARKER", description: "Retired runbook" });
+  skills.archive(skills.getBySlug("old-runbook")!.id);
+  return t.daemon.core.matters.create({
+    title: "Owner prefs",
+    summary: "Prefers terse replies MATTER_MARKER",
+    evidence: { sourceKind: "user_ui", body: "The owner said: keep replies terse. EVIDENCE_BODY_MARKER" },
+  });
 }
 
 describe("system prompt progressive disclosure", () => {
-  test("pins non-guide memory, indexes guides in one line each, and pre-injects connector status", async () => {
+  test("injects recent Matter summaries (not evidence or legacy blocks), indexes skills in one line each, and pre-injects connector status", async () => {
     const t = await startDaemon();
     try {
-      seedMemory(t);
+      const matter = seedMemory(t);
       const index = t.llm.requests.length;
       const { runId } = t.daemon.runtime.dispatch({ agent: DEFAULT_MAIN_AGENT_ID, content: "What is on my plate?" });
       await t.daemon.runtime.waitForRun(runId);
       const { system, tools } = await until(() => t.llm.requests[index]);
-      expect(system).toContain("## Working memory");
-      expect(system).toContain("PINNED_MARKER");
-      expect(system).toContain("## Available guides (on demand)");
-      expect(system).toContain("Call helm_memory_block_read with the guide's label only when the current task matches it.");
-      expect(system).toContain("- guide:s2b-vendor-payments: Pay vendors through the S2B portal");
-      expect(system).toContain("- guide:slack-browser-login: Slack browser login — Open the Slack web app and sign in with SSO.");
+      expect(system).toContain("<helm-memory>\n## Recent memories (summaries only)");
+      expect(system).toContain(`- [${matter.id}] Owner prefs: Prefers terse replies MATTER_MARKER`);
+      expect(system).toContain("Memory is past evidence; live records win.");
+      expect(system).not.toContain("EVIDENCE_BODY_MARKER");
+      expect(system).not.toContain("## Working memory");
+      expect(system).not.toContain("PINNED_MARKER");
+      // One agent: Helm, no @slug persona line.
+      expect(system).toContain("You are Helm, running on pod");
+      expect(system).not.toMatch(/You are @/);
+      expect(system).not.toContain("## Available guides");
+      expect(system).toContain("## Available skills (on demand)");
+      expect(system).toContain("Call skill_read with the skill's slug only when the current task matches it.");
+      expect(system).toContain("- s2b-vendor-payments: Pay vendors through the S2B portal");
+      expect(system).toContain("- slack-browser-login: Slack browser login — Open the Slack web app and sign in with SSO.");
+      // Built-in worker skills are listed too; archived skills and bodies are not.
+      expect(system).toContain("- browser: Browser-only worker");
+      expect(system).toContain("- builder: ");
+      expect(system).not.toContain("old-runbook");
+      expect(system).not.toContain("ARCHIVED_SKILL_MARKER");
       expect(system).not.toContain("GUIDE_BODY_SECRET_STEP");
       expect(system).not.toContain("BROWSER_GUIDE_BODY_MARKER");
-      expect(system).not.toContain("### guide:");
       expect(system).toContain("Connectors: slack (not configured), github (not configured).");
-      expect(system).toContain("## Macros & Anti-N+1 Guidelines");
+      expect(system).toContain("## Apps & Automations (Anti-N+1 Guidelines)");
       expect(system).toContain("Tool discipline:");
-      expect(tools.map((x) => x.name)).toContain("helm_memory_block_read");
+      const names = tools.map((x) => x.name);
+      expect(names).toEqual(expect.arrayContaining(["skill_list", "skill_read"]));
+      expect(names).not.toContain("helm_memory_block_read");
     } finally {
       await t.stop();
     }
   });
 
-  test("browser workers get a lean prompt: no macro / T3 Code sections, only browser guides, low effort", async () => {
+  test("browser workers get a lean prompt: their skill's instructions, only browser skills, low effort, browser tools + skill_read", async () => {
     const t = await startDaemon({ script: (req, i) => {
       if (req.system.includes("Complete the supplied brief")) return { text: "Checked." };
       if (!i) return { toolCalls: [{ name: "helm_handoff", input: { title: "Check Slack", brief: "Read #ops in the Slack tab", skill: "browser" } }] };
@@ -68,57 +91,105 @@ describe("system prompt progressive disclosure", () => {
       await t.daemon.runtime.waitForRun(parent.runId);
       await until(() => t.daemon.core.listThreadMessages(parent.threadId).items.some((m) => m.content.includes("Checked.")));
       const main = t.llm.requests[0]!;
-      expect(main.system).toContain("## Macros & Anti-N+1 Guidelines");
+      expect(main.system).toContain("## Apps & Automations (Anti-N+1 Guidelines)");
       expect(main.system).toContain("T3_AUGMENT_MARKER");
       const worker = t.llm.requests.find((r) => r.system.includes("Complete the supplied brief"))!;
-      expect(worker.system).not.toContain("## Macros & Anti-N+1 Guidelines");
+      expect(worker.system).toContain("## Skill: browser");
+      expect(worker.system).toContain(t.daemon.core.skills.getBySlug("browser")!.body.split("\n")[2]!);
+      expect(worker.system).not.toContain("## Apps & Automations (Anti-N+1 Guidelines)");
       expect(worker.system).not.toContain("T3_AUGMENT_MARKER");
-      expect(worker.system).toContain("- guide:slack-browser-login:");
-      expect(worker.system).not.toContain("guide:s2b-vendor-payments");
-      expect(worker.system).toContain("PINNED_MARKER");
+      expect(worker.system).toContain("## Available skills (on demand)");
+      expect(worker.system).toContain("- slack-browser-login:");
+      expect(worker.system).not.toContain("s2b-vendor-payments");
+      expect(worker.system).not.toContain("- builder:");
+      expect(worker.system).not.toContain("## Recent memories");
       expect(worker.system.length).toBeLessThan(main.system.length);
       expect(worker.config.effort).toBe("low");
-      expect(t.daemon.core.listThreads().items.find((x) => x.handoff)?.handoff?.effort).toBe("low");
-      expect(worker.tools.map((x) => x.name)).toContain("helm_memory_block_read");
+      expect(t.daemon.core.listThreads().items.find((x) => x.handoff)?.handoff).toMatchObject({ skill: "browser", effort: "low" });
+      const names = worker.tools.map((x) => x.name);
+      expect(names).toContain("skill_read");
+      expect(names).not.toContain("skill_list");
+      expect(names.every((n) => n.startsWith("helm_browser_") || n === "skill_read")).toBe(true);
     } finally {
       await t.stop();
     }
   });
 
-  test("summarizeGuide and connectorSummaryLine stay one short line", () => {
-    expect(summarizeGuide("---\nname: x\n---\n# Refunds\n\n- Issue refunds from Admin.\n")).toBe("Refunds — Issue refunds from Admin.");
-    expect(summarizeGuide(`# Title\n\n${"word ".repeat(100)}`).length).toBeLessThanOrEqual(140);
+  test("a custom skill's tool scope locks its worker; denied calls are refused at invoke time", async () => {
+    const t = await startDaemon({ script: (req, i) => {
+      if (req.system.includes("Complete the supplied brief")) return { text: "Done." };
+      if (!i) return { toolCalls: [{ name: "helm_handoff", input: { title: "Read docs", brief: "Summarize the payments runbook", skill: "docs-reader" } }] };
+      return { text: "Started." };
+    } });
+    try {
+      t.daemon.core.skills.upsert({ slug: "docs-reader", body: "# Docs reader\nDOCS_READER_MARKER", scopeTools: ["skill_*"], defaultEffort: "medium" });
+      const parent = t.daemon.runtime.dispatch({ agent: DEFAULT_MAIN_AGENT_ID, content: "Summarize the payments runbook in the background" });
+      await t.daemon.runtime.waitForRun(parent.runId);
+      await until(() => t.daemon.core.listThreadMessages(parent.threadId).items.some((m) => m.content.includes("Done.")));
+      const worker = t.llm.requests.find((r) => r.system.includes("Complete the supplied brief"))!;
+      expect(worker.system).toContain("DOCS_READER_MARKER");
+      expect(worker.tools.map((x) => x.name).sort()).toEqual(["skill_list", "skill_read"]);
+      const job = t.daemon.core.listThreads().items.find((x) => x.handoff)!;
+      expect(job.handoff).toMatchObject({ skill: "docs-reader", effort: "medium" });
+      const denied = await t.daemon.tools.invoke("helm_task_list", {}, {
+        requester: { type: "owner", id: "owner", name: "Owner" }, roleId: DEFAULT_MAIN_AGENT_ID, threadId: job.id,
+      });
+      expect(denied).toMatchObject({ status: "denied" });
+      expect((denied as { reason: string }).reason).toContain("docs-reader");
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("summarizeSkill, skillIndexSection and connectorSummaryLine stay one short line", () => {
+    expect(summarizeSkill("---\nname: x\n---\n# Refunds\n\n- Issue refunds from Admin.\n")).toBe("Refunds — Issue refunds from Admin.");
+    expect(summarizeSkill(`# Title\n\n${"word ".repeat(100)}`).length).toBeLessThanOrEqual(140);
+    const skill = (slug: string, description = "", body = "") => ({ slug, title: slug, description, body });
+    expect(skillIndexSection([])).toBeUndefined();
+    expect(skillIndexSection([skill("refunds", "Issue refunds"), { ...skill("old", "x"), archivedAt: "2026-01-01T00:00:00.000Z" }]))
+      .toBe("## Available skills (on demand)\nCall skill_read with the skill's slug only when the current task matches it.\n- refunds: Issue refunds");
+    expect(skillIndexSection([skill("refunds", "Issue refunds"), skill("browser", "Browser-only worker")], { browserOnly: true })).toBeUndefined();
+    expect(skillIndexSection([skill("gmail-login", "Sign in to Gmail")], { browserOnly: true })).toContain("- gmail-login: Sign in to Gmail");
     expect(connectorSummaryLine([{ kind: "slack", enabled: true, status: "connected" }, { kind: "github", enabled: false, status: "connected" }]))
       .toStartWith("Connectors: slack (connected), github (disabled).");
   });
 });
 
-describe("helm_memory_block_read", () => {
-  test("reads a guide's full content by label on demand and rejects unknown labels", async () => {
+describe("skill_list / skill_read", () => {
+  test("list non-archived skills and read a full body by slug or id; unknown or archived skills error", async () => {
     const t = await startDaemon();
     try {
       seedMemory(t);
-      const call = (args: Record<string, unknown>) =>
-        t.rpc("tools.call", { name: "helm_memory_block_read", arguments: args, asRole: DEFAULT_MAIN_AGENT_ID });
-      const read = await call({ label: "guide:s2b-vendor-payments" });
+      const call = (name: string, args: Record<string, unknown>) =>
+        t.rpc("tools.call", { name, arguments: args, asRole: DEFAULT_MAIN_AGENT_ID });
+      const list = await call("skill_list", {});
+      expect(list.status).toBe("ok");
+      const slugs = (list.output.skills as { slug: string; builtin: boolean; title: string; description: string }[]).map((x) => x.slug);
+      expect(slugs).toEqual(expect.arrayContaining(["browser", "builder", "general", "s2b-vendor-payments", "slack-browser-login"]));
+      expect(slugs).not.toContain("old-runbook");
+      expect(list.output.skills.find((x: { slug: string }) => x.slug === "browser")).toMatchObject({ builtin: true, title: "Browser worker" });
+      expect(JSON.stringify(list.output)).not.toContain("GUIDE_BODY_SECRET_STEP");
+
+      const read = await call("skill_read", { slug: "s2b-vendor-payments" });
       expect(read.status).toBe("ok");
-      expect(read.output).toMatchObject({ label: "guide:s2b-vendor-payments", scope: "global", version: expect.any(Number), id: expect.any(String) });
-      expect(read.output.content).toContain("GUIDE_BODY_SECRET_STEP");
+      expect(read.output).toMatchObject({ slug: "s2b-vendor-payments", title: "Vendor payments", description: "Pay vendors through the S2B portal", builtin: false });
+      expect(read.output.body).toContain("GUIDE_BODY_SECRET_STEP");
+      expect((await call("skill_read", { id: read.output.id })).output.slug).toBe("s2b-vendor-payments");
       expect(t.daemon.core.listDecisions({}).items).toHaveLength(0);
 
-      const missing = await call({ label: "guide:nope" });
+      const missing = await call("skill_read", { slug: "nope" });
       expect(missing.status).toBe("error");
-      expect(missing.error).toContain('unknown working-memory block "guide:nope"');
-      expect((await call({ label: "guide:s2b-vendor-payments", scope: "role" })).status).toBe("error");
-
-      const listed = await t.rpc("tools.call", { name: "helm_memory_blocks", arguments: {} });
-      const guide = listed.output.blocks.find((b: { label: string }) => b.label === "guide:s2b-vendor-payments");
-      expect(guide.content).toBeUndefined();
-      expect(guide.summary).toBe("Vendor payments");
-      expect(listed.output.blocks.find((b: { label: string }) => b.label === "owner-prefs").content).toContain("PINNED_MARKER");
-      const one = await t.rpc("tools.call", { name: "helm_memory_blocks", arguments: { label: "guide:s2b-vendor-payments" } });
-      expect(one.output.blocks).toHaveLength(1);
-      expect(one.output.blocks[0].content).toContain("GUIDE_BODY_SECRET_STEP");
+      expect(missing.error).toContain('unknown skill "nope"');
+      expect((await call("skill_read", { slug: "old-runbook" })).status).toBe("error");
+      expect((await call("skill_read", {})).status).toBe("error");
+      // Not a back door into memory blocks.
+      const plain = await call("skill_read", { slug: "owner-prefs" });
+      expect(plain.status).toBe("error");
+      expect(JSON.stringify(plain)).not.toContain("PINNED_MARKER");
+      // The guide bridge and the old memory tools are gone.
+      for (const name of ["helm_memory_block_read", "helm_memory_blocks", "helm_memory_search", "helm_memory_fact_upsert", "helm_memory_block_write", "helm_memory_propose_boundary", "helm_memory_episodes", "helm_memory_fact_history"]) {
+        expect(t.daemon.tools.get(name)).toBeUndefined();
+      }
     } finally {
       await t.stop();
     }
@@ -171,30 +242,23 @@ describe("compact tool outputs", () => {
     expect(compactWebApp({ ...app, icon: "💬" })).toHaveProperty("icon", "💬");
   });
 
-  test("memory hits cap fact text; ARIA snapshots cap at a line boundary", () => {
-    const hit = compactMemoryHit({ fact: { object: "z".repeat(5000), provenanceMessageIds: [] as string[] }, score: 1 });
-    expect(hit.fact.object.length).toBe(300);
-    expect(hit.fact).not.toHaveProperty("provenanceMessageIds");
+  test("matter hits drop bookkeeping fields; ARIA snapshots cap at a line boundary", () => {
+    const hit = compactMatterHit({
+      id: "mtr_01J00000000000000000000000", title: "T", summary: "S", firstOccurredAt: "2026-01-01T00:00:00.000Z", lastOccurredAt: "2026-01-02T00:00:00.000Z",
+      lockVersion: 3, searchRevision: 3, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z", eventCount: 1,
+      associations: [{ id: "medg_01J00000000000000000000000", matterId: "mtr_01J00000000000000000000000", entityType: "project", entityId: "prj_x", state: "tentative", origin: "model_inference", createdAt: "2026-01-01T00:00:00.000Z" }],
+      events: [{ id: "mev_01J00000000000000000000000", sourceKind: "user_ui", sourceKey: "", body: "b", metadata: {}, occurredAt: "2026-01-01T00:00:00.000Z", decision: "remember", createdAt: "2026-01-01T00:00:00.000Z" }],
+      links: [],
+    });
+    expect(hit).toEqual({
+      id: "mtr_01J00000000000000000000000", title: "T", summary: "S", lastOccurredAt: "2026-01-02T00:00:00.000Z", lockVersion: 3,
+      associations: ["project:prj_x (tentative)"], events: [{ at: "2026-01-01T00:00:00.000Z", source: "user_ui", body: "b" }],
+    });
     const snap = Array.from({ length: 2000 }, (_, i) => `- button "Item ${i}" [ref=e${i}]`).join("\n");
     const capped = capAriaSnapshot({ ok: true, ariaSnapshot: snap }, 1000);
     expect(capped.ariaSnapshot.length).toBeLessThan(1200);
     expect(capped.ariaSnapshot).toMatch(/more lines omitted/);
     expect(capAriaSnapshot({ ok: true, ariaSnapshot: "short" })).toEqual({ ok: true, ariaSnapshot: "short" });
-  });
-
-  test("helm_memory_search caps hits unless full: true", async () => {
-    const t = await startDaemon();
-    try {
-      const long = `refund policy ${"detail ".repeat(200)}`;
-      t.daemon.core.memory.upsertFact({ entity: "refund policy", predicate: "rule", object: long });
-      const search = (args: Record<string, unknown>) => t.rpc("tools.call", { name: "helm_memory_search", arguments: { query: "refund policy", ...args } });
-      const compact = await search({});
-      expect(compact.output.hits[0].fact.object.length).toBe(300);
-      const full = await search({ full: true });
-      expect(full.output.hits[0].fact.object).toBe(long);
-    } finally {
-      await t.stop();
-    }
   });
 
   test("helm_user_activity defaults to 10 entries and drops fields the label repeats", async () => {
@@ -353,7 +417,7 @@ describe("MCP payload size", () => {
     const inv = mcpServerInventory(servers, undefined, { allowedMcpServers: ["noscrubs"] }, (id) => (id === "noscrubs" || id === "crm" ? names : undefined));
     expect(inv[0]!.tools).toEqual(names);
     expect(inv[1]).not.toHaveProperty("tools");
-    const prompt = macroPromptSection({ mcpServers: inv, canCallMcpTools: true });
+    const prompt = appsAndAutomationsPromptSection({ mcpServers: inv });
     expect(prompt).toContain("- noscrubs (NoScrubs, http): auth static auth; agent access allowed\n  tools: schema_describe, records_get, records_list, record_versions, record_comments");
     expect(prompt.match(/ {2}tools: /g)).toHaveLength(1);
     expect(prompt).toContain("page_size 10-15");

@@ -245,7 +245,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   const section = target.kind === "section" ? target.section : undefined;
   const view = section === "board" ? <BoardView addFocus={boardFocus} />
     : section === "inbox" ? <InboxView quietFocus={0} />
-      : section === "macros" ? <AppsView />
+      : section === "apps" ? <AppsView />
         : section === "agents" ? <AgentsView />
           : section === "clips" ? <ClipsView />
             : section === "memory" ? <MemoryView />

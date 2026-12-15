@@ -1,11 +1,11 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
-import { registerMacroAndHubTools } from "./agents/macro-tools";
+import { registerAutomationAndHubTools } from "./agents/automation-tools";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
-import { MacroCronRunner } from "./macros/cron";
-import { MacroRunner } from "./macros/runner";
-import { MacroStore } from "./macros/store";
+import { AutomationCronRunner } from "./automations/cron";
+import { AutomationRunner } from "./automations/runner";
+import { AutomationStore } from "./automations/store";
 import { StudioService } from "./studio/service";
 import { allowedConnections, suggestStudioEdit } from "./studio/suggest";
 import { AutoCorrector } from "./events/auto-correct";
@@ -43,11 +43,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
 import { AcpModelRegistry } from "./acp/models";
-import { BoundaryLearner, type BoundaryExtractor } from "./agents/boundary-learner";
 import { chooseMainAgentModel } from "./agents/default-agent";
-import { AgentRuntime } from "./agents/runtime";
+import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
+import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
 import { authenticateMesh, authenticateOwner, isAllowedOrigin } from "./auth";
 import { CdpBrowserPod, type BrowserStreamViewer, type CdpTransport } from "./browser/cdp-browser";
@@ -66,7 +66,8 @@ import { SlackWorkspaceClient, slackFilesDir } from "./slack/client";
 import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
-import { DecisionModelGate } from "./policy/decision-model";
+import { AuthorizationJudge } from "./policy/authz-judge";
+import { HabitLearner } from "./policy/habit-learner";
 import { MeshPeerStore } from "./mesh/peer-store";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
@@ -113,8 +114,8 @@ export interface HelmDaemonOptions {
   cdpBrowser?: CdpBrowserPod;
   cdpTransport?: CdpTransport;
   playwrightLoader?: () => Promise<unknown>;
-  learnerSettleMs?: number;
-  learnerExtractor?: BoundaryExtractor;
+  /** Memory Writer settle debounce per thread (default 30s). */
+  memoryWriterSettleMs?: number;
   slackWebSocket?: typeof WebSocket;
   logger?: Logger;
   /** Start background loops (mesh sync, cron, Slack socket mode). Default true. */
@@ -177,12 +178,15 @@ export class HelmDaemon {
   readonly t3Code: T3CodeIntegration;
   readonly dictation: DictationService;
   readonly clips: ClipsService;
-  /** Pod approval mode: open (default) / decision model / manual Inbox. */
-  readonly decisionGate: DecisionModelGate;
+  /** Impact-tier authorization gate (habits + `authz_judge`) for agent tool calls and harness permissions. */
+  readonly authz: AuthorizationJudge;
+  /** Learns User Habits from high-impact authorization outcomes (`habit_learner`). */
+  readonly habitLearner: HabitLearner;
   readonly runtime: AgentRuntime;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
-  readonly learner: BoundaryLearner;
+  /** Background Memory Writer: distills finished conversations and inbound events into Matters. */
+  readonly memoryWriter: MemoryWriter;
   readonly bus: EventBus;
   readonly internalEvents: InternalEvents;
   readonly slack: SlackConnector;
@@ -209,10 +213,10 @@ export class HelmDaemon {
   readonly mcpOAuth: McpOAuthManager;
   readonly cli: CliRunner;
   readonly mcpServer: McpServer;
-  /** Git-backed Deterministic Macros workspace (`<dataDir>/workspace`). */
-  readonly macroStore: MacroStore;
-  readonly macroRunner: MacroRunner;
-  readonly macroCron: MacroCronRunner;
+  /** Git-backed Deterministic Automations workspace (`<dataDir>/workspace`). */
+  readonly automationStore: AutomationStore;
+  readonly automationRunner: AutomationRunner;
+  readonly automationCron: AutomationCronRunner;
   /** Helm Studio Apps: pod-local drafts, published copies and the Live runtime (`<dataDir>/studio`). */
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
@@ -246,8 +250,13 @@ export class HelmDaemon {
     this.logger = teeDiagLogger(opts.logger ?? createLogger(this.config.logLevel), this.diag);
     this.ownsCore = !opts.core;
     this.core = opts.core ?? new HelmCore({ ...opts.coreOptions, path: this.config.dbPath });
+    // The built-in worker skills (general, builder, browser) every pod ships with: idempotent seed ops.
+    this.core.skills.seedBuiltins();
     this.hub = new EventHub();
-    this.unsubs.push(this.core.subscribe((e) => this.hub.publish(e)));
+    // Hidden `system_internal` threads (AgentRuntime.complete) never reach clients: no list rows, badges or notices.
+    this.unsubs.push(this.core.subscribe((e) => {
+      if (!isSystemInternalEvent(this.core, e)) this.hub.publish(e);
+    }));
 
     const env = opts.env ?? process.env;
     this.env = env;
@@ -267,7 +276,7 @@ export class HelmDaemon {
       logger: this.logger,
     });
     this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch, this.mcpOAuth, this.logger);
-    this.macroStore = new MacroStore({
+    this.automationStore = new AutomationStore({
       dataDir: this.config.dataDir,
       logger: this.logger,
       clock: () => this.core.clock(),
@@ -279,23 +288,23 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       isAnchor: () => this.mesh.isAnchor(),
-      listMacros: () => this.macroStore.list().map((s) => s.manifest),
-      runWebhookMacro: (manifest, event) => this.macroRunner.run(manifest.id, {
+      listAutomations: () => this.automationStore.list().map((s) => s.manifest),
+      runWebhookAutomation: (manifest, event) => this.automationRunner.run(manifest.id, {
         trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
       }),
-      syncMacros: (sync) => this.macroStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
+      syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
     });
-    this.macroRunner = new MacroRunner({
-      store: this.macroStore,
+    this.automationRunner = new AutomationRunner({
+      store: this.automationStore,
       core: this.core,
       mcp: this.mcpClients,
       logger: this.logger,
-      notify: (n) => this.emitMacroEvent("macro.notify", n.title, { ...n }, `macro.notify:${n.runId}:${n.title}`),
-      emit: (topic, payload, src) => this.emitMacroEvent(`macro.${topic}`, `${src.macroId}: ${topic}`, { ...payload, macroId: src.macroId, runId: src.runId }),
+      notify: (n) => this.emitAutomationEvent("automation.notify", n.title, { ...n }, `automation.notify:${n.runId}:${n.title}`),
+      emit: (topic, payload, src) => this.emitAutomationEvent(`automation.${topic}`, `${src.automationId}: ${topic}`, { ...payload, automationId: src.automationId, runId: src.runId }),
       hub: {
         userId: () => this.hubClient.identity?.userId,
         deviceId: () => this.hubClient.deviceId(),
-        reportMacroRun: (report) => void this.hubClient.reportMacroRun(report),
+        reportAutomationRun: (report) => void this.hubClient.reportAutomationRun(report),
       },
     });
     this.studio = new StudioService({
@@ -310,9 +319,9 @@ export class HelmDaemon {
       sites: () => this.webApps.listApps().map((app) => app.id),
       identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
     });
-    this.macroCron = new MacroCronRunner({
-      list: () => this.macroStore.list(),
-      run: (source, scheduledFor) => this.macroRunner.runSource(source, {
+    this.automationCron = new AutomationCronRunner({
+      list: () => this.automationStore.list(),
+      run: (source, scheduledFor) => this.automationRunner.runSource(source, {
         trigger: { kind: "cron", eventId: `cron:${source.manifest.id}@${scheduledFor}`, event: { scheduledFor } },
       }),
       logger: this.logger,
@@ -452,15 +461,15 @@ export class HelmDaemon {
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
 
-    this.decisionGate = new DecisionModelGate({
-      core: this.core,
-      llm: this.llm,
-      secrets: this.secrets,
-      logger: this.logger,
-      fetch: opts.fetch,
-      env,
-      clientVersion: HELMD_VERSION,
-    });
+    // Both run their model calls through AgentRuntime.complete() (late-bound: the runtime needs the tools).
+    this.habitLearner = new HabitLearner({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger });
+    this.authz = new AuthorizationJudge({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger, learner: this.habitLearner });
+    // Standing rules ("you don't need to ask before …") and refusals of a pending confirmation, from this pod's chats.
+    this.unsubs.push(this.core.subscribe((e, remote) => {
+      if (remote || e.type !== "message.created" || e.message.authorType !== "owner") return;
+      if (this.core.getThread(e.message.threadId)?.kind === "system_internal") return;
+      this.habitLearner.observeOwnerMessage(e.message);
+    }));
     this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub);
     this.autoCorrector = new AutoCorrector({
       core: this.core,
@@ -471,7 +480,7 @@ export class HelmDaemon {
       slackConnector: () => this.slack.configured.socketMode ? this.slack.connector : undefined,
       reloadSlack: () => this.slack.reload(true),
     });
-    this.tools = new ToolRegistry(this.core, this.decisionGate);
+    this.tools = new ToolRegistry(this.core, this.authz);
     this.t3Code = new T3CodeIntegration({ core: this.core, env, logger: this.logger, runner: opts.t3CodeRunner });
     this.dictation = new DictationService({
       core: this.core,
@@ -512,10 +521,10 @@ export class HelmDaemon {
       discoverAcp: (refresh) => this.discoverAcp(refresh),
       diagnostics: () => this.diagnostics(),
     });
-    registerMacroAndHubTools(this.tools, {
+    registerAutomationAndHubTools(this.tools, {
       core: this.core,
-      store: this.macroStore,
-      runner: this.macroRunner,
+      store: this.automationStore,
+      runner: this.automationRunner,
       hub: this.hubClient,
       mcpClients: this.mcpClients,
       mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
@@ -546,21 +555,16 @@ export class HelmDaemon {
         ownerToken: this.config.ownerToken,
         clientVersion: HELMD_VERSION,
         env,
-        decisionGate: this.decisionGate,
+        authz: this.authz,
       },
     });
-    this.learner = new BoundaryLearner({
+    this.memoryWriter = new MemoryWriter({
       core: this.core,
+      complete: (input) => this.runtime.complete(input),
       logger: this.logger,
-      extractor: opts.learnerExtractor,
-      settleMs: opts.learnerSettleMs,
+      settleMs: opts.memoryWriterSettleMs,
     });
-    this.unsubs.push(this.runtime.onRunFinished(() => this.learner.schedule()));
-    this.unsubs.push(
-      this.core.subscribe((e) => {
-        if (e.type === "decision.resolved") this.learner.schedule();
-      }),
-    );
+    this.memoryWriter.start();
 
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = createRpcHandlers(this.core);
@@ -872,7 +876,7 @@ export class HelmDaemon {
       secrets: this.secrets,
       dictation: this.dictation,
       hub: this.hubClient,
-      macros: { has: (id) => !!this.macroStore.get(id) },
+      automations: { has: (id) => !!this.automationStore.get(id) },
       ...(this.opts.which ? { which: this.opts.which } : {}),
       logger: this.logger,
     };
@@ -925,32 +929,31 @@ export class HelmDaemon {
       core: this.core,
       secrets: this.secrets,
       mcpServers: () => this.mcpClients.list(),
-      decisionCredential: () => this.decisionGate.getConfig().apiKeyEnvOrRef,
       t3Code: this.t3Code,
     });
   }
 
-  /** Route a macro notification / emitted event into the event bus as an `internal` event. */
-  private emitMacroEvent(channel: string, summary: string, payload: Record<string, unknown>, dedupeKey?: string): void {
+  /** Route an automation notification / emitted event into the event bus as an `internal` event. */
+  private emitAutomationEvent(channel: string, summary: string, payload: Record<string, unknown>, dedupeKey?: string): void {
     try {
       const connectorId = this.bus.ensureConnector("internal", "Internal").id;
       this.bus.ingest({
         source: "internal",
         connectorId,
         dedupeKey: dedupeKey ?? `${channel}:${crypto.randomUUID()}`,
-        actorId: typeof payload.macroId === "string" ? `macro:${payload.macroId}` : "macro",
-        actorName: typeof payload.macroName === "string" ? payload.macroName : "Macro",
+        actorId: typeof payload.automationId === "string" ? `automation:${payload.automationId}` : "automation",
+        actorName: typeof payload.automationName === "string" ? payload.automationName : "Automation",
         isOwner: false,
         channelOrRepo: channel.slice(0, 200),
         summary: summary.slice(0, 300),
         payload,
       });
     } catch (e) {
-      this.logger.warn("macro event emit failed", { channel, error: errorMessage(e) });
+      this.logger.warn("automation event emit failed", { channel, error: errorMessage(e) });
     }
   }
 
-  /** Non-secret config exported into the macro workspace (`config/`) on hub sync. */
+  /** Non-secret config exported into the automation workspace (`config/`) on hub sync. */
   private configSnapshot(): Record<string, unknown> {
     const hub = this.hubClient?.getConfig();
     return {
@@ -959,7 +962,7 @@ export class HelmDaemon {
       hub: hub ? { url: hub.url, enabled: hub.enabled, proxyLlm: hub.proxyLlm, proxyDictation: hub.proxyDictation } : null,
       // URLs lose query strings / userinfo and stdio servers keep only the command (args and env may carry tokens).
       mcpServers: this.mcpClients.list().map((s) => ({ id: s.id, name: s.name, transport: s.transport, enabled: s.enabled, ...(s.url ? { url: safeUrl(s.url) } : {}), ...(s.command ? { command: s.command } : {}) })),
-      macros: this.macroStore.list().map((m) => ({ id: m.manifest.id, scope: m.manifest.scope, enabled: m.manifest.enabled })),
+      automations: this.automationStore.list().map((m) => ({ id: m.manifest.id, scope: m.manifest.scope, enabled: m.manifest.enabled })),
     };
   }
 
@@ -986,7 +989,7 @@ export class HelmDaemon {
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
-      this.macroCron.start();
+      this.automationCron.start();
       this.hubClient.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
@@ -998,7 +1001,7 @@ export class HelmDaemon {
     return this;
   }
 
-  /** Out-of-the-box setup on a pod with no agents: Main agent + catch-all rule (see `HelmCore.ensureDefaultMainAgent`). */
+  /** Out-of-the-box setup on a pod with no agents: the canonical Helm agent + catch-all rule (see `HelmCore.ensureDefaultMainAgent`). */
   private async seedMainAgent(): Promise<void> {
     if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
     if (!this.core.needsDefaultMainAgent()) return;
@@ -1006,9 +1009,9 @@ export class HelmDaemon {
       const modelConfig = this.opts.mainAgentModel
         ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
       const seeded = this.core.ensureDefaultMainAgent({ modelConfig });
-      if (seeded.created) this.logger.info("seeded default Main agent", { roleId: seeded.role?.id, provider: modelConfig.provider, acpPreset: modelConfig.acpPreset });
+      if (seeded.created) this.logger.info("seeded canonical Helm agent", { roleId: seeded.role?.id, provider: modelConfig.provider, acpPreset: modelConfig.acpPreset });
     } catch (e) {
-      this.logger.warn("default Main agent seeding failed", { error: errorMessage(e) });
+      this.logger.warn("Helm agent seeding failed", { error: errorMessage(e) });
     }
   }
 
@@ -1023,12 +1026,11 @@ export class HelmDaemon {
     this.secretRequests.stop();
     this.mesh.stop();
     this.cron.stop();
-    this.macroCron.stop();
+    this.automationCron.stop();
     this.hubClient.stop();
     this.slack.stop();
     this.github.stop();
-    this.learner.stop();
-    this.decisionGate.stop();
+    this.memoryWriter.stop();
     this.extHub.shutdown();
     this.studio.jobs.stop();
     this.mcpClients.close();
@@ -1561,6 +1563,8 @@ export class HelmDaemon {
           typeof raw.dirPath === "string" || raw.bundle ? raw : { bundle: raw },
         );
         const summary = "dirPath" in input ? importMuseBundleFromDir(this.core, input.dirPath) : importMuseBundle(this.core, input.bundle);
+        this.core.matters.migrateLegacy();
+        this.core.skills.migrateLegacyGuides();
         return c.json({ ok: true, summary });
       } catch (e) {
         const status = (e as { code?: string })?.code === "not_found" ? 404 : 400;

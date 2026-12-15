@@ -146,7 +146,7 @@ function linkHarness(proto: Record<string, (...args: never[]) => unknown>, opts:
     disposed: false,
     tabs,
     popouts: new Map(),
-    win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
+    win: { isDestroyed: () => false, isFocused: () => true, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
     list: () => [...tabs.values()].map((item) => item.info),
     routeUrl: () => !!opts.routed,
     openTab: (input: { url?: string; activate?: boolean }) => {
@@ -186,7 +186,7 @@ function boundsHarness(proto: object, defs: { tabId: number; appId?: string; url
     sendTabOverlay: () => {},
     // Page focus-state sync (tab-focus-state.ts) is covered by tab-focus-state.test.ts.
     syncTabFocus: () => {},
-    win: { isDestroyed: () => false, webContents: { send: () => {} } },
+    win: { isDestroyed: () => false, isFocused: () => true, webContents: { send: () => {} } },
     ...extra,
   });
   return { self, focus, activated };

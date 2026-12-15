@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE, PROTOCOL_VERSION, RpcMethods, RpcResponse } from "@helm/protocol";
+import { PROTOCOL_VERSION, RpcMethods, RpcResponse } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveConfig } from "../config";
@@ -48,9 +49,16 @@ describe("health + canonical RPC", () => {
   test("daemon-level RPC: tools.list exposes the canonical surface", async () => {
     const { tools } = await t.rpc("tools.list");
     const names = tools.map((x: { name: string }) => x.name);
-    for (const n of ["helm_task_create", "helm_thread_read", "helm_agent_create", "helm_memory_search", "helm_decision_list", "helm_browser_action", "mcp_call", "cli_run"]) {
+    for (const n of ["helm_task_create", "helm_thread_read", "helm_handoff", "memory_search", "memory_remember", "helm_browser_action", "mcp_call", "cli_run"]) {
       expect(names).toContain(n);
     }
+    // Click-to-approve decision tools are retired (high-impact calls ask in chat).
+    for (const n of ["helm_decision_list", "helm_decision_request", "helm_decision_resolve"]) expect(names).not.toContain(n);
+    // Sub-agents are threads of the one Helm agent: no role-cloning / agent-messaging tools.
+    for (const n of ["helm_agent_create", "helm_agent_message", "helm_agent_list"]) expect(names).not.toContain(n);
+    // Apps & Automations: the retired "macro" naming has no tools, aliases or descriptions left.
+    for (const n of ["list", "get", "save", "run", "render", "runs", "delete", "publish"]) expect(names).toContain(`helm_automation_${n}`);
+    expect(JSON.stringify(tools)).not.toMatch(/macro/i);
   });
 
   test("remote clients need the bearer token; loopback no-auth can be disabled", async () => {
@@ -107,10 +115,15 @@ describe("health + canonical RPC", () => {
     expect(resolveConfig(options, {}).meshToken).toBe(config.meshToken);
   });
 
-  test("unrestricted CLI execution uses the sensitive policy class for a role", async () => {
+  test("CLI runs are classified by their command line: routine commands run, a force-push needs a go-ahead in chat", async () => {
     const { role } = t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "cli-builder" } });
+    const judged = t.authz.judgeCalls.length;
     const result = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["--version"] }, asRole: role.id });
-    expect(result).toMatchObject({ status: "denied", reason: "denied by rule build-secrets" });
+    expect(result).toMatchObject({ status: "ok", output: { exitCode: 0 } });
+    expect(t.authz.judgeCalls.length).toBe(judged);
+    const push = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["push", "--force", "origin", "feat/x"] }, asRole: role.id });
+    expect(push).toMatchObject({ status: "needs_confirmation", confirmation: { action: "git.force_push", target: "feat/x" } });
+    expect(t.authz.judgeCalls.length).toBe(judged + 1);
   });
 });
 
@@ -207,7 +220,7 @@ describe("/mcp server", () => {
     expect(note.res.status).toBe(202);
     const list = await mcp({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { "mcp-session-id": sid });
     const names: string[] = list.body.result.tools.map((x: { name: string }) => x.name);
-    for (const prefix of ["helm_task_", "helm_thread_", "helm_agent_", "helm_memory_", "helm_decision_", "helm_browser_"]) {
+    for (const prefix of ["helm_task_", "helm_thread_", "helm_handoff", "memory_", "helm_browser_"]) {
       expect(names.some((n) => n.startsWith(prefix))).toBe(true);
     }
     const create = list.body.result.tools.find((x: { name: string }) => x.name === "helm_task_create");
@@ -221,15 +234,41 @@ describe("/mcp server", () => {
     expect(items.length).toBe(1);
   });
 
-  test("X-Helm-Role gates MCP calls through the role's policy", async () => {
+  test("X-Helm-Role gates high-impact MCP calls: a plain ask-in-chat result, not an error or a decision", async () => {
     t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE });
     const r = await mcp(
       { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "slack_post_message", arguments: { channel: "C9", text: "hi" } } },
       { "x-helm-role": "orchestrator" },
     );
-    expect(r.body.result.isError).toBe(true);
-    expect(r.body.result.content[0].text).toContain("Denied by policy");
+    expect(r.body.result.isError).toBeUndefined();
+    expect(r.body.result.structuredContent).toMatchObject({ status: "needs_chat_confirmation", tool: "slack_post_message", action: "slack.post_message", target: "C9" });
+    expect(r.body.result.content[0].text).toContain("Ask the user plainly in chat");
     const ok = await mcp({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-role": "orchestrator" });
     expect(ok.body.result.isError).toBe(false);
+  });
+
+  test("X-Helm-Role is optional: X-Helm-Thread acts as that thread's agent and keeps the browser worker's skill lock", async () => {
+    const role = t.daemon.core.getRole("orchestrator") ?? t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE }).role;
+    const parent = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "Parent" });
+    const origin = t.daemon.core.startRun({ agentId: role.id, threadId: parent.id, model: "test" });
+    const worker = t.daemon.core.createThread({
+      roleId: role.id, kind: "side_chat", title: "Browser job", parentThreadId: parent.id,
+      handoff: { originRunId: origin.id, skill: "browser", effort: "low" },
+    });
+    const list = await mcp({ jsonrpc: "2.0", id: 11, method: "tools/list" }, { "x-helm-thread": worker.id });
+    const names: string[] = list.body.result.tools.map((x: { name: string }) => x.name);
+    expect(names.length).toBeGreaterThan(0);
+    expect(names).toContain("skill_read");
+    expect(names.every((n) => n.startsWith("helm_browser_") || n === "skill_read")).toBe(true);
+    const denied = await mcp({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-thread": worker.id });
+    expect(denied.body.result.isError).toBe(true);
+    expect(denied.body.result.content[0].text).toContain("can only use browser tools");
+    const read = await mcp({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "skill_read", arguments: { slug: "browser" } } }, { "x-helm-thread": worker.id });
+    expect(read.body.result.isError).toBe(false);
+    // An ordinary thread gets the agent's full surface; an unknown thread is an error.
+    const full = await mcp({ jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-thread": parent.id });
+    expect(full.body.result.isError).toBe(false);
+    const unknown = await mcp({ jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-thread": "thr_nope" });
+    expect(unknown.body.error.message).toContain("Unknown Helm thread");
   });
 });

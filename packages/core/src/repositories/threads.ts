@@ -225,6 +225,8 @@ export class ThreadRepository {
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
     if (q.status) (where.push("status = ?"), params.push(q.status));
     if (q.kind) (where.push("kind = ?"), params.push(q.kind));
+    // Hidden `system_internal` threads (AgentRuntime.complete) are listed only when asked for by kind.
+    else where.push("kind <> 'system_internal'");
     // One indexed lookup per auto-titled chat, with no transcript or screen context in the response.
     const question = q.includeQuestions ? `, CASE WHEN handoff_json IS NULL AND kind != 'task_thread'
       AND (title LIKE 'Point & Ask · %' OR title LIKE 'Ask · %' OR title IN ('Main', ''))
@@ -272,6 +274,26 @@ export class ThreadRepository {
     return pageResult(rows.map(messageFromRow), limit, offset);
   }
 
+  /** Number of messages in a thread (task threads count their task messages). */
+  messageCount(threadId: string): number {
+    const thread = this.require(threadId);
+    const table = thread.kind === "task_thread" ? "task_messages" : "thread_messages";
+    return this.ctx.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE thread_id = ?`, threadId)?.n ?? 0;
+  }
+
+  /** The thread's newest message, optionally only by one author type (non-empty content preferred). */
+  latestMessage(threadId: string, authorType?: ThreadMessage["authorType"]): ThreadMessage | undefined {
+    const thread = this.require(threadId);
+    const filter = `thread_id = ?${authorType ? " AND author_type = ?" : ""} AND TRIM(content) != ''`;
+    const args = authorType ? [threadId, authorType] : [threadId];
+    if (thread.kind === "task_thread") {
+      const r = this.ctx.db.get<TaskMessageRow>(`SELECT * FROM task_messages WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 1`, ...args);
+      return r ? taskMessageAsThreadMessage(r) : undefined;
+    }
+    const r = this.ctx.db.get<ThreadMessageRow>(`SELECT * FROM thread_messages WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 1`, ...args);
+    return r ? messageFromRow(r) : undefined;
+  }
+
   /** Full transcript, oldest first. */
   transcript(threadId: string): ThreadMessage[] {
     return this.listMessages(threadId, { limit: 100_000, order: "asc" }).items;
@@ -300,7 +322,7 @@ export class ThreadRepository {
     const limit = Math.max(1, Math.min(30, q.limit ?? 12));
     const all = (column: string) => tokens.map(() => `instr(lower(${column}), ?) > 0`).join(" AND ");
     const titled = this.ctx.db.all<ThreadRow>(
-      `SELECT * FROM threads WHERE ${all("title")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+      `SELECT * FROM threads WHERE kind <> 'system_internal' AND ${all("title")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
       ...tokens,
       limit,
     );
@@ -321,7 +343,7 @@ export class ThreadRepository {
     const missing = [...best.keys()].filter((id) => !threads.has(id));
     for (let i = 0; i < missing.length; i += 200) {
       const chunk = missing.slice(i, i + 200);
-      const rows = this.ctx.db.all<ThreadRow>(`SELECT * FROM threads WHERE id IN (${chunk.map(() => "?").join(", ")})`, ...chunk);
+      const rows = this.ctx.db.all<ThreadRow>(`SELECT * FROM threads WHERE kind <> 'system_internal' AND id IN (${chunk.map(() => "?").join(", ")})`, ...chunk);
       for (const row of rows) threads.set(row.id, row);
     }
     const titleIds = new Set(titled.map((row) => row.id));
@@ -637,7 +659,8 @@ export class ThreadRepository {
   }
 
   private touch(thread: Thread, authorType: AuthorType, at: string): void {
-    const unread = countsAsUnread(authorType) ? (this.get(thread.id)?.unreadCount ?? 0) + 1 : undefined;
+    // Hidden internal threads never carry an unread badge.
+    const unread = countsAsUnread(authorType) && thread.kind !== "system_internal" ? (this.get(thread.id)?.unreadCount ?? 0) + 1 : undefined;
     this.ctx.oplog.commit("threads", thread.id, "patch", {
       updated_at: at > thread.updatedAt ? at : thread.updatedAt,
       ...(unread !== undefined ? { unread_count: unread } : {}),

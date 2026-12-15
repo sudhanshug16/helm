@@ -2,7 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
-import { MockLlmProvider, type MockScript } from "../llm/router";
+import { MockLlmProvider, type LlmRequest, type MockScript, type MockTurn } from "../llm/router";
+import { AUTHZ_JUDGE_SYSTEM, type AuthzJudgeReply } from "../policy/authz-judge";
+import { HABIT_LEARNER_SYSTEM, type HabitLearnerReply } from "../policy/habit-learner";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
 import { silentLogger } from "../util/log";
 import type { DaemonConfigInput } from "../config";
@@ -11,9 +13,59 @@ export const OWNER_TOKEN = "owner-token-for-tests";
 export const CHROME_TOKEN = "chrome-token-for-tests";
 export const MESH_TOKEN = "mesh-token-for-tests";
 
+/** An owner message that greenlights the pending action ("yes", "go ahead", "send it"). */
+export const GREENLIGHT_RE = /\[Owner\][^\n]*\b(yes|yep|go ahead|send it|do it|ship it|approved?|confirmed?|please do)\b/i;
+export const REFUSED_RE = /\[Owner\]\s*(no|nope|don'?t|do not|stop|cancel)\b/i;
+
+/** Deterministic stand-ins for the internal `authz_judge` / `habit_learner` completions (no model involved). */
+export interface AuthzStub {
+  judge: (req: LlmRequest) => AuthzJudgeReply;
+  learner: (req: LlmRequest) => HabitLearnerReply;
+  judgeCalls: LlmRequest[];
+  learnerCalls: LlmRequest[];
+}
+
+const userText = (req: LlmRequest) => req.messages.flatMap((m) => m.content.map((b) => (b.type === "text" ? b.text : ""))).join("\n");
+
+/** Default judge: allow only when the newest human message is an [Owner] greenlight; deny on a refusal; else ask in chat. */
+export function defaultJudge(req: LlmRequest): AuthzJudgeReply {
+  const convo = userText(req).split("## Recent conversation")[1] ?? "";
+  const owner = convo.split("\n").filter((l) => l.startsWith("[Owner]") || l.startsWith("[Teammate")).at(-1) ?? "";
+  if (REFUSED_RE.test(owner)) return { verdict: "deny", basis: "user_refused", reason: "the owner said no" };
+  if (GREENLIGHT_RE.test(owner)) return { verdict: "allow", basis: "chat_explicit", reason: "the owner said go ahead" };
+  return { verdict: "needs_confirmation", basis: "none", reason: "no explicit go-ahead from the owner" };
+}
+
+/** Default learner: record the approval on its exact target (no generalization). */
+export function defaultLearner(req: LlmRequest): HabitLearnerReply {
+  const m = /greenlit this high-impact action in chat: ([\w.*-]+) on (\S+)/.exec(userText(req));
+  return m ? { action: "record_approval", actionKey: m[1]!, targetPattern: m[2]!, contextSummary: `${m[1]} on ${m[2]}` } : { action: "none", actionKey: "", targetPattern: "", contextSummary: "" };
+}
+
+/** Wrap a mock script so internal judge / learner completions never consume or confuse it. */
+export function withAuthzStub(script: MockScript, stub: AuthzStub): MockScript {
+  let i = 0;
+  return (req, callIndex) => {
+    if (req.system.startsWith(AUTHZ_JUDGE_SYSTEM.slice(0, 40))) {
+      stub.judgeCalls.push(req);
+      return { text: JSON.stringify(stub.judge(req)) };
+    }
+    if (req.system.startsWith(HABIT_LEARNER_SYSTEM.slice(0, 40))) {
+      stub.learnerCalls.push(req);
+      return { text: JSON.stringify(stub.learner(req)) };
+    }
+    void callIndex;
+    const n = i++;
+    if (typeof script === "function") return script(req, n);
+    return (script[Math.min(n, script.length - 1)] ?? { text: "" }) as MockTurn;
+  };
+}
+
 export interface TestDaemon {
   daemon: HelmDaemon;
   llm: MockLlmProvider;
+  /** Deterministic judge / learner answers (override `judge` / `learner` per test). */
+  authz: AuthzStub;
   url: string;
   rpc<T = any>(method: string, params?: unknown, headers?: Record<string, string>): Promise<T>;
   rpcRaw(method: string, params?: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any }>;
@@ -23,16 +75,27 @@ export interface TestDaemon {
 const dirs: string[] = [];
 
 export async function startDaemon(
-  opts: { script?: MockScript; config?: DaemonConfigInput } & Omit<HelmDaemonOptions, "config"> = {},
+  opts: {
+    script?: MockScript;
+    config?: DaemonConfigInput;
+    /**
+     * `mock` (default): internal completions (judge, learner, memory
+     * writer) go to the scripted mock LLM, never to a real harness found on the machine.
+     */
+    internalModel?: "mock" | "real";
+  } & Omit<HelmDaemonOptions, "config"> = {},
 ): Promise<TestDaemon> {
   const dataDir = mkdtempSync(join(tmpdir(), "helmd-test-"));
   dirs.push(dataDir);
-  const llm = new MockLlmProvider(opts.script ?? [{ text: "ok" }], { id: "anthropic" });
+  const authz: AuthzStub = { judge: defaultJudge, learner: defaultLearner, judgeCalls: [], learnerCalls: [] };
+  const llm = new MockLlmProvider(withAuthzStub(opts.script ?? [{ text: "ok" }], authz), { id: "anthropic" });
+  const setScript = llm.setScript.bind(llm);
+  llm.setScript = (script: MockScript) => setScript(withAuthzStub(script, authz));
   const daemon = await createHelmDaemon({
     logger: silentLogger,
     background: false,
     playwrightLoader: () => Promise.reject(new Error("playwright not installed in tests")),
-    learnerSettleMs: 60_000,
+    memoryWriterSettleMs: 60_000,
     ...opts,
     // Deterministic seeded Main agent (no ACP harness detection on the test machine).
     mainAgentModel: opts.mainAgentModel ?? DEFAULT_FLAGSHIP_MODEL,
@@ -51,8 +114,11 @@ export async function startDaemon(
       syncIntervalMs: 60_000,
       ...opts.config,
     },
-    env: opts.env ?? {},
+    env: { ...(opts.env ?? {}), HELM_TEST_INTERNAL_LLM: "test" },
   });
+  if ((opts.internalModel ?? "mock") === "mock") {
+    daemon.runtime.setInternalModel({ mode: "cloud", provider: "anthropic", model: "claude-haiku-5-5", apiKeyEnvOrRef: "env:HELM_TEST_INTERNAL_LLM", fallback: false });
+  }
   const url = daemon.url;
   let n = 0;
   const rpcRaw = async (method: string, params?: unknown, headers: Record<string, string> = {}) => {
@@ -66,6 +132,7 @@ export async function startDaemon(
   return {
     daemon,
     llm,
+    authz,
     url,
     rpcRaw,
     async rpc(method, params, headers) {

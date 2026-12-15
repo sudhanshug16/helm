@@ -198,7 +198,7 @@ const SECTION_META = {
   browser: { label: "Browser", icon: Globe },
   board: { label: "Board", icon: LayoutGrid },
   inbox: { label: "Inbox", icon: Inbox },
-  macros: { label: "Apps", icon: Blocks },
+  apps: { label: "Apps", icon: Blocks },
 } as const;
 
 /**
@@ -684,20 +684,20 @@ export function SidebarChatRow({ thread, title, active, live, waiting, onOpen, o
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const { roles, primaryCount, modHeld, scopeDisplay, defaultId, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
-    openAgent, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, decisions, secretRequests, hasNative } = useHelmStore(useShallow((s) => ({
+    openAgent, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative } = useHelmStore(useShallow((s) => ({
     roles: s.roles, primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
     modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), defaultId: defaultRoleOf(s)?.id, section: s.section, threadId: s.threadId,
     threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
     openAgent: s.openAgent, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
     navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
-    decisions: s.decisions, secretRequests: s.secretRequests, hasNative: canPopOut(s),
+    secretRequests: s.secretRequests, hasNative: canPopOut(s),
   })));
   const [chatMenu, setChatMenu] = useState<MenuAnchor>();
   const chatMenuRef = useRef<HTMLDivElement>(null);
   const closeChatMenu = useCallback(() => setChatMenu(undefined), []);
   useSidebarMenuDismiss(!!chatMenu, closeChatMenu, chatMenuRef);
   const chatKey = popoutKeyForSection("agents");
-  const pending = { decisions, secretRequests };
+  const pending = { secretRequests };
   const waiting = roles.map(role => roleWaiting(pending, role.id)).filter(isWaiting);
   // Unread chats, the same set the Chats rail's `Unread` tab lists (plus main threads, which `Chat` itself opens).
   const recent = sidebarRecentChats(threads);

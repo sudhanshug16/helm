@@ -33,8 +33,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       ...tool,
       readOnly: true,
       riskClass: "read",
-      // Matches legacy `slack.read_*` patterns on existing roles (e.g. default Orchestrator) without granting writes.
-      policyAlias: (primary) => primary.replace(/^slack\./, "slack.read_"),
       enabled,
       disabledMessage,
     });

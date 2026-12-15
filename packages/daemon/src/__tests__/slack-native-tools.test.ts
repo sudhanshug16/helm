@@ -552,27 +552,26 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
       expect(byName.has("slack_post_message")).toBe(true);
     }
 
-    // Legacy `slack.read_*` roles (like the default Orchestrator) see all 10 read tools via policyAlias, never writes.
+    // Tools are no longer hidden by role globs: every agent sees the whole Slack surface; sends are gated per call.
     const orch = { ...role, allowedTools: ["helm.*", "slack.read_*"] };
     const orchNames = new Set(t.daemon.tools.forRole(orch).map((x) => x.name));
-    for (const name of SLACK_READ_TOOLS) expect(orchNames.has(name)).toBe(true);
-    for (const name of SLACK_WRITE_TOOLS) expect(orchNames.has(name)).toBe(false);
+    for (const name of [...SLACK_READ_TOOLS, ...SLACK_WRITE_TOOLS]) expect(orchNames.has(name)).toBe(true);
 
-    // Owner calls run directly; an agent's read is auto-approved; an agent's send goes through the policy gate.
+    // Owner calls run directly; an agent's read runs at once (normal impact); an agent's send needs a go-ahead in chat.
     const read = await t.rpc("tools.call", { name: "slack_read", arguments: { target: "C0ABC123" } });
     expect(read.status).toBe("ok");
     expect(read.output.messages).toEqual([{ ts: "1700000000.000100", user: "alice", userId: "U0ALICE", text: "hello" }]);
     const agentRead = await t.rpc("tools.call", { name: "slack_read", arguments: { target: "C0ABC123" }, asRole: role.slug });
     expect(agentRead.status).toBe("ok");
-    // With manual approvals, a read stays automatic while a send waits for the owner in the Decision Inbox.
-    await t.rpc("policy.approval.set", { config: { mode: "manual" } });
-    expect((await t.rpc("tools.call", { name: "slack_read", arguments: { target: "C0ABC123" }, asRole: role.slug })).status).toBe("ok");
+    const judged = t.authz.judgeCalls.length;
+    expect(t.authz.judgeCalls.length).toBe(judged);
     const sendsBefore = mock.of("chat.postMessage").length;
     const agentSend = await t.rpc("tools.call", { name: "slack_send", arguments: { target: "C0ABC123", text: "hi" }, asRole: role.slug });
-    expect(agentSend.status).toBe("needs_approval");
-    expect(agentSend.decision).toMatchObject({ actionTool: "slack.send", actionTarget: "C0ABC123" });
+    expect(agentSend.status).toBe("needs_confirmation");
+    expect(agentSend.confirmation).toMatchObject({ status: "needs_chat_confirmation", action: "slack.send", target: "C0ABC123" });
+    expect(t.authz.judgeCalls.length).toBe(judged + 1);
     expect(mock.of("chat.postMessage").length).toBe(sendsBefore);
-    await t.rpc("policy.approval.set", { config: { mode: "open" } });
+    expect(t.daemon.core.listDecisions({}).items).toEqual([]);
 
     // slack_post_message falls back to the browser session without a bot token.
     const posted = await t.rpc("tools.call", { name: "slack_post_message", arguments: { channel: "C0ABC123", text: "from helm" } });

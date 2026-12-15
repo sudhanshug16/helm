@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ORCHESTRATOR_ROLE, SUPPORT_ROLE } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE, SUPPORT_ROLE } from "@helm/protocol/role-fixtures";
 import { hmacSha256Hex } from "../util/crypto";
 import { parseCodexReviewState } from "../events/connectors/github";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";

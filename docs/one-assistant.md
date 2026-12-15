@@ -12,18 +12,18 @@ Type or dictate in the composer. Choose **Point at screen** to attach a region o
 
 Try asking in Chat, “For our Austin outreach campaign, review last week’s replies and draft the next follow-ups.” Helm can look up an existing Outreach project or create one for continuing work. A quick unrelated question can stay in the same chat. No project selection is required.
 
-A chat can draw on several projects over time. Each background request can carry one project and a specific brief. The worker gets its own transcript, the relevant working memory and the brief. The parent transcript is not copied wholesale. The model decides which work to delegate and which details belong in the brief. Existing tool permissions and approval rules still apply.
+A chat can draw on several projects over time. Each background request can carry one project and a specific brief. The worker gets its own transcript, the relevant working memory and the brief. The parent transcript is not copied wholesale. The model decides which work to delegate and which details belong in the brief. Ordinary work runs without interruption. Before a high-impact action (sending email or Slack, posting publicly, merging, force-pushing, deleting outside the project, spending money) Helm asks you plainly in the chat unless a habit in **Settings → Habits** allows it; reply "yes" and it goes ahead.
 
-Expand **View work** in the originating chat to inspect progress, respond to a decision or stop a run. Open the background conversation separately for a closer look. The result comes back to the original conversation automatically. Background conversations stay out of the regular chat list. Opening a project shows its Board tasks and up to five recent handoffs from loaded conversations.
+Expand **View work** in the originating chat to inspect progress, answer a question or stop a run. Open the background conversation separately for a closer look. The result comes back to the original conversation automatically. Background conversations stay out of the regular chat list. Opening a project shows its Board tasks and up to five recent handoffs from loaded conversations.
 
 ## Attention and privacy
 
-The desktop app can show an in-app notice for a reply to your request while you are elsewhere. Quiet Time suppresses routine completion notices. Background runs never send their own completion notice. Blockers return to the originating conversation. Decisions and requests for secure input keep their existing controls.
+The desktop app can show an in-app notice for a reply to your request while you are elsewhere. Quiet Time suppresses routine completion notices. Background runs never send their own completion notice. Blockers return to the originating conversation. Requests for secure input keep their existing controls.
 
 ## Implementation and limits
 
 - The main model can call `helm_project_list`, `helm_project_create` and `helm_handoff`. Each handoff creates a Thread and an AgentRun through AgentRuntime. Responses are posted without waking another run. Nested handoffs are disabled.
-- General, builder and browser are instructions for a task. They share the existing account and permission configuration. The browser worker can call only browser tools through Helm. Native harnesses have their own tool controls.
+- General, builder and browser are instructions for a task. They share the existing account configuration. The browser worker can call only browser tools through Helm. Native harnesses have their own tool controls.
 - Routing happens at the beginning of a turn. The main model chooses the handoff skill and effort. Ordinary chat uses the configured model and simple effort rules. Browser work requests GPT Terra with priority service on standard OpenAI and Codex configurations. Availability depends on the account. Other configurations keep their model.
 - Existing roles are retained for configuration, policy and stored conversations. Model and cost details remain available for diagnostics. The new handoff path uses the shared transcript and run controls.
 - Background history is retained for inspection. Automatic archival, continuous supervision, and user-facing scheduled tasks remain future work. Existing Studio execution paths still need a separate runtime migration.

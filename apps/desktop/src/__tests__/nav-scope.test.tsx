@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type WebApp } from "@helm/protocol";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { handleScopeStepUpShortcut, handleSectionNumberShortcut, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
 import { browserTabMenuEntries, runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { AgentsNav, NavScopeFrame, PrimaryNav } from "../components/SidebarNav";
@@ -63,7 +64,7 @@ const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://app.sla
 const gmailApp: WebApp = { id: "app_gmail", name: "Gmail", url: "https://mail.google.com/", order: 1, createdAt: nowIso() };
 const orchestrator: AgentRole = { ...ORCHESTRATOR_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 
-// Default sidebar order: Slack (1), Gmail (2), Browser (3), Board (4), Inbox (5), Macros (6), then Agents (7…).
+// Default sidebar order: Slack (1), Gmail (2), Browser (3), Board (4), Inbox (5), Automations (6), then Agents (7…).
 const slackMain = tab({ tabId: 10, appId: "app_slack", title: "Slack | #ops", url: "https://app.slack.com/client/T1/C1" });
 const slackSub = tab({ tabId: 11, appId: "app_slack", title: "Slack | #eng", url: "https://app.slack.com/client/T1/C2" });
 const gmailMain = tab({ tabId: 20, appId: "app_gmail", title: "Inbox", url: "https://mail.google.com/" });
@@ -108,7 +109,7 @@ describe("effective ⌘1–9 scope", () => {
   });
 
   test("auto global on Board / Inbox / Agents, a 1-tab Web App or a 1-tab Browser", () => {
-    for (const section of ["board", "inbox", "agents", "macros", "clips", "memory", "settings"]) {
+    for (const section of ["board", "inbox", "agents", "apps", "clips", "memory", "settings"]) {
       expect(effectiveNavScope({ ...base, section })).toBe("global");
     }
     expect(effectiveNavScope({ ...base, section: "app", activeAppId: "app_gmail" })).toBe("global");
@@ -534,8 +535,8 @@ describe("NavScopeLockScheduler", () => {
 });
 
 describe("debounced ⌘1–9 lock", () => {
-  // Slack (1, 2 tabs), Gmail (2), Board (3), Browser (4, 3 tabs), Inbox (5), Macros (6).
-  const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:inbox", "section:macros"] as const;
+  // Slack (1, 2 tabs), Gmail (2), Board (3), Browser (4, 3 tabs), Inbox (5), Automations (6).
+  const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:inbox", "section:apps"] as const;
   const shell = (patch: Partial<HelmState> = {}) => liveShell({ section: "board", navScope: "global", sidebarOrder: [...order], ...patch });
 
   test("holding ⌘ and tapping 1 → 2 → 3 → 4 → 5 zips past the multi-tab Slack and Browser to Inbox", () => {
@@ -647,7 +648,7 @@ describe("visual scope highlighting", () => {
   const keycaps = (html: string) => [...html.matchAll(/data-scope-keycap="([^"]+)"/g)].map((match) => match[1]);
   const slackOf = (html: string) => html.slice(html.indexOf('data-app-id="app_slack"'), html.indexOf('data-app-id="app_gmail"'));
   const browserOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:browser"'), html.indexOf('data-sidebar-key="section:board"'));
-  const inboxOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:inbox"'), html.indexOf('data-sidebar-key="section:macros"'));
+  const inboxOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:inbox"'), html.indexOf('data-sidebar-key="section:apps"'));
   const unreadSlack = { appUnread: { app_slack: 7 } };
   const inbox = 3;
 

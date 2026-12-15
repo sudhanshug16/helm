@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { shallow } from "zustand/shallow";
 import {
-  newId, nowIso, type AgentRun, type DecisionRequest, type HelmStreamEvent, type PeerSyncProgress, type RpcInput, type RpcMethod, type Task, type Thread,
+  newId, nowIso, type AgentRun, type HelmStreamEvent, type PeerSyncProgress, type RpcInput, type RpcMethod, type Task, type Thread,
   type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { applyEvent, failedRunNotice, MESSAGE_PAGE, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -12,8 +12,8 @@ import { latestRun, recentRuns, runDuration, taskSearch } from "../lib/presentat
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { Markdown, safeImageSource } from "../components/ui";
 import { selectStreamSignal, selectThreadView, toolArgsPreview } from "../components/ThreadMessages";
-import { selectLiveRun, selectPendingDecisions } from "../components/ActiveRunBar";
-import { BLANK_AGENT_TOOLS, DEFAULT_POLICY_PRESET, effortLabel, newAgentPolicyPreset, POLICY_PRESETS, policyPresetOf, policySummary } from "../components/AgentForm";
+import { selectLiveRun } from "../components/ActiveRunBar";
+import { AgentForm, effortLabel } from "../components/AgentForm";
 import { buildConnectorConfig, sanitizeSecretSlug } from "../components/ConnectorForm";
 import { defaultThreadFor } from "../views/AgentsView";
 import { toLocalInput } from "../components/TaskDetailDrawer";
@@ -273,27 +273,21 @@ describe("selector stability (useShallow regressions)", () => {
     const threadId = newId("thread");
     const taskId = newId("task");
     const live = run({ threadId, status: "running", summary: "⚙ github.create_pr" });
-    const decision: DecisionRequest = {
-      id: newId("decision"), taskId, roleId: newId("agent"), requesterType: "agent", requesterName: "Builder", actionTool: "github.merge",
-      actionTarget: "helm/helm#1", actionDigest: "abcdef123456", riskClass: "code_merge", summary: "Merge PR #1", previewPayload: {},
-      urgentBypass: false, status: "pending", createdAt: nowIso(),
-    };
-    let state: HelmState = { ...useHelmStore.getInitialState(), runs: [live, run({ status: "completed", threadId })], decisions: [decision] };
+    let state: HelmState = { ...useHelmStore.getInitialState(), runs: [live, run({ status: "completed", threadId })] };
     expect(selectLiveRun(threadId)(state)?.summary).toBe("⚙ github.create_pr");
     expect(selectLiveRun(undefined, taskId)(state)).toBeUndefined();
-    const pending = selectPendingDecisions(threadId, taskId)(state);
-    expect(pending.map(({ id }) => id)).toEqual([decision.id]);
+    const before = selectLiveRun(threadId)(state);
     state = receive(state, { type: "mesh.sync.progress", progress: progress() });
-    expect(shallow(pending, selectPendingDecisions(threadId, taskId)(state))).toBe(true);
-    state = receive(state, { type: "decision.resolved", decision: { ...decision, status: "approved_once" } });
-    expect(selectPendingDecisions(threadId, taskId)(state)).toEqual([]);
+    expect(selectLiveRun(threadId)(state)).toBe(before);
+    // Legacy decision events from older pods are ignored (no approval cards).
+    expect(receive(state, { type: "decision.resolved", decision: { id: newId("decision") } as never })).toEqual(state);
   });
 
   test("high-traffic views never subscribe to the whole store", () => {
     const files = [
-      "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/DecisionCard.tsx", "components/ActiveRunBar.tsx",
+      "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/ActiveRunBar.tsx",
       "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
-      "views/ApprovalSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx", "components/T3CodeIntegrationPanel.tsx",
+      "views/HabitsSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx", "components/T3CodeIntegrationPanel.tsx",
       "views/BoardView.tsx", "components/AppShell.tsx", "components/WaitingPill.tsx",
       "views/BrowserView.tsx", "components/BrowserCanvas.tsx", "components/AgentDrawer.tsx", "components/WebAppModal.tsx", "components/SidebarNav.tsx",
       "components/ConnectPodScreen.tsx", "views/MemoryView.tsx", "views/SystemUpdates.tsx", "components/AddPodModal.tsx",
@@ -326,21 +320,13 @@ describe("waiting-on-you indicators", () => {
 });
 
 describe("agent form and agents view", () => {
-  test("blank agents start with Helm + memory tools and the Open policy", () => {
-    expect([...BLANK_AGENT_TOOLS]).toEqual(["helm.*", "memory.*"]);
-    expect(Object.keys(POLICY_PRESETS)[0]).toBe("open");
-    expect(DEFAULT_POLICY_PRESET).toBe("open");
-    expect(policyPresetOf(POLICY_PRESETS.open.defaults)).toBe("open");
-    expect(policySummary(POLICY_PRESETS.open.defaults)).toBe("Never asks");
-    expect(newAgentPolicyPreset(POLICY_PRESETS.standard.defaults)).toBe("open");
-    expect(newAgentPolicyPreset(POLICY_PRESETS.strict.defaults)).toBe("strict");
-    expect(newAgentPolicyPreset()).toBe("open");
+  test("the agent form has no allowed-tools or policy-profile controls (authorization is per call)", () => {
     expect(effortLabel("none")).toBe("Disabled");
-    expect(policyPresetOf(POLICY_PRESETS.standard.defaults)).toBe("standard");
-    expect(policyPresetOf(POLICY_PRESETS.strict.defaults)).toBe("strict");
-    expect(policyPresetOf({ ...POLICY_PRESETS.strict.defaults, read: "deny" })).toBe("custom");
-    expect(policySummary(POLICY_PRESETS.standard.defaults)).toBe("Asks: external comms, code merge, ux change, device private · Denies: payments auth secrets");
-    expect(policySummary(Object.fromEntries(Object.keys(POLICY_PRESETS.standard.defaults).map((risk) => [risk, "allow"])))).toBe("Never asks");
+    const html = renderToStaticMarkup(<AgentForm close={() => {}} />);
+    expect(html).toContain("MCP servers");
+    expect(html).not.toContain("Allowed tools");
+    expect(html).not.toContain("Allowed tool families");
+    expect(html).not.toContain("Policy profile");
   });
 
   test("an agent without a main thread falls back to its most recent active chat", () => {

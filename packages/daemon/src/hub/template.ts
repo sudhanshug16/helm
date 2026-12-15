@@ -3,7 +3,7 @@ import {
   DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_FLAGSHIP_MODEL,
   DEFAULT_MAIN_AGENT_ID,
-  DEFAULT_ROLE_PACKS,
+  HELM_AGENT_SLUG,
   DictationPolishProvider,
   DictationProvider,
   HUB_TEMPLATE_APPLIED_KEY,
@@ -64,8 +64,8 @@ export interface HubTemplateDeps {
   dictation: { getConfig(): DictationConfig; setConfig(patch: DictationConfigPatch): unknown };
   /** Hub settings, for `dictation.proxyViaHub`. */
   hub?: { getConfig(): HubConfig; configure(patch: HubConfigPatch): Promise<unknown> };
-  /** Shared macros present on this pod, for `pinnedSharedMacros`. */
-  macros?: { has(id: string): boolean };
+  /** Shared automations present on this pod, for `pinnedSharedAutomations`. */
+  automations?: { has(id: string): boolean };
   /** PATH lookup for harness detection (default `Bun.which`). */
   which?: (command: string) => string | null | undefined;
   logger?: Logger;
@@ -117,7 +117,7 @@ const oauthDetail: Record<McpOAuthState, string> = {
 /**
  * Live onboarding checklist: every `onboardingSteps` item, plus auto-generated
  * rows for each MCP `requiredSecrets` key, each recommended harness, and each
- * pinned shared macro not already covered by an explicit step.
+ * pinned shared automation not already covered by an explicit step.
  */
 export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: HubTemplateDeps): HubTemplateChecklistItem[] {
   const apps = deps.webApps.listApps();
@@ -225,16 +225,16 @@ export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: Hub
     });
   }
 
-  if (deps.macros) {
-    for (const macroId of template.pinnedSharedMacros) {
-      const done = deps.macros.has(macroId);
+  if (deps.automations) {
+    for (const automationId of template.pinnedSharedAutomations) {
+      const done = deps.automations.has(automationId);
       items.push({
-        id: `macro:${macroId}`,
-        title: `Shared macro ${macroId}`,
-        kind: "macro",
-        refId: macroId,
+        id: `automation:${automationId}`,
+        title: `Shared automation ${automationId}`,
+        kind: "automation",
+        refId: automationId,
         done,
-        detail: done ? "Synced from the shared macros repo" : "Sync with Helm Hub to pull it from the shared macros repo",
+        detail: done ? "Synced from the shared automations repo" : "Sync with Helm Hub to pull it from the shared automations repo",
       });
     }
   }
@@ -645,14 +645,17 @@ function scrubUrl(url: string): { url: string | undefined; redacted: number } {
   return { url: parsed.toString(), redacted };
 }
 
-/** The role is a stock seed (Main / a default role pack) nobody edited. */
+/**
+ * The role is a stock seed nobody edited: the canonical Helm agent, or a legacy default role pack
+ * (Orchestrator / Builder / ...) left over from before Helm became one agent. Those packs are no
+ * longer shipped, so they never travel in a Master Template.
+ */
 function isStockRole(role: AgentRole): boolean {
-  if (role.id === DEFAULT_MAIN_AGENT_ID || role.slug === "main") {
+  if (role.id === DEFAULT_MAIN_AGENT_ID || role.slug === HELM_AGENT_SLUG || role.slug === "main") {
     const stock = mainAgentTemplate(role.modelConfig);
     return role.systemInstructions.trim() === stock.systemInstructions.trim() && role.name === stock.name;
   }
-  const pack = DEFAULT_ROLE_PACKS.find((p) => p.slug === role.slug);
-  return !!pack && role.isDefaultPack && role.systemInstructions.trim() === pack.systemInstructions.trim();
+  return role.isDefaultPack;
 }
 
 function exportAgent(role: AgentRole, isDefault: boolean): HubTemplateAgent {

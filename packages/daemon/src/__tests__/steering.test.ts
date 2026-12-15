@@ -1,15 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import {
-  ACP_DEFAULT_ALLOWED_TOOLS,
-  BUILDER_ROLE,
-  DEFAULT_RISK_VERDICTS,
-  type AgentRole,
-  type AgentRoleTemplate,
-  type HelmStreamEvent,
-  type RunId,
-  type ThreadId,
-  type ThreadMessage,
-} from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

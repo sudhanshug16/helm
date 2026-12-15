@@ -2,14 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  ACP_DEFAULT_MODEL,
-  BUILDER_ROLE,
-  DEFAULT_CATCH_ALL_RULE_ID,
-  DEFAULT_FLAGSHIP_MODEL,
-  DEFAULT_MAIN_AGENT_ID,
-  type AcpAgentInfo,
-} from "@helm/protocol";
+import { ACP_DEFAULT_MODEL, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, type AcpAgentInfo } from "@helm/protocol";
+import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
 import { chooseMainAgentModel } from "../agents/default-agent";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, openStream, startDaemon, until, type TestDaemon } from "./helpers";
@@ -48,11 +42,11 @@ const slackDm = (d: TestDaemon, id: string, text: string) => {
 };
 
 describe("fresh daemon defaults", () => {
-  test("boots with the Main agent + catch-all rule, so a Slack DM wakes Main instead of staying Pending", async () => {
+  test("boots with the canonical Helm agent + catch-all rule, so a Slack DM wakes Helm instead of staying Pending", async () => {
     const d = await pod();
     const { roles, defaultRoleId } = await d.rpc("agents.list");
     expect(roles.map((r: { id: string }) => r.id)).toEqual([DEFAULT_MAIN_AGENT_ID]);
-    expect(roles[0]).toMatchObject({ slug: "main", name: "Main", kind: "permanent", modelConfig: DEFAULT_FLAGSHIP_MODEL });
+    expect(roles[0]).toMatchObject({ slug: "helm", name: "Helm", kind: "permanent", modelConfig: DEFAULT_FLAGSHIP_MODEL });
     expect(defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
     expect((await d.rpc("routing.rules.list")).rules).toEqual([{
       id: DEFAULT_CATCH_ALL_RULE_ID, name: "Default catch-all", enabled: true, source: "all", matchPattern: "**",

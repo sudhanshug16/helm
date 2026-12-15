@@ -32,7 +32,7 @@ test("a private card pauses a live run and returns only refs and declared compan
   stream.send({ kind: "subscribe", topics: [], sinceSeq: 0 });
   const raw = "raw-credential-should-stay-private";
   try {
-    const { runId } = await t.rpc("run.dispatch", { agent: "main", content: "Connect the workspace" });
+    const { runId } = await t.rpc("run.dispatch", { agent: "helm", content: "Connect the workspace" });
     const { request } = await stream.waitEvent("secret_request.created");
     expect(request).toMatchObject({ runId, roleId: DEFAULT_MAIN_AGENT_ID, status: "pending" });
     expect(t.daemon.core.runs.get(runId)).toMatchObject({ status: "waiting_input", summary: "Waiting for secret input: Connect a workspace" });
@@ -138,7 +138,7 @@ test("cancelling a run clears the card and preserves its terminal status", async
   const stream = await openStream(t.url);
   stream.send({ kind: "subscribe", topics: [], sinceSeq: 0 });
   try {
-    const { runId } = await t.rpc("run.dispatch", { agent: "main", content: "Connect a workspace" });
+    const { runId } = await t.rpc("run.dispatch", { agent: "helm", content: "Connect a workspace" });
     const { request } = await stream.waitEvent("secret_request.created");
     t.daemon.core.cancelRun(runId);
     const resolved = await stream.waitEvent("secret_request.resolved");
@@ -158,7 +158,7 @@ test("the role-scoped MCP transport returns only the reference from a submitted 
   try {
     const waiting = fetch(`${t.url}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-helm-role": "main" },
+      headers: { "content-type": "application/json", "x-helm-role": "helm" },
       body: JSON.stringify({
         jsonrpc: "2.0", id: 1, method: "tools/call",
         params: { name: "helm_request_secret", arguments: card },

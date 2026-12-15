@@ -462,6 +462,19 @@ describe("studio.suggest engine", () => {
       expect(err.message).toContain("cancelled");
     });
 
+    test("runs through AgentRuntime.complete: a recorded run on the hidden studio_suggest thread", async () => {
+      t.llm.setScript([reply("Rename.", [{ op: "setApp", name: "Orientation sessions" }])]);
+      await suggestStudioEdit(t.daemon, doc, suggestInput(doc, anchor));
+      const hidden = t.daemon.core.listThreads({ kind: "system_internal" }).items.filter((x) => x.title === "internal:studio_suggest");
+      expect(hidden).toHaveLength(1);
+      expect(hidden[0]!.roleId).toBe(builder.id);
+      expect(t.daemon.core.listThreads({}).items.some((x) => x.id === hidden[0]!.id)).toBe(false);
+      const runs = t.daemon.core.listRuns({ threadId: hidden[0]!.id }).items;
+      expect(runs.length).toBeGreaterThan(0);
+      expect(runs.every((r) => r.agentId === builder.id)).toBe(true);
+      expect(runs.some((r) => r.status === "completed" && r.inputTokens > 0)).toBe(true);
+    });
+
     test("missing ACP harness → model_unavailable", async () => {
       t.daemon.core.upsertRole({
         id: builder.id,
@@ -477,8 +490,10 @@ describe("studio.suggest engine", () => {
     test("ACP harness runs bare: no MCP servers, empty temp cwd, torn down when it reaches for a tool", async () => {
       const logDir = mkdtempSync(join(tmpdir(), "helm-suggest-acp-log-"));
       const log = join(logDir, "acp.log");
-      const prev = process.env.MOCK_ACP_LOG;
-      process.env.MOCK_ACP_LOG = log;
+      // Internal harnesses inherit the daemon's environment (not this test process's).
+      const env = (t.daemon as unknown as { env: Record<string, string | undefined> }).env;
+      const prev = env.MOCK_ACP_LOG;
+      env.MOCK_ACP_LOG = log;
       t.daemon.core.upsertRole({
         id: builder.id,
         role: { ...builder, modelConfig: { provider: "acp", model: "default", acpCommand: process.execPath, acpArgs: [MOCK_ACP] } },
@@ -490,12 +505,12 @@ describe("studio.suggest engine", () => {
         const frames = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { dir: string; m: any });
         const sessionNew = frames.find((f) => f.dir === "in" && f.m.method === "session/new");
         expect(sessionNew?.m.params.mcpServers).toEqual([]);
-        expect(String(sessionNew?.m.params.cwd)).toContain("helm-studio-suggest-");
+        expect(String(sessionNew?.m.params.cwd)).toContain("helm-internal-studio_suggest-");
         expect(existsSync(sessionNew?.m.params.cwd)).toBe(false);
         expect(frames.filter((f) => f.dir === "in" && f.m.method === "session/prompt")).toHaveLength(1);
       } finally {
-        if (prev === undefined) delete process.env.MOCK_ACP_LOG;
-        else process.env.MOCK_ACP_LOG = prev;
+        if (prev === undefined) delete env.MOCK_ACP_LOG;
+        else env.MOCK_ACP_LOG = prev;
         t.daemon.core.upsertRole({ id: builder.id, role: builder });
         rmSync(logDir, { recursive: true, force: true });
       }

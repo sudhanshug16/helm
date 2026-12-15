@@ -111,10 +111,10 @@ describe("settings navigation", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations" });
   });
 
-  test("openSettings(\"approvals\") lands on Settings → Approvals", () => {
+  test("openSettings(\"habits\") lands on Settings → Habits", () => {
     useHelmStore.getState().navigate("inbox");
-    useHelmStore.getState().openSettings("approvals");
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "approvals" });
+    useHelmStore.getState().openSettings("habits");
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "habits" });
   });
 
   test("openPods / openUpdates land on their sub-pages", () => {
@@ -143,19 +143,21 @@ describe("SettingsView", () => {
     expect(html).toContain("Connect to another pod");
   });
 
-  test("Approvals sits right after General in the rail and renders the approval form", () => {
-    expect(SETTINGS_TABS[1]).toMatchObject({ id: "approvals", label: "Approvals" });
-    const html = renderToStaticMarkup(<SettingsLayout tab="approvals" onSelect={() => {}} />);
-    expect(html).toContain("Open (Automatic)");
-    expect(html).toContain("Decision Model");
-    expect(html).toMatch(/aria-current="page"[^>]*>.*?Approvals/);
+  test("Habits sits right after General in the rail (no approval-mode or decision-model chrome)", () => {
+    expect(SETTINGS_TABS[1]).toMatchObject({ id: "habits", label: "Habits" });
+    const html = renderToStaticMarkup(<SettingsLayout tab="habits" onSelect={() => {}} />);
+    expect(html).toContain("Always ask");
+    expect(html).toContain("New habit");
+    expect(html).not.toContain("Decision Model");
+    expect(html).not.toContain("Open (Automatic)");
+    expect(html).toMatch(/aria-current="page"[^>]*>.*?Habits/);
   });
 
   test("renders every sub-page, one at a time", () => {
     const pages: Record<string, string> = {
-      general: "Appearance", approvals: "Manual (Inbox)", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", browser: "Ad Blocker &amp; Chrome Extensions", pods: "Pods &amp; browser routing", hub: "Universal Webhook URL", integrations: "Routing rules", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Appearance", habits: "Money and credentials are never learned from repetition", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", browser: "Ad Blocker &amp; Chrome Extensions", pods: "Pods &amp; browser routing", hub: "Universal Webhook URL", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
-    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "approvals", "permissions", "dictation", "browser", "pods", "hub", "integrations", "harnesses", "secrets", "updates"]);
+    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {
       const html = renderToStaticMarkup(<SettingsLayout tab={tab.id} onSelect={() => {}} />);
       expect(html).toContain(pages[tab.id]!);

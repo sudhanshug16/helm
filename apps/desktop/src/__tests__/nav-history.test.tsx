@@ -129,7 +129,7 @@ describe("nav history stack", () => {
     expect(navLocationLabel({ section: "board", taskId: "task_1" }, w)).toBe("Ship it");
     expect(navLocationLabel({ section: "agents", roleId: "agent_1" }, w)).toBe("Builder");
     expect(navLocationLabel({ section: "settings", settingsTab: "updates" }, w)).toBe("Settings → Updates");
-    expect(navLocationLabel({ section: "macros" }, w)).toBe("Apps");
+    expect(navLocationLabel({ section: "apps" }, w)).toBe("Apps");
   });
 
   test("locationOf reads the store's navigation fields", () => {

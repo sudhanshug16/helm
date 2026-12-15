@@ -12,7 +12,6 @@ import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { BackgroundWork } from "./BackgroundWork";
-import { DecisionCard } from "./DecisionCard";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { selectStreamSignal, ThreadMessages, useThreadRead } from "./ThreadMessages";
@@ -94,8 +93,6 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     storedCrumbs: state.breadcrumbs[id],
   })));
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
-  // Pending decisions render inline above the composer (ActiveRunBar); this section keeps the resolved history.
-  const resolvedDecisions = useHelmStore(useShallow((state) => state.decisions.filter((item) => item.taskId === id && item.status !== "pending")));
   const [detail, setDetail] = useState<Task | undefined>(initial);
   const task = current ?? detail;
   const [error, setError] = useState("");
@@ -182,7 +179,6 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
 
 
   const crumbs = [...(storedCrumbs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-  const decisions = [...resolvedDecisions].sort((a, b) => (b.resolvedAt ?? b.createdAt).localeCompare(a.resolvedAt ?? a.createdAt));
   const pr = task?.pr;
 
   return <dialog ref={dialog} aria-label={task?.title ?? "Task detail"}
@@ -241,11 +237,6 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                     <button className="btn btn-ghost absolute -top-1 right-0 h-6 px-1.5 opacity-0 transition-opacity group-hover/desc:opacity-100 focus-visible:opacity-100" onClick={() => startEdit("description")}><Pencil size={12} /> Edit</button></div>
                   : <button onClick={() => startEdit("description")} className="text-sm text-fg-3 hover:text-fg-2">Add a description…</button>}
               </section>
-
-              {decisions.length > 0 && <section className="flex flex-col gap-3">
-                <h2 className="section-title">Resolved decisions</h2>
-                {decisions.map((item) => <DecisionCard decision={item} key={item.id} compact />)}
-              </section>}
 
               <section className="flex flex-col gap-4">
                 <div className="flex items-center gap-3 border-b border-line pb-2">

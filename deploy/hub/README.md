@@ -58,7 +58,7 @@ In Helm Desktop open **Settings → Helm Hub**, paste the hub URL (`HELM_HUB_PUB
 
 ## Operations
 
-- **Data**: the `helm-hub-data` volume holds `hub.db`, `admin-key.txt`, `org-hook-token.txt` and the macro git repos. The `cliproxy-auth` volume holds the OAuth tokens. Back up both.
+- **Data**: the `helm-hub-data` volume holds `hub.db`, `admin-key.txt`, `org-hook-token.txt` and the automation git repos. The `cliproxy-auth` volume holds the OAuth tokens. Back up both.
 - **Upgrade**: `git pull && docker compose pull cliproxyapi && docker compose up -d --build`.
 - **Logs**: `docker compose logs -f helm-hub cliproxyapi`.
 - **Direct only**: to skip CLIProxyAPI, remove the `cliproxyapi` service and `depends_on`, delete the `HELM_HUB_CLIPROXY_*` variables, and set the vendor keys in `.env`.

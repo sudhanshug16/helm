@@ -1,19 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  DEFAULT_APPROVAL_POLICY, DIRECT_PROVIDER_MODELS, nowIso, PROVIDER_SUPPORTED_EFFORTS, ReasoningEffort,
-  type AcpModelsResult, type AgentRole, type DecisionModelConfig,
+  DIRECT_PROVIDER_MODELS, nowIso, PROVIDER_SUPPORTED_EFFORTS, ReasoningEffort,
+  type AcpModelsResult, type AgentRole,
 } from "@helm/protocol";
 import { AgentForm } from "../components/AgentForm";
 import { effortsForModel, harnessDefaultLabel, ModelPicker, modelOptions, primeAcpModels, type AcpModelsState } from "../components/ModelPicker";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { ApprovalSettingsForm, useApprovalStore } from "../views/ApprovalSettings";
 
 const initialHelm = useHelmStore.getInitialState();
-const initialApprovals = useApprovalStore.getInitialState();
 afterEach(() => {
   useHelmStore.setState(initialHelm, true);
-  useApprovalStore.setState(initialApprovals, true);
 });
 
 const gemini: AcpModelsResult = {
@@ -88,8 +85,7 @@ describe("ModelPicker", () => {
     expect(modelOptions("openai-compatible")).toEqual([]);
   });
 
-  test("decision-model APIs list their catalog", () => {
-    expect(modelOptions("openai-decisions").map((m) => m.id)).toEqual(["gpt-6-luna"]);
+  test("ACP harnesses list their probed models", () => {
     expect(modelOptions("acp", gemini)).toBe(gemini.models);
     expect(harnessDefaultLabel(undefined)).toBe("Harness default");
     expect(harnessDefaultLabel({ ...gemini, defaultModelId: "unlisted" })).toBe("Harness default (unlisted)");
@@ -100,7 +96,6 @@ describe("effortsForModel", () => {
   test("direct providers use PROVIDER_SUPPORTED_EFFORTS", () => {
     expect(effortsForModel("gemini", undefined)).toEqual(["none", "low", "medium", "high", "xhigh"]);
     expect(effortsForModel("openai", undefined)).toEqual([...PROVIDER_SUPPORTED_EFFORTS.openai]);
-    expect(effortsForModel("openai-decisions", undefined)).toEqual([]);
   });
 
   test("ACP narrows to the harness (and per-model) efforts; unknown support offers everything", () => {
@@ -148,40 +143,3 @@ describe("AgentForm", () => {
   });
 });
 
-describe("ApprovalSettings", () => {
-  const render = (config: DecisionModelConfig) => {
-    useHelmStore.setState({ mode: "live", callSystem: (async () => new Promise(() => {})) as unknown as HelmState["callSystem"] });
-    return renderToStaticMarkup(<ApprovalSettingsForm config={config} recent={[]} />);
-  };
-
-  test("decision-model API backend uses the catalog dropdown", () => {
-    const html = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "gemini-decisions", model: "gemini-decision-1" });
-    expect(html).toContain('aria-label="Model"');
-    expect(options(html)).toContain("Gemini Decision 1 · gemini-decision-1");
-    expect(options(html)).toContain("Custom model…");
-  });
-
-  test("standard LLM backend filters thinking / effort options", () => {
-    const html = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "gemini", model: "gemini-3-flash", effort: "none" });
-    expect(selected(html.slice(html.indexOf('aria-label="Model"')))).toBe("Gemini 3 Flash · gemini-3-flash");
-    expect(html).toContain("Thinking / effort");
-    expect(options(html)).not.toContain("Max");
-    expect(options(html)).toContain("Disabled");
-  });
-
-  test("openai-compatible backend keeps its custom id in the text input", () => {
-    const html = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "openai-compatible", model: "local-judge", baseUrl: "https://llm.local/v1" });
-    expect(html).toContain('aria-label="Custom model id"');
-    expect(html).toContain('value="local-judge"');
-  });
-
-  test("local ACP harness lists probed models and harness efforts", () => {
-    primeAcpModels({ ...gemini, preset: "codex-acp", defaultModelId: "gpt-6-luna",
-      models: [{ id: "gpt-6-luna", name: "GPT-6 Luna" }, { id: "gpt-6.2-sol", name: "GPT-6.2 Sol" }], efforts: ["low", "medium", "high"] });
-    const html = render({ ...DEFAULT_APPROVAL_POLICY, mode: "decision_model", provider: "acp", model: "default", acpPreset: "codex-acp", effort: "none" });
-    expect(options(html)).toContain("Harness default (GPT-6 Luna)");
-    expect(options(html)).toContain("GPT-6.2 Sol · gpt-6.2-sol");
-    const effortSelect = html.slice(html.indexOf("Thinking / effort"));
-    expect(options(effortSelect.slice(0, effortSelect.indexOf("</select>")))).toEqual(["Disabled", "Low", "Medium", "High"]);
-  });
-});

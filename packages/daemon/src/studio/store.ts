@@ -23,7 +23,7 @@ import { errorMessage, type Logger } from "../util/log";
 /**
  * Pod-local store for Helm Studio Apps (`<dataDir>/studio`).
  *
- * Deliberately outside the Git-backed macro workspace (`<dataDir>/workspace`),
+ * Deliberately outside the Git-backed automation workspace (`<dataDir>/workspace`),
  * its `-X ours` Hub pull and `publishToShared`, and outside the mesh op log.
  * It holds App documents, their draft revision snapshots, the local published
  * copy, history entries and cached connection metadata. It never holds rows,

@@ -28,7 +28,7 @@ export interface StudioWorkspaceProps {
 
 /**
  * Helm Studio: the library of personal Apps and, when one is open, its editor. Apps are declarative
- * documents in helmd's app store (`studio.*`); legacy scripted macros stay in their own parts of the
+ * documents in helmd's app store (`studio.*`); legacy scripted automations stay in their own parts of the
  * Apps section.
  */
 export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: StudioWorkspaceProps = {}) {
@@ -66,7 +66,7 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
   const [title, setTitle] = useState(open?.draft.name);
   useEffect(() => {
     if (!openId) return;
-    setViewDetail({ section: "macros", entityId: openId, ...(title ? { title } : {}) });
+    setViewDetail({ section: "apps", entityId: openId, ...(title ? { title } : {}) });
     return () => { if (useHelmStore.getState().viewDetail?.entityId === openId) setViewDetail(undefined); };
   }, [openId, title, setViewDetail]);
 

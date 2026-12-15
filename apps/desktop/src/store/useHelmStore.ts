@@ -1,9 +1,9 @@
 import {
-  isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Allowance, type BoundaryProposal, type Breadcrumb,
-  type ClientUpdateRegistration, type ConnectorConfig, type DecisionRequest, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type McpServerConfig, type MemoryEntityCount, type SecretRequest, type MemoryEpisode, type MemoryFact, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
-  type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type RpcInput, type RpcMethod, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type WorkingMemoryBlock,
+  isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Breadcrumb,
+  type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
+  type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
+  type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type UserHabit, type WorkingMemoryBlock,
   type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -24,7 +24,9 @@ import {
   type BrowserTabMeta,
 } from "../lib/browser-features";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
-import { getDesktopBridge, type DesktopBrowserApi, type DesktopOpenSectionTarget, type DesktopTabNavigateInput, type DesktopTabOpenInput } from "../lib/desktop-bridge";
+import {
+  getDesktopBridge, type DesktopBrowserApi, type DesktopOpenSectionTarget, type DesktopTabNavigateInput, type DesktopTabOpenInput,
+} from "../lib/desktop-bridge";
 import {
   isTargetPoppedOut, parsePopoutKey, popoutKeyForApp, poppedOutAppIds, popoutTargetFromSearch, type PopoutKey, type PopoutTarget,
 } from "../lib/popout";
@@ -57,46 +59,41 @@ type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
-export type Section = "browser" | "app" | "board" | "inbox" | "macros" | "agents" | "clips" | "memory" | "settings";
+export type Section = "browser" | "app" | "board" | "inbox" | "apps" | "agents" | "clips" | "memory" | "settings";
 /**
- * Which part of the Apps section (`section === "macros"`) is showing: Apps built in Studio (the default),
- * existing scripted UI apps (structured / sandbox `kind: "ui"` macros), or headless Automations.
+ * Which part of the Apps section (`section === "apps"`) is showing: Apps built in Studio (the default),
+ * existing scripted UI apps (structured / sandbox `kind: "ui"` automations), or headless Automations.
  */
 export type AppsMode = "apps" | "scripted" | "automations";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "approvals" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 /**
- * A specific item another surface (⌘P) asked a section view to show: the Apps section selects the macro,
+ * A specific item another surface (⌘P) asked a section view to show: the Apps section selects the automation,
  * Clips opens the clip, Memory selects the working block or opens the episode. The view consumes and clears it.
  */
 export type EntityLink =
-  | { kind: "macro"; id: string; nonce: number }
+  | { kind: "automation"; id: string; nonce: number }
   | { kind: "clip"; id: string; nonce: number }
-  | { kind: "memory_block"; id: string; nonce: number }
-  | { kind: "memory_episode"; id: string; episode: MemoryEpisode; nonce: number };
+  | { kind: "matter"; id: string; nonce: number };
 
 interface Snapshot {
   /** Every project, archived included (badges still resolve); pickers show only active ones. */
   projects: Project[];
+  /** Skills (archived included), loaded by the Skills settings page and kept live by `skill.updated`. */
+  skills: Skill[];
   tasks: Task[];
   threads: Thread[];
   roles: AgentRole[];
   /** The default agent (`agents.list` / `agent.default_changed`): Quick Add and the catch-all routing rule use it. */
   defaultRoleId?: AgentId;
   runs: AgentRun[];
-  decisions: DecisionRequest[];
-  allowances: Allowance[];
-  proposals: BoundaryProposal[];
+  /** User Habits (allow / always ask), loaded by Settings → Habits and kept live by `habit.updated` / `habit.deleted`. */
+  habits: UserHabit[];
+  /** Working-memory blocks (guides until Phase 2 moves them to skills). */
   blocks: WorkingMemoryBlock[];
-  facts: MemoryFact[];
-  /** Tier 1 episodes, newest first (previews; full text via `memory.episodes.get`). */
-  episodes: MemoryEpisode[];
-  episodeTotal: number;
-  /** Knowledge-graph entities with active fact counts. */
-  memoryEntities: MemoryEntityCount[];
-  /** Active facts on the pod (the hydrated `facts` are the most recent of them). */
-  factTotal: number;
+  /** Unified memory: Matters, most recently active first (archived ones included once seen). */
+  matters: Matter[];
   pods: PodNode[];
   connectors: ConnectorConfig[];
   rules: EventRoutingRule[];
@@ -119,8 +116,8 @@ interface Snapshot {
 }
 
 const emptySnapshot = (): Snapshot => ({
-  projects: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], decisions: [], allowances: [], proposals: [], blocks: [], facts: [],
-  episodes: [], episodeTotal: 0, memoryEntities: [], factTotal: 0, pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
+  projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], habits: [], blocks: [], matters: [],
+  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [],
   webApps: [], browserTabs: [], browserAvailable: false, browserEngine: undefined, browserError: undefined,
 });
@@ -317,7 +314,7 @@ interface HelmStore extends Snapshot {
   /** Active part of the Apps section; survives leaving and returning to the section. */
   appsMode: AppsMode;
   setAppsMode(mode: AppsMode): void;
-  /** Go to the Apps section (nav id `macros`), optionally on a given part. */
+  /** Go to the Apps section (nav id `automations`), optionally on a given part. */
   openApps(mode?: AppsMode): void;
   /** A Studio App to open (from a `helm://chat/studio/...` link); Studio consumes and clears it. */
   studioLink?: { appId: string; pageId?: string; nonce: number };
@@ -327,20 +324,18 @@ interface HelmStore extends Snapshot {
   /** Item a section view should select once it shows (see `EntityLink`). */
   entityLink?: EntityLink;
   clearEntityLink(nonce: number): void;
-  /** Apps section on the macro's part (Scripted for `ui`, Automations for `headless`) with that macro selected. */
-  openMacro(id: string, kind: "ui" | "headless"): void;
+  /** Apps section on the automation's part (Scripted for `ui`, Automations for `headless`) with that automation selected. */
+  openAutomation(id: string, kind: "ui" | "headless"): void;
   /** Clips with that clip open. */
   openClip(id: string): void;
-  /** Memory → Working with that block selected. */
-  openMemoryBlock(id: string): void;
-  /** Memory → Episodic with that episode open in the reader. */
-  openMemoryEpisode(episode: MemoryEpisode): void;
+  /** Memory with that Matter open. */
+  openMatter(id: string): void;
   /**
    * Route a `helm://chat/...` link: an Agent thread opens in Agents (a task's thread opens its Board task),
    * a Studio chat opens its App. Returns false for links Helm doesn't understand.
    */
   openDeepLink(url: string): boolean;
-  /** Selection a section view reports for activity context (selected macro / clip). */
+  /** Selection a section view reports for activity context (selected automation / clip). */
   viewDetail?: { section: Section; entityId: string; title?: string };
   setViewDetail(detail?: { section: Section; entityId: string; title?: string }): void;
   updateClient?: ClientUpdateRegistration;
@@ -376,8 +371,8 @@ interface HelmStore extends Snapshot {
   /** Pin and connect to a pod (optionally remembering a hand-entered token). */
   pinPod(baseUrl: string, token?: string, name?: string): void;
   updatePodConfig(update: (config: SharedPodConfig) => SharedPodConfig): void;
-  /** Reload episodes, facts and entities (Memory view open / after a sync). */
-  loadMemory(): Promise<void>;
+  /** Reload Matters (Memory view open / after a sync). */
+  loadMatters(): Promise<void>;
   retryNow(): void;
   disconnect(): void;
   stop(): void;
@@ -387,9 +382,12 @@ interface HelmStore extends Snapshot {
   createProject(input: ProjectCreateInput): Promise<Project>;
   updateProject(input: ProjectUpdateInput): Promise<Project>;
   archiveProject(id: ProjectId, archived?: boolean): Promise<Project>;
+  /** Fetch every skill (archived included) into `skills`. */
+  loadSkills(): Promise<Skill[]>;
+  upsertSkill(input: SkillUpsertInput): Promise<Skill>;
+  archiveSkill(id: SkillId, archived?: boolean): Promise<Skill>;
   openTask(id?: TaskId): void;
   openThread(id: ThreadId, messageId?: ThreadMessage["id"]): void;
-  openFact(entity: string): void;
   /** Open Settings, optionally on a sub-page (keeps the last sub-page otherwise). */
   openSettings(tab?: SettingsTab): void;
   /** Settings → Pods & Mesh. */
@@ -576,18 +574,14 @@ export async function snapshot(
     call("projects.list", { includeArchived: true }).then(({ projects }) => projects, () => undefined),
     Promise.allSettled([
       allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })),
-      allPages((cursor) => call("decisions.list", { cursor, limit: 500 })),
       allPages((cursor) => call("runs.list", { cursor, limit: 500 })),
       call("mesh.pods.list", {}), call("quietTime.get", {}),
       call("memory.blocks.list", {}), call("routing.rules.list", {}), call("connectors.list", {}),
-      allPages((cursor) => call("allowances.list", { cursor, limit: 500 })),
-      allPages((cursor) => call("memory.proposals.list", { cursor, limit: 500 })),
       call("events.list", { limit: 50 }),
       rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
       rpc.callSystem ? rpc.callSystem("system.update_status", {}, signal) : Promise.reject(new Error("no system transport")),
       rpc.callSystem ? rpc.callSystem("mcp.servers.list", {}, signal) : Promise.reject(new Error("no system transport")),
-      call("memory.episodes.list", { limit: 50 }),
-      call("memory.facts.list", { limit: 100 }),
+      call("memory.matters.list", { limit: 200, includeArchived: false }),
       // Older pods lack this method: the rejection just leaves the list empty.
       rpc.callSystem ? rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal) : Promise.reject(new Error("no system transport")),
       // Older pods lack the browser workspace: fall back to empty lists so they still connect cleanly.
@@ -599,39 +593,28 @@ export async function snapshot(
         : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts, secretRequests, webApps, browser] = extras[0];
+  const [threads, runs, pods, quiet, blocks, rules, connectors, events, sync, updates, mcp, matters, secretRequests, webApps, browser] = extras[0];
   // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
   if (webApps.status === "fulfilled" && opts.syncWebApps !== false) native?.setWebApps?.(webApps.value.apps);
   return {
     tasks, roles, defaultRoleId,
     ...(projectsResult && { projects: projectsResult }),
     ...(threads.status === "fulfilled" && { threads: threads.value }),
-    ...(decisions.status === "fulfilled" && { decisions: decisions.value }),
     ...(runs.status === "fulfilled" && { runs: runs.value }),
     ...(pods.status === "fulfilled" && { pods: pods.value.pods }),
     ...(quiet.status === "fulfilled" && { quiet: quiet.value.config }),
     ...(blocks.status === "fulfilled" && { blocks: blocks.value.blocks }),
     ...(rules.status === "fulfilled" && { rules: rules.value.rules }),
     ...(connectors.status === "fulfilled" && { connectors: connectors.value.connectors }),
-    ...(allowances.status === "fulfilled" && { allowances: allowances.value }),
-    ...(proposals.status === "fulfilled" && { proposals: proposals.value }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
     ...(updates.status === "fulfilled" && updates.value && { updateStatus: updates.value }),
     ...(mcp.status === "fulfilled" && { mcpServers: mcp.value.servers }),
     ...(sync.status === "fulfilled" && sync.value && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
-    ...(episodes.status === "fulfilled" && { episodes: episodes.value.episodes, episodeTotal: episodes.value.total }),
-    ...(facts.status === "fulfilled" && { facts: facts.value.facts, memoryEntities: facts.value.entities, factTotal: facts.value.total }),
+    ...(matters.status === "fulfilled" && { matters: matters.value.items }),
     ...(secretRequests.status === "fulfilled" && { secretRequests: secretRequests.value.items.filter((item) => item.status === "pending") }),
     ...(webApps.status === "fulfilled" && { webApps: webApps.value.apps }),
     ...(browser.status === "fulfilled" && browserFields(browser.value)),
   };
-}
-
-/** Count a newly learned fact into the entity list (most facts first). */
-function countFact(entities: MemoryEntityCount[], entity: string): MemoryEntityCount[] {
-  const found = entities.some((item) => item.entity === entity);
-  const next = found ? entities.map((item) => item.entity === entity ? { ...item, count: item.count + 1 } : item) : [...entities, { entity, count: 1 }];
-  return next.sort((a, b) => b.count - a.count || a.entity.localeCompare(b.entity));
 }
 
 /** Hydrated sync status, keeping any streamed entry that is fresher (peers the pod no longer lists drop out). */
@@ -724,6 +707,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       if (archived) saveActiveProject(null);
       return { projects, ...(archived && { activeProjectId: null }) };
     }
+    case "skill.updated":
+      return { skills: upsert(state.skills, event.skill) };
     case "agent.deleted": {
       const selected = state.threads.find((thread) => thread.id === state.threadId);
       return {
@@ -752,19 +737,21 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         ...(notice && { notices: [...state.notices.slice(-2), notice] }),
       };
     }
+    // Retired click-to-approve chrome: older pods may still emit these; nothing renders them.
     case "decision.requested":
     case "decision.resolved":
-      return { decisions: upsert(state.decisions, event.decision) };
     case "allowance.changed":
-      return { allowances: upsert(state.allowances, event.allowance) };
-    case "memory.fact.added": {
-      if (state.facts.some((item) => item.id === event.fact.id)) return { facts: upsert(state.facts, event.fact) };
-      return { facts: upsert(state.facts, event.fact), memoryEntities: countFact(state.memoryEntities, event.fact.entity), factTotal: state.factTotal + 1 };
-    }
+      return {};
+    case "habit.updated":
+      return { habits: upsert(state.habits, event.habit) };
+    case "habit.deleted":
+      return { habits: state.habits.filter((habit) => habit.id !== event.habitId) };
+    case "memory.fact.added":
+      return {};
     case "memory.block.updated":
       return { blocks: upsert(state.blocks, event.block) };
-    case "memory.proposal.created":
-      return { proposals: upsert(state.proposals, event.proposal) };
+    case "memory.matter.updated":
+      return { matters: upsert(state.matters, event.matter) };
     case "event.received":
       return { events: upsert(state.events, event.event).slice(0, 100) };
     case "connector.status":
@@ -841,7 +828,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     else if (target.section === "settings-permissions") get().openSettings("permissions");
     else if (target.section === "browser") get().openBrowser(target.tabId);
     else if (target.section === "settings") get().openSettings();
-    else if (target.section === "macros") get().openApps();
+    else if (target.section === "apps") get().openApps();
     else get().navigate(target.section);
   };
   let syncRefresh: ReturnType<typeof setTimeout> | undefined;
@@ -937,7 +924,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       case "settings":
         state.openSettings(target.settingsTab as SettingsTab | undefined);
         return;
-      case "macros":
+      case "apps":
         state.openApps();
         return;
       default:
@@ -1393,6 +1380,21 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       accept({ type: "project.updated", project });
       return project;
     },
+    loadSkills: async () => {
+      const { skills } = await get().call("skills.list", { includeArchived: true });
+      set({ skills });
+      return skills;
+    },
+    upsertSkill: async (input) => {
+      const { skill } = await get().call("skills.upsert", input);
+      accept({ type: "skill.updated", skill });
+      return skill;
+    },
+    archiveSkill: async (id, archived = true) => {
+      const { skill } = await get().call("skills.archive", { id, archived });
+      accept({ type: "skill.updated", skill });
+      return skill;
+    },
     archiveProject: async (id, archived = true) => {
       const { project } = await get().call("projects.archive", { id, archived });
       accept({ type: archived ? "project.archived" : "project.updated", project });
@@ -1447,25 +1449,21 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       }
     },
     openStudioApp: (appId, pageId) => set({
-      section: "macros", appsMode: "apps", taskId: undefined, ...settleNavScope("global"),
+      section: "apps", appsMode: "apps", taskId: undefined, ...settleNavScope("global"),
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
     }),
     clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
     clearEntityLink: (nonce) => { if (get().entityLink?.nonce === nonce) set({ entityLink: undefined }); },
-    openMacro: (id, kind) => set({
-      section: "macros", appsMode: kind === "ui" ? "scripted" : "automations", taskId: undefined, ...settleNavScope("global"),
-      entityLink: { kind: "macro", id, nonce: Date.now() + Math.random() },
+    openAutomation: (id, kind) => set({
+      section: "apps", appsMode: kind === "ui" ? "scripted" : "automations", taskId: undefined, ...settleNavScope("global"),
+      entityLink: { kind: "automation", id, nonce: Date.now() + Math.random() },
     }),
     openClip: (id) => set({
       section: "clips", taskId: undefined, ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
     }),
-    openMemoryBlock: (id) => set({
-      section: "memory", taskId: undefined, memoryEntity: undefined, ...settleNavScope("global"),
-      entityLink: { kind: "memory_block", id, nonce: Date.now() + Math.random() },
-    }),
-    openMemoryEpisode: (episode) => set({
-      section: "memory", taskId: undefined, memoryEntity: undefined, ...settleNavScope("global"),
-      entityLink: { kind: "memory_episode", id: episode.id, episode, nonce: Date.now() + Math.random() },
+    openMatter: (id) => set({
+      section: "memory", taskId: undefined, memoryEntity: id, ...settleNavScope("global"),
+      entityLink: { kind: "matter", id, nonce: Date.now() + Math.random() },
     }),
     openDeepLink: (url) => {
       const target = parseChatDebugUri(url);
@@ -1481,14 +1479,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (!thread && state.mode === "live") state.notify("That chat isn’t on the connected pod. Switch to the pod that owns it, or ask for its Hub debug link.");
       return true;
     },
-    openFact: (memoryEntity) => set({ section: "memory", memoryEntity, taskId: undefined }),
     setViewDetail: (viewDetail) => {
       const current = get().viewDetail;
       if (current?.section === viewDetail?.section && current?.entityId === viewDetail?.entityId && current?.title === viewDetail?.title) return;
       set({ viewDetail });
     },
     setAppsMode: (appsMode) => set({ appsMode }),
-    openApps: (mode) => set((state) => ({ section: "macros", appsMode: mode ?? state.appsMode, taskId: undefined, ...settleNavScope("global") })),
+    openApps: (mode) => set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, taskId: undefined, ...settleNavScope("global") })),
     openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, taskId: undefined })),
     openPods: () => set({ section: "settings", settingsTab: "pods", taskId: undefined }),
     openUpdates: () => set({ section: "settings", settingsTab: "updates", taskId: undefined }),
@@ -1619,21 +1616,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       get().connect(origin, token);
     },
     updatePodConfig: (update) => persistPods(update(get().podConfig)),
-    loadMemory: async () => {
+    loadMatters: async () => {
       const session = get().session;
-      const [episodes, facts] = await Promise.allSettled([
-        get().call("memory.episodes.list", { limit: 50 }),
-        get().call("memory.facts.list", { limit: 100 }),
-      ]);
+      const { items } = await get().call("memory.matters.list", { limit: 200, includeArchived: true });
       if (session !== get().session) return;
-      set((state) => ({
-        ...(episodes.status === "fulfilled" && { episodes: episodes.value.episodes, episodeTotal: episodes.value.total }),
-        ...(facts.status === "fulfilled" && {
-          // Fresh recent facts first; keep facts fetched earlier (search hits, entity timelines).
-          facts: [...facts.value.facts, ...state.facts.filter((fact) => !facts.value.facts.some((item) => item.id === fact.id))],
-          memoryEntities: facts.value.entities, factTotal: facts.value.total,
-        }),
-      }));
+      set({ matters: items });
     },
     retryNow: () => { retryProbe?.(); },
     connect: (url, explicitToken, optsOrRuntime) => {
@@ -2095,7 +2082,7 @@ export function canPopOut(state: Pick<HelmState, "nativeBrowser">): boolean {
 }
 
 /**
- * Whether `key` currently lives in a separate pop-out window (so the main window renders a placeholder instead).
+ * Whether the main window has handed `key` to a pop-out window (it shows a placeholder there instead).
  * Always false inside a pop-out window. Web Apps also honour the legacy `poppedOutApps` list.
  */
 export function shownElsewhere(state: Pick<HelmState, "popoutTarget" | "poppedOutTargets" | "poppedOutApps">, key: PopoutKey): boolean {

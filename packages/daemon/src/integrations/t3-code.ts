@@ -1,6 +1,6 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
-  globMatch, mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeThreadSummary,
+  mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeThreadSummary,
   type AgentRole, type T3CodeConfigPatch, type T3CodeDetection, type T3CodeProject, type Thread,
 } from "@helm/protocol";
 import { Database } from "bun:sqlite";
@@ -428,9 +428,9 @@ export class T3CodeIntegration {
     return { ...detail, messages: messages.reverse(), truncated: true };
   }
 
-  promptSection(role: AgentRole, thread: Thread): string | undefined {
+  promptSection(_role: AgentRole, thread: Thread): string | undefined {
     const config = this.getConfig();
-    if (!config.enabled || !role.allowedTools.some((pattern) => globMatch(pattern, "helm.t3.thread.start"))) return undefined;
+    if (!config.enabled) return undefined;
     const project = this.mappedProject(config, thread.taskId);
     const discovered = this.readDiscoveredProjects(config);
     const projectList = discovered.length
@@ -460,7 +460,6 @@ export function registerT3CodeTools(registry: ToolRegistry, t3: T3CodeIntegratio
       riskClass: readOnly ? "read" : "low_write",
       enabled: () => t3.isEnabled(),
       disabledMessage: DISABLED,
-      visibleTo: (role) => t3.isEnabled() && role.allowedTools.some((pattern) => globMatch(pattern, policyName)),
       run,
     });
   }

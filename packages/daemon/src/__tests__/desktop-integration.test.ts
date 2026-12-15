@@ -5,18 +5,17 @@ import type { HelmStreamEvent } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { podRoutes, podSettings } from "../../../../apps/mobile/src/lib/pod-address";
 import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, until } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 afterAll(cleanupDirs);
 
 test("Desktop HelmClient uses live system RPCs and both clients receive memory events", async () => {
   const t = await startDaemon({
     config: { allowLoopbackNoAuth: false },
-    coreOptions: { seedDefaults: true },
+    coreOptions: { seedRoles: DEFAULT_ROLE_PACKS },
     script: [
       { toolCalls: [
-        { name: "helm_memory_fact_upsert", input: { entity: "Workspace", predicate: "test", object: "bun run test" } },
-        { name: "helm_memory_block_write", input: { scope: "global", scopeId: "global", label: "Notes", content: "Check logs" } },
-        { name: "helm_memory_propose_boundary", input: { title: "Release notes", proposedRule: "Attach release notes." } },
+        { name: "memory_remember", input: { title: "Workspace tests", summary: "Run tests with bun run test", text: "Remember: the workspace runs tests with bun run test." } },
       ] },
       { text: "Memory saved." },
     ],
@@ -60,21 +59,15 @@ test("Desktop HelmClient uses live system RPCs and both clients receive memory e
     const { roles } = await desktop.call("agents.list", {});
     const roleId = roles.find((role) => role.slug === "builder")!.id;
     const { thread } = await desktop.call("threads.create", { roleId, title: "Memory integration" });
-    await desktop.call("threads.send", { threadId: thread.id, content: "Never schedule releases on Fridays.", wake: false });
-    const learner = await desktop.callSystem("learner.run", {});
-    expect(learner.proposals).toHaveLength(1);
-    await mobile.waitEvent("memory.proposal.created", ({ proposal }) => proposal.id === learner.proposals[0]?.id);
-
-    const { runId } = await desktop.call("threads.send", { threadId: thread.id, content: "Record the workspace notes." });
-    await mobile.waitEvent("memory.fact.added", ({ fact }) => fact.entity === "Workspace", 2500);
-    await mobile.waitEvent("memory.block.updated", ({ block }) => block.content === "Check logs", 2500);
-    await mobile.waitEvent("memory.proposal.created", ({ proposal }) => proposal.title === "Release notes", 2500);
+    const { runId } = await desktop.call("threads.send", { threadId: thread.id, content: "Remember that the workspace runs tests with bun run test." });
+    await mobile.waitEvent("memory.matter.updated", ({ matter }) => matter.title === "Workspace tests", 2500);
     await until(() => desktopEvents.some((event) => event.type === "run.finished" && event.run.id === runId));
 
-    expect(desktopEvents.filter((event) => event.type === "memory.proposal.created")).toHaveLength(2);
-    expect(desktopEvents.filter((event) => event.type === "memory.fact.added")).toHaveLength(1);
-    expect(desktopEvents.some((event) => event.type === "memory.block.updated" && event.block.content === "Check logs")).toBe(true);
-    expect(mobile.frames.filter((frame) => frame.kind === "event" && frame.event.type === "memory.proposal.created")).toHaveLength(2);
+    const remembered = desktopEvents.filter((event) => event.type === "memory.matter.updated");
+    expect(remembered).toHaveLength(1);
+    expect(remembered[0]).toMatchObject({ matter: { title: "Workspace tests", summary: "Run tests with bun run test" } });
+    const { items: matters } = await desktop.call("memory.matters.list", {});
+    expect(matters.map((m) => m.title)).toEqual(["Workspace tests"]);
     const final = desktopEvents.find((event) => event.type === "message.created" && event.message.runId === runId);
     expect(final).toMatchObject({ type: "message.created", message: { content: "Memory saved." } });
     if (final?.type !== "message.created") throw new Error("Missing final message");

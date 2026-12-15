@@ -2,9 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  BUILDER_ROLE, newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp,
-} from "@helm/protocol";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
 import { AppsNav, PrimaryNav } from "../components/SidebarNav";
 import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../components/WebAppModal";
@@ -243,11 +242,11 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(preload).toContain("ServiceWorkerRegistration.prototype.showNotification");
   });
 
-  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox/Macros, then Chat, and respect custom drag order", () => {
+  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Inbox/Automations, then Chat, and respect custom drag order", () => {
     renderState({
       mode: "live",
       sidebarOrder: [],
-      webApps: [adminApp, slackApp], // order 1, order 0 → default: Slack (⌘1), Admin (⌘2), Browser (⌘3), Board (⌘4), Inbox (⌘5), Macros (⌘6)
+      webApps: [adminApp, slackApp], // order 1, order 0 → default: Slack (⌘1), Admin (⌘2), Browser (⌘3), Board (⌘4), Inbox (⌘5), Automations (⌘6)
       roles: [builder, orchestrator], // default orchestrator (⌘7), builder (⌘8)
       defaultRoleId: orchestrator.id,
       threads: [],
@@ -265,17 +264,17 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(run("5")).toBe(true);
     expect(useHelmStore.getState().section).toBe("inbox");
     expect(run("6")).toBe(true);
-    expect(useHelmStore.getState().section).toBe("macros");
+    expect(useHelmStore.getState().section).toBe("apps");
     expect(run("7")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
     expect(run("8")).toBe(false);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
     expect(run("9")).toBe(false);
 
-    // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox → Macros)
+    // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox → Automations)
     const keys = resolveSidebarItems([adminApp, slackApp], []).map((item) => item.key);
     const reordered = reorderSidebarKeys(keys, "section:board", "app:app_admin");
-    expect(reordered).toEqual(["app:app_slack", "section:board", "app:app_admin", "section:browser", "section:inbox", "section:macros"]);
+    expect(reordered).toEqual(["app:app_slack", "section:board", "app:app_admin", "section:browser", "section:inbox", "section:apps"]);
     renderState({ sidebarOrder: reordered });
     expect(run("2")).toBe(true);
     expect(useHelmStore.getState().section).toBe("board");

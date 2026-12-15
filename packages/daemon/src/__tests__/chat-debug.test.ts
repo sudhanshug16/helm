@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUILDER_ROLE, ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, type StudioAskTurn, type StudioOp } from "@helm/protocol";
+import { ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, type StudioAskTurn, type StudioOp } from "@helm/protocol";
+import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
 import { z } from "zod";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";

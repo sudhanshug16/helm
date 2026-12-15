@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
 import { Square } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type DecisionRequest, type TaskId, type ThreadId } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentRun, type TaskId, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { runDuration, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { DecisionCard } from "./DecisionCard";
 import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
 import { Dot, Spinner, useAction, type Tone } from "./ui";
 
-const runTone: Partial<Record<AgentRun["status"], Tone>> = { queued: "quiet", running: "info", waiting_decision: "warn", waiting_input: "warn" };
+const runTone: Partial<Record<AgentRun["status"], Tone>> = { queued: "quiet", running: "info", waiting_input: "warn" };
 const idleSummary: Partial<Record<AgentRun["status"], string>> = {
-  queued: "Queued…", running: "Thinking…", waiting_decision: "Waiting for your approval", waiting_input: "Waiting for input",
+  queued: "Queued…", running: "Thinking…", waiting_input: "Waiting for input",
 };
 
 /** The live (non-terminal) run for a thread — or, with no thread yet, for the task — newest first. */
@@ -26,22 +25,14 @@ export function selectLiveRun(threadId?: ThreadId, taskId?: TaskId) {
   };
 }
 
-/** Pending decisions raised on this thread or its task, oldest first (the order agents asked). */
-export function selectPendingDecisions(threadId?: ThreadId, taskId?: TaskId) {
-  return (state: HelmState): DecisionRequest[] => state.decisions
-    .filter((item) => item.status === "pending" && ((!!threadId && item.threadId === threadId) || (!!taskId && item.taskId === taskId)))
-    .sort((a, b) => Number(b.urgentBypass) - Number(a.urgentBypass) || a.createdAt.localeCompare(b.createdAt));
-}
-
 /**
  * Live run strip shown above a composer: status, the agent's running summary
- * (`Thinking…`, `⚙ tool`, `Plan 2/5`), a Stop button, and any pending decision
- * for this thread/task rendered inline so it can be approved without leaving. Pending secret
- * requests render here too — even before (or after) any live run row — so the agent can be unblocked.
+ * (`Thinking…`, `⚙ tool`, `Plan 2/5`) and a Stop button. Pending secret requests render here too —
+ * even before (or after) any live run row — so the agent can be unblocked. High-impact actions have
+ * no approval card: the agent asks in plain chat and the reply is the go-ahead.
  */
 export function ActiveRunBar({ threadId, taskId }: { threadId?: ThreadId; taskId?: TaskId }) {
   const run = useHelmStore(selectLiveRun(threadId, taskId));
-  const decisions = useHelmStore(useShallow(selectPendingDecisions(threadId, taskId)));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   const call = useHelmStore((state) => state.call);
   const stop = useAction();
@@ -51,17 +42,11 @@ export function ActiveRunBar({ threadId, taskId }: { threadId?: ThreadId; taskId
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [run]);
-  if (!run && !decisions.length && !secrets.length) return null;
-  const [first, ...more] = decisions;
+  if (!run && !secrets.length) return null;
   return <div className="mb-2 flex flex-col gap-2 animate-fade-in">
     {secrets.length > 0 && <div className="flex max-h-[50vh] flex-col gap-2 overflow-y-auto rounded-xl">
       {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
     </div>}
-    {first && <div className="max-h-[45vh] overflow-y-auto rounded-xl">
-      <DecisionCard key={first.id} decision={first} compact />
-    </div>}
-    {more.length > 0 && <button type="button" className="self-start text-xs text-fg-3 hover:text-fg-2" onClick={() => useHelmStore.getState().navigate("inbox")}>
-      +{more.length} more pending {more.length === 1 ? "decision" : "decisions"} in Inbox</button>}
     {run && <div role="status" aria-live="polite" data-run-bar={run.status}
       className="flex h-9 min-w-0 items-center gap-2.5 mx-2 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
       <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />

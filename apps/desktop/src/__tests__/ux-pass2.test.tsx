@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, type AgentId, type AgentRole, type DecisionRequest, type SecretRequest, type Task, type TaskId, type ThreadId } from "@helm/protocol";
+import { newId, type AgentId, type AgentRole, type SecretRequest, type Task, type TaskId, type ThreadId } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { parseAcpArgsDraft } from "../views/ApprovalSettings";
+import { parseAcpArgsDraft } from "../lib/provider-credentials";
 import { SecretRequestCard, secretFieldId, submitSecretValues } from "../components/SecretRequestCard";
 import { isTitleEditKey } from "../components/TaskDetailDrawer";
 import { BoardView, selectWaitingTaskIds } from "../views/BoardView";
@@ -34,11 +34,6 @@ const secretRequest = (overrides: Partial<SecretRequest> = {}): SecretRequest =>
   fields: [{ name: "api_key", label: "API key", secret: true, required: true }],
   ...overrides,
 });
-const decision = (overrides: Partial<DecisionRequest> = {}): DecisionRequest => ({
-  id: newId("decision"), roleId, requesterType: "agent", requesterName: "Builder", actionTool: "github.merge", actionTarget: "helm/helm#1",
-  actionDigest: "abcdef123456", riskClass: "code_merge", summary: "Merge PR #1", previewPayload: {}, urgentBypass: false, status: "pending",
-  createdAt: "2026-12-08T10:00:00.000Z", ...overrides,
-});
 const task = (overrides: Partial<Task> = {}): Task => ({
   id: newId("task") as TaskId, key: "T-1", title: "Ship the login fix", description: "", status: "working", priority: "medium", labels: [],
   ownerRoleId: roleId, createdAt: "2026-12-08T09:00:00.000Z", updatedAt: "2026-12-08T09:00:00.000Z", ...overrides,
@@ -53,7 +48,7 @@ function withListView<T>(fn: () => T): T {
   }
 }
 
-describe("ApprovalSettings custom ACP arguments", () => {
+describe("Internal model custom ACP arguments", () => {
   test("parses plain and quoted args", () => {
     expect(parseAcpArgsDraft("--acp -y")).toEqual({ args: ["--acp", "-y"] });
     expect(parseAcpArgsDraft(`--cwd "/Users/me/My Project" -y`)).toEqual({ args: ["--cwd", "/Users/me/My Project", "-y"] });
@@ -70,11 +65,10 @@ describe("ApprovalSettings custom ACP arguments", () => {
     expect(parseAcpArgsDraft("   ")).toEqual({});
   });
   test("the field keeps raw text and gates Save / Test on errors", () => {
-    const code = src("views/ApprovalSettings.tsx");
-    expect(code).toContain("value={acpArgsText}");
+    const code = src("views/InternalModelSettings.tsx");
+    expect(code).toContain("parseAcpArgsDraft(e.target.value)");
     expect(code).not.toMatch(/onChange=\{[^}]*splitArgs\(e\.target\.value\)/);
-    expect(code).toMatch(/!!acpArgsError\}/);
-    expect(code).toContain("text-xs font-normal text-bad");
+    expect(code).toContain("acpArgsError");
   });
 });
 
@@ -82,13 +76,12 @@ describe("MemoryView", () => {
   test("has zero whole-store subscriptions", () => {
     expect(src("views/MemoryView.tsx")).not.toMatch(/useHelmStore\(\s*\)/);
   });
-  test("editor shows Unsaved + save hint; search fields clear on X / Escape; Trace history is keyboard-visible", () => {
+  test("one Matters view: search clears on X / Escape; no old episodic / graph / working tabs or BoundaryCard", () => {
     const code = src("views/MemoryView.tsx");
-    expect(code).toContain(`<Pill tone="warn">Unsaved</Pill>`);
-    expect(code).toContain("title={`Save (${modKey}S)`}");
     expect(code).toContain(`aria-label="Clear search"`);
-    expect(code).toContain(`aria-label="Clear entity filter"`);
-    expect(code).toMatch(/opacity-0 group-hover:opacity-100 focus-visible:opacity-100" onClick=\{\(\) => trace/);
+    expect(code).toContain(`"memory.matters.search"`);
+    expect(code).toContain(`"memory.matters.archive"`);
+    expect(code).not.toMatch(/episodic|Knowledge graph|Working & allowances|BoundaryCard/);
   });
 });
 
@@ -142,20 +135,20 @@ describe("BoardView", () => {
     const threadId = newId("thread") as ThreadId;
     const viaThread = task({ key: "T-2", threadId, projectId });
     const idle = task({ key: "T-3" });
-    const state = { tasks: [waiting, viaThread, idle], decisions: [decision({ taskId: waiting.id })], secretRequests: [secretRequest({ threadId })], activeProjectId: null };
+    const state = { tasks: [waiting, viaThread, idle], secretRequests: [secretRequest({ taskId: waiting.id }), secretRequest({ threadId })], activeProjectId: null };
     const ids = selectWaitingTaskIds(state);
     expect(ids.split(" ").sort()).toEqual([waiting.id, viaThread.id].sort());
     expect(selectWaitingTaskIds(state)).toBe(ids);
     expect(selectWaitingTaskIds({ ...state, activeProjectId: projectId! })).toBe(viaThread.id);
-    expect(selectWaitingTaskIds({ ...state, decisions: [], secretRequests: [] })).toBe("");
+    expect(selectWaitingTaskIds({ ...state, secretRequests: [] })).toBe("");
   });
 
   test("Waiting quick filter appears only when something waits", () => {
     const waiting = task({ key: "T-1" });
-    renderState({ roles: [role], tasks: [waiting, task({ key: "T-2" })], decisions: [decision({ taskId: waiting.id })] });
+    renderState({ roles: [role], tasks: [waiting, task({ key: "T-2" })], secretRequests: [secretRequest({ taskId: waiting.id })] });
     const html = renderToStaticMarkup(<BoardView addFocus={0} />);
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*?Waiting<span class="tnum">· (<!-- -->)?1<\/span>/);
-    renderState({ decisions: [] });
+    renderState({ secretRequests: [] });
     expect(renderToStaticMarkup(<BoardView addFocus={0} />)).not.toContain("Waiting<span");
   });
 
@@ -174,17 +167,6 @@ describe("BoardView", () => {
     const row = list.match(/<button[^>]*data-task="[^"]+"[^]*?<\/button>/)?.[0] ?? "";
     expect(row).toContain("Running chore");
     expect(row).toContain("Running</span>");
-  });
-});
-
-describe("DecisionCard", () => {
-  const code = src("components/DecisionCard.tsx");
-  test("shortcut listener binds once per card state", () => {
-    expect(code).toContain("}, [shortcuts, pending]);");
-    expect(code).toContain("resolveRef.current({ kind: \"approve_once\" })");
-  });
-  test("Escape closes the allowance form", () => {
-    expect(code).toMatch(/event\.key === "Escape"\) \{ event\.preventDefault\(\); event\.stopPropagation\(\); setAllowance\(false\)/);
   });
 });
 

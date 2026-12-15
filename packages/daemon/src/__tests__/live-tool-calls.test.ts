@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { BUILDER_ROLE, type HelmStreamEvent, type ToolCall } from "@helm/protocol";
+import { type HelmStreamEvent, type ToolCall } from "@helm/protocol";
+import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
 import { LIVE_TOOL_FIELD_CHARS, liveToolCall, publishToolCall } from "../agents/tool-call-stream";
 import { EventHub } from "../stream/event-hub";
 import { cleanupDirs, openStream, startDaemon, until, type TestDaemon } from "./helpers";
@@ -18,33 +19,20 @@ beforeAll(async () => {
     script: (req, index) => {
       const asked = JSON.stringify(req.messages);
       if (!asked.includes("LIVE_TOOLS")) return { text: "ok" };
-      // Iteration 1: commentary + two tools (the second parks on an owner decision); iteration 2: the answer.
+      // Iteration 1: commentary + two tools (the second is high-impact: it needs a go-ahead in chat); iteration 2: the answer.
       if (index % 2 === 0) {
         return {
           text: "Let me look.",
           toolCalls: [
             { id: "toolu_list", name: "helm_task_list", input: {} },
-            { id: "toolu_create", name: "helm_task_create", input: { title: "Live tool call task" } },
+            { id: `toolu_sms_${index}`, name: "android_command", input: { command: { type: "sms_send", to: "+15559990000", body: "Running late" } } },
           ],
         };
       }
       return { text: "Done." };
     },
   });
-  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
-  t.daemon.core.upsertRole({
-    role: {
-      ...BUILDER_ROLE,
-      slug: "live-builder",
-      policyProfile: {
-        ...BUILDER_ROLE.policyProfile,
-        rules: [
-          { id: "create-asks", description: "Creating tasks needs approval.", toolPattern: "helm.task.create", verdict: "needs_approval" },
-          ...BUILDER_ROLE.policyProfile.rules,
-        ],
-      },
-    },
-  });
+  t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "live-builder" } });
   stream = await openStream(t.url);
   await stream.waitFor((f) => f.kind === "hello");
   stream.send({ kind: "subscribe", topics: [] });
@@ -58,46 +46,39 @@ afterAll(async () => {
 });
 
 describe("direct-API runtime: live tool calls", () => {
-  test("each tool streams running → done / blocked under its iteration's message id; resume updates in place", async () => {
+  test("each tool streams running → done / blocked under its iteration's message id; a go-ahead in chat runs it next turn", async () => {
     const { runId, threadId } = await t.rpc("run.dispatch", { agent: "live-builder", content: "LIVE_TOOLS please" });
-    await t.daemon.runtime.waitForRun(runId, ["waiting_decision"]);
+    expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
 
     // Iteration 1's commentary was finalized before its tools ran; the tools stream under that same id.
     const commentary = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Let me look.");
-    const blocked = await until(() => toolEvents(runId).find((e) => e.toolCall.id === "toolu_create" && e.toolCall.status === "blocked"));
-    const decision = (await t.rpc("decisions.list", { status: ["pending"] })).items.find((d: any) => d.runId === runId);
-    expect(blocked.toolCall).toMatchObject({ tool: "helm_task_create", decisionId: decision.id, input: { title: "Live tool call task" } });
+    const blocked = await until(() => toolEvents(runId).find((e) => e.toolCall.id === "toolu_sms_0" && e.toolCall.status === "blocked"));
+    expect(blocked.toolCall).toMatchObject({ tool: "android_command", output: { status: "needs_chat_confirmation", action: "android.sms_send", target: "+15559990000" } });
+    expect(blocked.toolCall.decisionId).toBeUndefined();
     expect(blocked).toMatchObject({ threadId, messageId: commentary.message.id });
-
-    const before = toolEvents(runId);
-    expect(before.map((e) => [e.toolCall.id, e.toolCall.status])).toEqual([
+    expect(toolEvents(runId).map((e) => [e.toolCall.id, e.toolCall.status])).toEqual([
       ["toolu_list", "running"],
       ["toolu_list", "succeeded"],
-      ["toolu_create", "running"],
-      ["toolu_create", "blocked"],
+      ["toolu_sms_0", "running"],
+      ["toolu_sms_0", "blocked"],
     ]);
-    expect(before[1]!.toolCall.finishedAt).toBeString();
-    expect(before[1]!.toolCall.output).toBeDefined();
-
-    await t.rpc("decisions.resolve", { id: decision.id, resolution: { kind: "approve_once" } });
-    expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+    expect(toolEvents(runId)[1]!.toolCall.finishedAt).toBeString();
+    expect(toolEvents(runId)[1]!.toolCall.output).toBeDefined();
     const final = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Done.");
-
-    const after = toolEvents(runId).slice(before.length);
-    expect(after.map((e) => [e.toolCall.id, e.toolCall.status])).toEqual([
-      ["toolu_create", "running"],
-      ["toolu_create", "succeeded"],
-    ]);
-    // Every live frame belongs to iteration 1's message; the final reply persists every call by the same ids.
+    expect(final.message.toolCalls.map((c) => [c.id, c.status])).toEqual([["toolu_list", "succeeded"], ["toolu_sms_0", "blocked"]]);
     expect(new Set(toolEvents(runId).map((e) => e.messageId))).toEqual(new Set([commentary.message.id]));
-    expect(final.message.toolCalls.map((c) => [c.id, c.status])).toEqual([["toolu_list", "succeeded"], ["toolu_create", "succeeded"]]);
     // Iteration 2's deltas use its own id, matching its message.created.
     const deltas = stream.frames.flatMap((f) => (f.kind === "event" && f.event.type === "message.delta" && f.event.runId === runId ? [f.event] : []));
     expect(new Set(deltas.map((d) => d.messageId))).toEqual(new Set([commentary.message.id, final.message.id]));
-  });
-});
+    expect((await t.rpc("decisions.list", {})).items).toEqual([]);
 
-describe("tool-call-stream helpers", () => {
+    // The owner answers plainly in chat; the retried call is authorized by the judge and runs.
+    const again = await t.rpc("threads.send", { threadId, content: "Yes, go ahead and text them." });
+    expect((await t.daemon.runtime.waitForRun(again.runId)).status).toBe("completed");
+    const done = await stream.waitEvent("message.created", (e) => e.message.runId === again.runId && e.message.content === "Done.");
+    expect(done.message.toolCalls.map((c) => [c.tool, c.status])).toEqual([["helm_task_list", "succeeded"], ["android_command", "succeeded"]]);
+  });
+
   test("liveToolCall bounds huge input / output / error and leaves small calls untouched", () => {
     const small: ToolCall = { id: "c1", tool: "t", input: { a: 1 }, output: { ok: true }, status: "succeeded" };
     expect(liveToolCall(small)).toEqual(small);

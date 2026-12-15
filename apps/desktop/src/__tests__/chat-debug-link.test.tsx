@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { HubConfigSchema, newId, nowIso, ORCHESTRATOR_ROLE, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId } from "@helm/protocol";
+import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { AgentDrawer } from "../components/AgentDrawer";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
@@ -181,7 +182,7 @@ describe("helm://chat deep links", () => {
 
     useHelmStore.getState().openDeepLink("helm://chat/studio/app_01ABC?page=pg_home");
     const state = useHelmStore.getState();
-    expect(state).toMatchObject({ section: "macros", appsMode: "apps", studioLink: { appId: "app_01ABC", pageId: "pg_home" } });
+    expect(state).toMatchObject({ section: "apps", appsMode: "apps", studioLink: { appId: "app_01ABC", pageId: "pg_home" } });
     state.clearStudioLink(state.studioLink!.nonce);
     expect(useHelmStore.getState().studioLink).toBeUndefined();
 

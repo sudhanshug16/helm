@@ -83,6 +83,7 @@ export class GeminiProvider implements LlmProvider {
     if (cfg.temperature !== undefined) generationConfig.temperature = cfg.temperature;
     const thinking = thinkingConfig(cfg.model, cfg.effort);
     if (thinking) generationConfig.thinkingConfig = thinking;
+    if (req.responseFormat) generationConfig.responseMimeType = "application/json";
     const body: Raw = {
       systemInstruction: { parts: [{ text: req.system }] },
       contents: toContents(req.messages),

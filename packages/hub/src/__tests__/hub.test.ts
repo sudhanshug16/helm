@@ -10,7 +10,7 @@ import {
   HubMasterTemplateSchema,
   HubQueuedEventSchema,
   IssueReportSchema,
-  type HubMacroRunReport,
+  type HubAutomationRunReport,
 } from "@helm/protocol";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { sha256Hex } from "../auth";
@@ -238,11 +238,11 @@ describe("webhook ingress + durable event queue", () => {
     // Limit is capped at 100.
     expect((await call(hub, "GET", "/api/events/poll?deviceId=x&limit=5000", { key: bob.key })).status).toBe(200);
 
-    // Atomic claim: two devices race for the same shared event + macro; exactly one wins.
+    // Atomic claim: two devices race for the same shared event + automation; exactly one wins.
     const sharedId = org.json.id as string;
     const [c1, c2] = await Promise.all([
-      call(hub, "POST", `/api/events/${sharedId}/claim`, { key: alice.key, body: { macroId: "pr-triage", deviceId: "alice-laptop" } }),
-      call(hub, "POST", `/api/events/${sharedId}/claim`, { key: bob.key, body: { macroId: "pr-triage", deviceId: "bob-laptop" } }),
+      call(hub, "POST", `/api/events/${sharedId}/claim`, { key: alice.key, body: { automationId: "pr-triage", deviceId: "alice-laptop" } }),
+      call(hub, "POST", `/api/events/${sharedId}/claim`, { key: bob.key, body: { automationId: "pr-triage", deviceId: "bob-laptop" } }),
     ]);
     const r1 = HubEventClaimResponseSchema.parse(c1.json);
     const r2 = HubEventClaimResponseSchema.parse(c2.json);
@@ -250,17 +250,17 @@ describe("webhook ingress + durable event queue", () => {
     const winner = r1.claimed ? "alice-laptop" : "bob-laptop";
     expect(r1.claimedBy).toBe(winner);
     expect(r2.claimedBy).toBe(winner);
-    // Re-claim by the winner is idempotent; a different macro can claim independently.
+    // Re-claim by the winner is idempotent; a different automation can claim independently.
     const again = await call(hub, "POST", `/api/events/${sharedId}/claim`, {
       key: winner === "alice-laptop" ? alice.key : bob.key,
-      body: { macroId: "pr-triage", deviceId: winner },
+      body: { automationId: "pr-triage", deviceId: winner },
     });
     expect(again.json.claimed).toBe(true);
     expect(
-      (await call(hub, "POST", `/api/events/${sharedId}/claim`, { key: bob.key, body: { macroId: "other-macro", deviceId: "bob-laptop" } })).json.claimed,
+      (await call(hub, "POST", `/api/events/${sharedId}/claim`, { key: bob.key, body: { automationId: "other-automation", deviceId: "bob-laptop" } })).json.claimed,
     ).toBe(true);
     // Bob cannot claim Alice's personal event.
-    expect((await call(hub, "POST", `/api/events/${hook.json.id}/claim`, { key: bob.key, body: { macroId: "m1", deviceId: "b" } })).status).toBe(404);
+    expect((await call(hub, "POST", `/api/events/${hook.json.id}/claim`, { key: bob.key, body: { automationId: "m1", deviceId: "b" } })).status).toBe(404);
 
     const recent = await call(hub, "GET", "/api/events/recent", { key: hub.adminKey });
     expect(recent.json.events).toHaveLength(4);
@@ -860,10 +860,10 @@ describe("CLIProxyAPI upstream", () => {
 });
 
 describe("telemetry + issues + dashboard", () => {
-  const run = (over: Partial<HubMacroRunReport> = {}): HubMacroRunReport => ({
+  const run = (over: Partial<HubAutomationRunReport> = {}): HubAutomationRunReport => ({
     runId: `run_${Math.random().toString(36).slice(2)}`,
-    macroId: "pr-triage",
-    macroName: "PR triage",
+    automationId: "pr-triage",
+    automationName: "PR triage",
     deviceId: "alice-laptop",
     triggerKind: "webhook",
     status: "ok",
@@ -877,7 +877,7 @@ describe("telemetry + issues + dashboard", () => {
     ...over,
   });
 
-  test("macro run telemetry", async () => {
+  test("automation run telemetry", async () => {
     const { hub } = makeHub();
     const alice = await createUser(hub, "alice@example.com");
     const bob = await createUser(hub, "bob@example.com");
@@ -891,18 +891,18 @@ describe("telemetry + issues + dashboard", () => {
     expect(post.status).toBe(201);
     expect(post.json).toMatchObject({ accepted: 2, duplicates: 0 });
     expect((await call(hub, "POST", "/api/telemetry/runs", { key: alice.key, body: r1 })).json).toMatchObject({ accepted: 0, duplicates: 1 });
-    await call(hub, "POST", "/api/telemetry/runs", { key: bob.key, body: [run({ macroId: "standup" })] });
+    await call(hub, "POST", "/api/telemetry/runs", { key: bob.key, body: [run({ automationId: "standup" })] });
     expect((await call(hub, "POST", "/api/telemetry/runs", { key: alice.key, body: { runId: "x" } })).status).toBe(400);
 
     const mine = await call(hub, "GET", "/api/telemetry/runs", { key: alice.key });
     expect(mine.json.runs).toHaveLength(2);
     expect(mine.json.runs.every((r: { userId: string }) => r.userId === alice.userId)).toBe(true);
-    const all = await call(hub, "GET", "/api/telemetry/runs?macroId=pr-triage", { key: hub.adminKey });
+    const all = await call(hub, "GET", "/api/telemetry/runs?automationId=pr-triage", { key: hub.adminKey });
     expect(all.json.runs).toHaveLength(2);
 
     const overview = await call(hub, "GET", "/api/admin/overview", { key: hub.adminKey });
     expect(overview.json).toMatchObject({ nPlusOneWarnings: 1, users: { total: 2 }, runs: { last7d: 3, errorsLast7d: 1, nPlusOneRunsLast7d: 1 } });
-    expect(overview.json.macros.summaries.find((m: { macroId: string }) => m.macroId === "pr-triage")).toMatchObject({ runs: 2, errors: 1, nPlusOneWarnings: 1 });
+    expect(overview.json.automations.summaries.find((m: { automationId: string }) => m.automationId === "pr-triage")).toMatchObject({ runs: 2, errors: 1, nPlusOneWarnings: 1 });
   });
 
   test("issues CRUD", async () => {
@@ -916,7 +916,7 @@ describe("telemetry + issues + dashboard", () => {
         severity: "high",
         title: "Linear get_issue N+1",
         description: "25 calls per run",
-        macroId: "pr-triage",
+        automationId: "pr-triage",
         mcpServerId: "linear",
         mcpTool: "get_issue",
         deviceId: "alice-laptop",
@@ -1219,16 +1219,16 @@ describe("git smart HTTP", () => {
     const clone = await git(["clone", authed(me.json.gitUserRepoUrl, alice.key), "a"], work);
     expect(clone.code, clone.stderr).toBe(0);
     const repo = join(work, "a");
-    writeFileSync(join(repo, "macro.json"), JSON.stringify({ id: "pr-triage", name: "PR triage", kind: "headless" }));
+    writeFileSync(join(repo, "automation.json"), JSON.stringify({ id: "pr-triage", name: "PR triage", kind: "headless" }));
     expect((await git(["add", "."], repo)).code).toBe(0);
-    expect((await git(["commit", "-m", "add macro"], repo)).code).toBe(0);
+    expect((await git(["commit", "-m", "add automation"], repo)).code).toBe(0);
     const push = await git(["push", "origin", "HEAD:main"], repo);
     expect(push.code, push.stderr).toBe(0);
 
     const clone2 = await git(["clone", authed(me.json.gitUserRepoUrl, alice.key), "a2"], work);
     expect(clone2.code, clone2.stderr).toBe(0);
-    expect(JSON.parse(readFileSync(join(work, "a2", "macro.json"), "utf8")).id).toBe("pr-triage");
-    expect((await git(["log", "--format=%s"], join(work, "a2"))).stdout.trim()).toBe("add macro");
+    expect(JSON.parse(readFileSync(join(work, "a2", "automation.json"), "utf8")).id).toBe("pr-triage");
+    expect((await git(["log", "--format=%s"], join(work, "a2"))).stdout.trim()).toBe("add automation");
 
     // Bob cannot read Alice's private repo; the admin key can.
     const denied = await git(["clone", authed(me.json.gitUserRepoUrl, bob.key), "b"], work);
@@ -1240,13 +1240,13 @@ describe("git smart HTTP", () => {
     const orgUrl = me.json.gitOrgRepoUrl as string;
     expect((await git(["clone", authed(orgUrl, bob.key), "org-b"], work)).code).toBe(0);
     const orgRepo = join(work, "org-b");
-    writeFileSync(join(orgRepo, "README.md"), "shared macros\n");
+    writeFileSync(join(orgRepo, "README.md"), "shared automations\n");
     await git(["add", "."], orgRepo);
     await git(["commit", "-m", "init shared"], orgRepo);
     const orgPush = await git(["push", "origin", "HEAD:main"], orgRepo);
     expect(orgPush.code, orgPush.stderr).toBe(0);
     expect((await git(["clone", authed(orgUrl, alice.key), "org-a"], work)).code).toBe(0);
-    expect(readFileSync(join(work, "org-a", "README.md"), "utf8")).toBe("shared macros\n");
+    expect(readFileSync(join(work, "org-a", "README.md"), "utf8")).toBe("shared automations\n");
 
     // Unknown user repo / bad paths.
     expect((await fetch(`${base}/git/users/usr_NOPE.git/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${hub.adminKey}` } })).status).toBe(404);

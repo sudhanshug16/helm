@@ -14,17 +14,17 @@ import {
   type HubConfig,
   type HubConfigPatch,
   type HubIdentity,
-  type HubMacroRunReport,
+  type HubAutomationRunReport,
   type HubQueuedEvent,
   type HubStatus,
   type IssueReport,
-  type MacroManifest,
+  type AutomationManifest,
   HubDebugSnapshotCreatedSchema,
   type HubDebugSnapshotCreated,
   type HubDebugSnapshotUpload,
 } from "@helm/protocol";
 import type { z } from "zod";
-import type { MacroHubSync, MacroSyncResult } from "../macros/store";
+import type { AutomationHubSync, AutomationSyncResult } from "../automations/store";
 import type { Logger } from "../util/log";
 
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
@@ -54,12 +54,12 @@ export interface HubClientDeps {
   now?: () => number;
   /** Only the mesh anchor polls events (default: always). */
   isAnchor?: () => boolean;
-  /** Enabled macro manifests, for webhook trigger matching. */
-  listMacros?: () => MacroManifest[];
-  /** Run one macro for a queued hub event. */
-  runWebhookMacro?: (manifest: MacroManifest, event: HubQueuedEvent) => Promise<unknown>;
-  /** Git sync hook (`MacroStore.syncWithHub`). */
-  syncMacros?: (sync: MacroHubSync) => MacroSyncResult | Promise<MacroSyncResult>;
+  /** Enabled automation manifests, for webhook trigger matching. */
+  listAutomations?: () => AutomationManifest[];
+  /** Run one automation for a queued hub event. */
+  runWebhookAutomation?: (manifest: AutomationManifest, event: HubQueuedEvent) => Promise<unknown>;
+  /** Git sync hook (`AutomationStore.syncWithHub`). */
+  syncAutomations?: (sync: AutomationHubSync) => AutomationSyncResult | Promise<AutomationSyncResult>;
   /** Per-request timeout for hub HTTP calls (default 15 s). */
   timeoutMs?: number;
 }
@@ -155,8 +155,8 @@ function errorMessage(e: unknown): string {
 
 /**
  * Pod-side client for Helm Hub: identity (`/api/me`), a wake-safe, throttled event-queue
- * poller that fans hub webhook events out to macro triggers, telemetry and issue upload,
- * git sync of the macro workspace, and LLM / dictation proxy overrides.
+ * poller that fans hub webhook events out to automation triggers, telemetry and issue upload,
+ * git sync of the automation workspace, and LLM / dictation proxy overrides.
  */
 
 /** Host only (never a path or query) for diagnostic logs. */
@@ -385,17 +385,17 @@ export class HubClient {
 
   private async syncGit(): Promise<void> {
     const base = this.active();
-    if (!base || !this.identityCache || !this.deps.syncMacros) return;
+    if (!base || !this.identityCache || !this.deps.syncAutomations) return;
     try {
-      const res = await this.deps.syncMacros({ config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache });
-      if (!res.ok) this.deps.logger?.warn("hub macro git sync incomplete", { personal: res.personal.error, shared: res.shared.error });
+      const res = await this.deps.syncAutomations({ config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache });
+      if (!res.ok) this.deps.logger?.warn("hub automation git sync incomplete", { personal: res.personal.error, shared: res.shared.error });
     } catch (e) {
-      this.deps.logger?.warn("hub macro git sync failed", { error: redactSecrets(errorMessage(e)) });
+      this.deps.logger?.warn("hub automation git sync failed", { error: redactSecrets(errorMessage(e)) });
     }
   }
 
   /** Credentials + identity for git operations (publish), when connected. */
-  gitSync(): MacroHubSync | undefined {
+  gitSync(): AutomationHubSync | undefined {
     const base = this.active();
     if (!base || !this.identityCache) return undefined;
     return { config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache };
@@ -471,10 +471,10 @@ export class HubClient {
     return count;
   }
 
-  /** Macros whose enabled webhook triggers match a topic. */
-  matchingMacros(topic: string): { manifest: MacroManifest; dedupe: "per_user" | "once_globally" }[] {
-    const out: { manifest: MacroManifest; dedupe: "per_user" | "once_globally" }[] = [];
-    for (const manifest of this.deps.listMacros?.() ?? []) {
+  /** Automations whose enabled webhook triggers match a topic. */
+  matchingAutomations(topic: string): { manifest: AutomationManifest; dedupe: "per_user" | "once_globally" }[] {
+    const out: { manifest: AutomationManifest; dedupe: "per_user" | "once_globally" }[] = [];
+    for (const manifest of this.deps.listAutomations?.() ?? []) {
       if (!manifest.enabled) continue;
       const trigger = manifest.triggers.find((t) => t.kind === "webhook" && topicMatches(t.topicPattern, topic));
       if (trigger?.kind === "webhook") out.push({ manifest, dedupe: trigger.dedupe });
@@ -483,35 +483,35 @@ export class HubClient {
   }
 
   private async dispatchEvent(event: HubQueuedEvent, base: { url: string; apiKey: string }, deviceId: string): Promise<void> {
-    for (const { manifest, dedupe } of this.matchingMacros(event.topic)) {
+    for (const { manifest, dedupe } of this.matchingAutomations(event.topic)) {
       if (dedupe === "once_globally") {
         try {
           const body = await this.request<unknown>(base, `/api/events/${encodeURIComponent(event.id)}/claim`, {
             method: "POST",
-            body: { macroId: manifest.id, deviceId },
+            body: { automationId: manifest.id, deviceId },
           });
           const claim = HubEventClaimResponseSchema.parse(body);
           if (!claim.claimed) {
-            this.deps.logger?.debug("hub event claimed elsewhere", { eventId: event.id, macroId: manifest.id, claimedBy: claim.claimedBy });
+            this.deps.logger?.debug("hub event claimed elsewhere", { eventId: event.id, automationId: manifest.id, claimedBy: claim.claimedBy });
             continue;
           }
         } catch (e) {
-          this.deps.logger?.warn("hub event claim failed; skipping once_globally macro", { eventId: event.id, macroId: manifest.id, error: redactSecrets(errorMessage(e)) });
+          this.deps.logger?.warn("hub event claim failed; skipping once_globally automation", { eventId: event.id, automationId: manifest.id, error: redactSecrets(errorMessage(e)) });
           continue;
         }
       }
       try {
-        await this.deps.runWebhookMacro?.(manifest, event);
+        await this.deps.runWebhookAutomation?.(manifest, event);
       } catch (e) {
-        this.deps.logger?.warn("webhook macro failed", { eventId: event.id, macroId: manifest.id, error: errorMessage(e) });
+        this.deps.logger?.warn("webhook automation failed", { eventId: event.id, automationId: manifest.id, error: errorMessage(e) });
       }
     }
   }
 
   /* ------------------------------ telemetry + issues ------------------------------ */
 
-  /** Best-effort upload of a macro run report; never throws. */
-  async reportMacroRun(report: HubMacroRunReport): Promise<void> {
+  /** Best-effort upload of an automation run report; never throws. */
+  async reportAutomationRun(report: HubAutomationRunReport): Promise<void> {
     const base = this.active();
     if (!base || !this.isConnected) return;
     try {
@@ -659,7 +659,7 @@ export class HubClient {
   }
 
   /** Throws `unavailable` unless the hub is configured and reachable. */
-  requireConnected(): MacroHubSync {
+  requireConnected(): AutomationHubSync {
     const sync = this.gitSync();
     if (!sync) throw new HelmError("unavailable", "Helm Hub is not connected");
     return sync;

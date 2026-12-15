@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { AcpPreset } from "./acp";
 import { ReasoningEffort, type ModelProvider } from "./agents";
-import type { DecisionModelProvider } from "./approval";
 import { Timestamp } from "./common";
 
 /**
@@ -32,12 +31,12 @@ export const AcpModelsResult = z.object({
 });
 export type AcpModelsResult = z.infer<typeof AcpModelsResult>;
 
-/** Every non-ACP provider that takes a model id: direct API providers plus decision-model APIs. */
-export type DirectModelProvider = Exclude<ModelProvider | DecisionModelProvider, "acp">;
+/** Every non-ACP provider that takes a model id (direct API providers). */
+export type DirectModelProvider = Exclude<ModelProvider, "acp">;
 
 const m = (id: string, name: string, description?: string): AcpModelOption => ({ id, name, ...(description ? { description } : {}) });
 
-/** Curated fallback catalog for direct API and decision-model providers (newest / flagship first). */
+/** Curated fallback catalog for direct API providers (newest / flagship first). */
 export const DIRECT_PROVIDER_MODELS: Readonly<Record<DirectModelProvider, readonly AcpModelOption[]>> = {
   anthropic: [
     m("claude-opus-5-5", "Claude Opus 5.5"),
@@ -64,26 +63,17 @@ export const DIRECT_PROVIDER_MODELS: Readonly<Record<DirectModelProvider, readon
     m("google/gemini-4-neon", "Gemini 4 Neon (Google)"),
   ],
   "openai-compatible": [],
-  "openai-decisions": [m("gpt-6-luna", "GPT-6 Luna")],
-  "gemini-decisions": [m("gemini-decision-1", "Gemini Decision 1")],
-  "typesafe-jev": [m("jev-latest", "Jev (latest)")],
 };
 
 const ALL_EFFORTS: readonly ReasoningEffort[] = ReasoningEffort.options;
 
-/**
- * Reasoning efforts each direct provider accepts. Decision-model APIs return a
- * calibrated probability and take no effort (they use a threshold instead).
- */
+/** Reasoning efforts each direct provider accepts. */
 export const PROVIDER_SUPPORTED_EFFORTS: Readonly<Record<DirectModelProvider, readonly ReasoningEffort[]>> = {
   openai: ALL_EFFORTS,
   anthropic: ALL_EFFORTS,
   gemini: ["none", "low", "medium", "high", "xhigh"],
   openrouter: ALL_EFFORTS,
   "openai-compatible": ALL_EFFORTS,
-  "openai-decisions": [],
-  "gemini-decisions": [],
-  "typesafe-jev": [],
 };
 
 /** Flagship / fast Codex models `codex-acp` accepts via `session/set_config_option` even when its bundled list predates them. */

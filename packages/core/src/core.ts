@@ -4,7 +4,8 @@ import {
   DEFAULT_MAIN_AGENT_ID,
   isIdOf,
   isTerminalRunStatus,
-  mainAgentTemplate,
+  helmAgentTemplate,
+  type AgentRoleTemplate,
   newId,
   PROTOCOL_VERSION,
   type AgentId,
@@ -41,6 +42,7 @@ import {
 } from "@helm/protocol";
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
+import { MatterStore } from "./memory/matters";
 import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
 import { OpLogEngine, settingEntityId, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
 import {
@@ -57,9 +59,11 @@ import type { CoreContext } from "./repositories/context";
 import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
 import { IssueReportsRepository } from "./repositories/issues";
-import { MacroKvRepository, MacroRunsRepository } from "./repositories/macros";
+import { AutomationKvRepository, AutomationRunsRepository } from "./repositories/automations";
 import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
 import { ProjectRepository } from "./repositories/projects";
+import { SkillStore } from "./skills/skill-store";
+import { AuthzAuditStore, HabitStore } from "./habits/habit-store";
 import { RoleRepository } from "./repositories/roles";
 import { RunRepository, type ModelPricing, type RunStats, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
@@ -82,8 +86,10 @@ export interface HelmCoreOptions {
   path?: string;
   /** Pod identity for a new database. Must match the stored identity of an existing one. */
   podId?: PodId;
-  /** Opt in to seeding the five role packs into a brand-new database (default false). */
+  /** Opt in to seeding the canonical Helm agent (with its main thread and catch-all rule) into a brand-new database (default false). */
   seedDefaults?: boolean;
+  /** Extra role templates to install into a brand-new database (tests / legacy multi-role fixtures). */
+  seedRoles?: readonly AgentRoleTemplate[];
   /** Embedding provider; default is the deterministic offline `HashEmbedder`. */
   embedder?: Embedder;
   memory?: MemoryEngineOptions;
@@ -91,8 +97,6 @@ export interface HelmCoreOptions {
   clock?: Clock;
   /** USD prices per million tokens, keyed by model id, for run cost estimates. */
   modelPricing?: Record<string, ModelPricing>;
-  /** Record task / thread messages and routed events as memory episodes (default true). */
-  autoEpisodes?: boolean;
   /** Pods without a heartbeat for this long are reported offline (default 60s). */
   podOfflineAfterMs?: number;
 }
@@ -100,8 +104,8 @@ export interface HelmCoreOptions {
 const POD_ID_META = "pod_id";
 const SEEDED_META = "seeded_default_roles";
 const REPLICATION_EVENT_LIMIT = 50;
-const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects"]);
-const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "task_messages", "allowances", "allowance_uses"]);
+const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects", "skills", "user_habits"]);
+const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "task_messages", "allowances", "allowance_uses", "matters"]);
 
 type ProjectedRow = Record<string, FieldValue>;
 
@@ -124,27 +128,33 @@ export class HelmCore {
   readonly runs: RunRepository;
   readonly events: EventRepository;
   readonly mesh: MeshRepository;
-  /** Pod-local Deterministic Macro run history. */
-  readonly macroRuns: MacroRunsRepository;
-  /** Pod-local per-macro key/value state. */
-  readonly macroKv: MacroKvRepository;
+  /** Pod-local Deterministic Automation run history. */
+  readonly automationRuns: AutomationRunsRepository;
+  /** Pod-local per-automation key/value state. */
+  readonly automationKv: AutomationKvRepository;
   /** Pod-local issue reports queued for Helm Hub. */
   readonly issues: IssueReportsRepository;
   /** Pod-local Helm navigation history + current view (`helm_user_activity`). */
   readonly activity: UserActivityRepository;
   readonly memory: MemoryEngine;
+  /** Unified memory: Matters with immutable evidence (written by the Memory Writer, `memory_remember` and the Memory view). */
+  readonly matters: MatterStore;
+  /** First-class skills: on-demand runbooks (built-in worker skills + imported / owner-authored ones). */
+  readonly skills: SkillStore;
+  /** User Habits: narrowly scoped standing preferences (allow / always ask) about high-impact actions. */
+  readonly habits: HabitStore;
+  /** Pod-local audit of high-impact authorization verdicts. */
+  readonly authzAudit: AuthzAuditStore;
   readonly policy: PolicyEngine;
   readonly decisions: DecisionInbox;
 
   private readonly startedAt: number;
-  private readonly autoEpisodes: boolean;
   private readonly listeners = new Set<(e: HelmStreamEvent, remote: boolean) => void>();
   private readonly connectorListeners = new Set<() => void>();
 
   constructor(opts: HelmCoreOptions = {}) {
     this.clock = opts.clock ?? systemClock;
     this.startedAt = this.clock().getTime();
-    this.autoEpisodes = opts.autoEpisodes ?? true;
     this.db = new HelmDatabase({ path: opts.path });
 
     const stored = getLocalMeta({ db: this.db }, POD_ID_META) as PodId | undefined;
@@ -170,8 +180,8 @@ export class HelmCore {
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles, opts.modelPricing);
     this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
-    this.macroRuns = new MacroRunsRepository(ctx);
-    this.macroKv = new MacroKvRepository(ctx);
+    this.automationRuns = new AutomationRunsRepository(ctx);
+    this.automationKv = new AutomationKvRepository(ctx);
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
     this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory, (event) => this.emit(event));
@@ -179,26 +189,34 @@ export class HelmCore {
     this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
     this.events = new EventRepository(ctx, {
       routeTask: (event, rule) => this.routeTask(event, rule),
-      recordEpisode: (event) => {
-        if (!this.autoEpisodes) return;
-        this.memory.recordEpisode({
-          kind: "event",
-          content: `[${event.source}${event.channelOrRepo ? ` ${event.channelOrRepo}` : ""}] ${event.actorName}: ${event.summary}`.trim(),
-          actor: event.actorName || event.actorId,
-          roleId: event.routedRoleId,
-          metadata: { eventId: event.id, source: event.source, dedupeKey: event.dedupeKey },
-          occurredAt: event.receivedAt,
-        });
-      },
     });
-    this.memory.setProposalHooks({
-      createAllowance: (spec, grantedBy) => this.policy.createAllowance({ ...spec, grantedBy }),
-      addPolicyRule: (roleId, rule) => void this.roles.addPolicyRule(roleId, rule),
-      upsertRoutingRule: (rule) => this.events.upsertRule({ rule }).rule,
+    this.matters = new MatterStore(this.db, this.oplog, this.clock, this.memory.embedder, {
+      bump: () => this.memory.bumpMemoryRev(),
+      changed: (matter) => this.emit({ type: "memory.matter.updated", matter }),
     });
+    const fresh = this.oplog.count() === 0;
+    this.matters.migrateLegacy();
+    this.skills = new SkillStore(ctx, (skill) => {
+      this.memory.bumpMemoryRev();
+      this.emit({ type: "skill.updated", skill });
+    });
+    this.authzAudit = new AuthzAuditStore(ctx);
+    this.habits = new HabitStore(ctx, this.authzAudit, (change) => {
+      if ("deleted" in change) this.emit({ type: "habit.deleted", habitId: change.deleted });
+      else this.emit({ type: "habit.updated", habit: change });
+    });
+    // Legacy guide:* blocks → skills (no-op on a fresh pod). Built-in skills are seeded at daemon boot
+    // (`HelmDaemon`) or with `seedDefaults`, so a bare core still starts with an empty op log.
+    this.skills.migrateLegacyGuides();
 
-    if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
-      if (this.roles.list({ includeDeleted: true }).length === 0 && this.oplog.count() === 0) this.roles.seedDefaults();
+    if ((opts.seedDefaults === true || opts.seedRoles?.length) && !getLocalMeta(ctx, SEEDED_META)) {
+      if (this.roles.list({ includeDeleted: true }).length === 0 && fresh) {
+        if (opts.seedDefaults === true) {
+          this.ensureDefaultMainAgent();
+          this.skills.seedBuiltins();
+        }
+        if (opts.seedRoles?.length) this.roles.seedTemplates(opts.seedRoles);
+      }
       setLocalMeta(ctx, SEEDED_META, this.clock().toISOString());
     }
   }
@@ -354,17 +372,6 @@ export class HelmCore {
   }
 
   private afterTaskMessage(m: TaskThreadMessage): void {
-    if (this.autoEpisodes && m.content.trim()) {
-      this.memory.recordEpisode({
-        kind: "message",
-        content: m.content,
-        actor: m.authorName || m.authorId,
-        taskId: m.taskId,
-        threadId: m.threadId,
-        metadata: { messageId: m.id, authorType: m.authorType },
-        occurredAt: m.createdAt,
-      });
-    }
     const message = this.threads.getMessage(m.id);
     if (message) this.emit({ type: "message.created", message });
   }
@@ -409,24 +416,7 @@ export class HelmCore {
   }
 
   replyToThread(threadId: string, input: PostMessageInput): ThreadMessage {
-    const thread = this.threads.require(threadId);
     const message = this.threads.reply(threadId, input);
-    if (this.autoEpisodes && message.content.trim()) {
-      try {
-        this.memory.recordEpisode({
-          kind: "message",
-          content: message.content,
-          actor: message.authorName || message.authorId,
-          roleId: thread.roleId,
-          taskId: thread.taskId,
-          threadId,
-          metadata: { messageId: message.id, authorType: message.authorType },
-          occurredAt: message.createdAt,
-        });
-      } catch {
-        // Episodic indexing is best-effort after the message is committed.
-      }
-    }
     this.emit({ type: "message.created", message });
     this.emit({ type: "thread.updated", thread: this.threads.require(threadId) });
     return message;
@@ -575,7 +565,7 @@ export class HelmCore {
 
   /**
    * The default agent: the `agents.defaultRoleId` setting when it names a live
-   * role, else the seeded Main agent when it is live.
+   * role, else the seeded canonical Helm agent when it is live.
    */
   getDefaultRoleId(): AgentId | undefined {
     return this.getConfiguredDefaultRoleId() ?? this.roles.get(DEFAULT_MAIN_AGENT_ID)?.id;
@@ -609,27 +599,27 @@ export class HelmCore {
     if (after !== before) this.emit({ type: "agent.default_changed", defaultRoleId: after ?? null });
   }
 
-  /** True when `ensureDefaultMainAgent` would seed: no live roles and the Main agent never existed here. */
+  /** True when `ensureDefaultMainAgent` would seed: no live roles and the canonical Helm agent never existed here. */
   needsDefaultMainAgent(): boolean {
     return this.roles.list().length === 0 && !this.roles.everExisted(DEFAULT_MAIN_AGENT_ID);
   }
 
   /**
-   * Seed the out-of-the-box setup on a pod with no agents: the Main agent
+   * Seed the out-of-the-box setup on a pod with no agents: the canonical Helm agent
    * (`DEFAULT_MAIN_AGENT_ID`) with its main thread, the default-agent setting,
    * and the catch-all routing rule (`DEFAULT_CATCH_ALL_RULE_ID`) that wakes it.
    *
-   * Idempotent, and never resurrects: once Main or the catch-all rule existed
+   * Idempotent, and never resurrects: once Helm or the catch-all rule existed
    * (even if since deleted), it is not seeded again. Everything is written as
    * seed ops under fixed ids, so pods that booted independently converge on
-   * one Main agent and one rule, and any real edit or delete wins over a seed.
+   * one Helm agent and one rule, and any real edit or delete wins over a seed.
    */
   ensureDefaultMainAgent(opts: { modelConfig?: ModelConfig } = {}): { created: boolean; role?: AgentRole; rule?: EventRoutingRule } {
     if (!this.needsDefaultMainAgent()) return { created: false };
     const before = this.getDefaultRoleId();
     const seeded = this.db.tx(() => {
       if (!this.needsDefaultMainAgent()) return undefined;
-      const role = this.roles.seed(DEFAULT_MAIN_AGENT_ID, mainAgentTemplate(opts.modelConfig));
+      const role = this.roles.seed(DEFAULT_MAIN_AGENT_ID, helmAgentTemplate(opts.modelConfig));
       const main = this.threads.ensureRoleMainThreadWithResult(role.id, { seed: true });
       this.oplog.commit("settings", settingEntityId(DEFAULT_AGENT_SETTING_KEY), "upsert", {
         key: DEFAULT_AGENT_SETTING_KEY,
@@ -1024,13 +1014,16 @@ export class HelmCore {
     const changes = new Map<string, { table: SyncedTable; before?: ProjectedRow }>();
     const read = (table: SyncedTable, id: string) =>
       this.db.get<ProjectedRow>(`SELECT * FROM ${table} WHERE ${SYNCED_TABLES[table]} = ?`, id);
+    let memoryChanged = false;
     const result = this.oplog.applyRemoteOps(ops, (table, id) => {
+      if (!memoryChanged && (table.startsWith("memory_") || table.startsWith("matter") || table === "working_memory_blocks")) memoryChanged = true;
       if (changes.has(id)) return;
       if (LIVE_REPLICATION_TABLES.has(table) || (!bulk && DETAIL_REPLICATION_TABLES.has(table))) {
         changes.set(id, { table, before: read(table, id) });
       }
     });
 
+    if (memoryChanged) this.memory.bumpMemoryRev();
     const events: HelmStreamEvent[] = [];
     const allowances = new Set<string>();
     let connectorChanged = false;
@@ -1085,6 +1078,11 @@ export class HelmCore {
         case "allowances":
           allowances.add(id);
           break;
+        case "matters": {
+          const matter = this.matters.getMatter(id);
+          if (matter) events.push({ type: "memory.matter.updated", matter });
+          break;
+        }
         case "allowance_uses": {
           const usage = after ?? before;
           if (usage?.used_day === utcDay(this.clock()) && typeof usage.allowance_id === "string") allowances.add(usage.allowance_id);
@@ -1093,6 +1091,20 @@ export class HelmCore {
         case "connectors":
           if (changed.some((key) => ["kind", "name", "enabled", "config_json", "deleted_at"].includes(key))) connectorChanged = true;
           break;
+        case "skills": {
+          const skill = this.skills.get(id);
+          if (skill) {
+            this.memory.bumpMemoryRev();
+            events.push({ type: "skill.updated", skill });
+          }
+          break;
+        }
+        case "user_habits": {
+          const habit = this.habits.get(id);
+          if (habit) events.push({ type: "habit.updated", habit });
+          else if (before && isIdOf("habit", id)) events.push({ type: "habit.deleted", habitId: id });
+          break;
+        }
         case "projects": {
           const project = this.projects.get(id);
           if (!project) break;

@@ -1,5 +1,5 @@
 import type { HubConfigPatch, HubStatus } from "@helm/protocol";
-import { hubMacrosApi, type CallSystemFn } from "./helm-client";
+import { hubAutomationsApi, type CallSystemFn } from "./helm-client";
 
 /** Secret name for the user's Helm Hub API key (the raw key never goes into synced settings). */
 export const HUB_API_KEY_SECRET = "hub_api_key";
@@ -22,7 +22,7 @@ export async function storeHubApiKey(callSystem: CallSystemFn, apiKey: string): 
 /** Save Hub settings: a newly typed key goes to the secret store first, then `hub.configure` gets only its reference. */
 export async function saveHubSettings(callSystem: CallSystemFn, patch: HubConfigPatch, apiKey?: string): Promise<HubStatus> {
   const apiKeyRef = apiKey?.trim() ? await storeHubApiKey(callSystem, apiKey) : undefined;
-  return hubMacrosApi(callSystem).hubConfigure({ ...patch, ...(apiKeyRef && { apiKeyRef }) });
+  return hubAutomationsApi(callSystem).hubConfigure({ ...patch, ...(apiKeyRef && { apiKeyRef }) });
 }
 
 /* --------------------------- onboarding (Connect screen) --------------------------- */

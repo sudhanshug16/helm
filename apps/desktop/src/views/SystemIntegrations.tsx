@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity, ArrowDownToLine, Bot, Braces, Cable, Check, Chrome, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
-  Smartphone, Sparkles, Terminal, Timer, Trash2, Webhook,
+  Smartphone, Terminal, Timer, Trash2, Webhook,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -490,7 +490,7 @@ export function ImportersPanel() {
 
 export { BrowserControlPanel, SecretsPanel };
 
-/** Settings → Integrations: connectors · routing · optional T3 Code · pending events · MCP servers · boundary learner. */
+/** Settings → Integrations: connectors · routing · optional T3 Code · pending events · MCP servers. */
 export function IntegrationsSettings() {
   const { callSystem, call, notify, connectors, rules, roles, projects, events, mcpServers } = useHelmStore(useShallow((state) => ({
     callSystem: state.callSystem, call: state.call, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
@@ -529,7 +529,6 @@ export function IntegrationsSettings() {
   });
   const [editRule, setEditRule] = useState<EventRoutingRule | { draft: RuleDraft }>();
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
-  const learner = useAction();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -644,14 +643,6 @@ export function IntegrationsSettings() {
         </div>)
           : <EmptyState compact icon={Braces} title="No MCP servers">Register one to give agents new tools.</EmptyState>
           : mcpError ? <EmptyState compact title="Couldn’t load servers">{mcpError}</EmptyState> : loading}
-      </Panel>
-      <Panel title="Boundary learner" icon={Sparkles}>
-        <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Propose standing rules from how you resolve decisions.</p>
-          <button className="btn self-start" disabled={learner.busy} onClick={() => void learner.run(async () => {
-            const { proposals } = await callSystem("learner.run", {});
-            useHelmStore.setState((state) => ({ proposals: proposals.reduce(upsert, state.proposals) }));
-            notify(proposals.length ? `${proposals.length} new boundary ${proposals.length === 1 ? "proposal" : "proposals"} in Inbox` : "No new boundary proposals.");
-          })}>{learner.busy ? <Spinner size={12} /> : <Sparkles size={13} />} Run learner</button></div>
       </Panel>
     </div>
 

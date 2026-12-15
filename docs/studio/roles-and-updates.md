@@ -20,7 +20,7 @@ Model names below are in-product defaults that a person can change per role. The
 | Role | Default model | Owns | Default reach |
 |---|---|---|---|
 | Main | Pod flagship (Opus 5.5, high) | The person's conversation, side chats, delegation | All MCP servers. Existing grants stay as they are |
-| Router | GPT-6 Luna, low effort | Slack, GitHub, webhook and internal events | Tasks, threads, `helm_agent_message`, read-only MCP |
+| Router | GPT-6 Luna, low effort | Slack, GitHub, webhook and internal events | Tasks, threads, `helm_thread_send`, read-only MCP |
 | Browser | GPT-6.1 Terra, fast setting | Tabs, snapshots, clicks, forms | `browser.*`, exclusive by default on new seeds |
 | App Builder | Pod flagship, high | One App per session | `studio.*` for the open App, connection metadata reads |
 | Engineer | Pod flagship, xhigh | Code, branches, PRs | Today's Builder tools and policy |
@@ -57,7 +57,7 @@ An App stays one document with its pages, queries, actions and approval settings
 - The pod keeps a local clone of each installed item. The first edit creates a local branch `mine`, backed up to `/git/users/<userId>/items/...`. The fork records `baseSha`, the last upstream commit it accepted.
 - An App keeps three versions apart. Drafts are local work, the local published version is what Live runs, and the team version is the upstream head. Team publishing pushes the local published version and never a draft.
 - SQLite stays the runtime copy. Saving or accepting an update writes Git first and then materializes into `agent_roles` or the app store through the existing upserts.
-- Items never pass through the macro workspace pull with `-X ours` (`packages/daemon/src/macros/store.ts:442`) or through `publishToShared`. Both expect macro manifests, and the merge drops upstream edits on conflict without telling anyone.
+- Items never pass through the automation workspace pull with `-X ours` (`packages/daemon/src/automations/store.ts:442`) or through `publishToShared`. Both expect automation manifests, and the merge drops upstream edits on conflict without telling anyone.
 
 ### Update flow
 
@@ -103,12 +103,12 @@ The admin keeps the Past sessions page in their copy. Studio still alerts on it 
 | Builder pack | Engineering prompt under slug `builder` (`packages/protocol/src/role-packs.ts:83`). Orchestrator prompt routes to "Builder" (`role-packs.ts:63`) | New installs get `engineer`. Existing `builder` rows keep their slug and tools, show as Engineer and keep `@builder` as an alias |
 | Default agent | One setting drives both chat default and the catch-all rule (`packages/core/src/core.ts:569`, `packages/protocol/src/events.ts:47`) | Split into chat default (Main) and event default (Router) |
 | Hub Git | One personal and one org repo per Hub (`packages/hub/src/routes/git.ts:10`). Org push follows `orgRepoWritable` (`git.ts:163`) | Add per-item upstreams under the same push rule and per-user fork backups |
-| Pod sync | Pull merges with `-X ours` (`packages/daemon/src/macros/store.ts:442`) | Macros keep it. Items fetch only and merge per property in the daemon |
+| Pod sync | Pull merges with `-X ours` (`packages/daemon/src/automations/store.ts:442`) | Automations keep it. Items fetch only and merge per property in the daemon |
 | Master Template | Agents created once by slug and never updated (`packages/daemon/src/hub/template.ts:322`) | Template lists item ids. Install clones the upstream and updates follow the item flow |
 | Sidebar | Web Apps setting (`packages/protocol/src/browser-workspace.ts:5`) in `apps/desktop/src/components/SidebarNav.tsx:520` | Shows Sites and Apps as separate groups |
 | Settings agents | Agent form with starter packs (`apps/desktop/src/components/AgentForm.tsx:280`) | Becomes the role card with team-version dots and Advanced |
 | Approvals | Decision cards and Inbox with Quiet Time (`apps/desktop/src/components/DecisionCard.tsx`, `apps/desktop/src/views/InboxView.tsx`) | Add an "update needs approval" decision kind |
-| Handoffs | `helm_agent_message` and `helm_thread_branch` (`packages/daemon/src/agents/tools.ts:414`, `:376`) | Reused for Router, Browser and App Builder sessions |
+| Handoffs | `helm_handoff`, `helm_thread_send` and `helm_thread_branch` (`packages/daemon/src/agents/tools.ts`) | Reused for Router, Browser and App Builder sessions |
 | Browser | `helm_browser_*` including takeover (`tools.ts:686`, `:754`), Playwright pod (`packages/daemon/src/browser/playwright-pod.ts:60`) | Browser pack owns these by default on new seeds |
 | Models | Luna and Terra in the catalog (`packages/protocol/src/models.ts:51`) | Add a per-role speed setting beside effort |
 

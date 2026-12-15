@@ -17,7 +17,7 @@ import { intParam, parseJsonBody, type HubContext } from "../context";
  * collapses duplicate deliveries.
  *
  * Pods poll `GET /api/events/poll`, ack with `POST /api/events/ack`, and
- * claim shared events per macro with `POST /api/events/:id/claim`.
+ * claim shared events per automation with `POST /api/events/:id/claim`.
  */
 
 export const MAX_POLL_LIMIT = 100;
@@ -195,7 +195,7 @@ export function eventRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const event = ctx.store.getEvent(c.req.param("eventId"));
     if (!event || (event.scope !== "shared" && event.userId !== user.id)) return c.json({ error: "event not found" }, 404);
-    const claim = ctx.store.claimEvent({ macroId: body.data.macroId, eventId: event.id, userId: user.id, deviceId: body.data.deviceId });
+    const claim = ctx.store.claimEvent({ automationId: body.data.automationId, eventId: event.id, userId: user.id, deviceId: body.data.deviceId });
     return c.json(HubEventClaimResponseSchema.parse({ claimed: claim.claimed, claimedBy: claim.claimedByDeviceId }));
   });
 

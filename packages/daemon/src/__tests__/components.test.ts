@@ -7,6 +7,7 @@ import { cliPolicyName, CliRunner } from "../tools/cli-runner";
 import { McpClientManager } from "../tools/mcp-client";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 afterAll(() => cleanupDirs());
 
@@ -211,7 +212,7 @@ describe("cron", () => {
   });
 
   test("scheduler emits one deduped cron event per tick on the anchor; rules decide what happens", async () => {
-    const t = await startDaemon({ coreOptions: { seedDefaults: true } });
+    const t = await startDaemon({ coreOptions: { seedRoles: DEFAULT_ROLE_PACKS } });
     try {
       await t.rpc("cron.jobs.upsert", { name: "daily-digest", schedule: "0 9 * * *", summary: "digest" });
       const { roles } = await t.rpc("agents.list");

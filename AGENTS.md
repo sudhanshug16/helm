@@ -2,7 +2,7 @@
 
 ## 1. One Canonical Way to Run Agents (No Side-Door Runners)
 
-Every AI/agent feature across Helm (Agents, Board tasks, Side chats, Point & Ask, Talk to Agent, App Editor / Studio, Macros, Inbox triage, or any future feature) **MUST** execute through Helm's single canonical agent runtime (`AgentRuntime` in `packages/daemon/src/agents/runtime.ts`) backed by a `Thread` and `AgentRun`.
+Every AI/agent feature across Helm (Agents, Board tasks, Side chats, Point & Ask, Talk to Agent, App Editor / Studio, Automations, Inbox triage, or any future feature) **MUST** execute through Helm's single canonical agent runtime (`AgentRuntime` in `packages/daemon/src/agents/runtime.ts`) backed by a `Thread` and `AgentRun`.
 
 ### What this requires
 - **Single execution pipeline:** Never spawn bespoke `AcpProcess` instances, one-off CLI subprocesses, or ad-hoc `llm.complete` job queues in feature modules. Route every agent turn through `AgentRuntime`, which handles:

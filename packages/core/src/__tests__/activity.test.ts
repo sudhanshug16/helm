@@ -74,16 +74,16 @@ describe("user_activity storage", () => {
     core.activity.record([
       slack(0),
       { ts: at(100), kind: "thread", section: "agents", title: "Deploy plan", subtitle: "@builder", entityId: "thr_1" },
-      { ts: at(200), kind: "macro", section: "macros", title: "Refund lookup", entityId: "refund-lookup" },
+      { ts: at(200), kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" },
       { ts: at(3500), kind: "browser_tab", section: "browser", title: "Stripe dashboard", tabId: 4, url: "https://dashboard.stripe.com/payments" },
       { ts: at(3550), kind: "os_app", section: "os", title: "PR #123", appName: "Google Chrome" },
     ]);
     expect(core.activity.list({ kind: "web" }).map((e) => e.kind)).toEqual(["browser_tab", "web_app"]);
-    expect(core.activity.list({ kind: "helm" }).map((e) => e.kind)).toEqual(["macro", "thread"]);
+    expect(core.activity.list({ kind: "helm" }).map((e) => e.kind)).toEqual(["app", "thread"]);
     expect(core.activity.list({ kind: "thread" }).map((e) => e.entityId)).toEqual(["thr_1"]);
     expect(core.activity.list({ sinceMinutes: 5 }).map((e) => e.kind)).toEqual(["os_app", "browser_tab"]);
     expect(core.activity.list({ query: "STRIPE" }).map((e) => e.tabId)).toEqual([4]);
-    expect(core.activity.list({ query: "refund-lookup" }).map((e) => e.kind)).toEqual(["macro"]);
+    expect(core.activity.list({ query: "refund-lookup" }).map((e) => e.kind)).toEqual(["app"]);
     expect(core.activity.list({ query: "100%_" })).toEqual([]);
     expect(core.activity.list({ limit: 2 })).toHaveLength(2);
     expect(core.activity.list({ limit: 10_000 })).toHaveLength(5);

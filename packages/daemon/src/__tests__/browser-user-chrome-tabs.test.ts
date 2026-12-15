@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import {
-  CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_DESKTOP_BROWSER, ORCHESTRATOR_ROLE, type BrowserTabInfo,
-} from "@helm/protocol";
+import { CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_DESKTOP_BROWSER, type BrowserTabInfo } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { CHROME_TOKEN, cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 let t: TestDaemon;

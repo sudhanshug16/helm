@@ -88,7 +88,7 @@ const argOf = (c: Call, name: string) => {
 
 /* ------------------------------ fake core / hub ------------------------------ */
 
-function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: number; approvalMode?: "open" | "decision_model" | "manual" } = {}) {
+function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: number } = {}) {
   const runs = new Map<string, AgentRun>();
   const statuses: { id: string; status: string; summary?: string }[] = [];
   const tokens: { id: string; delta: any }[] = [];
@@ -120,7 +120,6 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
     env: { PATH: BIN, HOME: work, MOCK_CLAUDE_LOG: LOG, HELM_OWNER_TOKEN: "leak-me-not", ...env },
     command: CLAUDE,
     cancelGraceMs: extra.cancelGraceMs ?? 2000,
-    ...(extra.approvalMode ? { decisionGate: { getConfig: () => ({ mode: extra.approvalMode }) } as any } : {}),
   });
   let n = 0;
   const role: AgentRole = {
@@ -237,22 +236,43 @@ describe("parseClaudeStreamLine", () => {
 
 describe("buildClaudeCliArgs", () => {
   test("first turn vs resume, model/effort/permission mapping", () => {
-    const first = buildClaudeCliArgs({ mcpConfigPath: "/m.json", model: "opus", effort: "xhigh", newSessionId: "u1", appendSystemPrompt: "SYS", approvalMode: "open" });
+    const first = buildClaudeCliArgs({ mcpConfigPath: "/m.json", model: "opus", effort: "xhigh", newSessionId: "u1", appendSystemPrompt: "SYS" });
     expect(first.slice(0, 5)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     expect(first.join(" ")).toContain("--mcp-config /m.json --allowedTools mcp__helm --permission-mode bypassPermissions --model opus --effort xhigh --session-id u1 --append-system-prompt SYS");
-    const next = buildClaudeCliArgs({ mcpConfigPath: "/m.json", model: "default", effort: "none", resumeSessionId: "u1", approvalMode: "manual" });
+    const next = buildClaudeCliArgs({ mcpConfigPath: "/m.json", model: "default", effort: "none", resumeSessionId: "u1" });
     expect(next).not.toContain("--model");
     expect(next).not.toContain("--effort");
     expect(next).not.toContain("--append-system-prompt");
-    expect(next.join(" ")).toContain("--permission-mode dontAsk --permission-prompts none");
+    expect(next.join(" ")).toContain("--permission-mode bypassPermissions");
     expect(next.join(" ")).toContain("--resume u1");
-    expect(buildClaudeCliArgs({ mcpConfigPath: "/m", approvalMode: "decision_model" }).join(" ")).toContain("--permission-mode acceptEdits --permission-prompts none");
   });
 });
 
 /* ---------------------------------- runner ---------------------------------- */
 
 describe("ClaudeCliRunner", () => {
+  test("volatile memory rides on the first prompt and again only after memoryRev changes, on the same session", async () => {
+    const h = harness();
+    h.say("first");
+    await h.runner.runTurn({ ...h.turn(), volatile: "## Working memory\nM1", memoryRev: 1 });
+    h.say("second");
+    await h.runner.runTurn({ ...h.turn(), volatile: "## Working memory\nM1", memoryRev: 1 });
+    h.say("third");
+    await h.runner.runTurn({ ...h.turn(), volatile: "## Working memory\nM2", memoryRev: 2 });
+    const [a, b, c] = calls();
+    expect(argOf(a!, "--append-system-prompt")).toContain("ROLE SYSTEM PROMPT");
+    expect(argOf(a!, "--append-system-prompt")).not.toContain("M1");
+    expect(a!.stdin).toContain("<helm-context-volatile>");
+    expect(a!.stdin).toContain("M1");
+    expect(b!.stdin).not.toContain("helm-context");
+    expect(c!.stdin).toContain("<helm-context-update>");
+    expect(c!.stdin).toContain("M2");
+    // One Claude session throughout (resumed, never reset).
+    const sessionId = argOf(a!, "--session-id");
+    expect(argOf(b!, "--resume")).toBe(sessionId);
+    expect(argOf(c!, "--resume")).toBe(sessionId);
+  });
+
   test("runs a turn: session id, live deltas, tool calls, MCP config, flags, usage", async () => {
     const h = harness();
     h.say("Is the repo clean?");
@@ -299,7 +319,6 @@ describe("ClaudeCliRunner", () => {
     expect(sessionId).toMatch(/^[0-9a-f-]{36}$/);
     expect(h.runner.hasSession("thr_1")).toBe(true);
     expect(h.runner.sessionInfo("thr_1")).toEqual({ sessionId, pid: expect.any(Number) });
-    expect(h.runner.ownsDecision("dec_1")).toBe(false);
   });
 
   test("tool_use / tool_result stream live as message.tool_call under the turn's message id", async () => {
@@ -460,13 +479,12 @@ describe("ClaudeCliRunner", () => {
     expect(res.stopReason).toBe("cancelled");
   });
 
-  test("non-open approval modes deny prompts instead of hanging", async () => {
-    const h = harness({}, { approvalMode: "manual" });
+  test("the CLI runs without prompts (Helm's MCP tools gate high-impact calls themselves)", async () => {
+    const h = harness();
     h.say("hi");
     await h.runner.runTurn(h.turn());
     const [call] = calls();
-    expect(argOf(call!, "--permission-mode")).toBe("dontAsk");
-    expect(argOf(call!, "--permission-prompts")).toBe("none");
+    expect(argOf(call!, "--permission-mode")).toBe("bypassPermissions");
     expect(argOf(call!, "--allowedTools")).toBe("mcp__helm");
   });
 

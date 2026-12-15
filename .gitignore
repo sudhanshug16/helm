@@ -24,6 +24,7 @@ logs/
 .env
 .env.*
 !.env.example
+.agents/skills/helm-hub-prod/
 
 # mobile / desktop toolchains
 # Helm Desktop (Electron): main/preload bundles, installers, and the helmd sidecar

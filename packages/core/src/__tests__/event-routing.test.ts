@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { DEFAULT_MAIN_AGENT_ID, ORCHESTRATOR_ROLE, newId } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, newId } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { HelmCore } from "../core";
 import { syncPair } from "./helpers";
 

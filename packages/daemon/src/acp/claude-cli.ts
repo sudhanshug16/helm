@@ -28,7 +28,6 @@ import {
   type AcpModelsResult,
   type AgentRole,
   type AgentRun,
-  type ApprovalMode,
   type MessageId,
   type ToolCall,
 } from "@helm/protocol";
@@ -44,7 +43,7 @@ import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptLines, type PromptCore } from "./prompt";
+import { nextCursor, promptKey, promptLines, volatileBlock, type PromptCore, type VolatileCursor } from "./prompt";
 import type { AcpRunnerOptions, AcpTurnInput, AcpTurnResult } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
@@ -263,13 +262,13 @@ function mapStopReason(subtype: string, stopReason?: string): AcpStopReason {
 
 /* --------------------------------- launcher --------------------------------- */
 
-/** `--permission-mode` (+ prompt handling) for Helm's pod approval mode. */
-export function claudePermissionArgs(mode: ApprovalMode): string[] {
-  // `-p` has no host to answer prompts: anything that would prompt is denied (`--permission-prompts none`)
-  // instead of stalling the turn. Helm's own MCP tools are always allowed and gate themselves.
-  if (mode === "open") return ["--permission-mode", "bypassPermissions"];
-  if (mode === "manual") return ["--permission-mode", "dontAsk", "--permission-prompts", "none"];
-  return ["--permission-mode", "acceptEdits", "--permission-prompts", "none"];
+/**
+ * `--permission-mode` for the Claude CLI: `-p` has no host to answer prompts, so ordinary work runs
+ * without them. Helm's own MCP tools (external sends, integrations) are always allowed and pass
+ * Helm's impact-tier authorization gate inside `ToolRegistry.invoke`.
+ */
+export function claudePermissionArgs(): string[] {
+  return ["--permission-mode", "bypassPermissions"];
 }
 
 export interface ClaudeCliArgsInput {
@@ -281,14 +280,13 @@ export interface ClaudeCliArgsInput {
   appendSystemPrompt?: string;
   /** Follow-up turn: continue this Claude session. */
   resumeSessionId?: string;
-  approvalMode: ApprovalMode;
 }
 
 export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
   // Variadic options (`--mcp-config`, `--allowedTools`) are always followed by another flag.
   args.push("--mcp-config", a.mcpConfigPath, "--allowedTools", "mcp__helm");
-  args.push(...claudePermissionArgs(a.approvalMode));
+  args.push(...claudePermissionArgs());
   if (a.model && a.model !== ACP_DEFAULT_MODEL) args.push("--model", a.model);
   if (a.effort && CLAUDE_CLI_EFFORTS.includes(a.effort)) args.push("--effort", a.effort);
   if (a.resumeSessionId) {
@@ -302,7 +300,7 @@ export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
 
 /* ---------------------------------- runner ---------------------------------- */
 
-interface Session {
+interface Session extends VolatileCursor {
   threadId: string;
   key: string;
   claudeSessionId: string;
@@ -369,11 +367,6 @@ export class ClaudeCliRunner {
       turn.child?.kill("SIGKILL");
     }
     this.sessions.clear();
-  }
-
-  /** The CLI never opens Helm decisions in-band (Helm tools gate themselves over MCP). */
-  ownsDecision(_id: string): boolean {
-    return false;
   }
 
   busy(threadId: string): boolean {
@@ -492,7 +485,7 @@ export class ClaudeCliRunner {
     const command = this.resolveCommand(env);
     const config = { ...input.role.modelConfig, ...input.role.podOverrides?.[core.podId] };
     const cwd = config.acpCwd ?? process.cwd();
-    const key = JSON.stringify([command, cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers]);
+    const key = JSON.stringify([command, cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
     if (existing && existing.key !== key) this.dropSession(input.thread.id);
 
@@ -601,10 +594,13 @@ export class ClaudeCliRunner {
       mcpConfigPath: l.mcpConfigPath,
       model: l.config.model,
       effort: l.config.effort,
-      approvalMode: this.opts.decisionGate?.getConfig().mode ?? "open",
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
     });
-    const prompt = buildClaudePrompt(input, fresh ? {} : { lastMessageId: existing.lastMessageId, interrupted: existing.interrupted }, this.opts.core);
+    const base = buildClaudePrompt(input, fresh ? {} : { lastMessageId: existing.lastMessageId, interrupted: existing.interrupted }, this.opts.core);
+    // Memory / context changes ride on the next prompt of the same Claude session (never a reset).
+    const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
+    const memory = volatileBlock(input, volatile, fresh);
+    const prompt = memory ? `${memory}\n\n${base}` : base;
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
@@ -616,6 +612,8 @@ export class ClaudeCliRunner {
       const s = this.sessions.get(input.thread.id);
       if (s && s.claudeSessionId === sessionId) {
         s.pid = child.pid ?? s.pid;
+        s.lastMemoryRev = volatile.lastMemoryRev;
+        s.lastVolatileHash = volatile.lastVolatileHash;
         return;
       }
       this.sessions.set(input.thread.id, {
@@ -624,6 +622,8 @@ export class ClaudeCliRunner {
         claudeSessionId: sessionId,
         ...(s?.lastMessageId && s.claudeSessionId === sessionId ? { lastMessageId: s.lastMessageId } : {}),
         ...(s?.interrupted && s.claudeSessionId === sessionId ? { interrupted: true } : {}),
+        ...(volatile.lastMemoryRev !== undefined ? { lastMemoryRev: volatile.lastMemoryRev } : {}),
+        ...(volatile.lastVolatileHash ? { lastVolatileHash: volatile.lastVolatileHash } : {}),
         pid: child.pid ?? 0,
         lastUsed: Date.now(),
       });

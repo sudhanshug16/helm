@@ -107,10 +107,10 @@ export function mcpOAuthApi(callSystem: CallSystemFn) {
 export type McpOAuthApi = ReturnType<typeof mcpOAuthApi>;
 
 /**
- * Typed helpers for Helm Hub, issue reports, and Deterministic Macros (`hub.*`, `issues.*`, `macros.*`).
+ * Typed helpers for Helm Hub, issue reports, and Deterministic Automations (`hub.*`, `issues.*`, `automations.*`).
  * Views build one from the store's `callSystem`; `HelmClient` exposes the same helpers directly.
  */
-export function hubMacrosApi(callSystem: CallSystemFn) {
+export function hubAutomationsApi(callSystem: CallSystemFn) {
   return {
     hubStatus: (signal?: AbortSignal) => callSystem("hub.status", {}, signal),
     hubConfigure: (patch: Params<"hub.configure">["config"], signal?: AbortSignal) => callSystem("hub.configure", { config: patch }, signal),
@@ -133,20 +133,20 @@ export function hubMacrosApi(callSystem: CallSystemFn) {
     issuesCreate: (input: Params<"issues.create">, signal?: AbortSignal) => callSystem("issues.create", input, signal),
     issuesUpdateStatus: (id: string, status: Params<"issues.updateStatus">["status"], signal?: AbortSignal) =>
       callSystem("issues.updateStatus", { id, status }, signal),
-    macrosList: (params: Params<"macros.list"> = {}, signal?: AbortSignal) => callSystem("macros.list", params, signal),
-    macrosGet: (id: string, signal?: AbortSignal) => callSystem("macros.get", { id }, signal),
-    macrosSave: (input: Params<"macros.save">, signal?: AbortSignal) => callSystem("macros.save", input, signal),
-    macrosDelete: (id: string, signal?: AbortSignal) => callSystem("macros.delete", { id }, signal),
-    macrosToggle: (id: string, enabled: boolean, signal?: AbortSignal) => callSystem("macros.toggle", { id, enabled }, signal),
-    macrosRun: (input: Params<"macros.run">, signal?: AbortSignal) => callSystem("macros.run", input, signal),
-    macrosRenderUi: (input: Params<"macros.renderUi">, signal?: AbortSignal) => callSystem("macros.renderUi", input, signal),
-    macrosRunUiAction: (input: Params<"macros.runUiAction">, signal?: AbortSignal) => callSystem("macros.runUiAction", input, signal),
-    macrosRuns: (params: Params<"macros.runs"> = {}, signal?: AbortSignal) => callSystem("macros.runs", params, signal),
-    macrosPublish: (id: string, message?: string, signal?: AbortSignal) =>
-      callSystem("macros.publish", { id, ...(message ? { message } : {}) }, signal),
+    automationsList: (params: Params<"automations.list"> = {}, signal?: AbortSignal) => callSystem("automations.list", params, signal),
+    automationsGet: (id: string, signal?: AbortSignal) => callSystem("automations.get", { id }, signal),
+    automationsSave: (input: Params<"automations.save">, signal?: AbortSignal) => callSystem("automations.save", input, signal),
+    automationsDelete: (id: string, signal?: AbortSignal) => callSystem("automations.delete", { id }, signal),
+    automationsToggle: (id: string, enabled: boolean, signal?: AbortSignal) => callSystem("automations.toggle", { id, enabled }, signal),
+    automationsRun: (input: Params<"automations.run">, signal?: AbortSignal) => callSystem("automations.run", input, signal),
+    automationsRenderUi: (input: Params<"automations.renderUi">, signal?: AbortSignal) => callSystem("automations.renderUi", input, signal),
+    automationsRunUiAction: (input: Params<"automations.runUiAction">, signal?: AbortSignal) => callSystem("automations.runUiAction", input, signal),
+    automationsRuns: (params: Params<"automations.runs"> = {}, signal?: AbortSignal) => callSystem("automations.runs", params, signal),
+    automationsPublish: (id: string, message?: string, signal?: AbortSignal) =>
+      callSystem("automations.publish", { id, ...(message ? { message } : {}) }, signal),
   };
 }
-export type HubMacrosApi = ReturnType<typeof hubMacrosApi>;
+export type HubAutomationsApi = ReturnType<typeof hubAutomationsApi>;
 
 export class HelmRpcError extends Error {
   constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
@@ -194,44 +194,44 @@ export class HelmClient implements HelmTransport {
     return this.call("agents.delete", { id });
   }
 
-  private hubApi?: HubMacrosApi;
-  private get hubMacros(): HubMacrosApi {
-    return this.hubApi ??= hubMacrosApi((method, params, signal) => this.callSystem(method, params, signal));
+  private hubApi?: HubAutomationsApi;
+  private get hubAutomations(): HubAutomationsApi {
+    return this.hubApi ??= hubAutomationsApi((method, params, signal) => this.callSystem(method, params, signal));
   }
 
-  hubStatus(...args: Parameters<HubMacrosApi["hubStatus"]>) { return this.hubMacros.hubStatus(...args); }
-  hubConfigure(...args: Parameters<HubMacrosApi["hubConfigure"]>) { return this.hubMacros.hubConfigure(...args); }
-  hubTest(...args: Parameters<HubMacrosApi["hubTest"]>) { return this.hubMacros.hubTest(...args); }
-  hubSyncNow(...args: Parameters<HubMacrosApi["hubSyncNow"]>) { return this.hubMacros.hubSyncNow(...args); }
-  hubTemplateGet(...args: Parameters<HubMacrosApi["hubTemplateGet"]>) { return this.hubMacros.hubTemplateGet(...args); }
-  hubTemplateApply(...args: Parameters<HubMacrosApi["hubTemplateApply"]>) { return this.hubMacros.hubTemplateApply(...args); }
-  secretsSet(...args: Parameters<HubMacrosApi["secretsSet"]>) { return this.hubMacros.secretsSet(...args); }
-  mcpOAuthStart(...args: Parameters<HubMacrosApi["mcpOAuthStart"]>) { return this.hubMacros.mcpOAuthStart(...args); }
-  mcpOAuthStatus(...args: Parameters<HubMacrosApi["mcpOAuthStatus"]>) { return this.hubMacros.mcpOAuthStatus(...args); }
-  mcpOAuthRefresh(...args: Parameters<HubMacrosApi["mcpOAuthRefresh"]>) { return this.hubMacros.mcpOAuthRefresh(...args); }
-  mcpOAuthDisconnect(...args: Parameters<HubMacrosApi["mcpOAuthDisconnect"]>) { return this.hubMacros.mcpOAuthDisconnect(...args); }
-  issuesList(...args: Parameters<HubMacrosApi["issuesList"]>) { return this.hubMacros.issuesList(...args); }
-  issuesCreate(...args: Parameters<HubMacrosApi["issuesCreate"]>) { return this.hubMacros.issuesCreate(...args); }
-  issuesUpdateStatus(...args: Parameters<HubMacrosApi["issuesUpdateStatus"]>) { return this.hubMacros.issuesUpdateStatus(...args); }
-  macrosList(...args: Parameters<HubMacrosApi["macrosList"]>) { return this.hubMacros.macrosList(...args); }
-  macrosGet(...args: Parameters<HubMacrosApi["macrosGet"]>) { return this.hubMacros.macrosGet(...args); }
-  macrosSave(...args: Parameters<HubMacrosApi["macrosSave"]>) { return this.hubMacros.macrosSave(...args); }
-  macrosDelete(...args: Parameters<HubMacrosApi["macrosDelete"]>) { return this.hubMacros.macrosDelete(...args); }
-  macrosToggle(...args: Parameters<HubMacrosApi["macrosToggle"]>) { return this.hubMacros.macrosToggle(...args); }
-  macrosRun(...args: Parameters<HubMacrosApi["macrosRun"]>) { return this.hubMacros.macrosRun(...args); }
-  macrosRenderUi(...args: Parameters<HubMacrosApi["macrosRenderUi"]>) { return this.hubMacros.macrosRenderUi(...args); }
-  macrosRunUiAction(...args: Parameters<HubMacrosApi["macrosRunUiAction"]>) { return this.hubMacros.macrosRunUiAction(...args); }
-  macrosRuns(...args: Parameters<HubMacrosApi["macrosRuns"]>) { return this.hubMacros.macrosRuns(...args); }
-  macrosPublish(...args: Parameters<HubMacrosApi["macrosPublish"]>) { return this.hubMacros.macrosPublish(...args); }
+  hubStatus(...args: Parameters<HubAutomationsApi["hubStatus"]>) { return this.hubAutomations.hubStatus(...args); }
+  hubConfigure(...args: Parameters<HubAutomationsApi["hubConfigure"]>) { return this.hubAutomations.hubConfigure(...args); }
+  hubTest(...args: Parameters<HubAutomationsApi["hubTest"]>) { return this.hubAutomations.hubTest(...args); }
+  hubSyncNow(...args: Parameters<HubAutomationsApi["hubSyncNow"]>) { return this.hubAutomations.hubSyncNow(...args); }
+  hubTemplateGet(...args: Parameters<HubAutomationsApi["hubTemplateGet"]>) { return this.hubAutomations.hubTemplateGet(...args); }
+  hubTemplateApply(...args: Parameters<HubAutomationsApi["hubTemplateApply"]>) { return this.hubAutomations.hubTemplateApply(...args); }
+  secretsSet(...args: Parameters<HubAutomationsApi["secretsSet"]>) { return this.hubAutomations.secretsSet(...args); }
+  mcpOAuthStart(...args: Parameters<HubAutomationsApi["mcpOAuthStart"]>) { return this.hubAutomations.mcpOAuthStart(...args); }
+  mcpOAuthStatus(...args: Parameters<HubAutomationsApi["mcpOAuthStatus"]>) { return this.hubAutomations.mcpOAuthStatus(...args); }
+  mcpOAuthRefresh(...args: Parameters<HubAutomationsApi["mcpOAuthRefresh"]>) { return this.hubAutomations.mcpOAuthRefresh(...args); }
+  mcpOAuthDisconnect(...args: Parameters<HubAutomationsApi["mcpOAuthDisconnect"]>) { return this.hubAutomations.mcpOAuthDisconnect(...args); }
+  issuesList(...args: Parameters<HubAutomationsApi["issuesList"]>) { return this.hubAutomations.issuesList(...args); }
+  issuesCreate(...args: Parameters<HubAutomationsApi["issuesCreate"]>) { return this.hubAutomations.issuesCreate(...args); }
+  issuesUpdateStatus(...args: Parameters<HubAutomationsApi["issuesUpdateStatus"]>) { return this.hubAutomations.issuesUpdateStatus(...args); }
+  automationsList(...args: Parameters<HubAutomationsApi["automationsList"]>) { return this.hubAutomations.automationsList(...args); }
+  automationsGet(...args: Parameters<HubAutomationsApi["automationsGet"]>) { return this.hubAutomations.automationsGet(...args); }
+  automationsSave(...args: Parameters<HubAutomationsApi["automationsSave"]>) { return this.hubAutomations.automationsSave(...args); }
+  automationsDelete(...args: Parameters<HubAutomationsApi["automationsDelete"]>) { return this.hubAutomations.automationsDelete(...args); }
+  automationsToggle(...args: Parameters<HubAutomationsApi["automationsToggle"]>) { return this.hubAutomations.automationsToggle(...args); }
+  automationsRun(...args: Parameters<HubAutomationsApi["automationsRun"]>) { return this.hubAutomations.automationsRun(...args); }
+  automationsRenderUi(...args: Parameters<HubAutomationsApi["automationsRenderUi"]>) { return this.hubAutomations.automationsRenderUi(...args); }
+  automationsRunUiAction(...args: Parameters<HubAutomationsApi["automationsRunUiAction"]>) { return this.hubAutomations.automationsRunUiAction(...args); }
+  automationsRuns(...args: Parameters<HubAutomationsApi["automationsRuns"]>) { return this.hubAutomations.automationsRuns(...args); }
+  automationsPublish(...args: Parameters<HubAutomationsApi["automationsPublish"]>) { return this.hubAutomations.automationsPublish(...args); }
 
   async callSystem<M extends DaemonSystemMethod>(
     method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
   ): Promise<DaemonSystemOutput<M>> {
     const { input, output } = DaemonSystemMethods[method];
-    const timeoutMs = method === "importer.helm_v1" || method === "importer.muse_bundle" || method === "learner.run" ? 120_000
+    const timeoutMs = method === "importer.helm_v1" || method === "importer.muse_bundle" ? 120_000
       : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
       : method === "acp.models" ? 30_000
-      : method === "macros.run" || method === "macros.renderUi" || method === "macros.runUiAction" || method === "macros.publish" ? 90_000
+      : method === "automations.run" || method === "automations.renderUi" || method === "automations.runUiAction" || method === "automations.publish" ? 90_000
       : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" || method === "hub.template.publish" ? 30_000
       : method === "mcp.oauth.start" || method === "mcp.oauth.refresh" || method === "mcp.oauth.disconnect" ? 30_000
       // Studio: the App Builder model request is bounded at 120s in helmd; discovery and Live reach MCP servers.

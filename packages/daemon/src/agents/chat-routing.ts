@@ -1,4 +1,4 @@
-import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
+import type { AgentRole, Skill, Thread, ThreadMessage } from "@helm/protocol";
 
 /** Prompts that genuinely need deep reasoning: long briefs or architecture / coding / debugging work. */
 const DEEP_PROMPT = /\b(architect\w*|audit|debug\w*|implement\w*|migrat\w*|refactor\w*|investigat\w*|review\w*|design|root cause|code|bug|fix|build|optimi[sz]e)\b/i;
@@ -34,11 +34,16 @@ const TOOL_DISCIPLINE = [
   "If a required integration, permission or repo is missing, state the exact gap briefly instead of looping through workarounds.",
 ].join(" ");
 
-export function chatInstructions(thread: Thread): string {
+/**
+ * Chat rules for a thread. A background handoff worker follows its skill: `skill` is the handoff
+ * skill's row (its body becomes the worker's instructions); without one, a short built-in fallback.
+ */
+export function chatInstructions(thread: Thread, skill?: Pick<Skill, "slug" | "title" | "body">): string {
   const job = thread.handoff;
   const common = "Speak as Helm. Keep internal routing, role, model, effort and cost details out of ordinary replies.";
   if (job) return [common,
     "Complete the supplied brief here. Your answer returns to the originating conversation automatically. Do not forward it yourself or spawn another chat.",
+    skill?.body.trim() ? `## Skill: ${skill.slug}\n${skill.body.trim()}` :
     job.skill === "browser" ? "Handle browser work only. Use browser tools and report observations with sources." :
     job.skill === "builder" ? "Build and verify the requested change. Report the result, checks and limitations." :
     "Work within the brief. State any blockers precisely.",
@@ -48,7 +53,7 @@ export function chatInstructions(thread: Thread): string {
     "For ongoing work, find a matching project with helm_project_list. Reuse it. If a distinct ongoing area needs a project, create one with helm_project_create. Leave one-offs ungrouped.",
     "Use helm_handoff for independent project work, substantial builds and multi-step browser tasks when available. Choose the appropriate skill and reasoning effort. Give only the relevant context. Tell the user briefly what started, then stop. Results return here automatically.",
     "For a quick single-tab read or screenshot, act directly instead of handing off. When you do hand off, do it right away with the tab reference and brief rather than exploring first.",
-    "For a follow-up, consult prior handoff results or use helm_thread_read and helm_thread_send on the original thread. Do not create duplicate work. Keep ordinary questions here.",
+    "For a follow-up, consult prior handoff results here first. helm_thread_read only peeks at a thread's status and latest message; to ask it a question, request a summary or redirect it, use helm_thread_send on the original thread (interrupt: true to cancel and redirect a running turn). To explore an alternative without disturbing a chat, fork it with helm_thread_branch. Do not create duplicate work. Keep ordinary questions here.",
     TOOL_DISCIPLINE,
   ].join("\n");
 }

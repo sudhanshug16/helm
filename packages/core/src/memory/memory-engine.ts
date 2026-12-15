@@ -1,21 +1,14 @@
 import {
   newId,
   type AgentId,
-  type Allowance,
   type BlockId,
-  type BoundaryProposal,
-  type BoundaryProposalStatus,
-  type EventRoutingRule,
   type HelmStreamEvent,
   type MemoryFact,
   type MemoryFactType,
   type MemoryScope,
   type MemorySearchHit,
   type MessageId,
-  type PolicyRule,
   type ProjectId,
-  type ProposalId,
-  type RequesterMatch,
   type WorkingMemoryBlock,
 } from "@helm/protocol";
 import type { HelmDatabase, SqlParam } from "../db/database";
@@ -23,7 +16,7 @@ import type { OpLogEngine } from "../oplog/sync";
 import { sha256Hex } from "../util/canonical";
 import type { Clock } from "../util/clock";
 import { badRequest, conflict, HelmError, notFound } from "../util/errors";
-import { compact, decodeCursor, opt, pageResult, parseJson, placeholders, toJson } from "../util/rows";
+import { compact, opt, parseJson, placeholders, toJson } from "../util/rows";
 import { blobToVector, cosineSimilarity, ftsQuery, tokenize, vectorToBlob, type Embedder } from "./embedder";
 
 /* -------------------------------------------------------------------------- */
@@ -150,52 +143,6 @@ export interface Neighborhood {
   edges: MemoryFact[];
 }
 
-export type ProposalMaterialization =
-  | {
-      kind: "allowance";
-      allowance: {
-        roleId?: AgentId;
-        toolPattern: string;
-        targetPattern?: string;
-        requesterMatch?: RequesterMatch;
-        argConstraints?: Record<string, string | number | boolean>;
-        maxUsesPerDay?: number;
-        expiresAt?: string;
-        note?: string;
-      };
-    }
-  | { kind: "policy_rule"; roleId: AgentId; rule: PolicyRule }
-  | { kind: "routing_rule"; rule: Omit<EventRoutingRule, "id"> }
-  | {
-      kind: "fact";
-      fact: { entity: string; predicate: string; object: string; factType?: MemoryFactType; scopeRoleId?: AgentId };
-    };
-
-export interface CreateProposalInput {
-  title: string;
-  rationale?: string;
-  proposedRule: string;
-  evidenceMessageIds?: MessageId[];
-  proposedBy?: string;
-  /** Structured effect applied automatically on approval. Without it, approval records a `rule` fact. */
-  materialize?: ProposalMaterialization;
-}
-
-export interface ResolveProposalResult {
-  proposal: BoundaryProposal;
-  materialized?: { kind: ProposalMaterialization["kind"]; entityId: string };
-}
-
-/** Effects the memory engine cannot perform itself; wired up by `HelmCore`. */
-export interface ProposalHooks {
-  createAllowance(
-    spec: Extract<ProposalMaterialization, { kind: "allowance" }>["allowance"],
-    grantedBy: string,
-  ): Allowance;
-  addPolicyRule(roleId: AgentId, rule: PolicyRule): void;
-  upsertRoutingRule(rule: Omit<EventRoutingRule, "id">): { id: string };
-}
-
 export interface ReadOnlyQueryResult {
   columns: string[];
   rows: Record<string, unknown>[];
@@ -254,21 +201,6 @@ interface BlockRow {
   version: number;
   updated_by: string;
   updated_at: string;
-}
-
-interface ProposalRow {
-  id: string;
-  title: string;
-  rationale: string;
-  proposed_rule: string;
-  evidence_json: string;
-  status: string;
-  materialize_json: string | null;
-  materialized_entity_id: string | null;
-  proposed_by: string;
-  created_at: string;
-  resolved_at: string | null;
-  resolved_by: string | null;
 }
 
 /** Lowercased query words (2+ chars) used to locate a snippet. */
@@ -333,18 +265,6 @@ const blockFromRow = (r: BlockRow): WorkingMemoryBlock => ({
   updatedAt: r.updated_at,
 });
 
-const proposalFromRow = (r: ProposalRow): BoundaryProposal =>
-  compact({
-    id: r.id as ProposalId,
-    title: r.title,
-    rationale: r.rationale,
-    proposedRule: r.proposed_rule,
-    evidenceMessageIds: parseJson<MessageId[]>(r.evidence_json, []),
-    status: r.status as BoundaryProposalStatus,
-    createdAt: r.created_at,
-    resolvedAt: opt(r.resolved_at),
-  });
-
 /* -------------------------------------------------------------------------- */
 /* Read-only SQL guard                                                        */
 /* -------------------------------------------------------------------------- */
@@ -369,7 +289,13 @@ export const READ_ONLY_SQL_ALLOWLIST: ReadonlySet<string> = new Set([
   "memory_facts",
   "memory_facts_fts",
   "working_memory_blocks",
-  "boundary_proposals",
+  "matters",
+  "matters_fts",
+  "matter_events",
+  "matter_events_fts",
+  "matter_event_links",
+  "matter_associations",
+  "matter_links",
   "projects",
   "v_projects",
   "event_inbox",
@@ -418,10 +344,10 @@ const DAY_MS = 86_400_000;
 type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` | "allowance.changed" }>;
 
 export class MemoryEngine {
-  private hooks?: ProposalHooks;
   private readonly weights: { fts: number; vector: number; recency: number };
   private readonly halfLifeDays: number;
   private readonly minVectorSim: number;
+  private rev = 0;
 
   constructor(
     private readonly db: HelmDatabase,
@@ -436,9 +362,19 @@ export class MemoryEngine {
     this.minVectorSim = opts.minVectorSimilarity ?? 0.12;
   }
 
-  /** Called by HelmCore to let approved proposals create allowances / rules. */
-  setProposalHooks(hooks: ProposalHooks): void {
-    this.hooks = hooks;
+  /**
+   * Monotonic in-process revision of agent-visible memory: bumped whenever an
+   * episode, fact or working block changes here (or arrives from a mesh peer).
+   * Harness sessions compare it with the revision they last saw to decide when
+   * to re-send the volatile (memory) part of the system prompt.
+   */
+  get memoryRev(): number {
+    return this.rev;
+  }
+
+  /** Mark memory as changed (local writes call this; HelmCore calls it for replicated memory rows). */
+  bumpMemoryRev(): number {
+    return ++this.rev;
   }
 
   private now(): string {
@@ -472,6 +408,7 @@ export class MemoryEngine {
       occurred_at: input.occurredAt ?? now,
       created_at: now,
     });
+    this.bumpMemoryRev();
     return this.getEpisode(id) as MemoryEpisode;
   }
 
@@ -699,6 +636,7 @@ export class MemoryEngine {
           provenance_json: toJson(prov),
           confidence: nextConfidence,
         });
+        this.bumpMemoryRev();
       }
       return { fact: this.getFact(current.id) as MemoryFact, created: false };
     }
@@ -727,6 +665,7 @@ export class MemoryEngine {
       this.oplog.commit("memory_facts", current.id, "patch", { valid_until: validUntil, superseded_by: id });
       superseded = this.getFact(current.id);
     }
+    this.bumpMemoryRev();
     return compact({ fact: this.getFact(id) as MemoryFact, superseded, created: true });
   }
 
@@ -736,6 +675,7 @@ export class MemoryEngine {
     if (!f) throw notFound("fact", id);
     const until = at ?? this.now();
     this.oplog.commit("memory_facts", id, "patch", { valid_until: until < f.validFrom ? f.validFrom : until });
+    this.bumpMemoryRev();
     return this.getFact(id) as MemoryFact;
   }
 
@@ -894,6 +834,7 @@ export class MemoryEngine {
       });
       return { block: this.getWorkingBlock(id) as WorkingMemoryBlock, created: true };
     });
+    if (created) this.bumpMemoryRev();
     if (created) this.emit?.({ type: "memory.block.updated", block });
     return block;
   }
@@ -993,6 +934,7 @@ export class MemoryEngine {
       });
       return { block: this.getWorkingBlock(input.id) as WorkingMemoryBlock };
     });
+    this.bumpMemoryRev();
     this.emit?.({ type: "memory.block.updated", block: result.block });
     return result;
   }
@@ -1014,134 +956,6 @@ export class MemoryEngine {
       throw badRequest(`query failed: ${(e as Error).message}`);
     } finally {
       this.db.exec("PRAGMA query_only = OFF");
-    }
-  }
-
-  /* ======================================================================== */
-  /* Boundary proposals                                                       */
-  /* ======================================================================== */
-
-  createBoundaryProposal(input: CreateProposalInput): BoundaryProposal {
-    if (!input.title.trim() || !input.proposedRule.trim()) throw badRequest("title and proposedRule are required");
-    const id = newId("proposal");
-    this.oplog.commit("boundary_proposals", id, "upsert", {
-      id,
-      title: input.title.trim(),
-      rationale: input.rationale ?? "",
-      proposed_rule: input.proposedRule,
-      evidence_json: toJson(input.evidenceMessageIds ?? []),
-      status: "pending",
-      materialize_json: input.materialize ? toJson(input.materialize) : null,
-      materialized_entity_id: null,
-      proposed_by: input.proposedBy ?? "",
-      created_at: this.now(),
-      resolved_at: null,
-      resolved_by: null,
-    });
-    const proposal = this.getBoundaryProposal(id) as BoundaryProposal;
-    this.emit?.({ type: "memory.proposal.created", proposal });
-    return proposal;
-  }
-
-  getBoundaryProposal(id: string): BoundaryProposal | undefined {
-    const r = this.db.get<ProposalRow>("SELECT * FROM boundary_proposals WHERE id = ?", id);
-    return r ? proposalFromRow(r) : undefined;
-  }
-
-  listBoundaryProposals(q: { status?: BoundaryProposalStatus; limit?: number; cursor?: string } = {}): {
-    items: BoundaryProposal[];
-    nextCursor?: string;
-  } {
-    const limit = q.limit ?? 50;
-    const offset = decodeCursor(q.cursor);
-    const rows = q.status
-      ? this.db.all<ProposalRow>(
-          "SELECT * FROM boundary_proposals WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-          q.status,
-          limit + 1,
-          offset,
-        )
-      : this.db.all<ProposalRow>(
-          "SELECT * FROM boundary_proposals ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-          limit + 1,
-          offset,
-        );
-    return pageResult(rows.map(proposalFromRow), limit, offset);
-  }
-
-  /** Approve (materializing its effect atomically) or reject a pending proposal. */
-  resolveBoundaryProposal(input: { id: string; approve: boolean; resolvedBy?: string }): ResolveProposalResult {
-    let addedFact: MemoryFact | undefined;
-    let addedAllowance: Allowance | undefined;
-    const result = this.db.tx(() => {
-      const row = this.db.get<ProposalRow>("SELECT * FROM boundary_proposals WHERE id = ?", input.id);
-      if (!row) throw notFound("proposal", input.id);
-      if (row.status !== "pending") throw conflict(`proposal already ${row.status}`);
-      const resolvedBy = input.resolvedBy ?? "owner";
-      let materialized: ResolveProposalResult["materialized"];
-
-      if (input.approve) {
-        const spec = parseJson<ProposalMaterialization | null>(row.materialize_json, null);
-        const effect = this.materialize(spec, row, resolvedBy);
-        materialized = effect.materialized;
-        addedFact = effect.addedFact;
-        addedAllowance = effect.addedAllowance;
-      }
-      this.oplog.commit("boundary_proposals", row.id, "patch", {
-        status: input.approve ? "approved" : "rejected",
-        resolved_at: this.now(),
-        resolved_by: resolvedBy,
-        materialized_entity_id: materialized?.entityId ?? null,
-      });
-      return compact({ proposal: this.getBoundaryProposal(row.id) as BoundaryProposal, materialized });
-    });
-    if (addedFact) this.emit?.({ type: "memory.fact.added", fact: addedFact });
-    if (addedAllowance) this.emit?.({ type: "allowance.changed", allowance: addedAllowance });
-    return result;
-  }
-
-  private materialize(
-    spec: ProposalMaterialization | null,
-    row: ProposalRow,
-    resolvedBy: string,
-  ): { materialized: NonNullable<ResolveProposalResult["materialized"]>; addedFact?: MemoryFact; addedAllowance?: Allowance } {
-    const needHooks = (): ProposalHooks => {
-      if (!this.hooks) throw new HelmError("internal", "proposal hooks not configured");
-      return this.hooks;
-    };
-    if (!spec) {
-      const { fact, created } = this.writeFact({
-        entity: "boundary",
-        predicate: row.title,
-        object: row.proposed_rule,
-        factType: "rule",
-        provenanceMessageIds: parseJson<MessageId[]>(row.evidence_json, []),
-      });
-      return { materialized: { kind: "fact", entityId: fact.id }, addedFact: created ? fact : undefined };
-    }
-    switch (spec.kind) {
-      case "allowance": {
-        const a = needHooks().createAllowance(
-          { ...spec.allowance, note: spec.allowance.note ?? `boundary proposal ${row.id}: ${row.title}` },
-          resolvedBy,
-        );
-        return { materialized: { kind: "allowance", entityId: a.id }, addedAllowance: a };
-      }
-      case "policy_rule":
-        needHooks().addPolicyRule(spec.roleId, spec.rule);
-        return { materialized: { kind: "policy_rule", entityId: spec.roleId } };
-      case "routing_rule": {
-        const r = needHooks().upsertRoutingRule(spec.rule);
-        return { materialized: { kind: "routing_rule", entityId: r.id } };
-      }
-      case "fact": {
-        const { fact, created } = this.writeFact({
-          ...spec.fact,
-          factType: spec.fact.factType ?? "rule",
-          provenanceMessageIds: parseJson<MessageId[]>(row.evidence_json, []),
-        });
-        return { materialized: { kind: "fact", entityId: fact.id }, addedFact: created ? fact : undefined };
-      }
     }
   }
 

@@ -1,9 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import {
-  BUILDER_ROLE, DaemonSystemMethods, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID,
-  DEFAULT_MAIN_AGENT_ID, ORCHESTRATOR_ROLE,
-} from "@helm/protocol";
+import { DaemonSystemMethods, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { AutoCorrector } from "../events/auto-correct";
 import { EventBus } from "../events/bus";
 import { SecretStore } from "../secrets";
@@ -154,7 +152,6 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
     await tool(t, "mcp_server_upsert", {
       id: "billing", transport: "http", url: "https://billing.example/mcp", headers: { Authorization: "secret:missing-mcp" },
     });
-    t.daemon.decisionGate.setConfig({ apiKeyEnvOrRef: "env:MISSING_DECISION" });
     const { event } = bus.ingest({ source: "slack", connectorId: slack.id, dedupeKey: "pending", channelOrRepo: "C123", summary: "Check billing" });
     const thread = core.ensureRoleMainThread(role.id);
     const run = core.startRun({ agentId: role.id, threadId: thread.id });
@@ -167,7 +164,6 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
       expect.objectContaining({ kind: "missing_secret", target: "Connector Slack", message: expect.stringContaining("secret:missing-slack") }),
       expect.objectContaining({ kind: "missing_secret", target: `Agent ${role.name}` }),
       expect.objectContaining({ kind: "missing_secret", target: "MCP server billing" }),
-      expect.objectContaining({ kind: "missing_secret", target: "Decision Model" }),
       expect.objectContaining({ kind: "connector_unavailable", target: "Connector Slack", cause: expect.stringContaining("secret:missing-slack") }),
       expect.objectContaining({ kind: "pending_event", target: event.id, cause: expect.stringContaining("No enabled rule") }),
       expect.objectContaining({ kind: "failed_run", target: run.id, message: "Unknown model ID", cause: expect.stringContaining("invalid") }),
@@ -277,7 +273,7 @@ test("a live agent configures Slack and routes a channel using only references f
       } }] },
       { text: "Slack setup saved." },
     ]);
-    const { runId } = await t.rpc("run.dispatch", { agent: "main", content: "Hook up Slack #ops" });
+    const { runId } = await t.rpc("run.dispatch", { agent: "helm", content: "Hook up Slack #ops" });
     const { request } = await stream.waitEvent("secret_request.created");
     await t.rpc("secrets.requests.submit", { id: request.id, values: { app: raw } });
     await stream.waitEvent("run.finished", (event) => event.run.id === runId && event.run.status === "completed");

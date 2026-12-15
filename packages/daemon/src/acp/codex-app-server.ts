@@ -5,7 +5,8 @@
  *
  * Wire protocol verified against `codex app-server generate-ts` (codex-cli 0.176.0):
  * - client → server requests: `initialize`, `model/list`, `thread/start`, `thread/resume`,
- *   `thread/unsubscribe`, `turn/start`, `turn/interrupt`
+ *   `thread/unsubscribe`, `turn/start`, `turn/interrupt`, `config/read` (internal completions;
+ *   re-checked live against codex-cli 0.177.4)
  * - client → server notification: `initialized`
  * - server → client notifications: `item/agentMessage/delta`, `item/started`, `item/completed`,
  *   `turn/started`, `turn/completed`, `turn/plan/updated`, `thread/tokenUsage/updated`, `error`
@@ -26,8 +27,6 @@ import {
   type AcpModelOption,
   type AgentRole,
   type AgentRun,
-  type ApprovalMode,
-  type DecisionRequest,
   type MessageId,
   type ReasoningEffort,
   type RiskClass,
@@ -36,16 +35,19 @@ import {
   type ToolCallStatus,
 } from "@helm/protocol";
 import type { Subprocess } from "bun";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
+import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptLines } from "./prompt";
+import { nextCursor, promptKey, promptLines, volatileBlock, type VolatileCursor } from "./prompt";
+import { gateHarnessAction } from "../policy/authz-judge";
+import { harnessImpact } from "../policy/impact";
 import { riskFor, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
@@ -506,18 +508,25 @@ export interface CodexGateRequest {
   what: string;
   /** True once the Helm run was cancelled (stop waiting). */
   cancelled: () => boolean;
-  /** Called when the gate parks the call on an owner decision (the live tool call shows as blocked). */
-  onDecision?: (decisionId: string) => void;
+  /** Harness tool kind (`execute`, `edit`, `delete`) and its raw input, for impact classification. */
+  kind?: string;
+  rawInput?: unknown;
 }
 
-export type CodexGateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string; decisionId?: string };
+export type CodexGateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string };
+
+/**
+ * Codex permission mode. Codex runs with full access so ordinary work never prompts; any approval it
+ * still raises goes through Helm's impact-tier authorization gate.
+ */
+export type ApprovalMode = "open";
 
 export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
   /** `codex` binary; resolved via PATH + known locations when omitted. */
   command?: string;
   /** Launch args; default `["app-server", "--stdio"]`. */
   args?: string[];
-  /** Replace the built-in policy / approval-mode / Decision Inbox gate (e.g. share `AcpRunner`'s). */
+  /** Replace the built-in impact-tier authorization gate (tests). */
   gatePermission?: (req: CodexGateRequest) => Promise<CodexGateOutcome>;
   /** Timeout for control requests (`thread/start`, `turn/start`, …). Default 120s. */
   requestTimeoutMs?: number;
@@ -531,7 +540,7 @@ interface Conn {
   lastUsed: number;
 }
 
-interface Session {
+interface Session extends VolatileCursor {
   threadId: string;
   key: string;
   conn: Conn;
@@ -584,20 +593,59 @@ interface Turn {
 
 const MAX_PREVIEW = 4000;
 
+/** An in-flight `completeInternal` turn on its own ephemeral Codex thread. */
+interface InternalTurn {
+  codexThreadId: string;
+  turnId?: string;
+  messages: Map<string, string>;
+  usage?: CodexTokenUsageBreakdown;
+  lastError?: string;
+  done: (t: CodexTurn) => void;
+  fail: (e: Error) => void;
+}
+
+/** Codex model / effort / tier for an internal one-shot completion. */
+export interface CodexInternalRequest extends InternalCompletionRequest {
+  model?: string;
+  effort?: ReasoningEffort;
+  fast?: boolean;
+}
+
 const HELM_TOOLS_NOTE = [
   "## Helm tools",
   "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this thread. Use them for anything that touches the owner's workspace.",
-  "Every permission you request is checked by the owner's Helm policy; denied actions must not be retried or routed around.",
+  "High-impact actions (external sends, force-pushes, deletes outside the workspace) need the owner's go-ahead in chat; a rejected action must not be retried or routed around until they say yes.",
 ].join("\n");
 
-/** Codex approval policy + sandbox for Helm's pod approval mode. */
-export function codexApprovalFor(mode: ApprovalMode): { approvalPolicy: CodexAskForApproval; sandbox: CodexSandboxMode; sandboxPolicy: CodexSandboxPolicy } {
-  if (mode === "open") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
-  const workspaceWrite: CodexSandboxPolicy = { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
-  // Manual: route every untrusted command through Helm's policy + Decision Inbox. Decision model: Codex escalates on request.
-  return mode === "manual"
-    ? { approvalPolicy: "untrusted", sandbox: "workspace-write", sandboxPolicy: workspaceWrite }
-    : { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: workspaceWrite };
+/**
+ * Codex features that put tools in front of the model or load extra context. Turned off for internal
+ * completions (verified against codex-cli 0.177.4; unknown keys are ignored by older/newer CLIs).
+ */
+const INTERNAL_DISABLED_FEATURES = [
+  "shell_tool", "unified_exec", "multi_agent", "apps", "plugins", "remote_plugin", "memories", "goals", "hooks",
+  "image_generation", "view_image", "sleep_tool", "browser_use", "computer_use", "in_app_browser", "tool_suggest",
+  "code_mode_host", "collaboration_modes",
+] as const;
+
+/**
+ * `thread/start.config` for an internal completion. The overlay is deep-merged onto the user's
+ * `~/.codex/config.toml`, so `mcp_servers: {}` does NOT remove their MCP servers: each one has to be
+ * disabled by name (`mcp_servers.<name>.enabled = false`). Plugin-provided MCP servers go away with
+ * `features.plugins = false`.
+ */
+export function codexInternalConfig(userMcpServers: readonly string[]): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    web_search: "disabled",
+    agents: { enabled: false },
+    features: Object.fromEntries(INTERNAL_DISABLED_FEATURES.map((f) => [f, false])),
+  };
+  for (const name of userMcpServers) config[`mcp_servers.${name}.enabled`] = false;
+  return config;
+}
+
+/** Codex approval policy + sandbox: full access (Helm's authorization gate judges high-impact approvals). */
+export function codexApprovalFor(_mode: ApprovalMode = "open"): { approvalPolicy: CodexAskForApproval; sandbox: CodexSandboxMode; sandboxPolicy: CodexSandboxPolicy } {
+  return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
 }
 
 /**
@@ -605,8 +653,8 @@ export function codexApprovalFor(mode: ApprovalMode): { approvalPolicy: CodexAsk
  * process, one Codex thread per Helm thread (reused across turns, resumed
  * after a process restart), Helm's `/mcp` attached per thread, streamed
  * agent-message deltas mirrored as `message.delta`, tool items mirrored as run
- * telemetry + `ToolCall`s, and every approval request routed through the
- * owner's policy engine, approval mode, and Decision Inbox.
+ * telemetry + `ToolCall`s, and every approval request routed through Helm's
+ * impact-tier authorization gate (habits + `authz_judge`).
  *
  * Same contract as `AcpRunner.runTurn`: the returned text is persisted by
  * `AgentRuntime.finish` under `messageId` (this runner never writes messages).
@@ -617,27 +665,20 @@ export class CodexAppServerRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
   private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly decisionWaiters = new Map<string, Set<(d: DecisionRequest) => void>>();
-  private readonly ownedDecisions = new Set<string>();
   private readonly wakeAfter = new Set<string>();
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
   private sweepTimer?: ReturnType<typeof setInterval>;
+  /** Codex thread id → internal one-shot turn (`completeInternal`). */
+  private readonly internal = new Map<string, InternalTurn>();
+  private internalCwd?: string;
 
   constructor(private readonly opts: CodexAppServerRunnerOptions) {}
 
   start(): void {
     if (this.unsubscribe) return;
     this.unsubscribe = this.opts.core.subscribe((e) => {
-      if (e.type === "decision.resolved") {
-        const waiters = this.decisionWaiters.get(e.decision.id);
-        if (waiters) {
-          this.decisionWaiters.delete(e.decision.id);
-          queueMicrotask(() => {
-            for (const w of waiters) w(e.decision);
-          });
-        }
-      } else if (e.type === "thread.updated" && e.thread.status === "archived") {
+      if (e.type === "thread.updated" && e.thread.status === "archived") {
         if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
         else this.dropSession(e.thread.id);
       }
@@ -654,12 +695,161 @@ export class CodexAppServerRunner {
     this.conn?.proc.kill();
     this.conn = undefined;
     this.sessions.clear();
+    for (const t of this.internal.values()) t.fail(new Error("daemon stopping"));
+    this.internal.clear();
+    if (this.internalCwd) rmSync(this.internalCwd, { recursive: true, force: true });
+    this.internalCwd = undefined;
   }
 
-  /** Decisions opened by Codex approval requests (resolved in-band, not by the runtime's resume path). */
-  ownsDecision(id: string): boolean {
-    return this.ownedDecisions.has(id);
+  /** True when the `codex` CLI can be launched on this pod. */
+  available(): boolean {
+    try {
+      return !!(this.opts.command ?? findCodexExecutable(stripHelmSecrets(this.opts.env ?? process.env)));
+    } catch {
+      return false;
+    }
   }
+
+  /**
+   * One tool-less internal completion on the shared app-server: a fresh ephemeral Codex thread per
+   * request (unsubscribed afterwards, no rollout on disk) in an empty temp cwd, read-only sandbox,
+   * `approvalPolicy: "never"`, the user's MCP servers and tool features disabled
+   * (`codexInternalConfig`), and `system` as developer instructions. Any tool item interrupts the turn and fails with
+   * `InternalToolUseError`; approval requests on it are declined.
+   */
+  async completeInternal(req: CodexInternalRequest): Promise<InternalCompletionResult> {
+    if (!this.available()) throw new InternalBackendUnavailableError("Codex: `codex` was not found on PATH");
+    if (req.signal.aborted) throw abortError(req.signal);
+    const conn = await this.connection();
+    if (!this.internalCwd) {
+      this.internalCwd = mkdtempSync(join(tmpdir(), "helm-internal-codex-"));
+    }
+    const model = req.model && req.model !== ACP_DEFAULT_MODEL ? req.model : undefined;
+    const mcpServers = await this.userMcpServerNames(conn, this.internalCwd);
+    const started = await conn.proc.request<CodexThreadStartResponse>("thread/start", {
+      cwd: this.internalCwd,
+      ...(model ? { model } : {}),
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      // In memory only: no rollout under ~/.codex/sessions, nothing to resume or leak into history.
+      ephemeral: true,
+      developerInstructions: `${req.system}\n\nAnswer directly from the request text. Do not run commands, read files, search the web, or call any tool.`,
+      config: codexInternalConfig(mcpServers),
+    }, { timeoutMs: this.timeout() });
+    const codexThreadId = started?.thread?.id;
+    if (!codexThreadId) throw new Error("Codex: thread/start returned no thread id");
+    let done!: (t: CodexTurn) => void;
+    let fail!: (e: Error) => void;
+    const completed = new Promise<CodexTurn>((resolve, reject) => {
+      done = resolve;
+      fail = reject;
+    });
+    completed.catch(() => {});
+    const turn: InternalTurn = { codexThreadId, messages: new Map(), done, fail };
+    this.internal.set(codexThreadId, turn);
+    const onAbort = () => {
+      this.interruptInternal(conn, turn);
+      fail(abortError(req.signal));
+    };
+    req.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const params: Record<string, unknown> = {
+        threadId: codexThreadId,
+        input: [{ type: "text", text: req.user, text_elements: [] }],
+        ...(model ? { model } : {}),
+        ...(req.effort ? { effort: req.effort } : {}),
+        // Explicit either way: omitted inherits the user's `service_tier` from config.toml.
+        serviceTier: req.fast ? "priority" : "default",
+      };
+      const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
+      if (res?.turn?.id && !turn.turnId) turn.turnId = res.turn.id;
+      if (req.signal.aborted) this.interruptInternal(conn, turn);
+      const t = await completed;
+      for (const item of t.items ?? []) {
+        if (item?.type === "agentMessage" && typeof item.text === "string" && item.text && !turn.messages.get(item.id)?.trim()) turn.messages.set(item.id, item.text);
+      }
+      if (t.status === "failed") throw new Error(`Codex: ${t.error?.message || turn.lastError || "turn failed"}`);
+      if (t.status === "interrupted") throw new Error("Codex: turn interrupted");
+      const text = [...turn.messages.values()].map((x) => x.trim()).filter(Boolean).join("\n\n");
+      const u = turn.usage;
+      return {
+        text,
+        harness: "codex-app-server",
+        ...(u
+          ? {
+              usage: {
+                inputTokens: Math.max(0, u.inputTokens - u.cachedInputTokens) + (u.cacheWriteInputTokens ?? 0),
+                outputTokens: u.outputTokens,
+                cachedTokens: u.cachedInputTokens,
+                costUsd: 0,
+              },
+            }
+          : {}),
+      };
+    } finally {
+      req.signal.removeEventListener("abort", onAbort);
+      this.internal.delete(codexThreadId);
+      if (conn.proc.alive) conn.proc.request("thread/unsubscribe", { threadId: codexThreadId }, { timeoutMs: 10_000 }).catch(() => {});
+      conn.lastUsed = Date.now();
+    }
+  }
+
+  /** Names of the MCP servers in the user's Codex config (re-read per call so config edits apply). */
+  private async userMcpServerNames(conn: Conn, cwd: string): Promise<string[]> {
+    try {
+      const res = await conn.proc.request<{ config?: { mcp_servers?: Record<string, unknown> | null } }>("config/read", { cwd }, { timeoutMs: 10_000 });
+      return Object.keys(res?.config?.mcp_servers ?? {});
+    } catch (e) {
+      this.opts.logger.warn("codex config/read failed; internal thread may see user MCP servers", { error: errorMessage(e) });
+      return [];
+    }
+  }
+
+  private interruptInternal(conn: Conn, turn: InternalTurn): void {
+    if (!turn.turnId || !conn.proc.alive) return;
+    conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch(() => {});
+  }
+
+  private onInternalNotification(conn: Conn, turn: InternalTurn, method: string, p: Record<string, any>): void {
+    if (turn.turnId && typeof p.turnId === "string" && p.turnId !== turn.turnId) return;
+    switch (method) {
+      case "turn/started":
+        if (!turn.turnId && p.turn?.id) turn.turnId = String(p.turn.id);
+        return;
+      case "turn/completed":
+        if (p.turn && (!turn.turnId || p.turn.id === turn.turnId)) turn.done(p.turn as CodexTurn);
+        return;
+      case "item/agentMessage/delta": {
+        const id = String(p.itemId ?? "");
+        turn.messages.set(id, (turn.messages.get(id) ?? "") + String(p.delta ?? ""));
+        return;
+      }
+      case "item/started":
+      case "item/completed": {
+        const item = p.item as CodexThreadItem | undefined;
+        if (!item?.id) return;
+        if (item.type === "agentMessage") {
+          if (method === "item/completed" && typeof item.text === "string" && item.text) turn.messages.set(item.id, item.text);
+          return;
+        }
+        const d = describeItem(item);
+        if (d) {
+          this.interruptInternal(conn, turn);
+          turn.fail(new InternalToolUseError(d.title));
+        }
+        return;
+      }
+      case "thread/tokenUsage/updated":
+        if (p.tokenUsage?.total) turn.usage = p.tokenUsage.total as CodexTokenUsageBreakdown;
+        return;
+      case "error":
+        if (p.error?.message) turn.lastError = String(p.error.message);
+        return;
+      default:
+        return;
+    }
+  }
+
 
   busy(threadId: string): boolean {
     return this.threadLocks.has(threadId);
@@ -868,7 +1058,10 @@ export class CodexAppServerRunner {
   private buildPrompt(session: Session, input: AcpTurnInput): string {
     const fresh = !session.lastMessageId;
     const lines = promptLines(input, { fresh, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core);
-    return fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
+    // The stable prompt is the thread's developer instructions; memory / context ride on the turn when they change.
+    const memory = volatileBlock(input, session, session.lastMemoryRev === undefined && !session.lastVolatileHash);
+    const body = fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
+    return memory ? `${memory}\n\n${body}` : body;
   }
 
   private turnText(turn: Turn): string {
@@ -915,7 +1108,7 @@ export class CodexAppServerRunner {
   }
 
   private approvalMode(): ApprovalMode {
-    return this.opts.decisionGate?.getConfig().mode ?? "open";
+    return "open";
   }
 
   private env(): Env {
@@ -937,7 +1130,7 @@ export class CodexAppServerRunner {
 
   private async ensureSession(input: AcpTurnInput): Promise<Session> {
     const cwd = this.cwdFor(input.role);
-    const key = JSON.stringify([cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers]);
+    const key = JSON.stringify([cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
     if (existing && existing.key === key && existing.conn.proc.alive && existing.conn === this.conn) return existing;
     const conn = await this.connection();
@@ -992,6 +1185,8 @@ export class CodexAppServerRunner {
       approvalMode: mode,
       ...(resume?.lastMessageId ? { lastMessageId: resume.lastMessageId } : {}),
       ...(resume?.usageTotal ? { usageTotal: resume.usageTotal } : {}),
+      ...(resume?.lastMemoryRev !== undefined ? { lastMemoryRev: resume.lastMemoryRev } : {}),
+      ...(resume?.lastVolatileHash ? { lastVolatileHash: resume.lastVolatileHash } : {}),
       lastUsed: Date.now(),
     };
     this.sessions.set(input.thread.id, session);
@@ -1046,6 +1241,7 @@ export class CodexAppServerRunner {
     const err = new Error(`codex app-server exited${conn.proc.stderrSummary()}`);
     for (const turn of conn.turns.values()) turn.fail(err);
     conn.turns.clear();
+    for (const t of this.internal.values()) t.fail(err);
   }
 
   private sweep(): void {
@@ -1053,7 +1249,7 @@ export class CodexAppServerRunner {
     const now = Date.now();
     for (const [threadId, s] of this.sessions) if (!this.busy(threadId) && now - s.lastUsed > idleMs) this.dropSession(threadId);
     const c = this.conn;
-    if (c && !this.sessions.size && !c.turns.size && now - c.lastUsed > idleMs) {
+    if (c && !this.sessions.size && !c.turns.size && !this.internal.size && now - c.lastUsed > idleMs) {
       this.conn = undefined;
       c.proc.kill();
     }
@@ -1070,6 +1266,8 @@ export class CodexAppServerRunner {
 
   private onNotification(conn: Conn, method: string, params: unknown): void {
     const p = (params ?? {}) as Record<string, any>;
+    const internal = typeof p.threadId === "string" ? this.internal.get(p.threadId) : undefined;
+    if (internal) return this.onInternalNotification(conn, internal, method, p);
     const turn = typeof p.threadId === "string" ? conn.turns.get(p.threadId) : undefined;
     if (!turn) return;
     if (turn.turnId && typeof p.turnId === "string" && p.turnId !== turn.turnId) return;
@@ -1212,6 +1410,12 @@ export class CodexAppServerRunner {
     const p = (params ?? {}) as Record<string, any>;
     const threadId = typeof p.threadId === "string" ? p.threadId : typeof p.conversationId === "string" ? p.conversationId : undefined;
     const turn = threadId ? conn.turns.get(threadId) : undefined;
+    const internal = threadId ? this.internal.get(threadId) : undefined;
+    if (internal) {
+      // Internal completions are tool-less: decline everything and fail the request.
+      this.interruptInternal(conn, internal);
+      internal.fail(new InternalToolUseError(method));
+    }
     switch (method) {
       case "item/commandExecution/requestApproval": {
         const decision = await this.approveCommand(turn, p.itemId, p.command, p.cwd, p.reason, p);
@@ -1313,6 +1517,8 @@ export class CodexAppServerRunner {
       riskClass: riskFor(a.kind, a.target, a.rawInput),
       what: a.what,
       cancelled: () => turn.cancelled,
+      kind: a.kind,
+      ...(a.rawInput !== undefined ? { rawInput: a.rawInput } : {}),
     };
     const id = typeof itemId === "string" && itemId ? itemId : undefined;
     const before = id ? turn.toolCalls.get(id)?.status : undefined;
@@ -1331,14 +1537,11 @@ export class CodexAppServerRunner {
       });
       if (!turn.cancelled) this.publishToolCall(turn, id);
     };
-    // Parked on the owner: show the call as blocked live while the decision is open.
-    req.onDecision = (decisionId) => record("blocked", { decisionId });
     const gate = this.opts.gatePermission ? await this.opts.gatePermission(req) : await this.gate(turn, req);
     if (id) {
       const prev = turn.toolCalls.get(id)?.status;
       const resumed: ToolCallStatus = before && before !== "blocked" ? before : "pending";
       record(gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : prev === "blocked" ? resumed : (prev ?? "pending"), {
-        ...(gate.decisionId ? { decisionId: gate.decisionId } : {}),
         ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
       });
     }
@@ -1346,97 +1549,24 @@ export class CodexAppServerRunner {
   }
 
   /**
-   * Policy gate (same semantics as `AcpRunner`): `core.evaluateToolCall`, the
-   * pod approval mode, and on `ask_owner` a typed decision in the Decision
-   * Inbox with the run parked in `waiting_decision` until the owner resolves it.
+   * Authorization gate (same semantics as `AcpRunner`): `normal` actions run at once; high-impact ones
+   * go through habits and the judge and are rejected with an ask-in-chat instruction until the user
+   * greenlights them. Never parks the run.
    */
   private async gate(turn: Turn, a: CodexGateRequest): Promise<CodexGateOutcome> {
-    const { core } = this.opts;
-    const input = {
+    const g = await gateHarnessAction(this.opts.authz, {
+      tool: a.tool,
+      kind: a.kind ?? a.tool.replace(/^acp\./, ""),
+      target: a.target,
+      rawInput: a.rawInput ?? a.args,
+      what: a.what,
+      cwd: this.cwdFor(turn.role),
       roleId: turn.role.id,
       runId: turn.runId,
-      requesterType: turn.requester.type,
-      requesterId: turn.requester.id,
-      tool: a.tool,
-      target: a.target,
-      args: a.args,
-      riskClass: a.riskClass,
-    };
-    const ev = core.evaluateToolCall(input);
-    if (ev.verdict === "deny") return { verdict: "deny", reason: ev.reason };
-    let reason = ev.reason;
-    if (this.opts.decisionGate) {
-      const g = await this.opts.decisionGate.evaluate({
-        roleName: turn.role.name,
-        tool: a.tool,
-        target: a.target,
-        args: a.args,
-        riskClass: ev.riskClass,
-        baseVerdict: ev.verdict,
-        reason: ev.reason,
-        granted: !!(ev.allowanceId || ev.decisionId),
-        requesterType: turn.requester.type,
-        requesterName: turn.requester.name || turn.requester.id,
-        threadId: turn.thread.id,
-        ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
-      });
-      if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
-      if (g.action === "deny") return { verdict: "deny", reason: g.reason };
-      if (g.action === "allow") return { verdict: g.mode === "open" && !g.judged ? "allow_always" : "allow", reason: g.reason };
-      reason = g.reason;
-    } else if (ev.verdict === "allow") {
-      return { verdict: "allow", reason: ev.reason };
-    }
-    const { decision } = core.requestDecision({
-      roleId: turn.role.id,
-      requesterType: turn.requester.type,
-      requesterName: turn.requester.name || turn.requester.id,
-      actionTool: a.tool,
-      actionTarget: a.target,
-      args: a.args,
-      riskClass: ev.riskClass,
-      summary: `${turn.role.name} wants to ${a.what}${a.target && !a.what.includes(a.target) ? ` (${a.target})` : ""} for ${turn.requester.name || turn.requester.id}`.slice(0, 300),
-      previewPayload: { tool: a.tool, harness: "codex-app-server", reason },
       threadId: turn.thread.id,
-      runId: turn.runId as AgentRun["id"],
-      ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
-    });
-    this.ownedDecisions.add(decision.id);
-    if (decision.status === "pending") a.onDecision?.(decision.id);
-    const run = core.runs.get(turn.runId);
-    if (run?.status === "running") {
-      core.updateRunStatus(turn.runId, "waiting_decision", { summary: `Waiting for decision ${decision.id}: ${decision.summary}`.slice(0, 300) });
-    }
-    const resolved = decision.status === "pending" ? await this.waitDecision(decision.id, turn) : decision;
-    const after = core.runs.get(turn.runId);
-    if (!resolved || turn.cancelled || !after || isTerminalRunStatus(after.status)) return { verdict: "cancelled", reason: "run cancelled", decisionId: decision.id };
-    if (after.status === "waiting_decision") core.updateRunStatus(turn.runId, "running", { summary: `Decision ${decision.id} ${resolved.status}` });
-    if (resolved.status === "approved_once" || resolved.status === "approved_allowance") {
-      try {
-        core.evaluateToolCall(input);
-      } catch {
-        // bookkeeping only
-      }
-      return { verdict: resolved.status === "approved_allowance" ? "allow_always" : "allow", reason: `owner ${resolved.status}`, decisionId: decision.id };
-    }
-    return { verdict: "deny", reason: `owner ${resolved.status} decision ${decision.id}`, decisionId: decision.id };
-  }
-
-  private waitDecision(decisionId: string, turn: Turn): Promise<DecisionRequest | undefined> {
-    return new Promise((resolve) => {
-      const onCancel = () => {
-        this.decisionWaiters.get(decisionId)?.delete(onResolved);
-        resolve(undefined);
-      };
-      const onResolved = (d: DecisionRequest) => {
-        turn.waiters.delete(onCancel);
-        resolve(d);
-      };
-      const set = this.decisionWaiters.get(decisionId) ?? new Set();
-      set.add(onResolved);
-      this.decisionWaiters.set(decisionId, set);
-      turn.waiters.add(onCancel);
-    });
+    }, harnessImpact);
+    if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
+    return g;
   }
 }
 

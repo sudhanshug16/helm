@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { importHelmV1FromJson } from "../importer/helm-v1-importer";
 import { importMuseBundle, importMuseBundleFromDir, isSecretFileName, parseMarkdown } from "../importer/muse-importer";
 import { makeCore, replicatedSnapshot, syncPair } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -141,15 +142,15 @@ describe("markdown parsing", () => {
 
 describe("Muse bundle import", () => {
   test("imports tasks, breadcrumbs, core docs, skills and memory notes into all tiers — idempotently", () => {
-    const core = makeCore({ seedDefaults: true });
+    const core = makeCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const root = exportDir();
     const first = importMuseBundleFromDir(core, root);
 
-    expect(first).toMatchObject({ tasksImported: 2, tasksSkipped: 0, messagesImported: 3, breadcrumbsImported: 3, workingBlocksUpdated: 5, documentsUnchanged: 0 });
+    expect(first).toMatchObject({ tasksImported: 2, tasksSkipped: 0, messagesImported: 3, breadcrumbsImported: 3, workingBlocksUpdated: 4, skillsUpserted: 1, documentsUnchanged: 0 });
     expect(first.warnings).toEqual([]);
     expect(first.skippedSecretFiles.sort()).toEqual([".env", "certs/server.pem", "config/api_key.txt", "credentials.json", "memory/people/secret-santa.md", "slack-token.txt"]);
-    // 7 markdown documents → 7 lossless episodes.
-    expect(first.episodesImported).toBe(7);
+    // 7 markdown documents → 6 lossless episodes (the SKILL.md becomes a skill, not memory).
+    expect(first.episodesImported).toBe(6);
     expect(first.factsImported).toBeGreaterThan(15);
 
     // Tasks + messages + breadcrumbs (v1 events) with labels, PR and attachments.
@@ -173,9 +174,12 @@ describe("Muse bundle import", () => {
     expect(global.find((b) => b.label === "operating-rules")?.content).toContain("Never push to main");
     expect(global.find((b) => b.label === "long-term-memory")?.content).toContain("Linear is the source of record");
     expect(global.map((b) => b.label)).toEqual(expect.arrayContaining(["user-profile", "owner-queue"]));
-    const builder = core.roles.getBySlug("builder")!;
-    const guide = core.memory.getWorkingBlock({ scope: "role", scopeId: builder.id, label: "guide:release-notes" });
-    expect(guide?.content).toContain("Group by product area");
+    // SKILL.md → a first-class skill (no guide:* block, no guide facts).
+    const skill = core.skills.getBySlug("release-notes")!;
+    expect(skill).toMatchObject({ slug: "release-notes", builtin: false });
+    expect(skill.body).toContain("Group by product area");
+    expect(skill.body).toContain("Never mention unreleased features");
+    expect(core.db.get("SELECT 1 AS x FROM working_memory_blocks WHERE label LIKE 'guide:%'")).toBeUndefined();
 
     // Tier 2: rules, source_of_record declarations, entity facts with section provenance.
     expect(core.memory.getSourceOfRecord("engineering tasks")?.object).toBe("Linear");
@@ -184,8 +188,7 @@ describe("Muse bundle import", () => {
     expect(rules.map((f) => f.object).sort()).toEqual(["Always ask the owner before sending money", "Never push to main without a green CI run"]);
     expect(rules.every((f) => f.factType === "rule")).toBe(true);
     expect(core.memory.getCurrentFacts({ entity: "long-term-memory", predicate: "systems.deploy-target" })[0]?.object).toBe("Fly.io");
-    const skillRules = core.memory.getCurrentFacts({ entity: "guide:release-notes", scopeRoleId: builder.id });
-    expect(skillRules.some((f) => f.object === "Never mention unreleased features" && f.scopeRoleId === builder.id)).toBe(true);
+    expect(core.db.get("SELECT 1 AS x FROM memory_facts WHERE entity LIKE 'guide:%'")).toBeUndefined();
     expect(core.memory.getCurrentFacts({ entity: "Priya Shah", predicate: "role" })[0]?.object).toBe("Head of Support");
     expect(core.memory.getCurrentFacts({ entity: "Priya Shah", predicate: "is_a" })[0]?.object).toBe("person");
     expect(core.memory.getCurrentFacts({ entity: "Priya Shah", predicate: "mentions" })[0]?.object).toBe("Marco");
@@ -200,9 +203,15 @@ describe("Muse bundle import", () => {
     const ops = core.oplog.count();
     const second = importMuseBundleFromDir(core, root);
     expect(second).toMatchObject({ tasksImported: 0, tasksSkipped: 2, messagesImported: 0, breadcrumbsImported: 0, episodesImported: 0,
-      factsImported: 0, workingBlocksUpdated: 0, documentsUnchanged: 7, factsRetracted: 0 });
+      factsImported: 0, workingBlocksUpdated: 0, skillsUpserted: 0, documentsUnchanged: 7, factsRetracted: 0 });
     expect(core.oplog.count()).toBe(ops);
-    expect(countRows(core, "SELECT COUNT(*) AS n FROM memory_episodes WHERE json_extract(metadata_json, '$.source') = 'muse'")).toBe(7);
+    expect(countRows(core, "SELECT COUNT(*) AS n FROM memory_episodes WHERE json_extract(metadata_json, '$.source') = 'muse'")).toBe(6);
+
+    // A changed SKILL.md updates the skill in place.
+    writeFileSync(join(root, "custom-skills/release-notes/SKILL.md"), SKILL_MD.replace("Group by product area", "Group by customer impact"));
+    expect(importMuseBundleFromDir(core, root)).toMatchObject({ skillsUpserted: 1, episodesImported: 0 });
+    expect(core.skills.getBySlug("release-notes")?.body).toContain("Group by customer impact");
+    expect(core.skills.list().filter((sk) => sk.slug === "release-notes")).toHaveLength(1);
   });
 
   test("a changed guide becomes a new version: block updated, dropped rules retracted, history kept", async () => {
@@ -228,7 +237,7 @@ describe("Muse bundle import", () => {
   });
 
   test("structured JSON bundle with a .sqlite board; imported work replicates to a new pod", () => {
-    const core = makeCore({ seedDefaults: true });
+    const core = makeCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const root = mkdtempSync(join(tmpdir(), "muse-sqlite-"));
     dirs.push(root);
     const db = new Database(join(root, "board.sqlite"));
@@ -250,10 +259,9 @@ describe("Muse bundle import", () => {
         { path: "secrets/token.json", content: "{}" },
       ],
     });
-    expect(bundle).toMatchObject({ tasksImported: 1, breadcrumbsImported: 1, episodesImported: 3, skippedSecretFiles: ["secrets/token.json"] });
-    // The skill name mentions the support role → role-scoped guide block.
-    const support = core.roles.getBySlug("support")!;
-    expect(core.memory.getWorkingBlock({ scope: "role", scopeId: support.id, label: "guide:support-triage" })).toBeDefined();
+    expect(bundle).toMatchObject({ tasksImported: 1, breadcrumbsImported: 1, episodesImported: 2, skillsUpserted: 1, skippedSecretFiles: ["secrets/token.json"] });
+    // SKILL.md files become global skills (Helm is one agent; no role-scoped guides).
+    expect(core.skills.getBySlug("support-triage")).toMatchObject({ title: "Support triage", builtin: false });
 
     // Everything went through the op log, so a fresh pod converges on it.
     const pod2 = makeCore({ seedDefaults: false });

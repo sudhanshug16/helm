@@ -28,6 +28,12 @@ export const ID_PREFIXES = {
   rule: "rule",
   command: "cmd",
   project: "prj",
+  matter: "mtr",
+  matterEvent: "mev",
+  matterEdge: "medg",
+  skill: "skl",
+  habit: "hab",
+  authzVerdict: "azv",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -89,6 +95,35 @@ export function newId<K extends IdKind>(kind: K, now?: number): PrefixedId<(type
   return `${ID_PREFIXES[kind]}_${ulid(now)}` as PrefixedId<(typeof ID_PREFIXES)[K]>;
 }
 
+/**
+ * Deterministic prefixed id for `key` (same key → same id on every pod), e.g. for migrated rows
+ * committed as seed ops so independently migrating pods converge. Sorts by `timeMs` when given.
+ */
+export function deterministicId<K extends IdKind>(kind: K, key: string, timeMs = 0): PrefixedId<(typeof ID_PREFIXES)[K]> {
+  // FNV-1a-based 80-bit pseudo-random tail from the key (4 rounds of 32 bits, 16 Crockford chars).
+  const chars: string[] = [];
+  for (let round = 0; chars.length < 16; round++) {
+    let h = 0x811c9dc5 ^ round;
+    const text = `${round}:${key}`;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    h >>>= 0;
+    for (let j = 0; j < 6 && chars.length < 16; j++) {
+      chars.push(CROCKFORD[h & 31] as string);
+      h >>>= 5;
+    }
+  }
+  let time = "";
+  let t = Math.max(0, Math.floor(timeMs));
+  for (let i = 0; i < 10; i++) {
+    time = CROCKFORD[t % 32] + time;
+    t = Math.floor(t / 32);
+  }
+  return `${ID_PREFIXES[kind]}_${time}${chars.join("")}` as PrefixedId<(typeof ID_PREFIXES)[K]>;
+}
+
 export function idSchema<P extends IdPrefix>(prefix: P) {
   return z.templateLiteral([z.literal(`${prefix}_`), z.string().regex(ULID_REGEX)]);
 }
@@ -116,6 +151,9 @@ export const ConnectorId = idSchema("conn");
 export const RuleId = idSchema("rule");
 export const CommandId = idSchema("cmd");
 export const ProjectId = idSchema("prj");
+export const MatterId = idSchema("mtr");
+export const MatterEventId = idSchema("mev");
+export const MatterEdgeId = idSchema("medg");
 
 export type TaskId = z.infer<typeof TaskId>;
 export type ThreadId = z.infer<typeof ThreadId>;
@@ -136,6 +174,9 @@ export type ConnectorId = z.infer<typeof ConnectorId>;
 export type RuleId = z.infer<typeof RuleId>;
 export type CommandId = z.infer<typeof CommandId>;
 export type ProjectId = z.infer<typeof ProjectId>;
+export type MatterId = z.infer<typeof MatterId>;
+export type MatterEventId = z.infer<typeof MatterEventId>;
+export type MatterEdgeId = z.infer<typeof MatterEdgeId>;
 
 /* ------------------------------------------------------------------------ */
 /* Human-readable task keys: T-1, T-2, ...                                  */

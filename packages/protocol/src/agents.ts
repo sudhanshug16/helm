@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SkillEffort, SkillSlug } from "./skills";
 import { Attachment, AuthorType, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
 import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
@@ -94,7 +95,8 @@ export type AgentRoleTemplate = z.infer<typeof AgentRoleTemplate>;
 export const AgentRoleUpsertInput = z.object({ id: AgentId.optional(), role: AgentRoleTemplate });
 export type AgentRoleUpsertInput = z.infer<typeof AgentRoleUpsertInput>;
 
-export const ThreadKind = z.enum(["role_main", "side_chat", "task_thread"]);
+/** `system_internal`: hidden per-purpose threads for `AgentRuntime.complete()` (never listed, unread or notified). */
+export const ThreadKind = z.enum(["role_main", "side_chat", "task_thread", "system_internal"]);
 export type ThreadKind = z.infer<typeof ThreadKind>;
 
 export const ThreadStatus = z.enum(["active", "archived"]);
@@ -118,8 +120,9 @@ export const Thread = z
     handoff: z.object({
       originRunId: RunId,
       projectId: ProjectId.optional(),
-      skill: z.enum(["general", "builder", "browser"]),
-      effort: z.enum(["low", "medium", "high", "xhigh"]),
+      /** Skill slug whose body instructs the worker (built-ins: general, builder, browser). */
+      skill: SkillSlug,
+      effort: SkillEffort,
     }).optional(),
     branchFromMessageId: MessageId.optional(),
     status: ThreadStatus.default("active"),

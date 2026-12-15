@@ -536,11 +536,12 @@ CREATE VIEW IF NOT EXISTS v_projects AS
 `;
 
 /**
- * v7 — Deterministic Macros run history, per-macro key/value state, and
- * issue reports. All three are pod-local (never replicated through the op
- * log): runs and issues sync to Helm Hub through their own reporting path.
+ * v7 — script run history, per-script key/value state, and issue reports
+ * (historical shape; v13 renames the tables to `automation_*`). All three are
+ * pod-local (never replicated through the op log): runs and issues sync to
+ * Helm Hub through their own reporting path.
  */
-const M007_MACROS_ISSUES = /* sql */ `
+const M007_SCRIPT_RUNS_ISSUES = /* sql */ `
 CREATE TABLE IF NOT EXISTS macro_runs (
   run_id TEXT PRIMARY KEY,
   macro_id TEXT NOT NULL,
@@ -616,6 +617,198 @@ CREATE INDEX IF NOT EXISTS idx_user_activity_ts ON user_activity(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_user_activity_kind ON user_activity(kind, ts DESC);
 `;
 
+/**
+ * Unified memory ("Matters"): one remembered thing per Matter with immutable evidence events,
+ * immutable event links, soft-ended entity associations and retractable Matter links. Replicated
+ * except `memory_writer_cursors` (each pod's Memory Writer only processes its own runs).
+ */
+const M010_MATTERS = /* sql */ `
+CREATE TABLE IF NOT EXISTS matters (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  first_occurred_at TEXT NOT NULL,
+  last_occurred_at TEXT NOT NULL,
+  lock_version INTEGER NOT NULL DEFAULT 0,
+  search_revision INTEGER NOT NULL DEFAULT 0,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_matters_recent ON matters(last_occurred_at DESC) WHERE archived_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS matter_events (
+  id TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL,                  -- thread_message | event | explicit_remember | user_ui | migration
+  source_key TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  occurred_at TEXT NOT NULL,
+  decision TEXT NOT NULL DEFAULT 'remember', -- remember | ignore
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_matter_events_source ON matter_events(source_kind, source_key);
+
+CREATE TABLE IF NOT EXISTS matter_event_links (
+  id TEXT PRIMARY KEY,
+  matter_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  action TEXT NOT NULL,                       -- create | append
+  role TEXT NOT NULL DEFAULT 'primary',       -- primary | related
+  justification TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_matter_event_links_matter ON matter_event_links(matter_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_matter_event_links_event ON matter_event_links(event_id);
+
+CREATE TABLE IF NOT EXISTS matter_associations (
+  id TEXT PRIMARY KEY,
+  matter_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'confirmed',    -- confirmed | tentative
+  origin TEXT NOT NULL DEFAULT 'explicit',    -- source_fact | model_inference | explicit
+  ended_at TEXT,
+  ended_reason TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_matter_associations_entity ON matter_associations(entity_type, entity_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_matter_associations_matter ON matter_associations(matter_id);
+
+CREATE TABLE IF NOT EXISTS matter_links (
+  id TEXT PRIMARY KEY,
+  from_matter_id TEXT NOT NULL,
+  to_matter_id TEXT NOT NULL,
+  kind TEXT NOT NULL,                         -- same_matter | related
+  justification TEXT NOT NULL DEFAULT '',
+  ended_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_matter_links_from ON matter_links(from_matter_id);
+CREATE INDEX IF NOT EXISTS idx_matter_links_to ON matter_links(to_matter_id);
+
+-- Pod-local: the Memory Writer's per-thread high-water mark.
+CREATE TABLE IF NOT EXISTS memory_writer_cursors (
+  thread_id TEXT PRIMARY KEY,
+  last_message_id TEXT NOT NULL,
+  last_processed_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS matters_fts USING fts5(
+  title, summary,
+  content = 'matters',
+  content_rowid = 'rowid',
+  tokenize = 'porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS matters_ai AFTER INSERT ON matters BEGIN
+  INSERT INTO matters_fts(rowid, title, summary) VALUES (new.rowid, new.title, new.summary);
+END;
+CREATE TRIGGER IF NOT EXISTS matters_ad AFTER DELETE ON matters BEGIN
+  INSERT INTO matters_fts(matters_fts, rowid, title, summary) VALUES ('delete', old.rowid, old.title, old.summary);
+END;
+CREATE TRIGGER IF NOT EXISTS matters_au AFTER UPDATE OF title, summary ON matters BEGIN
+  INSERT INTO matters_fts(matters_fts, rowid, title, summary) VALUES ('delete', old.rowid, old.title, old.summary);
+  INSERT INTO matters_fts(rowid, title, summary) VALUES (new.rowid, new.title, new.summary);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS matter_events_fts USING fts5(
+  body,
+  content = 'matter_events',
+  content_rowid = 'rowid',
+  tokenize = 'porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS matter_events_ai AFTER INSERT ON matter_events BEGIN
+  INSERT INTO matter_events_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS matter_events_ad AFTER DELETE ON matter_events BEGIN
+  INSERT INTO matter_events_fts(matter_events_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS matter_events_au AFTER UPDATE OF body ON matter_events BEGIN
+  INSERT INTO matter_events_fts(matter_events_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
+  INSERT INTO matter_events_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+`;
+
+const M011_SKILLS = /* sql */ `
+-- First-class skills: on-demand runbooks for the one Helm agent (replaces guide:* working-memory
+-- blocks). Ids derive from the immutable slug, so UNIQUE(slug) never blocks op-log projection.
+CREATE TABLE IF NOT EXISTS skills (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  builtin INTEGER NOT NULL DEFAULT 0,
+  scope_tools_json TEXT,
+  default_effort TEXT,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skills_active ON skills(archived_at, slug);
+`;
+
+const M012_HABITS_AUTHZ = /* sql */ `
+-- User Habits: narrowly scoped standing preferences about high-impact actions (replicated).
+CREATE TABLE IF NOT EXISTS user_habits (
+  id TEXT PRIMARY KEY,
+  action_key TEXT NOT NULL,
+  target_pattern TEXT NOT NULL DEFAULT '*',
+  context_summary TEXT NOT NULL DEFAULT '',
+  stance TEXT NOT NULL CHECK (stance IN ('allow', 'always_ask')),
+  evidence_count INTEGER NOT NULL DEFAULT 0,
+  evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+  last_confirmed_at TEXT,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_habits_action ON user_habits(action_key, archived_at);
+
+-- Pod-local audit of high-impact authorization outcomes (never replicated).
+CREATE TABLE IF NOT EXISTS authz_verdicts (
+  id TEXT PRIMARY KEY,
+  run_id TEXT,
+  thread_id TEXT,
+  tool_name TEXT NOT NULL,
+  action_key TEXT NOT NULL DEFAULT '',
+  target TEXT NOT NULL DEFAULT '',
+  impact_tier TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('allow', 'needs_confirmation', 'deny')),
+  source TEXT NOT NULL CHECK (source IN ('normal_tier', 'habit', 'chat_explicit', 'judge_block', 'owner_veto')),
+  reason TEXT NOT NULL DEFAULT '',
+  habit_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_authz_verdicts_thread ON authz_verdicts(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_authz_verdicts_action ON authz_verdicts(action_key, created_at);
+`;
+
+/**
+ * v13 — Apps & Automations naming: the pod-local script run history and
+ * key/value state move to `automation_runs` / `automation_kv`, issue reports
+ * reference `automation_id`, and recorded activity for the Apps section uses
+ * kind `app` / section `apps`.
+ */
+const M013_AUTOMATIONS = /* sql */ `
+ALTER TABLE macro_runs RENAME TO automation_runs;
+ALTER TABLE automation_runs RENAME COLUMN macro_id TO automation_id;
+ALTER TABLE automation_runs RENAME COLUMN macro_name TO automation_name;
+DROP INDEX IF EXISTS idx_macro_runs_macro;
+DROP INDEX IF EXISTS idx_macro_runs_started;
+CREATE INDEX IF NOT EXISTS idx_automation_runs_automation ON automation_runs(automation_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_started ON automation_runs(started_at DESC);
+
+ALTER TABLE macro_kv RENAME TO automation_kv;
+ALTER TABLE automation_kv RENAME COLUMN macro_id TO automation_id;
+
+ALTER TABLE issue_reports RENAME COLUMN macro_id TO automation_id;
+UPDATE issue_reports SET kind = 'automation_bug' WHERE kind = 'macro_bug';
+
+UPDATE user_activity SET kind = 'app' WHERE kind = 'macro';
+UPDATE user_activity SET section = 'apps' WHERE section = 'macros';
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -661,9 +854,13 @@ export const MIGRATIONS: readonly Migration[] = [
         FROM tasks;
     `,
   },
-  { version: 7, name: "macros and issue reports", sql: M007_MACROS_ISSUES },
+  { version: 7, name: "script runs and issue reports", sql: M007_SCRIPT_RUNS_ISSUES },
   { version: 8, name: "user activity history", sql: M008_USER_ACTIVITY },
   { version: 9, name: "background chat context", sql: "ALTER TABLE threads ADD COLUMN handoff_json TEXT" },
+  { version: 10, name: "unified memory matters", sql: M010_MATTERS },
+  { version: 11, name: "first-class skills", sql: M011_SKILLS },
+  { version: 12, name: "user habits and authorization audit", sql: M012_HABITS_AUTHZ },
+  { version: 13, name: "apps and automations naming", sql: M013_AUTOMATIONS },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

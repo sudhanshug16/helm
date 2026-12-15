@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { LlmRequest, MockTurn } from "../llm/router";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const SLACK_SECRET = "slack-secret";
 let t: TestDaemon;
@@ -20,6 +21,7 @@ function supportScript(req: LlmRequest): MockTurn {
     };
   }
   const r = results[0]!;
+  if (r.content.includes("needs_chat_confirmation")) return { text: "Should I post that update in C-SUPPORT? Reply yes to send it." };
   if (r.toolName === "slack_post_message" && !r.isError && JSON.stringify(req.messages).includes("ship T-1")) {
     return { toolCalls: [{ name: "helm_task_move", input: { task: "T-1", status: "shipped", note: "customer notified", result: "Fix shipped; customer notified in #support." } }] };
   }
@@ -54,14 +56,12 @@ beforeAll(async () => {
     },
   });
   t = await startDaemon({
-    coreOptions: { seedDefaults: true },
+    coreOptions: { seedRoles: DEFAULT_ROLE_PACKS },
     script: supportScript,
     config: {
       slack: { signingSecret: SLACK_SECRET, botToken: "xoxb-test", apiBaseUrl: `http://127.0.0.1:${slackApi.port}/api`, ownerUserId: "UOWNER", botUserId: "UHELM" },
     },
   });
-  // This flow exercises the manual Decision Inbox (the pod default is open & automatic).
-  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
 });
 afterAll(async () => {
   await t.stop();
@@ -69,7 +69,7 @@ afterAll(async () => {
   cleanupDirs();
 });
 
-describe("collaborative request → policy → decision inbox → allowance → resume → ship → auto-archive", () => {
+describe("collaborative request → plain-chat confirmation → habit → resume → ship → auto-archive", () => {
   test("full flow", async () => {
     const stream = await openStream(t.url);
     await stream.waitFor((f) => f.kind === "hello");
@@ -85,35 +85,33 @@ describe("collaborative request → policy → decision inbox → allowance → 
     const { thread: side } = await t.rpc("threads.create", { roleId: support.id, kind: "side_chat", taskId: task.id, title: "Investigate login bug" });
     expect(side.autoArchiveOnTaskLand).toBe(true);
 
-    // 1. A teammate asks in Slack. external_comms → needs approval → run parks.
+    // 1. A teammate asks in Slack. Posting to Slack is high_external: no habit, no owner go-ahead → the agent asks in chat.
     const ev = await slack("UTEAM", "Please tell ACME we're on it and ship T-1", "1700000001.000001");
     expect(ev.runId).toMatch(/^run_/);
-    const parked = await t.daemon.runtime.waitForRun(ev.runId, ["waiting_decision"]);
-    expect(parked.status).toBe("waiting_decision");
+    const first = await t.daemon.runtime.waitForRun(ev.runId);
+    expect(first.status).toBe("completed");
     expect(posted.length).toBe(0);
+    expect((await t.rpc("decisions.list", {})).items.length).toBe(0);
+    const asked = t.daemon.core.threads.transcript(first.threadId).at(-1)!;
+    expect(asked.content).toBe("Should I post that update in C-SUPPORT? Reply yes to send it.");
+    expect(asked.toolCalls[0]).toMatchObject({ tool: "slack_post_message", status: "blocked", output: { status: "needs_chat_confirmation", action: "slack.post_message", target: "C-SUPPORT" } });
+    expect(t.authz.judgeCalls.length).toBe(1);
+    const { verdicts } = await t.rpc("authz.verdicts.list", { threadId: first.threadId });
+    expect(verdicts[0]).toMatchObject({ verdict: "needs_confirmation", source: "judge_block", toolName: "slack_post_message", impactTier: "high_external" });
 
-    const { items: pending } = await t.rpc("decisions.list", { status: ["pending"] });
-    expect(pending.length).toBe(1);
-    const decision = pending[0];
-    expect(decision).toMatchObject({ actionTool: "slack.post_message", actionTarget: "C-SUPPORT", requesterType: "team_member", requesterName: "UTEAM", riskClass: "external_comms", runId: ev.runId });
-    await stream.waitEvent("decision.requested", (e) => e.decision.id === decision.id);
-    const next = await t.rpc("decisions.next", {});
-    expect(next.decision.id).toBe(decision.id);
-
-    // 2. Owner approves and grants a standing allowance for this teammate + channel.
-    const resolved = await t.rpc("decisions.resolve", {
-      id: decision.id,
-      resolution: {
-        kind: "approve_allowance",
-        note: "fine for support replies",
-        allowance: { requesterMatch: { requesterType: "team_member", requesterPattern: "UTEAM" }, toolPattern: "slack.post_message", targetPattern: "C-SUPPORT", maxUsesPerDay: 10 },
-      },
+    // 2. The owner says yes in the same conversation; the agent retries, the judge sees the go-ahead, it posts and ships.
+    t.llm.setScript((req) => {
+      const last = req.messages.at(-1)!;
+      const results = last.content.filter((b) => b.type === "tool_result") as { toolName: string; isError?: boolean; content: string }[];
+      if (!results.length) return { toolCalls: [{ name: "slack_post_message", input: { channel: "C-SUPPORT", text: "We're on it and shipping the fix." } }] };
+      const r = results[0]!;
+      if (r.toolName === "slack_post_message" && !r.isError && !r.content.includes("needs_chat_confirmation")) {
+        return { toolCalls: [{ name: "helm_task_move", input: { task: "T-1", status: "shipped", note: "customer notified", result: "Fix shipped; customer notified in #support." } }] };
+      }
+      return { text: r.content.includes("needs_chat_confirmation") ? "Should I post it?" : "Done — the customer has been updated." };
     });
-    expect(resolved.decision.status).toBe("approved_allowance");
-    expect(resolved.allowance.toolPattern).toBe("slack.post_message");
-
-    // 3. Agent resumes exactly where it parked, posts, ships the task, and finishes.
-    const done = await t.daemon.runtime.waitForRun(ev.runId);
+    const reply = await t.rpc("threads.send", { threadId: first.threadId, content: "Yes, go ahead and send it." });
+    const done = await t.daemon.runtime.waitForRun(reply.runId);
     expect(done.status).toBe("completed");
     expect(posted.length).toBe(1);
     expect(posted[0]).toMatchObject({ channel: "C-SUPPORT", text: "We're on it and shipping the fix.", auth: "Bearer xoxb-test" });
@@ -123,58 +121,53 @@ describe("collaborative request → policy → decision inbox → allowance → 
     const sideAfter = (await t.rpc("threads.list", { taskId: task.id })).items.find((x: { id: string }) => x.id === side.id);
     expect(sideAfter.status).toBe("archived");
     await stream.waitEvent("thread.updated", (e) => e.thread.id === side.id && e.thread.status === "archived");
-
-    const taskMsgs = t.daemon.core.listTaskMessages(task.id);
-    expect(taskMsgs.some((m) => m.content === "Fix shipped; customer notified in #support.")).toBe(true);
-    const runRow = t.daemon.core.runs.get(ev.runId)!;
-    expect(runRow.inputTokens).toBe(300);
-    expect(runRow.outputTokens).toBe(60);
-    expect(runRow.estimatedCostUsd).toBeCloseTo((300 * 4 + 60 * 20) / 1e6, 8);
+    expect(t.daemon.core.listTaskMessages(task.id).some((m) => m.content === "Fix shipped; customer notified in #support.")).toBe(true);
     const final = t.daemon.core.threads.transcript(done.threadId).at(-1)!;
     expect(final.content).toBe("Done — the customer has been updated.");
     expect(final.toolCalls.map((c) => [c.tool, c.status])).toEqual([
       ["slack_post_message", "succeeded"],
       ["helm_task_move", "succeeded"],
     ]);
+    // The greenlight was audited and fed to the Habit Learner (one approval: not a habit yet).
+    expect((await t.rpc("authz.verdicts.list", { threadId: first.threadId })).verdicts[0]).toMatchObject({ verdict: "allow", source: "chat_explicit" });
+    await t.daemon.habitLearner.idle();
+    expect(t.authz.learnerCalls.length).toBe(1);
+    expect(t.authz.learnerCalls[0]!.config.effort).toBe("none");
+    expect((await t.rpc("habits.list", {})).habits).toEqual([]);
 
-    // 4. The allowance now covers the same teammate: no new decision, posts immediately.
+    // 3. A standing habit created by the owner lets the next teammate request post without asking or judging.
+    const { habit } = await t.rpc("habits.upsert", { actionKey: "slack.post_message", targetPattern: "C-SUPPORT", contextSummary: "Support replies in C-SUPPORT", stance: "allow" });
+    t.llm.setScript(supportScript);
+    const judged = t.authz.judgeCalls.length;
     const ev2 = await slack("UTEAM", "Can you update them again?", "1700000002.000001");
-    const done2 = await t.daemon.runtime.waitForRun(ev2.runId);
-    expect(done2.status).toBe("completed");
+    expect((await t.daemon.runtime.waitForRun(ev2.runId)).status).toBe("completed");
     expect(posted.length).toBe(2);
-    expect((await t.rpc("decisions.list", { status: ["pending"] })).items.length).toBe(0);
+    expect(t.authz.judgeCalls.length).toBe(judged);
+    expect((await t.rpc("authz.verdicts.list", { runId: ev2.runId })).verdicts[0]).toMatchObject({ verdict: "allow", source: "habit", habitId: habit.id });
 
-    // 5. A different teammate is not covered → back to the Decision Inbox; denial is fed back to the agent.
+    // 4. Always ask (veto) wins immediately: the next request goes back to a plain question in chat.
+    await t.rpc("habits.setStance", { id: habit.id, stance: "always_ask" });
     const ev3 = await slack("UOTHER", "Post an update too", "1700000003.000001");
-    await t.daemon.runtime.waitForRun(ev3.runId, ["waiting_decision"]);
-    const { items: p3 } = await t.rpc("decisions.list", { status: ["pending"] });
-    expect(p3[0].requesterName).toBe("UOTHER");
-    await t.rpc("decisions.resolve", { id: p3[0].id, resolution: { kind: "deny", note: "not from them" } });
     const done3 = await t.daemon.runtime.waitForRun(ev3.runId);
     expect(done3.status).toBe("completed");
     expect(posted.length).toBe(2);
-    const last = t.daemon.core.threads.transcript(done3.threadId).at(-1)!;
-    expect(last.content).toContain("DENIED by owner");
+    expect(t.daemon.core.threads.transcript(done3.threadId).at(-1)!.content).toContain("Should I post");
+    expect((await t.rpc("authz.verdicts.list", { runId: ev3.runId })).verdicts[0]).toMatchObject({ verdict: "needs_confirmation", source: "owner_veto", habitId: habit.id });
     stream.close();
   });
 
   test("ephemeral helper side chat auto-archives and posts its result to the Task Board", async () => {
+    // Agents no longer clone roles (helm_agent_create is gone); an ephemeral role configured by the owner still auto-archives.
     const { task } = await t.rpc("tasks.create", { title: "Research competitor pricing" });
-    t.llm.setScript((req) => {
-      if (req.system.includes("@pricing-scout")) return { text: "Competitor charges $49/mo." };
-      const last = req.messages.at(-1)!;
-      if (last.content.some((b) => b.type === "tool_result")) return { text: "Spawned a scout." };
-      return {
-        toolCalls: [
-          {
-            name: "helm_agent_create",
-            input: { slug: "pricing-scout", name: "Pricing Scout", systemInstructions: "Find competitor pricing.", kind: "ephemeral", taskId: task.key, brief: "Find the price." },
-          },
-        ],
-      };
-    });
-    const { runId } = await t.rpc("run.dispatch", { agent: "orchestrator", content: "Spin up a helper for T-pricing" });
-    await t.daemon.runtime.waitForRun(runId);
+    t.llm.setScript((req) => (req.system.includes("Find competitor pricing.") ? { text: "Competitor charges $49/mo." } : { text: "ok" }));
+    const base = t.daemon.core.getRole("orchestrator")!;
+    t.daemon.core.upsertRole({ role: {
+      slug: "pricing-scout", name: "Pricing Scout", description: "", kind: "ephemeral", defaultDomain: base.defaultDomain,
+      systemInstructions: "Find competitor pricing.", modelConfig: base.modelConfig, allowedTools: base.allowedTools,
+      allowedMcpServers: base.allowedMcpServers, policyProfile: base.policyProfile, autoArchiveSideChats: true, isDefaultPack: false,
+    } });
+    const created = t.daemon.core.createThread({ roleId: t.daemon.core.getRole("pricing-scout")!.id, title: "Pricing Scout", kind: "side_chat", taskId: task.id, autoArchiveOnTaskLand: true });
+    await t.rpc("threads.send", { threadId: created.id, content: "Find the price." });
     const scout = t.daemon.core.getRole("pricing-scout")!;
     expect(scout.kind).toBe("ephemeral");
     const threads = (await t.rpc("threads.list", { taskId: task.id })).items as { id: string; roleId: string; status: string }[];

@@ -1,10 +1,10 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { CheckCircle2, CloudOff, Flag, Paperclip, UploadCloud } from "lucide-react";
 import type { IssueKind, IssueReport, IssueSeverity } from "@helm/protocol";
-import { hubMacrosApi, type HubMacrosApi } from "../lib/helm-client";
+import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import {
   attachmentCandidates, buildIssueInput, ISSUE_KINDS, ISSUE_SEVERITIES, issueKindLabel, type AttachmentCandidate, type IssueContext,
-} from "../lib/macros";
+} from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { cx, Modal, Pill, Spinner } from "./ui";
 
@@ -26,20 +26,20 @@ export function IssueFiledNotice({ issue }: { issue: IssueReport }) {
 }
 
 /**
- * Report an issue (backend N+1, slow tool, macro bug, …). Attachments are never
+ * Report an issue (backend N+1, slow tool, automation bug, …). Attachments are never
  * sent implicitly: each one is a checkbox with an editable preview.
  */
 export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, filed: initialFiled }: {
-  context?: IssueContext; onClose: () => void; onFiled?: (issue: IssueReport) => void; api?: HubMacrosApi; filed?: IssueReport;
+  context?: IssueContext; onClose: () => void; onFiled?: (issue: IssueReport) => void; api?: HubAutomationsApi; filed?: IssueReport;
 }) {
   const callSystem = useHelmStore((state) => state.callSystem);
-  const api = useMemo(() => apiOverride ?? hubMacrosApi(callSystem), [apiOverride, callSystem]);
+  const api = useMemo(() => apiOverride ?? hubAutomationsApi(callSystem), [apiOverride, callSystem]);
   const draft = context?.draft ?? {};
-  const [kind, setKind] = useState<IssueKind>(draft.kind ?? "macro_bug");
+  const [kind, setKind] = useState<IssueKind>(draft.kind ?? "automation_bug");
   const [severity, setSeverity] = useState<IssueSeverity>(draft.severity ?? "medium");
   const [title, setTitle] = useState(draft.title ?? "");
   const [description, setDescription] = useState(draft.description ?? "");
-  const [macroId, setMacroId] = useState(draft.macroId ?? "");
+  const [automationId, setAutomationId] = useState(draft.automationId ?? "");
   const [runId, setRunId] = useState(draft.runId ?? "");
   const [mcpServerId, setMcpServerId] = useState(draft.mcpServerId ?? "");
   const [mcpTool, setMcpTool] = useState(draft.mcpTool ?? "");
@@ -59,7 +59,7 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
     setBusy(true);
     setError("");
     try {
-      const input = buildIssueInput({ kind, severity, title, description, macroId, runId, mcpServerId, mcpTool }, candidates, selected, edits);
+      const input = buildIssueInput({ kind, severity, title, description, automationId, runId, mcpServerId, mcpTool }, candidates, selected, edits);
       const { issue } = await api.issuesCreate(input);
       setFiled(issue);
       onFiled?.(issue);
@@ -95,10 +95,10 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
         <textarea className="field min-h-[96px]" name="description" value={description} onChange={(e) => setDescription(e.target.value)}
           placeholder="What happened, what you expected, and how to reproduce it." />
       </label>
-      <details className="group rounded-lg border border-line" open={!!(macroId || runId || mcpServerId || mcpTool)}>
+      <details className="group rounded-lg border border-line" open={!!(automationId || runId || mcpServerId || mcpTool)}>
         <summary className="cursor-default px-3 py-2 text-xs font-medium text-fg-2 select-none">Context (optional)</summary>
         <div className="grid grid-cols-1 gap-3 border-t border-line p-3 sm:grid-cols-2">
-          <label className="label">Macro ID<input className="field font-mono text-sm" name="macroId" value={macroId} onChange={(e) => setMacroId(e.target.value)} /></label>
+          <label className="label">Automation ID<input className="field font-mono text-sm" name="automationId" value={automationId} onChange={(e) => setAutomationId(e.target.value)} /></label>
           <label className="label">Run ID<input className="field font-mono text-sm" name="runId" value={runId} onChange={(e) => setRunId(e.target.value)} /></label>
           <label className="label">MCP server<input className="field font-mono text-sm" name="mcpServerId" value={mcpServerId} onChange={(e) => setMcpServerId(e.target.value)} /></label>
           <label className="label">MCP tool<input className="field font-mono text-sm" name="mcpTool" value={mcpTool} onChange={(e) => setMcpTool(e.target.value)} /></label>

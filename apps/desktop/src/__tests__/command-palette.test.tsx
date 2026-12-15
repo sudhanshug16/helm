@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  PodBrowserTab, type AgentRole, type ClipRecord, type DecisionRequest, type MacroSummary, type MemoryEpisode, type MemoryFact, type SecretRequest,
-  type StudioAppSummary, type Task, type Thread, type ThreadSearchHit, type WebApp, type WorkingMemoryBlock,
+  PodBrowserTab, type AgentRole, type ClipRecord, type AutomationSummary, type Matter, type SecretRequest,
+  type StudioAppSummary, type Task, type Thread, type ThreadSearchHit, type WebApp,
 } from "@helm/protocol";
 import {
   buildPaletteItems, currentChatTarget, emptyPaletteRemote, loadPaletteOpenData, loadPaletteQueryData, paletteSections, paletteSource,
@@ -117,7 +117,7 @@ describe("palette-search: fuzzy scoring", () => {
 });
 
 describe("palette-search: deep Settings directory", () => {
-  const tabs: SettingsTab[] = ["general", "approvals", "permissions", "dictation", "browser", "pods", "hub", "integrations", "harnesses", "secrets", "updates"];
+  const tabs: SettingsTab[] = ["general", "habits", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"];
 
   test("every Settings page is listed and every deep entry points at a real page", () => {
     expect(SETTINGS_TABS.map((item) => item.tab)).toEqual(tabs);
@@ -168,23 +168,17 @@ const tab = (tabId: number, url: string, title: string, extra: Partial<PodBrowse
 const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://app.slack.com/client", order: 0, createdAt: iso(1000) } as WebApp;
 const gmailApp: WebApp = { id: "app_gmail", name: "Gmail", url: "https://mail.google.com/", order: 1, createdAt: iso(1000) } as WebApp;
 
-const fact = (id: string, entity: string, predicate: string, object: string) =>
-  ({ id, entity, predicate, object, factType: "semantic", confidence: 1, provenanceMessageIds: [], validFrom: iso(100), ingestedAt: iso(100) }) as unknown as MemoryFact;
-const block = (id: string, label: string, content: string) =>
-  ({ id, scope: "global", scopeId: "global", label, content, version: 1, updatedBy: "owner", updatedAt: iso(30) }) as WorkingMemoryBlock;
-const episode = (id: string, content: string) =>
-  ({ id, kind: "note", content, metadata: { title: content.split("\n")[0] }, occurredAt: iso(40), contentLength: content.length, truncated: false }) as unknown as MemoryEpisode;
-const decision = { id: "dec_1", roleId: "agt_main", requesterType: "agent", requesterName: "Main", actionTool: "stripe.refund", actionTarget: "order 4821",
-  actionDigest: "digest-123", riskClass: "money", summary: "Refund $40 to Ada", status: "pending", createdAt: iso(5), previewPayload: {} } as unknown as DecisionRequest;
+const matter = (id: string, title: string, summary: string, extra: Partial<Matter> = {}) =>
+  ({ id, title, summary, firstOccurredAt: iso(100), lastOccurredAt: iso(40), lockVersion: 0, searchRevision: 0, createdAt: iso(100), updatedAt: iso(40), associations: [], eventCount: 1, ...extra }) as unknown as Matter;
 const secretRequest = { id: "sr_1", roleId: "agt_main", title: "Linear API key", reason: "To file the bug", fields: [{ name: "key", label: "API key" }], status: "pending", createdAt: iso(6) } as unknown as SecretRequest;
 
 const remote = (patch: Partial<PaletteRemote> = {}): PaletteRemote => ({
   ...emptyPaletteRemote(),
   studioApps: [{ id: "app_01STUDIO", name: "Order Desk", description: "Look up and refund orders", draftRevision: 3, publishedRevision: 2, createdAt: iso(800), updatedAt: iso(50), publishedAt: iso(60), hasUnpublishedChanges: true } as StudioAppSummary],
-  macros: [
+  automations: [
     { manifest: { id: "deploy-dashboard", name: "Deploy Dashboard", description: "Release health", kind: "ui", scope: "personal", tags: ["ops"] }, lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0 },
     { manifest: { id: "nightly-digest", name: "Nightly Digest", description: "Emails the summary", kind: "headless", scope: "personal", tags: [] }, lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0 },
-  ] as unknown as MacroSummary[],
+  ] as unknown as AutomationSummary[],
   clips: [{ id: "clp_1", title: "Checkout bug walkthrough", summary: "Shows the coupon failing", transcript: "so here the coupon field rejects SAVE10", createdAt: iso(70), updatedAt: iso(70) } as unknown as ClipRecord],
   browserHistory: [
     { url: "https://news.ycombinator.com/", title: "Hacker News", visitedAt: iso(15), visitCount: 3 },
@@ -238,9 +232,8 @@ beforeEach(() => {
     ],
     tasks: [task("tsk_12", "T-12", "Refund order 4821"), task("tsk_13", "T-13", "Ship invoice exporter", "in_review", 2)],
     history: { shipped: [task("tsk_3", "T-3", "Launch pricing page", "shipped", 5000)], archived: undefined },
-    facts: [fact("mem_1", "Ada Lovelace", "works_at", "Acme Corp")], episodes: [episode("ep_1", "Quarterly planning notes\nWe agreed to sunset v1")],
-    blocks: [block("blk_1", "Persona", "Be concise and friendly")],
-    decisions: [decision], secretRequests: [secretRequest],
+    matters: [matter("mtr_1", "Ada Lovelace", "Works at Acme Corp"), matter("mtr_old", "Old plan", "Sunset v1", { archivedAt: iso(10) })],
+    secretRequests: [secretRequest],
     browserBookmarks: [{ id: "bm_1", url: "https://github.com/acme/web/pull/7", title: "Our PR", createdAt: iso(100) }, { id: "bm_2", url: "https://sentry.io/acme", title: "Sentry issues", createdAt: iso(200) }] as BrowserBookmark[],
     navHistory: { entries: [{ section: "settings", settingsTab: "permissions" }, { section: "app", appId: "app_slack", tabId: 1 }, { section: "board" }], index: 2 },
     pods: [], podConfig: { version: 1, mode: "pinned", pinnedUrl: "http://127.0.0.1:4242", pods: [{ name: "Laptop", baseUrl: "http://127.0.0.1:4242" }, { name: "Studio Mac", baseUrl: "http://100.64.0.2:4242" }] },
@@ -297,11 +290,11 @@ describe("CommandPalette: tabs, apps, chats", () => {
     await find(items, "app-app_gmail").run();
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_gmail" });
     await find(items, "studio:app_01STUDIO").run();
-    expect(useHelmStore.getState()).toMatchObject({ section: "macros", appsMode: "apps", studioLink: { appId: "app_01STUDIO" } });
-    await find(items, "macro:deploy-dashboard").run();
-    expect(useHelmStore.getState()).toMatchObject({ section: "macros", appsMode: "scripted", entityLink: { kind: "macro", id: "deploy-dashboard" } });
-    await find(items, "macro:nightly-digest").run();
-    expect(useHelmStore.getState()).toMatchObject({ appsMode: "automations", entityLink: { kind: "macro", id: "nightly-digest" } });
+    expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "apps", studioLink: { appId: "app_01STUDIO" } });
+    await find(items, "automation:deploy-dashboard").run();
+    expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "scripted", entityLink: { kind: "automation", id: "deploy-dashboard" } });
+    await find(items, "automation:nightly-digest").run();
+    expect(useHelmStore.getState()).toMatchObject({ appsMode: "automations", entityLink: { kind: "automation", id: "nightly-digest" } });
     expect(keys(search("order desk"))[0]).toBe("studio:app_01STUDIO");
     expect(keys(search("gmail"))[0]).toBe("app-app_gmail");
   });
@@ -346,31 +339,22 @@ describe("CommandPalette: tasks, inbox, memory, clips", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "board", taskId: "tsk_13" });
   });
 
-  test("Inbox: pending decisions and secret requests jump to Inbox", async () => {
+  test("Inbox: pending secret requests jump to Inbox (no approval cards)", async () => {
     const items = build();
-    expect(keys(search("stripe refund"))).toContain("decision:dec_1");
+    expect(items.some((item) => item.key.startsWith("decision:"))).toBe(false);
     expect(keys(search("linear key"))).toContain("secret:sr_1");
-    await find(items, "decision:dec_1").run();
+    await find(items, "secret:sr_1").run();
     expect(useHelmStore.getState().section).toBe("inbox");
   });
 
-  test("memory: facts (local + search hits), episodes and working blocks open at that item", async () => {
-    const items = build({
-      facts: [fact("mem_1", "Ada Lovelace", "works_at", "Acme Corp"), fact("mem_2", "Grace Hopper", "invented", "COBOL")],
-      episodes: [episode("ep_2", "Incident review\nThe CDN purge failed")],
-    });
-    expect(items.filter((item) => item.key === "fact:mem_1")).toHaveLength(1);
-    expect(keys(search("?cobol", "memory", { facts: [fact("mem_2", "Grace Hopper", "invented", "COBOL")] }))).toEqual(["fact:mem_2"]);
-    await find(items, "fact:mem_1").run();
-    expect(useHelmStore.getState()).toMatchObject({ section: "memory", memoryEntity: "Ada Lovelace" });
-    await find(items, "block:blk_1").run();
-    expect(useHelmStore.getState()).toMatchObject({ section: "memory", entityLink: { kind: "memory_block", id: "blk_1" } });
-    await find(items, "episode:ep_2").run();
-    expect(useHelmStore.getState().entityLink).toMatchObject({ kind: "memory_episode", id: "ep_2", episode: { id: "ep_2" } });
-    expect(keys(search("concise friendly"))[0]).toBe("block:blk_1");
-    expect(keys(search("sunset v1"))[0]).toBe("episode:ep_1");
-    // `memory.blocks.list` (all blocks) replaces the hydrated list when it arrives.
-    expect(build({ blocks: [block("blk_9", "Release checklist", "")] }).filter((item) => item.group === "Working memory").map((item) => item.key)).toEqual(["block:blk_9"]);
+  test("memory: Matters (local + search hits) open in Memory; archived ones only via search", async () => {
+    const items = build({ matters: [matter("mtr_2", "Grace Hopper", "Invented COBOL")] });
+    expect(items.filter((item) => item.key === "matter:mtr_1")).toHaveLength(1);
+    expect(items.some((item) => item.key === "matter:mtr_old")).toBe(false);
+    expect(keys(search("?cobol", "memory", { matters: [matter("mtr_2", "Grace Hopper", "Invented COBOL")] }))).toEqual(["matter:mtr_2"]);
+    expect(keys(search("acme corp"))[0]).toBe("matter:mtr_1");
+    await find(items, "matter:mtr_1").run();
+    expect(useHelmStore.getState()).toMatchObject({ section: "memory", entityLink: { kind: "matter", id: "mtr_1" } });
   });
 
   test("clips match title, summary and transcript and open that clip", async () => {
@@ -445,7 +429,7 @@ describe("CommandPalette: history, settings, switchers, commands", () => {
     items = build();
     expect(find(items, "copy-debug-link").title).toBe("Copy debug link for this chat");
     expect(currentChatTarget(paletteSource(useHelmStore.getState()))).toEqual({ kind: "thread", threadId: "thr_side" });
-    useHelmStore.setState({ section: "macros", appsMode: "apps", threadId: undefined, viewDetail: { section: "macros", entityId: "app_01STUDIO" } });
+    useHelmStore.setState({ section: "apps", appsMode: "apps", threadId: undefined, viewDetail: { section: "apps", entityId: "app_01STUDIO" } });
     expect(currentChatTarget(paletteSource(useHelmStore.getState()))).toEqual({ kind: "studio", appId: "app_01STUDIO" });
     useHelmStore.setState({ section: "board", taskId: "tsk_12" as Task["id"] });
     expect(currentChatTarget(paletteSource(useHelmStore.getState()))).toEqual({ kind: "thread", threadId: "thr_task" });
@@ -496,7 +480,7 @@ describe("CommandPalette: landing view, filter pills, offline", () => {
       call: ((method: string, input: { query?: string; key?: string }) => {
         if (method === "threads.search") return Promise.resolve({ items: [{ threadId: "thr_side", title: "Slack rollout plan", kind: "side_chat", updatedAt: iso(1) }] });
         if (method === "tasks.get") return Promise.resolve({ task: task("tsk_12", "T-12", "Refund order 4821"), breadcrumbs: [] });
-        if (method === "memory.blocks.list") return Promise.resolve({ blocks: [block("blk_2", "Brief", "")] });
+        if (method === "memory.matters.search") return Promise.resolve({ matters: [matter("mtr_9", "Refunds", "Refund within 30 days")] });
         calls.push({ method, input });
         return Promise.reject(new Error("method_not_found"));
       }) as never,
@@ -505,11 +489,11 @@ describe("CommandPalette: landing view, filter pills, offline", () => {
     };
     const query: Record<string, unknown> = {};
     await loadPaletteQueryData("t-12", partial, new AbortController().signal, (patch) => Object.assign(query, patch));
-    expect(Object.keys(query).sort()).toEqual(["history", "tasks", "threadHits"]);
+    expect(Object.keys(query).sort()).toEqual(["history", "matters", "tasks", "threadHits"]);
     expect((query.tasks as Task[])[0]!.key).toBe("T-12");
     const opened: Record<string, unknown> = {};
     await loadPaletteOpenData(partial, new AbortController().signal, (patch) => Object.assign(opened, patch));
-    expect(Object.keys(opened).sort()).toEqual(["blocks", "recentHistory", "studioApps"]);
+    expect(Object.keys(opened).sort()).toEqual(["recentHistory", "studioApps"]);
 
     // A newer keystroke aborts the older search: late answers never land.
     const abort = new AbortController();

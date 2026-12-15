@@ -1,11 +1,11 @@
 import type { WebApp } from "@helm/protocol";
 import { sortWebApps } from "./browser";
 
-export type CoreSectionKey = "section:browser" | "section:board" | "section:inbox" | "section:macros";
-export type CoreSectionId = "browser" | "board" | "inbox" | "macros";
+export type CoreSectionKey = "section:browser" | "section:board" | "section:inbox" | "section:apps";
+export type CoreSectionId = "browser" | "board" | "inbox" | "apps";
 export type SidebarItemKey = CoreSectionKey | `app:${string}`;
 
-export const CORE_SECTION_KEYS: readonly CoreSectionKey[] = ["section:browser", "section:board", "section:inbox", "section:macros"];
+export const CORE_SECTION_KEYS: readonly CoreSectionKey[] = ["section:browser", "section:board", "section:inbox", "section:apps"];
 export const SIDEBAR_ORDER_STORAGE_KEY = "helm.sidebarOrder";
 
 export type SidebarEntry =
@@ -34,8 +34,8 @@ export function writeSidebarOrder(order: readonly SidebarItemKey[]): void {
 }
 
 /**
- * Resolve the user's top-level sidebar items (Web Apps + Browser / Board / Inbox / Macros).
- * Default order puts Web Apps first at the top, followed by Browser, Board, Inbox, Macros.
+ * Resolve the user's top-level sidebar items (Web Apps + Browser / Board / Inbox / Automations).
+ * Default order puts Web Apps first at the top, followed by Browser, Board, Inbox, Automations.
  * Custom drag-and-drop order is preserved while cleanly inserting newly added Web Apps.
  */
 export function resolveSidebarItems(webApps: readonly WebApp[], savedOrder: readonly SidebarItemKey[]): SidebarEntry[] {
@@ -45,7 +45,7 @@ export function resolveSidebarItems(webApps: readonly WebApp[], savedOrder: read
     "section:browser": "browser",
     "section:board": "board",
     "section:inbox": "inbox",
-    "section:macros": "macros",
+    "section:apps": "apps",
   };
 
   if (!savedOrder.length) {

@@ -1,16 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowLeft, ArrowRight, Blocks, BookOpen, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
-  History, Inbox, KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Network, Pin, Plus, Puzzle, Search, Server,
-  Settings2, Shield, ShieldAlert, Sparkles, Sun, Undo2, UserPlus, Video, Volume2, Zap,
+  ArrowLeft, ArrowRight, Blocks, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
+  Inbox, KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
+  Settings2, Shield, Sparkles, Sun, Undo2, UserPlus, Video, Volume2, Zap,
 } from "lucide-react";
 import {
-  TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type MacroSummary, type MemoryEpisode, type MemoryFact, type StudioAppSummary, type Task,
-  type ThreadSearchHit, type WorkingMemoryBlock,
+  TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type AutomationSummary, type Matter, type StudioAppSummary, type Task,
+  type ThreadSearchHit,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { activeProjects, episodePreview, episodeTitle, modKey, taskStatuses, textLabel } from "../lib/presentation";
+import { activeProjects, modKey, taskStatuses, textLabel } from "../lib/presentation";
 import { copyableTabUrl, currentTab, sortTabs, urlHost } from "../lib/browser";
 import type { BrowserBookmark, BrowserHistoryEntry } from "../lib/browser-features";
 import { copyChatDebugLink } from "../lib/chat-debug-link";
@@ -58,10 +58,10 @@ export interface PaletteItem extends PaletteSearchable {
   run: () => void | Promise<unknown>;
 }
 
-/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Apps ⌘4 (id `macros`); Agents and Memory have no number shortcut. */
+/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Apps ⌘4 (id `apps`); Agents and Memory have no number shortcut. */
 const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
-  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "macros", label: "Apps", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Chat", icon: MessagesSquare },
+  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "apps", label: "Apps", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Chat", icon: MessagesSquare },
   { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
 ];
 const sectionIcon = (section: string) => sectionItems.find((item) => item.id === section)?.icon ?? (section === "settings" ? Settings2 : Globe);
@@ -70,24 +70,23 @@ const sectionIcon = (section: string) => sectionItems.find((item) => item.id ===
 export interface PaletteRemote {
   threadHits: ThreadSearchHit[];
   tasks: Task[];
-  facts: MemoryFact[];
-  episodes: MemoryEpisode[];
+  /** Matters found by `memory.matters.search` for the typed text. */
+  matters: Matter[];
   studioApps: StudioAppSummary[];
-  macros: MacroSummary[];
-  blocks?: WorkingMemoryBlock[];
+  automations: AutomationSummary[];
   clips: ClipRecord[];
   browserHistory: BrowserHistoryEntry[];
 }
 
 export const emptyPaletteRemote = (): PaletteRemote => ({
-  threadHits: [], tasks: [], facts: [], episodes: [], studioApps: [], macros: [], clips: [], browserHistory: [],
+  threadHits: [], tasks: [], matters: [], studioApps: [], automations: [], clips: [], browserHistory: [],
 });
 
 /** The store fields the palette reads (selected shallowly so streaming deltas never re-render it). */
 export const paletteSource = (state: HelmState) => ({
   tasks: state.tasks, history: state.history, threads: state.threads, roles: state.roles, defaultRoleId: state.defaultRoleId, runs: state.runs,
-  facts: state.facts, episodes: state.episodes, blocks: state.blocks, webApps: state.webApps, browserTabs: state.browserTabs, activeAppTabs: state.activeAppTabs,
-  browserBookmarks: state.browserBookmarks, browserTabMeta: state.browserTabMeta, navHistory: state.navHistory, decisions: state.decisions,
+  matters: state.matters, webApps: state.webApps, browserTabs: state.browserTabs, activeAppTabs: state.activeAppTabs,
+  browserBookmarks: state.browserBookmarks, browserTabMeta: state.browserTabMeta, navHistory: state.navHistory,
   secretRequests: state.secretRequests, pods: state.pods, podConfig: state.podConfig, podMode: state.podMode, origin: state.origin, projects: state.projects,
   activeProjectId: state.activeProjectId, quiet: state.quiet, section: state.section, threadId: state.threadId, agentRoleId: state.agentRoleId,
   taskId: state.taskId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId, settingsTab: state.settingsTab, appsMode: state.appsMode,
@@ -137,7 +136,7 @@ export function currentChatTarget(source: Pick<PaletteSource, "section" | "threa
     const threadId = source.threadId ?? source.threads.find((item) => item.roleId === source.agentRoleId && item.kind === "role_main")?.id;
     if (threadId) return { kind: "thread", threadId };
   }
-  if (source.section === "macros" && source.appsMode === "apps" && source.viewDetail?.section === "macros" && source.viewDetail.entityId.startsWith("app_")) {
+  if (source.section === "apps" && source.appsMode === "apps" && source.viewDetail?.section === "apps" && source.viewDetail.entityId.startsWith("app_")) {
     return { kind: "studio", appId: source.viewDetail.entityId };
   }
   return undefined;
@@ -147,13 +146,13 @@ export function currentChatTarget(source: Pick<PaletteSource, "section" | "threa
 export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, opts: PaletteOptions): PaletteItem[] {
   const store = useHelmStore.getState();
   const {
-    openTask, openThread, openFact, navigate, openSettings, openWebApp, openBrowser, openBrowserTab, openWebAppModal,
-    openProjectModal, setActiveProject, openStudioApp, openMacro, openClip, openMemoryBlock, openMemoryEpisode, openNavLocation, pinPod, setPodMode, notify,
+    openTask, openThread, navigate, openSettings, openWebApp, openBrowser, openBrowserTab, openWebAppModal,
+    openProjectModal, setActiveProject, openStudioApp, openAutomation, openClip, openMatter, openNavLocation, pinPod, setPodMode, notify,
   } = store;
   const items: PaletteItem[] = [];
   const push = (...rows: PaletteItem[]) => { items.push(...rows); };
   const roleName = (id: string | undefined) => source.roles.find((role) => role.id === id)?.name;
-  const inboxWaiting = source.decisions.filter((item) => item.status === "pending").length + source.secretRequests.filter((item) => item.status === "pending").length;
+  const inboxWaiting = source.secretRequests.filter((item) => item.status === "pending").length;
   const currentUrl = copyableTabUrl(currentTab(source)?.url);
   const resolvedTheme = resolveTheme(opts.theme);
 
@@ -188,11 +187,11 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     meta: app.publishedRevision === null ? "Studio · draft" : "Studio App", keywords: ["studio", "app", "chat", app.id], recencyMs: ms(app.updatedAt),
     icon: <Sparkles size={15} />, run: () => openStudioApp(app.id),
   })));
-  push(...remote.macros.map(({ manifest }): PaletteItem => ({
-    key: `macro:${manifest.id}`, category: "apps", group: manifest.kind === "ui" ? "Scripted Apps" : "Automations", title: manifest.name,
+  push(...remote.automations.map(({ manifest }): PaletteItem => ({
+    key: `automation:${manifest.id}`, category: "apps", group: manifest.kind === "ui" ? "Scripted Apps" : "Automations", title: manifest.name,
     subtitle: clip(manifest.description, 90), meta: manifest.kind === "ui" ? "Scripted App" : "Automation",
-    keywords: [manifest.id, manifest.scope, manifest.kind === "ui" ? "scripted app" : "automation macro", ...manifest.tags], recencyMs: ms(manifest.updatedAt),
-    icon: manifest.kind === "ui" ? <LayoutDashboard size={15} /> : <Zap size={15} />, run: () => openMacro(manifest.id, manifest.kind),
+    keywords: [manifest.id, manifest.scope, manifest.kind === "ui" ? "scripted app" : "automation", ...manifest.tags], recencyMs: ms(manifest.updatedAt),
+    icon: manifest.kind === "ui" ? <LayoutDashboard size={15} /> : <Zap size={15} />, run: () => openAutomation(manifest.id, manifest.kind),
   })));
 
   /* ---- Chats: agents, threads, deep message matches ---- */
@@ -237,38 +236,20 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     boost: task.status === "archived" || task.status === "shipped" ? -4 : 0, remote: remoteTaskIds.has(task.id),
     icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
   })));
-  push(...source.decisions.filter((item) => item.status === "pending").map((decision): PaletteItem => ({
-    key: `decision:${decision.id}`, category: "tasks", group: "Inbox", title: decision.summary, subtitle: `${decision.actionTool} · ${decision.requesterName || roleName(decision.roleId) || "Agent"}`,
-    meta: "Needs approval", keywords: [decision.actionTool, decision.actionTarget, decision.riskClass, "approval", "inbox", "decision"], recencyMs: ms(decision.createdAt), boost: 4,
-    icon: <ShieldAlert size={15} />, run: () => navigate("inbox"),
-  })));
   push(...source.secretRequests.filter((item) => item.status === "pending").map((request): PaletteItem => ({
     key: `secret:${request.id}`, category: "tasks", group: "Inbox", title: request.title, subtitle: request.reason, meta: "Secret request",
     keywords: ["secret", "inbox", "credential", ...request.fields.map((field) => field.label)], recencyMs: ms(request.createdAt), boost: 4,
     icon: <KeyRound size={15} />, run: () => navigate("inbox"),
   })));
 
-  /* ---- Memory: facts, episodes, working blocks ---- */
-  const facts = [...new Map([...source.facts, ...remote.facts].map((fact) => [fact.id, fact])).values()];
-  const remoteFactIds = new Set(remote.facts.map((fact) => fact.id));
-  push(...facts.map((fact): PaletteItem => ({
-    key: `fact:${fact.id}`, category: "memory", group: "Facts", title: `${fact.entity} — ${fact.object}`, meta: fact.predicate,
-    keywords: [fact.entity, fact.predicate, "fact"], recencyMs: ms(fact.ingestedAt), remote: remoteFactIds.has(fact.id),
-    icon: <Network size={15} />, run: () => openFact(fact.entity),
-  })));
-  const episodes = [...new Map([...source.episodes, ...remote.episodes].map((episode) => [episode.id, episode])).values()];
-  const remoteEpisodeIds = new Set(remote.episodes.map((episode) => episode.id));
-  push(...episodes.map((episode): PaletteItem => ({
-    key: `episode:${episode.id}`, category: "memory", group: "Episodes", title: episodeTitle(episode),
-    subtitle: clip(episodePreview(episode.snippet ?? episode.content, 140), 140), meta: textLabel(episode.kind),
-    keywords: [episode.kind, "episode", "memory", episode.content.slice(0, 400)], recencyMs: ms(episode.occurredAt), remote: remoteEpisodeIds.has(episode.id),
-    icon: <History size={15} />, run: () => openMemoryEpisode(episode),
-  })));
-  push(...(remote.blocks ?? source.blocks).map((block): PaletteItem => ({
-    key: `block:${block.id}`, category: "memory", group: "Working memory", title: block.label,
-    subtitle: [textLabel(block.scope), clip(block.content.replace(/\s+/g, " ").trim(), 100)].filter(Boolean).join(" · "), meta: "Block",
-    keywords: [block.scope, "working memory", "block", block.content.slice(0, 400)], recencyMs: ms(block.updatedAt),
-    icon: <BookOpen size={15} />, run: () => openMemoryBlock(block.id),
+  /* ---- Memory: Matters (recent ones locally, older ones through search) ---- */
+  const matters = [...new Map([...source.matters.filter((m) => !m.archivedAt), ...remote.matters].map((m) => [m.id, m])).values()];
+  const remoteMatterIds = new Set(remote.matters.map((m) => m.id));
+  push(...matters.map((matter): PaletteItem => ({
+    key: `matter:${matter.id}`, category: "memory", group: "Memories", title: matter.title, subtitle: clip(matter.summary, 140),
+    meta: matter.archivedAt ? "Archived" : "Memory",
+    keywords: ["memory", "remember", ...matter.associations.map((a) => a.entityType)], recencyMs: ms(matter.lastOccurredAt), remote: remoteMatterIds.has(matter.id),
+    icon: <Brain size={15} />, run: () => openMatter(matter.id),
   })));
 
   /* ---- History: recently visited, bookmarks, browser history, clips ---- */
@@ -286,7 +267,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     const label = navLocationLabel(location, world);
     push({
       key: `nav:${JSON.stringify(location)}`, category: "history", group: "Recently visited", title: label,
-      subtitle: location.section === "app" ? "Web App" : textLabel(location.section === "macros" ? "Apps" : location.section), meta: index === 0 ? "Previous" : undefined,
+      subtitle: location.section === "app" ? "Web App" : textLabel(location.section === "apps" ? "Apps" : location.section), meta: index === 0 ? "Previous" : undefined,
       // Ranked below the tab / app / task it points at (same destination); the landing view keeps their order.
       keywords: ["recent", "visited", "back"], boost: -3,
       icon: app ? <WebAppIcon app={app} /> : <Icon size={15} />, run: () => openNavLocation(location),
@@ -447,8 +428,8 @@ export function paletteSections(items: readonly PaletteItem[], query: string, ca
 /* Remote data: fetched on open (cached briefly) and per query               */
 /* ------------------------------------------------------------------------ */
 
-export type OpenData = Pick<PaletteRemote, "studioApps" | "macros" | "blocks" | "clips"> & { recentHistory: BrowserHistoryEntry[] };
-export type QueryData = Pick<PaletteRemote, "threadHits" | "tasks" | "facts" | "episodes"> & { history: BrowserHistoryEntry[] };
+export type OpenData = Pick<PaletteRemote, "studioApps" | "automations" | "clips"> & { recentHistory: BrowserHistoryEntry[] };
+export type QueryData = Pick<PaletteRemote, "threadHits" | "tasks" | "matters"> & { history: BrowserHistoryEntry[] };
 
 /** What the loaders talk to (the live store in the app; fakes in tests). */
 export interface PaletteFetchDeps {
@@ -458,7 +439,7 @@ export interface PaletteFetchDeps {
 }
 
 /**
- * Lists the palette loads when it opens: Studio Apps, Scripted Apps / Automations, working blocks, Clips and recent
+ * Lists the palette loads when it opens: Studio Apps, Scripted Apps / Automations, Clips and recent
  * browser history. Each lands through `merge` as soon as it arrives; a failing or missing method (offline pod, older
  * pod, plain browser) is simply skipped. Never rejects.
  */
@@ -466,8 +447,7 @@ export async function loadPaletteOpenData(deps: PaletteFetchDeps, signal: AbortS
   const land = (patch: Partial<OpenData>) => { if (!signal.aborted) merge(patch); };
   await Promise.allSettled([
     deps.callSystem("studio.list", {}, signal).then(({ items }) => land({ studioApps: items })),
-    deps.callSystem("macros.list", {}, signal).then(({ items }) => land({ macros: items })),
-    deps.call("memory.blocks.list", {}, signal).then(({ blocks }) => land({ blocks })),
+    deps.callSystem("automations.list", {}, signal).then(({ items }) => land({ automations: items })),
     deps.callSystem("clips.list", {}, signal).then(({ clips }) => land({ clips })),
     deps.nativeBrowser?.listHistory ? deps.nativeBrowser.listHistory({ limit: 200 }).then((recentHistory) => land({ recentHistory })) : Promise.resolve(),
   ]);
@@ -475,7 +455,7 @@ export async function loadPaletteOpenData(deps: PaletteFetchDeps, signal: AbortS
 
 /**
  * Pod-side search for typed text: task by key (`T-12`) or `tasks.list`, `threads.search` (message contents),
- * `memory.search` (facts + episodes) and native browser history. Same contract as `loadPaletteOpenData`.
+ * `memory.matters.search` (Matters) and native browser history. Same contract as `loadPaletteOpenData`.
  */
 export async function loadPaletteQueryData(text: string, deps: PaletteFetchDeps, signal: AbortSignal, merge: (patch: Partial<QueryData>) => void): Promise<void> {
   const land = (patch: Partial<QueryData>) => { if (!signal.aborted) merge(patch); };
@@ -486,7 +466,7 @@ export async function loadPaletteQueryData(text: string, deps: PaletteFetchDeps,
   await Promise.allSettled([
     taskRequest.then((tasks) => land({ tasks })),
     deps.call("threads.search", { query: text, limit: 12 }, signal).then(({ items }) => land({ threadHits: items })),
-    deps.call("memory.search", { query: text, limit: 8 }, signal).then(({ hits, episodes }) => land({ facts: hits.map((hit) => hit.fact), episodes: episodes ?? [] })),
+    deps.call("memory.matters.search", { query: text, limit: 8 }, signal).then(({ matters }) => land({ matters })),
     deps.nativeBrowser?.listHistory ? deps.nativeBrowser.listHistory({ query: text, limit: 20 }).then((history) => land({ history })) : Promise.resolve(),
   ]);
 }
@@ -552,8 +532,8 @@ export function CommandPalette({ close, newTask, newAgent }: { close: () => void
     const history = new Map<string, BrowserHistoryEntry>();
     for (const entry of [...(found.history ?? []), ...(open.recentHistory ?? [])]) if (!history.has(entry.url)) history.set(entry.url, entry);
     return {
-      threadHits: found.threadHits ?? [], tasks: found.tasks ?? [], facts: found.facts ?? [], episodes: found.episodes ?? [],
-      studioApps: open.studioApps ?? [], macros: open.macros ?? [], blocks: open.blocks, clips: open.clips ?? [], browserHistory: [...history.values()],
+      threadHits: found.threadHits ?? [], tasks: found.tasks ?? [], matters: found.matters ?? [],
+      studioApps: open.studioApps ?? [], automations: open.automations ?? [], clips: open.clips ?? [], browserHistory: [...history.values()],
     };
   }, [found, open]);
   // The shell passes fresh callbacks each render: read them through a ref so items only rebuild when data changes.

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { ArrowUpRight, Check, ChevronDown, FileText, Globe, Inbox, Lightbulb, Link2, ListChecks, ListTodo, X } from "lucide-react";
+import { ArrowUpRight, FileText, Globe, Inbox, Lightbulb, Link2, ListChecks, ListTodo, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentId, type AgentRole, type PodBrowserTab, type ThreadId, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
@@ -166,85 +166,32 @@ export function drawerStarterPrompts(hasTab: boolean): StarterPrompt[] {
     ];
 }
 
-/**
- * Drawer header agent picker: avatar + name + chevron (and a quiet dot when any agent waits on you).
- * Opens a compact listbox matching the composer's model switcher.
- */
-export function AgentSwitcher({ roles, role, running = false, waiting, onPick, defaultOpen = false }: {
-  roles: readonly AgentRole[]; role?: AgentRole; running?: boolean; waiting?: ReadonlySet<string>;
-  onPick: (id: AgentId) => void; defaultOpen?: boolean;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  const root = useRef<HTMLDivElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } };
-    document.addEventListener("mousedown", away);
-    window.addEventListener("keydown", escape, true);
-    requestAnimationFrame(() => (list.current?.querySelector<HTMLElement>('[aria-selected="true"]') ?? list.current?.querySelector<HTMLElement>("[role=option]"))?.focus());
-    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
-  }, [open]);
-  const moveFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    event.preventDefault();
-    const options = [...(list.current?.querySelectorAll<HTMLElement>("[role=option]") ?? [])];
-    const index = options.indexOf(document.activeElement as HTMLElement);
-    options[(index + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length]?.focus();
-  };
-  const anyWaiting = !!waiting?.size;
-  return <div ref={root} className="relative min-w-0 flex-1" data-agent-switcher>
-    <button type="button" aria-label="Agent" aria-haspopup="listbox" aria-expanded={open} disabled={!roles.length}
-      title={role ? `${role.name} — switch agent` : "No agents"} onClick={() => setOpen((value) => !value)}
-      className={cx("inline-flex h-8 max-w-full min-w-0 items-center gap-2 rounded-lg pr-1.5 pl-1 text-left transition-colors hover:bg-hover disabled:opacity-50", open && "bg-hover")}>
-      <RoleAvatar slug={role?.slug} size="sm" live={running} />
-      <span className="min-w-0 truncate text-sm font-semibold text-fg">{role?.name ?? "No agents"}</span>
-      {role && role.kind !== "permanent" && <span className="shrink-0 text-2xs text-fg-3">temp</span>}
-      {anyWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" data-drawer-waiting
-        aria-label="An agent needs your approval or input" title="An agent needs your approval or input — pick it below" />}
-      <ChevronDown size={13} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-180")} />
-    </button>
-    {open && <div ref={list} role="listbox" aria-label="Agents" onKeyDown={moveFocus}
-      className="absolute top-[calc(100%+6px)] left-0 z-50 flex max-h-[min(360px,60vh)] w-[260px] max-w-[calc(100vw-24px)] flex-col gap-0.5 overflow-y-auto rounded-xl border border-line-2 bg-raised p-1.5 shadow-pop animate-pop-in">
-      <p className="px-2 pt-1 pb-1.5 text-[10px] font-semibold tracking-[0.06em] text-fg-3 uppercase">Agents</p>
-      {roles.map((item) => {
-        const selected = item.id === role?.id;
-        const needs = waiting?.has(item.id);
-        return <button key={item.id} type="button" role="option" aria-selected={selected} data-waiting={needs || undefined}
-          aria-label={`${item.name}${item.kind !== "permanent" ? " (temp)" : ""}${needs ? ", needs approval" : ""}`}
-          onClick={() => { onPick(item.id); setOpen(false); }}
-          className={cx("flex h-9 min-w-0 shrink-0 items-center gap-2.5 rounded-lg px-2 text-left text-sm outline-none transition-colors focus-visible:bg-hover",
-            selected ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-          <RoleAvatar slug={item.slug} size="sm" />
-          <span className="min-w-0 flex-1 truncate">{item.name}</span>
-          {item.kind !== "permanent" && <span className="shrink-0 text-2xs text-fg-3">temp</span>}
-          {needs && <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-warn">
-            <span aria-hidden className="size-1.5 rounded-full bg-warn" />Needs approval</span>}
-          {selected && <Check size={13} className="shrink-0 text-fg" />}
-        </button>;
-      })}
-    </div>}
+/** The drawer's title: Helm (one agent) with live / needs-you markers. */
+export function HelmDrawerTitle({ role, running = false, waiting = false }: { role?: AgentRole; running?: boolean; waiting?: boolean }) {
+  return <div className="inline-flex h-8 min-w-0 flex-1 items-center gap-2 pl-1" data-helm-title>
+    <RoleAvatar slug={role?.slug} size="sm" live={running} />
+    <span className="min-w-0 truncate text-sm font-semibold text-fg">{role ? "Helm" : "Helm is not set up"}</span>
+    {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" data-drawer-waiting
+      aria-label="Helm needs your input" title="Helm needs your input" />}
   </div>;
 }
 
-/** Collapsible right-hand chat with any agent, docked beside a Web App or Browser tab. */
+/** Collapsible right-hand chat with Helm, docked beside a Web App or Browser tab. */
 export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
-  const { roles, role, thread, running, setAgentDrawerRole, toggleAgentDrawer, openAgent, browserTabs, webApps, waitingIds } = useHelmStore(useShallow((state) => {
+  const { role, thread, running, toggleAgentDrawer, openAgent, browserTabs, webApps, waiting } = useHelmStore(useShallow((state) => {
     const role = (state.agentDrawerRoleId && state.roles.find((item) => item.id === state.agentDrawerRoleId)) || defaultRoleOf(state);
     const own = role ? state.threads.filter((item) => item.roleId === role.id) : [];
     const thread = own.find((item) => item.kind === "role_main")
       ?? own.filter((item) => item.status === "active").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     return {
-      roles: state.roles, role, thread,
+      role, thread,
       running: !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)),
-      setAgentDrawerRole: state.setAgentDrawerRole, toggleAgentDrawer: state.toggleAgentDrawer, openAgent: state.openAgent,
+      toggleAgentDrawer: state.toggleAgentDrawer, openAgent: state.openAgent,
       browserTabs: state.browserTabs, webApps: state.webApps,
-      // Agents with a pending approval / secure input (joined, so the selector stays shallow-stable).
-      waitingIds: state.roles.filter((item) => isWaiting(roleWaiting(state, item.id))).map((item) => item.id).join("\n"),
+      // A pending secure-input request anywhere in Helm's chats.
+      waiting: state.roles.some((item) => isWaiting(roleWaiting(state, item.id))),
     };
   }));
-  const waiting = waitingIds ? new Set(waitingIds.split("\n")) : undefined;
   const { width, handle } = useDrawerWidth();
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
   const [seed, setSeed] = useState<ComposerSeed>();
@@ -258,25 +205,25 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
       aria-valuemax={DRAWER_MAX_WIDTH} aria-valuenow={width} tabIndex={0} title="Drag to resize · double-click to reset" data-drawer-resize {...handle}
       className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none outline-none after:absolute after:inset-y-0 after:left-[3px] after:w-px after:bg-transparent after:transition-colors hover:after:bg-line-2 focus-visible:after:bg-info" />
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-line pr-2 pl-2">
-      <AgentSwitcher roles={roles} role={role} running={running} waiting={waiting} onPick={setAgentDrawerRole} />
+      <HelmDrawerTitle role={role} running={running} waiting={waiting} />
       {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
       {role && <button type="button" className="icon-btn" title="Open full view" aria-label="Open full view" onClick={() => openAgent(role.id)}>
         <ArrowUpRight size={14} /></button>}
       <button type="button" className="icon-btn" title={`Close (${modKey}J)`} aria-label="Close agent drawer" onClick={() => toggleAgentDrawer(false)}><X size={14} /></button>
     </header>
     {(() => {
-      const welcome = role && <ChatWelcome compact slug={role.slug} title={`Ask ${role.name}`}
+      const welcome = role && <ChatWelcome compact slug={role.slug} title="Ask Helm"
         prompts={drawerStarterPrompts(!!attached)} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}>
-        {attached ? "Ask about this page, or hand off work that needs it." : "Check in, or hand off work. Your first message opens the agent’s main thread."}
+        {attached ? "Ask about this page, or hand off work that needs it." : "Check in, or hand off work. Your first message opens Helm’s main thread."}
       </ChatWelcome>;
       return thread ? <ThreadMessages key={thread.id} threadId={thread.id} variant="drawer" emptyState={welcome} />
         : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
-          {welcome || <EmptyState compact title="No agents yet">Create an agent from the sidebar.</EmptyState>}
+          {welcome || <EmptyState compact title="Helm is not set up">Connect a model in Chat to start.</EmptyState>}
         </div>;
     })()}
     {role && <div className="shrink-0 px-3 pb-3">
       {thread && <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />}
-      <Composer key={role.id} placeholder={`Ask ${role.name}…`} disabled={thread?.status === "archived"} seed={seed}
+      <Composer key={role.id} placeholder="Ask Helm…" disabled={thread?.status === "archived"} seed={seed}
         hint={browserTabs.length ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={contextTabId} />
           : <><Kbd>↵</Kbd> send</>}
         actions={<ModelSwitcher role={role} compact disabled={thread?.status === "archived"} />}

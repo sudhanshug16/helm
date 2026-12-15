@@ -70,7 +70,7 @@ export const STARTER_MASTER_TEMPLATE: HubMasterTemplateInput = {
     dictionaryWords: ["Helm", "Kubernetes", "PostgreSQL", "GitHub"],
     snippets: [{ trigger: "my standup template", expansion: "Yesterday:\nToday:\nBlockers:" }],
   },
-  pinnedSharedMacros: [],
+  pinnedSharedAutomations: [],
   onboardingSteps: [
     { id: "connect-chat", title: "Sign in to Team Chat", description: "Open the Team Chat web app in Helm's sidebar and sign in.", kind: "web_app", refId: "team-chat" },
     { id: "github-token", title: "Add your GitHub token", description: "Lets the GitHub MCP server act on your behalf.", kind: "secret", refId: "github_token" },

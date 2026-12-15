@@ -4,13 +4,11 @@ import {
   allowanceCovers,
   Allowance,
   AndroidCommand,
-  BUILDER_ROLE,
   canTransitionTask,
   ChromeExtMessage,
   compareHlc,
   DecisionRequest,
   decodeHlc,
-  DEFAULT_ROLE_PACKS,
   encodeHlc,
   evaluatePolicy,
   EventRoutingRule,
@@ -18,7 +16,6 @@ import {
   globMatch,
   HelmServerFrame,
   HelmStreamEvent,
-  instantiateDefaultRolePacks,
   isFactCurrent,
   isIdOf,
   isPRReadyToShip,
@@ -43,6 +40,7 @@ import {
   ulid,
   ulidTime,
 } from "../index";
+import { BUILDER_ROLE, DEFAULT_ROLE_PACKS, instantiateDefaultRolePacks } from "../role-fixtures";
 
 const NOW = "2026-12-07T12:00:00.000Z";
 
@@ -147,7 +145,9 @@ describe("agents", () => {
     expect(Thread.safeParse({ ...base, kind: "side_chat", branchFromMessageId: newId("message") }).success).toBe(false);
   });
 
-  test("default role packs: five roles, valid, unique slugs, no secrets", () => {
+  test("legacy persona fixtures: five roles, valid, unique slugs, no secrets, never exported from the index", async () => {
+    const index = await import("../index");
+    for (const name of ["DEFAULT_ROLE_PACKS", "ORCHESTRATOR_ROLE", "BUILDER_ROLE", "instantiateDefaultRolePacks"]) expect(name in index).toBe(false);
     expect(DEFAULT_ROLE_PACKS.map((r) => r.slug)).toEqual(["orchestrator", "builder", "support", "bizops", "growth"]);
     const roles = instantiateDefaultRolePacks(NOW);
     for (const role of roles) {

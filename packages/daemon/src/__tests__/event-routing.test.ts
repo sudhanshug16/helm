@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, ORCHESTRATOR_ROLE, newId } from "@helm/protocol";
+import { DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, newId } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { EventBus } from "../events/bus";
 import { InternalEvents } from "../events/internal-events";
 import { silentLogger } from "../util/log";
@@ -152,7 +153,7 @@ test("internal lifecycle events dedupe and leave the catch-all idle", () => {
     ]);
     expect(events.every((e) => e.status === "pending" && e.connectorId === "conn_00000000000000000000000007")).toBe(true);
     expect(events.find((e) => e.channelOrRepo === "run.failed")).toMatchObject({
-      dedupeKey: `run.failed:${first.id}`, summary: "Main failed: network", payload: { runId: first.id, error: "network" },
+      dedupeKey: `run.failed:${first.id}`, summary: "Helm failed: network", payload: { runId: first.id, error: "network" },
     });
     expect(events.find((e) => e.channelOrRepo === "task.overdue")).toMatchObject({
       dedupeKey: `task.overdue:${task.id}:2026-12-08`, payload: { taskId: task.id },

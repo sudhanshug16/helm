@@ -1,57 +1,48 @@
-import type { AgentRole, DecisionRequest, ProjectId, SecretRequest, Task, Thread } from "@helm/protocol";
+import type { AgentRole, ProjectId, SecretRequest, Task, Thread } from "@helm/protocol";
 import { matchesProject } from "./presentation";
 
-/** What a role / thread / task is waiting on from the owner. */
+/**
+ * What a role / thread / task is waiting on from the owner: secure-input requests. (High-impact actions no
+ * longer park on approval cards; the agent asks in plain chat.)
+ */
 export interface Waiting {
-  approvals: number;
   secrets: number;
 }
 
-export const NOT_WAITING: Waiting = { approvals: 0, secrets: 0 };
+export const NOT_WAITING: Waiting = { secrets: 0 };
 
-export const isWaiting = (waiting: Waiting) => waiting.approvals + waiting.secrets > 0;
+export const isWaiting = (waiting: Waiting) => waiting.secrets > 0;
 
-/** "Approval needed" / "Needs input" / "N waiting" — the one label every list uses. */
+/** "Needs input" / "N waiting" — the one label every list uses. */
 export function waitingLabel(waiting: Waiting): string {
-  const total = waiting.approvals + waiting.secrets;
-  if (total > 1) return `${total} waiting`;
-  return waiting.approvals ? "Approval needed" : "Needs input";
+  return waiting.secrets > 1 ? `${waiting.secrets} waiting` : "Needs input";
 }
 
-type Pending = { decisions: readonly DecisionRequest[]; secretRequests: readonly SecretRequest[] };
+type Pending = { secretRequests: readonly SecretRequest[] };
 
-/** Pending decisions and secret requests for one agent. */
-export function roleWaiting({ decisions, secretRequests }: Pending, roleId: AgentRole["id"]): Waiting {
-  return {
-    approvals: decisions.filter((item) => item.status === "pending" && item.roleId === roleId).length,
-    secrets: secretRequests.filter((item) => item.status === "pending" && item.roleId === roleId).length,
-  };
+/** Pending secret requests for one agent. */
+export function roleWaiting({ secretRequests }: Pending, roleId: AgentRole["id"]): Waiting {
+  return { secrets: secretRequests.filter((item) => item.status === "pending" && item.roleId === roleId).length };
 }
 
 /** Pending items raised in this thread, or on the task the thread is linked to. */
-export function threadWaiting({ decisions, secretRequests }: Pending, thread: Pick<Thread, "id" | "taskId">): Waiting {
+export function threadWaiting({ secretRequests }: Pending, thread: Pick<Thread, "id" | "taskId">): Waiting {
   const matches = (item: { threadId?: Thread["id"]; taskId?: Task["id"] }) => item.threadId === thread.id || (!!thread.taskId && item.taskId === thread.taskId);
-  return {
-    approvals: decisions.filter((item) => item.status === "pending" && matches(item)).length,
-    secrets: secretRequests.filter((item) => item.status === "pending" && matches(item)).length,
-  };
+  return { secrets: secretRequests.filter((item) => item.status === "pending" && matches(item)).length };
 }
 
 /** Pending items for a task — linked directly, or raised in its task thread. */
-export function taskWaiting({ decisions, secretRequests }: Pending, task: Pick<Task, "id" | "threadId">): Waiting {
+export function taskWaiting({ secretRequests }: Pending, task: Pick<Task, "id" | "threadId">): Waiting {
   const matches = (item: { threadId?: Thread["id"]; taskId?: Task["id"] }) => item.taskId === task.id || (!!task.threadId && item.threadId === task.threadId);
-  return {
-    approvals: decisions.filter((item) => item.status === "pending" && matches(item)).length,
-    secrets: secretRequests.filter((item) => item.status === "pending" && matches(item)).length,
-  };
+  return { secrets: secretRequests.filter((item) => item.status === "pending" && matches(item)).length };
 }
 
 /**
  * The thread to open when clicking a waiting agent: the oldest pending item's thread (or its task's thread),
- * so the inline DecisionCard / SecretRequestCard is the first thing you see. Undefined when nothing maps to a thread.
+ * so the inline SecretRequestCard is the first thing you see. Undefined when nothing maps to a thread.
  */
-export function waitingThreadFor({ decisions, secretRequests }: Pending, roleThreads: readonly Thread[], roleId: AgentRole["id"]): Thread | undefined {
-  const pending = [...decisions, ...secretRequests]
+export function waitingThreadFor({ secretRequests }: Pending, roleThreads: readonly Thread[], roleId: AgentRole["id"]): Thread | undefined {
+  const pending = [...secretRequests]
     .filter((item) => item.status === "pending" && item.roleId === roleId)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   for (const item of pending) {
@@ -63,18 +54,18 @@ export function waitingThreadFor({ decisions, secretRequests }: Pending, roleThr
 }
 
 /** Sidebar dots: does any agent / any task have something waiting? */
-export function anyAgentWaiting({ decisions, secretRequests }: Pending): boolean {
-  return decisions.some((item) => item.status === "pending") || secretRequests.some((item) => item.status === "pending");
+export function anyAgentWaiting({ secretRequests }: Pending): boolean {
+  return secretRequests.some((item) => item.status === "pending");
 }
 
-export function anyTaskWaiting({ decisions, secretRequests }: Pending, tasks: readonly Pick<Task, "id" | "threadId">[]): boolean {
-  const pending = [...decisions, ...secretRequests].filter((item) => item.status === "pending" && (item.taskId || item.threadId));
+export function anyTaskWaiting({ secretRequests }: Pending, tasks: readonly Pick<Task, "id" | "threadId">[]): boolean {
+  const pending = secretRequests.filter((item) => item.status === "pending" && (item.taskId || item.threadId));
   if (!pending.length) return false;
   return tasks.some((task) => pending.some((item) => item.taskId === task.id || (!!task.threadId && item.threadId === task.threadId)));
 }
 
 /**
- * Board tasks waiting on a human, not a tool approval: product questions (`needs_decision`) and UX PRs ready for
+ * Board tasks waiting on a human: product questions (`needs_decision`) and UX PRs ready for
  * review. Scoped to the active project lens, newest activity first.
  */
 export function tasksNeedingYou(tasks: readonly Task[], activeProjectId: ProjectId | null): Task[] {

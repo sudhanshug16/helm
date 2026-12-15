@@ -5,7 +5,7 @@ import { EmptyState } from "./ui";
 
 /** Sidebar / title-bar icon of each poppable section. */
 export const POPOUT_SECTION_ICONS: Record<PopoutSectionId, LucideIcon> = {
-  browser: Globe, board: LayoutGrid, inbox: Inbox, macros: Blocks, agents: MessageSquare, clips: Video, memory: Brain, settings: Settings2,
+  browser: Globe, board: LayoutGrid, inbox: Inbox, apps: Blocks, agents: MessageSquare, clips: Video, memory: Brain, settings: Settings2,
 };
 
 export const popoutTargetIcon = (target: PopoutTarget): LucideIcon =>

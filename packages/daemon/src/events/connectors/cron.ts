@@ -18,7 +18,7 @@ interface CronFields {
   dowRestricted: boolean;
 }
 
-const MACROS: Record<string, string> = {
+const AUTOMATIONS: Record<string, string> = {
   "@yearly": "0 0 1 1 *",
   "@annually": "0 0 1 1 *",
   "@monthly": "0 0 1 * *",
@@ -62,7 +62,7 @@ function parseField(src: string, min: number, max: number, names?: string[]): Se
 }
 
 export function parseCron(expr: string): CronFields {
-  const parts = (MACROS[expr.trim()] ?? expr).trim().split(/\s+/);
+  const parts = (AUTOMATIONS[expr.trim()] ?? expr).trim().split(/\s+/);
   if (parts.length !== 5) throw new Error(`cron needs 5 fields: "${expr}"`);
   const [m, h, dom, mon, dow] = parts as [string, string, string, string, string];
   const dowSet = parseField(dow, 0, 7, DAYS);

@@ -1,9 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import {
-  instantiateDefaultRolePacks, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest,
-  DaemonSystemMethods, slugifyProjectName, type AgentId, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
-  type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand,
-} from "@helm/protocol";
+import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type AgentId, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand } from "@helm/protocol";
+import { instantiateDefaultRolePacks } from "@helm/protocol/role-fixtures";
 import type { ServerWebSocket } from "bun";
 import { applyEvent, readActiveProject, useHelmStore, validActiveProject } from "../../store/useHelmStore";
 import { emptyPodConfig } from "../pod-config";
@@ -77,7 +74,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     "routing.rules.list": () => ({ rules: [] }),
     "connectors.list": () => ({ connectors: [] }),
     "allowances.list": () => page([]),
-    "memory.proposals.list": () => page([]),
+    "memory.matters.list": () => page([]),
     "events.list": () => page([]),
     "tasks.create": (input: { title: string; domain: Task["domain"]; status: Task["status"]; ownerRoleId?: Task["ownerRoleId"]; projectId?: ProjectId }) => {
       const now = nowIso();
@@ -273,7 +270,7 @@ test("the store starts idle and has no workspace until a pod connects", () => {
   expect(initial.mode).toBe("idle");
   expect(initial.tasks).toEqual([]);
   expect(initial.roles).toEqual([]);
-  expect(initial.decisions).toEqual([]);
+  expect(initial.habits).toEqual([]);
   expect(initial.runs).toEqual([]);
 });
 

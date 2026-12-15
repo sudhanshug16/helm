@@ -2,15 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  ACP_DEFAULT_MODEL,
-  BUILDER_ROLE,
-  DEFAULT_AGENT_SETTING_KEY,
-  DEFAULT_CATCH_ALL_RULE_ID,
-  DEFAULT_MAIN_AGENT_ID,
-  SUPPORT_ROLE,
-  type HelmStreamEvent,
-} from "@helm/protocol";
+import { ACP_DEFAULT_MODEL, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, type HelmStreamEvent } from "@helm/protocol";
+import { BUILDER_ROLE, SUPPORT_ROLE, DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 import { HelmCore } from "../core";
 import { makeCore, replicatedSnapshot, syncPair } from "./helpers";
 
@@ -41,13 +34,13 @@ describe("ensureDefaultMainAgent", () => {
     expect(core.getDefaultRoleId()).toBeUndefined();
   });
 
-  test("seeds Main, its main thread, the default setting and the catch-all rule — once", () => {
+  test("seeds the canonical Helm agent, its main thread, the default setting and the catch-all rule — once", () => {
     const core = makeCore();
     const events = record(core);
     expect(core.needsDefaultMainAgent()).toBe(true);
     const seeded = core.ensureDefaultMainAgent();
     expect(seeded.created).toBe(true);
-    expect(seeded.role).toMatchObject({ id: DEFAULT_MAIN_AGENT_ID, slug: "main", name: "Main", kind: "permanent" });
+    expect(seeded.role).toMatchObject({ id: DEFAULT_MAIN_AGENT_ID, slug: "helm", name: "Helm", kind: "permanent" });
     expect(seeded.rule).toEqual({
       id: DEFAULT_CATCH_ALL_RULE_ID, name: "Default catch-all", enabled: true, source: "all", matchPattern: "**",
       targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "wake_role", priority: -100,
@@ -74,7 +67,7 @@ describe("ensureDefaultMainAgent", () => {
   });
 
   test("never seeds into a pod that already has agents", () => {
-    const core = makeCore({ seedDefaults: true });
+    const core = makeCore({ seedRoles: DEFAULT_ROLE_PACKS });
     expect(core.ensureDefaultMainAgent()).toEqual({ created: false });
     expect(core.getRole(DEFAULT_MAIN_AGENT_ID)).toBeUndefined();
     expect(core.listRoutingRules().rules).toEqual([]);

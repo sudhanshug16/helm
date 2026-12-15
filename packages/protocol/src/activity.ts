@@ -4,7 +4,7 @@ import { Timestamp } from "./common";
 /**
  * Unified Helm navigation / activity history: every place the owner goes in
  * Helm (Web Apps and their sub-tabs, Browser tabs, Board tasks, agent threads,
- * Inbox, Macros, Clips, Memory, Settings) plus the frontmost OS app when they
+ * Inbox, Automations, Clips, Memory, Settings) plus the frontmost OS app when they
  * talk to an agent from outside Helm. Pod-local only (never replicated) and
  * readable by agents through `helm_user_activity`.
  */
@@ -17,7 +17,7 @@ export const ActivityKind = z.enum([
   "agent",
   "thread",
   "inbox",
-  "macro",
+  "app",
   "clip",
   "memory",
   "settings",
@@ -29,7 +29,7 @@ export type ActivityKind = z.infer<typeof ActivityKind>;
 export const WEB_ACTIVITY_KINDS: readonly ActivityKind[] = ["web_app", "browser_tab"];
 /** Helm's own (non-web) sections. `os_app` is neither web nor Helm. */
 export const HELM_ACTIVITY_KINDS: readonly ActivityKind[] = [
-  "board", "task", "agent", "thread", "inbox", "macro", "clip", "memory", "settings",
+  "board", "task", "agent", "thread", "inbox", "app", "clip", "memory", "settings",
 ];
 
 /** `kind` filter for listing: one kind, every kind, all web pages, or all Helm sections. */
@@ -58,7 +58,7 @@ export const UserActivityInput = z.object({
   tabId: z.number().int().optional(),
   appId: ShortText(120).optional(),
   appName: ShortText(120).optional(),
-  /** Task / thread / agent / macro / clip id (whatever `kind` refers to). */
+  /** Task / thread / agent / automation / clip id (whatever `kind` refers to). */
   entityId: ShortText(200).optional(),
   projectId: ShortText(120).optional(),
   /** How long the owner stayed (set once they moved on). */
@@ -242,8 +242,8 @@ export function activityLabel(
       return `Agent thread ${quoted(title || "Chat")}${sub ? ` with ${sub}` : ""}`;
     case "agent":
       return `Agent ${title || "chat"}${sub ? ` (${sub})` : ""}`;
-    case "macro":
-      return title && title !== "Macros" ? `Macro ${quoted(title)}` : "Macros";
+    case "app":
+      return title && title !== "Apps" ? `App ${quoted(title)}` : "Apps";
     case "clip":
       return title && title !== "Clips" ? `Clip ${quoted(title)}` : "Clips";
     case "os_app": {

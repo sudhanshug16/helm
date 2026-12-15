@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
 
 let t: TestDaemon;
@@ -52,22 +52,17 @@ describe("projects over the daemon", () => {
     const back = await tool("helm_task_update", { task: task.key, patch: { project: null } });
     expect(back.task.projectId).toBeUndefined();
 
-    await tool("helm_memory_fact_upsert", { entity: "ci budget", predicate: "limit", object: "core caps CI at 10 minutes", project: "core" });
-    await tool("helm_memory_fact_upsert", { entity: "ci budget", predicate: "limit", object: "growth has no CI", project: growth.id });
-    await tool("helm_memory_fact_upsert", { entity: "ci budget", predicate: "limit", object: "global CI budget is shared" });
+    await tool("memory_remember", { title: "CI budget (core)", summary: "core caps CI at 10 minutes", text: "Core caps CI at 10 minutes", project: "core" });
+    await tool("memory_remember", { title: "CI budget (growth)", summary: "growth has no CI", text: "Growth has no CI budget", project: growth.id });
+    await tool("memory_remember", { title: "CI budget", summary: "global CI budget is shared", text: "The global CI budget is shared" });
 
-    const objects = (r: { hits: { fact: { object: string } }[] }) => r.hits.map((h) => h.fact.object).sort();
-    expect(objects(await tool("helm_memory_search", { query: "ci budget", project: "core" }))).toEqual([
-      "core caps CI at 10 minutes", "global CI budget is shared",
-    ]);
-    // Tools are never walled off: no project (or includeAllProjects) reads every project + Global.
-    const all = ["core caps CI at 10 minutes", "global CI budget is shared", "growth has no CI"];
-    expect(objects(await tool("helm_memory_search", { query: "ci budget" }))).toEqual(all);
-    expect(objects(await tool("helm_memory_search", { query: "ci budget", project: "core", includeAllProjects: true }))).toEqual(all);
+    const summaries = (r: { matters: { summary: string }[] }) => r.matters.map((m) => m.summary).sort();
+    expect(summaries(await tool("memory_search", { query: "ci budget", project: "core" }))).toEqual(["core caps CI at 10 minutes"]);
+    // Without a project filter, every Matter is searchable.
+    expect(summaries(await tool("memory_search", { query: "ci budget" }))).toEqual(["core caps CI at 10 minutes", "global CI budget is shared", "growth has no CI"]);
+    const scoped = await tool("memory_search", { entityType: "project", entityId: growth.id });
+    expect(scoped.matters).toMatchObject([{ title: "CI budget (growth)", associations: [`project:${growth.id}`] }]);
 
-    await tool("helm_memory_block_write", { scope: "project", scopeId: "core", label: "Brief", content: "Core owns CI." });
-    const blocks = await tool("helm_memory_blocks", { project: "core", includeGlobal: false });
-    expect(blocks.blocks).toMatchObject([{ scope: "project", scopeId: core.id, label: "Brief", content: "Core owns CI." }]);
     const created = await t.rpc("memory.blocks.create", { label: "Roadmap", projectId: growth.id, content: "Q1 funnels" });
     expect(created).toMatchObject({ created: true, block: { scope: "project", scopeId: growth.id } });
   });
@@ -83,6 +78,5 @@ describe("projects over the daemon", () => {
     expect(decision.projectId).toBe(core.id);
     const { items } = await t.rpc("decisions.list", { projectId: core.id });
     expect(items.map((d: { id: string }) => d.id)).toEqual([decision.id]);
-    expect((await tool("helm_decision_list", { project: "core" })).items.map((d: { id: string }) => d.id)).toEqual([decision.id]);
   });
 });

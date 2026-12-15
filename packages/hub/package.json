@@ -2,7 +2,7 @@
   "name": "@helm/hub",
   "version": "0.1.0",
   "private": true,
-  "description": "helm-hub — Helm's optional self-hosted team server: identity + API keys, universal webhook ingress with a durable event queue, metered LLM/dictation proxy, built-in Git smart-HTTP for macro repos, telemetry, issues, and a web dashboard.",
+  "description": "helm-hub — Helm's optional self-hosted team server: identity + API keys, universal webhook ingress with a durable event queue, metered LLM/dictation proxy, built-in Git smart-HTTP for automation repos, telemetry, issues, and a web dashboard.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",

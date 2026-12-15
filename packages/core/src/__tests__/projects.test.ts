@@ -8,6 +8,7 @@ import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { replicatedSnapshot, syncPair } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const cores: HelmCore[] = [];
 const dirs: string[] = [];
@@ -48,8 +49,8 @@ function downgradeToV1(path: string): void {
     DROP TABLE IF EXISTS projects;
     DROP TABLE IF EXISTS allowance_uses;
     DROP TABLE IF EXISTS local_connector_status;
-    DROP TABLE IF EXISTS macro_runs;
-    DROP TABLE IF EXISTS macro_kv;
+    DROP TABLE IF EXISTS automation_runs;
+    DROP TABLE IF EXISTS automation_kv;
     DROP TABLE IF EXISTS issue_reports;
   `);
   db.exec(MIGRATIONS[0]!.sql); // recreates the v1 views (everything else is IF NOT EXISTS)
@@ -65,7 +66,7 @@ function downgradeToV1(path: string): void {
   db.close();
 }
 
-describe("migration v1 → v9", () => {
+describe("migration v1 → v11", () => {
   test("a populated v1 database migrates in place, keeping every row Global", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-projects-"));
     dirs.push(dir);
@@ -74,6 +75,7 @@ describe("migration v1 → v9", () => {
     const v1 = new HelmCore({ path });
     const task = v1.createTask({ title: "Imported checkout bug", description: "legacy row", domain: "ops" });
     v1.postTaskMessage(task.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "checkout flakes on staging" });
+    v1.memory.recordEpisode({ content: "checkout flakes on staging", taskId: task.id });
     v1.memory.upsertFact({ entity: "acme", predicate: "plan", object: "enterprise" });
     v1.memory.ensureWorkingBlock({ scope: "global", scopeId: "global", label: "Conventions", content: "Small PRs" });
     v1.requestDecision({ roleId: newId("agent"), requesterType: "agent", requesterName: "Builder", actionTool: "github.merge_pr", summary: "Merge", taskId: task.id });
@@ -84,11 +86,13 @@ describe("migration v1 → v9", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(9);
+    expect(LATEST_SCHEMA_VERSION).toBe(13);
     expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
-    expect(migrated.oplog.count()).toBe(opsBefore);
+    // Legacy memory → Matters: the fact entity and the non-guide block (matter + event + link each).
+    expect(migrated.oplog.count()).toBe(opsBefore + 6);
     expect(migrated.oplog.verifyChain().ok).toBe(true);
+    expect(migrated.matters.list().items.map((m) => m.title).sort()).toEqual(["Conventions", "acme"]);
 
     // Rows preserved, all Global; zero projects auto-seeded.
     expect(migrated.listProjects({ includeArchived: true })).toEqual([]);
@@ -106,7 +110,7 @@ describe("migration v1 → v9", () => {
     expect(old.map((h) => h.episode.content)).toContain("checkout flakes on staging");
     const p = migrated.createProject({ name: "Core" });
     migrated.updateTask(task.id, { projectId: p.id });
-    migrated.postTaskMessage(task.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "checkout fixed in core" });
+    migrated.memory.recordEpisode({ content: "checkout fixed in core", taskId: task.id });
     const scoped = await migrated.memory.searchEpisodes("checkout", { projectId: p.id, includeGlobal: false });
     expect(scoped.map((h) => h.episode.content)).toEqual(["checkout fixed in core"]);
     const rows = migrated.memory.queryReadOnlySql("SELECT key, project_id FROM v_tasks").rows;
@@ -124,7 +128,7 @@ describe("migration v1 → v9", () => {
 describe("ProjectRepository", () => {
   test("fresh pods start with zero projects", () => {
     expect(core().listProjects({ includeArchived: true })).toEqual([]);
-    expect(core({ seedDefaults: true }).listProjects({ includeArchived: true })).toEqual([]);
+    expect(core({ seedRoles: DEFAULT_ROLE_PACKS }).listProjects({ includeArchived: true })).toEqual([]);
   });
 
   test("create, slug generation, update, archive and restore", () => {
@@ -271,7 +275,7 @@ describe("project-scoped memory", () => {
   test("episodes inherit the task's project", async () => {
     const { c, a } = seeded();
     const task = c.createTask({ title: "Alpha launch", projectId: a.id });
-    c.postTaskMessage(task.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "launch checklist ready" });
+    c.memory.recordEpisode({ content: "launch checklist ready", taskId: task.id });
     c.memory.recordEpisode({ content: "launch retro for everyone" });
     const [episode] = c.memory.getTimeline({ taskId: task.id });
     expect(episode?.projectId).toBe(a.id);

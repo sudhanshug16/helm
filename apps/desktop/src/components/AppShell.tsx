@@ -49,13 +49,13 @@ const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ de
 
 /**
  * Primary nav (⌘1…⌘4). Agents and Sites (Web Apps) have their own sidebar sections; Memory sits beside Settings.
- * `macros` is the Apps section: its id stays `macros` so saved sidebar order and shortcuts keep working.
+ * `apps` is the Apps section (Studio Apps, Scripted apps and Automations) on ⌘4.
  */
 export const sections = [
   { id: "browser", label: "Browser", icon: Globe },
   { id: "board", label: "Board", icon: LayoutGrid },
   { id: "inbox", label: "Inbox", icon: Inbox },
-  { id: "macros", label: "Apps", icon: Blocks },
+  { id: "apps", label: "Apps", icon: Blocks },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
 const platform = desktopPlatform();
@@ -87,7 +87,7 @@ function NavItem({ icon: Icon, label, active, count, waiting, shortcut, popoutKe
       <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
       <span className="flex-1 text-left">{label}</span>
       {popoutKey && <PoppedOutMark popoutKey={popoutKey} />}
-      {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your approval or input" />}
+      {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your input" />}
       {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
     </button>
     {popoutKey && <div className="absolute right-1.5 flex items-center gap-0.5"><SidebarPopoutButton popoutKey={popoutKey} label={label} /></div>}
@@ -484,10 +484,9 @@ export function AppShell() {
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
 
-    // Inbox badge: pending decisions, boundary proposals, secure-input requests, and tasks awaiting your answer.
-    count: state.decisions.filter((decision) => decision.status === "pending").length + state.proposals.filter((proposal) => proposal.status === "pending").length
-      + state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, state.activeProjectId).length,
-    // Static amber dots on Agents / Board when something there waits on an approval or secure input.
+    // Inbox badge: secure-input requests and tasks awaiting your answer.
+    count: state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, state.activeProjectId).length,
+    // Static amber dots on Agents / Board when something there waits on secure input.
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),
     // A native tab is on screen: dock the toast in the sidebar so the WebContentsView can't cover it.
@@ -786,7 +785,7 @@ export function AppShell() {
         {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
           : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
           : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
-          : section === "macros" ? <AppsView />
+          : section === "apps" ? <AppsView />
           : section === "clips" ? <ClipsView /> : section === "memory" ? <MemoryView /> : <SettingsView />}
       </Suspense>
     </main>

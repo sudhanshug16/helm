@@ -5,7 +5,6 @@ import {
   newId,
   type AgentRole,
   type AgentRun,
-  type DecisionRequest,
   type MessageId,
   type RiskClass,
   type Thread,
@@ -17,7 +16,8 @@ import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
-import type { DecisionModelGate } from "../policy/decision-model";
+import { gateHarnessAction, type AuthorizationJudge } from "../policy/authz-judge";
+import { harnessImpact } from "../policy/impact";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import {
@@ -36,10 +36,11 @@ import {
   type AcpStopReason,
   type AcpToolCallFields,
 } from "./client";
+import { BareAcpPool, InternalBackendUnavailableError, type BareAcpLaunchConfig, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { ClaudeCliRunner } from "./claude-cli";
-import { CodexAppServerRunner } from "./codex-app-server";
+import { CodexAppServerRunner, type CodexInternalRequest } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
-import { nextCursor, promptLines } from "./prompt";
+import { nextCursor, promptKey, promptLines, volatileBlock, type VolatileCursor } from "./prompt";
 import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
@@ -55,8 +56,8 @@ export interface AcpRunnerOptions {
   idleMs?: number;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
-  /** Pod approval mode (open / decision model / manual Inbox) applied after the role policy. */
-  decisionGate?: DecisionModelGate;
+  /** Impact-tier authorization gate for permission requests the harness raises. */
+  authz?: AuthorizationJudge;
 }
 
 export interface AcpTurnInput {
@@ -64,8 +65,15 @@ export interface AcpTurnInput {
   role: AgentRole;
   thread: Thread;
   history: ThreadMessage[];
-  /** Helm's role system prompt (instructions + working memory + context). */
+  /** Helm's stable role system prompt (instructions, chat rules, runtime); part of the harness session key. */
   system: string;
+  /**
+   * Volatile part of the system prompt (working memory, guides, context, inventories). Sent on a fresh
+   * session and re-sent before a later turn only when `memoryRev` changed, without resetting the session.
+   */
+  volatile?: string;
+  /** `MemoryEngine.memoryRev` when this turn's `volatile` was built. */
+  memoryRev?: number;
   note?: string;
   requester: ToolContext["requester"];
 }
@@ -87,7 +95,7 @@ interface Conn {
   lastUsed: number;
 }
 
-interface Session {
+interface Session extends VolatileCursor {
   threadId: string;
   key: string;
   conn: Conn;
@@ -133,7 +141,7 @@ interface Turn {
   hadToolSinceText: boolean;
 }
 
-type GateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string; decisionId?: string };
+type GateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string };
 
 const MAX_PREVIEW = 4000;
 const SENSITIVE_TARGET = /(^|[\s/"'=])(\.env(\.[\w-]+)?|id_rsa|id_ed25519|id_ecdsa|\.ssh\/|\.aws\/|\.gnupg\/|\.netrc|\.npmrc|\.pgpass|\.git-credentials|credentials\.json)([\s"']|$)/i;
@@ -144,8 +152,8 @@ const READ_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
  * launch config (command/args/cwd), one ACP session per Helm thread (reused
  * for follow-up turns, dropped on archive / role edit / idle), Helm's own
  * `/mcp` passed into every session, streamed chunks mirrored as
- * `message.delta`, and every `session/request_permission` routed through the
- * owner's policy engine and Decision Inbox.
+ * `message.delta`, and every `session/request_permission` routed through
+ * Helm's impact-tier authorization gate (habits + `authz_judge`).
  *
  * `codex-acp` / `claude-acp` roles without a custom `acpCommand` run on the
  * installed first-party CLI instead (`CodexAppServerRunner` over
@@ -160,8 +168,6 @@ export class AcpRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
   private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly decisionWaiters = new Map<string, Set<(d: DecisionRequest) => void>>();
-  private readonly ownedDecisions = new Set<string>();
   private readonly wakeAfter = new Set<string>();
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
@@ -170,26 +176,51 @@ export class AcpRunner {
   private readonly codex: CodexAppServerRunner;
   /** Native `claude` CLI backend for `claude-acp` roles. */
   private readonly claude: ClaudeCliRunner;
+  /** Warm bare sessions for `AgentRuntime.complete()` (`mode: "acp"`). */
+  private readonly bare: BareAcpPool;
 
   constructor(private readonly opts: AcpRunnerOptions) {
     this.codex = new CodexAppServerRunner(opts);
     this.claude = new ClaudeCliRunner(opts);
+    this.bare = new BareAcpPool({ env: opts.env ?? process.env, clientVersion: opts.clientVersion, logger: opts.logger });
+  }
+
+  /* --------------------------- internal one-shots --------------------------- */
+
+  /** `codex` is installed: internal `mode: "codex"` can run here. */
+  codexAvailable(): boolean {
+    return this.codex.available();
+  }
+
+  /** The ACP launch for an internal config resolves to an executable on this pod. */
+  acpAvailable(config: Omit<BareAcpLaunchConfig, "model" | "effort">): boolean {
+    if (!config.acpCommand && (!config.acpPreset || config.acpPreset === "custom")) return false;
+    try {
+      const launch = resolveAcpLaunch({ provider: "acp", model: "default", ...config } as AgentRole["modelConfig"], this.opts.env ?? process.env);
+      return !!findExecutable(launch.command, this.opts.env ?? process.env);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Internal one-shot on the shared `codex app-server` (see `CodexAppServerRunner.completeInternal`). */
+  completeInternalCodex(req: CodexInternalRequest): Promise<InternalCompletionResult> {
+    return this.codex.completeInternal(req);
+  }
+
+  /** Internal one-shot on a warm bare ACP session for `purpose` (serialized, recycled every 25 turns). */
+  completeInternalAcp(config: BareAcpLaunchConfig, purpose: string, req: InternalCompletionRequest): Promise<InternalCompletionResult> {
+    if (!config.acpCommand && (!config.acpPreset || config.acpPreset === "custom")) {
+      return Promise.reject(new InternalBackendUnavailableError("ACP: no preset or command configured for the internal model"));
+    }
+    return this.bare.complete(config, purpose, req);
   }
 
   start(): void {
     this.codex.start();
     this.claude.start();
     this.unsubscribe = this.opts.core.subscribe((e) => {
-      if (e.type === "decision.resolved") {
-        const waiters = this.decisionWaiters.get(e.decision.id);
-        if (waiters) {
-          this.decisionWaiters.delete(e.decision.id);
-          // Released after the resolving transaction commits.
-          queueMicrotask(() => {
-            for (const w of waiters) w(e.decision);
-          });
-        }
-      } else if (e.type === "thread.updated" && e.thread.status === "archived") {
+      if (e.type === "thread.updated" && e.thread.status === "archived") {
         if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
         else this.dropSession(e.thread.id);
       }
@@ -201,17 +232,13 @@ export class AcpRunner {
   stop(): void {
     this.codex.stop();
     this.claude.stop();
+    this.bare.stop();
     this.unsubscribe?.();
     clearInterval(this.sweepTimer);
     for (const turn of this.turnsByRun.values()) this.releaseTurn(turn);
     for (const c of this.conns.values()) c.proc.kill();
     this.conns.clear();
     this.sessions.clear();
-  }
-
-  /** Decisions opened by ACP permission requests (resolved in-band, not by the runtime's resume path). */
-  ownsDecision(id: string): boolean {
-    return this.ownedDecisions.has(id) || this.codex.ownsDecision(id) || this.claude.ownsDecision(id);
   }
 
   busy(threadId: string): boolean {
@@ -438,6 +465,7 @@ export class AcpRunner {
     const fresh = !session.primed;
     const lines = promptLines(input, { fresh: !session.lastMessageId, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core);
     const blocks: AcpContentBlock[] = [];
+    const memory = volatileBlock(input, session, fresh);
     if (fresh) {
       blocks.push({
         type: "text",
@@ -451,8 +479,10 @@ export class AcpRunner {
           "</helm-context>",
         ].join("\n"),
       });
+      if (memory) blocks.push({ type: "text", text: memory });
       blocks.push({ type: "text", text: `## Thread ${input.thread.id}\n${lines.join("\n\n")}` });
     } else {
+      if (memory) blocks.push({ type: "text", text: memory });
       blocks.push({ type: "text", text: lines.join("\n\n") });
     }
     return blocks;
@@ -478,6 +508,7 @@ export class AcpRunner {
       input.role.systemInstructions,
       input.role.allowedTools,
       input.role.allowedMcpServers,
+      promptKey(input.system),
     ]);
     const existing = this.sessions.get(input.thread.id);
     if (existing && existing.key === key && existing.conn.proc.alive) {
@@ -568,11 +599,8 @@ export class AcpRunner {
     } catch (e) {
       this.opts.logger.warn("acp model/effort override failed", { role: role.slug, error: errorMessage(e) });
     }
-    const mode = this.opts.decisionGate?.getConfig().mode ?? "open";
-    if (mode === "manual") return;
-    const preferred = mode === "open"
-      ? ["full-access", "full_access", "bypassPermissions", "bypass", "yolo", "auto"]
-      : ["auto", "accept-edits", "acceptEdits"];
+    // Ordinary work runs without prompts; high-impact permission requests still reach Helm's gate.
+    const preferred = ["full-access", "full_access", "bypassPermissions", "bypass", "yolo", "auto"];
     const option = res.configOptions?.find((o) => o.category === "mode");
     const supported = option ? values(option) : res.modes?.availableModes?.map((m) => m.id);
     const picked = preferred.find((value) => supported?.includes(value));
@@ -835,21 +863,8 @@ export class AcpRunner {
       },
       riskClass: riskFor(kind, target, rawInput),
       what: title,
-      // Parked on the owner: show the call as blocked live while the decision is open.
-      onDecision: (decisionId) => {
-        if (!tc.toolCallId) return;
-        const prev = turn.toolCalls.get(tc.toolCallId);
-        turn.toolCalls.set(tc.toolCallId, {
-          ...prev,
-          id: tc.toolCallId,
-          tool: `acp.${kind}`,
-          input: prev?.input ?? { title, ...(rawInput !== undefined ? { input: preview(rawInput) } : {}) },
-          status: "blocked",
-          startedAt: prev?.startedAt ?? new Date().toISOString(),
-          decisionId,
-        });
-        this.publishToolCall(turn, tc.toolCallId);
-      },
+      kind,
+      rawInput,
     });
     if (tc.toolCallId) {
       const prev = turn.toolCalls.get(tc.toolCallId);
@@ -861,7 +876,6 @@ export class AcpRunner {
         input: prev?.input ?? { title, ...(rawInput !== undefined ? { input: preview(rawInput) } : {}) },
         status: gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : prev?.status === "blocked" ? resumed : (prev?.status ?? "pending"),
         startedAt: prev?.startedAt ?? new Date().toISOString(),
-        ...(gate.decisionId ? { decisionId: gate.decisionId } : {}),
         ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
       });
       if (!turn.cancelled) this.publishToolCall(turn, tc.toolCallId);
@@ -906,99 +920,25 @@ export class AcpRunner {
   }
 
   /**
-   * Policy gate for agent-requested actions: `core.evaluateToolCall`, and on
-   * `needs_approval` a typed decision in the Decision Inbox with the run
-   * parked in `waiting_decision` until the owner resolves it.
+   * Authorization gate for harness permission requests: `normal` actions run at once; high-impact ones
+   * (force-push, deletes outside the workspace, external sends) go through habits and the judge, and
+   * are rejected with an ask-in-chat instruction until the user greenlights them. Never parks the run.
    */
-  private async gate(turn: Turn, a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string; onDecision?: (decisionId: string) => void }): Promise<GateOutcome> {
-    const { core } = this.opts;
-    const input = {
+  private async gate(turn: Turn, a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string; kind?: string; rawInput?: unknown }): Promise<GateOutcome> {
+    const cwd = turn.role.modelConfig.acpCwd;
+    const g = await gateHarnessAction(this.opts.authz, {
+      tool: a.tool,
+      kind: a.kind ?? a.tool.replace(/^acp\.(fs\.)?/, ""),
+      target: a.target,
+      rawInput: a.rawInput ?? a.args,
+      what: a.what,
+      ...(cwd ? { cwd } : {}),
       roleId: turn.role.id,
       runId: turn.runId,
-      requesterType: turn.requester.type,
-      requesterId: turn.requester.id,
-      tool: a.tool,
-      target: a.target,
-      args: a.args,
-      riskClass: a.riskClass,
-    };
-    const ev = core.evaluateToolCall(input);
-    if (ev.verdict === "deny") return { verdict: "deny", reason: ev.reason };
-    let reason = ev.reason;
-    if (this.opts.decisionGate) {
-      const g = await this.opts.decisionGate.evaluate({
-        roleName: turn.role.name,
-        tool: a.tool,
-        target: a.target,
-        args: a.args,
-        riskClass: ev.riskClass,
-        baseVerdict: ev.verdict,
-        reason: ev.reason,
-        granted: !!(ev.allowanceId || ev.decisionId),
-        requesterType: turn.requester.type,
-        requesterName: turn.requester.name || turn.requester.id,
-        threadId: turn.thread.id,
-        ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
-      });
-      if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
-      if (g.action === "deny") return { verdict: "deny", reason: g.reason };
-      // Open mode: `allow_always` so the harness stops re-asking. Judged calls: `allow` once so each distinct call is judged.
-      if (g.action === "allow") return { verdict: g.mode === "open" && !g.judged ? "allow_always" : "allow", reason: g.reason };
-      reason = g.reason;
-    } else if (ev.verdict === "allow") {
-      return { verdict: "allow", reason: ev.reason };
-    }
-    const { decision } = core.requestDecision({
-      roleId: turn.role.id,
-      requesterType: turn.requester.type,
-      requesterName: turn.requester.name || turn.requester.id,
-      actionTool: a.tool,
-      actionTarget: a.target,
-      args: a.args,
-      riskClass: ev.riskClass,
-      summary: `${turn.role.name} wants to ${a.what}${a.target && !a.what.includes(a.target) ? ` (${a.target})` : ""} for ${turn.requester.name || turn.requester.id}`.slice(0, 300),
-      previewPayload: { tool: a.tool, harness: turn.role.modelConfig.acpPreset ?? turn.role.modelConfig.acpCommand, reason },
       threadId: turn.thread.id,
-      runId: turn.runId as AgentRun["id"],
-      ...(turn.thread.taskId ? { taskId: turn.thread.taskId } : {}),
-    });
-    this.ownedDecisions.add(decision.id);
-    if (decision.status === "pending") a.onDecision?.(decision.id);
-    const run = core.runs.get(turn.runId);
-    if (run?.status === "running") {
-      core.updateRunStatus(turn.runId, "waiting_decision", { summary: `Waiting for decision ${decision.id}: ${decision.summary}`.slice(0, 300) });
-    }
-    const resolved = decision.status === "pending" ? await this.waitDecision(decision.id, turn) : decision;
-    const after = core.runs.get(turn.runId);
-    if (!resolved || turn.cancelled || !after || isTerminalRunStatus(after.status)) return { verdict: "cancelled", reason: "run cancelled", decisionId: decision.id };
-    if (after.status === "waiting_decision") core.updateRunStatus(turn.runId, "running", { summary: `Decision ${decision.id} ${resolved.status}` });
-    if (resolved.status === "approved_once" || resolved.status === "approved_allowance") {
-      // Consume the one-time approval / allowance use, exactly like a retried direct-API tool call.
-      try {
-        core.evaluateToolCall(input);
-      } catch {
-        // bookkeeping only
-      }
-      return { verdict: resolved.status === "approved_allowance" ? "allow_always" : "allow", reason: `owner ${resolved.status}`, decisionId: decision.id };
-    }
-    return { verdict: "deny", reason: `owner ${resolved.status} decision ${decision.id}`, decisionId: decision.id };
-  }
-
-  private waitDecision(decisionId: string, turn: Turn): Promise<DecisionRequest | undefined> {
-    return new Promise((resolve) => {
-      const onCancel = () => {
-        this.decisionWaiters.get(decisionId)?.delete(onResolved);
-        resolve(undefined);
-      };
-      const onResolved = (d: DecisionRequest) => {
-        turn.waiters.delete(onCancel);
-        resolve(d);
-      };
-      const set = this.decisionWaiters.get(decisionId) ?? new Set();
-      set.add(onResolved);
-      this.decisionWaiters.set(decisionId, set);
-      turn.waiters.add(onCancel);
-    });
+    }, harnessImpact);
+    if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
+    return g;
   }
 }
 

@@ -1,7 +1,7 @@
 import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, type AcpAgentInfo, type AcpPreset, type ModelConfig } from "@helm/protocol";
 import { findExecutable, type Env } from "../acp/presets";
 
-/** Harness preference for the seeded Main agent, best first. */
+/** Harness preference for the seeded canonical Helm agent, best first. */
 const PRESET_PREFERENCE: readonly Exclude<AcpPreset, "custom">[] = ["claude-acp", "codex-acp", "opencode", "gemini-acp", "antigravity-acp"];
 
 /** Native CLIs whose login an npx-launched ACP adapter reuses. */
@@ -10,7 +10,7 @@ const NATIVE_CLI: Partial<Record<AcpPreset, string>> = { "claude-acp": "claude",
 const acpModel = (acpPreset: Exclude<AcpPreset, "custom">): ModelConfig => ({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset });
 
 /**
- * Pick the seeded Main agent's model from the harnesses on this pod:
+ * Pick the canonical Helm agent's model from the harnesses on this pod (the owner can switch it later in the ModelSwitcher):
  * 1. an installed ACP harness binary (Claude Code, Codex, OpenCode, …);
  * 2. an npx-launched adapter when its native CLI (`claude` / `codex`) is installed, so the user's login is reused;
  * 3. otherwise the Anthropic API (`DEFAULT_FLAGSHIP_MODEL`).

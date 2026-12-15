@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_ROLE_PACKS, PodId } from "@helm/protocol";
+import { PodId } from "@helm/protocol";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 

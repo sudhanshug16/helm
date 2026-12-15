@@ -2,10 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  BUILDER_ROLE, mainAgentTemplate, newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate,
-  type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp,
-} from "@helm/protocol";
+import { mainAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import {
   browserStreamUrl, snapshot, useHelmStore, type HelmState,
 } from "../store/useHelmStore";
@@ -15,7 +13,7 @@ import {
 } from "../lib/browser";
 import { AppShell } from "../components/AppShell";
 import { AgentsNav, AppsNav, BrowserTabRow, PrimaryNav, sidebarAgents } from "../components/SidebarNav";
-import { AgentDrawer, AgentSwitcher, resolveTabContext } from "../components/AgentDrawer";
+import { AgentDrawer, resolveTabContext } from "../components/AgentDrawer";
 import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
 
@@ -366,18 +364,15 @@ describe("BrowserView", () => {
     expect(pinned).not.toContain('aria-label="Close Two"');
   });
 
-  test("AgentDrawer defaults to the default agent and lists every agent", () => {
+  test("AgentDrawer talks to Helm: the default agent, no agent switcher", () => {
     renderState({ mode: "live", roles: [builder, orchestrator, temp], defaultRoleId: orchestrator.id });
     const html = renderToStaticMarkup(<AgentDrawer />);
-    expect(html).toContain("data-agent-switcher");
-    expect(html).toContain(`title="${orchestrator.name} — switch agent"`);
+    expect(html).toContain("data-helm-title");
+    expect(html).not.toContain("data-agent-switcher");
+    expect(html).not.toContain('role="listbox"');
     expect(html).not.toContain("<select");
-    expect(html).toContain(`Ask ${orchestrator.name}`);
-    const list = renderToStaticMarkup(<AgentSwitcher roles={[builder, orchestrator, temp]} role={orchestrator} onPick={() => {}} defaultOpen />);
-    expect(list).toContain('role="listbox"');
-    expect(list.match(/role="option"/g)).toHaveLength(3);
-    expect(list).toContain(`aria-label="${temp.name} (temp)"`);
-    expect(list).toMatch(new RegExp(`aria-selected="true"[^>]*aria-label="${orchestrator.name}"`));
+    expect(html).toContain("Ask Helm");
+    expect(html).not.toContain(builder.name);
   });
 });
 

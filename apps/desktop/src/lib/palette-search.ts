@@ -201,7 +201,7 @@ export function groupPaletteResults<T extends PaletteSearchable>(
 /* ------------------------------------------------------------------------ */
 
 /** Mirrors the store's `SettingsTab` (kept local so this module stays dependency-free). */
-export type PaletteSettingsTab = "general" | "approvals" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "harnesses" | "secrets" | "updates";
+export type PaletteSettingsTab = "general" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 
 export interface SettingsEntry {
   id: string;
@@ -213,13 +213,14 @@ export interface SettingsEntry {
 /** Settings pages, in rail order (titles match the Settings rail). */
 export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "general", tab: "general", title: "General", keywords: ["appearance", "theme", "pod", "connection", "typing", "preferences"] },
-  { id: "approvals", tab: "approvals", title: "Approvals", keywords: ["decision model", "policy", "auto approve", "risk", "gates"] },
+  { id: "habits", tab: "habits", title: "Habits", keywords: ["approvals", "always ask", "allow", "permissions", "confirm", "force push", "send"] },
   { id: "permissions", tab: "permissions", title: "Permissions", keywords: ["os access", "privacy", "site permissions"] },
   { id: "dictation", tab: "dictation", title: "Dictation", keywords: ["voice", "speech", "transcribe"] },
   { id: "browser", tab: "browser", title: "Browser & Extensions", keywords: ["chrome", "extensions", "ublock", "search engine", "bookmarks"] },
   { id: "pods", tab: "pods", title: "Pods & Mesh", keywords: ["pod", "mesh", "sync", "tailscale", "local engine"] },
   { id: "hub", tab: "hub", title: "Helm Hub", keywords: ["team", "server", "webhooks", "proxy", "issues"] },
   { id: "integrations", tab: "integrations", title: "Integrations", keywords: ["connectors", "routing rules", "mcp", "events"] },
+  { id: "skills", tab: "skills", title: "Skills", keywords: ["skills", "runbooks", "guides", "playbooks", "browser", "builder", "instructions"] },
   { id: "harnesses", tab: "harnesses", title: "Harnesses & Runs", keywords: ["acp", "cli", "runs", "tokens", "cost", "spend"] },
   { id: "secrets", tab: "secrets", title: "Secrets & Data", keywords: ["api keys", "vault", "import", "data"] },
   { id: "updates", tab: "updates", title: "Updates", keywords: ["release", "version", "upgrade"] },
@@ -231,7 +232,8 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "pod-connection", tab: "general", title: "Pod connection", keywords: ["connect to another pod", "pod selection", "server url"] },
   { id: "spellcheck", tab: "general", title: "Autocorrect & spellcheck", keywords: ["typing", "spelling", "autocorrect"] },
   { id: "crash-reporting", tab: "general", title: "Crash & error reporting", keywords: ["sentry", "crash logs", "telemetry", "diagnostics"] },
-  { id: "approval-mode", tab: "approvals", title: "Approval mode & decision model", keywords: ["auto approve", "open", "manual", "decision prompt", "llm judge"] },
+  { id: "internal-model", tab: "harnesses", title: "Internal model", keywords: ["background model", "codex", "gpt-6-luna", "memory writer", "judge", "studio", "acp", "cloud"] },
+  { id: "habit-new", tab: "habits", title: "Add a standing habit", keywords: ["always ask", "don't ask", "approval", "allow without asking"] },
   { id: "os-permissions", tab: "permissions", title: "Microphone, Camera & Screen Recording", keywords: ["permissions", "mic", "camera", "screen recording", "screen capture", "privacy", "os access"] },
   { id: "notifications", tab: "permissions", title: "Notifications & site permissions", keywords: ["notifications", "allow", "block", "site rules", "activity log"] },
   { id: "dictation-hotkey", tab: "dictation", title: "Voice dictation & hotkey", keywords: ["whisper", "voice", "speech to text", "hotkey", "push to talk", "auto paste"] },

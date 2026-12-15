@@ -11,9 +11,9 @@ import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openExternal, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "../components/ui";
-import { hubMacrosApi, type HubMacrosApi } from "../lib/helm-client";
+import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
-import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/macros";
+import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
 export interface HubDraft {
@@ -106,7 +106,7 @@ export function IssuesList({ issues, onStatus }: { issues: IssueReport[]; onStat
         <p className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-fg-3">
           <Pill>{issueKindLabel(issue.kind)}</Pill>
           <Pill tone={severityTone(issue.severity)}>{issue.severity}</Pill>
-          {issue.macroId && <span className="font-mono">{issue.macroId}</span>}
+          {issue.automationId && <span className="font-mono">{issue.automationId}</span>}
           <span className="tnum">{formatDate(issue.createdAt)}</span>
         </p>
       </div>
@@ -152,7 +152,7 @@ export function templateCounts(template: HubMasterTemplate): { label: string; va
 }
 
 const checklistKindLabel: Record<string, string> = {
-  web_app: "Site", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", macro: "Script", error: "Error",
+  web_app: "Site", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", automation: "Script", error: "Error",
 };
 
 /** Template MCP servers each teammate signs in to with OAuth 2.1 (HTTP + `oauth` not disabled). */
@@ -195,7 +195,7 @@ function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret, oauth }: {
 
 /** Settings → Helm Hub → the org's Master Template with a live onboarding checklist and Apply / Sync. */
 export function HubTemplatePanel({ api, initial, initialApply, connected = true }: {
-  api: HubMacrosApi; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
+  api: HubAutomationsApi; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
 }) {
   const notify = useHelmStore((state) => state.notify);
   const [state, setState] = useState<HubTemplateState | undefined>(initial);
@@ -392,7 +392,7 @@ export interface SnapshotPanelInitial {
  * admins) publish it and fine-tune it in the Hub's schema-driven form.
  */
 export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, initial, onPublished }: {
-  api: HubMacrosApi; hubUrl: string; isAdmin: boolean; connected: boolean; initial?: SnapshotPanelInitial; onPublished?: (template: HubMasterTemplate) => void;
+  api: HubAutomationsApi; hubUrl: string; isAdmin: boolean; connected: boolean; initial?: SnapshotPanelInitial; onPublished?: (template: HubMasterTemplate) => void;
 }) {
   const notify = useHelmStore((state) => state.notify);
   const [open, setOpen] = useState(!!initial?.open);
@@ -518,10 +518,10 @@ export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, init
 /** Settings → Helm Hub: connection, webhook URL, proxying, sync throttling, and issue reports. */
 export function HubSettings({ initial, api: apiOverride }: {
   initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial };
-  api?: HubMacrosApi;
+  api?: HubAutomationsApi;
 }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
-  const api = useMemo(() => apiOverride ?? hubMacrosApi(callSystem), [apiOverride, callSystem]);
+  const api = useMemo(() => apiOverride ?? hubAutomationsApi(callSystem), [apiOverride, callSystem]);
   const [status, setStatus] = useState<HubStatus | undefined>(initial?.status);
   const [issues, setIssues] = useState<IssueReport[] | undefined>(initial?.issues);
   const [draft, setDraft] = useState<HubDraft>(() => hubDraft(initial?.status));

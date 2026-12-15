@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { DEFAULT_ROLE_PACKS, type HelmStreamEvent, type ToolCall, newId } from "@helm/protocol";
+import { type HelmStreamEvent, type ToolCall, newId } from "@helm/protocol";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { testClock } from "./helpers";
 const roleTemplate = DEFAULT_ROLE_PACKS[0];
 
 test("role upsert creates and emits the main thread once, including for legacy roles", () => {
-  const core = new HelmCore({ seedDefaults: true });
+  const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
   try {
     const legacy = core.listRoles()[0]!;
     expect(core.listThreads({ roleId: legacy.id }).items).toHaveLength(0);
@@ -217,7 +218,7 @@ test("a queued remote run projects when its dependencies arrive on a different p
 });
 
 test("repairing the same legacy role on two pods converges on one main thread", () => {
-  const first = new HelmCore({ seedDefaults: true });
+  const first = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
   const second = new HelmCore();
   try {
     const role = first.listRoles()[0]!;

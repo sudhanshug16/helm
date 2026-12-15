@@ -143,7 +143,6 @@ export interface IngestEventResult {
 /** Side effects of routing, provided by HelmCore. */
 export interface EventEffects {
   routeTask(event: InboundEvent, rule?: EventRoutingRule): Task | undefined;
-  recordEpisode(event: InboundEvent): void;
 }
 
 /** Secrets must be references (`env:` / `secret:`), never inlined in connector config. */
@@ -219,7 +218,6 @@ export class EventRepository {
       const event = this.getEvent(id) as InboundEvent;
       const task = this.effects.routeTask(event, rule);
       if (task) this.ctx.db.run("UPDATE event_inbox SET created_task_id = ? WHERE id = ?", task.id, id);
-      if (status !== "filtered") this.effects.recordEpisode(event);
       return compact({ event, duplicate: false, rule, task });
     });
   }

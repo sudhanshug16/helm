@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_ROLE_PACKS, type HelmStreamEvent, type OpLogEntry } from "@helm/protocol";
+import { type OpLogEntry } from "@helm/protocol";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,47 +27,25 @@ const pull = (into: HelmCore, from: HelmCore): void => {
 
 const taskTool = { name: "helm_task_get", input: { task: "T-1" } };
 
-test("a remote approval resumes only the addressed run and persists a tool-only task message", async () => {
+test("a run addressed to a remote pod executes there (tools included) and persists a tool-only task message", async () => {
   const owner = await start();
   const execution = await start({
     script: [{ toolCalls: [taskTool] }, {}],
   });
-  // Manual Decision Inbox parking (the pod default is open & automatic).
-  await execution.rpc("policy.approval.set", { config: { mode: "manual" } });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
-  const { role } = a.upsertRole({
-    role: {
-      ...DEFAULT_ROLE_PACKS[0],
-      preferredPodId: b.podId,
-      allowedTools: ["helm.task.get"],
-      policyProfile: {
-        ...DEFAULT_ROLE_PACKS[0].policyProfile,
-        rules: [{ id: "confirm-read", toolPattern: "helm.task.get", description: "Test decision", verdict: "needs_approval" }],
-      },
-    },
-  });
+  const { role } = a.upsertRole({ role: { ...DEFAULT_ROLE_PACKS[0], preferredPodId: b.podId } });
   const task = a.createTask({ title: "Remote task", status: "working", ownerRoleId: role.id });
   const thread = a.createThread({ roleId: role.id, kind: "task_thread", taskId: task.id });
   const sent = await owner.rpc("threads.send", { threadId: thread.id, content: "Look up the task" });
   expect(a.runs.get(sent.runId)).toMatchObject({ podId: b.podId, status: "queued" });
   expect(owner.llm.callCount).toBe(0);
   pull(b, a);
-  await execution.daemon.runtime.waitForRun(sent.runId, ["waiting_decision"]);
-  const decision = b.decisions.latestForRun(sent.runId)!;
-  expect(decision).toMatchObject({ status: "pending", taskId: task.id });
-  expect(b.getTask(task.id).task.status).toBe("needs_decision");
-  pull(a, b);
-  await owner.rpc("decisions.resolve", { id: decision.id, resolution: { kind: "approve_once" } });
-
-  const seen: HelmStreamEvent[] = [];
-  b.subscribe((event) => seen.push(event));
-  pull(b, a);
   expect((await execution.daemon.runtime.waitForRun(sent.runId)).status).toBe("completed");
-  expect(b.getTask(task.id).task.status).toBe("working");
   expect(owner.llm.callCount).toBe(0);
   expect(execution.llm.callCount).toBe(2);
-  expect(seen.filter((event) => event.type === "decision.resolved")).toHaveLength(1);
+  // Normal-impact reads never open a decision.
+  expect(b.listDecisions({}).items).toEqual([]);
   const result = b.listTaskMessages(task.id).find((message) => message.authorType === "agent");
   expect(result).toMatchObject({ content: "", toolCalls: [{ tool: taskTool.name, status: "succeeded" }] });
   expect(await execution.rpc("threads.message", { taskId: task.id, messageId: result?.id })).toMatchObject({
@@ -76,7 +55,6 @@ test("a remote approval resumes only the addressed run and persists a tool-only 
   expect(a.runs.get(sent.runId)?.status).toBe("completed");
   expect(a.listTaskMessages(task.id)).toContainEqual(result!);
   expect(b.applyRemoteOps(a.exportOpsSince()).applied).toBe(0);
-  expect(seen.filter((event) => event.type === "decision.resolved")).toHaveLength(1);
 
   const override = await owner.rpc("threads.send", { threadId: thread.id, content: "Run here", targetPodId: a.podId });
   expect((await owner.daemon.runtime.waitForRun(override.runId)).podId).toBe(a.podId);
@@ -115,36 +93,29 @@ test("replicated cancellation aborts an in-flight model even when its running up
   expect(owner.llm.callCount).toBe(0);
 });
 
-test("runtime startup resumes a waiting run whose decision replicated while stopped", async () => {
+test("runtime startup fails a run left parked on a retired approval card (asks again in chat)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "helm-offline-run-"));
   const path = join(dir, "helm.db");
-  const owner = new HelmCore();
-  let local = HelmCore.open(path);
+  const local = HelmCore.open(path);
   try {
     const { role } = local.upsertRole({ role: DEFAULT_ROLE_PACKS[0] });
     const thread = local.ensureRoleMainThread(role.id);
     const run = local.startRun({ agentId: role.id, threadId: thread.id });
-    const { decision } = local.requestDecision({
+    local.requestDecision({
       roleId: role.id, threadId: thread.id, runId: run.id, requesterType: "owner", requesterName: "Owner",
       actionTool: "review", summary: "Review changes",
     });
     local.updateRunStatus(run.id, "waiting_decision");
-    pull(owner, local);
-    local.close();
-    owner.resolveDecision(decision.id, { kind: "approve_once" });
-
-    local = HelmCore.open(path);
-    pull(local, owner);
-    expect(local.runs.get(run.id)?.status).toBe("waiting_decision");
     const daemon = await startDaemon({ core: local, script: [{ text: "Recovered" }] });
     try {
-      expect((await daemon.daemon.runtime.waitForRun(run.id)).status).toBe("completed");
-      expect(JSON.stringify(daemon.llm.requests[0]?.messages)).toContain(`Owner approved decision ${decision.id}`);
+      const after = await daemon.daemon.runtime.waitForRun(run.id);
+      expect(after.status).toBe("failed");
+      expect(after.error).toContain("ask again in chat");
+      expect(daemon.llm.callCount).toBe(0);
     } finally {
       await daemon.stop();
     }
   } finally {
-    owner.close();
     local.close();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -155,7 +126,6 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
   const log = join(dir, "agent.log");
   const owner = await start();
   const execution = await start({ env: { MOCK_ACP_LOG: log } });
-  await execution.rpc("policy.approval.set", { config: { mode: "manual" } });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
   try {
@@ -173,10 +143,6 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
         podOverrides: overrides,
         modelConfig: { provider: "acp", model: "default", acpCommand: "/missing-binary", acpArgs: ["unused.ts"], acpCwd: "/missing-directory" },
         allowedTools: ["acp.*"],
-        policyProfile: {
-          ...DEFAULT_ROLE_PACKS[0].policyProfile,
-          rules: [{ id: "confirm-acp", toolPattern: "acp.delete", description: "Confirm mock tool", verdict: "needs_approval" }],
-        },
       },
     });
     const { runId } = await owner.rpc("run.dispatch", { agent: role.slug, content: "Hello ACP" });
@@ -188,18 +154,15 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
     expect(frames.find((frame) => frame.m?.method === "session/new")?.m.params.cwd).toBe(dir);
     expect(a.runs.get(runId)?.status).toBe("queued");
 
+    // A permission the target pod's harness raises is authorized on that pod (normal impact: at once).
     const { runId: permissionRun } = await owner.rpc("run.dispatch", { agent: role.slug, content: "PERMISSION:delete" });
-    pull(b, a);
-    await execution.daemon.runtime.waitForRun(permissionRun, ["waiting_decision"]);
-    const decision = b.decisions.latestForRun(permissionRun)!;
-    pull(a, b);
-    await owner.rpc("decisions.resolve", { id: decision.id, resolution: { kind: "approve_once" } });
     pull(b, a);
     const resumed = await execution.daemon.runtime.waitForRun(permissionRun);
     expect(resumed.status).toBe("completed");
     expect(b.threads.transcript(resumed.threadId).at(-1)).toMatchObject({
-      content: "permission:allow_once", toolCalls: [{ decisionId: decision.id, status: "succeeded" }],
+      content: "permission:allow_once", toolCalls: [{ status: "succeeded" }],
     });
+    expect(b.listDecisions({}).items).toEqual([]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

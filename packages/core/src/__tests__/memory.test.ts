@@ -5,6 +5,7 @@ import { HashEmbedder, cosineSimilarity, type Embedder } from "../memory/embedde
 import { validateReadOnlySql } from "../memory/memory-engine";
 import { HelmError } from "../util/errors";
 import { testClock } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 describe("tier 2: bi-temporal facts", () => {
   test("changing a fact supersedes instead of overwriting", () => {
@@ -37,7 +38,7 @@ describe("tier 2: bi-temporal facts", () => {
   });
 
   test("role-scoped facts stay private to the role; multi-valued predicates accumulate", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const builder = core.getRole("builder");
     if (!builder) throw new Error("seed");
     core.memory.upsertFact({ entity: "repo", predicate: "deploy_cmd", object: "make ship", scopeRoleId: builder.id });
@@ -213,64 +214,3 @@ describe("tier 3: working memory", () => {
   });
 });
 
-describe("boundary proposals", () => {
-  test("approving a proposal materializes its allowance; plain proposals become rule facts", () => {
-    const core = new HelmCore({ seedDefaults: true });
-    const support = core.getRole("support");
-    if (!support) throw new Error("seed");
-
-    const p = core.memory.createBoundaryProposal({
-      title: "Let Support reply in #help",
-      rationale: "Owner approved 5 identical replies this week",
-      proposedRule: "Support may post replies in #help without asking",
-      materialize: {
-        kind: "allowance",
-        allowance: { roleId: support.id, toolPattern: "slack.post_message", targetPattern: "#help", maxUsesPerDay: 20 },
-      },
-    });
-    expect(p.status).toBe("pending");
-    expect(core.memory.listBoundaryProposals({ status: "pending" }).items).toHaveLength(1);
-
-    const emitted: unknown[] = [];
-    core.subscribe((event) => {
-      if (event.type === "allowance.changed") {
-        emitted.push({ allowance: event.allowance, proposalStatus: core.memory.getBoundaryProposal(p.id)?.status });
-      }
-    });
-    const resolved = core.memory.resolveBoundaryProposal({ id: p.id, approve: true });
-    expect(resolved.proposal.status).toBe("approved");
-    expect(resolved.materialized?.kind).toBe("allowance");
-    const allowance = core.policy.getAllowance(resolved.materialized?.entityId as string);
-    expect(allowance?.toolPattern).toBe("slack.post_message");
-    expect(allowance?.maxUsesPerDay).toBe(20);
-    expect(emitted).toEqual([{ allowance, proposalStatus: "approved" }]);
-    expect(() => core.memory.resolveBoundaryProposal({ id: p.id, approve: false })).toThrow();
-
-    const plain = core.memory.createBoundaryProposal({ title: "no_friday_deploys", proposedRule: "Never deploy on Fridays" });
-    const r2 = core.memory.resolveBoundaryProposal({ id: plain.id, approve: true });
-    expect(r2.materialized?.kind).toBe("fact");
-    expect(core.memory.getCurrentFacts({ entity: "boundary", factType: "rule" })[0]?.object).toBe("Never deploy on Fridays");
-
-    const rejected = core.memory.createBoundaryProposal({ title: "x", proposedRule: "y" });
-    expect(core.memory.resolveBoundaryProposal({ id: rejected.id, approve: false }).proposal.status).toBe("rejected");
-    core.close();
-  });
-
-  test("policy-rule proposals prepend a rule to the role's profile", () => {
-    const core = new HelmCore({ seedDefaults: true });
-    const growth = core.getRole("growth");
-    if (!growth) throw new Error("seed");
-    const p = core.memory.createBoundaryProposal({
-      title: "Growth may publish changelog",
-      proposedRule: "Publishing the changelog is allowed",
-      materialize: {
-        kind: "policy_rule",
-        roleId: growth.id,
-        rule: { id: "growth-changelog", description: "", toolPattern: "docs.publish", targetPattern: "changelog", verdict: "allow" },
-      },
-    });
-    core.memory.resolveBoundaryProposal({ id: p.id, approve: true });
-    expect(core.getRole("growth")?.policyProfile.rules[0]?.id).toBe("growth-changelog");
-    core.close();
-  });
-});

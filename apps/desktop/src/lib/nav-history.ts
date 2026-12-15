@@ -25,7 +25,7 @@ import { currentTab } from "./browser";
  *   Web App or agent — and degrades a deleted task or thread to its section, so it never lands on a broken screen.
  */
 
-export type NavSection = "app" | "browser" | "board" | "inbox" | "agents" | "macros" | "clips" | "memory" | "settings";
+export type NavSection = "app" | "browser" | "board" | "inbox" | "agents" | "apps" | "clips" | "memory" | "settings";
 export type NavDirection = "back" | "forward";
 
 export interface NavLocation {
@@ -78,7 +78,7 @@ export interface NavWorld {
   threads: readonly { id: string }[];
 }
 
-const SECTIONS = new Set<string>(["app", "browser", "board", "inbox", "agents", "macros", "clips", "memory", "settings"]);
+const SECTIONS = new Set<string>(["app", "browser", "board", "inbox", "agents", "apps", "clips", "memory", "settings"]);
 
 /** Where the user is right now. */
 export function locationOf(state: NavStateView): NavLocation {
@@ -230,11 +230,11 @@ export function navKeyScope(kind: NavKeyKind): NavScope {
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
-  app: "Web App", browser: "Browser", board: "Board", inbox: "Inbox", agents: "Agents", macros: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
+  app: "Web App", browser: "Browser", board: "Board", inbox: "Inbox", agents: "Agents", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
 };
 
 const SETTINGS_LABELS: Record<string, string> = {
-  general: "General", approvals: "Approvals", permissions: "Permissions", dictation: "Dictation", browser: "Browser", pods: "Pods & Mesh",
+  general: "General", habits: "Habits", permissions: "Permissions", dictation: "Dictation", browser: "Browser", pods: "Pods & Mesh",
   hub: "Helm Hub", integrations: "Integrations", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 

@@ -56,7 +56,7 @@ const TEMPLATE: HubMasterTemplateInput = {
     dictionaryWords: ["Helm", "Kubernetes", "Terraform", "helm"],
     snippets: [{ trigger: "my standup", expansion: "Yesterday / Today / Blockers" }],
   },
-  pinnedSharedMacros: ["deploy-alert"],
+  pinnedSharedAutomations: ["deploy-alert"],
   onboardingSteps: [
     { id: "chat-login", title: "Sign in to Team Chat", kind: "web_app", refId: "chat" },
     { id: "tracker-token", title: "Add your Tracker token", kind: "secret", refId: "tracker_token" },
@@ -88,7 +88,7 @@ async function until<T>(fn: () => T | undefined | false, timeoutMs = 3000): Prom
 const byId = (items: HubTemplateChecklistItem[], id: string) => items.find((i) => i.id === id);
 
 describe("Helm Hub ↔ daemon (live end-to-end)", () => {
-  test("master template apply + idempotency, live checklist, webhook → macro → telemetry, and issue upload", async () => {
+  test("master template apply + idempotency, live checklist, webhook → automation → telemetry, and issue upload", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "helm-hub-e2e-"));
     dirs.push(dataDir);
     const hub = createHubServer({ dataDir, env: {}, log: () => {} });
@@ -133,7 +133,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(byId(c0, "harness:git")).toMatchObject({ done: true, kind: "harness" });
       expect(byId(c0, "secret:tracker_token")).toBeUndefined();
       expect(byId(c0, "harness:fancy")).toBeUndefined();
-      expect(byId(c0, "macro:deploy-alert")).toMatchObject({ done: false, kind: "macro" });
+      expect(byId(c0, "automation:deploy-alert")).toMatchObject({ done: false, kind: "automation" });
 
       // -- Dry run: counts only, nothing written.
       const expected = {
@@ -217,8 +217,8 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(JSON.stringify((await d.rpc("mcp.servers.list")).servers)).not.toContain("trk_live_value");
       expect(d.daemon.secrets.resolveRecord(tracker.headers)).toEqual({ Authorization: "Bearer trk_live_value" });
 
-      // -- Webhook → hub queue → HubClient.pollEvents() → deterministic macro run → telemetry on the hub.
-      await d.rpc("macros.save", {
+      // -- Webhook → hub queue → HubClient.pollEvents() → deterministic automation run → telemetry on the hub.
+      await d.rpc("automations.save", {
         manifest: { id: "build-watch", name: "Build Watch", kind: "headless", triggers: [{ kind: "webhook", topicPattern: "ci.build.*" }] },
         code: "export async function run(ctx) { await ctx.kv.set('last', ctx.event.payload.branch); return { branch: ctx.event.payload.branch, topic: ctx.event.topic } }",
       });
@@ -227,11 +227,11 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       });
       expect(hook.status).toBeLessThan(300);
       expect(await d.daemon.hubClient.pollEvents()).toBe(1);
-      const runs = (await d.rpc("macros.runs", { macroId: "build-watch" })).items;
+      const runs = (await d.rpc("automations.runs", { automationId: "build-watch" })).items;
       expect(runs).toHaveLength(1);
       expect(runs[0]).toMatchObject({ status: "ok", triggerKind: "webhook", resultJson: { branch: "main", topic: "ci.build.failed" } });
       const reported = await until(() => hub.store.listRuns({ limit: 10 }).find((r) => r.runId === runs[0].runId));
-      expect(reported).toMatchObject({ macroId: "build-watch", status: "ok", triggerKind: "webhook", userId });
+      expect(reported).toMatchObject({ automationId: "build-watch", status: "ok", triggerKind: "webhook", userId });
       expect(await d.daemon.hubClient.pollEvents()).toBe(0); // acked
 
       // -- helm_report_issue: redacted locally, uploaded to the hub.

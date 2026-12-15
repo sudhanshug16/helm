@@ -8,11 +8,10 @@ interface DiagnosticsServices {
   core: HelmCore;
   secrets: SecretStore;
   mcpServers: () => McpServerConfig[];
-  decisionCredential: () => string | undefined;
   t3Code?: T3CodeIntegration;
 }
 
-export async function diagnostics({ core, secrets, mcpServers, decisionCredential, t3Code }: DiagnosticsServices): Promise<DiagnosticsResult> {
+export async function diagnostics({ core, secrets, mcpServers, t3Code }: DiagnosticsServices): Promise<DiagnosticsResult> {
   const issues: DiagnosticIssue[] = [];
   if (t3Code?.isEnabled()) {
     const detection = await t3Code.detect();
@@ -52,7 +51,6 @@ export async function diagnostics({ core, secrets, mcpServers, decisionCredentia
   for (const server of mcpServers()) {
     if (server.enabled) checkRefs(`MCP server ${server.name || server.id}`, [server.env, server.headers]);
   }
-  checkRefs("Decision Model", decisionCredential());
 
   const rules = core.listRoutingRules().rules.filter((rule) => rule.action === "ignore" || core.getRole(rule.targetRoleId));
   const events = core.listEvents({ status: "pending", limit: 30 }).items;

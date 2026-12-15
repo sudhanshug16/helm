@@ -312,7 +312,7 @@ describe("PoppedOutPlaceholder", () => {
   });
 
   test("the main window shows it for every popped-out section, and for a popped-out Web App", () => {
-    for (const section of ["board", "inbox", "macros", "agents", "clips", "memory", "settings"] as const) {
+    for (const section of ["board", "inbox", "apps", "agents", "clips", "memory", "settings"] as const) {
       renderState({ mode: "live", section, poppedOutTargets: [popoutKeyForSection(section)] });
       expect(poppedOutSectionOf(useHelmStore.getState())).toBe(section);
       const shell = html(<AppShell />);
@@ -370,7 +370,7 @@ describe("PopoutShell", () => {
   });
 
   test("non-browser sections render with the Dock title bar (and a connecting screen before live)", async () => {
-    for (const section of ["board", "inbox", "macros", "agents", "clips", "memory", "settings"] as const) {
+    for (const section of ["board", "inbox", "apps", "agents", "clips", "memory", "settings"] as const) {
       const sectionTarget = target(`section:${section}`);
       renderState({ mode: "connecting", section, popoutTarget: sectionTarget });
       const connecting = html(<PopoutShell target={sectionTarget} />);

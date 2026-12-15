@@ -30,7 +30,9 @@ test("importer.muse_bundle imports a pod-local export directory idempotently and
   writeFileSync(join(root, ".env"), "SECRET=1");
 
   const summary = DaemonSystemMethods["importer.muse_bundle"].output.parse(await a.rpc("importer.muse_bundle", { dirPath: root }));
-  expect(summary).toMatchObject({ tasksImported: 1, messagesImported: 1, breadcrumbsImported: 1, episodesImported: 4, workingBlocksUpdated: 3, skippedSecretFiles: [".env"] });
+  expect(summary).toMatchObject({ tasksImported: 1, messagesImported: 1, breadcrumbsImported: 1, episodesImported: 3, workingBlocksUpdated: 2, skillsUpserted: 1, skippedSecretFiles: [".env"] });
+  // custom-skills/*/SKILL.md lands as a first-class skill, readable through skills.get.
+  expect((await a.rpc("skills.get", { slug: "deploys" })).skill).toMatchObject({ title: "Deploys", builtin: false });
   expect(summary.factsImported).toBeGreaterThanOrEqual(4);
 
   const again = DaemonSystemMethods["importer.muse_bundle"].output.parse(await a.rpc("importer.muse_bundle", { dirPath: root }));
@@ -55,6 +57,7 @@ test("importer.muse_bundle imports a pod-local export directory idempotently and
   await b.rpc("mesh.add_peer", { url: a.url });
   const blocks = (await b.rpc("memory.blocks.list", {})).blocks as { label: string }[];
   expect(blocks.map((x) => x.label)).toEqual(expect.arrayContaining(["operating-rules", "long-term-memory", "tools"]));
+  expect((await b.rpc("skills.get", { slug: "deploys" })).skill.body).toContain("Always run migrations first");
   const tasks = (await b.rpc("tasks.list", {})).items as { key: string; title: string }[];
   expect(tasks).toContainEqual(expect.objectContaining({ key: "T-1", title: "Imported task" }));
   const hits = (await b.rpc("memory.search", { query: "Fridays deploy" })).hits as { fact: { object: string } }[];

@@ -9,7 +9,7 @@ import { DiagnosticsSection, diagnosticsIssueContext } from "../components/Diagn
 import type { DesktopDiagnosticsBundle, HelmDesktopBridge } from "../lib/desktop-bridge";
 import { buildDiagnosticsReport, collectDiagnosticsBundle, formatDiagnosticsBundle, type DiagnosticsBundleParts } from "../lib/diagnostics-bundle";
 import type { CallSystemFn } from "../lib/helm-client";
-import { attachmentCandidates, buildIssueInput } from "../lib/macros";
+import { attachmentCandidates, buildIssueInput } from "../lib/automations";
 import { installRendererDiagnostics, noteDiagnostic, rendererDiagnosticEntries, resetRendererDiagnostics } from "../lib/renderer-diagnostics";
 import { GeneralSettings } from "../views/SettingsGeneral";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";

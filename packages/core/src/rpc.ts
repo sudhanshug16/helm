@@ -27,6 +27,18 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
   return {
     "system.health": async () => core.health(),
 
+    "skills.list": async (p) => ({ skills: core.skills.list(p) }),
+    "skills.get": async (p) => ({ skill: core.skills.require("id" in p ? p.id : p.slug) }),
+    "skills.upsert": async (p) => ({ skill: core.skills.upsert(p) }),
+    "skills.archive": async (p) => ({ skill: core.skills.archive(p.id, p.archived) }),
+    "habits.list": async (p) => ({ habits: core.habits.list(p) }),
+    "habits.upsert": async (p) => ({ habit: core.habits.upsert(p) }),
+    "habits.setStance": async (p) => ({ habit: core.habits.setStance(p.id, p.stance) }),
+    "habits.delete": async (p) => {
+      core.habits.delete(p.id);
+      return { ok: true as const };
+    },
+    "authz.verdicts.list": async (p) => ({ verdicts: core.authzAudit.list(p) }),
     "projects.list": async (p) => ({ projects: core.listProjects(p) }),
     "projects.create": async (p) => ({ project: core.createProject(p) }),
     "projects.update": async (p) => ({ project: core.updateProject(p) }),
@@ -115,10 +127,27 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "memory.blocks.list": async (p) => core.memory.listWorkingBlocks(p),
     "memory.blocks.create": async (p, ctx) => core.memory.createWorkingBlock({ ...p, updatedBy: actor(ctx) }),
     "memory.blocks.update": async (p, ctx) => core.memory.updateWorkingBlock({ ...p, updatedBy: actor(ctx) }),
-    "memory.proposals.list": async (p) => core.memory.listBoundaryProposals(p),
-    "memory.proposals.resolve": async (p, ctx) => ({
-      proposal: core.memory.resolveBoundaryProposal({ id: p.id, approve: p.approve, resolvedBy: actor(ctx) }).proposal,
+    "memory.matters.list": async (p) => core.matters.list(p),
+    "memory.matters.get": async (p) => ({ matter: core.matters.require(p.id) }),
+    "memory.matters.search": async (p) => ({ matters: await core.matters.search(p) }),
+    "memory.matters.create": async (p, ctx) => ({
+      matter: core.matters.create({
+        title: p.title,
+        summary: p.summary,
+        evidence: { sourceKind: "user_ui", sourceKey: actor(ctx), body: p.body?.trim() || p.summary || p.title, metadata: { by: actor(ctx) } },
+        associations: p.associations.map((a) => ({ ...a, origin: "explicit" as const })),
+      }),
     }),
+    "memory.matters.update": async (p, ctx) => ({
+      matter: core.matters.update({
+        id: p.id,
+        expectedLockVersion: p.expectedLockVersion,
+        title: p.title,
+        summary: p.summary,
+        ...(p.note ? { note: { sourceKind: "user_ui" as const, sourceKey: actor(ctx), body: p.note, metadata: { by: actor(ctx) } } } : {}),
+      }),
+    }),
+    "memory.matters.archive": async (p) => ({ matter: core.matters.archive(p) }),
 
     "events.list": async (p) => core.listEvents(p),
     "routing.rules.list": async () => core.listRoutingRules(),

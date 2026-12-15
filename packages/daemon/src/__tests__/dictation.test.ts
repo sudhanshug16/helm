@@ -9,7 +9,7 @@ import {
   applyDictationSnippets, buildPolishPrompt, DictationService, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools, resamplePcm16,
 } from "../dictation/service";
 import { DictationStreamSession, type UpstreamSocket } from "../dictation/stream";
-import { isInternalHelmTool } from "../policy/decision-model";
+import { impactTierFor } from "../agents/tool-registry";
 
 const SAMPLE_AUDIO = Buffer.from("fake-webm-audio").toString("base64");
 
@@ -173,13 +173,13 @@ describe("Helm Dictation service", () => {
       expect(failed.durationMs).toBe(600_000);
       expect(failed.audioPath && existsSync(failed.audioPath)).toBe(true);
 
-      // Register internal agent tools & verify they are exempt from routine approval gating
+      // Register internal agent tools & verify they are normal-impact (never judged or interrupted)
       const tools = new ToolRegistry(core);
       registerDictationTools(tools, svc);
-      expect(isInternalHelmTool("helm.dictation.list")).toBe(true);
-      expect(isInternalHelmTool("helm.dictation.get")).toBe(true);
-      expect(isInternalHelmTool("helm.dictation.retry")).toBe(true);
-      expect(isInternalHelmTool("helm.dictation.dictionary_add")).toBe(true);
+      for (const name of ["helm_dictation_list", "helm_dictation_get", "helm_dictation_retry", "helm_dictation_dictionary_add"]) {
+        const tool = tools.get(name);
+        if (tool) expect(impactTierFor(tool)).toBe("normal");
+      }
 
       const ownerCtx = { requester: { type: "owner" as const, id: "owner", name: "Owner" } };
       const listed = await tools.invoke("helm_dictation_list", { status: "failed" }, ownerCtx);

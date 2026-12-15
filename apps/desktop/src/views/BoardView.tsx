@@ -13,14 +13,14 @@ import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from
 
 type Collection = "active" | HistoryStatus;
 
-const waitingCounts = ({ approvals, secrets }: Waiting) => ({ waitingApprovals: approvals, waitingSecrets: secrets });
+const waitingCounts = ({ secrets }: Waiting) => ({ waitingSecrets: secrets });
 
 /**
- * Active tasks in the current project lens waiting on an approval or secret request,
+ * Active tasks in the current project lens waiting on a secret request,
  * as a sorted space-joined id string (a primitive, so unrelated store updates don't re-render).
  */
-export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "decisions" | "secretRequests" | "activeProjectId">): string {
-  if (!state.decisions.some((item) => item.status === "pending") && !state.secretRequests.some((item) => item.status === "pending")) return "";
+export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "secretRequests" | "activeProjectId">): string {
+  if (!state.secretRequests.some((item) => item.status === "pending")) return "";
   return state.tasks.filter((task) => matchesProject(task.projectId, state.activeProjectId) && isWaiting(taskWaiting(state, task)))
     .map((task) => task.id).sort().join(" ");
 }
@@ -55,8 +55,8 @@ function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
 }
 
 function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running, waitingApprovals, waitingSecrets } = useTaskMeta(task);
-  const waiting: Waiting = { approvals: waitingApprovals, secrets: waitingSecrets };
+  const { role, unread, running, waitingSecrets } = useTaskMeta(task);
+  const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
     className={cx("group flex w-full flex-col gap-2 rounded-lg border p-3 text-left shadow-card transition-[border-color,background,transform] duration-100 hover:bg-raised active:scale-[0.995]",
@@ -80,8 +80,8 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
 }
 
 function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running, waitingApprovals, waitingSecrets } = useTaskMeta(task);
-  const waiting: Waiting = { approvals: waitingApprovals, secrets: waitingSecrets };
+  const { role, unread, running, waitingSecrets } = useTaskMeta(task);
+  const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
     className={cx("group flex h-10 w-full items-center gap-3 border-b border-line px-5 text-left transition-colors hover:bg-hover",
@@ -125,7 +125,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   /** Quick add either dispatches to an agent right away or files the task in Backlog without waking anyone. */
   const [addMode, setAddMode] = useState<"dispatch" | "backlog">("dispatch");
   const [filter, setFilter] = useState("");
-  /** Quick filter: only active tasks waiting on an approval or secret request. */
+  /** Quick filter: only active tasks waiting on a secret request. */
   const [waitingOnly, setWaitingOnly] = useState(false);
   const waitingIdList = useHelmStore(selectWaitingTaskIds);
   const waitingIds = useMemo(() => new Set(waitingIdList ? waitingIdList.split(" ") : []), [waitingIdList]);
@@ -254,7 +254,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           ]} /></div>
         </form>
         {collection === "active" && (waitingCount > 0 || waitingOnly) && <button type="button" aria-pressed={waitingOnly} onClick={() => setWaitingOnly(!waitingOnly)}
-          title={waitingOnly ? "Show all tasks" : "Only tasks waiting on your approval or input"}
+          title={waitingOnly ? "Show all tasks" : "Only tasks waiting on your input"}
           className={cx("btn h-7 shrink-0 px-2.5 text-xs", waitingOnly ? "border-warn/50 bg-warn/10 text-warn hover:bg-warn/15" : "btn-ghost text-fg-2")}>
           <span className={cx("size-1.5 rounded-full", waitingCount ? "bg-warn" : "bg-fg-3")} />Waiting<span className="tnum">· {waitingCount}</span>
         </button>}
@@ -297,7 +297,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
             ? waitingFilter && waitingCount === 0 && !filter.trim()
               ? <EmptyState icon={LayoutGrid} title="No tasks waiting on you"
                 action={<button className="btn" onClick={() => setWaitingOnly(false)}>Show all tasks</button>}>
-                Every approval and secret request in this lens has been handled.
+                Every secret request in this lens has been handled.
               </EmptyState>
               : <EmptyState icon={Search} title={filter.trim() ? `No tasks match “${filter.trim()}”` : "No tasks match these filters"}
                 action={<button className="btn" onClick={clearFilters}><X size={13} /> Clear filters</button>}>

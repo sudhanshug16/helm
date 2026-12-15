@@ -9,8 +9,8 @@ import { redactChatDebugText, type StudioLivePhase, type StudioLiveTrace } from 
  * underlying (redacted) error. Nothing here is persisted; the newest few traces
  * per App survive the request so a failed edit can still be inspected.
  *
- * Studio's model call path is legacy migration debt (see AGENTS.md); this only
- * observes it and changes nothing about how it runs.
+ * The model call itself runs through `AgentRuntime.complete()` (purpose
+ * `studio_suggest`); this only observes it and changes nothing about how it runs.
  */
 
 const KEEP_PER_APP = 8;

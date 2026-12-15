@@ -66,6 +66,7 @@ export class OpenAIResponsesProvider implements LlmProvider {
         ? { tools: req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false })) }
         : {}),
       ...(cfg.effort ? { reasoning: { effort: effortOf(cfg.effort) } } : {}),
+      ...(req.responseFormat ? { text: { format: { type: "json_schema", name: req.responseFormat.name, schema: req.responseFormat.schema, strict: false } } } : {}),
     };
     const res = await ctx.fetch(`${base}/responses`, {
       method: "POST",
@@ -190,6 +191,7 @@ export class ChatCompletionsProvider implements LlmProvider {
       else body.reasoning_effort = effortOf(cfg.effort);
     }
     if (this.id === "openrouter") body.usage = { include: true };
+    if (req.responseFormat) body.response_format = { type: "json_schema", json_schema: { name: req.responseFormat.name, schema: req.responseFormat.schema, strict: false } };
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (ctx.apiKey) headers.authorization = `Bearer ${ctx.apiKey}`;
     const res = await ctx.fetch(`${base}/chat/completions`, {

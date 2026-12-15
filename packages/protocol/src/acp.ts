@@ -64,8 +64,8 @@ export const ACP_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*
 /**
  * Starter rules for ACP roles. Permission requests from the harness are
  * evaluated as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, `acp.fetch`, …).
- * Empty by default: approvals are open & automatic unless the owner switches
- * the pod's approval mode (`policy.approval`) to the decision model or manual Inbox.
+ * Empty by default (legacy role config; agent actions are authorized by impact tier,
+ * User Habits and the authorization judge, not by these rules).
  */
 export const ACP_DEFAULT_POLICY_RULES: readonly PolicyRule[] = [];
 

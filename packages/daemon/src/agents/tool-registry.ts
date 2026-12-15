@@ -1,9 +1,11 @@
 import type { HelmCore } from "@helm/core";
 import {
-  globMatch,
+  skillToolMatch,
+  type Thread,
   type AgentId,
   type AgentRole,
-  type DecisionRequest,
+  type ImpactTier,
+  type NeedsChatConfirmation,
   type RequesterType,
   type RiskClass,
   type RunId,
@@ -11,16 +13,18 @@ import {
   type ThreadId,
 } from "@helm/protocol";
 import { z } from "zod";
-import type { DecisionModelGate } from "../policy/decision-model";
+import { needsChatConfirmation, type AuthorizationJudge, type AuthzDecision } from "../policy/authz-judge";
 
-/** Who is invoking a tool. Agents are always policy-gated; the owner (UI / MCP without a role) is not. */
+export type { ImpactTier } from "@helm/protocol";
+
+/** Who is invoking a tool. Agents pass the authorization gate; the owner (UI / MCP without a role) does not. */
 export interface ToolContext {
   /** Agent role acting (gated). Undefined = owner acting directly. */
   roleId?: AgentId;
   runId?: RunId;
   threadId?: ThreadId;
   taskId?: TaskId;
-  /** The human on whose behalf the action happens (drives allowance requester matching). */
+  /** The human on whose behalf the action happens. */
   requester: { type: RequesterType; id: string; name: string };
   signal?: AbortSignal;
 }
@@ -31,30 +35,77 @@ export interface HelmTool<I = Record<string, unknown>> {
   title: string;
   description: string;
   input: z.ZodType<I>;
-  /** Policy tool name (role `allowedTools` / rules glob over it): `helm.task.create`, or derived from input. */
+  /** Dotted action name (`helm.task.create`, `slack.post_message`), or derived from input: the habit action key. */
   policyName: string | ((input: I) => string);
-  /** Representative policy name for visibility checks when `policyName` is dynamic. */
+  /** Representative action name when `policyName` is dynamic (impact classification without input). */
   policyProbe?: string;
-  /** Alternate namespace for roles that lack the primary tool permission. */
-  policyAlias?: (primary: string) => string;
+  /** The concrete target of a call (branch, channel, recipient) for habits and the judge. */
   target?: (input: I, ctx: ToolContext) => string;
+  /** Overrides action key / target / impact from the input (e.g. a CLI command line). */
+  action?: (input: I) => { actionKey?: string; target?: string; impactTier?: ImpactTier };
   riskClass?: RiskClass | ((input: I) => RiskClass | undefined);
   readOnly?: boolean;
-  /** Never callable by agents (e.g. resolving decisions). */
+  /**
+   * Internal impact classification for Helm's own gates (authorization judge, habit learner). Never sent
+   * to models: it is not part of the tool's schema or description. Defaults via `impactTierFor`.
+   */
+  impactTier?: ImpactTier;
+  /** Never callable by agents (e.g. owner-only settings). */
   ownerOnly?: boolean;
-  /** Disabled tools are hidden and fail before validation or policy evaluation. */
+  /** Disabled tools are hidden and fail before validation or authorization. */
   enabled?: () => boolean;
   disabledMessage?: string;
-  /** Custom visibility for a role (defaults to allowedTools glob over policyProbe/policyName). */
-  visibleTo?: (role: AgentRole) => boolean;
   run(input: I, ctx: ToolContext): Promise<unknown>;
 }
 
+const DESTRUCTIVE_NAME = /(?:^|[_.])(delete|remove|purge|wipe|drop|destroy|erase|revoke|uninstall|reset|force_push|kill)(?:$|[_.])/i;
+const EXTERNAL_NAME = /(?:^|[_.])(send|post|reply|email|publish|share|tweet|dm|message|notify|invite|merge|deploy|comment|react)(?:$|[_.])/i;
+
+/**
+ * A tool's impact tier: its explicit `impactTier`, else derived from `readOnly` / `riskClass` (evaluated
+ * on `input` when the risk class depends on it) and, for writes, its wire / policy name.
+ *
+ * - read-only (or `read` risk) → `normal`
+ * - `payments_auth_secrets`, or a delete / remove / purge-style name → `high_destructive`
+ * - `external_comms` / `code_merge`, or a send / post / publish-style policy name outside `helm.*` → `high_external`
+ * - every other write → `normal`
+ */
+export function impactTierFor(tool: Pick<HelmTool<any>, "name" | "policyName" | "policyProbe" | "riskClass" | "readOnly" | "impactTier">, input?: unknown): ImpactTier {
+  if (tool.impactTier) return tool.impactTier;
+  if (tool.readOnly) return "normal";
+  let risk: RiskClass | undefined;
+  try {
+    risk = typeof tool.riskClass === "function" ? (input === undefined ? undefined : tool.riskClass(input)) : tool.riskClass;
+  } catch {
+    risk = undefined;
+  }
+  if (risk === "read") return "normal";
+  if (risk === "payments_auth_secrets") return "high_destructive";
+  let policy = tool.policyProbe ?? "";
+  try {
+    policy = typeof tool.policyName === "string" ? tool.policyName : input === undefined ? policy : tool.policyName(input);
+  } catch {
+    // keep the probe
+  }
+  const names = [tool.name, policy].filter(Boolean);
+  if (names.some((n) => DESTRUCTIVE_NAME.test(n))) return "high_destructive";
+  if (risk === "external_comms" || risk === "code_merge") return "high_external";
+  // Sends inside Helm (thread messages, task results) stay `normal`; only integration namespaces leave the pod.
+  if (policy && !/^helm[._]/.test(policy) && EXTERNAL_NAME.test(policy)) return "high_external";
+  return "normal";
+}
+
+/** Habit action key for a policy name: dotted, lowercase (`Slack.Post_Message` → `slack.post_message`). */
+export function actionKeyOf(policyName: string): string {
+  return policyName.toLowerCase().replace(/[^a-z0-9_.*-]+/g, "_").replace(/\.{2,}/g, ".").replace(/^\.|\.$/g, "") || "tool";
+}
+
 export type ToolInvocation =
-  | { status: "ok"; output: unknown; policy?: { verdict: string; reason: string; allowanceId?: string; decisionId?: string } }
+  | { status: "ok"; output: unknown; authz?: Pick<AuthzDecision, "verdict" | "source" | "reason" | "habitId"> }
   | { status: "error"; error: string }
-  | { status: "denied"; reason: string; deferred?: boolean }
-  | { status: "needs_approval"; decision: DecisionRequest; reason: string };
+  | { status: "denied"; reason: string }
+  /** High-impact call not authorized yet: the agent asks the user plainly in chat, then retries. */
+  | { status: "needs_confirmation"; confirmation: NeedsChatConfirmation };
 
 export class ToolInputError extends Error {}
 
@@ -73,28 +124,36 @@ export function toolJsonSchema(tool: HelmTool<any>): Record<string, unknown> {
   }
 }
 
-const preview = (v: unknown, max = 4000): Record<string, unknown> => {
-  const text = JSON.stringify(v ?? {});
-  if (text.length <= max) return (v && typeof v === "object" ? v : { value: v }) as Record<string, unknown>;
-  return { truncated: text.slice(0, max) };
-};
+/** Default tool scope of the built-in `browser` worker skill: browser tools plus the read-only skill reader. */
+export const BROWSER_WORKER_TOOLS: readonly string[] = ["helm_browser_*", "skill_read"];
+
+/** Tools a browser handoff worker may use by default: browser tools plus `skill_read`. */
+export const browserWorkerTool = (name: string): boolean => BROWSER_WORKER_TOOLS.some((p) => skillToolMatch(p, name));
 
 /**
- * One tool surface for "UI = Agent": the same definitions back the agent
- * loop, the `/mcp` server, and daemon RPC. Every agent invocation passes the
- * code-enforced policy gate (`core.evaluateToolCall`) before execution;
- * `needs_approval` opens a typed decision in the Decision Inbox.
+ * Tool-name globs a handoff worker is limited to: its skill's `scopeTools`, or the browser scope for
+ * the `browser` skill when the skill row has none (e.g. not replicated yet). `undefined` = no limit.
  */
-/** Tools a browser handoff worker may use: browser tools plus the read-only on-demand guide reader. */
-export const browserWorkerTool = (name: string): boolean => name.startsWith("helm_browser_") || name === "helm_memory_block_read";
+export function workerToolScope(core: Pick<HelmCore, "skills">, handoff: Thread["handoff"]): readonly string[] | undefined {
+  if (!handoff) return undefined;
+  const skill = core.skills.getBySlug(handoff.skill);
+  if (skill?.scopeTools) return skill.scopeTools;
+  return handoff.skill === "browser" ? BROWSER_WORKER_TOOLS : undefined;
+}
 
+/**
+ * One tool surface for "UI = Agent": the same definitions back the agent loop, the `/mcp` server, and
+ * daemon RPC. Agent calls pass the impact-tier authorization gate (`AuthorizationJudge`): `normal`
+ * calls run immediately; high-impact calls run on a matching habit or an explicit go-ahead in chat,
+ * and otherwise return `needs_confirmation` so the agent asks the user plainly in chat.
+ */
 export class ToolRegistry {
   private readonly tools = new Map<string, HelmTool<any>>();
 
   constructor(
     private readonly core: HelmCore,
-    /** Pod approval mode (open / decision model / manual Inbox) applied after the role policy. */
-    private readonly decisionGate?: DecisionModelGate,
+    /** High-impact authorization gate (habits + judge). Absent = every call runs (tests / owner-only pods). */
+    private readonly authz?: AuthorizationJudge,
   ) {}
 
   register<I>(tool: HelmTool<I>): void {
@@ -114,34 +173,31 @@ export class ToolRegistry {
     return typeof tool.policyName === "function" ? tool.policyName(input) : tool.policyName;
   }
 
-  /** Tools a role may see (its `allowedTools` globs over the tool's policy name). */
-  forRole(role: AgentRole, threadId?: string): HelmTool<any>[] {
+  /**
+   * Tools an agent may see: every enabled, non-owner-only tool, except `helm_handoff` inside a
+   * background handoff (no nesting) and anything outside a worker skill's `scopeTools` (the browser
+   * worker's lock). Authorization happens per call, not by hiding tools.
+   */
+  forRole(_role: AgentRole, threadId?: string): HelmTool<any>[] {
     const handoff = threadId ? this.core.getThread(threadId)?.handoff : undefined;
+    const scope = workerToolScope(this.core, handoff);
     return this.list().filter((t) => {
       if (t.ownerOnly || (handoff && t.name === "helm_handoff")) return false;
-      if (handoff?.skill === "browser" && !browserWorkerTool(t.name)) return false;
-      if (t.visibleTo) return t.visibleTo(role);
-      const probe = t.policyProbe ?? (typeof t.policyName === "string" ? t.policyName : undefined);
-      if (!probe) return false;
-      const policyName = this.rolePolicyName(t, role, probe);
-      return role.allowedTools.some((p) => globMatch(p, policyName));
+      return !scope || scope.some((p) => skillToolMatch(p, t.name));
     });
   }
 
-  private rolePolicyName(tool: HelmTool<any>, role: AgentRole, primary: string): string {
-    if (!tool.policyAlias || role.allowedTools.some((pattern) => globMatch(pattern, primary))) return primary;
-    const alias = tool.policyAlias(primary);
-    // Keep explicit rules for the primary name authoritative.
-    return role.policyProfile.rules.some(({ toolPattern }) => globMatch(toolPattern, primary) && !globMatch(toolPattern, alias))
-      ? primary : alias;
-  }
-
-  /** Validate, gate (for agents), and run a tool. Never throws for tool-level failures. */
+  /** Validate, authorize (for agents), and run a tool. Never throws for tool-level failures. */
   async invoke(name: string, rawInput: unknown, ctx: ToolContext): Promise<ToolInvocation> {
     const tool = this.tools.get(name);
     if (!tool) return { status: "error", error: `unknown tool ${name}` };
-    if (ctx.threadId && this.core.getThread(ctx.threadId)?.handoff?.skill === "browser" && !browserWorkerTool(name)) {
-      return { status: "denied", reason: "This background chat can only use browser tools." };
+    const handoff = ctx.threadId ? this.core.getThread(ctx.threadId)?.handoff : undefined;
+    const scope = workerToolScope(this.core, handoff);
+    if (scope && !scope.some((p) => skillToolMatch(p, name))) {
+      return {
+        status: "denied",
+        reason: handoff?.skill === "browser" ? "This background chat can only use browser tools." : `This background chat's skill (${handoff?.skill}) does not allow ${name}.`,
+      };
     }
     if (tool.enabled?.() === false) return { status: "error", error: tool.disabledMessage ?? `${name} is disabled` };
     const parsed = tool.input.safeParse(rawInput ?? {});
@@ -149,93 +205,43 @@ export class ToolRegistry {
       return { status: "error", error: `invalid input for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"} ${i.message}`).join("; ")}` };
     }
     const input = parsed.data;
-    let policy: Extract<ToolInvocation, { status: "ok" }>["policy"];
+    let authz: Extract<ToolInvocation, { status: "ok" }>["authz"];
 
     if (ctx.roleId) {
       if (tool.ownerOnly) return { status: "denied", reason: `${name} is owner-only` };
-      const role = this.core.getRole(ctx.roleId);
-      const primary = this.policyNameOf(tool, input);
-      const policyName = role ? this.rolePolicyName(tool, role, primary) : primary;
-      const target = tool.target?.(input, ctx) ?? "";
-      const riskClass = typeof tool.riskClass === "function" ? tool.riskClass(input) : tool.riskClass;
-      const args = (input && typeof input === "object" ? input : { value: input }) as Record<string, unknown>;
-      const evaluation = this.core.evaluateToolCall({
-        roleId: ctx.roleId,
-        runId: ctx.runId,
-        threadId: ctx.threadId,
-        requesterType: ctx.requester.type,
-        requesterId: ctx.requester.id,
-        tool: policyName,
-        target,
-        args,
-        ...(riskClass ? { riskClass } : {}),
-      });
-      if (evaluation.verdict === "deny") {
-        return { status: "denied", reason: evaluation.reason, ...(evaluation.deferred ? { deferred: true } : {}) };
+      if (this.authz) {
+        const override = tool.action?.(input) ?? {};
+        const impactTier = override.impactTier ?? impactTierFor(tool, input);
+        if (impactTier !== "normal") {
+          const actionKey = override.actionKey ?? actionKeyOf(this.policyNameOf(tool, input));
+          const target = override.target ?? tool.target?.(input, ctx) ?? "";
+          const riskClass = tool.action ? undefined : typeof tool.riskClass === "function" ? tool.riskClass(input) : tool.riskClass;
+          const request = {
+            toolName: name,
+            actionKey,
+            target,
+            impactTier,
+            args: (input && typeof input === "object" ? input : { value: input }) as Record<string, unknown>,
+            summary: `${tool.title}${target ? ` → ${target}` : ""}`,
+            roleId: ctx.roleId,
+            requesterName: ctx.requester.name || ctx.requester.id,
+            ...(riskClass ? { riskClass } : {}),
+            ...(ctx.runId ? { runId: ctx.runId } : {}),
+            ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+          };
+          const d = await this.authz.authorize(request, ctx.signal);
+          if (d.verdict === "deny") return { status: "denied", reason: d.reason };
+          if (d.verdict === "needs_confirmation") return { status: "needs_confirmation", confirmation: needsChatConfirmation(request, d.reason) };
+          authz = { verdict: d.verdict, source: d.source, reason: d.reason, ...(d.habitId ? { habitId: d.habitId } : {}) };
+        }
       }
-      let verdict: "allow" | "needs_approval" = evaluation.verdict;
-      let reason = evaluation.reason;
-      if (this.decisionGate) {
-        const granted = !!(evaluation.allowanceId || evaluation.decisionId)
-          || (evaluation.verdict === "allow" && this.ownerApprovedInRun(ctx, evaluation.actionDigest));
-        const gate = await this.decisionGate.evaluate({
-          roleName: role?.name ?? String(ctx.roleId),
-          tool: policyName,
-          target,
-          args,
-          riskClass: evaluation.riskClass,
-          baseVerdict: evaluation.verdict,
-          reason: evaluation.reason,
-          granted,
-          requesterType: ctx.requester.type,
-          requesterName: ctx.requester.name || ctx.requester.id,
-          ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
-          ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
-        });
-        if (gate.action === "deny") return { status: "denied", reason: gate.reason };
-        verdict = gate.action === "ask_owner" ? "needs_approval" : "allow";
-        reason = gate.reason;
-      }
-      if (verdict === "needs_approval") {
-        const { decision } = this.core.requestDecision({
-          roleId: ctx.roleId,
-          requesterType: ctx.requester.type,
-          requesterName: ctx.requester.name || ctx.requester.id,
-          actionTool: policyName,
-          actionTarget: target,
-          args,
-          riskClass: evaluation.riskClass,
-          summary: `${role?.name ?? "Agent"} wants to run ${policyName}${target ? ` on ${target}` : ""} for ${ctx.requester.name || ctx.requester.id}`.slice(0, 300),
-          previewPayload: { tool: name, input: preview(input), reason },
-          ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
-          ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
-          ...(ctx.runId ? { runId: ctx.runId } : {}),
-        });
-        return { status: "needs_approval", decision, reason };
-      }
-      policy = {
-        verdict,
-        reason,
-        ...(evaluation.allowanceId ? { allowanceId: evaluation.allowanceId } : {}),
-        ...(evaluation.decisionId ? { decisionId: evaluation.decisionId } : {}),
-      };
     }
 
     try {
       const output = await tool.run(input, ctx);
-      return { status: "ok", output, ...(policy ? { policy } : {}) };
+      return { status: "ok", output, ...(authz ? { authz } : {}) };
     } catch (e) {
       return { status: "error", error: e instanceof Error ? e.message : String(e) };
     }
-  }
-
-  /**
-   * The owner approved this exact action for this run in the Inbox (a decision-model
-   * `manual` fallback on a call the role policy already allows): don't re-judge the retry.
-   */
-  private ownerApprovedInRun(ctx: ToolContext, actionDigest: string): boolean {
-    if (!ctx.runId) return false;
-    const latest = this.core.decisions.latestForRun(ctx.runId);
-    return !!latest && latest.actionDigest === actionDigest && (latest.status === "approved_once" || latest.status === "approved_allowance");
   }
 }

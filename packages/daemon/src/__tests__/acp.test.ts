@@ -39,12 +39,6 @@ let t: TestDaemon;
 let role: AgentRole;
 let stream: Awaited<ReturnType<typeof openStream>>;
 
-/** These tests exercise the manual Decision Inbox: shell + deletes ask the owner (ACP defaults are open now). */
-const ASK_RULES: AgentRoleTemplate["policyProfile"]["rules"] = [
-  { id: "acp-execute-ask", description: "Shell commands need approval.", toolPattern: "acp.execute", verdict: "needs_approval" },
-  { id: "acp-delete-ask", description: "Deletes need approval.", toolPattern: "acp.delete", verdict: "needs_approval" },
-];
-
 const roleTemplate = (slug: string, extraRules: AgentRoleTemplate["policyProfile"]["rules"] = []): AgentRoleTemplate => ({
   slug,
   name: "Coder",
@@ -55,7 +49,7 @@ const roleTemplate = (slug: string, extraRules: AgentRoleTemplate["policyProfile
   modelConfig: { provider: "acp", model: "mock-large", acpCommand: process.execPath, acpArgs: [MOCK_AGENT], acpCwd: work, acpPreset: "custom" },
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: { name: slug, defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [...ACP_DEFAULT_POLICY_RULES, ...ASK_RULES, ...extraRules] },
+  policyProfile: { name: slug, defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [...ACP_DEFAULT_POLICY_RULES, ...extraRules] },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 });
@@ -86,7 +80,6 @@ beforeAll(async () => {
   chmodSync(join(BIN, "opencode"), 0o755);
   chmodSync(join(BIN, "npx"), 0o755);
   t = await startDaemon({ env: { PATH: BIN, HOME, MOCK_ACP_LOG: LOG, HELM_TOKEN: "must-not-leak" } });
-  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
   role = t.daemon.core.upsertRole({ role: roleTemplate("coder", [{ id: "no-moves", description: "never move files", toolPattern: "acp.move", verdict: "deny" }]) }).role;
   stream = await openStream(t.url);
   stream.send({ kind: "subscribe", topics: [] });
@@ -300,23 +293,19 @@ describe("ACP agent runs inside Helm", () => {
     expect(t.daemon.hub.replay(0).some((f) => f.event.type === "message.tool_call")).toBe(false);
   });
 
-  test("a tool call parked on an owner decision streams as blocked, then resumes and completes live", async () => {
+  test("a high-impact permission without a go-ahead streams as blocked with an ask-in-chat instruction; the run never parks", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "live perm" });
-    const runId = await send(thread.id, "PERMISSION:execute");
-    await t.daemon.runtime.waitForRun(runId, ["waiting_decision"]);
-    const decision = (await t.rpc("decisions.list", { status: ["pending"] })).items.find((d: any) => d.runId === runId);
-    const blocked = await stream.waitEvent("message.tool_call", (e) => e.runId === runId && e.toolCall.status === "blocked");
-    expect(blocked.toolCall).toMatchObject({ tool: "acp.execute", decisionId: decision.id });
-    expect(blocked.toolCall.error).toBeUndefined();
-    await t.rpc("decisions.resolve", { id: decision.id, resolution: { kind: "approve_once" } });
+    const judged = t.authz.judgeCalls.length;
+    const runId = await send(thread.id, "PERMISSION:execute FORCEPUSH");
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
-    const created = await stream.waitEvent("message.created", (e) => e.message.runId === runId);
-    const statuses = toolEvents(runId).map((e) => e.toolCall.status);
-    expect(statuses[0]).toBe("pending");
-    expect(statuses).toContain("blocked");
-    expect(statuses.at(-1)).toBe("succeeded");
-    expect(statuses.indexOf("blocked")).toBeLessThan(statuses.lastIndexOf("pending"));
-    expect(new Set(toolEvents(runId).map((e) => e.messageId))).toEqual(new Set([created.message.id]));
+    const blocked = await stream.waitEvent("message.tool_call", (e) => e.runId === runId && e.toolCall.status === "blocked");
+    expect(blocked.toolCall.tool).toBe("acp.execute");
+    expect(blocked.toolCall.error).toMatch(/Ask the user plainly in chat/);
+    expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
+    expect(t.authz.judgeCalls.length).toBe(judged + 1);
+    expect(JSON.stringify(t.authz.judgeCalls.at(-1)!.messages)).toContain("git.force_push");
+    expect((await t.rpc("decisions.list", {})).items).toEqual([]);
+    expect(t.daemon.core.authzAudit.list({ runId })[0]).toMatchObject({ verdict: "needs_confirmation", actionKey: "git.force_push", target: "feat/login" });
   });
 
   test("commentary separated by a tool_call starts a new paragraph in deltas and the final message", async () => {
@@ -333,54 +322,40 @@ describe("ACP agent runs inside Helm", () => {
     expect(created.message.content).toBe("Checking the page.\n\nFound the order. Opening it.\nDone.");
   });
 
-  test("request_permission needing approval parks the run; owner approves with an allowance → allow_always", async () => {
+  test("normal-impact permissions answer allow_once at once, without the judge (never widened to allow_always)", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "perm" });
+    const judged = t.authz.judgeCalls.length;
     const runId = await send(thread.id, "PERMISSION:execute");
-    await t.daemon.runtime.waitForRun(runId, ["waiting_decision"]);
-    const { items } = await t.rpc("decisions.list", { status: ["pending"] });
-    const decision = items.find((d: any) => d.runId === runId);
-    expect(decision).toMatchObject({ actionTool: "acp.execute", actionTarget: "rm -rf build", riskClass: "low_write", threadId: thread.id });
-
-    const resolved = await t.rpc("decisions.resolve", {
-      id: decision.id,
-      resolution: { kind: "approve_allowance", allowance: { toolPattern: "acp.execute", targetPattern: "rm -rf build" } },
-    });
-    expect(resolved.allowance.toolPattern).toBe("acp.execute");
-    const run = await t.daemon.runtime.waitForRun(runId);
-    expect(run.status).toBe("completed");
-    const reply = lastAgentMessage(thread.id);
-    expect(reply?.content).toBe("permission:allow_always");
-    expect(reply?.toolCalls[0]).toMatchObject({ tool: "acp.execute", decisionId: decision.id, status: "succeeded" });
-    const answer = frames().find((f) => f.dir === "in" && f.m.result?.outcome && f.m.result.outcome.optionId === "opt-allow-always");
-    expect(answer).toBeDefined();
-
-    // The allowance now covers the same action: next time Helm answers allow_once without asking.
-    const again = await send(thread.id, "PERMISSION:execute");
-    expect((await t.daemon.runtime.waitForRun(again)).status).toBe("completed");
-    expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
-    const pending = (await t.rpc("decisions.list", { status: ["pending"] })).items.filter((d: any) => d.runId === again);
-    expect(pending).toEqual([]);
-  });
-
-  test("owner denial → reject_once; policy deny rule → reject_once without a decision", async () => {
-    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "deny" });
-    const runId = await send(thread.id, "PERMISSION:delete");
-    await t.daemon.runtime.waitForRun(runId, ["waiting_decision"]);
-    const decision = (await t.rpc("decisions.list", { status: ["pending"] })).items.find((d: any) => d.runId === runId);
-    expect(decision.actionTool).toBe("acp.delete");
-    await t.rpc("decisions.resolve", { id: decision.id, resolution: { kind: "deny", note: "no deletes" } });
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
     const reply = lastAgentMessage(thread.id);
-    expect(reply?.content).toBe("permission:reject_once");
-    expect(reply?.toolCalls[0]).toMatchObject({ status: "failed", decisionId: decision.id });
+    expect(reply?.content).toBe("permission:allow_once");
+    expect(reply?.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
+    expect(t.authz.judgeCalls.length).toBe(judged);
+    expect(t.daemon.core.authzAudit.list({ runId })).toEqual([]);
+  });
+
+  test("an explicit go-ahead in chat → allow_once; a refusal → reject_once and an instant always-ask habit", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "go ahead" });
+    const ok = await send(thread.id, "Yes, go ahead and force-push it. PERMISSION:execute FORCEPUSH");
+    expect((await t.daemon.runtime.waitForRun(ok)).status).toBe("completed");
+    expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
+    expect(t.daemon.core.authzAudit.list({ runId: ok })[0]).toMatchObject({ verdict: "allow", source: "chat_explicit" });
+
+    const no = await send(thread.id, "No, don't force-push. PERMISSION:execute FORCEPUSH");
+    expect((await t.daemon.runtime.waitForRun(no)).status).toBe("completed");
+    expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
+    expect(t.daemon.core.authzAudit.list({ runId: no })[0]).toMatchObject({ verdict: "deny", source: "owner_veto" });
+    // The refusal vetoes immediately, before any learner model call.
+    expect(t.daemon.core.habits.match("git.force_push", "feat/login").veto).toMatchObject({ stance: "always_ask" });
+    await t.daemon.habitLearner.idle();
+    for (const h of t.daemon.core.habits.list()) t.daemon.core.habits.delete(h.id);
 
     const moved = await send(thread.id, "PERMISSION:move");
     expect((await t.daemon.runtime.waitForRun(moved)).status).toBe("completed");
-    expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
-    expect((await t.rpc("decisions.list", {})).items.filter((d: any) => d.runId === moved)).toEqual([]);
+    expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
   });
 
-  test("session reuse across turns, session/cancel on run cancel, cancel while waiting on a decision", async () => {
+  test("session reuse across turns, session/cancel on run cancel", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "multi" });
     const r1 = await send(thread.id, "first message");
     await t.daemon.runtime.waitForRun(r1);
@@ -411,13 +386,6 @@ describe("ACP agent runs inside Helm", () => {
     // What streamed before Stop stays in the transcript (same id as the live deltas).
     expect(t.daemon.core.threads.transcript(thread.id).filter((m) => m.runId === r3).map((m) => m.content)).toEqual(["working…"]);
 
-    // Cancel while parked on a decision: the pending permission request is answered `cancelled`.
-    const r4 = await send(thread.id, "PERMISSION:delete");
-    await t.daemon.runtime.waitForRun(r4, ["waiting_decision"]);
-    await t.rpc("runs.cancel", { runId: r4 });
-    await until(() => frames().some((f) => f.dir === "in" && f.m.result?.outcome?.outcome === "cancelled"));
-    await until(() => !t.daemon.runtime.acp?.busy(thread.id));
-
     // The same live session keeps serving the thread afterwards.
     const r5 = await send(thread.id, "still there?");
     expect((await t.daemon.runtime.waitForRun(r5)).status).toBe("completed");
@@ -447,42 +415,22 @@ describe("ACP agent runs inside Helm", () => {
     expect(isHelmMcpCall("rm -rf build", { command: "rm -rf build" })).toBe(false);
   });
 
-  test("approval modes: open answers allow_always without a decision; the decision model answers allow_once / reject_once", async () => {
-    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "modes" });
+  test("a matching allow habit skips the judge for a harness permission", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "habit" });
+    const habit = t.daemon.core.habits.upsert({ actionKey: "git.force_push", targetPattern: "feat/*", contextSummary: "Force-push feature branches", stance: "allow" });
     try {
-      await t.rpc("policy.approval.set", { config: { mode: "open" } });
-      const r1 = await send(thread.id, "PERMISSION:execute");
-      expect((await t.daemon.runtime.waitForRun(r1)).status).toBe("completed");
-      expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_always");
-      expect((await t.rpc("decisions.list", {})).items.filter((d: any) => d.runId === r1)).toEqual([]);
-
-      // The mock LLM is registered as `anthropic`: use it as a thinking-disabled YES/NO judge.
-      await t.rpc("policy.approval.set", { config: { mode: "decision_model", provider: "anthropic", model: "claude-haiku-5-5", effort: "none", onDeny: "deny" } });
-      t.llm.setScript([{ text: "YES" }]);
-      // (acp.execute on this target has a standing allowance from an earlier test, so it would not be re-judged.)
-      const r2 = await send(thread.id, "PERMISSION:edit");
-      expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
+      const judged = t.authz.judgeCalls.length;
+      const r = await send(thread.id, "PERMISSION:execute FORCEPUSH");
+      expect((await t.daemon.runtime.waitForRun(r)).status).toBe("completed");
       expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
-      const judged = t.llm.requests.at(-1)!;
-      expect(judged.config).toMatchObject({ provider: "anthropic", effort: "none", maxTokens: 64, temperature: 0 });
-      expect(judged.tools).toEqual([]);
-      expect(JSON.stringify(judged.messages)).toContain("Tool: acp.edit");
-
-      t.llm.setScript([{ text: "NO: no shell today" }]);
-      const r3 = await send(thread.id, "PERMISSION:delete");
-      expect((await t.daemon.runtime.waitForRun(r3)).status).toBe("completed");
-      expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
-      expect((await t.rpc("decisions.list", {})).items.filter((d: any) => d.runId === r3)).toEqual([]);
-      const { recent } = await t.rpc("policy.approval.get");
-      expect(recent[0]).toMatchObject({ tool: "acp.delete", verdict: "deny", roleName: "Coder" });
-      expect(recent[0].reason).toContain("no shell today");
+      expect(t.authz.judgeCalls.length).toBe(judged);
+      expect(t.daemon.core.authzAudit.list({ runId: r })[0]).toMatchObject({ verdict: "allow", source: "habit", habitId: habit.id });
     } finally {
-      t.llm.setScript([{ text: "ok" }]);
-      await t.rpc("policy.approval.set", { config: { mode: "manual" } });
+      t.daemon.core.habits.delete(habit.id);
     }
   });
 
-  test("client fs requests are policy-gated (credential paths denied)", async () => {
+  test("client fs requests are gated: workspace writes run, credential paths need a go-ahead", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "fs" });
     const ok = join(work, "out", "note.txt");
     const r1 = await send(thread.id, `FSWRITE:${ok}`);
@@ -588,35 +536,20 @@ describe("stdio MCP bridge launch", () => {
   });
 });
 
-test("sets advertised ACP modes on new sessions according to Helm approval mode", async () => {
-  const cases = [
-    { approval: "open", shape: "config", expected: "full-access" },
-    { approval: "open", shape: "legacy", expected: "auto" },
-    { approval: "decision_model", shape: "config", expected: "auto" },
-    { approval: "decision_model", shape: "legacy", expected: "auto" },
-    { approval: "manual", shape: "config", expected: undefined },
-    { approval: "manual", shape: "legacy", expected: undefined },
-  ] as const;
-  try {
-    for (const { approval, shape, expected } of cases) {
-      await t.rpc("policy.approval.set", { config: { mode: approval } });
-      const template = roleTemplate(`mode-${approval.replace("_", "-")}-${shape}`);
-      template.modelConfig.acpArgs = [MOCK_AGENT, `--test-modes=${shape}`];
-      const { role: modeRole } = t.daemon.core.upsertRole({ role: template });
-      const thread = t.daemon.core.createThread({ roleId: modeRole.id, kind: "side_chat", title: "Mode test" });
-      const before = frames().length;
-      expect((await t.daemon.runtime.waitForRun(await send(thread.id, "Hello"))).status).toBe("completed");
-      const requests = frames().slice(before).filter(({ dir, m }) => dir === "in" &&
-        (m.method === "session/set_mode" || (m.method === "session/set_config_option" && m.params.configId === "mode")));
-      expect(requests).toHaveLength(expected ? 1 : 0);
-      if (expected) {
-        expect(requests[0]?.m).toMatchObject(shape === "config"
-          ? { method: "session/set_config_option", params: { configId: "mode", value: expected } }
-          : { method: "session/set_mode", params: { modeId: expected } });
-      }
-    }
-  } finally {
-    await t.rpc("policy.approval.set", { config: { mode: "manual" } });
+test("new ACP sessions ask for the harness's full-access mode (high-impact prompts still reach Helm's gate)", async () => {
+  for (const { shape, expected } of [{ shape: "config", expected: "full-access" }, { shape: "legacy", expected: "auto" }] as const) {
+    const template = roleTemplate(`mode-${shape}`);
+    template.modelConfig.acpArgs = [MOCK_AGENT, `--test-modes=${shape}`];
+    const { role: modeRole } = t.daemon.core.upsertRole({ role: template });
+    const thread = t.daemon.core.createThread({ roleId: modeRole.id, kind: "side_chat", title: "Mode test" });
+    const before = frames().length;
+    expect((await t.daemon.runtime.waitForRun(await send(thread.id, "Hello"))).status).toBe("completed");
+    const requests = frames().slice(before).filter(({ dir, m }) => dir === "in" &&
+      (m.method === "session/set_mode" || (m.method === "session/set_config_option" && m.params.configId === "mode")));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.m).toMatchObject(shape === "config"
+      ? { method: "session/set_config_option", params: { configId: "mode", value: expected } }
+      : { method: "session/set_mode", params: { modeId: expected } });
   }
 });
 

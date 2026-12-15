@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { AgentRun, DEFAULT_ROLE_PACKS, HelmStreamEvent, RpcMethods, Task, Thread, ThreadMessage, newId } from "@helm/protocol";
+import { AgentRun, HelmStreamEvent, RpcMethods, Task, Thread, ThreadMessage, newId } from "@helm/protocol";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,12 +28,12 @@ describe("bootstrap", () => {
     }
   });
 
-  test("a brand-new database can explicitly seed the 5 default role packs exactly once", () => {
-    const core = new HelmCore({ seedDefaults: true });
+  test("a brand-new database can explicitly seed fixture role templates exactly once", () => {
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const roles = core.listRoles();
     expect(roles.map((r) => r.slug)).toEqual(DEFAULT_ROLE_PACKS.map((r) => r.slug));
     expect(roles.every((r) => r.isDefaultPack)).toBe(true);
-    expect(core.roles.seedDefaults()).toHaveLength(0);
+    expect(core.roles.seedTemplates(DEFAULT_ROLE_PACKS)).toHaveLength(0);
     expect(core.db.get<{ journal_mode: string }>("PRAGMA journal_mode")).toBeDefined();
     expect(core.db.get<{ foreign_keys: number }>("PRAGMA foreign_keys")?.foreign_keys).toBe(1);
     expect(core.db.get<{ timeout: number }>("PRAGMA busy_timeout")?.timeout).toBe(5000);
@@ -54,7 +55,7 @@ describe("bootstrap", () => {
 });
 
 test("preassigned message IDs persist and stream once in both thread stores", () => {
-  const core = new HelmCore({ seedDefaults: true });
+  const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
   const role = roleId(core, "builder");
   const { id: taskId } = core.createTask({ title: "Task conversation" });
   const events: HelmStreamEvent[] = [];
@@ -69,7 +70,8 @@ test("preassigned message IDs persist and stream once in both thread stores", ()
       expect(() => core.replyToThread(thread.id, input)).toThrow("already exists");
       expect(core.getThread(thread.id)?.unreadCount).toBe(1);
       expect(events.filter((event) => event.type === "message.created" && event.message.id === input.id)).toHaveLength(1);
-      expect(core.memory.getTimeline({ threadId: thread.id })).toHaveLength(1);
+      // Messages are no longer auto-recorded as raw episodes (the Memory Writer distills Matters instead).
+      expect(core.memory.getTimeline({ threadId: thread.id })).toHaveLength(0);
     }
   } finally {
     core.close();
@@ -119,7 +121,7 @@ describe("tasks", () => {
   });
 
   test("messages, results, unread + attention, search across all statuses", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const t = core.createTask({ title: "Checkout bug", description: "500 on /pay" });
     core.postTaskMessage(t.id, { content: "Owner context", authorType: "owner", authorId: "owner" });
     core.postTaskMessage(t.id, { content: "Investigating the stripe webhook", authorType: "agent", authorId: "builder", authorName: "Builder" });
@@ -139,15 +141,15 @@ describe("tasks", () => {
     expect(core.searchTasks("stripe webhook").map((x) => x.key)).toEqual(["T-1"]);
     expect(core.searchTasks("T-1")[0]?.id).toBe(t.id);
     expect(core.listTasks({ query: "checkout" }).items).toHaveLength(0); // archived isn't in the default list
-    // Messages also landed as memory episodes.
-    expect(core.memory.getTimeline({ taskId: t.id })).toHaveLength(3);
+    // Messages are not recorded as raw memory episodes any more.
+    expect(core.memory.getTimeline({ taskId: t.id })).toHaveLength(0);
     core.close();
   });
 });
 
 describe("threads & side chats", () => {
   test("branching copies history up to the branch point", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const builder = roleId(core, "builder");
     const main = core.ensureRoleMainThread(builder);
     const m1 = core.replyToThread(main.id, { content: "one", authorType: "owner", authorId: "owner" });
@@ -173,7 +175,7 @@ describe("threads & side chats", () => {
   });
 
   test("shipping a task auto-archives its linked side chats (not unrelated or opted-out ones)", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const builder = roleId(core, "builder");
     const task = core.createTask({ title: "Feature", ownerRoleId: builder });
     const linked = core.createThread({ roleId: builder, taskId: task.id, title: "Spike" });
@@ -197,7 +199,7 @@ describe("threads & side chats", () => {
   });
 
   test("a task has exactly one task thread, shared by threads.create and task messages", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const builder = roleId(core, "builder");
     const task = core.createTask({ title: "One thread" });
     const viaCreate = core.createThread({ roleId: builder, kind: "task_thread", taskId: task.id });
@@ -211,7 +213,7 @@ describe("threads & side chats", () => {
   });
 
   test("threads.send queues a run of the thread's role", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const support = roleId(core, "support");
     const thread = core.createThread({ roleId: support, title: "Help" });
     const { message, runId } = core.sendToThread(thread.id, { content: "Can you check ticket 9?", authorType: "owner", authorId: "owner" });
@@ -245,7 +247,7 @@ describe("threads & side chats", () => {
 
 describe("agent runs", () => {
   test("token accounting, status lifecycle, active runs, stats by role & model", () => {
-    const core = new HelmCore({ seedDefaults: true, modelPricing: { "claude-opus-5-5": { inputPerMTok: 10, outputPerMTok: 50 } } });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, modelPricing: { "claude-opus-5-5": { inputPerMTok: 10, outputPerMTok: 50 } } });
     const builder = roleId(core, "builder");
     const support = roleId(core, "support");
     const task = core.createTask({ title: "Run me" });
@@ -283,7 +285,7 @@ describe("agent runs", () => {
 
 describe("events & connectors", () => {
   test("ingestion is deduplicated and routed deterministically in one transaction", () => {
-    const core = new HelmCore({ seedDefaults: true });
+    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const support = roleId(core, "support");
     const builder = roleId(core, "builder");
     const { connector } = core.upsertConnector({ connector: { kind: "slack", name: "Workspace", config: { botToken: "env:SLACK_BOT_TOKEN" } } });
@@ -391,7 +393,7 @@ describe("rpc surface", () => {
     const qt = await dispatchRpc(handlers, { id: "6", method: "quietTime.set", params: { config: { enabled: true, startHour: 21, endHour: 7 } } });
     expect(qt.ok).toBe(true);
     expect(core.getQuietTime().startHour).toBe(21);
-    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.blocks.list", "events.list", "decisions.list", "allowances.list", "runs.list", "threads.list", "memory.proposals.list"]) {
+    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.blocks.list", "events.list", "decisions.list", "allowances.list", "runs.list", "threads.list", "memory.matters.list"]) {
       const r = await dispatchRpc(handlers, { id: method, method, params: {} });
       expect(r.ok).toBe(true);
     }

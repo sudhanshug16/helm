@@ -5,10 +5,10 @@ import { isAdmin, principalLabel, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 
 /**
- * Built-in Git smart-HTTP server for macro repos.
+ * Built-in Git smart-HTTP server for automation repos.
  *
- *   /git/users/<userId>.git/*   — a user's personal macros repo
- *   /git/org/shared.git/*       — the org's shared macros repo
+ *   /git/users/<userId>.git/*   — a user's personal automations repo
+ *   /git/org/shared.git/*       — the org's shared automations repo
  *
  * Auth is HTTP Basic (any username; password = a Hub API key or the admin
  * key). The protocol itself is delegated to `git http-backend` (CGI).

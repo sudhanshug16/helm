@@ -107,6 +107,6 @@ describe("activity helpers", () => {
     expect(activityLabel({ kind: "thread", title: "Deploy plan", subtitle: "@builder" })).toBe('Agent thread "Deploy plan" with @builder');
     expect(activityLabel({ kind: "os_app", appName: "Google Chrome", title: "PR #123" })).toBe('Google Chrome — "PR #123"');
     expect(activityLabel({ kind: "settings", title: "Settings", subtitle: "Dictation" })).toBe("Settings · Dictation");
-    expect(activityLabel({ kind: "macro", title: "Macros" })).toBe("Macros");
+    expect(activityLabel({ kind: "app", title: "Apps" })).toBe("Apps");
   });
 });

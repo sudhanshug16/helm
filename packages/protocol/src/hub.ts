@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /**
  * Helm Hub — an optional, self-hosted team server a pod can connect to for
- * shared identity, LLM / dictation proxying, webhook fan-out, shared macros,
+ * shared identity, LLM / dictation proxying, webhook fan-out, shared automations,
  * usage accounting, and issue reporting. Every field here crosses the wire
  * between a pod and the hub, so unknown keys are stripped (not rejected) to
  * keep older pods compatible with newer hubs.
@@ -70,9 +70,9 @@ export const HubIdentitySchema = z.object({
   /** Per-user token embedded in personal webhook URLs. */
   webhookToken: z.string(),
   webhookBaseUrl: z.string(),
-  /** Git remote for the user's personal macros repo. */
+  /** Git remote for the user's personal automations repo. */
   gitUserRepoUrl: z.string(),
-  /** Git remote for the org's shared macros repo. */
+  /** Git remote for the org's shared automations repo. */
   gitOrgRepoUrl: z.string(),
   allowedProviders: z.array(z.string()),
   monthlyTokenLimit: z.number().nullable().optional(),
@@ -139,7 +139,7 @@ export const HubQueuedEventSchema = z.object({
   /** Monotonic hub-side sequence; pods poll with `after=<seq>`. */
   seq: z.number().int(),
   id: z.string().min(1),
-  /** Dotted topic (e.g. `github.pull_request.opened`) matched by macro webhook triggers. */
+  /** Dotted topic (e.g. `github.pull_request.opened`) matched by automation webhook triggers. */
   topic: z.string().min(1),
   source: z.string(),
   scope: HubEventScopeSchema,
@@ -150,9 +150,9 @@ export const HubQueuedEventSchema = z.object({
 });
 export type HubQueuedEvent = z.infer<typeof HubQueuedEventSchema>;
 
-/** Claim a shared event for one macro so `once_globally` macros run on exactly one device. */
+/** Claim a shared event for one automation so `once_globally` automations run on exactly one device. */
 export const HubEventClaimRequestSchema = z.object({
-  macroId: z.string().min(1),
+  automationId: z.string().min(1),
   deviceId: z.string().min(1),
 });
 export type HubEventClaimRequest = z.infer<typeof HubEventClaimRequestSchema>;
@@ -168,7 +168,7 @@ export const HubNPlusOneSourceSchema = z.enum(["client_loop", "server_meta"]);
 export type HubNPlusOneSource = z.infer<typeof HubNPlusOneSourceSchema>;
 
 /**
- * An N+1 pattern detected during a macro run: either the macro called the
+ * An N+1 pattern detected during an automation run: either the automation called the
  * same MCP tool in a loop (`client_loop`) or the MCP server reported many
  * backend queries for one call via `_meta.helm` (`server_meta`).
  */
@@ -181,21 +181,21 @@ export const HubNPlusOneWarningSchema = z.object({
 });
 export type HubNPlusOneWarning = z.infer<typeof HubNPlusOneWarningSchema>;
 
-export const MacroTriggerKindSchema = z.enum(["manual", "webhook", "cron", "ui_render", "ui_action"]);
-export type MacroTriggerKind = z.infer<typeof MacroTriggerKindSchema>;
+export const AutomationTriggerKindSchema = z.enum(["manual", "webhook", "cron", "ui_render", "ui_action"]);
+export type AutomationTriggerKind = z.infer<typeof AutomationTriggerKindSchema>;
 
-export const MacroRunStatusSchema = z.enum(["ok", "error", "budget_exceeded", "cancelled"]);
-export type MacroRunStatus = z.infer<typeof MacroRunStatusSchema>;
+export const AutomationRunStatusSchema = z.enum(["ok", "error", "budget_exceeded", "cancelled"]);
+export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>;
 
-/** Telemetry a pod reports to the hub after each macro run. */
-export const HubMacroRunReportSchema = z.object({
+/** Telemetry a pod reports to the hub after each automation run. */
+export const HubAutomationRunReportSchema = z.object({
   runId: z.string().min(1),
-  macroId: z.string().min(1),
-  macroName: z.string(),
+  automationId: z.string().min(1),
+  automationName: z.string(),
   userId: z.string().optional(),
   deviceId: z.string(),
-  triggerKind: MacroTriggerKindSchema,
-  status: MacroRunStatusSchema,
+  triggerKind: AutomationTriggerKindSchema,
+  status: AutomationRunStatusSchema,
   startedAt: z.string(),
   finishedAt: z.string(),
   durationMs: z.number().int().nonnegative(),
@@ -205,13 +205,13 @@ export const HubMacroRunReportSchema = z.object({
   nPlusOneWarnings: z.array(HubNPlusOneWarningSchema),
   error: z.string().nullable().optional(),
 });
-export type HubMacroRunReport = z.infer<typeof HubMacroRunReportSchema>;
+export type HubAutomationRunReport = z.infer<typeof HubAutomationRunReportSchema>;
 
 export const IssueKindSchema = z.enum([
   "backend_n_plus_one",
   "slow_tool",
   "missing_capability",
-  "macro_bug",
+  "automation_bug",
   "helm_bug",
   "feature_request",
 ]);
@@ -235,7 +235,7 @@ export const IssueReportInputSchema = z.object({
   severity: IssueSeveritySchema,
   title: z.string().trim().min(1).max(200),
   description: z.string(),
-  macroId: z.string().optional(),
+  automationId: z.string().optional(),
   runId: z.string().optional(),
   mcpServerId: z.string().optional(),
   mcpTool: z.string().optional(),
@@ -637,8 +637,8 @@ export const HubMasterTemplateSchema = z.object({
   recommendedHarnesses: z.array(HubTemplateHarnessSchema).default([]).meta(ui("Recommended Harnesses", "CLIs and coding harnesses checked on each device.", { itemLabel: "Harness", summaryFields: ["name", "command"] })),
   memory: HubTemplateMemorySchema.default({ facts: [], workingBlocks: [] }),
   dictation: HubTemplateDictationSchema.default({ dictionaryWords: [], snippets: [] }),
-  /** Shared macro ids every teammate should have pinned. */
-  pinnedSharedMacros: z.array(z.string().trim().min(1)).default([]).meta(ui("Pinned shared scripts", "Shared scripted app / Automation ids every teammate should have.", { placeholder: "deactivation-alert" })),
+  /** Shared automation ids every teammate should have pinned. */
+  pinnedSharedAutomations: z.array(z.string().trim().min(1)).default([]).meta(ui("Pinned shared scripts", "Shared scripted app / Automation ids every teammate should have.", { placeholder: "deactivation-alert" })),
   onboardingSteps: z.array(HubTemplateOnboardingStepSchema).default([]).meta(ui("Onboarding Steps", "The checklist every new teammate works through.", { itemLabel: "Onboarding Step", summaryFields: ["title", "kind"] })),
 }).meta(ui("Master Template", "Everything a new teammate's pod should start with."));
 export type HubMasterTemplate = z.infer<typeof HubMasterTemplateSchema>;

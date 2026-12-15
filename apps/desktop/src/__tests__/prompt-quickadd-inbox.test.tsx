@@ -180,7 +180,7 @@ describe("Inbox surfaces tasks that need you", () => {
     renderState({ tasks: [working, plainPr] });
     const html = renderToStaticMarkup(<InboxView quietFocus={0} />);
     expect(html).toContain("Inbox zero");
-    expect(html).toContain("All clear — agents handle routine work on their own. Product questions, UX PR reviews, and sensitive external actions land here.");
+    expect(html).toContain("All clear — agents handle routine work on their own and ask in chat before anything high-impact.");
     expect(html).not.toContain("Tasks awaiting your answer");
   });
 

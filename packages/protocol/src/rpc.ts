@@ -23,18 +23,18 @@ import {
   IssueReportInputSchema,
   IssueReportSchema,
   IssueStatusSchema,
-  MacroRunStatusSchema,
+  AutomationRunStatusSchema,
 } from "./hub";
 import {
-  MacroIdSchema,
-  MacroKindSchema,
-  MacroManifestSchema,
-  MacroRunRecordSchema,
-  MacroScopeSchema,
-  MacroSourceSchema,
-  MacroSummarySchema,
-  MacroUiRenderResultSchema,
-} from "./macros";
+  AutomationIdSchema,
+  AutomationKindSchema,
+  AutomationManifestSchema,
+  AutomationRunRecordSchema,
+  AutomationScopeSchema,
+  AutomationSourceSchema,
+  AutomationSummarySchema,
+  AutomationUiRenderResultSchema,
+} from "./automations";
 import { AppDocSchema, AppIdSchema } from "./apps";
 import {
   StudioAppSummarySchema,
@@ -67,10 +67,10 @@ import {
   BlockId,
   ConnectorId,
   DecisionId,
+  MatterId,
   MessageId,
   PodId,
   ProjectId,
-  ProposalId,
   RuleId,
   RunId,
   TaskId,
@@ -92,7 +92,11 @@ import { AcpAgentInfo, AcpPreset } from "./acp";
 import { AcpModelsResult } from "./models";
 import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent, RoutingAction } from "./events";
 import {
-  BoundaryProposal,
+  Matter,
+  MatterDetail,
+  MatterEntityType,
+  MatterAssociationInput,
+  MatterSearchInput,
   MemoryEntityCount,
   MemoryEpisode,
   MemoryFact,
@@ -103,9 +107,11 @@ import {
   WorkingMemoryBlock,
 } from "./memory";
 import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
+import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
-import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig, RiskClass } from "./policy";
-import { DecisionModelConfig, DecisionModelConfigPatch, DecisionModelProvider, DecisionModelVerdictRecord } from "./approval";
+import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
+import { AuthzVerdictRecord, HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
+import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeDetection } from "./t3-code";
 import { PodBrowserTab, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
@@ -230,6 +236,8 @@ export const MuseImportSummary = z.object({
   factsImported: z.number().int(),
   /** Tier 3 working-memory blocks created or changed. */
   workingBlocksUpdated: z.number().int(),
+  /** Skills created or changed from `custom-skills/<name>/SKILL.md`. */
+  skillsUpserted: z.number().int().default(0),
   /** Paths refused by the secret-file filter (contents never read). */
   skippedSecretFiles: z.array(z.string()),
   /** Documents already imported with identical content. */
@@ -430,30 +438,15 @@ export const DaemonSystemMethods = {
   "secrets.set": method(z.object({ name: z.string().regex(/^[\w./-]+$/), value: z.string().min(1) }), z.object({ ref: z.string() }),
     "Store a local secret (referenced as secret:<name>)."),
   "secrets.delete": method(z.object({ name: z.string().regex(/^[\w./-]+$/) }), z.object({ deleted: z.boolean() }), "Delete a local secret."),
-  "policy.approval.get": method(Empty, z.object({ config: DecisionModelConfig, recent: z.array(DecisionModelVerdictRecord) }),
-    "Pod approval mode (open / decision_model / manual), decision-model config, and recent decision-model verdicts."),
-  "policy.approval.set": method(z.object({ config: DecisionModelConfigPatch }), z.object({ config: DecisionModelConfig }),
-    "Change the approval mode / decision-model config (merged into the synced `policy.approval` setting)."),
-  "policy.approval.test": method(
-    z.object({
-      tool: z.string().min(1),
-      target: z.string().default(""),
-      args: z.record(z.string(), z.unknown()).default({}),
-      riskClass: RiskClass.default("low_write"),
-      /** Unsaved overrides to try before saving. */
-      config: DecisionModelConfigPatch.optional(),
-    }),
-    z.object({
-      verdict: z.enum(["allow", "deny"]),
-      raw: z.string(),
-      reason: z.string(),
-      probability: z.number().min(0).max(1).optional(),
-      latencyMs: z.number(),
-      provider: DecisionModelProvider,
-      model: z.string(),
-    }),
-    "Dry-run the decision model on a sample tool call (YES/NO) without executing anything.",
-  ),
+  "agents.internal_model.get": method(Empty, z.object({
+    config: InternalModelConfig,
+    /** Which internal backends this pod can run right now (`codex` on PATH, ACP launch configured, cloud credential / Hub proxy). */
+    available: z.object({ codex: z.boolean(), acp: z.boolean(), cloud: z.boolean() }),
+    /** The backend `AgentRuntime.complete()` would use now (after fallback), if any. */
+    effective: InternalModelMode.optional(),
+  }), "Helm's internal / background model (Memory Writer, Habit Learner, Authorization Judge, Studio) and backend availability on this pod."),
+  "agents.internal_model.set": method(z.object({ config: InternalModelConfigPatch }), z.object({ config: InternalModelConfig }),
+    "Change the internal model (merged into the synced `agents.internalModel` setting)."),
   "run.dispatch": method(
     z.object({
       agent: z.string().optional(),
@@ -495,8 +488,6 @@ export const DaemonSystemMethods = {
     AcpModelsResult,
     "Models and reasoning efforts a local ACP harness offers (probed with a bare session, cached for 10 minutes; `refresh` re-probes).",
   ),
-  "learner.run": method(z.object({ since: z.string().optional() }).default({}),
-    z.object({ proposals: z.array(BoundaryProposal) }), "Run the boundary learner now."),
   "mesh.status": method(Empty, z.object({
     podId: PodId,
     podName: z.string(),
@@ -692,7 +683,7 @@ export const DaemonSystemMethods = {
   "hub.syncNow": method(
     Empty,
     z.object({ status: HubStatusSchema, eventsProcessed: z.number().int().nonnegative() }),
-    "Immediately sync identity and macros with Helm Hub and poll queued events.",
+    "Immediately sync identity and automations with Helm Hub and poll queued events.",
   ),
   "hub.template.get": method(
     Empty,
@@ -723,7 +714,7 @@ export const DaemonSystemMethods = {
     z.object({
       status: z.array(IssueStatusSchema).optional(),
       kind: IssueKindSchema.optional(),
-      macroId: z.string().optional(),
+      automationId: z.string().optional(),
       limit: z.number().int().min(1).max(500).default(100),
     }).default({ limit: 100 }),
     z.object({ items: z.array(IssueReportSchema) }),
@@ -732,71 +723,71 @@ export const DaemonSystemMethods = {
   "issues.create": method(
     IssueReportInputSchema,
     z.object({ issue: IssueReportSchema }),
-    "File an issue report (N+1 backend, slow tool, macro bug, ...) and queue it for Helm Hub.",
+    "File an issue report (N+1 backend, slow tool, automation bug, ...) and queue it for Helm Hub.",
   ),
   "issues.updateStatus": method(
     z.object({ id: z.string().min(1), status: IssueStatusSchema }),
     z.object({ issue: IssueReportSchema }),
     "Change an issue report's status.",
   ),
-  "macros.list": method(
-    z.object({ scope: MacroScopeSchema.optional(), kind: MacroKindSchema.optional() }).default({}),
-    z.object({ items: z.array(MacroSummarySchema) }),
-    "List personal and shared Deterministic Macros with recent run health.",
+  "automations.list": method(
+    z.object({ scope: AutomationScopeSchema.optional(), kind: AutomationKindSchema.optional() }).default({}),
+    z.object({ items: z.array(AutomationSummarySchema) }),
+    "List personal and shared Apps (kind ui) and Automations (kind headless) with recent run health.",
   ),
-  "macros.get": method(
-    z.object({ id: MacroIdSchema }),
-    z.object({ source: MacroSourceSchema, summary: MacroSummarySchema }),
-    "Read a macro's manifest, source code, and recent run health.",
+  "automations.get": method(
+    z.object({ id: AutomationIdSchema }),
+    z.object({ source: AutomationSourceSchema, summary: AutomationSummarySchema }),
+    "Read an automation's manifest, source code, and recent run health.",
   ),
-  "macros.save": method(
-    MacroSourceSchema.omit({ repoPath: true }),
-    z.object({ source: MacroSourceSchema }),
-    "Create or update a macro's manifest and code in the personal macros repo.",
+  "automations.save": method(
+    AutomationSourceSchema.omit({ repoPath: true }),
+    z.object({ source: AutomationSourceSchema }),
+    "Create or update an automation's manifest and code in the personal automations repo.",
   ),
-  "macros.delete": method(
-    z.object({ id: MacroIdSchema }),
+  "automations.delete": method(
+    z.object({ id: AutomationIdSchema }),
     z.object({ deleted: z.boolean() }),
-    "Delete a personal macro.",
+    "Delete a personal automation.",
   ),
-  "macros.toggle": method(
-    z.object({ id: MacroIdSchema, enabled: z.boolean() }),
-    z.object({ manifest: MacroManifestSchema }),
-    "Enable or disable a macro's triggers.",
+  "automations.toggle": method(
+    z.object({ id: AutomationIdSchema, enabled: z.boolean() }),
+    z.object({ manifest: AutomationManifestSchema }),
+    "Enable or disable an automation's triggers.",
   ),
-  "macros.run": method(
-    z.object({ id: MacroIdSchema, input: z.record(z.string(), z.unknown()).optional() }),
-    z.object({ run: MacroRunRecordSchema }),
-    "Run a macro manually under its budget and return the run record.",
+  "automations.run": method(
+    z.object({ id: AutomationIdSchema, input: z.record(z.string(), z.unknown()).optional() }),
+    z.object({ run: AutomationRunRecordSchema }),
+    "Run an automation manually under its budget and return the run record.",
   ),
-  "macros.renderUi": method(
-    z.object({ id: MacroIdSchema, params: z.record(z.string(), z.unknown()).optional() }),
-    MacroUiRenderResultSchema,
-    "Render a UI macro (structured UI Kit spec or sandboxed HTML).",
+  "automations.renderUi": method(
+    z.object({ id: AutomationIdSchema, params: z.record(z.string(), z.unknown()).optional() }),
+    AutomationUiRenderResultSchema,
+    "Render an App (kind ui): a structured UI Kit spec or sandboxed HTML.",
   ),
-  "macros.runUiAction": method(
+  "automations.runUiAction": method(
     z.object({
-      id: MacroIdSchema,
+      id: AutomationIdSchema,
       action: z.string().min(1),
       payload: z.record(z.string(), z.unknown()).optional(),
       params: z.record(z.string(), z.unknown()).optional(),
     }),
-    MacroUiRenderResultSchema,
-    "Invoke a UI macro action (button, form, row action) and return the re-rendered UI.",
+    AutomationUiRenderResultSchema,
+    "Invoke an App action (button, form, row action) and return the re-rendered UI.",
   ),
-  "macros.runs": method(
+  "automations.runs": method(
     z.object({
-      macroId: MacroIdSchema.optional(),
-      status: MacroRunStatusSchema.optional(),
+      automationId: AutomationIdSchema.optional(),
+      status: AutomationRunStatusSchema.optional(),
       limit: z.number().int().min(1).max(500).default(50),
     }).default({ limit: 50 }),
-    z.object({ items: z.array(MacroRunRecordSchema) }),
-    "List recent macro runs with logs and telemetry, newest first.",
+    z.object({ items: z.array(AutomationRunRecordSchema) }),
+    "List recent automation runs with logs and telemetry, newest first.",
   ),
-  "macros.publish": method(
-    z.object({ id: MacroIdSchema, message: z.string().trim().min(1).optional() }),
-    z.object({ manifest: MacroManifestSchema, commitSha: z.string().optional() }),
-    "Publish a personal macro to the org's shared macros repo via Helm Hub.",
+  "automations.publish": method(
+    z.object({ id: AutomationIdSchema, message: z.string().trim().min(1).optional() }),
+    z.object({ manifest: AutomationManifestSchema, commitSha: z.string().optional() }),
+    "Publish a personal automation to the org's shared automations repo via Helm Hub.",
   ),
   "studio.list": method(
     Empty,
@@ -876,7 +867,7 @@ export const DaemonSystemMethods = {
   "activity.list": method(
     ActivityListInput.default({ limit: 25, kind: "all" }),
     ActivityListResult,
-    "What the owner is looking at now plus their recent navigation across Helm (Web Apps, Browser tabs, Board tasks, threads, Macros, Clips, …), newest first.",
+    "What the owner is looking at now plus their recent navigation across Helm (Web Apps, Browser tabs, Board tasks, threads, Automations, Clips, …), newest first.",
   ),
   "activity.clear": method(
     z.object({}).default({}),
@@ -900,6 +891,43 @@ export const RpcMethods = {
       uptimeSec: z.number().nonnegative(),
     }),
     "Daemon liveness and version info.",
+  ),
+
+  /* skills */
+  "skills.list": method(
+    z.object({ includeArchived: z.boolean().default(false) }).default({ includeArchived: false }),
+    z.object({ skills: z.array(Skill) }),
+    "List skills (on-demand runbooks the Helm agent loads with skill_read). Built-in worker skills (general, builder, browser) are always present.",
+  ),
+  "skills.get": method(
+    z.union([z.object({ id: SkillId }), z.object({ slug: SkillSlug })]),
+    z.object({ skill: Skill }),
+    "Get one skill (with its full body) by id or slug.",
+  ),
+  "skills.upsert": method(SkillUpsertInput, z.object({ skill: Skill }), "Create or update a skill keyed by its (immutable) slug. Upserting an archived slug restores it."),
+  "skills.archive": method(
+    z.object({ id: SkillId, archived: z.boolean().default(true) }),
+    z.object({ skill: Skill }),
+    "Archive (or restore with archived=false) a skill. Archived skills leave the agent's skill index.",
+  ),
+
+  /* habits (plain-chat authorization) */
+  "habits.list": method(
+    z.object({ includeArchived: z.boolean().default(false) }).default({ includeArchived: false }),
+    z.object({ habits: z.array(UserHabit) }),
+    "List learned and owner-created habits: narrowly scoped standing preferences (allow / always ask) about high-impact actions.",
+  ),
+  "habits.upsert": method(HabitUpsertInput, z.object({ habit: UserHabit }), "Create or update a habit (by id, else by action key + target pattern)."),
+  "habits.setStance": method(
+    z.object({ id: HabitId, stance: HabitStance }),
+    z.object({ habit: UserHabit }),
+    "Switch a habit between allow and always ask. Always ask takes effect immediately and wins over any allow habit.",
+  ),
+  "habits.delete": method(z.object({ id: HabitId }), z.object({ ok: z.literal(true) }), "Delete a habit."),
+  "authz.verdicts.list": method(
+    z.object({ threadId: z.string().optional(), runId: z.string().optional(), limit: z.number().int().min(1).max(500).default(100) }).default({ limit: 100 }),
+    z.object({ verdicts: z.array(AuthzVerdictRecord) }),
+    "Recent high-impact authorization verdicts on this pod (diagnostics), newest first.",
   ),
 
   /* projects */
@@ -1132,15 +1160,52 @@ export const RpcMethods = {
     z.object({ block: WorkingMemoryBlock }),
     "Update a block with optimistic concurrency (fails on version mismatch).",
   ),
-  "memory.proposals.list": method(
-    Page.extend({ status: z.enum(["pending", "approved", "rejected"]).optional() }),
-    pageOut(BoundaryProposal),
-    "List boundary proposals.",
+  "memory.matters.list": method(
+    Page.extend({
+      includeArchived: z.boolean().default(false),
+      entityType: MatterEntityType.optional(),
+      entityId: z.string().trim().min(1).optional(),
+    }),
+    pageOut(Matter),
+    "List Matters (unified memory), most recently active first, with their active associations.",
   ),
-  "memory.proposals.resolve": method(
-    z.object({ id: ProposalId, approve: z.boolean() }),
-    z.object({ proposal: BoundaryProposal }),
-    "Approve or reject a boundary proposal.",
+  "memory.matters.get": method(
+    z.object({ id: MatterId }),
+    z.object({ matter: MatterDetail }),
+    "One Matter with its full immutable evidence timeline and active links.",
+  ),
+  "memory.matters.search": method(
+    MatterSearchInput,
+    z.object({ matters: z.array(MatterDetail) }),
+    "Hybrid (full-text + vector) search over Matters (title, summary, evidence), optionally filtered by an associated entity or project.",
+  ),
+  "memory.matters.create": method(
+    z.object({
+      title: z.string().trim().min(1).max(200),
+      summary: z.string().trim().max(500).default(""),
+      /** First evidence entry (defaults to the summary). */
+      body: z.string().trim().max(20_000).optional(),
+      associations: z.array(MatterAssociationInput).max(20).default([]),
+    }),
+    z.object({ matter: MatterDetail }),
+    "Create a Matter by hand (evidence source `user_ui`).",
+  ),
+  "memory.matters.update": method(
+    z.object({
+      id: MatterId,
+      expectedLockVersion: z.number().int().nonnegative(),
+      title: z.string().trim().min(1).max(200).optional(),
+      summary: z.string().trim().max(500).optional(),
+      /** Append a note to the evidence timeline. */
+      note: z.string().trim().min(1).max(20_000).optional(),
+    }),
+    z.object({ matter: MatterDetail }),
+    "Edit a Matter's title / summary or append a note (fails with conflict on a stale lockVersion).",
+  ),
+  "memory.matters.archive": method(
+    z.object({ id: MatterId, archived: z.boolean().default(true), expectedLockVersion: z.number().int().nonnegative().optional() }),
+    z.object({ matter: MatterDetail }),
+    "Archive (or restore with archived=false) a Matter. Archived Matters leave agent context and default search.",
   ),
 
   /* events & connectors */
@@ -1258,6 +1323,9 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("project.created"), project: Project }),
   z.object({ type: z.literal("project.updated"), project: Project }),
   z.object({ type: z.literal("project.archived"), project: Project }),
+  z.object({ type: z.literal("skill.updated"), skill: Skill }),
+  z.object({ type: z.literal("habit.updated"), habit: UserHabit }),
+  z.object({ type: z.literal("habit.deleted"), habitId: HabitId }),
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),
@@ -1266,7 +1334,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("allowance.changed"), allowance: Allowance }),
   z.object({ type: z.literal("memory.fact.added"), fact: MemoryFact }),
   z.object({ type: z.literal("memory.block.updated"), block: WorkingMemoryBlock }),
-  z.object({ type: z.literal("memory.proposal.created"), proposal: BoundaryProposal }),
+  z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
   z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),
   z.object({ type: z.literal("pod.status"), podId: PodId, status: PodStatus }),

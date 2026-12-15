@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { AndroidCommand, BUILDER_ROLE, SUPPORT_ROLE, newId } from "@helm/protocol";
+import { AndroidCommand, newId } from "@helm/protocol";
+import { SUPPORT_ROLE } from "@helm/protocol/role-fixtures";
 import { podRoutes } from "../../../../apps/mobile/src/lib/pod-address";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
@@ -7,78 +8,10 @@ let t: TestDaemon;
 
 beforeAll(async () => {
   t = await startDaemon({ script: [{ text: "noted" }] });
-  // Policy-gate assertions below expect manual Decision Inbox parking (the pod default is open & automatic).
-  await t.rpc("policy.approval.set", { config: { mode: "manual" } });
 });
 afterAll(async () => {
   await t.stop();
   cleanupDirs();
-});
-
-describe("boundary & steering learner", () => {
-  test("extracts provenance-linked, propose-only boundaries from owner corrections and repeated approvals", async () => {
-    const { role: builder } = t.daemon.core.upsertRole({ role: BUILDER_ROLE });
-    const { thread } = await t.rpc("threads.create", { roleId: builder.id, title: "deploys" });
-    const send = (content: string) => t.rpc("threads.send", { threadId: thread.id, content, wake: false }).then((r) => r.message.id as string);
-    const m1 = await send("Never merge PRs on Fridays.");
-    await send("Thanks, looks good.");
-    // Questions, bare "Don't"/"Only" task replies, and task-local instructions should NOT become boundary proposals.
-    await send("Don't we have a copy already?");
-    await send("Only ones mentioning a heat level or drying method");
-    await send("Don't do anything, just archive this task.");
-    await send("Don't ask me before merging things like this.");
-    const m3 = await send("Again: never merge PRs on Fridays!");
-    const m4 = await send("From now on, always attach screenshots for UI changes.");
-
-    // Imported helm_v1 task messages should also be ignored by the learner.
-    const importedTask = t.daemon.core.createTask({ title: "Imported task" });
-    t.daemon.core.postTaskMessage(importedTask.id, {
-      authorType: "owner",
-      authorId: "helm_v1:user",
-      content: "Never deploy imported legacy tasks.",
-      sourceRef: "helm_v1:msg:999",
-    });
-
-    // Two identical one-off approvals → allowance proposal.
-    const core = t.daemon.core;
-    for (let i = 0; i < 2; i++) {
-      const { decision } = core.requestDecision({
-        roleId: builder.id,
-        requesterType: "owner",
-        requesterName: "owner",
-        actionTool: "github.comment",
-        actionTarget: "acme/web",
-        args: { n: i },
-        summary: "Comment on PR",
-        threadId: thread.id,
-      });
-      core.resolveDecision(decision.id, { kind: "approve_once" });
-    }
-
-    const { proposals } = await t.rpc("learner.run", {});
-    const friday = proposals.find((p: { proposedRule: string }) => /never merge prs on fridays/i.test(p.proposedRule));
-    expect(friday).toBeTruthy();
-    expect(friday.status).toBe("pending");
-    expect(friday.evidenceMessageIds).toEqual([m1, m3]);
-    const shots = proposals.find((p: { proposedRule: string }) => /screenshots/i.test(p.proposedRule));
-    expect(shots.evidenceMessageIds).toEqual([m4]);
-    const allow = proposals.find((p: { title: string }) => p.title.startsWith("Allow builder to github.comment"));
-    expect(allow).toBeTruthy();
-    expect(allow.evidenceMessageIds.length).toBeGreaterThan(0);
-    // Ensure noisy questions, task-local commands, and imported helm_v1 messages were NOT proposed.
-    expect(proposals.some((p: { proposedRule: string }) => /copy already|heat level|archive this|things like this|imported legacy/i.test(p.proposedRule))).toBe(false);
-
-    // Nothing binds until the owner approves; re-running does not duplicate.
-    expect((await t.rpc("allowances.list", {})).items.length).toBe(0);
-    const again = await t.rpc("learner.run", {});
-    expect(again.proposals.length).toBe(0);
-
-    const { proposal } = await t.rpc("memory.proposals.resolve", { id: allow.id, approve: true });
-    expect(proposal.status).toBe("approved");
-    const allowances = (await t.rpc("allowances.list", {})).items;
-    expect(allowances.length).toBe(1);
-    expect(allowances[0]).toMatchObject({ toolPattern: "github.comment", targetPattern: "acme/web", roleId: builder.id });
-  });
 });
 
 describe("Android ingress + command pickup (apps/mobile contract)", () => {
@@ -137,11 +70,11 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
     expect(unknown.status).toBe(409);
   });
 
-  test("agents reach the phone only through the device_private policy gate", async () => {
-    t.daemon.core.upsertRole({ role: { ...SUPPORT_ROLE, allowedTools: [...SUPPORT_ROLE.allowedTools, "android.*"] } });
+  test("sending an SMS from the phone is high-impact: without a go-ahead the agent must ask in chat", async () => {
+    t.daemon.core.upsertRole({ role: { ...SUPPORT_ROLE } });
     const inv = await t.rpc("tools.call", { name: "android_command", arguments: { command: { type: "sms_send", to: "+15559990000", body: "hi" } }, asRole: "support" });
-    expect(inv.status).toBe("needs_approval");
-    expect(inv.decision.riskClass).toBe("device_private");
-    expect(inv.decision.actionTool).toBe("android.sms_send");
+    expect(inv.status).toBe("needs_confirmation");
+    expect(inv.confirmation).toMatchObject({ status: "needs_chat_confirmation", action: "android.sms_send", target: "+15559990000" });
+    expect(t.daemon.core.listDecisions({}).items).toEqual([]);
   });
 });

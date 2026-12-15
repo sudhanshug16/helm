@@ -12,7 +12,7 @@ import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
-import { macroSummary } from "../agents/macro-tools";
+import { automationSummary } from "../agents/automation-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { suggestStudioEdit } from "../studio/suggest";
@@ -54,7 +54,7 @@ const system = <I extends z.ZodType, O extends z.ZodType>(
 
 /**
  * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
- * dispatch, browser routing, MCP / CLI management, importer, learner, Android
+ * dispatch, browser routing, MCP / CLI management, importer, Android
  * command queue, mesh and cron control. Same envelope as protocol methods.
  */
 export const DaemonMethods = {
@@ -189,15 +189,17 @@ export const DaemonMethods = {
   ),
 
   "importer.muse_bundle": system(DaemonSystemMethods["importer.muse_bundle"],
-    (p, d) => ("dirPath" in p ? importMuseBundleFromDir(d.core, p.dirPath) : importMuseBundle(d.core, p.bundle)),
+    async (p, d) => {
+      const summary = await ("dirPath" in p ? importMuseBundleFromDir(d.core, p.dirPath) : importMuseBundle(d.core, p.bundle));
+      // Imported facts / blocks become Matters; any legacy guide:* blocks become skills (SKILL.md files already import as skills).
+      d.core.matters.migrateLegacy();
+      d.core.skills.migrateLegacyGuides();
+      return summary;
+    },
   ),
 
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
   "acp.models": system(DaemonSystemMethods["acp.models"], (p, d) => d.acpModels.get(p)),
-
-  "learner.run": system(DaemonSystemMethods["learner.run"], async (p, d) => ({
-    proposals: await d.learner.run(p),
-  })),
 
   "android.commands.enqueue": m(z.object({ command: z.record(z.string(), z.unknown()) }), "Queue a command for the owner's phone.", (p, d) => ({
     record: d.android.enqueue(p.command as never, "owner"),
@@ -232,30 +234,11 @@ export const DaemonMethods = {
     fired: await d.cron.tick(p.at ? new Date(p.at) : undefined),
   })),
 
-  "policy.approval.get": system(DaemonSystemMethods["policy.approval.get"], (_p, d) => ({
-    config: d.decisionGate.getConfig(),
-    recent: d.decisionGate.recentVerdicts(),
-  })),
-  "policy.approval.set": system(DaemonSystemMethods["policy.approval.set"], (p, d) => ({ config: d.decisionGate.setConfig(p.config) })),
-  "policy.approval.test": system(DaemonSystemMethods["policy.approval.test"], async (p, d) => {
-    const r = await d.decisionGate.testDecision({
-      roleName: "Dry run",
-      tool: p.tool,
-      target: p.target,
-      args: p.args,
-      riskClass: p.riskClass,
-      ...(p.config ? { config: p.config } : {}),
-    });
-    return {
-      verdict: r.verdict,
-      raw: r.raw,
-      reason: r.reason,
-      ...(r.probability !== undefined ? { probability: r.probability } : {}),
-      latencyMs: r.latencyMs,
-      provider: r.provider,
-      model: r.model,
-    };
+  "agents.internal_model.get": system(DaemonSystemMethods["agents.internal_model.get"], (_p, d) => {
+    const config = d.runtime.getInternalModel();
+    return { config, ...d.runtime.internalModelStatus(config) };
   }),
+  "agents.internal_model.set": system(DaemonSystemMethods["agents.internal_model.set"], (p, d) => ({ config: d.runtime.setInternalModel(p.config) })),
 
   "integrations.t3_code.get": system(DaemonSystemMethods["integrations.t3_code.get"], async (p, d) => ({
     config: d.t3Code.getConfig(), detection: await d.t3Code.detect(p.refresh),
@@ -308,24 +291,24 @@ export const DaemonMethods = {
   "issues.list": system(DaemonSystemMethods["issues.list"], (p, d) => ({ items: d.core.issues.list(p) })),
   "issues.create": system(DaemonSystemMethods["issues.create"], async (p, d) => ({ issue: await d.hubClient.createIssue(p) })),
   "issues.updateStatus": system(DaemonSystemMethods["issues.updateStatus"], (p, d) => ({ issue: d.core.issues.updateStatus(p.id, p.status) })),
-  "macros.list": system(DaemonSystemMethods["macros.list"], (p, d) => ({
-    items: d.macroStore.list(p).map((source) => macroSummary(d.core, source)),
+  "automations.list": system(DaemonSystemMethods["automations.list"], (p, d) => ({
+    items: d.automationStore.list(p).map((source) => automationSummary(d.core, source)),
   })),
-  "macros.get": system(DaemonSystemMethods["macros.get"], (p, d) => {
-    const source = d.macroStore.require(p.id);
-    return { source, summary: macroSummary(d.core, source) };
+  "automations.get": system(DaemonSystemMethods["automations.get"], (p, d) => {
+    const source = d.automationStore.require(p.id);
+    return { source, summary: automationSummary(d.core, source) };
   }),
-  "macros.save": system(DaemonSystemMethods["macros.save"], (p, d) => ({ source: d.macroStore.save(p).source })),
-  "macros.delete": system(DaemonSystemMethods["macros.delete"], (p, d) => ({ deleted: d.macroStore.delete(p.id) })),
-  "macros.toggle": system(DaemonSystemMethods["macros.toggle"], (p, d) => ({ manifest: d.macroStore.toggle(p.id, p.enabled) })),
-  "macros.run": system(DaemonSystemMethods["macros.run"], async (p, d) => ({ run: await d.macroRunner.run(p.id, { input: p.input }) })),
-  "macros.renderUi": system(DaemonSystemMethods["macros.renderUi"], (p, d) => d.macroRunner.renderUi(p.id, p.params)),
-  "macros.runUiAction": system(DaemonSystemMethods["macros.runUiAction"], (p, d) => d.macroRunner.runUiAction(p.id, p.action, p.payload, p.params)),
-  "macros.runs": system(DaemonSystemMethods["macros.runs"], (p, d) => ({ items: d.core.macroRuns.list(p) })),
-  "macros.publish": system(DaemonSystemMethods["macros.publish"], (p, d) => {
+  "automations.save": system(DaemonSystemMethods["automations.save"], (p, d) => ({ source: d.automationStore.save(p).source })),
+  "automations.delete": system(DaemonSystemMethods["automations.delete"], (p, d) => ({ deleted: d.automationStore.delete(p.id) })),
+  "automations.toggle": system(DaemonSystemMethods["automations.toggle"], (p, d) => ({ manifest: d.automationStore.toggle(p.id, p.enabled) })),
+  "automations.run": system(DaemonSystemMethods["automations.run"], async (p, d) => ({ run: await d.automationRunner.run(p.id, { input: p.input }) })),
+  "automations.renderUi": system(DaemonSystemMethods["automations.renderUi"], (p, d) => d.automationRunner.renderUi(p.id, p.params)),
+  "automations.runUiAction": system(DaemonSystemMethods["automations.runUiAction"], (p, d) => d.automationRunner.runUiAction(p.id, p.action, p.payload, p.params)),
+  "automations.runs": system(DaemonSystemMethods["automations.runs"], (p, d) => ({ items: d.core.automationRuns.list(p) })),
+  "automations.publish": system(DaemonSystemMethods["automations.publish"], (p, d) => {
     // A failed push is retried by the next hub git sync; the local publish commit stands.
-    const res = d.macroStore.publishToShared(p.id, d.hubClient.gitSync(), p.message);
-    if (res.error) d.logger.warn("macro publish push failed; will retry on next hub sync", { macroId: p.id, error: res.error });
+    const res = d.automationStore.publishToShared(p.id, d.hubClient.gitSync(), p.message);
+    if (res.error) d.logger.warn("automation publish push failed; will retry on next hub sync", { automationId: p.id, error: res.error });
     return { manifest: res.manifest, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
   }),
   "studio.list": system(DaemonSystemMethods["studio.list"], (_p, d) => ({ items: d.studio.list() })),

@@ -8,21 +8,22 @@ import {
   DEFAULT_FLAGSHIP_MODEL,
   DEFAULT_MAIN_AGENT_ID,
   DEFAULT_RISK_VERDICTS,
-  DEFAULT_ROLE_PACKS,
   EventRoutingRule,
   EventSource,
   globMatch,
   HelmStreamEvent,
+  HELM_AGENT_SLUG,
+  helmAgentTemplate,
   mainAgentTemplate,
   matchRoutingRule,
   newId,
-  ORCHESTRATOR_ROLE,
   parseRpcParams,
   routeEvent,
   RoutingSource,
   RpcMethods,
   type AgentId,
 } from "../index";
+import { DEFAULT_ROLE_PACKS, ORCHESTRATOR_ROLE } from "../role-fixtures";
 
 const role = newId("agent") as AgentId;
 const rule = (over: Partial<EventRoutingRule>): EventRoutingRule =>
@@ -96,10 +97,14 @@ describe("matchRoutingRule", () => {
   });
 });
 
-describe("Main agent template", () => {
-  test("API default: Anthropic flagship, standard policy, Helm + integration tools", () => {
-    const main = mainAgentTemplate();
-    expect(main).toMatchObject({ slug: "main", name: "Main", kind: "permanent", isDefaultPack: false });
+describe("Canonical Helm agent template", () => {
+  test("API default: one Helm agent, Anthropic flagship, standard policy, Helm + integration tools", () => {
+    const main = helmAgentTemplate();
+    expect(mainAgentTemplate).toBe(helmAgentTemplate);
+    expect(main).toMatchObject({ slug: HELM_AGENT_SLUG, name: "Helm", kind: "permanent", isDefaultPack: false });
+    expect(HELM_AGENT_SLUG).toBe("helm");
+    expect(main.systemInstructions).toContain("You are Helm");
+    expect(main.systemInstructions).not.toMatch(/Orchestrator|Builder|BizOps|Growth/);
     expect(main.modelConfig).toEqual(DEFAULT_FLAGSHIP_MODEL);
     expect(main.allowedTools).toEqual(["helm.*", "memory.*", "mcp.*", "slack.*", "github.*", "browser.*"]);
     // Every registered MCP server works in chat immediately (owner narrows it in Edit Agent).
@@ -123,7 +128,7 @@ describe("default MCP access", () => {
   test("general-purpose roles (Main, Orchestrator) get every server; specialists start empty", () => {
     expect(ORCHESTRATOR_ROLE.allowedMcpServers).toEqual(["*"]);
     expect(ORCHESTRATOR_ROLE.allowedTools).toContain("mcp.*");
-    for (const r of DEFAULT_ROLE_PACKS.filter((p) => p.slug !== "orchestrator")) {
+    for (const r of DEFAULT_ROLE_PACKS.filter((p: (typeof DEFAULT_ROLE_PACKS)[number]) => p.slug !== "orchestrator")) {
       expect(r.allowedMcpServers).toEqual([]);
       expect(r.allowedTools).not.toContain("mcp.*");
     }

@@ -3,6 +3,7 @@ import { GENESIS_HASH, HLC_REGEX, compareHlc, newId, type OpLogEntry } from "@he
 import { HelmCore } from "../core";
 import { hashOpEntry } from "../oplog/sync";
 import { replicatedSnapshot, syncPair, testClock } from "./helpers";
+import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 describe("op log hash chain", () => {
   test("every mutation is an HLC-stamped, hash-chained entry", () => {
@@ -37,7 +38,7 @@ describe("op log hash chain", () => {
   });
 
   test("tampered, gapped, and forged ops are rejected without partial application", () => {
-    const a = new HelmCore({ seedDefaults: true });
+    const a = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     a.createTask({ title: "Original" });
     const ops = a.exportOpsSince();
 
@@ -78,7 +79,7 @@ describe("two-pod sync", () => {
   test("concurrent edits converge (per-field last-writer-wins by HLC)", () => {
     const ta = testClock("2026-12-07T12:00:00.000Z");
     const tb = testClock("2026-12-07T12:00:00.000Z");
-    const a = new HelmCore({ clock: ta.clock, seedDefaults: true });
+    const a = new HelmCore({ clock: ta.clock, seedRoles: DEFAULT_ROLE_PACKS });
     const b = new HelmCore({ clock: tb.clock, seedDefaults: false });
 
     const task = a.createTask({ title: "Shared task", priority: "normal" });
@@ -131,7 +132,7 @@ describe("two-pod sync", () => {
   });
 
   test("shuffled batches are re-ordered per pod chain and converge", () => {
-    const a = new HelmCore({ seedDefaults: true });
+    const a = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
     const task = a.createTask({ title: "Parent" });
     a.postTaskMessage(task.id, { content: "hello", authorType: "agent", authorId: "builder", authorName: "Builder" });
     const ops = a.exportOpsSince();
@@ -149,7 +150,7 @@ describe("two-pod sync", () => {
 
   test("standalone pod persists its identity and op log across restarts", () => {
     const path = `/tmp/helm-core-test-${crypto.randomUUID()}.sqlite`;
-    const first = HelmCore.open(path, { seedDefaults: true });
+    const first = HelmCore.open(path, { seedRoles: DEFAULT_ROLE_PACKS });
     const podId = first.podId;
     first.createTask({ title: "Durable" });
     const count = first.oplog.count();

@@ -5,11 +5,6 @@ export function roleCanUseMcpServer(role: Pick<AgentRole, "allowedMcpServers">, 
   return role.allowedMcpServers.some((pattern) => globMatch(pattern, serverId));
 }
 
-/** Can this agent call MCP tools directly from chat (`mcp_list_tools` / `mcp_call`)? */
-export function roleHasMcpTools(role: Pick<AgentRole, "allowedTools">): boolean {
-  return role.allowedTools.some((pattern) => globMatch(pattern, "mcp.x.y"));
-}
-
 /** Agents whose `allowedMcpServers` cover `serverId`. */
 export function agentsWithMcpAccess<R extends Pick<AgentRole, "allowedMcpServers">>(roles: readonly R[], serverId: string): R[] {
   return roles.filter((role) => roleCanUseMcpServer(role, serverId));
@@ -26,20 +21,11 @@ export function roleTemplate(role: AgentRole): AgentRoleTemplate {
   return template;
 }
 
-/**
- * The template that lets `role` use `serverId` from chat: the server added to `allowedMcpServers`
- * and `mcp.*` added to `allowedTools` when missing. `undefined` when nothing needs to change.
- */
+/** The template that lets `role` use `serverId`: the server added to `allowedMcpServers`. `undefined` when it already can. */
 export function grantMcpServerTemplate(role: AgentRole, serverId: string): AgentRoleTemplate | undefined {
-  const needsServer = !roleCanUseMcpServer(role, serverId);
-  const needsTools = !roleHasMcpTools(role);
-  if (!needsServer && !needsTools) return undefined;
+  if (roleCanUseMcpServer(role, serverId)) return undefined;
   const template = roleTemplate(role);
-  return {
-    ...template,
-    allowedMcpServers: needsServer ? [...template.allowedMcpServers, serverId] : template.allowedMcpServers,
-    allowedTools: needsTools ? [...template.allowedTools, "mcp.*"] : template.allowedTools,
-  };
+  return { ...template, allowedMcpServers: [...template.allowedMcpServers, serverId] };
 }
 
 type UpsertAgent = (input: { id: AgentRole["id"]; role: AgentRoleTemplate }) => Promise<{ role: AgentRole }>;
@@ -72,7 +58,7 @@ export function revokeMcpServerTemplate(role: AgentRole, serverId: string, allSe
   return { ...template, allowedMcpServers: [...next] };
 }
 
-/** Toggle a single agent's access to `serverId` (grants `mcp.*` tools automatically when enabling). */
+/** Toggle a single agent's access to `serverId`. */
 export async function setAgentMcpServerAccess(
   upsertAgent: UpsertAgent, role: AgentRole, serverId: string, allow: boolean, allServerIds: readonly string[],
 ): Promise<AgentRole | undefined> {

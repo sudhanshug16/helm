@@ -19,7 +19,7 @@ interface IssueReportRow {
   severity: string;
   title: string;
   description: string;
-  macro_id: string | null;
+  automation_id: string | null;
   run_id: string | null;
   mcp_server_id: string | null;
   mcp_tool: string | null;
@@ -35,7 +35,7 @@ interface IssueReportRow {
 export interface IssueReportListQuery {
   status?: readonly IssueStatus[];
   kind?: IssueKind;
-  macroId?: string;
+  automationId?: string;
   limit?: number;
 }
 
@@ -56,7 +56,7 @@ function rowToIssue(r: IssueReportRow): IssueReport {
     severity: r.severity as IssueSeverity,
     title: r.title,
     description: r.description,
-    macroId: opt(r.macro_id),
+    automationId: opt(r.automation_id),
     runId: opt(r.run_id),
     mcpServerId: opt(r.mcp_server_id),
     mcpTool: opt(r.mcp_tool),
@@ -81,7 +81,7 @@ export class IssueReportsRepository {
     const id = `${ISSUE_ID_PREFIX}_${ulid(this.ctx.clock().getTime())}`;
     this.ctx.db.run(
       `INSERT INTO issue_reports
-         (id, kind, severity, title, description, macro_id, run_id, mcp_server_id, mcp_tool, attachments_json,
+         (id, kind, severity, title, description, automation_id, run_id, mcp_server_id, mcp_tool, attachments_json,
           user_id, device_id, status, synced_to_hub, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)`,
       id,
@@ -89,7 +89,7 @@ export class IssueReportsRepository {
       issue.severity,
       issue.title,
       issue.description,
-      issue.macroId ?? null,
+      issue.automationId ?? null,
       issue.runId ?? null,
       issue.mcpServerId ?? null,
       issue.mcpTool ?? null,
@@ -125,9 +125,9 @@ export class IssueReportsRepository {
       where.push("kind = ?");
       params.push(q.kind);
     }
-    if (q.macroId) {
-      where.push("macro_id = ?");
-      params.push(q.macroId);
+    if (q.automationId) {
+      where.push("automation_id = ?");
+      params.push(q.automationId);
     }
     const limit = Math.min(Math.max(1, q.limit ?? 100), MAX_LIST_LIMIT);
     const sql = `SELECT * FROM issue_reports ${where.length ? `WHERE ${where.join(" AND ")}` : ""}

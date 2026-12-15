@@ -11,7 +11,6 @@ export * from "./agents/tool-registry";
 export * from "./agents/tools";
 export * from "./agents/runtime";
 export * from "./agents/messages";
-export * from "./agents/boundary-learner";
 export * from "./events/bus";
 export * from "./events/connectors/slack";
 export * from "./events/connectors/github";

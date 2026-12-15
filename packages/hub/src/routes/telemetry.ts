@@ -1,5 +1,5 @@
 import {
-  HubMacroRunReportSchema,
+  HubAutomationRunReportSchema,
   IssueReportInputSchema,
   IssueReportSchema,
   IssueStatusSchema,
@@ -11,14 +11,14 @@ import { isAdmin, principalUser, type HubEnv } from "../auth";
 import { newHubId, nowIso } from "../db";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
-/** Macro run telemetry + issue / feedback reports. */
+/** Automation run telemetry + issue / feedback reports. */
 
 const MAX_RUNS_PER_POST = 200;
 
 const RunsBodySchema = z.union([
-  HubMacroRunReportSchema,
-  z.array(HubMacroRunReportSchema).max(MAX_RUNS_PER_POST),
-  z.object({ runs: z.array(HubMacroRunReportSchema).max(MAX_RUNS_PER_POST) }),
+  HubAutomationRunReportSchema,
+  z.array(HubAutomationRunReportSchema).max(MAX_RUNS_PER_POST),
+  z.object({ runs: z.array(HubAutomationRunReportSchema).max(MAX_RUNS_PER_POST) }),
 ]);
 
 /** A pod may sync a locally-created issue (keeping its id) or file a new one. */
@@ -59,8 +59,8 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     const principal = c.get("principal");
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 500));
     const userId = isAdmin(principal) ? c.req.query("userId") || undefined : principalUser(principal)?.id;
-    const runs = ctx.store.listRuns({ userId, macroId: c.req.query("macroId") || undefined, limit });
-    return c.json({ runs: runs.map((r) => HubMacroRunReportSchema.parse(r)) });
+    const runs = ctx.store.listRuns({ userId, automationId: c.req.query("automationId") || undefined, limit });
+    return c.json({ runs: runs.map((r) => HubAutomationRunReportSchema.parse(r)) });
   });
 
   app.post("/api/issues", auth, async (c) => {

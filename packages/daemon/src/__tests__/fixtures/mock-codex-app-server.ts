@@ -4,7 +4,7 @@
  * on stdio, using the method names / payloads verified against
  * `codex app-server generate-ts` (codex-cli 0.176.0). Every inbound frame is
  * appended to $MOCK_CODEX_LOG. Prompt keywords drive turn behavior:
- * APPROVE_CMD, APPROVE_FILE, SLOW (waits for `turn/interrupt`), FAIL;
+ * PLAIN:<reply> (text only, no tools), APPROVE_CMD, APPROVE_FILE, SLOW (waits for `turn/interrupt`), FAIL;
  * anything else streams a reply with reasoning, a command item, a plan, and usage.
  */
 import { appendFileSync } from "node:fs";
@@ -79,6 +79,14 @@ async function runTurn(threadId: string, turnId: string, text: string): Promise<
   };
   notify("turn/started", { threadId, turn: turnObj(turnId, "inProgress") });
 
+  const plain = text.indexOf("PLAIN:");
+  if (plain >= 0) {
+    // A text-only reply (no tools): everything after the marker, streamed in two chunks.
+    const reply = text.slice(plain + "PLAIN:".length).trim();
+    say(reply, [reply.slice(0, 3), reply.slice(3)]);
+    usage(3);
+    return finish("completed");
+  }
   if (text.includes("SLOW")) {
     say("working", ["work", "ing"]);
     await new Promise<void>((resolve) => (t.active = { id: turnId, interrupt: resolve }));
@@ -88,10 +96,11 @@ async function runTurn(threadId: string, turnId: string, text: string): Promise<
     notify("error", { ...base, willRetry: false, error: { message: "stream disconnected", codexErrorInfo: null, additionalDetails: null } });
     return finish("failed", [], { message: "stream disconnected", codexErrorInfo: null, additionalDetails: null });
   }
-  if (text.includes("APPROVE_CMD")) {
-    const cmd = item("commandExecution", { command: "rm -rf build", cwd: "/repo", status: "inProgress", commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null, processId: null, source: "agent", pluginId: null, scriptPath: null });
+  if (text.includes("APPROVE_CMD") || text.includes("APPROVE_FORCE")) {
+    const command = text.includes("APPROVE_FORCE") ? "git push --force origin feat/login" : "rm -rf build";
+    const cmd = item("commandExecution", { command, cwd: "/repo", status: "inProgress", commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null, processId: null, source: "agent", pluginId: null, scriptPath: null });
     started(cmd);
-    const res = await request("item/commandExecution/requestApproval", { ...base, kind: "command", itemId: cmd.id, startedAtMs: Date.now(), environmentId: null, command: "rm -rf build", cwd: "/repo", reason: "cleanup" });
+    const res = await request("item/commandExecution/requestApproval", { ...base, kind: "command", itemId: cmd.id, startedAtMs: Date.now(), environmentId: null, command, cwd: "/repo", reason: "cleanup" });
     const decision = res.result?.decision;
     const ok = decision === "accept" || decision === "acceptForSession";
     completed({ ...cmd, status: ok ? "completed" : "declined", exitCode: ok ? 0 : null, aggregatedOutput: ok ? "" : null });
@@ -156,6 +165,9 @@ async function handle(m: Msg): Promise<void> {
     }
     case "thread/unsubscribe":
       return reply({ status: "unsubscribed" });
+    case "config/read":
+      // A user `~/.codex/config.toml` with MCP servers (internal completions must disable them by name).
+      return reply({ config: { mcp_servers: { deepwiki: { url: "https://mcp.deepwiki.com/mcp", enabled: true }, node_repl: { command: "node", enabled: true } } }, origins: {}, layers: null });
     case "turn/start": {
       const t = threads.get(params?.threadId);
       if (!t) return fail(-32600, "thread not found");

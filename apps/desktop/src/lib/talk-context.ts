@@ -37,8 +37,8 @@ function handleOf(e: Pick<RecentEntry, "kind" | "tabId" | "entityId" | "subtitle
       return e.entityId ? `threadId=${e.entityId}` : undefined;
     case "agent":
       return e.entityId ? `agentId=${e.entityId}` : undefined;
-    case "macro":
-      return e.entityId ? `macroId=${e.entityId}` : undefined;
+    case "app":
+      return e.entityId ? `appId=${e.entityId}` : undefined;
     case "clip":
       return e.entityId ? `clipId=${e.entityId}` : undefined;
     default:
@@ -63,7 +63,7 @@ function viewAsEntry(view: UserViewContext, recent: readonly RecentEntry[]): Rec
   const known = view.entityId ? recent.find((e) => e.entityId === view.entityId && e.section === view.section) : undefined;
   const kind: RecentEntry["kind"] | undefined = known?.kind ?? ({
     app: "web_app", browser: "browser_tab", board: view.entityId ? "task" : "board", inbox: view.entityId ? "task" : "inbox",
-    agents: view.entityId?.startsWith("thr_") ? "thread" : "agent", macros: "macro", clips: "clip", memory: "memory", settings: "settings",
+    agents: view.entityId?.startsWith("thr_") ? "thread" : "agent", apps: "app", clips: "clip", memory: "memory", settings: "settings",
   } as const)[view.section as "app"];
   if (!kind) return undefined;
   return {
@@ -131,7 +131,7 @@ export function parseTalkToAgentContext(content: string): ParsedTalkContext {
   const summary = head
     .replace(/^Viewing in Helm: /, "")
     .replace(/^Viewing outside Helm: /, "")
-    .replace(/ \((?:tabId|taskId|threadId|agentId|macroId|clipId|T-\d+)[^)]*\)/, "")
+    .replace(/ \((?:tabId|taskId|threadId|agentId|appId|clipId|T-\d+)[^)]*\)/, "")
     .replace(/ · \S+$/, "");
   return { body: content.slice(0, match.index).trimEnd(), context, summary: summary || undefined };
 }

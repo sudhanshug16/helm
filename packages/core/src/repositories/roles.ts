@@ -1,6 +1,6 @@
 import {
   AgentRoleTemplate,
-  instantiateDefaultRolePacks,
+  instantiateRole,
   newId,
   type AgentId,
   type AgentKind,
@@ -177,11 +177,11 @@ export class RoleRepository {
     return this.require(roleId);
   }
 
-  /** Install the five default role packs. Skips slugs that already exist. */
-  seedDefaults(): AgentRole[] {
+  /** Install role templates (e.g. legacy fixtures or an import). Skips slugs that already exist. */
+  seedTemplates(templates: readonly AgentRoleTemplate[]): AgentRole[] {
     return this.ctx.db.tx(() => {
       const out: AgentRole[] = [];
-      for (const role of instantiateDefaultRolePacks(nowOf(this.ctx))) {
+      for (const role of templates.map((t) => instantiateRole(t, nowOf(this.ctx)))) {
         if (this.getBySlug(role.slug)) continue;
         this.ctx.oplog.commit("agent_roles", role.id, "upsert", {
           id: role.id,

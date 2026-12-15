@@ -4,8 +4,8 @@ import { Copy, Flag, FolderOpen, Stethoscope } from "lucide-react";
 import { DIAG_LOG_CAP_NOTE } from "@helm/protocol";
 import { getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { buildDiagnosticsReport } from "../lib/diagnostics-bundle";
-import type { CallSystemFn, HubMacrosApi } from "../lib/helm-client";
-import type { IssueContext } from "../lib/macros";
+import type { CallSystemFn, HubAutomationsApi } from "../lib/helm-client";
+import type { IssueContext } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { IssueReportModal } from "./IssueReportModal";
 import { Spinner } from "./ui";
@@ -21,7 +21,7 @@ export function diagnosticsIssueContext(diagnostics: string): IssueContext {
  */
 export function DiagnosticsSection({ bridge: bridgeOverride, api, writeClipboard }: {
   bridge?: HelmDesktopBridge | null;
-  api?: HubMacrosApi;
+  api?: HubAutomationsApi;
   writeClipboard?: (text: string) => Promise<void>;
 } = {}) {
   const { callSystem, origin, connected, notify } = useHelmStore(useShallow((s) => ({ callSystem: s.callSystem, origin: s.origin, connected: s.mode === "live", notify: s.notify })));

@@ -3,7 +3,8 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE, T3_CODE_SETTING_KEY } from "@helm/protocol";
+import { T3_CODE_SETTING_KEY } from "@helm/protocol";
+import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import type { ToolContext } from "../agents/tool-registry";
 import { discoverLocalT3Projects, type T3CodeCommandRunner } from "../integrations/t3-code";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -135,7 +136,7 @@ describe("optional T3 Code integration", () => {
     expect(calls.slice(-2).map((call) => call.argv)).toEqual([["--version"], ["status", "--base-dir", "/changed", "--json"]]);
   });
 
-  test("resolves project precedence and adds guidance only for roles allowed to start", () => {
+  test("resolves project precedence and adds delegation guidance when enabled", () => {
     const { core, t3Code, tools } = t.daemon;
     const [role] = roles();
     const project = core.createProject({ name: "Helm", slug: "helm" });
@@ -148,9 +149,9 @@ describe("optional T3 Code integration", () => {
       defaultWorktree: "origin/main", defaultProvider: "codex", defaultModel: "gpt-6", delegationGuidance: "Run CI before handing back.",
     });
     expect(tools.forRole(role!).filter((tool) => names.includes(tool.name)).map((tool) => tool.name).sort()).toEqual([...names].sort());
+    // Role globs no longer hide tools; the T3 tools appear whenever the integration is enabled.
     const restricted = { ...role!, allowedTools: ["helm.t3.thread.list"] };
-    expect(tools.forRole(restricted).filter((tool) => names.includes(tool.name)).map((tool) => tool.name)).toEqual(["helm_t3_thread_list"]);
-    expect(t3Code.promptSection(restricted, thread)).toBeUndefined();
+    expect(tools.forRole(restricted).filter((tool) => names.includes(tool.name)).map((tool) => tool.name).sort()).toEqual([...names].sort());
     expect(t3Code.resolveProject("explicit", ctx)).toBe("explicit");
     expect(t3Code.resolveProject(undefined, ctx)).toBe("mapped-id");
     for (const text of ["## T3 Code delegation", "helm_t3_thread_start", "wait: true", "wait: false", "mapped-id", "origin/main", "codex", "gpt-6", "Run CI before handing back."]) {

@@ -6,10 +6,6 @@ export function roleAllowsMcpServer(role: Pick<AgentRole, "allowedMcpServers">, 
 }
 
 /** Can this role invoke MCP tools directly (`mcp_list_tools` / `mcp_call`, policy names `mcp.*`)? */
-export function roleHasMcpTools(role: Pick<AgentRole, "allowedTools">): boolean {
-  return role.allowedTools.some((p) => globMatch(p, "mcp.x.y") || globMatch(p, "mcp.list"));
-}
-
 /**
  * The one message an agent sees when `allowedMcpServers` blocks a server. Worded so it can't be
  * mistaken for a missing OAuth sign-in: the fix is an agent setting, not a login.

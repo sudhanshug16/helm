@@ -234,16 +234,16 @@ const SCRIPT = `
 
   function runsTable(runs) {
     return table(
-      [{ label: "Macro" }, { label: "Status" }, { label: "Trigger" }, { label: "User / device" }, { label: "MCP calls", num: true }, { label: "SQL", num: true }, { label: "Duration", num: true }, { label: "Started" }],
+      [{ label: "Automation" }, { label: "Status" }, { label: "Trigger" }, { label: "User / device" }, { label: "MCP calls", num: true }, { label: "SQL", num: true }, { label: "Duration", num: true }, { label: "Started" }],
       runs.map(function (r) {
-        return "<tr><td><div>" + esc(r.macroName || r.macroId) + ' ' + n1Badge((r.nPlusOneWarnings || []).length) + '</div><div class="mono muted">' + esc(r.macroId) + "</div>" +
+        return "<tr><td><div>" + esc(r.automationName || r.automationId) + ' ' + n1Badge((r.nPlusOneWarnings || []).length) + '</div><div class="mono muted">' + esc(r.automationId) + "</div>" +
           (r.error ? '<div class="dim" style="color:var(--danger)">' + esc(r.error) + "</div>" : "") +
           ((r.nPlusOneWarnings || []).map(function (w) { return '<div class="muted mono">' + esc(w.serverId + "/" + w.tool + " ×" + w.count + " — " + w.message) + "</div>"; }).join("")) +
           "</td><td>" + statusBadge(r.status) + '</td><td class="dim">' + esc(r.triggerKind) +
           '</td><td class="mono muted">' + esc((r.userId || "—") + " / " + r.deviceId) + '</td><td class="num">' + num(r.mcpCalls) +
           '</td><td class="num">' + num(r.sqlCount) + '</td><td class="num">' + num(r.durationMs) + " ms</td><td class=\\"dim\\">" + ago(r.startedAt) + "</td></tr>";
       }),
-      "No macro runs reported yet"
+      "No automation runs reported yet"
     );
   }
 
@@ -330,7 +330,7 @@ const SCRIPT = `
       var o = await api("GET", "/api/admin/overview");
       var html = '<div class="grid kpis">' +
         kpi("Users", num(o.users.active), num(o.users.admins) + " admin · " + num(o.users.disabled) + " disabled") +
-        kpi("Macro runs · 7d", num(o.runs.last7d), num(o.runs.last24h) + " in 24h · " + num(o.macros.activeLast7d) + " macros") +
+        kpi("Automation runs · 7d", num(o.runs.last7d), num(o.runs.last24h) + " in 24h · " + num(o.automations.activeLast7d) + " automations") +
         kpi("N+1 warnings · 7d", num(o.nPlusOneWarnings), num(o.runs.nPlusOneRunsLast7d) + " runs affected", o.nPlusOneWarnings ? "warn" : "") +
         kpi("Open issues", num(o.openIssues), num(o.issues.acknowledged) + " acknowledged", o.openIssues ? "danger" : "") +
         kpi("Token spend · month", usd(o.usage.totals.estimatedCostUsd), num(o.usage.totals.inputTokens + o.usage.totals.outputTokens) + " tokens · " + num(o.usage.totals.requests) + " req") +
@@ -345,7 +345,7 @@ const SCRIPT = `
           o.usage.byProvider.map(function (r) { return "<tr><td>" + esc(r.provider) + '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens + r.outputTokens) + '</td><td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>"; }), "No usage yet")) +
         "</div><div style=\\"height:14px\\"></div>";
       html += '<div class="grid two">' + card("Recent runs", o.runs.recent.length, runsTable(o.runs.recent.slice(0, 8))) + card("Recent webhook events", o.events.recent.length, eventsFeed(o.events.recent.slice(0, 8))) + "</div>";
-      html += '<div style="height:14px"></div>' + card("Org endpoints", null, '<div class="body">' + copyLine("Org webhook URL", o.orgWebhookBaseUrl + "/<topic>") + copyLine("Shared macros repo", o.gitOrgRepoUrl) + "</div>");
+      html += '<div style="height:14px"></div>' + card("Org endpoints", null, '<div class="body">' + copyLine("Org webhook URL", o.orgWebhookBaseUrl + "/<topic>") + copyLine("Shared automations repo", o.gitOrgRepoUrl) + "</div>");
       return html;
     }
     var me = await api("GET", "/api/me");
@@ -359,7 +359,7 @@ const SCRIPT = `
       kpi("Recent runs", num(runs.runs.length), "") +
       kpi("Providers", me.allowedProviders.length ? esc(me.allowedProviders.join(", ")) : "all", "allowed") +
       "</div>" +
-      card("Your endpoints", null, '<div class="body">' + copyLine("Webhook base URL", me.webhookBaseUrl + "/<topic>") + copyLine("Personal macros repo", me.gitUserRepoUrl) + copyLine("Shared macros repo", me.gitOrgRepoUrl) + "</div>") +
+      card("Your endpoints", null, '<div class="body">' + copyLine("Webhook base URL", me.webhookBaseUrl + "/<topic>") + copyLine("Personal automations repo", me.gitUserRepoUrl) + copyLine("Shared automations repo", me.gitOrgRepoUrl) + "</div>") +
       '<div style="height:14px"></div>' + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
 
@@ -369,7 +369,7 @@ const SCRIPT = `
     if (state.reveal) {
       var r = state.reveal;
       html += '<div class="reveal"><h4>Save this API key now — it will not be shown again</h4>' +
-        copyLine("User", r.email) + copyLine("API key", r.key) + (r.webhookBaseUrl ? copyLine("Webhook URL", r.webhookBaseUrl + "/<topic>") : "") + (r.gitUserRepoUrl ? copyLine("Macros repo", r.gitUserRepoUrl) : "") +
+        copyLine("User", r.email) + copyLine("API key", r.key) + (r.webhookBaseUrl ? copyLine("Webhook URL", r.webhookBaseUrl + "/<topic>") : "") + (r.gitUserRepoUrl ? copyLine("Automations repo", r.gitUserRepoUrl) : "") +
         '<div style="margin-top:8px"><button class="btn small" data-act="dismiss-reveal">I saved it</button></div></div>';
     }
     html += card("Create user", null, '<div class="body"><form id="create-user" class="form-row">' +
@@ -472,18 +472,18 @@ const SCRIPT = `
     toast("Exported " + rows.length + " request" + (rows.length === 1 ? "" : "s") + (rows.length < total ? " (first " + rows.length + " of " + total + ")" : ""));
   }
 
-  async function viewMacros() {
+  async function viewAutomations() {
     var html = "";
     if (state.session.isAdmin) {
       var o = await api("GET", "/api/admin/overview?limit=50");
-      html += card("Macros · last 7 days", o.macros.summaries.length, table(
-        [{ label: "Macro" }, { label: "Last status" }, { label: "Runs", num: true }, { label: "Errors", num: true }, { label: "N+1", num: true }, { label: "Avg duration", num: true }, { label: "Last run" }],
-        o.macros.summaries.map(function (m) {
-          return "<tr><td><div>" + esc(m.macroName) + '</div><div class="mono muted">' + esc(m.macroId) + "</div></td><td>" + statusBadge(m.lastStatus) +
+      html += card("Automations · last 7 days", o.automations.summaries.length, table(
+        [{ label: "Automation" }, { label: "Last status" }, { label: "Runs", num: true }, { label: "Errors", num: true }, { label: "N+1", num: true }, { label: "Avg duration", num: true }, { label: "Last run" }],
+        o.automations.summaries.map(function (m) {
+          return "<tr><td><div>" + esc(m.automationName) + '</div><div class="mono muted">' + esc(m.automationId) + "</div></td><td>" + statusBadge(m.lastStatus) +
             '</td><td class="num">' + num(m.runs) + '</td><td class="num">' + num(m.errors) + '</td><td class="num">' + (m.nPlusOneWarnings ? n1Badge(m.nPlusOneWarnings) : "0") +
             '</td><td class="num">' + num(m.avgDurationMs) + ' ms</td><td class="dim">' + ago(m.lastRunAt) + "</td></tr>";
         }),
-        "No macros have reported runs"
+        "No automations have reported runs"
       )) + '<div style="height:14px"></div>';
     }
     var runs = await api("GET", "/api/telemetry/runs?limit=100");
@@ -511,7 +511,7 @@ const SCRIPT = `
     }).join("");
     var list = data.issues.length ? data.issues.map(function (i) {
       return '<div class="issue"><div class="row1" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' + sevBadge(i.severity) + statusBadge(i.status) +
-        '<span class="badge">' + esc(i.kind) + "</span>" + (i.macroId ? '<span class="mono muted">' + esc(i.macroId) + "</span>" : "") +
+        '<span class="badge">' + esc(i.kind) + "</span>" + (i.automationId ? '<span class="mono muted">' + esc(i.automationId) + "</span>" : "") +
         (i.mcpServerId ? '<span class="mono muted">' + esc(i.mcpServerId + (i.mcpTool ? "/" + i.mcpTool : "")) + "</span>" : "") +
         '<span class="spacer"></span><span class="muted">' + esc(i.userId || "admin") + " · " + ago(i.createdAt) + "</span></div>" +
         "<h4>" + esc(i.title) + '</h4><div class="desc">' + esc(i.description) + "</div>" +
@@ -777,8 +777,8 @@ const SCRIPT = `
     return html;
   }
 
-  var VIEWS = { overview: viewOverview, users: viewUsers, usage: viewUsage, macros: viewMacros, events: viewEvents, issues: viewIssues, template: viewTemplate };
-  var LABELS = { overview: "Overview", users: "Users & keys", usage: "Usage", macros: "Macros & runs", events: "Events", issues: "Issues", template: "Master Template" };
+  var VIEWS = { overview: viewOverview, users: viewUsers, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
+  var LABELS = { overview: "Overview", users: "Users & keys", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
 
   function shell() {
     var s = state.session;

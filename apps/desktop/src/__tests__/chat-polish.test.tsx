@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  newId, nowIso, ORCHESTRATOR_ROLE, PodBrowserTab, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage,
-} from "@helm/protocol";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { codeLanguage, Composer, Markdown } from "../components/ui";
 import { ChatWelcome, MessageRow, ThreadMessages } from "../components/ThreadMessages";
@@ -139,7 +138,7 @@ describe("composer, run pill, and welcome", () => {
     const run = {
       id: "run_1", threadId, status: "running", summary: "⚙ github.create_pr", startedAt: new Date(Date.now() - 65_000).toISOString(), model: "x",
     } as unknown as AgentRun;
-    renderState({ runs: [run], decisions: [], secretRequests: [] });
+    renderState({ runs: [run], secretRequests: [] });
     const html = renderToStaticMarkup(<ActiveRunBar threadId={threadId} />);
     expect(html).toContain('data-run-bar="running"');
     expect(html).toContain("rounded-full");
@@ -161,9 +160,10 @@ describe("composer, run pill, and welcome", () => {
     const tab = PodBrowserTab.parse({ tabId: 7, url: "https://admin.example.com/orders", title: "Orders" });
     renderState({ mode: "live", roles: [orchestrator], defaultRoleId: orchestrator.id, threads: [], browserTabs: [tab] });
     const withTab = renderToStaticMarkup(<AgentDrawer contextTabId={7} />);
-    expect(withTab).toContain(`Ask ${orchestrator.name}`);
+    expect(withTab).toContain("Ask Helm");
     expect(withTab).toContain("Summarize this page");
-    expect(withTab).toContain("data-agent-switcher");
+    expect(withTab).toContain("data-helm-title");
+    expect(withTab).not.toContain("data-agent-switcher");
 
     renderState({ browserTabs: [] });
     const noTab = renderToStaticMarkup(<AgentDrawer />);

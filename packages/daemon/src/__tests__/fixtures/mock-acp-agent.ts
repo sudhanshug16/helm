@@ -98,7 +98,9 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
   if (perm) {
     const kind = perm[1];
     const toolCallId = `tc-${s.turns}`;
-    update(sid, { sessionUpdate: "tool_call", toolCallId, title: `Run rm -rf build (${kind})`, kind, status: "pending", rawInput: { command: "rm -rf build" } });
+    // FORCEPUSH: a high-impact command (force-push a feature branch) instead of the in-workspace cleanup.
+    const command = text.includes("FORCEPUSH") ? "git push --force origin feat/login" : "rm -rf build";
+    update(sid, { sessionUpdate: "tool_call", toolCallId, title: `Run ${command} (${kind})`, kind, status: "pending", rawInput: { command } });
     const options = [
       { optionId: "opt-allow-once", name: "Allow", kind: "allow_once" },
       { optionId: "opt-allow-always", name: "Always allow", kind: "allow_always" },

@@ -203,9 +203,9 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         admins: users.filter((u) => u.role === "admin").length,
         disabled: users.filter((u) => u.disabled).length,
       },
-      macros: {
-        activeLast7d: runs7d.activeMacros,
-        summaries: ctx.store.macroSummaries(week, 50),
+      automations: {
+        activeLast7d: runs7d.activeAutomations,
+        summaries: ctx.store.automationSummaries(week, 50),
       },
       runs: {
         total: runs7d.total,

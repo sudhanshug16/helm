@@ -84,6 +84,21 @@ export class LlmRouter {
     return { ...res, costUsd: estimateCostUsd(res.model || req.config.model, res.usage, this.pricing) };
   }
 
+  /**
+   * Whether `config` can be served without a network probe: a registered provider plus a resolvable
+   * credential (or the Hub proxy, or an `openai-compatible` base URL that may need no key).
+   */
+  canServe(config: LlmRequest["config"]): boolean {
+    if (!this.providers.has(config.provider) || config.provider === "acp") return false;
+    if (this.hubProxy({ config, system: "", messages: [], tools: [] })) return true;
+    if (config.provider === "openai-compatible" && config.baseUrl) return true;
+    try {
+      return !!this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
+    } catch {
+      return false;
+    }
+  }
+
   /** Hub proxy override for this request, unless the model pins its own `baseUrl`. */
   private hubProxy(req: LlmRequest): { baseUrl: string; apiKey: string } | undefined {
     if (!this.opts.getHubProxyOverride || req.config.baseUrl || !HUB_PROXIED.has(req.config.provider)) return undefined;

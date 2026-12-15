@@ -12,7 +12,7 @@ async function seed(t: TestDaemon) {
       { id: "v-slack", ts: ago(600), kind: "web_app", section: "app", title: "#ops", appId: "app_slack", appName: "Slack", tabId: 3, url: "https://app.slack.com/client/T1/C1" },
       { id: "v-task", ts: ago(300), kind: "task", section: "board", title: "Fix refund webhook", subtitle: "T-12", entityId: "task_01" },
       { id: "v-thread", ts: ago(120), kind: "thread", section: "agents", title: "Deploy plan", subtitle: "@builder", entityId: "thr_01" },
-      { id: "v-macro", ts: ago(60), kind: "macro", section: "macros", title: "Refund lookup", entityId: "refund-lookup" },
+      { id: "v-automation", ts: ago(60), kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" },
       {
         id: "v-admin", ts: ago(15), kind: "web_app", section: "app", title: "Order #4821", appId: "app_admin", appName: "Admin", tabId: 7,
         url: "https://manage.example.com/admin/orders/4821?token=secret-value&tab=refunds",
@@ -34,14 +34,14 @@ describe("activity RPCs", () => {
       await t.rpc("activity.record", { entries: [{ id: "v-task", ts: ago(300), kind: "task", section: "board", title: "Fix refund webhook", entityId: "task_01", dwellMs: 90_000 }] });
 
       const all = await t.rpc("activity.list", {});
-      expect(all.entries.map((e: { id: string }) => e.id)).toEqual(["v-admin", "v-macro", "v-thread", "v-task", "v-slack"]);
+      expect(all.entries.map((e: { id: string }) => e.id)).toEqual(["v-admin", "v-automation", "v-thread", "v-task", "v-slack"]);
       expect(all.entries[0].url).toBe("https://manage.example.com/admin/orders/4821?tab=refunds");
       expect(all.entries.find((e: { id: string }) => e.id === "v-task").dwellMs).toBe(90_000);
       expect(all.current).toMatchObject({ appName: "Admin", tabId: 7, url: "https://manage.example.com/admin/orders/4821" });
       expect(JSON.stringify(all)).not.toContain("secret-value");
 
       expect((await t.rpc("activity.list", { kind: "web" })).entries.map((e: { kind: string }) => e.kind)).toEqual(["web_app", "web_app"]);
-      expect((await t.rpc("activity.list", { kind: "helm", limit: 2 })).entries.map((e: { kind: string }) => e.kind)).toEqual(["macro", "thread"]);
+      expect((await t.rpc("activity.list", { kind: "helm", limit: 2 })).entries.map((e: { kind: string }) => e.kind)).toEqual(["app", "thread"]);
 
       const bad = await t.rpcRaw("activity.record", { entries: [{ ts: "nope", kind: "web_app", section: "app", title: "x" }] });
       expect(bad.body).toMatchObject({ ok: false, error: { code: "bad_request" } });
@@ -93,10 +93,10 @@ describe("helm_user_activity tool", () => {
         return res.output.entries.map((e: { id: string }) => e.id);
       };
       expect(await call({ kind: "web" })).toEqual(["v-admin", "v-slack"]);
-      expect(await call({ kind: "helm" })).toEqual(["v-macro", "v-thread", "v-task"]);
+      expect(await call({ kind: "helm" })).toEqual(["v-automation", "v-thread", "v-task"]);
       expect(await call({ kind: "task" })).toEqual(["v-task"]);
-      expect(await call({ sinceMinutes: 3 })).toEqual(["v-admin", "v-macro", "v-thread"]);
-      expect(await call({ query: "refund" })).toEqual(["v-admin", "v-macro", "v-task"]);
+      expect(await call({ sinceMinutes: 3 })).toEqual(["v-admin", "v-automation", "v-thread"]);
+      expect(await call({ query: "refund" })).toEqual(["v-admin", "v-automation", "v-task"]);
       expect(await call({ query: "slack.com" })).toEqual(["v-slack"]);
       expect(await call({ limit: 1 })).toEqual(["v-admin"]);
       const tooMany = await t.rpc("tools.call", { name: "helm_user_activity", arguments: { limit: 500 } });

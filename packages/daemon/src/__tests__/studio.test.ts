@@ -444,7 +444,7 @@ describe("studio drafts, history and persistence", () => {
     expect(history.items.map((h: any) => [h.kind, h.revision])).toEqual([["save", 2], ["save", 1], ["create", 0]]);
     expect(history.items[0].summary).toBe('Rename App to "Orientations"');
 
-    // Pod-local layout, outside the Git macro workspace.
+    // Pod-local layout, outside the Git automation workspace.
     expect(existsSync(join(dataDir, "studio", "apps", a.appId, "record.json"))).toBe(true);
     expect(existsSync(join(dataDir, "studio", "apps", a.appId, "revisions", "1.json"))).toBe(true);
     expect(filesUnder(join(dataDir, "workspace")).filter((f) => f.includes("app_"))).toEqual([]);

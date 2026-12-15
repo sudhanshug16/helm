@@ -58,7 +58,7 @@ import {
 } from "@helm/protocol";
 import { createHash } from "node:crypto";
 import type { z } from "zod";
-import { decodeMcpResult } from "../macros/runner";
+import { decodeMcpResult } from "../automations/runner";
 import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from "../tools/mcp-client";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { errorMessage, type Logger } from "../util/log";
