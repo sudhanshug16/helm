@@ -8,6 +8,7 @@
 import { join } from "node:path";
 
 type Named = { $: Record<string, string> };
+type Service = Named & { "intent-filter"?: { action?: Named[] }[]; "meta-data"?: Named[] };
 type Introspected = {
   version?: string;
   extra?: { helmBuildFlavor?: string };
@@ -15,7 +16,7 @@ type Introspected = {
   _internal: {
     modResults: {
       android: {
-        manifest: { manifest: { "uses-permission"?: Named[]; application?: (Named & { service?: Named[]; receiver?: Named[] })[] } };
+        manifest: { manifest: { "uses-permission"?: Named[]; application?: (Named & { service?: Service[]; receiver?: Named[] })[] } };
         gradleProperties: { type: string; key?: string; value?: string }[];
       };
     };
@@ -27,6 +28,11 @@ const expoCli = Bun.resolveSync("expo/bin/cli", root);
 const sms = ["android.permission.READ_SMS", "android.permission.RECEIVE_SMS", "android.permission.SEND_SMS"];
 const accessibility = "dev.helm.androidcontrol.HelmAccessibilityService";
 const smsReceiver = "dev.helm.androidcontrol.HelmSmsReceiver";
+const voicePermissions = ["RECORD_AUDIO", "SYSTEM_ALERT_WINDOW", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "POST_NOTIFICATIONS"]
+  .map((name) => `android.permission.${name}`);
+const voiceIme = "dev.helm.androidcontrol.HelmVoiceImeService";
+const voiceOverlay = "dev.helm.androidcontrol.HelmVoiceOverlayService";
+const voiceTile = "dev.helm.androidcontrol.HelmVoiceTileService";
 
 function introspect(flavor: string, releaseVersion?: string): { code: number; stdout: string; stderr: string } {
   const env: Record<string, string | undefined> = { ...process.env, CI: "1", EXPO_NO_TELEMETRY: "1", HELM_BUILD_FLAVOR: flavor };
@@ -63,6 +69,23 @@ for (const flavor of ["sideload"] as const) {
   check(new Set(permissions).size === permissions.length, `${flavor}: duplicate uses-permission entries`);
   check(services.includes(accessibility) === sideload, `${flavor}: ${accessibility} ${sideload ? "missing" : "must not be declared"}`);
   check(receivers.includes(smsReceiver) === sideload, `${flavor}: ${smsReceiver} ${sideload ? "missing" : "must not be declared"}`);
+
+  // Helm Voice: keyboard (IME), floating bubble (microphone foreground service) and Quick Settings tile.
+  for (const permission of voicePermissions) check(permissions.includes(permission), `${flavor}: ${permission} missing`);
+  check(new Set(services).size === services.length, `${flavor}: duplicate service entries`);
+  const findService = (name: string) => app?.service?.find((entry) => entry.$["android:name"] === name);
+  const actions = (entry: Service | undefined) => (entry?.["intent-filter"] ?? []).flatMap((filter) => names(filter.action));
+  const ime = findService(voiceIme);
+  check(ime?.$["android:permission"] === "android.permission.BIND_INPUT_METHOD", `${flavor}: ${voiceIme} missing or not guarded by BIND_INPUT_METHOD`);
+  check(actions(ime).includes("android.view.InputMethod"), `${flavor}: ${voiceIme} lacks the android.view.InputMethod intent-filter`);
+  check(ime?.["meta-data"]?.some((entry) => entry.$["android:name"] === "android.view.im" && entry.$["android:resource"] === "@xml/helm_voice_ime") === true,
+    `${flavor}: ${voiceIme} lacks android.view.im metadata`);
+  const overlay = findService(voiceOverlay);
+  check(overlay?.$["android:foregroundServiceType"] === "microphone", `${flavor}: ${voiceOverlay} missing or not a microphone foreground service`);
+  check(overlay?.$["android:exported"] === "false", `${flavor}: ${voiceOverlay} must not be exported`);
+  const tile = findService(voiceTile);
+  check(tile?.$["android:permission"] === "android.permission.BIND_QUICK_SETTINGS_TILE", `${flavor}: ${voiceTile} missing or not guarded by BIND_QUICK_SETTINGS_TILE`);
+  check(actions(tile).includes("android.service.quicksettings.action.QS_TILE"), `${flavor}: ${voiceTile} lacks the QS_TILE intent-filter`);
   console.log(`${flavor}: ${permissions.length} permissions, services=[${services.join(", ")}], receivers=[${receivers.join(", ")}]`);
 }
 
@@ -87,4 +110,4 @@ if (failures.length) {
   console.error(`Android flavor check failed:\n- ${failures.join("\n- ")}`);
   process.exit(1);
 }
-console.log("Android sideload config OK (sideload permissions, release version/versionCode, invalid flavor/version rejected)");
+console.log("Android sideload config OK (sideload + voice permissions/services, release version/versionCode, invalid flavor/version rejected)");

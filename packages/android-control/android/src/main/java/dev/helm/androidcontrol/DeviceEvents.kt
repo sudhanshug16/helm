@@ -30,6 +30,11 @@ internal object DeviceEvents {
     }
   }
 
+  /** JS-only events (voice status, live levels). These never enter the pod forwarding outbox. */
+  fun emitLocal(name: String, data: Map<String, Any?>) {
+    main.post { observers.forEach { it(name, data) } }
+  }
+
   fun timestamp(milliseconds: Long): String =
     SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
       timeZone = TimeZone.getTimeZone("UTC")

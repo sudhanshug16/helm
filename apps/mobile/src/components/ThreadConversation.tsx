@@ -1,0 +1,218 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
+import type { ThreadId, ThreadMessage } from "@helm/protocol";
+import {
+  ActiveRunBar, LiveMessageBubble, MessageBubble, RunFailedBanner, SecretRequestCard, VoiceComposer,
+} from "./ThreadPrimitives";
+import { Banner, Button, EmptyState, useUi } from "./ui";
+import { errorText, streamStore, useHelm, useThreadLive } from "../lib/helm";
+import type { LiveStream } from "../lib/stream-store";
+import { useThemeColors } from "../lib/theme";
+
+const PAGE = 40;
+
+type Row = { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage };
+
+/** Newest first, de-duplicated by id. */
+function mergeMessages(...lists: ThreadMessage[][]): ThreadMessage[] {
+  const byId = new Map<string, ThreadMessage>();
+  for (const list of lists) for (const message of list) byId.set(message.id, message);
+  return [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id)));
+}
+
+/**
+ * Live conversation for one thread on the canonical agent runtime: paged history (`threads.messages`),
+ * streaming bubble + live tool calls, run status with Stop (`runs.cancel`), Retry (`run.dispatch`),
+ * inline secret cards and a voice composer that posts with `threads.send({ wake: true })`.
+ * Shared by the Chat thread screen and the Task Detail thread tab.
+ */
+export function ThreadConversation({ threadId, roleName, topContent, readOnly = false }: {
+  threadId: ThreadId;
+  roleName?: string;
+  /** Rendered above the oldest message (scrolls with the history). */
+  topContent?: ReactNode;
+  /** Archived threads can be read but not posted to. */
+  readOnly?: boolean;
+}) {
+  const c = useThemeColors();
+  const s = useUi();
+  const { pod, connection } = useHelm();
+  const live = connection.state === "online";
+  const threadLive = useThreadLive(threadId);
+  const initial = pod.cached("threads.messages", { threadId, limit: PAGE });
+  const [messages, setMessages] = useState<ThreadMessage[]>(() => initial?.items ?? []);
+  const [cursor, setCursor] = useState<string | undefined>(initial?.nextCursor);
+  const [loaded, setLoaded] = useState(Boolean(initial));
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [error, setError] = useState<string>();
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [dismissedRunId, setDismissedRunId] = useState<string>();
+  const pagedOlder = useRef(false);
+
+  useEffect(() => {
+    const cached = pod.cached("threads.messages", { threadId, limit: PAGE });
+    setMessages(cached?.items ?? []);
+    setCursor(cached?.nextCursor);
+    setLoaded(Boolean(cached));
+    pagedOlder.current = false;
+    setDraft("");
+    setError(undefined);
+  }, [pod, threadId]);
+
+  useEffect(() => {
+    if (!live) return;
+    let active = true;
+    void pod.rpc("threads.messages", { threadId, limit: PAGE }).then((page) => {
+      if (!active) return;
+      setMessages((current) => mergeMessages(current, page.items));
+      if (!pagedOlder.current) setCursor(page.nextCursor);
+      setLoaded(true);
+    }).catch((failure) => { if (active) setError(errorText(failure)); });
+    return () => { active = false; };
+  }, [connection.revision, connection.streaming, live, pod, threadId]);
+
+  useEffect(() => pod.onEvent((event) => {
+    if (event.type === "message.created" && event.message.threadId === threadId) {
+      const message = event.message;
+      setMessages((current) => mergeMessages(current, [message]));
+    }
+  }), [pod, threadId]);
+
+  const newestId = messages[0]?.id;
+  useEffect(() => {
+    if (!live) return;
+    const timer = setTimeout(() => void pod.rpc("threads.markRead", { threadId }).catch(() => undefined), 400);
+    return () => clearTimeout(timer);
+  }, [live, newestId, pod, threadId]);
+
+  const loadOlder = useCallback(async () => {
+    if (!cursor || loadingOlder || !live) return;
+    setLoadingOlder(true);
+    try {
+      const page = await pod.rpc("threads.messages", { threadId, limit: PAGE, cursor });
+      pagedOlder.current = true;
+      setMessages((current) => mergeMessages(current, page.items));
+      setCursor(page.nextCursor);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [cursor, live, loadingOlder, pod, threadId]);
+
+  async function send() {
+    const content = draft.trim();
+    if (!content || sending || !live || readOnly) return;
+    setSending(true);
+    setError(undefined);
+    try {
+      const { message } = await pod.rpc("threads.send", { threadId, content, wake: true });
+      setMessages((current) => mergeMessages(current, [message]));
+      setDraft("");
+      streamStore.scheduleRefresh();
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function cancelRun() {
+    const run = threadLive.activeRun;
+    if (!run || cancelling) return;
+    setCancelling(true);
+    try { await streamStore.cancelRun(run.id); } catch (failure) { setError(errorText(failure)); } finally { setCancelling(false); }
+  }
+
+  async function retry() {
+    if (retrying) return;
+    setRetrying(true);
+    setError(undefined);
+    try { await streamStore.retryThread(threadId); } catch (failure) { setError(errorText(failure)); } finally { setRetrying(false); }
+  }
+
+  const liveStream = threadLive.live;
+  const rows = useMemo<Row[]>(() => {
+    const list: Row[] = messages.map((message) => ({ kind: "message", key: message.id, message }));
+    if (liveStream && !messages.some((message) => message.id === liveStream.messageId)) {
+      list.unshift({ kind: "live", key: `live-${liveStream.messageId}`, live: liveStream });
+    }
+    return list;
+  }, [liveStream, messages]);
+
+  const activeRun = threadLive.activeRun;
+  const lastRun = threadLive.lastRun;
+  const failedRun = !activeRun && lastRun?.status === "failed" && lastRun.id !== dismissedRunId ? lastRun : undefined;
+
+  const bottomOfHistory = threadLive.pendingSecrets.length > 0 ? (
+    <View style={{ gap: 10, paddingTop: 6 }}>
+      {threadLive.pendingSecrets.map((request) => (
+        <SecretRequestCard
+          key={request.id} request={request}
+          onSubmit={(values) => streamStore.submitSecret(request.id, values)}
+          onCancel={() => streamStore.cancelSecret(request.id)}
+        />
+      ))}
+    </View>
+  ) : null;
+
+  const topOfHistory = (
+    <View style={{ gap: 12, paddingBottom: 8 }}>
+      {topContent}
+      {cursor ? (
+        <View style={{ alignItems: "center" }}>
+          <Button label={loadingOlder ? "Loading…" : "Load older messages"} size="sm" loading={loadingOlder} disabled={!live} onPress={() => void loadOlder()} />
+        </View>
+      ) : loaded && messages.length > 0 ? (
+        <Text style={[s.muted, { textAlign: "center", fontSize: 12 }]}>Beginning of conversation</Text>
+      ) : null}
+    </View>
+  );
+
+  return (
+    <View style={{ flex: 1 }}>
+      <FlatList
+        inverted
+        data={rows}
+        keyExtractor={(row) => row.key}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+        contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 12, gap: 14 }}
+        ListHeaderComponent={bottomOfHistory}
+        ListFooterComponent={topOfHistory}
+        ListEmptyComponent={
+          loaded || !live
+            ? <EmptyState title={live ? "No messages yet" : "Offline"} body={live ? `Say hello${roleName ? ` to ${roleName}` : ""} — replies stream in live.` : "Messages will load when the pod reconnects."} />
+            : <View style={{ paddingVertical: 32, alignItems: "center" }}><ActivityIndicator color={c.muted} /></View>
+        }
+        renderItem={({ item }) => item.kind === "live"
+          ? <LiveMessageBubble live={item.live} roleName={roleName} />
+          : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined} />}
+        initialNumToRender={16}
+        windowSize={11}
+      />
+      <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
+        {activeRun && (
+          <ActiveRunBar run={activeRun} activeToolName={threadLive.activeToolName} cancelling={cancelling} onCancel={() => void cancelRun()} />
+        )}
+        {failedRun && (
+          <RunFailedBanner run={failedRun} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
+        )}
+        {error && <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} />}
+        {!live && <Banner tone="gold" title="Pod offline" body={connection.state === "unpaired" ? "Pair a pod to chat." : "Messages will send once the pod reconnects."} />}
+        {live && readOnly && <Banner tone="neutral" title="This chat is archived" body="Unarchive it to keep talking." />}
+      </View>
+      <VoiceComposer
+        value={draft}
+        onChangeText={setDraft}
+        onSend={() => void send()}
+        sending={sending}
+        disabled={!live || readOnly}
+        placeholder={roleName ? `Message ${roleName}` : "Message"}
+      />
+    </View>
+  );
+}

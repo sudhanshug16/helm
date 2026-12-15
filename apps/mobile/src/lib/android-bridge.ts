@@ -1,5 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import androidControl, { type AndroidCapabilities, type PermissionKind } from "@helm/android-control";
+import androidControl, {
+  type AndroidCapabilities, type NativeResult, type PermissionKind, type VoiceEvent, type VoiceMode, type VoiceSnippet,
+} from "@helm/android-control";
 import { AndroidCommand, AndroidControlEvent, ulidTime, type CommandId } from "@helm/protocol";
 import { Alert } from "react-native";
 import { podRoutes } from "./pod-address";
@@ -24,7 +26,20 @@ export interface BridgeSnapshot {
   capabilities?: AndroidCapabilities;
   preview: EventPreview[];
   error?: string;
+  /** Last 12 local Helm Voice events (keyboard, floating bubble, in-app), newest first. Never forwarded. */
+  voiceEvents: VoiceEvent[];
+  lastVoiceEvent?: VoiceEvent;
 }
+
+/** Native voice options layered on top of the active pod origin + token. */
+export interface VoiceSyncOptions {
+  mode?: VoiceMode;
+  agentRoleId?: string | null;
+  autoPaste?: boolean;
+  snippets?: VoiceSnippet[];
+}
+
+const MAX_VOICE_EVENTS = 12;
 
 type CommandResult = Extract<AndroidControlEvent, { type: "command_result" }>;
 const PREFS_KEY = "helm.android.preferences";
@@ -59,7 +74,9 @@ function confirmDeviceAction(title: string, details: string, signal: AbortSignal
 }
 
 export class AndroidBridge {
-  private snapshot: BridgeSnapshot = { preferences: defaultPreferences, preview: [] };
+  private snapshot: BridgeSnapshot = { preferences: defaultPreferences, preview: [], voiceEvents: [] };
+  private voiceOptions: VoiceSyncOptions = {};
+  private voiceConfiguration: Promise<void> = Promise.resolve();
   private listeners = new Set<() => void>();
   private configuration: Promise<void> = Promise.resolve();
   private commands?: AbortController;
@@ -106,7 +123,59 @@ export class AndroidBridge {
           this.addPreview(packageName, "Notification removed", new Date().toISOString());
         }
       }),
+      androidControl.addListener("onVoiceEvent", (event) => this.recordVoiceEvent(event)),
     ];
+  }
+
+  private recordVoiceEvent(event: VoiceEvent) {
+    this.update({ voiceEvents: [event, ...this.snapshot.voiceEvents].slice(0, MAX_VOICE_EVENTS), lastVoiceEvent: event });
+    if (event.type === "overlay_started" || event.type === "overlay_stopped") void this.refreshCapabilities().catch(() => undefined);
+  }
+
+  /**
+   * Pushes the active pod origin + token and voice options to the native Helm Voice keyboard and floating
+   * bubble (stored encrypted on-device). Options merge with the last synced ones; unpaired clears them.
+   */
+  syncVoiceConfig(options: VoiceSyncOptions = {}): Promise<void> {
+    this.voiceOptions = { ...this.voiceOptions, ...options };
+    const settings = this.pod.getSettings();
+    const voice = this.voiceOptions;
+    const desired = settings ? {
+      podOrigin: settings.url,
+      token: settings.token,
+      ...(voice.mode && { mode: voice.mode }),
+      ...(voice.agentRoleId !== undefined && { agentRoleId: voice.agentRoleId }),
+      ...(voice.autoPaste !== undefined && { autoPaste: voice.autoPaste }),
+      ...(voice.snippets && { snippets: voice.snippets }),
+    } : null;
+    const run = this.voiceConfiguration.catch(() => undefined).then(async () => {
+      if (!androidControl.isSupported) return;
+      await androidControl.configureVoice(desired);
+      await this.refreshCapabilities();
+    });
+    this.voiceConfiguration = run;
+    return run;
+  }
+
+  openImePicker(): Promise<NativeResult> {
+    return androidControl.openImePicker();
+  }
+
+  async startVoiceOverlay(autoRecord = false): Promise<NativeResult> {
+    const result = await androidControl.startVoiceOverlay(autoRecord);
+    await this.refreshCapabilities().catch(() => undefined);
+    return result;
+  }
+
+  async stopVoiceOverlay(): Promise<NativeResult> {
+    const result = await androidControl.stopVoiceOverlay();
+    await this.refreshCapabilities().catch(() => undefined);
+    return result;
+  }
+
+  /** Launch reason set by the Quick Settings tile (`voiceOverlay`) or the voice keyboard (`voiceSetup`). */
+  consumeOpenReason(): Promise<string | null> {
+    return androidControl.consumeOpenReason();
   }
 
   stop() {

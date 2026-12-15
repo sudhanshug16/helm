@@ -1,8 +1,10 @@
 package dev.helm.androidcontrol
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
@@ -116,6 +118,53 @@ class HelmAccessibilityService : AccessibilityService() {
     }
     return if (success) DeviceEvents.ok() else DeviceEvents.failed("The active app rejected the accessibility action")
   }
+
+  /**
+   * Inserts dictated text at the input-focused field of the foreground app (the Helm bubble never takes focus).
+   * Returns false when the field is missing, read-only, a password field, or rejects ACTION_SET_TEXT so the
+   * caller can fall back to the clipboard.
+   */
+  internal fun insertTextIntoFocusedField(context: Context, text: String): Boolean {
+    if (!BuildConfig.SIDELOAD || text.isEmpty() || text.length > 4_000) return false
+    val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+      ?: rootInActiveWindow?.let { root -> try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } finally { root.recycle() } }
+      ?: return false
+    try {
+      if (!node.isEditable || node.isPassword) return false
+      val existing = if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) "" else node.text?.toString().orEmpty()
+      val start = node.textSelectionStart
+      val end = node.textSelectionEnd
+      val hasCursor = start in 0..existing.length && end in start..existing.length
+      val before = if (hasCursor) existing.substring(0, start) else existing
+      val after = if (hasCursor) existing.substring(end) else ""
+      val lead = if (before.isNotEmpty() && !before.last().isWhitespace() && !startsWithPunctuation(text)) " " else ""
+      val trail = if (after.isNotEmpty() && !after.first().isWhitespace() && !startsWithPunctuation(after)) " " else ""
+      val inserted = lead + text + trail
+      val combined = before + inserted + after
+      if (combined.length > 20_000) return false
+      val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+      })
+      if (ok) {
+        val cursor = before.length + inserted.length - trail.length
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+          putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+          putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+        })
+      }
+      return ok
+    } finally {
+      node.recycle()
+    }
+  }
+
+  /** Package of the app the user is working in (for dictation context only). */
+  internal fun activePackageName(): String? {
+    val root = rootInActiveWindow ?: return null
+    return try { root.packageName?.toString() } finally { root.recycle() }
+  }
+
+  private fun startsWithPunctuation(value: String): Boolean = value.firstOrNull()?.let { it in ".,;:!?)]}'\"" } ?: false
 
   companion object {
     internal var instance: HelmAccessibilityService? = null

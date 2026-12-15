@@ -1,28 +1,68 @@
-import { useEffect, useState } from "react";
-import { AppState, Switch, Text, View } from "react-native";
+import { useEffect, useState, type ReactNode } from "react";
+import { AppState, Pressable, Switch, Text, View } from "react-native";
+import { useRouter, type Href } from "expo-router";
 import type { PermissionKind } from "@helm/android-control";
-import { Button, Feedback, Field, Panel, Screen, colors, ui } from "../../src/components/ui";
+import {
+  Banner, Button, Chip, Feedback, Field, Panel, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
+} from "../../src/components/ui";
 import type { BridgePreferences } from "../../src/lib/android-bridge";
 import { errorText, useHelm } from "../../src/lib/helm";
 import { podSettings } from "../../src/lib/pod-address";
+import { useTheme, useThemeColors, type ThemeMode } from "../../src/lib/theme";
 
 type ToggleKey = keyof Pick<BridgePreferences, "notifications" | "sms" | "accessibility">;
 
+const THEMES = [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }, { value: "system", label: "System" }] as const;
+
+/** A tappable hub card that opens a stack screen. */
+function HubCard({ icon, title, subtitle, onPress, accent, children }: {
+  icon: string; title: string; subtitle: string; onPress: () => void; accent?: string; children?: ReactNode;
+}) {
+  const s = useUi();
+  const c = useThemeColors();
+  const ink = accent ?? c.text;
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={title} onPress={onPress}>
+      {({ pressed }) => (
+        <View style={[s.panel, { gap: 10, backgroundColor: pressed ? c.panelAlt : c.panel, borderColor: accent ? accent + "55" : c.line }]}>
+          <View style={s.row}>
+            <View style={{ width: 38, height: 38, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: c.panelAlt }}>
+              <Text style={{ fontSize: 18, color: ink }}>{icon}</Text>
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{title}</Text>
+              <Text style={s.muted} numberOfLines={2}>{subtitle}</Text>
+            </View>
+            <Text style={{ color: c.muted, fontSize: 22 }}>›</Text>
+          </View>
+          {children}
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
 export default function Device() {
-  const { android, bridge, connection, pod } = useHelm();
+  const router = useRouter();
+  const s = useUi();
+  const c = useThemeColors();
+  const theme = useTheme();
+  const { android, bridge, connection, pod, pods } = useHelm();
   const [address, setAddress] = useState(connection.url);
   const [token, setToken] = useState("");
   const [packages, setPackages] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [editConnection, setEditConnection] = useState(false);
   const capabilities = android.capabilities;
   const preferences = android.preferences;
   const connected = connection.state === "online";
+  const native = Boolean(capabilities?.isSupported);
 
   useEffect(() => setAddress(connection.url), [connection.url]);
   useEffect(() => setPackages(preferences.allowedPackages.join(", ")), [preferences.allowedPackages]);
 
-  async function update(task: () => Promise<void>, message?: string) {
+  async function update(task: () => Promise<unknown>, message?: string) {
     if (busy) return;
     setBusy(true);
     setFeedback(undefined);
@@ -52,6 +92,7 @@ export default function Device() {
     }
     setAddress(next.url);
     setToken("");
+    setEditConnection(false);
     await pod.refreshHealth();
   }
 
@@ -68,78 +109,178 @@ export default function Device() {
     { key: "accessibility", title: "Accessibility Service", permission: "accessibility", available: capabilities?.accessibilityAvailable ?? false,
       granted: capabilities?.accessibilityService ?? false },
   ];
+  const voicePermissions: { title: string; permission: PermissionKind; granted: boolean; detail: string }[] = [
+    { title: "Microphone", permission: "microphone", granted: capabilities?.microphone ?? false, detail: "In-app dictation, keyboard & bubble" },
+    { title: "Overlay", permission: "overlay", granted: capabilities?.overlayPermission ?? false, detail: "Floating voice bubble over other apps" },
+    { title: "Keyboard", permission: "ime", granted: capabilities?.voiceImeEnabled ?? false, detail: "Helm Voice in Android's keyboard list" },
+  ];
+
+  const statusBadge = connected
+    ? `Online${connection.health ? ` · v${connection.health.version}` : ""}`
+    : connection.url ? connection.state === "checking" ? "Connecting" : "Offline" : "Unpaired";
+  const statusTone: Tone = connected ? "green" : connection.url ? connection.state === "checking" ? "gold" : "red" : "neutral";
+  const keyboardReady = Boolean(capabilities?.voiceImeEnabled);
+  const bubbleRunning = Boolean(capabilities?.voiceOverlayRunning);
+
+  const pairForm = (
+    <View style={{ gap: 12 }}>
+      <Field label="Tailscale or LAN URL" placeholder="http://100.64.0.10:4242" value={address}
+        onChangeText={setAddress} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
+      <Field label="Pod access token" placeholder={connection.url ? "Enter to replace saved token" : "Token from Helm"}
+        value={token} onChangeText={setToken} secureTextEntry autoCapitalize="none" autoCorrect={false} />
+      <View style={s.actions}>
+        <Button label={connection.url ? "Save connection" : "Pair pod"} tone="primary" disabled={busy || !address.trim()} onPress={() => void update(connect)} />
+        {connection.url ? <Button label="Unpair" disabled={busy} onPress={() => void update(forget, "Pod unpaired")} /> : null}
+        {connection.url ? <Button label="Cancel" tone="ghost" disabled={busy} onPress={() => { setEditConnection(false); setAddress(connection.url); setToken(""); }} /> : null}
+      </View>
+    </View>
+  );
 
   return (
-    <Screen title="Device" badge={connected ? "Pod online" : connection.url ? connection.state === "checking" ? "Connecting" : "Pod offline" : "Unpaired"}>
-      <Panel title="Pod connection">
-        <Field label="Tailscale or LAN URL" placeholder="http://100.64.0.10:4242" value={address}
-          onChangeText={setAddress} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
-        <Field label="Pod access token" placeholder={connection.url ? "Enter to replace saved token" : "Token from Helm"}
-          value={token} onChangeText={setToken} secureTextEntry autoCapitalize="none" autoCorrect={false} />
-        <View style={ui.actions}>
-          <Button label="Save connection" tone="primary" disabled={busy || !address.trim()} onPress={() => void update(connect)} />
-          {connection.url && <Button label="Unpair" disabled={busy} onPress={() => void update(forget, "Pod unpaired")} />}
+    <Screen
+      title="Helm"
+      subtitle="Voice, memory, pods & this device"
+      rightAction={(
+        <View style={[s.row, { backgroundColor: c.panelAlt, borderColor: c.line, borderWidth: 1, borderRadius: 20, paddingVertical: 5, paddingHorizontal: 10, gap: 6 }]}>
+          <StatusDot tone={statusTone} pulse={connection.state === "checking"} />
+          <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>{statusBadge}</Text>
         </View>
-        <Feedback text={connection.error} error />
-        {connection.health && (
-          <View style={ui.divider}>
-            <Text style={ui.label}>Pod health</Text>
-            <Text style={ui.muted}>Helm {connection.health.version} · {Math.floor(connection.health.uptimeSec / 60)} min uptime</Text>
-            <Text style={ui.muted}>{connection.streaming ? "Live stream connected" : "Checking for updates over RPC"}</Text>
-          </View>
-        )}
-      </Panel>
+      )}
+    >
       <Feedback {...feedback} />
-      <Panel title="Android Control Bridge">
-        {capabilities?.isSupported ? (
+
+      {!connection.url ? (
+        <Panel title="Pair your pod">
+          <Text style={s.muted}>Connect to Helm on your computer over Tailscale or your LAN. Find the URL and token in Helm Desktop → Settings → Mobile.</Text>
+          {pairForm}
+          <Feedback text={connection.error} error />
+        </Panel>
+      ) : null}
+
+      {/* Voice & Dictation — flagship */}
+      <HubCard icon="◉" title="Voice & Dictation" accent={c.violet}
+        subtitle="Voice keyboard, floating bubble & Talk to Agent from any app"
+        onPress={() => router.push("/voice" as Href)}>
+        <View style={s.actions}>
+          <Chip label={native ? `Keyboard · ${capabilities?.voiceImeSelected ? "Active" : keyboardReady ? "Enabled" : "Setup"}` : "Keyboard · Android app"}
+            tone={keyboardReady ? "green" : "gold"} selected />
+          <Chip label={`Bubble · ${bubbleRunning ? "Running" : "Off"}`} tone={bubbleRunning ? "green" : "neutral"} selected={bubbleRunning} />
+          {native ? (
+            <Button size="sm" tone={bubbleRunning ? "danger" : "violet"} label={bubbleRunning ? "Stop bubble" : "Start bubble"} disabled={busy}
+              onPress={() => void update(async () => {
+                if (bubbleRunning) {
+                  const result = await bridge.stopVoiceOverlay();
+                  if (!result.ok) throw new Error(result.error ?? "The bubble could not stop");
+                  return;
+                }
+                if (!capabilities?.overlayPermission) {
+                  await bridge.requestPermission("overlay");
+                  return;
+                }
+                const result = await bridge.startVoiceOverlay(false);
+                if (!result.ok) throw new Error(result.error ?? "The bubble could not start");
+              })} />
+          ) : null}
+        </View>
+      </HubCard>
+
+      <HubCard icon="◈" title="Memory" subtitle="Matters, working blocks, episodes & facts" onPress={() => router.push("/memory" as Href)} />
+
+      <HubCard icon="⇄" title="Pods & Hub" subtitle={connection.url ? `${connection.url.replace(/^https?:\/\//, "")} · ${pods.length} saved` : "Switch pods, probe latency, Mesh & Hub sync"}
+        onPress={() => router.push("/pods" as Href)}>
+        {connection.url ? (
           <>
-            <Text style={ui.muted}>Owner-only · {capabilities.flavor === "sideload" ? "Sideload build" : "Play build"}</Text>
+            {connection.health ? (
+              <Text style={s.muted}>
+                Helm {connection.health.version} · {Math.floor(connection.health.uptimeSec / 60)} min uptime · {connection.streaming ? "live stream connected" : "checking for updates over RPC"}
+              </Text>
+            ) : null}
+            <Feedback text={connection.error} error />
+            {editConnection ? null : (
+              <View style={s.actions}>
+                <Button size="sm" label="Edit connection" onPress={() => setEditConnection(true)} />
+              </View>
+            )}
+          </>
+        ) : null}
+      </HubCard>
+      {connection.url && editConnection ? <Panel title="Pod connection">{pairForm}</Panel> : null}
+
+      <HubCard icon="✎" title="Skills" subtitle="On-demand runbooks for your agents" onPress={() => router.push("/skills" as Href)} />
+
+      <Panel title="Appearance">
+        <SegmentedControl options={THEMES} value={theme.mode} onChange={(mode: ThemeMode) => theme.setMode(mode)} />
+        <Text style={s.muted}>{theme.mode === "system" ? `Following your phone (${theme.scheme})` : `Always ${theme.mode}`}</Text>
+      </Panel>
+
+      <SectionHeader title="Android Control Bridge" detail={native ? (capabilities?.flavor === "sideload" ? "Sideload build" : "Play build") : undefined} />
+      <Panel>
+        {native ? (
+          <>
+            <Text style={s.muted}>Owner-only. Forward notifications and SMS to your pod, and let agents act on allowlisted apps with your approval.</Text>
             {features.map((feature) => (
-              <View key={feature.key} style={[ui.stack, ui.divider]}>
-                <View style={ui.spread}>
+              <View key={feature.key} style={[s.stack, s.divider]}>
+                <View style={s.spread}>
                   <View style={{ flex: 1, gap: 3 }}>
-                    <Text style={ui.label}>{feature.title}</Text>
-                    <Text style={ui.muted}>{!feature.available ? "Unavailable on this build or device" : feature.granted ? "Android permission granted" : "Android permission required"}</Text>
+                    <Text style={s.label}>{feature.title}</Text>
+                    <Text style={s.muted}>{!feature.available ? "Unavailable on this build or device" : feature.granted ? "Android permission granted" : "Android permission required"}</Text>
                   </View>
                   <Switch
                     accessibilityLabel={feature.title}
                     value={feature.available && preferences[feature.key]}
                     disabled={busy || !feature.available}
-                    thumbColor={preferences[feature.key] ? colors.green : colors.muted}
-                    trackColor={{ false: colors.line, true: colors.greenDark }}
+                    thumbColor={preferences[feature.key] ? c.green : c.muted}
+                    trackColor={{ false: c.line, true: c.greenDark }}
                     onValueChange={(enabled) => void update(() => bridge.savePreferences({ ...preferences, [feature.key]: enabled }))}
                   />
                 </View>
-                {feature.available && !feature.granted && (
-                  <View style={ui.actions}>
+                {feature.available && !feature.granted ? (
+                  <View style={s.actions}>
                     <Button label="Open Android permissions" disabled={busy}
                       onPress={() => void update(() => bridge.requestPermission(feature.permission))} />
                   </View>
+                ) : null}
+              </View>
+            ))}
+            {voicePermissions.map((item) => (
+              <View key={item.permission} style={[s.spread, s.divider]}>
+                <View style={{ flex: 1, gap: 3 }}>
+                  <View style={s.row}>
+                    <StatusDot tone={item.granted ? "green" : "gold"} />
+                    <Text style={s.label}>{item.title}</Text>
+                  </View>
+                  <Text style={s.muted}>{item.detail}</Text>
+                </View>
+                {item.granted ? <Chip label="Granted" tone="green" selected /> : (
+                  <Button size="sm" label="Grant" disabled={busy} onPress={() => void update(() => bridge.requestPermission(item.permission))} />
                 )}
               </View>
             ))}
-            <Field label="Package allowlist" value={packages} placeholder="com.whatsapp, com.Slack"
-              onChangeText={setPackages} autoCapitalize="none" autoCorrect={false} multiline />
-            <View style={ui.actions}>
-              <Button label="Save allowlist" disabled={busy}
-                onPress={() => void update(() => bridge.savePreferences({ ...preferences, allowedPackages: packages.split(/[\s,]+/) }), "Allowlist saved")} />
+            <View style={[s.stack, s.divider]}>
+              <Field label="Package allowlist" value={packages} placeholder="com.whatsapp, com.Slack"
+                onChangeText={setPackages} autoCapitalize="none" autoCorrect={false} multiline />
+              <View style={s.actions}>
+                <Button label="Save allowlist" disabled={busy}
+                  onPress={() => void update(() => bridge.savePreferences({ ...preferences, allowedPackages: packages.split(/[\s,]+/) }), "Allowlist saved")} />
+              </View>
             </View>
           </>
-        ) : <Text style={ui.muted}>The bridge is available in native Android builds.</Text>}
-        <Feedback text={android.error} error />
+        ) : <Text style={s.muted}>The bridge is available in native Android builds.</Text>}
+        {android.error ? <Banner tone="red" title="Bridge error" body={android.error} /> : null}
       </Panel>
-      {capabilities?.isSupported && (
+
+      {native ? (
         <Panel title="Live event preview">
-          {android.preview.length === 0 && <Text style={ui.muted}>New events from enabled sources will appear here.</Text>}
+          {android.preview.length === 0 ? <Text style={s.muted}>New events from enabled sources will appear here.</Text> : null}
           {android.preview.map((event) => (
-            <View key={event.id} style={ui.divider}>
-              <Text style={ui.label}>{event.source}</Text>
-              <Text style={ui.body} numberOfLines={2}>{event.description}</Text>
-              <Text style={ui.muted}>{new Date(event.at).toLocaleTimeString()}</Text>
+            <View key={event.id} style={s.divider}>
+              <Text style={s.label}>{event.source}</Text>
+              <Text style={s.body} numberOfLines={2}>{event.description}</Text>
+              <Text style={s.muted}>{new Date(event.at).toLocaleTimeString()}</Text>
             </View>
           ))}
         </Panel>
-      )}
+      ) : null}
     </Screen>
   );
 }

@@ -1,0 +1,93 @@
+/**
+ * Shared Bun module mocks for React Native / Expo / Helm native modules so mobile `src/lib` code
+ * runs under `bun test`. Import this first, then `await import(...)` the module under test.
+ */
+import { mock } from "bun:test";
+
+export const storage = new Map<string, string>();
+export const secure = new Map<string, string>();
+export const platform = {
+  OS: "ios" as string,
+  select<T>(options: Record<string, T>): T | undefined { return options[platform.OS] ?? options.default; },
+};
+
+type Listener = (event: unknown) => void;
+export const androidListeners = new Map<string, Set<Listener>>();
+export const androidCalls: { method: string; args: unknown[] }[] = [];
+const record = (method: string, result: unknown) => (...args: unknown[]) => {
+  androidCalls.push({ method, args });
+  return Promise.resolve(typeof result === "function" ? (result as (...a: unknown[]) => unknown)(...args) : result);
+};
+export const android = {
+  isSupported: false,
+  getCapabilities: record("getCapabilities", { isSupported: false, microphone: true }),
+  requestPermissions: record("requestPermissions", { isSupported: false, microphone: true }),
+  configureEventForwarding: record("configureEventForwarding", undefined),
+  configureVoice: record("configureVoice", undefined),
+  openImePicker: record("openImePicker", { ok: true }),
+  startVoiceOverlay: record("startVoiceOverlay", { ok: true }),
+  stopVoiceOverlay: record("stopVoiceOverlay", { ok: true }),
+  startNativeRecording: record("startNativeRecording", { ok: true }),
+  stopNativeRecording: record("stopNativeRecording", { ok: true, audioBase64: "UklGRg==", durationMs: 1200, mimeType: "audio/wav" }),
+  cancelNativeRecording: record("cancelNativeRecording", { ok: true }),
+  consumeOpenReason: record("consumeOpenReason", null),
+  copyToClipboard: record("copyToClipboard", { ok: true }),
+  addListener(name: string, callback: Listener) {
+    const set = androidListeners.get(name) ?? new Set<Listener>();
+    set.add(callback);
+    androidListeners.set(name, set);
+    return { remove: () => { set.delete(callback); } };
+  },
+};
+export function emitAndroid(name: string, event: unknown) {
+  androidListeners.get(name)?.forEach((listener) => listener(event));
+}
+
+mock.module("@react-native-async-storage/async-storage", () => ({
+  default: {
+    getItem: async (key: string) => storage.get(key) ?? null,
+    setItem: async (key: string, value: string) => { storage.set(key, value); },
+    removeItem: async (key: string) => { storage.delete(key); },
+  },
+}));
+
+const validKey = (key: string) => {
+  if (!/^[A-Za-z0-9._-]+$/.test(key)) throw new Error(`Invalid SecureStore key: ${key}`);
+};
+mock.module("expo-secure-store", () => ({
+  getItemAsync: async (key: string) => { validKey(key); return secure.get(key) ?? null; },
+  setItemAsync: async (key: string, value: string) => { validKey(key); secure.set(key, value); },
+  deleteItemAsync: async (key: string) => { validKey(key); secure.delete(key); },
+}));
+
+const host = (name: string) => name;
+mock.module("react-native", () => ({
+  Platform: platform,
+  Alert: { alert: () => undefined },
+  AppState: { currentState: "active", addEventListener: () => ({ remove: () => undefined }) },
+  Share: { share: async () => ({ action: "sharedAction" }), sharedAction: "sharedAction" },
+  Linking: { openURL: async () => undefined },
+  StyleSheet: { create: <T,>(styles: T) => styles, hairlineWidth: 1 },
+  useColorScheme: () => "dark",
+  View: host("View"), Text: host("Text"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
+  TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
+  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"),
+}));
+
+mock.module("@helm/android-control", () => ({ default: android, androidControl: android }));
+mock.module("expo-audio", () => ({
+  AudioModule: {},
+  RecordingPresets: { HIGH_QUALITY: {} },
+  requestRecordingPermissionsAsync: async () => ({ granted: true }),
+  setAudioModeAsync: async () => undefined,
+}));
+mock.module("expo-file-system", () => ({ File: class {} }));
+
+export function resetNative() {
+  storage.clear();
+  secure.clear();
+  androidCalls.length = 0;
+  androidListeners.clear();
+  platform.OS = "ios";
+  android.isSupported = false;
+}

@@ -5,8 +5,12 @@ import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import android.util.Base64
+import android.view.inputmethod.InputMethodManager
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
@@ -16,13 +20,17 @@ class HelmAndroidControlModule : Module() {
   private val context: Context
     get() = checkNotNull(appContext.reactContext) { "Helm Android context is unavailable" }
   private val observer: (String, Map<String, Any?>) -> Unit = { name, payload -> sendEvent(name, payload) }
+  private val nativeCapture = HelmAudioCapture()
 
   override fun definition() = ModuleDefinition {
     Name("HelmAndroidControl")
-    Events("onNotificationReceived", "onNotificationRemoved", "onSmsReceived")
+    Events("onNotificationReceived", "onNotificationRemoved", "onSmsReceived", "onVoiceEvent", "onVoiceLevel")
 
     OnCreate { DeviceEvents.add(observer) }
-    OnDestroy { DeviceEvents.remove(observer) }
+    OnDestroy {
+      DeviceEvents.remove(observer)
+      nativeCapture.cancel()
+    }
 
     AsyncFunction("getCapabilities") { capabilities() }.runOnQueue(Queues.MAIN)
 
@@ -31,10 +39,20 @@ class HelmAndroidControlModule : Module() {
       if (kind == "sms" && HelmSmsManager.supported(context) && permissions != null) {
         permissions.askForPermissions({ promise.resolve(capabilities()) },
           Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS)
+      } else if (kind == "microphone" && permissions != null) {
+        // POST_NOTIFICATIONS lets the voice bubble's foreground-service notification show on Android 13+.
+        val requested = listOfNotNull(
+          Manifest.permission.RECORD_AUDIO,
+          Manifest.permission.POST_NOTIFICATIONS.takeIf { Build.VERSION.SDK_INT >= 33 }
+        ).filter { !granted(it) }
+        if (requested.isEmpty()) promise.resolve(capabilities())
+        else permissions.askForPermissions({ promise.resolve(capabilities()) }, *requested.toTypedArray())
       } else {
         val intent = when (kind) {
-          "notification" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
-          "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS.takeIf { BuildConfig.SIDELOAD }
+          "notification" -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+          "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).takeIf { BuildConfig.SIDELOAD }
+          "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+          "ime" -> Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
           else -> null
         }
         if (intent != null) {
@@ -43,7 +61,7 @@ class HelmAndroidControlModule : Module() {
             promise.reject("ERR_ACTIVITY_UNAVAILABLE", "Open Helm before changing Android permissions", null)
             return@AsyncFunction
           }
-          activity.startActivity(Intent(intent))
+          activity.startActivity(intent)
         }
         promise.resolve(capabilities())
       }
@@ -81,7 +99,87 @@ class HelmAndroidControlModule : Module() {
     AsyncFunction("configureEventForwarding") { settings: Map<String, Any>? ->
       EventOutbox.configure(context.applicationContext, settings)
     }
+
+    // ---- Helm Voice (system-wide dictation / Talk to Agent) ----
+
+    AsyncFunction("openImePicker") {
+      context.getSystemService(InputMethodManager::class.java).showInputMethodPicker()
+      DeviceEvents.ok()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("configureVoice") { settings: Map<String, Any?>? ->
+      HelmVoiceConfig.configure(context.applicationContext, settings)
+      if (settings == null && HelmVoiceOverlayService.isRunning) HelmVoiceOverlayService.stop(context.applicationContext)
+    }
+
+    AsyncFunction("startVoiceOverlay") { autoRecord: Boolean ->
+      if (appContext.currentActivity == null) DeviceEvents.failed("Open Helm before starting the voice bubble")
+      else HelmVoiceOverlayService.start(context.applicationContext, autoRecord)?.let(DeviceEvents::failed) ?: DeviceEvents.ok()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("stopVoiceOverlay") {
+      HelmVoiceOverlayService.stop(context.applicationContext)
+      DeviceEvents.ok()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("startNativeRecording") { startNativeRecording() }
+
+    AsyncFunction("stopNativeRecording") { stopNativeRecording() }
+
+    AsyncFunction("cancelNativeRecording") {
+      nativeCapture.cancel()
+      DeviceEvents.ok()
+    }
+
+    AsyncFunction("consumeOpenReason") {
+      val intent = appContext.currentActivity?.intent
+      val reason = intent?.getStringExtra(HelmVoiceOverlayService.EXTRA_OPEN_REASON)
+      if (reason != null) intent.removeExtra(HelmVoiceOverlayService.EXTRA_OPEN_REASON)
+      reason
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("copyToClipboard") { text: String ->
+      val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+      cm.setPrimaryClip(android.content.ClipData.newPlainText("Helm", text))
+      DeviceEvents.ok()
+    }.runOnQueue(Queues.MAIN)
+
+    OnNewIntent { intent ->
+      val reason = intent.getStringExtra(HelmVoiceOverlayService.EXTRA_OPEN_REASON)
+      if (reason != null) {
+        appContext.currentActivity?.intent?.putExtra(HelmVoiceOverlayService.EXTRA_OPEN_REASON, reason)
+      }
+    }
   }
+
+  private fun granted(permission: String) =
+    context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+  private fun startNativeRecording(): Map<String, Any> {
+    if (!granted(Manifest.permission.RECORD_AUDIO)) return DeviceEvents.failed("Allow microphone access for Helm")
+    if (nativeCapture.isRecording) return DeviceEvents.failed("Helm is already recording")
+    val started = nativeCapture.start(
+      onLevel = { level, durationMs ->
+        DeviceEvents.emitLocal("onVoiceLevel", mapOf("level" to level.toDouble(), "durationMs" to durationMs.toDouble()))
+      },
+      onLimit = {
+        HelmPodVoiceClient.emitVoiceEvent("recording_limit", mapOf("source" to "app", "durationMs" to HelmAudioCapture.MAX_DURATION_MS))
+      }
+    )
+    return if (started) DeviceEvents.ok() else DeviceEvents.failed("The microphone is unavailable")
+  }
+
+  private fun stopNativeRecording(): Map<String, Any> {
+    val audio = nativeCapture.stop() ?: return DeviceEvents.failed("Helm is not recording")
+    return mapOf(
+      "ok" to true,
+      "audioBase64" to Base64.encodeToString(audio.wavBytes, Base64.NO_WRAP),
+      "durationMs" to audio.durationMs.toDouble(),
+      "mimeType" to "audio/wav"
+    )
+  }
+
+  private fun voiceImeComponent() = ComponentName(context, HelmVoiceImeService::class.java)
 
   private fun capabilities(): Map<String, Any> {
     val notificationManager = context.getSystemService(NotificationManager::class.java)
@@ -101,7 +199,16 @@ class HelmAndroidControlModule : Module() {
       "smsRead" to HelmSmsManager.allowed(context, Manifest.permission.READ_SMS),
       "smsSend" to HelmSmsManager.allowed(context, Manifest.permission.SEND_SMS),
       "accessibilityAvailable" to BuildConfig.SIDELOAD,
-      "accessibilityService" to (BuildConfig.SIDELOAD && HelmAccessibilityService.instance != null)
+      "accessibilityService" to (BuildConfig.SIDELOAD && HelmAccessibilityService.instance != null),
+      "microphone" to granted(Manifest.permission.RECORD_AUDIO),
+      "overlayPermission" to Settings.canDrawOverlays(context),
+      "voiceImeEnabled" to runCatching {
+        context.getSystemService(InputMethodManager::class.java).enabledInputMethodList.any { it.component == voiceImeComponent() }
+      }.getOrDefault(false),
+      "voiceImeSelected" to (Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        ?.let(ComponentName::unflattenFromString) == voiceImeComponent()),
+      "voiceOverlayRunning" to HelmVoiceOverlayService.isRunning,
+      "voiceConfigured" to HelmVoiceConfig.isConfigured(context)
     )
   }
 

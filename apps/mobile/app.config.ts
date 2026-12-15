@@ -27,7 +27,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     slug: "helm-mobile",
     version,
     scheme: "helm",
-    userInterfaceStyle: "dark",
+    userInterfaceStyle: "automatic",
     orientation: "portrait",
     icon: "./assets/icon.png",
     splash: {
