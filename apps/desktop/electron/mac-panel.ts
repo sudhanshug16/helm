@@ -87,21 +87,25 @@ export interface PreventPanelActivationOptions {
   loadAddon?: (appRoot?: string) => MacPanelAddon | undefined;
 }
 
-/** Loaded once per process: `undefined` = not tried yet, `null` = missing or failed (never retried). */
+/** Loaded once per process: `undefined` = not tried yet, `null` = missing or failed (retried only if `appRoot` wasn't known on the failed try). */
 let cachedAddon: MacPanelAddon | null | undefined;
+let cachedWithoutAppRoot = false;
 
 function addon(opts: PreventPanelActivationOptions): MacPanelAddon | null {
-  if (cachedAddon !== undefined) return cachedAddon;
+  if (cachedAddon !== undefined && !(cachedAddon === null && cachedWithoutAppRoot && opts.appRoot)) return cachedAddon;
   try {
     const loaded = (opts.loadAddon ?? defaultLoadAddon)(opts.appRoot);
     if (loaded && typeof loaded.setPreventsActivation === "function") {
       cachedAddon = loaded;
+      cachedWithoutAppRoot = false;
     } else {
       cachedAddon = null;
+      cachedWithoutAppRoot = !opts.appRoot;
       diag.warn("app", "mac panel addon missing: floating panels may activate Helm when clicked", { found: Boolean(loaded) });
     }
   } catch (error) {
     cachedAddon = null;
+    cachedWithoutAppRoot = !opts.appRoot;
     diag.warn("app", "mac panel addon failed to load", { error: error instanceof Error ? error.message : String(error) });
   }
   return cachedAddon;
@@ -131,4 +135,5 @@ export function preventPanelActivation(win: PanelWindowLike | undefined, opts: P
 /** Tests only: forget the cached addon (or its failure). */
 export function resetMacPanelAddonForTests(): void {
   cachedAddon = undefined;
+  cachedWithoutAppRoot = false;
 }

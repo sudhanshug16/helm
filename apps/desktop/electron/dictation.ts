@@ -134,6 +134,8 @@ export interface DictationManagerOptions {
   spoolDir?: string;
   /** Returns the currently visible native browser tab webContents (if any), for direct paste inside Web Apps. */
   activeBrowserContents?: () => WebContents | undefined;
+  /** Bring the window hosting Chat (`section:agents` pop-out or main) to the front for Talk to Agent. */
+  focusAgentsWindow?: () => BrowserWindow | undefined;
   /** `app.getAppPath()`, used to find a dev-built `resources/bin/helm-modifier-key`. */
   appRoot?: string;
   /** Override for tests. */
@@ -377,9 +379,17 @@ export class DictationManager {
   /** Toggle IPC sends, in hotkey order (an agent start's OS capture must never land after its stop). */
   private toggleQueue: Promise<unknown> = Promise.resolve();
 
+  /** Focused Helm window (main or a pop-out shell), excluding the floating dictation pill itself. */
+  private focusedHelmWindow(): BrowserWindow | undefined {
+    const focused = typeof BrowserWindow.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() : null;
+    if (focused && !focused.isDestroyed() && focused !== this.hud) return focused;
+    if (!this.win.isDestroyed() && this.win.isFocused()) return this.win;
+    return undefined;
+  }
+
   private triggerToggle(action: ModifierHotkeyAction = "toggle", mode: DictationHotkeyMode = "dictate"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return Promise.resolve();
-    const helmFocused = this.win.isFocused();
+    const helmFocused = Boolean(this.focusedHelmWindow());
     // Captured now (in parallel), delivered in order.
     const payload = (async () => {
       if (mode === "agent" && action !== "stop") {
@@ -400,8 +410,7 @@ export class DictationManager {
 
   /** Helm focus (main or popped-out window) and, when another app is in front, its name + window title. */
   async captureViewInfo(): Promise<DictationViewInfo> {
-    const focused = typeof BrowserWindow.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() : null;
-    const helmFocused = this.win.isFocused() || Boolean(focused && !focused.isDestroyed() && focused !== this.hud);
+    const helmFocused = Boolean(this.focusedHelmWindow());
     if (helmFocused) return { helmFocused };
     const front = await detectFrontmostWindow(this.platform);
     return {
@@ -868,13 +877,14 @@ export class DictationManager {
 
     if (!input.autoPaste) return { mode: "copied" };
 
-    // Inside Helm (main shell input OR embedded Web App / Browser tab): paste directly without needing OS Accessibility!
-    if (!this.win.isDestroyed() && this.win.isFocused()) {
+    // Inside Helm (main shell, popped-out shell, OR embedded Web App / Browser tab): paste directly without needing OS Accessibility!
+    const focusedHelm = this.focusedHelmWindow();
+    if (focusedHelm) {
       const browserWc = this.opts.activeBrowserContents?.();
-      const targetWc = browserWc && !browserWc.isDestroyed() && browserWc.isFocused() ? browserWc : this.win.webContents;
+      const targetWc = browserWc && !browserWc.isDestroyed() && browserWc.isFocused() ? browserWc : focusedHelm.webContents;
       try {
         targetWc.paste();
-        diag.info("dictation", "insert text", { mode: "pasted", target: targetWc === this.win.webContents ? "shell" : "browser-tab", chars: text.length });
+        diag.info("dictation", "insert text", { mode: "pasted", target: targetWc === focusedHelm.webContents ? "shell" : "browser-tab", chars: text.length });
         if (input.restoreClipboard && previous !== undefined) {
           setTimeout(() => {
             void Promise.resolve(clipboard.readText()).then((cur) => { if (cur === text) clipboard.writeText(previous); }, () => {});
@@ -919,9 +929,11 @@ export class DictationManager {
     return pasted ? { mode: "pasted" } : { mode: "copied", ...(needsAccessibility && { needsAccessibility: true }) };
   }
 
-  /** Bring Helm's main window to the front (Talk to Agent with "Open Helm & show thread after sending"). */
+  /** Bring Helm's Chat window (popped-out Chat or main) to the front (Talk to Agent "Open Helm & show thread"). */
   focusMainWindow(): void {
-    if (this.disposed || this.win.isDestroyed()) return;
+    if (this.disposed) return;
+    if (this.opts.focusAgentsWindow?.()) return;
+    if (this.win.isDestroyed()) return;
     if (this.win.isMinimized()) this.win.restore();
     this.win.show();
     this.win.focus();

@@ -84,6 +84,8 @@ export interface PermissionsManagerHooks {
   onChanged?: (snapshot: PermissionsSnapshot) => void;
   onOsBlocked?: (entry: PermissionActivityEntry) => void;
   onSendTestNotification?: () => void;
+  /** Resolve the window hosting a tab's `WebContentsView` (pop-out or main) so permission sheets attach there. */
+  resolveWindowForContents?: (contents: WebContents) => BrowserWindow | undefined;
 }
 
 const HELM_MAC_BUNDLE_ID = "dev.helm.desktop";
@@ -476,9 +478,9 @@ export class PermissionsManager {
   ): Promise<boolean> {
     let owner: BrowserWindow | null | undefined;
     try {
-      // `WebContentsView` contents (Web App tabs) may not resolve to a window — fall back to Helm's main window.
+      // `WebContentsView` contents (Web App tabs) may not resolve via `fromWebContents` — ask the browser manager first.
       owner = contents && typeof contents.isDestroyed === "function" && !contents.isDestroyed()
-        ? BrowserWindow.fromWebContents(contents)
+        ? (this.hooks.resolveWindowForContents?.(contents) ?? BrowserWindow.fromWebContents(contents))
         : null;
     } catch {
       owner = null;

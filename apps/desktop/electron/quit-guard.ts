@@ -453,7 +453,7 @@ export class QuitGuardHud<W = unknown> {
 }
 
 /** A frameless, transparent, non-activating, click-through panel above every window (and fullscreen Spaces). */
-export function createQuitHudWindow(bounds: Rect): QuitHudWindowHandle {
+export function createQuitHudWindow(bounds: Rect, appRoot?: string): QuitHudWindowHandle {
   const mac = process.platform === "darwin";
   const win = new BrowserWindow({
     ...bounds,
@@ -481,7 +481,7 @@ export function createQuitHudWindow(bounds: Rect): QuitHudWindowHandle {
     },
   });
   // Before the first `showInactive()`: Electron 45 panels otherwise activate Helm on macOS 26+ (`mac-panel.ts`).
-  preventPanelActivation(win);
+  preventPanelActivation(win, { appRoot });
   try { win.setIgnoreMouseEvents(true); } catch { /* ignore */ }
   try { win.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
   if (mac) {
@@ -498,6 +498,7 @@ export function createQuitHudWindow(bounds: Rect): QuitHudWindowHandle {
 
 export interface CreateQuitGuardOptions<W extends HudAnchorWindow> {
   userDataDir: string;
+  appRoot?: string;
   onQuit(): void;
   /** Fallback anchors after the menu's target window, most preferred first (focused window, main window). */
   fallbackWindows(): ReadonlyArray<W | null | undefined>;
@@ -507,6 +508,7 @@ export interface CreateQuitGuardOptions<W extends HudAnchorWindow> {
 export function createQuitGuard<W extends HudAnchorWindow>(opts: CreateQuitGuardOptions<W>): QuitGuardController<W> {
   const hud = new QuitGuardHud<W>({
     anchor: (target) => hudAnchorRect([target, ...opts.fallbackWindows()], () => screen.getPrimaryDisplay().workArea),
+    createWindow: (bounds) => createQuitHudWindow(bounds, opts.appRoot),
   });
   return new QuitGuardController<W>({
     store: fileQuitGuardStore(opts.userDataDir),

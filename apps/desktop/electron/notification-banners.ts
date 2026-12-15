@@ -44,6 +44,8 @@ export class NotificationBannerManager {
   private seq = 0;
   private disposed = false;
 
+  constructor(private readonly appRoot?: string) {}
+
   show(opts: BannerNotificationOptions): void {
     if (this.disposed) return;
 
@@ -84,7 +86,7 @@ export class NotificationBannerManager {
     });
 
     // Before `showInactive()`: clicking an Electron 45 panel activates Helm on macOS 26+ otherwise (`mac-panel.ts`).
-    preventPanelActivation(win);
+    preventPanelActivation(win, { appRoot: this.appRoot });
     try { win.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
     if (process.platform === "darwin") {
       // CRITICAL: `skipTransformProcessType: true` prevents Electron from hiding Helm from Dock / Cmd+Tab.

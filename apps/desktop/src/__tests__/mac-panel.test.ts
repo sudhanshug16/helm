@@ -267,8 +267,8 @@ describe("floating panels prevent activation before showing", () => {
 
   test("notification banners", () => {
     const src = read("electron/notification-banners.ts");
-    expect(src.indexOf("new BrowserWindow(")).toBeLessThan(src.indexOf("preventPanelActivation(win)"));
-    before(src, "preventPanelActivation(win)", "win.showInactive();", "void win.loadURL(");
+    expect(src.indexOf("new BrowserWindow(")).toBeLessThan(src.indexOf("preventPanelActivation(win"));
+    before(src, "preventPanelActivation(win", "win.showInactive();", "void win.loadURL(");
   });
 
   test("Clips camera bubble", () => {

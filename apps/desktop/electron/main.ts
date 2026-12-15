@@ -9,7 +9,7 @@ import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, type IpcMain
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
-import { normalizePopoutKey, POPOUT_QUERY_PARAM } from "../src/lib/popout";
+import { normalizePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src/lib/popout";
 import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
@@ -70,10 +70,36 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
+/** Send an app-wide status event to the main shell and every live pop-out shell (e.g. popped-out Settings). */
+function broadcastToShells(channel: string, payload: unknown): void {
+  const targets = [mainWindow, ...shellWindows];
+  for (const win of targets) {
+    if (!win || win.isDestroyed()) continue;
+    try { win.webContents.send(channel, payload); } catch { /* closing */ }
+  }
+}
+
+function deepLinkSection(normalized: string): PopoutSectionId | undefined {
+  if (/^helm:\/\/chat\/thread\//i.test(normalized)) return "agents";
+  if (/^helm:\/\/chat\/task\//i.test(normalized)) return "board";
+  if (/^helm:\/\/chat\/studio\//i.test(normalized)) return "apps";
+  return undefined;
+}
+
 function openDeepLink(raw: unknown, source: string): boolean {
-  const accepted = deepLinks.push(raw);
+  const normalized = normalizeDeepLink(raw);
+  if (!normalized) return false;
+  const section = deepLinkSection(normalized);
+  const popped = section && browserManager ? browserManager.windowForSection(section) : undefined;
+  if (popped && popped !== mainWindow && !popped.isDestroyed()) {
+    diag.info("app", "deep link received", { source, kind: normalized.split("?")[0]?.split("/").slice(0, 4).join("/"), popout: section });
+    browserManager?.focusSectionWindow(section!);
+    popped.webContents.send(EVENTS.deepLink, { url: normalized });
+    return true;
+  }
+  const accepted = deepLinks.push(normalized);
   if (accepted) {
-    diag.info("app", "deep link received", { source, kind: String(raw).split("?")[0]?.split("/").slice(0, 4).join("/") });
+    diag.info("app", "deep link received", { source, kind: normalized.split("?")[0]?.split("/").slice(0, 4).join("/") });
     showMainWindow();
   }
   return accepted;
@@ -468,7 +494,7 @@ function registerIpc(): void {
 
   const updaterHost = () => ({
     version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,
-    emit: (progress: unknown) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(EVENTS.updateProgress, progress); },
+    emit: (progress: unknown) => broadcastToShells(EVENTS.updateProgress, progress),
     exit: () => { quitting = true; void shutdown().finally(() => app.exit(0)); },
   });
   handle(IPC.clientInfo, () => getClientInfo(updaterHost()));
@@ -691,16 +717,15 @@ if (!app.requestSingleInstanceLock()) {
     }
     if (!/^slack:\/\//i.test(url)) return;
     event.preventDefault();
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+    if (!browserManager?.routeUrl(url, { background: false })) {
+      showMainWindow();
     }
-    browserManager?.routeUrl(url, { background: false });
   });
 
   // macOS: clicking Helm's Dock icon brings the hidden window back with its tabs and helmd intact.
+  // Never steal focus back to `mainWindow` while a pop-out focus (e.g. clicking a Slack notification) is in flight.
   app.on("activate", () => {
+    if (browserManager?.reassertPendingPopoutFocus()) return;
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -740,6 +765,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     quitGuard = createQuitGuard<Electron.BaseWindow>({
       userDataDir: app.getPath("userData"),
+      appRoot: appRoot(),
       onQuit: () => app.quit(),
       fallbackWindows: () => [BrowserWindow.getFocusedWindow(), mainWindow],
     });
@@ -753,19 +779,12 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow = createWindow();
     rewriteShellOrigin();
     permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {
-      onChanged: (snapshot) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send(EVENTS.permissionsChanged, snapshot);
-        }
-      },
-      onOsBlocked: (entry) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send(EVENTS.permissionsOsBlocked, entry);
-        }
-      },
+      onChanged: (snapshot) => broadcastToShells(EVENTS.permissionsChanged, snapshot),
+      onOsBlocked: (entry) => broadcastToShells(EVENTS.permissionsOsBlocked, entry),
       onSendTestNotification: () => {
         browserManager?.sendTestNotification();
       },
+      resolveWindowForContents: (contents) => browserManager?.hostWindowForWebContents(contents),
     });
     // Allow Helm's own shell frames (main and pop-outs) mic/camera/screen for Dictation & Clips (subject to OS permissions).
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
@@ -789,12 +808,18 @@ if (!app.requestSingleInstanceLock()) {
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),
+      focusAgentsWindow: () => browserManager?.focusSectionWindow("agents"),
       appRoot: appRoot(),
       hudPreloadPath: join(appRoot(), "dist-electron/dictation-hud-preload.cjs"),
     });
-    clipsManager = new ClipsManager(app.getPath("userData"), () => mainWindow);
+    clipsManager = new ClipsManager(app.getPath("userData"), () => mainWindow, {
+      appRoot: appRoot(),
+      getClipsWindow: () => browserManager?.windowForSection("clips") ?? mainWindow,
+      focusClipsWindow: () => browserManager?.focusSectionWindow("clips") ?? mainWindow,
+    });
     screenPointManager = new ScreenPointManager({
       mainWindow: () => mainWindow,
+      focusAgentsWindow: () => browserManager?.focusSectionWindow("agents"),
       surfaces: () => browserManager?.pointSurfaces() ?? [],
       preloadPath: join(appRoot(), "dist-electron/screen-point-preload.cjs"),
       appRoot: appRoot(),

@@ -2,7 +2,9 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { PanelLeftClose } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import type { ThreadId } from "@helm/protocol";
 import { currentTab, isCopyUrlShortcut } from "../lib/browser";
+import { routeDeepLink } from "../lib/deep-links";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { navHistoryKey, navMouseButton } from "../lib/nav-history";
@@ -196,6 +198,25 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
       window.dispatchEvent(new KeyboardEvent(kind === "keyup" ? "keyup" : "keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
   }, []);
+  useEffect(() => {
+    // Popped-out Chat / Board / Apps windows follow targeted deep links and Point & Ask "Open in Helm" routes.
+    if (target.kind !== "section") return;
+    const bridge = getDesktopBridge();
+    const offs: Array<() => void> = [];
+    if (target.section === "agents" && bridge?.pointAsk?.onOpenThread) {
+      offs.push(bridge.pointAsk.onOpenThread(({ threadId }) => {
+        if (typeof threadId === "string" && threadId) useHelmStore.getState().openThread(threadId as ThreadId);
+      }));
+    }
+    if ((target.section === "agents" || target.section === "board" || target.section === "apps") && bridge?.deepLinks?.onLink) {
+      const pending = new Set<() => void>();
+      offs.push(bridge.deepLinks.onLink(({ url }) => {
+        if (typeof url === "string") pending.add(routeDeepLink(url));
+      }));
+      offs.push(() => { for (const cancel of pending) cancel(); pending.clear(); });
+    }
+    return () => { for (const off of offs) off(); };
+  }, [target]);
   useEffect(() => {
     // Mouse thumb buttons step the page on screen (a pop-out has no app stack); main drops the `app-command` twin.
     if (!browserish) return;

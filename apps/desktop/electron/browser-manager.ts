@@ -33,7 +33,7 @@ import {
 import { planNotificationIcon } from "../src/lib/notification-icons";
 import {
   isBrowserPopoutTarget, parsePopoutKey, popoutKeyForApp, popoutKeyForSection, popoutLabel, poppedOutAppIds as appIdsOfKeys,
-  type PopoutKey, type PopoutTarget,
+  type PopoutKey, type PopoutSectionId, type PopoutTarget,
 } from "../src/lib/popout";
 import { copyableTabUrl, isCopyUrlShortcut } from "../src/lib/browser";
 import {
@@ -208,6 +208,13 @@ const WINDOW_SHOWN_EVENTS = ["minimize", "restore", "hide", "show"] as const;
  * (FocusController's restore and settle passes), and macOS may not report that move with a tab `focus` event.
  */
 const TAB_FOCUS_SETTLE_MS = [60, 300] as const;
+/**
+ * Window after `showHostWindow(popout)` during which macOS app activation (e.g. clicking a native
+ * notification) may asynchronously focus Helm's main window; without user input on main, focus is
+ * handed straight back to the target pop-out window.
+ */
+const PENDING_POPOUT_FOCUS_MS = 400;
+const PENDING_POPOUT_FOCUS_SETTLE_MS = [50, 180] as const;
 /** A tab page's "unfocused" push waits this long so Chromium's blur/refocus on reload never reaches the page. */
 const TAB_UNFOCUS_COALESCE_MS = 50;
 
@@ -281,7 +288,9 @@ export class BrowserManager {
   private readonly storage: BrowserStorage;
   private readonly extensions: ExtensionManager;
   private readonly tray: TrayManager;
-  private readonly banners = new NotificationBannerManager();
+  private readonly banners: NotificationBannerManager;
+  /** Target pop-out window being brought to the front (guards against macOS activation raising main instead). */
+  private pendingPopoutFocus?: { host: PopoutHost; until: number; timers: Set<ReturnType<typeof setTimeout>> };
   /** Shared Web App icon cache: OS tray icons + notification icons for every Web App (tray-enabled or not). */
   private readonly icons: AppIconCache;
   readonly bridge: PodBridge;
@@ -293,6 +302,7 @@ export class BrowserManager {
     if (!this.disposed && !this.win.isDestroyed()) this.win.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup"));
   };
   private readonly onWinFocus = () => {
+    if (this.reassertPendingPopoutFocus()) return;
     this.focus.windowFocused();
     this.syncTabFocusAfterActivation();
   };
@@ -304,9 +314,13 @@ export class BrowserManager {
   };
   /** Pointer input on the shell (`input-event` carries no key, so keys come from `onShellKey`). */
   private readonly onShellInput = (_event: Electron.Event, input: Electron.InputEvent) => {
+    if (input.type === "mouseDown" || input.type === "pointerDown" || input.type === "touchStart" || input.type === "contextMenu") {
+      this.clearPendingPopoutFocus();
+    }
     this.focus.shellInput({ type: input.type });
   };
   private readonly onShellKey = (_event: Electron.Event, input: Electron.Input) => {
+    if (input.type === "rawKeyDown" || input.type === "keyDown") this.clearPendingPopoutFocus();
     this.focus.shellInput({ type: input.type, key: input.key });
   };
   /** The shell reloaded (dev reload / crash recovery): drop overlays it can no longer drive. */
@@ -380,14 +394,91 @@ export class BrowserManager {
     }
   }
 
-  /** Bring a host's window to the front. */
+  private clearPendingPopoutFocus(): void {
+    const pending = this.pendingPopoutFocus;
+    if (!pending) return;
+    this.pendingPopoutFocus = undefined;
+    for (const timer of pending.timers) clearTimeout(timer);
+    pending.timers.clear();
+  }
+
+  /** Re-promote a pop-out window if macOS app activation raised Helm's main window instead. */
+  reassertPendingPopoutFocus(): boolean {
+    const pending = this.pendingPopoutFocus;
+    if (!pending) return false;
+    if (this.disposed || Date.now() > pending.until || pending.host.window.isDestroyed()) {
+      this.clearPendingPopoutFocus();
+      return false;
+    }
+    const win = pending.host.window;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    if (typeof win.moveTop === "function") win.moveTop();
+    win.focus();
+    if (pending.host.focus.tabOwnsFocus) pending.host.focus.focusTab();
+    return true;
+  }
+
+  private armPendingPopoutFocus(host: PopoutHost): void {
+    this.clearPendingPopoutFocus();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const pending = { host, until: Date.now() + PENDING_POPOUT_FOCUS_MS, timers };
+    this.pendingPopoutFocus = pending;
+    for (const ms of PENDING_POPOUT_FOCUS_SETTLE_MS) {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (this.disposed || this.pendingPopoutFocus !== pending) return;
+        if (host.window.isDestroyed() || Date.now() > pending.until) {
+          this.clearPendingPopoutFocus();
+          return;
+        }
+        if (!host.window.isFocused()) {
+          if (host.window.isMinimized()) host.window.restore();
+          host.window.show();
+          if (typeof host.window.moveTop === "function") host.window.moveTop();
+          host.window.focus();
+          if (host.focus.tabOwnsFocus) host.focus.focusTab();
+        }
+      }, ms);
+      timers.add(timer);
+    }
+  }
+
+  /** Bring a host's window to the front (ordering it above other Helm windows before app activation). */
   private showHostWindow(host: WindowHost): void {
     const win = host.window;
     if (this.disposed || win.isDestroyed()) return;
-    electronApp.focus({ steal: true });
+    this.clearPendingPopoutFocus();
     if (win.isMinimized()) win.restore();
     win.show();
+    if (typeof win.moveTop === "function") win.moveTop();
+    electronApp.focus({ steal: true });
     win.focus();
+    if (typeof win.moveTop === "function") win.moveTop();
+    if (isPopoutHost(host)) this.armPendingPopoutFocus(host);
+  }
+
+  /** The shell window currently hosting `section` (its pop-out window if popped out, else the main window). */
+  windowForSection(section: PopoutSectionId): BrowserWindow | undefined {
+    const host = this.popouts.get(popoutKeyForSection(section)) ?? this.mainHost;
+    return !host.window.isDestroyed() ? host.window : undefined;
+  }
+
+  /** Bring the window hosting `section` (pop-out or main) to the front and return it. */
+  focusSectionWindow(section: PopoutSectionId): BrowserWindow | undefined {
+    if (this.disposed) return undefined;
+    const host = this.popouts.get(popoutKeyForSection(section)) ?? this.mainHost;
+    if (host.window.isDestroyed()) return undefined;
+    this.showHostWindow(host);
+    return host.window;
+  }
+
+  /** Window hosting the given tab `WebContents` (pop-out or main), for permission sheets and OS dialogs. */
+  hostWindowForWebContents(contents: WebContents): BrowserWindow | undefined {
+    const tab = [...this.tabs.values()].find((item) => item.view.webContents === contents);
+    if (!tab) return undefined;
+    const win = this.hostForTab(tab).window;
+    return !win.isDestroyed() ? win : undefined;
   }
 
   /** Hand keyboard focus to a host's shell on purpose (palette / drawer / address bar / find / settings). */
@@ -417,6 +508,7 @@ export class BrowserManager {
       },
     });
     this.overlays = this.createOverlays(() => this.mainHost);
+    this.banners = new NotificationBannerManager(opts.appRoot);
     // Suggestions must appear while typing with no load delay: load the Omnibox overlay (detached) up front.
     // Find / status load on first use (each overlay view costs a renderer process).
     this.overlays.prewarm(["omnibox"]);
@@ -578,12 +670,7 @@ export class BrowserManager {
     }
     // Claim before activating so the window's `focus` restores into the app, not the shell.
     this.focus.claimForTab();
-    if (!this.win.isDestroyed()) {
-      electronApp.focus({ steal: true });
-      if (this.win.isMinimized()) this.win.restore();
-      this.win.show();
-      this.win.focus();
-    }
+    this.showHostWindow(this.mainHost);
     const existing = [...this.tabs.values()].find((tab) => tab.info.appId === appId);
     const tabId = existing ? existing.info.tabId : this.openTab({ appId, activate: true }).tab.tabId;
     this.activate(tabId);
@@ -711,6 +798,11 @@ export class BrowserManager {
     const onFocus = () => {
       focus.windowFocused();
       this.syncTabFocusAfterActivation();
+      // Focusing a popped-out Web App clears any fallback unread badge Helm bumped while it was unfocused.
+      if (target.kind === "app" && !this.apiBadgeApps.has(target.appId)) {
+        const cur = this.appBadges.get(target.appId);
+        if (cur && (cur.count > 0 || cur.hasDot)) this.updateAppBadge(target.appId, { count: 0, hasDot: false });
+      }
     };
     const onBlur = () => {
       focus.windowBlurred();
@@ -786,6 +878,7 @@ export class BrowserManager {
    */
   private releasePopout(host: PopoutHost): void {
     if (this.popouts.get(host.key) !== host) return;
+    if (this.pendingPopoutFocus?.host === host) this.clearPendingPopoutFocus();
     this.popouts.delete(host.key);
     const tabs = this.tabsForTarget(host.target);
     const dock = !this.disposed && !this.win.isDestroyed();
@@ -1155,6 +1248,7 @@ export class BrowserManager {
       activate: true,
     });
     if (last.appId) this.emitAppRoute(last.appId, opened.tab.tabId, true);
+    else this.revealBrowserTab(opened.tab.tabId);
     return opened;
   }
 
@@ -1646,6 +1740,7 @@ export class BrowserManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearPendingPopoutFocus();
     clearTimeout(this.emitTimer);
     clearTimeout(this.metaTimer);
     clearTimeout(this.sessionTimer);
@@ -1871,7 +1966,9 @@ export class BrowserManager {
     const target = this.tabs.get(tabId);
     if (!target) return;
     if (!target.info.active) {
-      for (const tab of this.tabs.values()) tab.info.active = tab.info.tabId === tabId;
+      for (const tab of this.tabs.values()) {
+        if (tab.info.appId === target.info.appId) tab.info.active = tab.info.tabId === tabId;
+      }
       this.changed();
     }
     if (!target.view.webContents.isDestroyed()) {
@@ -2276,12 +2373,7 @@ export class BrowserManager {
       subtitle: "Test alert",
       body: "Alerts from Slack, Gmail, and Helm agents will appear here. Click to focus Helm.",
       onClick: () => {
-        if (!this.win.isDestroyed()) {
-          electronApp.focus({ steal: true });
-          if (this.win.isMinimized()) this.win.restore();
-          this.win.show();
-          this.win.focus();
-        }
+        this.showHostWindow(this.mainHost);
       },
     });
   }
@@ -2327,11 +2419,24 @@ export class BrowserManager {
       ...(icon && { icon: icon.image, iconDataUrl: icon.dataUrl }),
       ...(iconPlan.emoji && { iconEmoji: iconPlan.emoji }),
       onClick: () => {
-        // The window hosting the tab now (it may have been popped out or docked since).
-        this.showHostWindow(this.tabs.has(tab.info.tabId) ? this.hostForTab(tab) : this.mainHost);
         if (this.tabs.has(tab.info.tabId)) {
+          // The window hosting the tab now (it may have been popped out or docked since).
+          const host = this.hostForTab(tab);
+          host.focus.claimForTab();
+          this.showHostWindow(host);
           this.activate(tab.info.tabId);
-          if (tab.info.appId) this.emitAppRoute(tab.info.appId, tab.info.tabId);
+          if (tab.info.appId) {
+            this.emitAppRoute(tab.info.appId, tab.info.tabId);
+            if (!this.apiBadgeApps.has(tab.info.appId)) {
+              const cur = this.appBadges.get(tab.info.appId);
+              if (cur && (cur.count > 0 || cur.hasDot)) this.updateAppBadge(tab.info.appId, { count: 0, hasDot: false });
+            }
+          } else if (!host.window.isDestroyed()) {
+            this.linkTabFocus = tab.info.url && tab.info.url !== "about:blank" ? { tabId: tab.info.tabId, until: Date.now() + LINK_TAB_FOCUS_MS } : undefined;
+            this.broadcast(EVENTS.tabsChanged, this.list());
+            host.window.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId: tab.info.tabId });
+          }
+          if (host.visibleId === tab.info.tabId) host.focus.focusTab();
           if (!sender.isDestroyed()) sender.send(EVENTS.tabNotificationClick, parsed.id);
           if (parsed.deepLink && tab.info.url !== parsed.deepLink) {
             // Give the page's own SPA onclick handler a brief beat before falling back to deep-link navigation.
@@ -2342,8 +2447,10 @@ export class BrowserManager {
               }
             }, 350);
           }
-        } else if (parsed.deepLink) {
-          this.routeUrl(parsed.deepLink, { background: false });
+        } else if (parsed.deepLink && this.routeUrl(parsed.deepLink, { background: false })) {
+          // `routeUrl` already focused and revealed the matching host window (pop-out or main).
+        } else {
+          this.showHostWindow(this.hostForGroup(tab.info.appId));
         }
       },
     });

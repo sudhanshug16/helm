@@ -216,6 +216,8 @@ interface WindowEntry { loaded: boolean; state?: unknown }
 
 export interface ScreenPointManagerOptions {
   mainWindow: () => BrowserWindow | undefined;
+  /** Focus and return the popped-out Chat (`section:agents`) window when popped out. */
+  focusAgentsWindow?: () => BrowserWindow | undefined;
   /** Visible Helm tab views (`BrowserManager.pointSurfaces`). */
   surfaces?: () => Array<{
     window: BrowserWindow; contents: WebContents; viewBounds: PointRect;
@@ -860,7 +862,14 @@ export class ScreenPointManager {
 
   private openThread(session: PointSession): { ok: boolean } {
     const main = this.opts.mainWindow();
-    if (!session.threadId || !main || main.isDestroyed()) return { ok: false };
+    if (!session.threadId) return { ok: false };
+    const poppedAgents = this.opts.focusAgentsWindow?.();
+    if (poppedAgents && poppedAgents !== main && !poppedAgents.isDestroyed()) {
+      poppedAgents.webContents.send(EVENTS.pointAskOpenThread, { threadId: session.threadId });
+      this.closeSession("opened");
+      return { ok: true };
+    }
+    if (!main || main.isDestroyed()) return { ok: false };
     main.webContents.send(EVENTS.pointAskOpenThread, { threadId: session.threadId });
     if (main.isMinimized()) main.restore();
     main.show();

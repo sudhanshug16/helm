@@ -1006,7 +1006,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           }
         });
         const unsubNotif = api.onNotification?.((notification) => set((state) => {
-          const viewingApp = state.section === "app" && state.activeAppId === notification.appId;
+          const viewingApp = (state.section === "app" && state.activeAppId === notification.appId)
+            || (!!notification.appId && state.poppedOutApps.includes(notification.appId));
           const appUnread = notification.appId && !viewingApp
             ? { ...state.appUnread, [notification.appId]: (state.appUnread[notification.appId] ?? 0) + 1 }
             : state.appUnread;
@@ -1015,16 +1016,43 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             appUnread,
           };
         }));
-        const unsubBadge = api.onAppBadge?.((badge) => set((state) => ({
-          appBadges: { ...state.appBadges, [badge.appId]: { count: badge.count, hasDot: badge.hasDot } },
-        })));
+        const unsubBadge = api.onAppBadge?.((badge) => set((state) => {
+          const clearUnread = badge.count === 0 && !badge.hasDot && state.appUnread[badge.appId];
+          let appUnread = state.appUnread;
+          if (clearUnread) {
+            appUnread = { ...state.appUnread };
+            delete appUnread[badge.appId];
+          }
+          return {
+            appBadges: { ...state.appBadges, [badge.appId]: { count: badge.count, hasDot: badge.hasDot } },
+            ...(clearUnread ? { appUnread } : {}),
+          };
+        }));
+        const clearPoppedUnread = (unread: Record<string, number>, poppedApps: readonly string[]) => {
+          let next: Record<string, number> | undefined;
+          for (const id of poppedApps) {
+            if (unread[id]) {
+              next ??= { ...unread };
+              delete next[id];
+            }
+          }
+          return next;
+        };
         // Legacy Web App list (older preloads): keep the section keys, replace the app keys.
-        const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set((state) => poppedOutState([
-          ...state.poppedOutTargets.filter((key) => parsePopoutKey(key)?.kind !== "app"),
-          ...poppedOutApps.map(popoutKeyForApp),
-        ])));
+        const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set((state) => {
+          const next = poppedOutState([
+            ...state.poppedOutTargets.filter((key) => parsePopoutKey(key)?.kind !== "app"),
+            ...poppedOutApps.map(popoutKeyForApp),
+          ]);
+          const appUnread = clearPoppedUnread(state.appUnread, next.poppedOutApps);
+          return appUnread ? { ...next, appUnread } : next;
+        }));
         const popouts = getDesktopBridge()?.popout;
-        const unsubPopouts = popouts?.onChanged((keys) => set(poppedOutState(keys)));
+        const unsubPopouts = popouts?.onChanged((keys) => set((state) => {
+          const next = poppedOutState(keys);
+          const appUnread = clearPoppedUnread(state.appUnread, next.poppedOutApps);
+          return appUnread ? { ...next, appUnread } : next;
+        }));
         const unsubUrlCopied = api.onUrlCopied?.(() => get().notify("Copied URL"));
         const unsubTrayDisabled = api.onTrayDisabled?.((appId) => {
           const app = get().webApps.find((item) => item.id === appId);
@@ -1106,7 +1134,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (!native?.reopenClosedTab) return;
       const res = await native.reopenClosedTab();
       set({ browserTabs: res.tabs });
-      if (res.tab && !res.tab.appId) get().openBrowser(res.tab.tabId);
+      const popout = get().popoutTarget;
+      const canShowBrowserHere = !popout || (popout.kind === "section" && popout.section === "browser");
+      if (res.tab && !res.tab.appId && canShowBrowserHere) get().openBrowser(res.tab.tabId);
       else if (!res.tab) get().notify("No recently closed tabs");
     },
     duplicateBrowserTab: async (tabId) => {

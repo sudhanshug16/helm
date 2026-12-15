@@ -76,7 +76,7 @@ function fakeWindow(name: string) {
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const sent: Sent[] = [];
   const children: unknown[] = [];
-  const state = { name, destroyed: false, focused: false, visible: true, minimized: false, shown: 0, focusCalls: 0, closeCalls: 0 };
+  const state = { name, destroyed: false, focused: false, visible: true, minimized: false, shown: 0, focusCalls: 0, moveTopCalls: 0, closeCalls: 0 };
   const win = {
     state, sent, children,
     contentView: {
@@ -108,6 +108,7 @@ function fakeWindow(name: string) {
     restore: () => { state.minimized = false; },
     show: () => { state.shown++; },
     focus: () => { state.focusCalls++; },
+    moveTop: () => { state.moveTopCalls++; },
     close: () => {
       state.closeCalls++;
       win.emit("close");
@@ -127,10 +128,12 @@ function fakeTab(tabId: number, appId?: string) {
   let visible = false;
   let bounds: unknown;
   const moves: string[] = [];
+  const sent: Sent[] = [];
   return {
     info: { tabId, url: `https://site${tabId}.example/`, title: "", active: false, ...(appId && { appId }) } as PodBrowserTab,
     meta: { zoomFactor: 1, audible: false, muted: false },
     moves,
+    sent,
     view: {
       setVisible: (next: boolean) => { visible = next; },
       getVisible: () => visible,
@@ -138,6 +141,7 @@ function fakeTab(tabId: number, appId?: string) {
       getBounds: () => bounds,
       webContents: {
         isDestroyed: () => false, isFocused: () => false, focus: () => {}, close: () => {},
+        send: (channel: string, payload: unknown) => sent.push({ channel, payload }),
         navigationHistory: {
           canGoBack: () => true, canGoForward: () => false, goBack: () => moves.push("back"), goForward: () => moves.push("forward"),
         },
@@ -160,9 +164,13 @@ type Manager = {
   visibleContents(): unknown;
   emitAppRoute(appId: string, tabId?: number, reveal?: boolean): void;
   revealBrowserTab(tabId: number): void;
+  handleTabNotification(sender: unknown, raw: Record<string, unknown>): void;
+  reassertPendingPopoutFocus(): boolean;
+  hostWindowForWebContents(contents: unknown): unknown;
+  focusSectionWindow(section: string): unknown;
   contextMenu(tab: unknown, params: Record<string, unknown>): void;
   visibleId?: number;
-  popouts: Map<string, { visibleId?: number; window: FakeWindow }>;
+  popouts: Map<string, { visibleId?: number; window: FakeWindow; focus: { tabOwnsFocus: boolean } }>;
 };
 
 function managerHarness(proto: object, tabs: FakeTab[]) {
@@ -400,6 +408,88 @@ describe("BrowserManager pop-out windows", () => {
     expect(mockMenuPopups[0]!.template.some((item) => item.label === "Inspect")).toBe(true);
     expect(mockMenuPopups[0]!.template.some((item) => item.type === "separator")).toBe(true);
   });
+
+  test("clicking a Slack notification while Slack is popped out focuses the Slack pop-out (not Helm) and resists macOS main activation", () => {
+    const h = managerHarness(proto, [fakeTab(1, "app_slack"), fakeTab(2, "app_slack")]);
+    h.self.popOutTarget("app:app_slack");
+    const slackWin = h.created[0]!.win;
+    h.self.setBounds({ tabId: 2, x: 0, y: 40, width: 1200, height: 780, visible: true }, slackWin.webContents);
+    let capturedClick: (() => void) | undefined;
+    Object.assign(h.self, {
+      apiBadgeApps: new Set<string>(),
+      appBadges: new Map(),
+      icons: { peek: () => ({ image: {}, dataUrl: "data:image/png;base64," }), resolve: async () => undefined },
+      showDesktopNotification: (opts: { onClick?: () => void }) => { capturedClick = opts.onClick; },
+      updateAppBadge: () => {},
+    });
+    h.main.state.shown = 0;
+    h.main.state.focusCalls = 0;
+    slackWin.state.shown = 0;
+    slackWin.state.focusCalls = 0;
+    slackWin.state.moveTopCalls = 0;
+
+    h.self.handleTabNotification(h.tab(2).view.webContents, {
+      id: "n_slack_1",
+      title: "Alice in #ops",
+      body: "Deploy done",
+      pageUrl: "https://app.slack.com/client/T1/C1",
+    });
+    expect(capturedClick).toBeDefined();
+    capturedClick!();
+
+    // The Slack pop-out window (never Helm's main window) is promoted and focused, and tab focus is claimed.
+    expect(h.main.state.shown).toBe(0);
+    expect(h.main.state.focusCalls).toBe(0);
+    expect(slackWin.state.shown).toBe(1);
+    expect(slackWin.state.focusCalls).toBe(1);
+    expect(slackWin.state.moveTopCalls).toBeGreaterThanOrEqual(2);
+    expect(h.self.popouts.get("app:app_slack")!.focus.tabOwnsFocus).toBe(true);
+    expect(h.tab(2).sent).toContainEqual({ channel: "helm-tab-notification-click", payload: "n_slack_1" });
+    expect(slackWin.sent.at(-1)).toEqual({ channel: "helm-browser-app-route", payload: { appId: "app_slack", tabId: 2 } });
+
+    // If macOS app activation immediately tries to raise mainWindow, the pending pop-out focus re-promotes Slack.
+    expect(h.self.reassertPendingPopoutFocus()).toBe(true);
+    expect(slackWin.state.focusCalls).toBe(2);
+
+    // Permission sheets and section helpers resolve directly to the popped-out window.
+    expect(h.self.hostWindowForWebContents(h.tab(2).view.webContents)).toBe(slackWin);
+    h.self.popOutTarget("section:agents");
+    const chatWin = h.created[1]!.win;
+    expect(h.self.focusSectionWindow("agents")).toBe(chatWin);
+    expect(chatWin.state.focusCalls).toBe(1);
+  });
+
+  test("clicking a notification for a regular Browser tab reveals Browser on its host window", () => {
+    const h = managerHarness(proto, [fakeTab(5)]);
+    let capturedClick: (() => void) | undefined;
+    Object.assign(h.self, {
+      apiBadgeApps: new Set<string>(),
+      appBadges: new Map(),
+      icons: { peek: () => ({ image: {}, dataUrl: "data:image/png;base64," }), resolve: async () => undefined },
+      showDesktopNotification: (opts: { onClick?: () => void }) => { capturedClick = opts.onClick; },
+      updateAppBadge: () => {},
+    });
+    h.self.handleTabNotification(h.tab(5).view.webContents, {
+      id: "n_web_1",
+      title: "Build passed",
+      body: "CI is green",
+      pageUrl: "https://ci.example.com/",
+    });
+    capturedClick!();
+    expect(h.main.state.focusCalls).toBe(1);
+    expect(h.main.sent).toContainEqual({ channel: "helm-browser-open-section", payload: { section: "browser", tabId: 5 } });
+  });
+
+  test("activate keeps active tab state per group so main Browser clicks do not clear popped-out Slack's active tab", () => {
+    const h = managerHarness(proto, [fakeTab(1, "app_slack"), fakeTab(2, "app_slack"), fakeTab(5), fakeTab(6)]);
+    const realActivate = (proto as unknown as { activate(this: unknown, tabId: number): void }).activate;
+    realActivate.call(h.self, 2);
+    realActivate.call(h.self, 6);
+    expect(h.tab(1).info.active).toBe(false);
+    expect(h.tab(2).info.active).toBe(true);
+    expect(h.tab(5).info.active).toBe(false);
+    expect(h.tab(6).info.active).toBe(true);
+  });
 });
 
 /* ------------------------------------------------------------------------ */
@@ -454,6 +544,24 @@ describe("store in a pop-out window", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack", activeAppTabs: {} });
     native.handlers.route!({ appId: "app_slack", tabId: 3 });
     expect(useHelmStore.getState().activeAppTabs).toEqual({ app_slack: 3 });
+  });
+
+  test("reopenClosedBrowserTab in a Web App pop-out never switches its section to browser, and popped-out notifications do not stick appUnread", async () => {
+    const target = parsePopoutKey("app:app_slack")!;
+    let onNotif: ((n: { id: string; tabId: number; appId?: string; source: "slack"; title: string; body: string; pageUrl: string; receivedAt: string }) => void) | undefined;
+    const api = {
+      onTabsChanged: () => () => {},
+      onNotification: (fn: typeof onNotif) => { onNotif = fn; return () => {}; },
+      setWebApps: () => {},
+      listTabs: async () => [],
+      reopenClosedTab: async () => ({ tab: { tabId: 9, url: "https://example.com", title: "Ex", pinned: false, active: true, loading: false, canGoBack: false, canGoForward: false, paused: false, agentActive: false }, tabs: [] }),
+    } as unknown as DesktopBrowserApi;
+    useHelmStore.setState({ popoutTarget: target, ...popoutView(target), poppedOutApps: ["app_slack"], poppedOutTargets: ["app:app_slack"] });
+    useHelmStore.getState().bindNativeBrowser(api);
+    await useHelmStore.getState().reopenClosedBrowserTab();
+    expect(useHelmStore.getState().section).toBe("app");
+    onNotif!({ id: "n1", tabId: 1, appId: "app_slack", source: "slack", title: "Hi", body: "Ping", pageUrl: "https://app.slack.com", receivedAt: new Date().toISOString() });
+    expect(useHelmStore.getState().appUnread).toEqual({});
   });
 
   test("a Browser pop-out follows Browser tab reveals only", () => {

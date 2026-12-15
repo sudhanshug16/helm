@@ -152,6 +152,7 @@ export class ClipsManager {
   constructor(
     userDataDir: string,
     private readonly getMainWindow: () => BrowserWindow | undefined,
+    private readonly opts: { appRoot?: string; getClipsWindow?: () => BrowserWindow | undefined; focusClipsWindow?: () => BrowserWindow | undefined } = {},
   ) {
     this.spoolsDir = join(userDataDir, "clips", "spools");
     mkdirSync(this.spoolsDir, { recursive: true });
@@ -177,8 +178,9 @@ export class ClipsManager {
         webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
       }),
       screen,
-      getMainWindow: () => this.getMainWindow(),
+      getMainWindow: () => this.opts.getClipsWindow?.() ?? this.getMainWindow(),
       platform: process.platform,
+      appRoot: this.opts.appRoot,
     });
     // A crashed shell renderer can't finish the session; don't leave its face bubble floating.
     const main = this.getMainWindow();
@@ -229,7 +231,7 @@ export class ClipsManager {
   private registerDefaultShortcut(): void {
     try {
       const ok = globalShortcut.register(DEFAULT_CLIP_SHORTCUT, () => {
-        const win = this.getMainWindow();
+        const win = this.opts.focusClipsWindow?.() ?? this.opts.getClipsWindow?.() ?? this.getMainWindow();
         if (win && !win.isDestroyed()) {
           win.webContents.send(EVENTS.clipHudCommand, { action: "shortcut-toggle" });
         }
@@ -595,9 +597,9 @@ export class ClipsManager {
     win.on("page-title-updated", (_event, title) => {
       if (!title.startsWith("HELM_CLIP_CMD:")) return;
       const action = title.split(":")[1];
-      const mainWin = this.getMainWindow();
-      if (action && mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send(EVENTS.clipHudCommand, { action });
+      const targetWin = this.opts.getClipsWindow?.() ?? this.getMainWindow();
+      if (action && targetWin && !targetWin.isDestroyed()) {
+        targetWin.webContents.send(EVENTS.clipHudCommand, { action });
       }
     });
 
