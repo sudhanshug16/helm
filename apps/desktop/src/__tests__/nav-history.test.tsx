@@ -554,17 +554,18 @@ describe("mouse Back / Forward buttons, app-command and swipe", () => {
           goBack: () => { pageMoves.push("back"); }, goForward: () => { pageMoves.push("forward"); },
         },
       };
-      const tab = { info: { tabId: 7, url: "https://github.com/pr/2" }, view: { webContents: contents } };
-      const self: Record<string, unknown> = {
+      const tab = { info: { tabId: 7, url: "https://github.com/pr/2", ...(opts.poppedOut && { appId: "app_slack" }) }, view: { webContents: contents } };
+      // A popped-out Web App: its own shell window shows tab 7 (the main window shows nothing).
+      const popWin = { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } };
+      const self: Record<string, unknown> = Object.assign(Object.create(proto), {
         disposed: false,
         visibleId: opts.visible === false || opts.poppedOut ? undefined : 7,
         tabs: new Map([[7, tab]]),
-        popouts: new Map(opts.poppedOut ? [["app_slack", { window: {}, tabId: 7 }]] : []),
+        popouts: new Map(opts.poppedOut ? [["app:app_slack", { key: "app:app_slack", window: popWin, visibleId: 7 }]] : []),
         navDedupe: new NavCommandDeduper(),
         win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
         focusShell: () => {}, setZoom: () => {},
-      };
-      self.handleHistoryCommand = proto.handleHistoryCommand;
+      });
       const press = (input: Partial<{ key: string; meta: boolean; control: boolean; alt: boolean; shift: boolean }>) => {
         let prevented = false;
         proto.handleInput.call(self, tab, { preventDefault: () => { prevented = true; } }, { type: "keyDown", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false, ...input });

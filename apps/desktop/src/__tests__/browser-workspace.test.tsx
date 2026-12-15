@@ -327,7 +327,7 @@ describe("BrowserView", () => {
     expect(html).toContain('aria-label="Open URL"');
   });
 
-  test("Web App mode is frameless (no top bar); the drawer docks when open", () => {
+  test("Web App mode has browser chrome (Address Bar, no title header); the drawer docks when open", () => {
     const slack = app({ id: "app_slack" });
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slack], roles: [orchestrator], defaultRoleId: orchestrator.id,
@@ -335,7 +335,9 @@ describe("BrowserView", () => {
       agentDrawerOpen: true,
     });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain('data-webapp-frameless="app_slack"');
+    expect(html).toContain('data-webapp-mode="app_slack"');
+    expect(html).toContain('data-webapp-chrome="app_slack"');
+    expect(html).toContain('aria-label="Address"');
     expect(html).not.toContain(">Slack</h1>");
     expect(html).not.toContain('aria-label="Edit site"');
     expect(html).not.toContain('role="tablist"');

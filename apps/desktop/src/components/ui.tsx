@@ -1,10 +1,11 @@
 import { memo, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
-import { errorText, useHelmStore } from "../store/useHelmStore";
+import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
+import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { roleIcons } from "../lib/presentation";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -80,15 +81,33 @@ export function EmptyState({ icon: Icon, title, children, action, compact = fals
   </div>;
 }
 
-/** 52px view header; doubles as the window drag region. */
+/**
+ * The section on screen's pop-out key when its `ViewHeader` should offer "Pop out": in the main window only, with a desktop
+ * pop-out bridge. Chat has its own headers (and its sidebar row / menu to pop it out), so it stays clean.
+ */
+function useHeaderPopoutKey(): PopoutKey | undefined {
+  return useHelmStore((state) => !state.popoutTarget && canPopOut(state) && isPopoutSection(state.section) && state.section !== "agents" && state.section !== "browser"
+    ? popoutKeyForSection(state.section) : undefined);
+}
+
+/** 52px view header; doubles as the window drag region. In the main window it can pop its section out into its own window. */
 export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
+  const popoutKey = useHeaderPopoutKey();
+  const popOutTarget = useHelmStore((state) => state.popOutTarget);
   return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
     <div data-drag-region className="flex min-w-0 items-center gap-2">
       {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
       <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
       {meta}
     </div>
-    <div data-drag-region className="ml-auto flex items-center gap-2">{children}</div>
+    <div data-drag-region className="ml-auto flex items-center gap-2">
+      {children}
+      {popoutKey && <button type="button" className="icon-btn size-7 text-fg-3" data-header-popout={popoutKey}
+        title="Pop out into separate window" aria-label="Pop out into separate window"
+        onClick={() => void popOutTarget(popoutKey).catch((error) => useHelmStore.getState().notify(errorText(error)))}>
+        <PictureInPicture2 size={14} />
+      </button>}
+    </div>
   </header>;
 }
 

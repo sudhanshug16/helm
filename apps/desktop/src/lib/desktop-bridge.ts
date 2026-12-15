@@ -11,6 +11,7 @@ import type {
 import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
 import type { NavCommandSource, NavDirection } from "./nav-history";
+import type { PopoutKey, PopoutSectionId } from "./popout";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type {
   OsPermissionKey,
@@ -53,6 +54,8 @@ export interface DesktopTabNavigateInput { tabId: number; url?: string; action?:
 /** Window-relative CSS px rect for the native tab view; `visible: false` hides every tab view. */
 export interface DesktopTabBounds { tabId?: number; x: number; y: number; width: number; height: number; visible: boolean }
 export interface DesktopAppRouteEvent { appId: string; tabId?: number }
+/** Main → shell: switch to a section (`tabId` selects a Browser tab). */
+export interface DesktopOpenSectionTarget { section: PopoutSectionId | "settings-browser" | "settings-permissions"; tabId?: number }
 export interface DesktopAppBadgeEvent extends WebAppBadge { appId: string }
 
 export type DesktopBridgeStatus = {
@@ -244,7 +247,8 @@ export interface DesktopBrowserApi {
   onPrefsChanged?(listener: (prefs: BrowserPrefs) => void): () => void;
   onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
   onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
-  onOpenSection?(listener: (target: { section: "browser" | "settings-browser" | "settings-permissions"; tabId?: number }) => void): () => void;
+  /** Show a section (a Browser tab, Settings → Browser / Permissions, or a section docked back from a pop-out). */
+  onOpenSection?(listener: (target: DesktopOpenSectionTarget) => void): () => void;
 
   /* --- floating chrome overlays over the native viewport (zero layout shift; see `lib/browser-overlays.ts`) --- */
   /** Show / move / update / hide a floating Omnibox / Find / status overlay `WebContentsView` above the tabs. */
@@ -485,8 +489,20 @@ export interface HelmDesktopBridge {
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
   /** Back / Forward routing between the app stack and tab page history (see `lib/nav-history.ts`). */
   navHistory?: DesktopNavHistoryApi;
+  /** Pop-out windows for Web Apps and Helm sections (see `lib/popout.ts`). Older builds lack it. */
+  popout?: DesktopPopoutApi;
   /** `helm://chat/...` deep links opened from the OS (macOS `open-url`, Linux / Windows argv). */
   deepLinks?: DesktopDeepLinkApi;
+}
+
+export interface DesktopPopoutApi {
+  /** Pop a target out into its own window (or bring its existing window to the front). */
+  open(key: PopoutKey): Promise<{ poppedOut: PopoutKey[] }>;
+  /** Close a target's pop-out window and show it in the main window again. */
+  dock(key: PopoutKey): Promise<{ poppedOut: PopoutKey[] }>;
+  list(): Promise<PopoutKey[]>;
+  /** Every shell window hears about every pop-out opening or closing. */
+  onChanged(listener: (keys: PopoutKey[]) => void): () => void;
 }
 
 export interface DesktopDeepLinkApi {

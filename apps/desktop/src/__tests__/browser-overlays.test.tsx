@@ -93,7 +93,7 @@ describe("Web App sub-tabs: clicking one from another section lands on that exac
     expect(webAppNeedsTab([tab({ tabId: 9 })], "app_slack")).toBe(true);
     const view = readFileSync(join(import.meta.dir, "../views/BrowserView.tsx"), "utf8");
     const mode = view.slice(view.indexOf("function WebAppMode("), view.indexOf("export function BrowserView("));
-    expect(mode).toContain("if (!appId || poppedOut || !needsTab) return;");
+    expect(mode).toContain("if (!appId || poppedOut || isPopout || !needsTab) return;");
     expect(mode).toContain("needsTab: !!app && webAppNeedsTab(state.browserTabs, app.id)");
   });
 
@@ -114,7 +114,7 @@ describe("Web App sub-tabs: clicking one from another section lands on that exac
     // …but the explicit sub-tab selection survives.
     expect(state.activeAppTabs.app_slack).toBe(2);
 
-    // And the frameless Web App stage lays out the sub-tab's native view, not the main one.
+    // And the Web App stage lays out the sub-tab's native view, not the main one.
     Object.assign(serverState, useHelmStore.getState());
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).toContain('data-native-tab="2"');
@@ -126,7 +126,7 @@ describe("Web App sub-tabs: clicking one from another section lands on that exac
     const proto = (await import("../../electron/browser-manager")).BrowserManager.prototype as unknown as {
       setBounds(this: unknown, bounds: unknown): void;
     };
-    const h = boundsHarness([{ tabId: 1, appId: "app_slack" }, { tabId: 2, appId: "app_slack" }]);
+    const h = boundsHarness(proto, [{ tabId: 1, appId: "app_slack" }, { tabId: 2, appId: "app_slack" }]);
     proto.setBounds.call(h.self, { tabId: 2, x: 228, y: 0, width: 900, height: 700, visible: true });
     expect(h.self.visibleId).toBe(2);
     expect(h.focus.focusTab).toBe(1);
@@ -142,9 +142,10 @@ function linkHarness(proto: Record<string, (...args: never[]) => unknown>, opts:
   const sent: { channel: string; payload: unknown }[] = [];
   const opened: { url?: string; activate?: boolean }[] = [];
   const tabs = new Map<number, { info: PodBrowserTab }>();
-  const self: Record<string, unknown> = {
+  const self: Record<string, unknown> = Object.assign(Object.create(proto), {
     disposed: false,
     tabs,
+    popouts: new Map(),
     win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
     list: () => [...tabs.values()].map((item) => item.info),
     routeUrl: () => !!opts.routed,
@@ -154,15 +155,13 @@ function linkHarness(proto: Record<string, (...args: never[]) => unknown>, opts:
       tabs.set(created.tabId, { info: created });
       return { tab: created, tabs: [...tabs.values()].map((item) => item.info) };
     },
-  };
-  self.openLinkTab = proto.openLinkTab;
-  self.revealBrowserTab = proto.revealBrowserTab;
+  });
   const open = (url: string, disposition: string) =>
     (proto.handleWindowOpen as unknown as (this: unknown, details: unknown) => unknown).call(self, { url, disposition, features: "", frameName: "", referrer: {}, postBody: undefined });
   return { self, sent, opened, open };
 }
 
-function boundsHarness(defs: { tabId: number; appId?: string; url?: string }[], extra: Record<string, unknown> = {}) {
+function boundsHarness(proto: object, defs: { tabId: number; appId?: string; url?: string }[], extra: Record<string, unknown> = {}) {
   const focus = { focusTab: 0, releaseToShell: 0 };
   const activated: number[] = [];
   const tabs = new Map(defs.map((def) => {
@@ -177,7 +176,7 @@ function boundsHarness(defs: { tabId: number; appId?: string; url?: string }[], 
       },
     }] as const;
   }));
-  const self: Record<string, unknown> & { visibleId?: number; linkTabFocus?: { tabId: number; until: number } } = {
+  const self: Record<string, unknown> & { visibleId?: number; linkTabFocus?: { tabId: number; until: number } } = Object.assign(Object.create(proto), {
     disposed: false,
     tabs,
     popouts: new Map(),
@@ -189,7 +188,7 @@ function boundsHarness(defs: { tabId: number; appId?: string; url?: string }[], 
     syncTabFocus: () => {},
     win: { isDestroyed: () => false, webContents: { send: () => {} } },
     ...extra,
-  };
+  });
   return { self, focus, activated };
 }
 
@@ -227,13 +226,13 @@ describe("External links open in the Browser and land focused (unless opened in 
   });
 
   test("the link's page takes keyboard focus once shown; ⌘T-style blank tabs keep the address bar", () => {
-    const h = boundsHarness([{ tabId: 41 }], { linkTabFocus: { tabId: 41, until: Date.now() + 2_000 } });
+    const h = boundsHarness(proto, [{ tabId: 41 }], { linkTabFocus: { tabId: 41, until: Date.now() + 2_000 } });
     (proto.setBounds as unknown as (this: unknown, b: unknown) => void).call(h.self, { tabId: 41, x: 228, y: 96, width: 900, height: 600, visible: true });
     expect(h.focus.focusTab).toBe(1);
     expect(h.focus.releaseToShell).toBe(0);
     expect(h.self.linkTabFocus).toBeUndefined();
 
-    const blank = boundsHarness([{ tabId: 7, url: "about:blank" }]);
+    const blank = boundsHarness(proto, [{ tabId: 7, url: "about:blank" }]);
     (proto.setBounds as unknown as (this: unknown, b: unknown) => void).call(blank.self, { tabId: 7, x: 228, y: 96, width: 900, height: 600, visible: true });
     expect(blank.focus.focusTab).toBe(0);
     expect(blank.focus.releaseToShell).toBe(1);
@@ -514,7 +513,9 @@ describe("ChromeOverlays (overlay WebContentsView controller)", () => {
   test("BrowserManager raises overlays whenever it stacks a tab view, and keeps overlay views non-focusing", () => {
     const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
     const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
-    expect(open.indexOf("this.win.contentView.addChildView(view);")).toBeLessThan(open.indexOf("this.overlays.raise();"));
+    // A tab opens in the window hosting its group (main or pop-out), below that window's overlays.
+    expect(open.indexOf("host.window.contentView.addChildView(view);")).toBeGreaterThan(-1);
+    expect(open.indexOf("host.window.contentView.addChildView(view);")).toBeLessThan(open.indexOf("host.overlays.raise();"));
     const create = manager.slice(manager.indexOf("  private createOverlays("), manager.indexOf("  private returnFocusFromOverlay("));
     expect(create).toContain('view.setBackgroundColor("#00000000");');
     expect(create).toContain("sandbox: true");
@@ -539,12 +540,13 @@ describe("overlay IPC (main process)", () => {
     let returned = 0;
     const omnibox = { isDestroyed: () => false, isFocused: () => true };
     const find = { isDestroyed: () => false, isFocused: () => true };
-    const self: Record<string, unknown> = {
+    const self: Record<string, unknown> = Object.assign(Object.create(proto), {
       disposed: false,
+      popouts: new Map(),
       overlays: { slotFor: (sender: unknown) => (sender === omnibox ? "omnibox" : sender === find ? "find" : undefined) },
       win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
       returnFocusFromOverlay: () => { returned++; },
-    };
+    });
     const act = (sender: unknown, raw: unknown) =>
       (proto.handleOverlayAction as unknown as (this: unknown, s: unknown, r: unknown) => void).call(self, sender, raw);
     return { sent, act, omnibox, find, returned: () => returned };
@@ -569,10 +571,10 @@ describe("overlay IPC (main process)", () => {
     const sent: { channel: string; payload: unknown }[] = [];
     const mk = (tabId: number, patch: Partial<PodBrowserTab> = {}) => ({ info: tab({ tabId, ...patch }), meta: { zoomFactor: 1, audible: false, muted: tabId === 2 } });
     const tabs = new Map([[1, mk(1)], [2, mk(2)], [3, mk(3)], [4, mk(4, { appId: "app_slack" })]]);
-    const self = {
-      disposed: false, tabs, closedTabs: [],
+    const self = Object.assign(Object.create(proto), {
+      disposed: false, tabs, closedTabs: [], popouts: new Map(),
       win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
-    };
+    });
     (proto.showTabContextMenu as unknown as (this: unknown, i: unknown) => void).call(self, { tabId: 2, x: 412.4, y: 30 });
     expect(mockMenuPopups).toHaveLength(1);
     const { template, options } = mockMenuPopups[0]!;
@@ -721,22 +723,31 @@ describe("background tabs never keep keyboard focus (Electron focuses any attach
     expect(h.world.shellFocusCalls).toBe(4);
   });
 
-  test("BrowserManager: a hidden tab's focus is handed back; the visible tab and popped-out tabs are left alone", async () => {
+  test("BrowserManager: a hidden tab's focus is handed back by the window hosting it; each window's visible tab keeps it", async () => {
     installMockElectron();
     const proto = (await import("../../electron/browser-manager")).BrowserManager.prototype as unknown as {
       onTabFocus(this: unknown, tab: unknown): void;
     };
     const calls: string[] = [];
-    const self = {
-      disposed: false, visibleId: 1, popouts: new Map([["app_x", { window: {}, tabId: 3 }]]),
+    const popCalls: string[] = [];
+    // App `app_x` is popped out: its window shows tab 3 (tab 4 is a hidden sub-tab there).
+    const popHost = {
+      key: "app:app_x", visibleId: 3,
+      focus: { tabFocused: (visible: boolean) => popCalls.push(`tabFocused:${visible}`), focusStolen: () => popCalls.push("focusStolen") },
+    };
+    const self = Object.assign(Object.create(proto), {
+      disposed: false, visibleId: 1, popouts: new Map([["app:app_x", popHost]]),
       focus: { tabFocused: (visible: boolean) => calls.push(`tabFocused:${visible}`), focusStolen: () => calls.push("focusStolen") },
       syncTabFocus: () => {},
-    };
-    const mk = (tabId: number) => ({ info: { tabId } });
+    });
+    const mk = (tabId: number, appId?: string) => ({ info: { tabId, ...(appId && { appId }) } });
     proto.onTabFocus.call(self, mk(1));
     proto.onTabFocus.call(self, mk(2));
-    proto.onTabFocus.call(self, mk(3));
+    proto.onTabFocus.call(self, mk(3, "app_x"));
+    proto.onTabFocus.call(self, mk(4, "app_x"));
+    // The main window only hears about its own tabs; the pop-out handles its own the same way.
     expect(calls).toEqual(["tabFocused:true", "focusStolen"]);
+    expect(popCalls).toEqual(["tabFocused:true", "focusStolen"]);
   });
 });
 
@@ -793,7 +804,9 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     const nav = readFileSync(join(import.meta.dir, "../components/SidebarNav.tsx"), "utf8");
     expect(nav).not.toContain("z-30 mt-1 mb-1 flex flex-col");
     expect(nav).toContain('className="fixed z-50 flex flex-col gap-0.5 rounded-lg');
-    expect(nav.match(/<SidebarMenu ref=\{menuRef\}/g)).toHaveLength(2);
+    // App, sub-tab, Browser and Board / Inbox / Apps menus share PrimaryNav's menu ref; Chat has its own.
+    expect(nav.match(/<SidebarMenu ref=\{menuRef\}/g)).toHaveLength(4);
+    expect(nav.match(/<SidebarMenu ref=\{chatMenuRef\}/g)).toHaveLength(1);
   });
 
   test("the overlay page renders untrusted text with textContent only and talks through the preload bridge", () => {

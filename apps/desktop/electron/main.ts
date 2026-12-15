@@ -1,13 +1,15 @@
 /**
- * Helm Desktop (Electron main process): one window hosting the React shell,
- * native `WebContentsView` browser tabs, the managed `helmd` sidecar, shared
- * pod config, and the native self-updater.
+ * Helm Desktop (Electron main process): the main window hosting the React shell
+ * (plus pop-out shell windows for Web Apps / sections), native `WebContentsView`
+ * browser tabs, the managed `helmd` sidecar, shared pod config, and the native
+ * self-updater.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
 import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, type IpcMainInvokeEvent } from "electron";
 import { release } from "node:os";
 import { join } from "node:path";
-import { BrowserManager } from "./browser-manager";
+import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
+import { normalizePopoutKey, POPOUT_QUERY_PARAM } from "../src/lib/popout";
 import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
@@ -39,6 +41,10 @@ let permissionsManager: PermissionsManager | undefined;
 let clipsManager: ClipsManager | undefined;
 let screenPointManager: ScreenPointManager | undefined;
 let windowState: WindowStatePersistence | undefined;
+/** Pop-out shell windows (the same React shell with `?popout=<key>`); the main window is `mainWindow`. */
+const shellWindows = new Set<BrowserWindow>();
+/** webContents ids of every shell window, main included (IPC trust, origin rewrite, media permissions). */
+const shellWebContentsIds = new Set<number>();
 /**
  * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
  * (Never `__dirname`: the bundler inlines it at build time.)
@@ -78,6 +84,87 @@ export function validExternalUrl(raw: unknown): string {
   throw new Error("Enter an HTTP or HTTPS URL without credentials.");
 }
 
+/** `webPreferences` shared by every shell window (main and pop-outs). */
+const shellWebPreferences = (): Electron.WebPreferences => ({
+  preload: join(appRoot(), "dist-electron/preload.cjs"),
+  contextIsolation: true,
+  nodeIntegration: false,
+  sandbox: false,
+  spellcheck: true,
+});
+
+/** The shell never navigates away or opens windows itself: links go to the system browser. */
+function guardShellNavigation(win: BrowserWindow): void {
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    // Studio Live contact links: hand mail/phone links to the system handler (no navigation).
+    if (/^(mailto|tel):[^\s]{1,320}$/i.test(url)) {
+      void shell.openExternal(url).catch(() => {});
+      diag.info("browser", "shell contact link opened", { url: url.split(":")[0] + ":" });
+      return { action: "deny" };
+    }
+    try {
+      void shell.openExternal(validExternalUrl(url));
+      diag.info("browser", "shell link opened in system browser", { url: urlSummary(url) });
+    } catch {
+      diag.info("browser", "shell link blocked (not a web URL)", { url: urlSummary(url) });
+    }
+    return { action: "deny" };
+  });
+  win.webContents.on("will-navigate", (event, url) => {
+    const allowed = DEV_SERVER_URL ? url.startsWith(DEV_SERVER_URL) : url.startsWith("file://");
+    if (!allowed) event.preventDefault();
+  });
+}
+
+/** Track a shell window's webContents (IPC trust, origin rewrite, media permissions) until it is gone. */
+function registerShellContents(win: BrowserWindow): void {
+  const id = win.webContents.id;
+  shellWebContentsIds.add(id);
+  win.webContents.once("destroyed", () => shellWebContentsIds.delete(id));
+}
+
+/**
+ * A pop-out shell window: the same frameless shell as the main window, loaded with `?popout=<key>` so the
+ * renderer shows only that Web App / section. `BrowserManager` owns its lifecycle and tab views.
+ */
+function createPopoutWindow(request: PopoutWindowRequest): BrowserWindow {
+  const mac = process.platform === "darwin";
+  const win = new BrowserWindow({
+    title: request.title,
+    width: request.width,
+    height: request.height,
+    minWidth: 520,
+    minHeight: 420,
+    backgroundColor: "#090a0d",
+    show: false,
+    autoHideMenuBar: true,
+    ...(mac ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 14 } } : { frame: false }),
+    ...(process.platform === "linux" && { icon: join(appRoot(), "assets/icons/icon.png") }),
+    webPreferences: shellWebPreferences(),
+  });
+  shellWindows.add(win);
+  registerShellContents(win);
+  win.on("closed", () => { shellWindows.delete(win); });
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) win.show();
+  });
+  win.webContents.on("render-process-gone", (_event, details) => {
+    diag.error("renderer", "pop-out shell render process gone", { reason: details.reason, exitCode: details.exitCode });
+  });
+  win.webContents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+    if (isMainFrame) diag.error("renderer", "pop-out shell failed to load", { code, description, url: urlSummary(url) });
+  });
+  guardShellNavigation(win);
+  if (DEV_SERVER_URL) {
+    const url = new URL(DEV_SERVER_URL);
+    url.searchParams.set(POPOUT_QUERY_PARAM, request.key);
+    void win.loadURL(url.toString());
+  } else {
+    void win.loadFile(join(appRoot(), "dist/index.html"), { query: { [POPOUT_QUERY_PARAM]: request.key } });
+  }
+  return win;
+}
+
 function createWindow(): BrowserWindow {
   const mac = process.platform === "darwin";
   // Reopen where the user left it (size, position, maximized / fullscreen), adapted to the monitors connected now.
@@ -97,14 +184,9 @@ function createWindow(): BrowserWindow {
     autoHideMenuBar: true,
     ...(mac ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 18 } } : { frame: false }),
     ...(process.platform === "linux" && { icon: join(appRoot(), "assets/icons/icon.png") }),
-    webPreferences: {
-      preload: join(appRoot(), "dist-electron/preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-      spellcheck: true,
-    },
+    webPreferences: shellWebPreferences(),
   });
+  registerShellContents(win);
   win.once("ready-to-show", () => {
     // Maximize before the first paint (it also shows the window on Windows/Linux); macOS only enters fullscreen once visible.
     if (resolved.isMaximized) win.maximize();
@@ -129,26 +211,7 @@ function createWindow(): BrowserWindow {
   win.webContents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
     if (isMainFrame) diag.error("renderer", "shell failed to load", { code, description, url: urlSummary(url) });
   });
-  // The shell never navigates away or opens windows itself: links go to the system browser.
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    // Studio Live contact links: hand mail/phone links to the system handler (no navigation).
-    if (/^(mailto|tel):[^\s]{1,320}$/i.test(url)) {
-      void shell.openExternal(url).catch(() => {});
-      diag.info("browser", "shell contact link opened", { url: url.split(":")[0] + ":" });
-      return { action: "deny" };
-    }
-    try {
-      void shell.openExternal(validExternalUrl(url));
-      diag.info("browser", "shell link opened in system browser", { url: urlSummary(url) });
-    } catch {
-      diag.info("browser", "shell link blocked (not a web URL)", { url: urlSummary(url) });
-    }
-    return { action: "deny" };
-  });
-  win.webContents.on("will-navigate", (event, url) => {
-    const allowed = DEV_SERVER_URL ? url.startsWith(DEV_SERVER_URL) : url.startsWith("file://");
-    if (!allowed) event.preventDefault();
-  });
+  guardShellNavigation(win);
   if (DEV_SERVER_URL) void win.loadURL(DEV_SERVER_URL);
   else void win.loadFile(join(appRoot(), "dist/index.html"));
   return win;
@@ -158,12 +221,11 @@ function createWindow(): BrowserWindow {
  * The packaged shell loads from `file://`, which Chromium reports to helmd as
  * `Origin: null` (fetch) or `file://` (WebSocket). helmd only trusts loopback
  * origins, so present the shell as `http://localhost` and let the response
- * through CORS. Scoped to the shell's own webContents; browser tabs live in a
- * separate session and are never touched.
+ * through CORS. Scoped to the shell windows' own webContents (main and pop-outs);
+ * browser tabs live in a separate session and are never touched.
  */
-function rewriteShellOrigin(win: BrowserWindow): void {
+function rewriteShellOrigin(): void {
   if (DEV_SERVER_URL) return;
-  const shellId = win.webContents.id;
   const rewritten = new Set<number>();
   const filter = { urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] };
   const ses = session.defaultSession;
@@ -171,7 +233,8 @@ function rewriteShellOrigin(win: BrowserWindow): void {
     const headers = details.requestHeaders;
     const key = Object.keys(headers).find((name) => name.toLowerCase() === "origin");
     const origin = key ? headers[key] : undefined;
-    if (details.webContentsId === shellId && key && (origin === "null" || origin?.startsWith("file://"))) {
+    const fromShellWindow = details.webContentsId !== undefined && shellWebContentsIds.has(details.webContentsId);
+    if (fromShellWindow && key && (origin === "null" || origin?.startsWith("file://"))) {
       headers[key] = SHELL_ORIGIN;
       rewritten.add(details.id);
     }
@@ -216,9 +279,20 @@ function buildMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-/** Only the shell's own frame may call the bridge. */
-function fromShell(event: IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
-  return !!mainWindow && event.sender === mainWindow.webContents;
+type ShellIpcEvent = IpcMainInvokeEvent | Electron.IpcMainEvent;
+
+/** Only a shell window's own frame (the main window or a pop-out) may call the bridge. */
+function fromShell(event: ShellIpcEvent): boolean {
+  if (!!mainWindow && event.sender === mainWindow.webContents) return true;
+  for (const win of shellWindows) {
+    if (!win.isDestroyed() && event.sender === win.webContents) return true;
+  }
+  return false;
+}
+
+/** The main window's shell: app-wide singletons (pod bridge, Web App list, global hotkeys, badges, deep links). */
+function isMainShell(event: ShellIpcEvent): boolean {
+  return !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
 }
 
 function handle<A extends unknown[], R>(channel: string, fn: (...args: A) => R | Promise<R>) {
@@ -227,6 +301,35 @@ function handle<A extends unknown[], R>(channel: string, fn: (...args: A) => R |
     return fn(...(args as A));
   });
 }
+
+/** Like `handle`, with the calling shell's webContents (sender-scoped browser calls: bounds, menus, dialogs). */
+function handleFrom<A extends unknown[], R>(channel: string, fn: (sender: Electron.WebContents, ...args: A) => R | Promise<R>) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
+    return fn(event.sender, ...(args as A));
+  });
+}
+
+/**
+ * Main-window-only singletons. A pop-out gets `fromPopout()` (a harmless no-op answer) when given, else an error:
+ * its shell never owns the pod bridge, the Web App list or global hotkeys.
+ */
+function handleMain<A extends unknown[], R>(channel: string, fn: (...args: A) => R | Promise<R>, fromPopout?: () => R) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
+    if (!isMainShell(event)) {
+      if (fromPopout) return fromPopout();
+      throw new Error("Only Helm's main window can do this.");
+    }
+    return fn(...(args as A));
+  });
+}
+
+/** The shell window an IPC came from (window controls act on their own window). */
+const senderWindow = (event: ShellIpcEvent): BrowserWindow | undefined => {
+  const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+  return win && !win.isDestroyed() ? win : undefined;
+};
 
 const browser = () => {
   if (!browserManager) throw new Error("The browser is not ready yet.");
@@ -254,16 +357,26 @@ const pointAsk = () => {
 };
 
 function registerIpc(): void {
-  handle(IPC.deepLinkTake, () => deepLinks.take());
-  handle(IPC.windowMinimize, () => mainWindow?.minimize());
-  handle(IPC.windowToggleMaximize, () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMaximized()) mainWindow.unmaximize();
-    else mainWindow.maximize();
+  // A pop-out never takes the main window's buffered deep links.
+  handleMain(IPC.deepLinkTake, () => deepLinks.take(), () => []);
+  // Window controls act on the window whose shell asked (a pop-out's own minimize / maximize / close).
+  ipcMain.handle(IPC.windowMinimize, (event) => {
+    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
+    senderWindow(event)?.minimize();
   });
-  handle(IPC.windowClose, () => mainWindow?.close());
+  ipcMain.handle(IPC.windowToggleMaximize, (event) => {
+    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
+    const win = senderWindow(event);
+    if (!win) return;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+  });
+  ipcMain.handle(IPC.windowClose, (event) => {
+    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
+    senderWindow(event)?.close();
+  });
   ipcMain.on(IPC.appBadge, (event, count) => {
-    if (!fromShell(event)) return;
+    if (!isMainShell(event)) return;
     const n = Math.max(0, Math.floor(Number(count) || 0));
     try { app.setBadgeCount(n); } catch { /* unsupported platform */ }
   });
@@ -298,19 +411,29 @@ function registerIpc(): void {
   handle(IPC.browserUpdate, (input: Parameters<BrowserManager["updateTab"]>[0]) => browser().updateTab(input));
   handle(IPC.browserNavigate, (input: Parameters<BrowserManager["navigateTab"]>[0]) => browser().navigateTab(input));
   handle(IPC.browserDevTools, (tabId: number) => browser().openDevTools(Number(tabId)));
-  handle(IPC.browserConnect, (input: { origin: string; token?: string }) => browser().connectPodBridge(input));
-  handle(IPC.browserDisconnect, () => browser().disconnectPodBridge());
+  // The pod bridge belongs to the main window's connection; a pop-out sees the live status.
+  handleMain(IPC.browserConnect, (input: { origin: string; token?: string }) => browser().connectPodBridge(input), () => browser().bridge.status);
+  handleMain(IPC.browserDisconnect, () => browser().disconnectPodBridge(), () => undefined);
+  // Bounds / focus / menus are per window: each shell lays out and focuses only the tabs it hosts.
   ipcMain.on(IPC.browserBounds, (event, bounds) => {
-    if (fromShell(event) && bounds && typeof bounds === "object") browserManager?.setBounds(bounds);
+    if (fromShell(event) && bounds && typeof bounds === "object") browserManager?.setBounds(bounds, event.sender);
   });
   ipcMain.on(IPC.browserFocusTab, (event, tabId) => {
-    if (fromShell(event) && Number.isInteger(tabId)) browserManager?.focusTab(Number(tabId));
+    if (fromShell(event) && Number.isInteger(tabId)) browserManager?.focusTab(Number(tabId), event.sender);
   });
   ipcMain.on(IPC.browserSetApps, (event, apps) => {
-    if (fromShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);
+    if (isMainShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);
   });
   handle(IPC.browserPopOut, (appId: string) => browser().popOutApp(String(appId)));
   handle(IPC.browserDockBack, (appId: string) => browser().dockApp(String(appId)));
+  const popoutKey = (raw: unknown) => {
+    const key = normalizePopoutKey(typeof raw === "string" ? raw : undefined);
+    if (!key) throw new Error("Unknown pop-out target.");
+    return key;
+  };
+  handle(IPC.popoutOpen, (key: unknown) => browser().popOutTarget(popoutKey(key)));
+  handle(IPC.popoutDock, (key: unknown) => browser().dockTarget(popoutKey(key)));
+  handle(IPC.popoutList, () => browserManager?.listPopouts() ?? []);
   ipcMain.on(IPC.tabNotification, (event, payload) => {
     if (payload && typeof payload === "object") browserManager?.handleTabNotification(event.sender, payload);
   });
@@ -334,7 +457,7 @@ function registerIpc(): void {
     if (!fromShell(event) || !payload || typeof payload !== "object") return;
     const direction = payload.direction === "back" || payload.direction === "forward" ? payload.direction : undefined;
     const source = NAV_COMMAND_SOURCES.includes(payload.source as NavCommandSource) ? payload.source as NavCommandSource : undefined;
-    if (direction && source) browserManager?.handleHistoryCommand(direction, source, { scope: "auto" });
+    if (direction && source) browserManager?.handleHistoryCommand(direction, source, { scope: "auto", sender: event.sender });
   });
 
   handle(IPC.browserFind, (input: Parameters<BrowserManager["findInPage"]>[0]) => browser().findInPage(input));
@@ -360,26 +483,26 @@ function registerIpc(): void {
   handle(IPC.browserPrefsGet, () => browser().getPrefs());
   handle(IPC.browserPrefsSet, (patch: Parameters<BrowserManager["setPrefs"]>[0]) => browser().setPrefs(patch));
   handle(IPC.browserExtensionsList, (tabId?: number) => browser().listExtensions(tabId));
-  handle(IPC.browserExtensionsLoadUnpacked, () => browser().loadUnpackedExtension());
+  handleFrom(IPC.browserExtensionsLoadUnpacked, (sender) => browser().loadUnpackedExtension(sender));
   handle(IPC.browserExtensionsSetEnabled, (input: { id: string; enabled: boolean }) => browser().setExtensionEnabled(input));
   handle(IPC.browserExtensionsRemove, (id: string) => browser().removeExtension(String(id)));
-  handle(IPC.browserExtensionsOpenPopup, (input: Parameters<BrowserManager["openExtensionPopup"]>[0]) => browser().openExtensionPopup(input));
+  handleFrom(IPC.browserExtensionsOpenPopup, (sender, input: Parameters<BrowserManager["openExtensionPopup"]>[0]) => browser().openExtensionPopup(input, sender));
   handle(IPC.browserExtensionsOpenOptions, (input: { id: string; page?: string }) => browser().openExtensionOptions(input));
-  handle(IPC.browserExtensionsOpenMenu, (input: Parameters<BrowserManager["openExtensionMenu"]>[0]) => browser().openExtensionMenu(input));
+  handleFrom(IPC.browserExtensionsOpenMenu, (sender, input: Parameters<BrowserManager["openExtensionMenu"]>[0]) => browser().openExtensionMenu(input, sender));
   ipcMain.on(IPC.browserOverlay, (event, input) => {
-    if (fromShell(event) && input && typeof input === "object") browserManager?.setOverlay(input);
+    if (fromShell(event) && input && typeof input === "object") browserManager?.setOverlay(input, event.sender);
   });
   ipcMain.on(IPC.browserTabContextMenu, (event, input) => {
-    if (fromShell(event) && input && typeof input === "object" && Number.isInteger(input.tabId)) browserManager?.showTabContextMenu(input);
+    if (fromShell(event) && input && typeof input === "object" && Number.isInteger(input.tabId)) browserManager?.showTabContextMenu(input, event.sender);
   });
   // Sent by an overlay page (not the shell): BrowserManager only accepts it from its own overlay views.
   ipcMain.on(IPC.overlayAction, (event, action) => {
     browserManager?.handleOverlayAction(event.sender, action);
   });
 
-  handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
+  handleMain(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
   ipcMain.on(IPC.dictationUpdateHud, (event, state) => {
-    if (fromShell(event) && state && typeof state === "object") dictationManager?.updateHud(state);
+    if (isMainShell(event) && state && typeof state === "object") dictationManager?.updateHud(state);
   });
   handle(IPC.dictationStartSpool, (input: Parameters<DictationManager["startSpool"]>[0]) => dictation().startSpool(input));
   handle(IPC.dictationAppendChunk, (input: Parameters<DictationManager["appendSpoolChunk"]>[0]) => dictation().appendSpoolChunk(input));
@@ -444,7 +567,7 @@ function registerIpc(): void {
     if (fromShell(event)) clipsManager?.hideCameraBubble();
   });
 
-  handle(IPC.pointAskConfigure, (input: Parameters<ScreenPointManager["configure"]>[0]) => pointAsk().configure(input));
+  handleMain(IPC.pointAskConfigure, (input: Parameters<ScreenPointManager["configure"]>[0]) => pointAsk().configure(input));
   handle(IPC.pointAskStart, () => pointAsk().start());
   ipcMain.on(IPC.pointAskUpdate, (event, input) => {
     if (fromShell(event)) screenPointManager?.handleUpdate(input);
@@ -528,7 +651,7 @@ if (!app.requestSingleInstanceLock()) {
     diag.error("app", "child process gone", { type: details.type, reason: details.reason, exitCode: details.exitCode, name: details.name, serviceName: details.serviceName });
   });
   app.on("render-process-gone", (_event, contents, details) => {
-    if (mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents) return; // logged by the window
+    if (shellWebContentsIds.has(contents.id)) return; // logged by the shell window
     diag.warn("browser", "tab render process gone", { reason: details.reason, exitCode: details.exitCode, url: urlSummary(contents.getURL()) });
   });
 
@@ -550,7 +673,7 @@ if (!app.requestSingleInstanceLock()) {
       diag.warn("app", "could not register helm:// protocol handler", { error: error instanceof Error ? error.message : String(error) });
     }
     mainWindow = createWindow();
-    rewriteShellOrigin(mainWindow);
+    rewriteShellOrigin();
     permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {
       onChanged: (snapshot) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -566,9 +689,9 @@ if (!app.requestSingleInstanceLock()) {
         browserManager?.sendTestNotification();
       },
     });
-    // Allow Helm's own shell frame to access mic/camera/screen for Dictation & Clips (subject to OS permissions).
+    // Allow Helm's own shell frames (main and pop-outs) mic/camera/screen for Dictation & Clips (subject to OS permissions).
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
-      if (mainWindow && contents === mainWindow.webContents) {
+      if (shellWebContentsIds.has(contents.id)) {
         callback(permission === "media" || permission === "display-capture" || permission === "clipboard-read" || permission === "clipboard-sanitized-write");
         return;
       }
@@ -583,6 +706,7 @@ if (!app.requestSingleInstanceLock()) {
       permissions: permissionsManager,
       nativeUserAgent,
       onPointAsk: () => { void screenPointManager?.start(); },
+      createPopoutWindow,
     });
     dictationManager = new DictationManager(mainWindow, {
       activeBrowserContents: () => browserManager?.visibleContents(),

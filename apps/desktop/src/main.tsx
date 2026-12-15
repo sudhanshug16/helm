@@ -1,6 +1,8 @@
 import { createRoot } from "react-dom/client";
 import { AppShell } from "./components/AppShell";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { PopoutShell } from "./components/PopoutShell";
+import { popoutTargetFromSearch } from "./lib/popout";
 import { installRendererDiagnostics } from "./lib/renderer-diagnostics";
 import { initRendererSentry } from "./lib/sentry";
 import "./styles.css";
@@ -11,4 +13,6 @@ void initRendererSentry();
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Helm app root is missing.");
-createRoot(root).render(<ErrorBoundary><AppShell /></ErrorBoundary>);
+// A pop-out window (`?popout=app:<id>` / `?popout=section:<id>`) shows just that target; otherwise the main window.
+const popout = popoutTargetFromSearch(window.location.search);
+createRoot(root).render(<ErrorBoundary>{popout ? <PopoutShell target={popout} /> : <AppShell />}</ErrorBoundary>);

@@ -700,7 +700,7 @@ describe("visual scope highlighting", () => {
     expect(slack).toMatch(/class="icon-btn size-5 pointer-events-none opacity-0"[^>]*aria-label="New tab in Slack"/);
     const view = renderToStaticMarkup(<BrowserView />);
     expect(view).toContain('data-nav-scope="item"');
-    expect(view).toMatch(/data-scope-edge="true" class="h-px shrink-0 transition-colors bg-\[color-mix/);
+    expect(view).toMatch(/data-webapp-chrome="app_slack" class="[^"]*shadow-\[inset_0_1px_0_color-mix/);
   });
 
   test("⌘ held, item scope (3-tab Browser): keycaps 1–3 on the Browser tabs in sidebar order; close buttons step aside", () => {

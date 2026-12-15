@@ -121,15 +121,15 @@ describe("browser chrome polish", () => {
     expect(renderToStaticMarkup(<LoadingStrip loading={false} />)).toBe("");
   });
 
-  test("Web App mode: full-width frameless viewport with no right gutter and a zero-shift overlaid top loading bar", () => {
+  test("Web App mode: browser chrome header with a zero-shift loading strip along its bottom edge", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp], nativeBrowser: fakeNative,
       browserTabs: [tab({ tabId: 8, url: "https://noscrubsgroup.slack.com/client", appId: "app_slack", loading: false })],
     });
     const idleHtml = renderToStaticMarkup(<BrowserView />);
-    expect(idleHtml).toContain('data-webapp-frameless="app_slack"');
+    expect(idleHtml).toContain('data-webapp-mode="app_slack"');
     expect(idleHtml).not.toContain("data-ask-agent-edge");
-    expect(idleHtml).not.toContain("<header");
+    expect(idleHtml).toMatch(/<header data-drag-region="true" data-webapp-chrome="app_slack" class="[^"]*h-\[52px\][^"]*pr-\[calc\(0\.75rem\+var\(--wc-pad,0px\)\)\]/);
     expect(idleHtml).not.toContain("data-loading-strip");
     expect(idleHtml).not.toContain("data-tab-status");
 
@@ -138,9 +138,11 @@ describe("browser chrome polish", () => {
     });
     const loadingHtml = renderToStaticMarkup(<BrowserView />);
     expect(loadingHtml).toContain('data-loading-strip="true"');
-    expect(loadingHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*top-0/);
+    expect(loadingHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*bottom-0/);
     expect(loadingHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
-    expect(loadingHtml.indexOf('data-loading-strip="true"')).toBeLessThan(loadingHtml.indexOf('data-native-tab="8"'));
+    // Inside the header (before its close), above the native viewport.
+    expect(loadingHtml.indexOf('data-loading-strip="true"')).toBeLessThan(loadingHtml.indexOf("</header>"));
+    expect(loadingHtml.indexOf("</header>")).toBeLessThan(loadingHtml.indexOf('data-native-tab="8"'));
   });
 
   test("pinned tabs explain how to unpin", () => {

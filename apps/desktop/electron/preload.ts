@@ -175,6 +175,12 @@ const bridge: HelmDesktopBridge = {
     take: () => invoke(IPC.deepLinkTake),
     onLink: (listener) => subscribe(EVENTS.deepLink, listener),
   },
+  popout: {
+    open: (key) => invoke(IPC.popoutOpen, key),
+    dock: (key) => invoke(IPC.popoutDock, key),
+    list: () => invoke(IPC.popoutList),
+    onChanged: (listener) => subscribe(EVENTS.popoutsChanged, listener),
+  },
   navHistory: {
     input: (direction, source) => ipcRenderer.send(IPC.navHistoryInput, { direction, source }),
     onCommand: (listener) => subscribe(EVENTS.navHistory, listener),

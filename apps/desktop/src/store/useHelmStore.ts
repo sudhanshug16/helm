@@ -24,7 +24,10 @@ import {
   type BrowserTabMeta,
 } from "../lib/browser-features";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
-import { getDesktopBridge, type DesktopBrowserApi, type DesktopTabNavigateInput, type DesktopTabOpenInput } from "../lib/desktop-bridge";
+import { getDesktopBridge, type DesktopBrowserApi, type DesktopOpenSectionTarget, type DesktopTabNavigateInput, type DesktopTabOpenInput } from "../lib/desktop-bridge";
+import {
+  isTargetPoppedOut, parsePopoutKey, popoutKeyForApp, poppedOutAppIds, popoutTargetFromSearch, type PopoutKey, type PopoutTarget,
+} from "../lib/popout";
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
@@ -35,6 +38,19 @@ import {
   EMPTY_NAV_HISTORY, locationOf, navLocationLabel, peekNavHistory, recordNavLocation, replaceCurrentLocation, stepNavHistory,
   type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
+
+/** The pop-out this shell window was opened for (`?popout=<key>`); undefined in the main window, a browser and tests. */
+const initialPopoutTarget = (): PopoutTarget | undefined =>
+  popoutTargetFromSearch(typeof window !== "undefined" && window.location ? window.location.search : "");
+
+/** A pop-out window always shows its own target: the section (and Web App) it was opened for. */
+export function popoutView(target: PopoutTarget | undefined): Partial<Pick<HelmState, "section" | "activeAppId">> {
+  if (!target) return {};
+  return target.kind === "app" ? { section: "app", activeAppId: target.appId } : { section: target.section, activeAppId: undefined };
+}
+
+/** `poppedOutTargets` and the legacy `poppedOutApps` list, always in sync. */
+const poppedOutState = (keys: readonly PopoutKey[]) => ({ poppedOutTargets: [...keys], poppedOutApps: poppedOutAppIds(keys) });
 
 /** A transport that can also reach daemon system methods (the real client); test transports may not. */
 type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
@@ -425,8 +441,19 @@ interface HelmStore extends Snapshot {
   appUnread: Record<string, number>;
   /** Live unread badge state per Web App (from navigator.setAppBadge / document.title). */
   appBadges: Record<string, WebAppBadge>;
-  /** Web App IDs currently popped out into standalone Electron windows. */
+  /**
+   * The pop-out this shell window shows (`?popout=app:<id>` / `?popout=section:<id>`; see `lib/popout.ts`).
+   * Undefined in the main window. A pop-out never owns app-wide singletons (pod bridge, Web App sync, local pod).
+   */
+  popoutTarget?: PopoutTarget;
+  /** Every target currently popped out into its own window (Web Apps and sections). */
+  poppedOutTargets: PopoutKey[];
+  /** Web App IDs currently popped out into standalone Electron windows (always `poppedOutTargets`' `app:` ids). */
   poppedOutApps: string[];
+  /** Pop a Web App or section out into its own window (or bring its window to the front). */
+  popOutTarget(key: PopoutKey): Promise<void>;
+  /** Close a target's pop-out window and show it in the main window again. */
+  dockTarget(key: PopoutKey): Promise<void>;
   /** Pop a Web App out into its own standalone OS window (or focus it if already popped out). */
   popOutWebApp(appId: string): Promise<void>;
   /** Dock a popped-out Web App back into Helm's main window. */
@@ -539,7 +566,9 @@ async function allPages<T>(
 }
 
 /** Hydrate everything a live view needs from one pod (exported for tests). */
-export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
+export async function snapshot(
+  rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: { syncWebApps?: boolean } = {},
+): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
   const [tasks, { roles, defaultRoleId }, projectsResult, ...extras] = await Promise.all([
     allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
@@ -571,7 +600,8 @@ export async function snapshot(rpc: SnapshotTransport, signal: AbortSignal, nati
     ] as const),
   ] as const);
   const [threads, decisions, runs, pods, quiet, blocks, rules, connectors, allowances, proposals, events, sync, updates, mcp, episodes, facts, secretRequests, webApps, browser] = extras[0];
-  if (webApps.status === "fulfilled") native?.setWebApps?.(webApps.value.apps);
+  // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
+  if (webApps.status === "fulfilled" && opts.syncWebApps !== false) native?.setWebApps?.(webApps.value.apps);
   return {
     tasks, roles, defaultRoleId,
     ...(projectsResult && { projects: projectsResult }),
@@ -786,6 +816,30 @@ const settleNavScope = (navScope: NavScope) => {
 };
 
 export const useHelmStore = create<HelmStore>()((set, get) => {
+  const popoutTarget = initialPopoutTarget();
+  /** App-wide singletons (pod bridge, Web App sync, local pod, client self-update) run in the main window only. */
+  const isMainWindow = () => !get().popoutTarget;
+  /** Sync the configured Web Apps into the main process (link routing, preloading, tray): main window only. */
+  const syncNativeWebApps = (native: DesktopBrowserApi | undefined, apps: readonly WebApp[]) => {
+    if (isMainWindow()) native?.setWebApps?.(apps);
+  };
+  /**
+   * Main process → shell: show a section (a Browser tab, Settings pages, or a section docked back from its pop-out).
+   * A pop-out only follows Browser tab routes in its own Browser window; it never switches away from its target.
+   */
+  const openDesktopSection = (target: DesktopOpenSectionTarget) => {
+    const popout = get().popoutTarget;
+    if (popout) {
+      if (popout.kind === "section" && popout.section === "browser" && target.section === "browser") get().openBrowser(target.tabId);
+      return;
+    }
+    if (target.section === "settings-browser") get().openSettings("browser");
+    else if (target.section === "settings-permissions") get().openSettings("permissions");
+    else if (target.section === "browser") get().openBrowser(target.tabId);
+    else if (target.section === "settings") get().openSettings();
+    else if (target.section === "macros") get().openApps();
+    else get().navigate(target.section);
+  };
   let syncRefresh: ReturnType<typeof setTimeout> | undefined;
   const seenUpdateCommands = new Set<string>();
   const accept = (event: HelmStreamEvent) => {
@@ -911,6 +965,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
+    popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0,
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
@@ -928,7 +983,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (get().navModHeld !== held) set({ navModHeld: held });
       navScopeLock.setModHeld(held);
     },
-    activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutApps: [],
+    activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutTargets: [], poppedOutApps: [],
     browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
@@ -948,7 +1003,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       unbindNativeBrowser?.();
       if (api) {
         const unsubTabs = api.onTabsChanged((browserTabs) => set({ browserTabs, browserAvailable: true, browserEngine: "electron", browserError: undefined }));
-        const unsubRoute = api.onAppRoute?.((route) => { get().openWebApp(route.appId, route.tabId); });
+        const unsubRoute = api.onAppRoute?.((route) => {
+          const target = get().popoutTarget;
+          if (!target) {
+            get().openWebApp(route.appId, route.tabId);
+            return;
+          }
+          // A Web App's pop-out follows routes to its own tabs; other pop-outs never switch away from their target.
+          if (target.kind === "app" && route.appId === target.appId && route.tabId !== undefined) {
+            set((state) => ({ activeAppTabs: { ...state.activeAppTabs, [target.appId]: route.tabId! } }));
+          }
+        });
         const unsubNotif = api.onNotification?.((notification) => set((state) => {
           const viewingApp = state.section === "app" && state.activeAppId === notification.appId;
           const appUnread = notification.appId && !viewingApp
@@ -962,7 +1027,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const unsubBadge = api.onAppBadge?.((badge) => set((state) => ({
           appBadges: { ...state.appBadges, [badge.appId]: { count: badge.count, hasDot: badge.hasDot } },
         })));
-        const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set({ poppedOutApps }));
+        // Legacy Web App list (older preloads): keep the section keys, replace the app keys.
+        const unsubPopout = api.onPopoutChanged?.((poppedOutApps) => set((state) => poppedOutState([
+          ...state.poppedOutTargets.filter((key) => parsePopoutKey(key)?.kind !== "app"),
+          ...poppedOutApps.map(popoutKeyForApp),
+        ])));
+        const popouts = getDesktopBridge()?.popout;
+        const unsubPopouts = popouts?.onChanged((keys) => set(poppedOutState(keys)));
         const unsubUrlCopied = api.onUrlCopied?.(() => get().notify("Copied URL"));
         const unsubTrayDisabled = api.onTrayDisabled?.((appId) => {
           const app = get().webApps.find((item) => item.id === appId);
@@ -986,17 +1057,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const unsubPrefs = api.onPrefsChanged?.((browserPrefs) => set({ browserPrefs }));
         const unsubExtensions = api.onExtensionsChanged?.((browserExtensions) => set({ browserExtensions }));
         const unsubTargetUrl = api.onTargetUrl?.(({ url }) => set({ browserTargetUrl: url }));
-        const unsubOpenSection = api.onOpenSection?.((target) => {
-          if (target.section === "settings-browser") get().openSettings("browser");
-          else if (target.section === "settings-permissions") get().openSettings("permissions");
-          else get().openBrowser(target.tabId);
-        });
+        const unsubOpenSection = api.onOpenSection?.((target) => openDesktopSection(target));
         unbindNativeBrowser = () => {
           unsubTabs();
           unsubRoute?.();
           unsubNotif?.();
           unsubBadge?.();
           unsubPopout?.();
+          unsubPopouts?.();
           unsubUrlCopied?.();
           unsubTrayDisabled?.();
           unsubFind?.();
@@ -1008,7 +1076,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           unsubTargetUrl?.();
           unsubOpenSection?.();
         };
-        api.setWebApps?.(get().webApps);
+        syncNativeWebApps(api, get().webApps);
+        void popouts?.list().then((keys) => { if (get().nativeBrowser === api) set(poppedOutState(keys)); }).catch(() => {});
         void api.listBookmarks?.().then((browserBookmarks) => { if (get().nativeBrowser === api) set({ browserBookmarks }); }).catch(() => {});
         void api.listDownloads?.().then((browserDownloads) => { if (get().nativeBrowser === api) set({ browserDownloads }); }).catch(() => {});
         void api.getPrefs?.().then((browserPrefs) => { if (get().nativeBrowser === api) set({ browserPrefs }); }).catch(() => {});
@@ -1088,18 +1157,33 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       state.openBrowser(next.tabId);
       void state.updateBrowserTab({ tabId: next.tabId, active: true }).catch(() => {});
     },
-    popOutWebApp: async (appId) => {
+    popOutTarget: async (key) => {
+      const popouts = getDesktopBridge()?.popout;
+      if (popouts) {
+        set(poppedOutState((await popouts.open(key)).poppedOut));
+        return;
+      }
+      // Older preloads pop out Web Apps only.
+      const target = parsePopoutKey(key);
       const native = get().nativeBrowser;
-      if (!native?.popOutApp) return;
-      const { poppedOut } = await native.popOutApp(appId);
-      set({ poppedOutApps: poppedOut });
+      if (target?.kind !== "app" || !native?.popOutApp) return;
+      const { poppedOut } = await native.popOutApp(target.appId);
+      set((state) => poppedOutState([...state.poppedOutTargets.filter((item) => parsePopoutKey(item)?.kind !== "app"), ...poppedOut.map(popoutKeyForApp)]));
     },
-    dockWebApp: async (appId) => {
+    dockTarget: async (key) => {
+      const popouts = getDesktopBridge()?.popout;
+      if (popouts) {
+        set(poppedOutState((await popouts.dock(key)).poppedOut));
+        return;
+      }
+      const target = parsePopoutKey(key);
       const native = get().nativeBrowser;
-      if (!native?.dockApp) return;
-      const { poppedOut } = await native.dockApp(appId);
-      set({ poppedOutApps: poppedOut });
+      if (target?.kind !== "app" || !native?.dockApp) return;
+      const { poppedOut } = await native.dockApp(target.appId);
+      set((state) => poppedOutState([...state.poppedOutTargets.filter((item) => parsePopoutKey(item)?.kind !== "app"), ...poppedOut.map(popoutKeyForApp)]));
     },
+    popOutWebApp: (appId) => get().popOutTarget(popoutKeyForApp(appId)),
+    dockWebApp: (appId) => get().dockTarget(popoutKeyForApp(appId)),
     navigate: (section) => set({ section, taskId: undefined, ...settleNavScope(section === "browser" || section === "app" ? "item" : "global") }),
     openBrowser: (tabId) => set((state) => ({
       section: "browser",
@@ -1183,20 +1267,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         native ? nativeTabsList(native) : get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
       ]);
       if (session === get().session) {
-        native?.setWebApps?.(apps.apps);
+        syncNativeWebApps(native, apps.apps);
         set({ webApps: apps.apps, ...browserFields(tabs) });
       }
     },
     upsertWebApp: async (input) => {
       const { app, apps } = await get().callSystem("browser.apps.upsert", { app: input });
-      get().nativeBrowser?.setWebApps?.(apps);
+      syncNativeWebApps(get().nativeBrowser, apps);
       set({ webApps: apps });
       return app;
     },
     deleteWebApp: async (id) => {
       const { apps } = await get().callSystem("browser.apps.delete", { id });
       const native = get().nativeBrowser;
-      native?.setWebApps?.(apps);
+      syncNativeWebApps(native, apps);
       const appTabs = native ? get().browserTabs.filter((tab) => tab.appId === id) : [];
       for (const appTab of appTabs) {
         void native!.closeTab(appTab.tabId).then(({ tabs }) => set({ browserTabs: tabs }), () => {});
@@ -1213,7 +1297,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           activeAppTabs,
           appUnread,
           appBadges,
-          poppedOutApps: state.poppedOutApps.filter((item) => item !== id),
+          ...poppedOutState(state.poppedOutTargets.filter((key) => key !== popoutKeyForApp(id))),
           ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
         };
       });
@@ -1417,9 +1501,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     disconnect: () => {
       get().stop();
-      void get().nativeBrowser?.disconnectPodBridge().catch(() => {});
+      if (isMainWindow()) void get().nativeBrowser?.disconnectPodBridge().catch(() => {});
       set({ ...emptySnapshot(), mode: "idle", probing: false, findingPod: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
-        issueCode: undefined, hasToken: false, connectedPodId: undefined, updateClient: undefined, session: get().session + 1, ...clearedView() });
+        issueCode: undefined, hasToken: false, connectedPodId: undefined, updateClient: undefined, session: get().session + 1, ...clearedView(),
+        ...popoutView(get().popoutTarget) });
     },
     start: async () => {
       get().stop();
@@ -1431,7 +1516,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       // A pod pinned to a remote URL stays pinned: nothing local starts.
       const { localPodRuntime, localPodAutoStart, origin } = get();
       const target = config.mode === "pinned" ? config.pinnedUrl ?? origin : origin;
-      if (localPodRuntime.available() && localPodAutoStart && (config.mode === "auto" || isLoopbackUrl(target))) {
+      // The main window owns the local engine: a pop-out just connects to whatever is running.
+      if (isMainWindow() && localPodRuntime.available() && localPodAutoStart && (config.mode === "auto" || isLoopbackUrl(target))) {
         set({ startingLocalPod: true });
         try {
           const localPod = await localPodRuntime.ensure();
@@ -1478,7 +1564,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     startLocalPod: async () => {
       const runtime = get().localPodRuntime;
-      if (!runtime.available() || get().startingLocalPod) return get().localPod;
+      if (!isMainWindow() || !runtime.available() || get().startingLocalPod) return get().localPod;
       set({ startingLocalPod: true });
       try {
         const localPod = await runtime.ensure();
@@ -1566,6 +1652,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           else accept(event);
           return;
         }
+        // One self-update per app: only the main window acts on update commands.
+        if (!isMainWindow()) return;
         const { command } = event;
         const { updateClient, clientUpdating } = get();
         if (!updateClient?.canSelfUpdate || clientUpdating || seenUpdateCommands.has(command.commandId) ||
@@ -1580,7 +1668,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }).finally(() => set({ clientUpdating: undefined, clientUpdateProgress: undefined }));
       };
       set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,
-        issue: undefined, issueCode: undefined, updateClient: undefined, hasToken: !!token, connectedPodId: undefined, session: get().session + 1, ...clearedView() });
+        issue: undefined, issueCode: undefined, updateClient: undefined, hasToken: !!token, connectedPodId: undefined, session: get().session + 1, ...clearedView(),
+        ...popoutView(get().popoutTarget) });
       /** Remember the connected pod, its mesh view, and a working hand-entered token in the shared config. */
       const rememberPods = (podId: string, meshPods: PodNode[] | undefined) => {
         const self = meshPods?.find((pod) => pod.id === podId);
@@ -1605,7 +1694,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const refresh = async () => {
         pendingEvents = [];
         try {
-          const data = await snapshot(live, signal, get().nativeBrowser);
+          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow() });
           if (epoch !== current) return;
           set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
@@ -1656,19 +1745,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             },
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
-          const data = await snapshot(live, signal, get().nativeBrowser);
+          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow() });
           if (epoch !== current) return;
           refreshLive = async () => {
             await refreshing;
             if (epoch === current) await refreshOnce();
           };
           set({ ...emptySnapshot(), ...data, mode: "live", probing: false, issue: undefined, issueCode: undefined,
-            session: get().session + 1, ...clearedView(),
+            session: get().session + 1, ...clearedView(), ...popoutView(get().popoutTarget),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, get().activeProjectId) }) });
           retryProbe = undefined;
           rememberPods(health.podId, data.pods);
-          // Hand Helm Desktop's native tabs to this pod's agents (loopback pods pair via helmd's owner token).
-          void get().nativeBrowser?.connectPodBridge({ origin, ...(token && { token }) }).catch(() => {});
+          // Hand Helm Desktop's native tabs to this pod's agents (loopback pods pair via helmd's owner token). Main window only.
+          if (isMainWindow()) void get().nativeBrowser?.connectPodBridge({ origin, ...(token && { token }) }).catch(() => {});
           if (opts.notice) get().notify(opts.notice);
           const events = pendingEvents;
           pendingEvents = undefined;
@@ -1942,7 +2031,11 @@ export function navWorld(state: HelmState): NavWorld {
  * page history. Undefined on native views, the Browser start page and a popped-out Web App's placeholder.
  */
 export function navTab(state: HelmState): PodBrowserTab | undefined {
-  if (state.section === "app" && state.activeAppId && state.poppedOutApps.includes(state.activeAppId)) return undefined;
+  // The main window shows a placeholder for a popped-out Web App / Browser; the pop-out window itself shows the page.
+  if (!state.popoutTarget) {
+    if (state.section === "app" && state.activeAppId && state.poppedOutApps.includes(state.activeAppId)) return undefined;
+    if (state.section === "browser" && isTargetPoppedOut(state.poppedOutTargets ?? [], "section:browser")) return undefined;
+  }
   return state.section === "app" || state.section === "browser" ? currentTab(state) : undefined;
 }
 
@@ -1990,4 +2083,20 @@ export function startNavHistoryTracking(): () => void {
   };
   observe(useHelmStore.getState());
   return useHelmStore.subscribe(observe);
+}
+
+/** Whether this build can pop targets out into their own windows (a native browser, or the shell's pop-out bridge). */
+export function canPopOut(state: Pick<HelmState, "nativeBrowser">): boolean {
+  return !!state.nativeBrowser || !!getDesktopBridge()?.popout;
+}
+
+/**
+ * Whether `key` currently lives in a separate pop-out window (so the main window renders a placeholder instead).
+ * Always false inside a pop-out window. Web Apps also honour the legacy `poppedOutApps` list.
+ */
+export function shownElsewhere(state: Pick<HelmState, "popoutTarget" | "poppedOutTargets" | "poppedOutApps">, key: PopoutKey): boolean {
+  if (state.popoutTarget) return false;
+  if (isTargetPoppedOut(state.poppedOutTargets ?? [], key)) return true;
+  const target = parsePopoutKey(key);
+  return target?.kind === "app" && (state.poppedOutApps ?? []).includes(target.appId);
 }

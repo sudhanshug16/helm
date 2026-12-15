@@ -66,6 +66,7 @@ describe("⇧⌘C / Ctrl+Shift+C inside a focused tab (main process)", () => {
   function harness(opts: { url?: string; appId?: string; visible?: boolean; poppedOut?: boolean; platform?: NodeJS.Platform } = {}) {
     Object.defineProperty(process, "platform", { value: opts.platform ?? "linux" });
     const sent: { channel: string; payload: unknown }[] = [];
+    const popSent: { channel: string; payload: unknown }[] = [];
     let shellFocused = 0;
     let pageFocused = 0;
     const url = opts.url ?? "https://app.slack.com/client/T1/C2";
@@ -81,22 +82,23 @@ describe("⇧⌘C / Ctrl+Shift+C inside a focused tab (main process)", () => {
         },
       },
     };
-    const self = {
+    // A popped-out Web App lives in its own shell window, showing tab 7.
+    const popWin = { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => popSent.push({ channel, payload }) } };
+    const self = Object.assign(Object.create(proto), {
       disposed: false,
       visibleId: opts.visible === false || opts.poppedOut ? undefined : 7,
-      popouts: new Map(opts.poppedOut ? [["app_slack", { window: {}, tabId: 7 }]] : []),
+      popouts: new Map(opts.poppedOut ? [["app:app_slack", { key: "app:app_slack", window: popWin, visibleId: 7 }]] : []),
       win: { isDestroyed: () => false, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
       focusShell: () => { shellFocused++; },
       setZoom: () => {},
-      copyTabUrl: proto.copyTabUrl,
-    };
+    });
     const press = (input: Partial<{ key: string; meta: boolean; control: boolean; alt: boolean; shift: boolean; isAutoRepeat: boolean }>) => {
       let prevented = false;
       const event = { preventDefault: () => { prevented = true; } };
       proto.handleInput.call(self, tab, event, { type: "keyDown", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false, ...input });
       return prevented;
     };
-    return { press, sent, shellFocused: () => shellFocused, pageFocused: () => pageFocused };
+    return { press, sent, popSent, shellFocused: () => shellFocused, pageFocused: () => pageFocused };
   }
   test("Web App tab (Linux): Ctrl+Shift+C copies the live URL, toasts in the shell, and keeps focus on the page", () => {
     const h = harness({ appId: "app_slack" });
@@ -132,11 +134,12 @@ describe("⇧⌘C / Ctrl+Shift+C inside a focused tab (main process)", () => {
     expect(linux.shellFocused() + mac.shellFocused()).toBe(0);
   });
 
-  test("popped-out Web App window: copies to the OS clipboard without pinging the hidden main-window toast", () => {
+  test("popped-out Web App window: copies to the OS clipboard and toasts in the pop-out, never the hidden main window", () => {
     const h = harness({ appId: "app_slack", poppedOut: true });
     expect(h.press({ key: "C", control: true, shift: true })).toBe(true);
     expect(mockClipboardWrites).toEqual(["https://app.slack.com/client/T1/C2"]);
     expect(h.sent).toEqual([]);
+    expect(h.popSent).toEqual([{ channel: "helm-browser-url-copied", payload: { url: "https://app.slack.com/client/T1/C2" } }]);
     expect(h.shellFocused()).toBe(0);
   });
 

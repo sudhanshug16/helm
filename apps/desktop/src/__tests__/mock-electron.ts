@@ -73,7 +73,7 @@ export function installMockElectron(): void {
     powerMonitor: { on: () => {} },
     powerSaveBlocker: { start: () => 0, stop: () => {}, isStarted: () => false },
     Tray: class {},
-    app: { getPath: () => "/tmp", getVersion: () => "0.0.0", isPackaged: false, isReady: () => false, whenReady: () => new Promise(() => {}), on: () => {}, once: () => {} },
+    app: { getPath: () => "/tmp", getVersion: () => "0.0.0", isPackaged: false, isReady: () => false, whenReady: () => new Promise(() => {}), on: () => {}, once: () => {}, focus: () => {} },
     session: { fromPartition: () => ({}) },
     ipcMain: { handle: () => {}, on: () => {} },
     webContents: { fromId: () => undefined },

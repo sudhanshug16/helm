@@ -415,10 +415,11 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
     expect(manager).toContain('this.win.webContents.on("before-input-event", this.onShellKey)');
     expect(manager).toContain('this.win.webContents.removeListener("before-input-event", this.onShellKey)');
     expect(manager).toContain('contents.on("focus", () => this.onTabFocus(tab));');
-    // The on-screen tab claims focus; a hidden (non-popped-out) tab that grabbed it hands it straight back.
-    expect(manager).toMatch(/if \(this\.visibleId === tab\.info\.tabId\) \{\s*this\.focus\.tabFocused\(true\);\s*return;\s*\}\s*if \(\[\.\.\.this\.popouts\.values\(\)\]\.some\(\(pop\) => pop\.tabId === tab\.info\.tabId\)\) return;\s*this\.focus\.focusStolen\(\);/);
-    // ⌘P / ⌘J / ⌘L / ⌘F / ⌘Y and "Site Permissions…" are explicit, intentional shell hand-offs.
-    expect(manager).toContain('if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") this.focusShell();');
+    // The on-screen tab claims focus; a hidden tab that grabbed it hands it straight back — each through the
+    // FocusController of the window hosting the tab (main or pop-out).
+    expect(manager).toMatch(/const host = this\.hostForTab\(tab\);\s*if \(host\.visibleId === tab\.info\.tabId\) \{\s*host\.focus\.tabFocused\(true\);\s*return;\s*\}\s*host\.focus\.focusStolen\(\);/);
+    // ⌘P / ⌘J / ⌘L / ⌘F / ⌘Y and "Site Permissions…" are explicit, intentional shell hand-offs (to the tab's own shell).
+    expect(manager).toContain('if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") this.focusShell(host);');
     // The only direct shell focus is one helper, used by focusShell() (which records the intent first)
     // and by FocusController restoring a shell owner whose focus a hidden view grabbed.
     expect(manager.match(/this\.win\.webContents\.focus\(\)/g)?.length).toBe(1);
@@ -432,7 +433,7 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
   test("renderer can hand focus back to the page without re-activating (no route echo)", () => {
     expect(read("electron/channels.ts")).toContain('browserFocusTab: "helm:browser:focus-tab"');
     expect(read("electron/preload.ts")).toContain("focusTab: (tabId) => ipcRenderer.send(IPC.browserFocusTab, tabId)");
-    expect(read("electron/main.ts")).toContain("browserManager?.focusTab(Number(tabId))");
+    expect(read("electron/main.ts")).toContain("browserManager?.focusTab(Number(tabId), event.sender)");
     const view = read("src/views/BrowserView.tsx");
     expect(view).toContain("useRefocusTabOnClose(drawerOpen,");
     expect(view).toContain("useRefocusTabOnClose(findOpen,");
@@ -442,8 +443,10 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
 
   test("hiding a visible Web App / Browser tab hands keyboard focus back to the shell when the window is focused", () => {
     const manager = read("electron/browser-manager.ts");
-    // Switching from Slack/Admin → Board / Inbox / Macros / Settings hides the focused WebContentsView.
+    // Switching from Slack/Admin → Board / Inbox / Automations / Settings hides the focused WebContentsView.
     // Explicitly calling focusShell() (only while win.isFocused()) ensures ⌘1–9 keep working immediately.
-    expect(manager).toMatch(/if \(prev && !this\.disposed && !this\.win\.isDestroyed\(\) && this\.win\.isFocused\(\)\) this\.focusShell\(\);\s*else this\.focus\.releaseToShell\(\);/);
+    // `win` / `host` are the window whose shell called `setBounds` (main or pop-out).
+    expect(manager).toContain("const win = host.window;");
+    expect(manager).toMatch(/if \(prev && !this\.disposed && !win\.isDestroyed\(\) && win\.isFocused\(\)\) this\.focusShell\(host\);\s*else host\.focus\.releaseToShell\(\);/);
   });
 });

@@ -63,6 +63,25 @@ type InternalBrowserActionApi = {
   onUpdate: () => void;
 };
 
+/** The slice of `electron-chrome-extensions`' internal tab store `moveTabToWindow` re-points (checked at runtime). */
+interface TabStoreInternals {
+  tabs?: unknown;
+  windows?: unknown;
+  tabToWindow?: unknown;
+  addWindow?: unknown;
+}
+
+type CheckedTabStore = {
+  tabs: Set<WebContents>;
+  windows: Set<BrowserWindow>;
+  tabToWindow: WeakMap<WebContents, BrowserWindow>;
+  addWindow(win: BrowserWindow): void;
+};
+
+const isTabStore = (store: TabStoreInternals | undefined): store is CheckedTabStore =>
+  !!store && store.tabs instanceof Set && store.windows instanceof Set && store.tabToWindow instanceof WeakMap
+  && typeof store.addWindow === "function";
+
 export class ExtensionManager {
   private readonly chromeExt?: ElectronChromeExtensions;
   private readonly managed = new Map<string, ManagedExtension>();
@@ -264,6 +283,42 @@ export class ExtensionManager {
     }
     this.hostSyncDepth++;
     try { this.chromeExt?.removeTab(wc); } catch { /* ignore */ } finally {
+      this.hostSyncDepth--;
+    }
+  }
+
+  /**
+   * A tab's view moved to another window (popped out / docked back): re-associate it so extension popups,
+   * `chrome.windows` and `chrome.tabs` anchor to the window it lives in now. Runs under `hostSyncDepth`,
+   * so the move never echoes `selectTab` / `removeTab` back to Helm as a user action.
+   */
+  moveTabToWindow(wc: WebContents, win: BrowserWindow): void {
+    if (!this.chromeExt || wc.isDestroyed() || win.isDestroyed()) return;
+    this.hostSyncDepth++;
+    try {
+      const store = (this.chromeExt as unknown as { ctx?: { store?: TabStoreInternals } }).ctx?.store;
+      if (isTabStore(store)) {
+        // Re-point the tab in place: re-adding it would re-run the library's per-tab observers (duplicate listeners).
+        if (!store.tabs.has(wc)) {
+          this.chromeExt.addTab(wc, win);
+        } else {
+          const previous = store.tabToWindow.get(wc);
+          store.tabToWindow.set(wc, win);
+          store.addWindow(win);
+          // Like the library's own `removeTab`: a window left without tabs is no longer tracked. Otherwise its
+          // `closed` handler would call `destroy()` on the already-closed window.
+          if (previous && previous !== win && ![...store.tabs].some((tab) => store.tabToWindow.get(tab) === previous)) {
+            store.windows.delete(previous);
+          }
+        }
+      } else {
+        this.chromeExt.removeTab(wc);
+        this.chromeExt.addTab(wc, win);
+      }
+      // Adding a tab activates it inside the library: restore the real active tab.
+      const active = this.activeWebContents;
+      if (active && active !== wc && !active.isDestroyed()) this.chromeExt.selectTab(active);
+    } catch { /* ignore */ } finally {
       this.hostSyncDepth--;
     }
   }

@@ -18,19 +18,21 @@ import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
-import { copyableTabUrl, currentTab, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
+import { copyableTabUrl, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import { isScopeStepUpShortcut, navModifierHeldAfter, navModifierKey, resolveScopedNumber } from "../lib/nav-scope";
 import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
 } from "../lib/nav-history";
 import {
-  defaultRoleOf, errorText, navButtonState, navTab, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section,
+  defaultRoleOf, errorText, navButtonState, navTab, shownElsewhere, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section,
 } from "../store/useHelmStore";
+import { isPopoutSection, popoutKeyForApp, popoutKeyForSection, type PopoutKey, type PopoutSectionId } from "../lib/popout";
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
-import { AgentsNav, NavScopeFrame, PrimaryNav } from "./SidebarNav";
+import { AgentsNav, NavScopeFrame, PoppedOutMark, PrimaryNav, SidebarPopoutButton } from "./SidebarNav";
+import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
@@ -58,31 +60,38 @@ export const sections = [
 
 const platform = desktopPlatform();
 /** ⌘-based shortcuts on macOS (Helm Desktop, or a Mac browser in web mode); Ctrl-based elsewhere. */
-const macKeys = platform === "mac" || (platform === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
+export const macKeys = platform === "mac" || (platform === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
 
-function WindowControls() {
+/** Minimize / Maximize / Close for the frameless window on Windows / Linux, centred on the top bar (`height` px). */
+export function WindowControls({ height = 52 }: { height?: number } = {}) {
   const action = useAction();
   const bridge = getDesktopBridge();
   if (platform !== "desktop" || !bridge) return null;
   const win = () => bridge.window;
-  return <div className="fixed top-0 right-0 z-40 flex h-[52px] items-center gap-0.5 pr-2">
+  return <div className="fixed top-0 right-0 z-40 flex items-center gap-0.5 pr-2" style={{ height }} data-window-controls>
     <button className="icon-btn" title="Minimize" aria-label="Minimize window" onClick={() => void action.run(() => win().minimize())}><Minus size={14} /></button>
     <button className="icon-btn" title="Maximize" aria-label="Maximize or restore window" onClick={() => void action.run(() => win().toggleMaximize())}><Square size={11} /></button>
     <button className="icon-btn hover:bg-bad-soft hover:text-bad" title="Close" aria-label="Close window" onClick={() => void action.run(() => win().close())}><X size={15} /></button>
   </div>;
 }
 
-function NavItem({ icon: Icon, label, active, count, waiting, shortcut, onClick }: {
-  icon: LucideIcon; label: string; active: boolean; count?: number; waiting?: boolean; shortcut?: string; onClick: () => void;
+function NavItem({ icon: Icon, label, active, count, waiting, shortcut, popoutKey, onClick }: {
+  icon: LucideIcon; label: string; active: boolean; count?: number; waiting?: boolean; shortcut?: string; popoutKey?: PopoutKey; onClick: () => void;
 }) {
-  return <button type="button" onClick={onClick} aria-current={active ? "page" : undefined} title={shortcut ? `${label}  ${shortcut}` : label}
-    className={cx("group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors duration-100",
-      active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-    <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
-    <span className="flex-1 text-left">{label}</span>
-    {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your approval or input" />}
-    {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
-  </button>;
+  const roomForPopout = useHelmStore((state) => !!popoutKey && (!!state.nativeBrowser || !!getDesktopBridge()?.popout) && !state.navModHeld);
+  return <div className="group relative flex items-center rounded-md" data-nav-item={popoutKey}>
+    <button type="button" onClick={onClick} aria-current={active ? "page" : undefined} title={shortcut ? `${label}  ${shortcut}` : label}
+      className={cx("group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors duration-100",
+        roomForPopout && "group-hover:pr-7",
+        active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+      <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
+      <span className="flex-1 text-left">{label}</span>
+      {popoutKey && <PoppedOutMark popoutKey={popoutKey} />}
+      {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your approval or input" />}
+      {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
+    </button>
+    {popoutKey && <div className="absolute right-1.5 flex items-center gap-0.5"><SidebarPopoutButton popoutKey={popoutKey} label={label} /></div>}
+  </div>;
 }
 
 const opsFormat = new Intl.NumberFormat("en-US");
@@ -153,16 +162,37 @@ function UpdatePill() {
  * Where the toast goes. Native `WebContentsView` tabs paint above the page, so while one is on screen (Browser / Web App,
  * no modal hiding it) the toast docks in the sidebar rail instead of the bottom-center, where the tab would bury it.
  */
+/** Whether a native tab view is on screen in the main window (not handed to a pop-out window, no modal hiding it). */
+export function mainNativeVisible(state: HelmState): boolean {
+  if (!state.nativeBrowser || state.overlayModalCount > 0) return false;
+  if (state.section === "browser") return !shownElsewhere(state, popoutKeyForSection("browser"));
+  if (state.section === "app") return !state.activeAppId || !shownElsewhere(state, popoutKeyForApp(state.activeAppId));
+  return false;
+}
+
+/** The section the main window shows as a "open in a separate window" placeholder (Browser / Web Apps handle theirs in `BrowserView`). */
+export function poppedOutSectionOf(state: HelmState): PopoutSectionId | undefined {
+  if (!isPopoutSection(state.section) || state.section === "browser") return undefined;
+  return shownElsewhere(state, popoutKeyForSection(state.section)) ? state.section : undefined;
+}
+
 export function toastPlacement(input: { native: boolean; section: Section; overlayModalCount: number; dialogOpen: boolean }): "sidebar" | "center" {
   return input.native && (input.section === "browser" || input.section === "app") && input.overlayModalCount === 0 && !input.dialogOpen
     ? "sidebar" : "center";
 }
 
-export function Toast({ text, placement, onDismiss }: { text: string; placement: "sidebar" | "center"; onDismiss: () => void }) {
+/**
+ * `sidebar`: docked in the sidebar rail (a native tab covers the page area). `top`: over a pop-out window's header strip,
+ * which has no sidebar and whose native tab sits right below the header. `center`: bottom-center over the page.
+ */
+export type ToastPlacement = "sidebar" | "center" | "top";
+
+export function Toast({ text, placement, onDismiss }: { text: string; placement: ToastPlacement; onDismiss: () => void }) {
   return <div role="status" data-toast-dock={placement}
     className={cx("fixed z-[100] flex items-center gap-3 rounded-lg border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-fg shadow-pop animate-pop-in",
       placement === "sidebar" ? "bottom-[76px] left-2.5 w-[208px] items-start gap-2 pl-3 text-xs"
-        : "bottom-5 left-1/2 max-w-[min(520px,calc(100vw-32px))] -translate-x-1/2 text-sm")}>
+        : placement === "top" ? "top-1.5 left-1/2 max-w-[min(520px,calc(100vw-32px))] -translate-x-1/2 py-1.5 text-xs"
+          : "bottom-5 left-1/2 max-w-[min(520px,calc(100vw-32px))] -translate-x-1/2 text-sm")}>
     <span className={cx("min-w-0 flex-1", placement === "sidebar" && "pt-0.5 break-words")}>{text}</span>
     <button className="icon-btn size-6 shrink-0" aria-label="Dismiss notification" onClick={onDismiss}><X size={13} /></button>
   </div>;
@@ -185,7 +215,8 @@ async function copyUrl(url: string) {
  */
 export function handleCopyUrlShortcut(state: HelmState): boolean {
   if (state.mode !== "live") return false;
-  const url = copyableTabUrl(currentTab(state)?.url);
+  // `navTab`: the page this window shows (never a tab another window shows, nor one behind a placeholder).
+  const url = copyableTabUrl(navTab(state)?.url);
   if (!url) return false;
   void copyUrl(url);
   return true;
@@ -197,7 +228,7 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
  * Locked onto a multi-tab Web App / Browser (`"item"` scope), the number selects that item's n-th tab in
  * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first).
  * In `"global"` scope it follows the user's exact top-to-bottom sidebar order (Web Apps + Browser /
- * Board / Inbox / Macros in their custom order, followed by Agents). Landing on a Web App / Browser does not
+ * Board / Inbox / Automations in their custom order, followed by Agents). Landing on a Web App / Browser does not
  * lock onto its tabs right away: the lock waits until ⌘ / Ctrl is released and `SCOPE_LOCK_DEBOUNCE_MS`
  * passes without another jump, so holding ⌘ and tapping 1 → 2 → 3… zips past multi-tab items.
  */
@@ -270,7 +301,8 @@ export function shellBlurKeepsNavModifier(state: Pick<HelmState, "nativeBrowser"
  */
 export function handleBrowserShortcut(key: string, state: HelmState, shift = false): boolean {
   if (state.mode !== "live" || (typeof document !== "undefined" && document.querySelector("dialog[open]")) || state.overlayModalCount > 0) return false;
-  const tab = currentTab(state);
+  // The page on screen in THIS window: a Web App / Browser popped out of the main window is driven from its own window.
+  const tab = navTab(state);
   const fail = (error: unknown) => state.notify(errorText(error));
   if (key === "t" && shift) {
     void state.reopenClosedBrowserTab().catch(fail);
@@ -341,8 +373,8 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     return true;
   }
   if (key === "l" && !shift) {
-    if (state.section === "browser") focusAddressBar();
-    else void copyUrl(tab.url);
+    // Browser and Web Apps share the Address Bar (⇧⌘C copies the URL).
+    focusAddressBar();
     return true;
   }
   if (key === "r") {
@@ -459,9 +491,11 @@ export function AppShell() {
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),
     // A native tab is on screen: dock the toast in the sidebar so the WebContentsView can't cover it.
-    nativeVisible: !!state.nativeBrowser && (state.section === "browser" || state.section === "app") && state.overlayModalCount === 0,
+    nativeVisible: mainNativeVisible(state),
+    // This section lives in its own pop-out window: show its placeholder here.
+    poppedOutSection: poppedOutSectionOf(state),
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible } = shell;
+  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
 
@@ -730,9 +764,9 @@ export function AppShell() {
           <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
           <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
         </button>
-        <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} onClick={() => navigate("clips")} />
-        <NavItem icon={Brain} label="Memory" active={section === "memory"} onClick={() => navigate("memory")} />
-        <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} onClick={() => openSettings()} />
+        <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
+        <NavItem icon={Brain} label="Memory" active={section === "memory"} popoutKey={popoutKeyForSection("memory")} onClick={() => navigate("memory")} />
+        <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
         <div className="flex items-center gap-1">
           <button type="button" onClick={() => openSettings("general")} title={`${podName} · ${origin}\nOpen Settings → General`}
             aria-label={`Connected to ${podName}. Open pod connection settings.`}
@@ -749,7 +783,8 @@ export function AppShell() {
     </aside>
     <main className="relative flex min-h-0 min-w-0 flex-col" key={session}>
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
-        {section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
+        {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
+          : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
           : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
           : section === "macros" ? <AppsView />
           : section === "clips" ? <ClipsView /> : section === "memory" ? <MemoryView /> : <SettingsView />}

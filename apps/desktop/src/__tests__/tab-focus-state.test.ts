@@ -105,8 +105,9 @@ function managerHarness(proto: object, tabIds: number[]) {
   const win = fakeWindow("main");
   /** Which webContents holds keyboard focus inside each host window. */
   const focusedIn = new Map<FakeWin, number | "shell">([[win, "shell"]]);
-  const popouts = new Map<string, { window: FakeWin; tabId: number }>();
-  const hostOf = (tabId: number) => [...popouts.values()].find((pop) => pop.tabId === tabId)?.window ?? win;
+  /** Pop-out hosts by key (`app:app_<tabId>` owns tab `<tabId>`): their window and the tab their shell shows. */
+  const popouts = new Map<string, { key: string; window: FakeWin; visibleId?: number }>();
+  const hostOf = (tabId: number) => popouts.get(`app:app_${tabId}`)?.window ?? win;
   const tabs = new Map(tabIds.map((tabId) => {
     let visible = false;
     return [tabId, {
@@ -243,7 +244,9 @@ describe("BrowserManager tab page focus state", () => {
   test("a popped-out Web App follows its own window, independently of the main window", () => {
     const h = managerHarness(proto, [1, 2]);
     const pop = fakeWindow("pop");
-    h.popouts.set("app_1", { window: pop, tabId: 1 });
+    // Slack popped out: its pop-out shell shows tab 1 (via that window's own `setBounds`).
+    h.popouts.set("app:app_1", { key: "app:app_1", window: pop, visibleId: 1 });
+    h.tab(1).view.setVisible(true);
     h.focusedIn.set(pop, 1);
     h.show(2);
     h.focusedIn.set(h.win, 2);

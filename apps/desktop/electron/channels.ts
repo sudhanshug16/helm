@@ -24,6 +24,12 @@ export const IPC = {
   browserSetApps: "helm:browser:set-apps",
   browserPopOut: "helm:browser:pop-out",
   browserDockBack: "helm:browser:dock-back",
+  /** Shell → main: pop a Web App (`app:<id>`) or Helm section (`section:<id>`) out into its own window (see `src/lib/popout.ts`). */
+  popoutOpen: "helm:popout:open",
+  /** Shell → main: close a pop-out window and show its target in the main window again. */
+  popoutDock: "helm:popout:dock",
+  /** Shell → main: the live pop-out keys. */
+  popoutList: "helm:popout:list",
   browserConnect: "helm:browser:connect",
   browserDisconnect: "helm:browser:disconnect",
   browserFind: "helm:browser:find",
@@ -127,7 +133,10 @@ export const EVENTS = {
   appRoute: "helm-browser-app-route",
   notification: "helm-browser-notification",
   appBadgeChanged: "helm-browser-app-badge",
+  /** Legacy: popped-out Web App ids (`string[]`); `popoutsChanged` carries every pop-out key. */
   appPopoutChanged: "helm-browser-app-popout",
+  /** Main → every shell window: the live pop-out keys (`PopoutKey[]`). */
+  popoutsChanged: "helm-popouts-changed",
   appTrayDisabled: "helm-browser-app-tray-disabled",
   browserFindResult: "helm-browser-find-result",
   browserTabMetaChanged: "helm-browser-tab-meta",

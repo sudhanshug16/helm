@@ -206,7 +206,7 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     expect(useHelmStore.getState().section).toBe("app");
   });
 
-  test("frameless Web App reclaims full width (no right-edge gutter); Ask Helm moves to sidebar and native views focus on activate", () => {
+  test("Web App keeps full width (no right-edge gutter) with its header loading strip; Ask Helm moves to sidebar and native views focus on activate", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp],
       browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
@@ -214,7 +214,7 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     const viewHtml = renderToStaticMarkup(<BrowserView />);
     expect(viewHtml).not.toContain("data-ask-agent-edge");
     expect(viewHtml).toContain('data-loading-strip="true"');
-    expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*top-0/);
+    expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*bottom-0/);
     expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
     const shellHtml = renderToStaticMarkup(<AppShell />);
     expect(shellHtml).toContain("data-ask-agent-sidebar");

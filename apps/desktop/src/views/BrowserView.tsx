@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, Pin, PinOff, Play, Plus, Puzzle, RotateCw, Search, ShieldAlert, SquareTerminal, Star, X,
+  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCcw, RotateCw,
+  Search, ShieldAlert, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -10,6 +11,8 @@ import {
   BookmarksBar, BookmarkStarButton, BrowserSidePanel, ExtensionActionButtons, FindBar, TargetUrlBar,
 } from "../components/BrowserChrome";
 import { WebAppIcon } from "../components/WebAppIcon";
+import { HorizontalTabBar, popoutTabs, popoutTitlebarPad, showsHorizontalTabBar, type TabBarApp } from "../components/HorizontalTabBar";
+import { PoppedOutPlaceholder } from "../components/PoppedOutPlaceholder";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
 import { nativeViewportHidden, useElementRect, useNativeOverlay, useNativeOverlaySupport } from "../components/NativeOverlay";
 import { currentTab, urlHost, webAppNeedsTab } from "../lib/browser";
@@ -22,7 +25,9 @@ import {
 import { activePodName } from "../lib/pod-config";
 import { isMac, modKey } from "../lib/presentation";
 import { navShortcutLabel } from "../lib/nav-history";
-import { errorText, useHelmStore } from "../store/useHelmStore";
+import { popoutKeyForApp, type PopoutKey, type PopoutTarget } from "../lib/popout";
+import { isAwayFromHome } from "../lib/web-app-routing";
+import { canPopOut, errorText, shownElsewhere, useHelmStore } from "../store/useHelmStore";
 
 function ChromeButton({ label, onClick, disabled, active, children }: { label: string; onClick: (event: React.MouseEvent<HTMLButtonElement>) => void; disabled?: boolean; active?: boolean; children: ReactNode }) {
   return <button type="button" className={cx("icon-btn relative size-7", active && "bg-active text-fg")} title={label} aria-label={label} aria-pressed={active}
@@ -78,6 +83,24 @@ function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
     <ExternalLink size={13} /></ChromeButton>;
 }
 
+/** Docked in the main window: move this Web App / the Browser into its own window (keeping every tab and session). */
+function PopOutButton({ popoutKey }: { popoutKey: PopoutKey }) {
+  const popOutTarget = useHelmStore((state) => state.popOutTarget);
+  const action = useAction();
+  return <button type="button" className="icon-btn relative size-7" data-popout-button={popoutKey}
+    title="Pop out into separate window" aria-label="Pop out into separate window"
+    onClick={() => void action.run(() => popOutTarget(popoutKey))}><PictureInPicture2 size={13} /></button>;
+}
+
+/** In a pop-out window: close it and show the target in the main window again. */
+function DockButton({ popoutKey }: { popoutKey: PopoutKey }) {
+  const dockTarget = useHelmStore((state) => state.dockTarget);
+  const action = useAction();
+  return <button type="button" className="icon-btn relative size-7" data-dock-button={popoutKey}
+    title="Dock back into Helm" aria-label="Dock back into Helm"
+    onClick={() => void action.run(() => dockTarget(popoutKey))}><PanelLeftClose size={13} /></button>;
+}
+
 /** Downloads / History / Extensions quick-panel toggles in the browser toolbar. */
 function BrowserPanelButtons() {
   const { panel, togglePanel, downloads, extensions, native } = useHelmStore(useShallow((state) => ({
@@ -105,7 +128,7 @@ function BrowserPanelButtons() {
   </div>;
 }
 
-/** Thin indeterminate loading bar overlaid along a header's bottom edge or a frameless viewport's top edge (never in-flow, zero layout shift; native frameless tabs also paint a fixed Shadow DOM bar inside `tab-preload.ts`). */
+/** Thin indeterminate loading bar overlaid along a header's bottom edge or a frameless viewport's top edge (never in-flow, zero layout shift). */
 export function LoadingStrip({ loading, edge = "bottom" }: { loading?: boolean; edge?: "top" | "bottom" }) {
   if (!loading) return null;
   return <div role="progressbar" aria-label="Loading page" data-loading-strip
@@ -248,17 +271,21 @@ function SecurityIndicator({ url }: { url: string }) {
 }
 
 function AddressBar({ tab }: { tab: PodBrowserTab }) {
-  const { navigateBrowserTab, openBrowser, updateBrowserTab, prefs, bookmarks, tabs, meta, setTabZoom, native } = useHelmStore(useShallow((state) => ({
+  const { navigateBrowserTab, openBrowser, openWebApp, updateBrowserTab, prefs, bookmarks, allTabs, popoutTarget, meta, setTabZoom, native } = useHelmStore(useShallow((state) => ({
     navigateBrowserTab: state.navigateBrowserTab,
     openBrowser: state.openBrowser,
+    openWebApp: state.openWebApp,
     updateBrowserTab: state.updateBrowserTab,
     prefs: state.browserPrefs,
     bookmarks: state.browserBookmarks,
-    tabs: state.browserTabs,
+    allTabs: state.browserTabs,
+    popoutTarget: state.popoutTarget,
     meta: state.browserTabMeta[tab.tabId],
     setTabZoom: state.setTabZoom,
     native: state.nativeBrowser,
   })));
+  // "Switch to tab" only offers tabs this window can show (a pop-out hosts just its own).
+  const tabs = useMemo(() => (popoutTarget ? popoutTabs(allTabs, popoutTarget) : allTabs), [allTabs, popoutTarget]);
   // A fresh tab shows an empty, focused field rather than `about:blank`.
   const shown = tab.url === "about:blank" ? "" : tab.url;
   const [value, setValue] = useState(shown);
@@ -289,8 +316,12 @@ function AddressBar({ tab }: { tab: PodBrowserTab }) {
     setEditing(false);
     (document.activeElement as HTMLElement | null)?.blur();
     if (item.kind === "tab" && item.tabId !== undefined) {
-      openBrowser(item.tabId);
-      void updateBrowserTab({ tabId: item.tabId, active: true }).catch(() => {});
+      const appId = tabs.find((candidate) => candidate.tabId === item.tabId)?.appId;
+      if (appId) openWebApp(appId, item.tabId);
+      else {
+        openBrowser(item.tabId);
+        void updateBrowserTab({ tabId: item.tabId, active: true }).catch(() => {});
+      }
       return;
     }
     void action.run(() => navigateBrowserTab({ tabId: tab.tabId, url: item.url }));
@@ -399,10 +430,11 @@ export function OmniboxSuggestions({ anchorRef, items, selected, onPick, onHover
   </div>;
 }
 
-function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly WebApp[]; onOpen: (url: string) => Promise<unknown> }) {
-  const { openWebApp, openWebAppModal, browserError, native, bookmarks, prefs } = useHelmStore(useShallow((state) => ({
+function StartPage({ podName, apps, isPopout = false, onOpen }: { podName: string; apps: readonly WebApp[]; isPopout?: boolean; onOpen: (url: string) => Promise<unknown> }) {
+  const { openWebApp, openWebAppModal, popOutTarget, browserError, native, bookmarks, prefs } = useHelmStore(useShallow((state) => ({
     openWebApp: state.openWebApp,
     openWebAppModal: state.openWebAppModal,
+    popOutTarget: state.popOutTarget,
     browserError: state.browserError,
     native: !!state.nativeBrowser,
     bookmarks: state.browserBookmarks,
@@ -438,7 +470,15 @@ function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly 
         </button>)}
       </div>}
       {apps.length > 0 ? <div className="flex flex-wrap justify-center gap-2">
-        {apps.map((app) => <button key={app.id} type="button" onClick={() => openWebApp(app.id)}
+        {apps.map((app) => <button key={app.id} type="button"
+          onClick={() => {
+            if (isPopout) {
+              if (native) void popOutTarget(popoutKeyForApp(app.id)).catch(() => {});
+              else void onOpen(app.url);
+              return;
+            }
+            openWebApp(app.id);
+          }}
           className="flex h-8 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-sm text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
           <WebAppIcon app={app} /> {app.name}</button>)}
       </div> : <button type="button" className="btn btn-ghost text-xs" onClick={() => openWebAppModal({})}><Plus size={12} /> Add web app (Slack, Admin, Gmail…)</button>}
@@ -449,7 +489,19 @@ function StartPage({ podName, apps, onOpen }: { podName: string; apps: readonly 
 /** Subtle 1px top-edge light on the workspace while ⌘1–9 is locked onto it (box-shadow: zero layout shift). */
 const scopeEdge = "shadow-[inset_0_1px_0_color-mix(in_srgb,var(--c-fg)_22%,transparent)]";
 
-function BrowserMode() {
+const BROWSER_POPOUT: PopoutTarget = { kind: "section", section: "browser", key: "section:browser" };
+
+/**
+ * Top chrome row padding. In the main window (and as a pop-out's top-most bar) it clears the window controls: `--wc-pad`
+ * on Windows / Linux, plus the macOS traffic lights in a pop-out (which has no sidebar beside it). Below a pop-out's
+ * tab strip it is a sleek 44px row.
+ */
+function chromeRowClass(isPopout: boolean, belowTabBar: boolean): string {
+  if (belowTabBar) return "h-[44px] px-3";
+  return isPopout ? cx("h-[52px]", popoutTitlebarPad()) : "h-[52px] pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3";
+}
+
+function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   const state = useHelmStore(useShallow((store) => ({
     tabs: store.browserTabs,
     activeBrowserTabId: store.activeBrowserTabId,
@@ -461,14 +513,17 @@ function BrowserMode() {
     navigateBrowserTab: store.navigateBrowserTab,
     notify: store.notify,
     scope: effectiveNavScope(store),
+    hasNative: canPopOut(store),
+    elsewhere: !popoutTarget && shownElsewhere(store, BROWSER_POPOUT.key),
   })));
   const {
     tabs: allTabs, activeBrowserTabId, webApps, podName,
-    openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope,
+    openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope, hasNative, elsewhere,
   } = state;
   const action = useAction();
+  const isPopout = !!popoutTarget;
 
-  // Tabs are listed in the sidebar under Browser (Arc-style); Web App tabs live under their own entries.
+  // Tabs are listed in the sidebar under Browser (Arc-style), or in a pop-out's tab strip; Web App tabs live under their own entries.
   const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string, background = false) => openBrowserTab({ ...(url && { url }), activate: !background });
@@ -481,11 +536,16 @@ function BrowserMode() {
     }
   };
 
+  if (elsewhere) return <PoppedOutPlaceholder target={BROWSER_POPOUT} />;
+
+  const popOut = !isPopout && hasNative && <PopOutButton popoutKey={BROWSER_POPOUT.key} />;
   return <div className="flex min-h-0 flex-1 flex-col" data-nav-scope={scope}>
+    {/* A popped-out Browser lists its tabs in a Chrome-style strip (it has no sidebar); `+` and Dock live there too. */}
+    {popoutTarget && <HorizontalTabBar target={popoutTarget} />}
     {active
       ? <header data-drag-region data-browser-chrome
-        className={cx("relative flex h-[52px] shrink-0 items-center gap-1.5 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3",
-          scope === "item" && scopeEdge)}>
+        className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, isPopout),
+          !isPopout && scope === "item" && scopeEdge)}>
         <NavButtons tab={active} />
         <AddressBar key={active.tabId} tab={active} />
         <ExtensionActionButtons tab={active} />
@@ -495,47 +555,64 @@ function BrowserMode() {
         <InspectButton tab={active} />
         <ExternalButton tab={active} />
         <TakeoverButton tab={active} />
+        {popOut}
 
         <LoadingStrip loading={active.loading} />
       </header>
-      // Start page: a minimal draggable header so the window still moves and the window controls keep their space.
-      : <header data-drag-region data-browser-chrome="empty"
+      // Start page: a minimal draggable header so the window still moves and the window controls keep their space
+      // (a pop-out's tab strip already is that header).
+      : !isPopout && <header data-drag-region data-browser-chrome="empty"
         className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
         <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
           disabled={action.busy} onClick={() => void action.run(async () => { const opened = await open(); openBrowser(opened.tabId); })}>
           <Plus size={12} /> New tab
         </button>
+        <div data-drag-region className="h-full flex-1" />
+        {popOut}
       </header>}
     <BookmarksBar onOpen={openUrlFromChrome} />
-    <Stage tab={active} onOpenUrl={openUrlFromChrome} empty={<StartPage podName={podName} apps={webApps} onOpen={(url) => open(url)} />} />
+    <Stage tab={active} onOpenUrl={openUrlFromChrome} empty={<StartPage podName={podName} apps={webApps} isPopout={isPopout} onOpen={(url) => open(url)} />} />
   </div>;
 }
 
-function WebAppMode() {
-  const { app, tab, needsTab, session, poppedOut, openBrowserTab, openWebAppModal, popOutWebApp, dockWebApp, scope } = useHelmStore(useShallow((state) => {
+/**
+ * A focused Web App (Slack, Gmail, Linear…) with full browser chrome: Back / Forward / Reload, Home, the Address Bar, and
+ * Extensions / DevTools / External / Take over, plus Pop out (docked) or `+` / Dock (single-tab pop-out). A pop-out with
+ * 2+ tabs adds the Chrome-style tab strip above it.
+ */
+function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
+  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
-    const tab = app ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: app.id, activeAppTabs: state.activeAppTabs }) : undefined;
+    const tab = state.activeAppId ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: state.activeAppId, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
-      app, tab, session: state.session,
+      found: app, tab, session: state.session, browserTabs: state.browserTabs,
+      appTabCount: state.activeAppId ? state.browserTabs.filter((item) => item.appId === state.activeAppId).length : 0,
       needsTab: !!app && webAppNeedsTab(state.browserTabs, app.id),
-      poppedOut: !!app && state.poppedOutApps.includes(app.id),
+      poppedOut: !popoutTarget && !!state.activeAppId && shownElsewhere(state, popoutKeyForApp(state.activeAppId)),
+      hasNative: canPopOut(state),
       openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
-      popOutWebApp: state.popOutWebApp, dockWebApp: state.dockWebApp,
+      revertWebAppTab: state.revertWebAppTab, newWebAppTab: state.newWebAppTab, notify: state.notify,
       scope: effectiveNavScope(state),
     };
   }));
+  const isPopout = !!popoutTarget;
+  const popoutAppId = popoutTarget?.kind === "app" ? popoutTarget.appId : undefined;
+  // A pop-out can show before the pod lists its Web Apps: it still knows its app id and live tabs.
+  const fallbackHost = !found && popoutAppId ? urlHost(tab?.url ?? "") : "";
+  const app: TabBarApp | undefined = useMemo(() => found
+    ?? (popoutAppId ? { id: popoutAppId, name: fallbackHost || popoutAppId, url: "" } : undefined), [found, popoutAppId, fallbackHost]);
   const [error, setError] = useState<string>();
-  const appId = app?.id;
+  const appId = found?.id;
   // Open the app's persistent tab only when it has none yet (leaving and coming back keeps you signed in).
   // An app that already has tabs shows exactly the one chosen in `activeAppTabs` — e.g. a sub-tab
-  // clicked in the sidebar — and must never be bounced back to its main tab.
+  // clicked in the sidebar — and must never be bounced back to its main tab. A pop-out never opens one: it closes with its last tab.
   useEffect(() => {
-    if (!appId || poppedOut || !needsTab) return;
+    if (!appId || poppedOut || isPopout || !needsTab) return;
     let cancelled = false;
     setError(undefined);
     openBrowserTab({ appId, activate: true }).catch((reason: unknown) => { if (!cancelled) setError(errorText(reason)); });
     return () => { cancelled = true; };
-  }, [appId, poppedOut, needsTab, session, openBrowserTab]);
+  }, [appId, poppedOut, isPopout, needsTab, session, openBrowserTab]);
 
   if (!app) return <div className="grid min-h-0 flex-1 place-items-center">
     <EmptyState icon={Globe} title="Web app not found" action={<button className="btn btn-primary" onClick={() => openWebAppModal({})}><Plus size={13} /> Add web app</button>}>
@@ -543,31 +620,55 @@ function WebAppMode() {
     </EmptyState>
   </div>;
 
-  if (poppedOut) return <div className="grid min-h-0 flex-1 place-items-center px-6" data-webapp-popped-out={app.id}>
-    <EmptyState icon={ExternalLink} title={`${app.name} is open in a separate window`} action={<div className="flex items-center gap-2">
-      <button type="button" className="btn btn-primary" onClick={() => void popOutWebApp(app.id)}>Focus window</button>
-      <button type="button" className="btn" onClick={() => void dockWebApp(app.id)}>Dock back into Helm</button>
-    </div>}>
-      Closing the pop-out window automatically brings {app.name} back here without losing your session.
-    </EmptyState>
-  </div>;
+  const key = popoutKeyForApp(app.id);
+  if (poppedOut) return <PoppedOutPlaceholder target={{ kind: "app", appId: app.id, key: `app:${app.id}` }} />;
 
-  return <div className="flex min-h-0 flex-1 flex-col" data-webapp-frameless={app.id} data-nav-scope={scope}>
-    {/* Always-present hairline (zero layout shift) that lights up while ⌘1–9 is locked onto this app's tabs. */}
-    <div aria-hidden data-scope-edge className={cx("h-px shrink-0 transition-colors",
-      scope === "item" ? "bg-[color-mix(in_srgb,var(--c-fg)_22%,transparent)]" : "bg-transparent")} />
-    <Stage frameless tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
+  const tabBar = isPopout && showsHorizontalTabBar(popoutTarget, browserTabs);
+  const fail = (reason: unknown) => notify(errorText(reason));
+  const away = !!tab && !!app.url && isAwayFromHome(tab.url, app.url);
+  return <div className="flex min-h-0 flex-1 flex-col" data-webapp-mode={app.id} data-nav-scope={scope}>
+    {tabBar && popoutTarget && <HorizontalTabBar target={popoutTarget} app={app} />}
+    <header data-drag-region data-webapp-chrome={app.id}
+      className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, tabBar),
+        !isPopout && scope === "item" && scopeEdge)}>
+      <NavButtons tab={tab} />
+      <ChromeButton label={`Back to ${app.name} home`} disabled={!away}
+        onClick={() => { if (tab) void revertWebAppTab(app.id, tab.tabId).catch(fail); }}><RotateCcw size={13} /></ChromeButton>
+      {tab
+        ? <AddressBar key={tab.tabId} tab={tab} />
+        // Opening: the same field shape, so nothing moves when the tab arrives.
+        : <div data-address-placeholder className="field flex h-7 min-w-0 flex-1 items-center gap-1.5 px-2 text-xs text-fg-3">
+          <WebAppIcon app={app} size={13} />
+          <span className="min-w-0 flex-1 truncate">{error ? `Couldn’t open ${app.name}` : `Opening ${app.name}…`}</span>
+        </div>}
+      <ExtensionActionButtons tab={tab} />
+      <InspectButton tab={tab} />
+      <ExternalButton tab={tab} />
+      <TakeoverButton tab={tab} />
+      {!isPopout && hasNative && <PopOutButton popoutKey={key} />}
+      {isPopout && appTabCount <= 1 && <>
+        <ChromeButton label={`New tab (${modKey}T)`} onClick={() => void newWebAppTab(app.id).catch(fail)}><Plus size={14} /></ChromeButton>
+        <DockButton popoutKey={key} />
+      </>}
+      <LoadingStrip loading={tab?.loading} />
+    </header>
+    <Stage frameless={false} tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>
         : <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Opening {app.name}…</div>}
     </div>} />
   </div>;
 }
 
-/** Browser (address bar + bookmarks + extensions + panels; its tabs live in the sidebar) or a focused Web App, each with the docked Agent Drawer. */
-export function BrowserView() {
-  const { section, refreshBrowserState, session } = useHelmStore(useShallow((state) => ({
-    section: state.section, refreshBrowserState: state.refreshBrowserState, session: state.session,
+/**
+ * Browser (address bar + bookmarks + extensions + panels; its tabs live in the sidebar) or a focused Web App, each with the
+ * docked Agent Drawer. In a pop-out window (`popoutTarget`) it shows that Web App / the Browser with its own tab strip.
+ */
+export function BrowserView({ popoutTarget }: { popoutTarget?: PopoutTarget } = {}) {
+  const { section, refreshBrowserState, session, storeTarget } = useHelmStore(useShallow((state) => ({
+    section: state.section, refreshBrowserState: state.refreshBrowserState, session: state.session, storeTarget: state.popoutTarget,
   })));
   useEffect(() => { void refreshBrowserState().catch(() => {}); }, [refreshBrowserState, session]);
-  return section === "app" ? <WebAppMode /> : <BrowserMode />;
+  const target = popoutTarget ?? storeTarget;
+  const showApp = target ? target.kind === "app" : section === "app";
+  return showApp ? <WebAppMode popoutTarget={target} /> : <BrowserMode popoutTarget={target} />;
 }

@@ -373,13 +373,16 @@ describe("CDP action runner", () => {
 describe("BrowserManager agent actions on background tabs", () => {
   const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
 
-  test("new hidden tabs get a desktop-sized viewport before they are ever shown", () => {
+  test("new hidden tabs get a desktop-sized viewport (of the window hosting them) before they are ever shown", () => {
     const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
     expect(open).toContain("view.setVisible(false);");
-    expect(open).toContain("view.setBounds(this.initialTabBounds());");
+    expect(open).toContain("const host = this.hostForGroup(input.appId);");
+    expect(open).toContain("view.setBounds(this.initialTabBounds(host));");
     expect(manager).toContain("const FALLBACK_TAB_BOUNDS = { width: 1280, height: 800 }");
-    expect(manager).toContain("this.win.getContentBounds()");
-    expect(manager).toContain("this.lastStageBounds = rect;");
+    const initial = manager.slice(manager.indexOf("  private initialTabBounds("), manager.indexOf("  closeTab("));
+    expect(initial).toContain("const win = host.window;");
+    expect(initial).toContain("win.getContentBounds()");
+    expect(manager).toContain("host.lastStageBounds = rect;");
   });
 
   test("runAction keeps the tab unthrottled while acting and tells the runner whether the view is visible", () => {

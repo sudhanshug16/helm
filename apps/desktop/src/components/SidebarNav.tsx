@@ -1,5 +1,5 @@
-import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, Pencil, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
+import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, roleWaiting, threadWaiting, waitingLabel } from "../lib/attention";
@@ -9,7 +9,8 @@ import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../
 import { modKey } from "../lib/presentation";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
-import { defaultRoleOf, errorText, markThreadRead, useHelmStore } from "../store/useHelmStore";
+import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
+import { canPopOut, defaultRoleOf, errorText, markThreadRead, shownElsewhere, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
@@ -28,7 +29,8 @@ interface MenuAnchor { top: number; bottom: number; left: number; width: number 
 
 type AppContextMenuState =
   | { kind: "app"; app: WebApp; mainTab?: PodBrowserTab; anchor: MenuAnchor }
-  | { kind: "tab"; app: WebApp; tab: PodBrowserTab; anchor: MenuAnchor };
+  | { kind: "tab"; app: WebApp; tab: PodBrowserTab; anchor: MenuAnchor }
+  | { kind: "section"; sectionId: keyof typeof SECTION_META; anchor: MenuAnchor };
 
 const anchorOf = (element: Element): MenuAnchor => {
   const rect = element.getBoundingClientRect();
@@ -62,6 +64,76 @@ const SidebarMenu = forwardRef<HTMLDivElement, { anchor: MenuAnchor; label: stri
     </div>;
   },
 );
+
+/** Close a sidebar context menu on an outside click, Escape, sidebar scroll or window resize (a fixed menu would drift from its row). */
+function useSidebarMenuDismiss(open: boolean, close: () => void, menuRef: { current: HTMLDivElement | null }) {
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) close();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.stopPropagation(); close(); }
+    };
+    const onMove = (event: Event) => {
+      if (!(event.target instanceof Node) || !menuRef.current?.contains(event.target)) close();
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("scroll", onMove, true);
+    window.addEventListener("resize", onMove);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("scroll", onMove, true);
+      window.removeEventListener("resize", onMove);
+    };
+  }, [open, close, menuRef]);
+}
+
+const menuItem = "flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40";
+
+/** At rest, a popped-out sidebar item shows a quiet "open in a separate window" mark (the hover Dock button takes its place). */
+export function PoppedOutMark({ popoutKey }: { popoutKey: PopoutKey }) {
+  const poppedOut = useHelmStore((state) => shownElsewhere(state, popoutKey));
+  if (!poppedOut) return null;
+  return <ExternalLink size={11} className="shrink-0 text-fg-3 group-hover:opacity-0" aria-label="Open in separate window" />;
+}
+
+/**
+ * Hover action on every poppable sidebar item: Pop out into its own window, or (already popped out) Dock back into Helm.
+ * Steps aside while ⌘ / Ctrl keycaps are shown; absent without a desktop pop-out bridge.
+ */
+export function SidebarPopoutButton({ popoutKey, label }: { popoutKey: PopoutKey; label: string }) {
+  const { hasNative, poppedOut, modHeld, popOutTarget, dockTarget, notify } = useHelmStore(useShallow((state) => ({
+    hasNative: canPopOut(state), poppedOut: shownElsewhere(state, popoutKey), modHeld: state.navModHeld,
+    popOutTarget: state.popOutTarget, dockTarget: state.dockTarget, notify: state.notify,
+  })));
+  if (!hasNative) return null;
+  const fail = (error: unknown) => notify(errorText(error));
+  return poppedOut
+    ? <button type="button" className={cx("icon-btn size-5", hoverAction(modHeld, "group"))} data-sidebar-dock={popoutKey}
+      title="Dock back into Helm" aria-label={`Dock ${label} back into Helm`} onClick={() => void dockTarget(popoutKey).catch(fail)}>
+      <PanelLeftClose size={11} />
+    </button>
+    : <button type="button" className={cx("icon-btn size-5", hoverAction(modHeld, "group"))} data-sidebar-popout={popoutKey}
+      title="Pop out into separate window" aria-label={`Pop out ${label}`} onClick={() => void popOutTarget(popoutKey).catch(fail)}>
+      <PictureInPicture2 size={11} />
+    </button>;
+}
+
+/** Context-menu item: `Pop out window` / `Dock back into Helm` (only with a desktop pop-out bridge). */
+export function PopoutMenuItem({ popoutKey, onPicked }: { popoutKey: PopoutKey; onPicked: () => void }) {
+  const { hasNative, poppedOut, popOutTarget, dockTarget, notify } = useHelmStore(useShallow((state) => ({
+    hasNative: canPopOut(state), poppedOut: shownElsewhere(state, popoutKey),
+    popOutTarget: state.popOutTarget, dockTarget: state.dockTarget, notify: state.notify,
+  })));
+  if (!hasNative) return null;
+  return <button type="button" role="menuitem" className={menuItem}
+    onClick={() => { onPicked(); void (poppedOut ? dockTarget(popoutKey) : popOutTarget(popoutKey)).catch((error) => notify(errorText(error))); }}>
+    <AppWindow size={12} /> {poppedOut ? "Dock back into Helm" : "Pop out window"}
+  </button>;
+}
 
 function SubTabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading"> }) {
   if (tab.loading) return <Spinner size={11} className="shrink-0" />;
@@ -139,7 +211,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
     activeBrowserId, browserTabMeta, scopeDisplay, modHeld,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
-    popOutWebApp, dockWebApp, upsertWebApp, openWebAppModal, setSidebarOrder, notify,
+    upsertWebApp, openWebAppModal, setSidebarOrder, notify,
     openBrowser, openBrowserTab, updateBrowserTab, toggleTabMute,
   } = useHelmStore(useShallow((state) => ({
     section: state.section,
@@ -152,7 +224,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     appBadges: state.appBadges,
     poppedOutApps: state.poppedOutApps,
     sidebarOrder: state.sidebarOrder,
-    hasNative: !!state.nativeBrowser,
+    hasNative: canPopOut(state),
     activeBrowserId: state.section === "browser" ? currentTab(state)?.tabId : undefined,
     browserTabMeta: state.browserTabMeta,
     scopeDisplay: navScopeDisplay(state),
@@ -163,8 +235,6 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
     revertWebAppTab: state.revertWebAppTab,
     closeBrowserTab: state.closeBrowserTab,
     navigateBrowserTab: state.navigateBrowserTab,
-    popOutWebApp: state.popOutWebApp,
-    dockWebApp: state.dockWebApp,
     upsertWebApp: state.upsertWebApp,
     openWebAppModal: state.openWebAppModal,
     setSidebarOrder: state.setSidebarOrder,
@@ -180,29 +250,8 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
   const [dragOverKey, setDragOverKey] = useState<SidebarItemKey>();
   const menuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!menu) return;
-    const onDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenu(undefined);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { event.stopPropagation(); setMenu(undefined); }
-    };
-    // A fixed menu would drift away from its row: close it when the sidebar scrolls or the window resizes.
-    const onMove = (event: Event) => {
-      if (!(event.target instanceof Node) || !menuRef.current?.contains(event.target)) setMenu(undefined);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    document.addEventListener("scroll", onMove, true);
-    window.addEventListener("resize", onMove);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("scroll", onMove, true);
-      window.removeEventListener("resize", onMove);
-    };
-  }, [menu]);
+  const closeMenu = useCallback(() => setMenu(undefined), []);
+  useSidebarMenuDismiss(!!menu, closeMenu, menuRef);
 
   const items = resolveSidebarItems(webApps, sidebarOrder);
   const currentKeys = items.map((item) => item.key);
@@ -251,24 +300,35 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         const locked = itemLocked && section === "browser";
         // With tabs open the active *tab* row carries the highlight (Arc-style); the start page highlights the header.
         const headerActive = section === "browser" && activeBrowserId === undefined;
+        const browserKey = popoutKeyForSection("browser");
         return <div key={entry.key} data-sidebar-key={entry.key} data-scope-locked={locked || undefined} {...dragProps}
           className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
-          <div className={cx("group relative flex items-center rounded-md", headerActive ? "bg-active" : "hover:bg-hover")}>
+          <div
+            onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "section", sectionId: "browser", anchor: anchorOf(event.currentTarget) }); }}
+            className={cx("group relative flex items-center rounded-md", headerActive ? "bg-active" : "hover:bg-hover")}>
             <button type="button" aria-current={headerActive ? "page" : undefined}
               onClick={(event) => { event.currentTarget.blur(); openBrowser(); }}
-              title={`${meta.label}${shortcut}${locked ? `\n${stepUpHint}` : ""}\nDrag to reorder`}
-              className={cx(row, !modHeld && "group-hover:pr-7", section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+              title={`${meta.label}${shortcut}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options · Drag to reorder`}
+              className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
               <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={cx("shrink-0", section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
               <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
+              <PoppedOutMark popoutKey={browserKey} />
               {badge ?? <BrowserTabCount count={browserTabCount} />}
             </button>
             <div className="absolute right-1.5 flex items-center gap-0.5">
+              <SidebarPopoutButton popoutKey={browserKey} label={meta.label} />
               <button type="button" className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
                 title={`New browser tab  ${modKey}T`} aria-label="New browser tab" onClick={newBrowserTab}>
                 <Plus size={11} />
               </button>
             </div>
           </div>
+          {menu?.kind === "section" && menu.sectionId === "browser" && <SidebarMenu ref={menuRef} anchor={menu.anchor} label="Browser options">
+            <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenu(undefined); newBrowserTab(); }}>
+              <Plus size={12} /> New tab
+            </button>
+            <PopoutMenuItem popoutKey={browserKey} onPicked={closeMenu} />
+          </SidebarMenu>}
           {browserTabsOrdered.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
             className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
             {browserTabsOrdered.map((tab, tabIndex) => <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
@@ -285,17 +345,32 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
         const meta = SECTION_META[entry.sectionId];
         const Icon = meta.icon;
         const active = section === entry.sectionId;
+        const sectionKey = popoutKeyForSection(entry.sectionId);
         return <div key={entry.key} data-sidebar-key={entry.key} {...dragProps}
           className={cx("rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
-          <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
-            title={`${meta.label}${shortcut}\nDrag to reorder`}
-            className={cx(row, active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-            <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
-            <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
-            {!badge && entry.sectionId === "inbox" && count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
-            {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
-            {badge}
-          </button>
+          <div className="group relative flex items-center rounded-md"
+            onContextMenu={(event) => {
+              if (!hasNative) return;
+              event.preventDefault();
+              setMenu({ kind: "section", sectionId: entry.sectionId, anchor: anchorOf(event.currentTarget) });
+            }}>
+            <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
+              title={`${meta.label}${shortcut}${hasNative ? "\nRight-click for options" : ""}\nDrag to reorder`}
+              className={cx(row, hasNative && !modHeld && "group-hover:pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+              <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+              <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
+              <PoppedOutMark popoutKey={sectionKey} />
+              {!badge && entry.sectionId === "inbox" && count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
+              {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
+              {badge}
+            </button>
+            <div className="absolute right-1.5 flex items-center gap-0.5">
+              <SidebarPopoutButton popoutKey={sectionKey} label={meta.label} />
+            </div>
+          </div>
+          {menu?.kind === "section" && menu.sectionId === entry.sectionId && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${meta.label} options`}>
+            <PopoutMenuItem popoutKey={sectionKey} onPicked={closeMenu} />
+          </SidebarMenu>}
         </div>;
       }
 
@@ -309,6 +384,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
       const liveBadge = appBadges[app.id];
       const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
       const hasDot = unread === 0 && !!liveBadge?.hasDot;
+      const appKey = popoutKeyForApp(app.id);
       const poppedOut = poppedOutApps.includes(app.id);
       const locked = itemLocked && app.id === activeAppId;
       // The keycap takes the unread badge's place (never both).
@@ -334,10 +410,10 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
           <button type="button" aria-current={mainActive ? "page" : undefined}
             onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
             title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options · Drag to reorder`}
-            className={cx(row, !modHeld && "group-hover:pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
             {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
-            {poppedOut && <ExternalLink size={11} className="shrink-0 text-fg-3 group-hover:opacity-0" aria-label="Open in separate window" />}
+            <PoppedOutMark popoutKey={appKey} />
             {appKeycap ? <ScopeBadge index={locked ? 0 : index} /> : unread > 0
               ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
               : hasDot
@@ -346,6 +422,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
                   aria-label="An agent is using this site" title="An agent is using this site" />}
           </button>
           <div className="absolute right-1.5 flex items-center gap-0.5">
+            <SidebarPopoutButton popoutKey={appKey} label={app.name} />
             <button type="button"
               className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
               title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
@@ -371,11 +448,7 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40">
             <RotateCw size={12} /> Reload
           </button>
-          {hasNative && <button type="button" role="menuitem"
-            onClick={() => { setMenu(undefined); void (poppedOut ? dockWebApp(app.id) : popOutWebApp(app.id)).catch(fail); }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
-            <AppWindow size={12} /> {poppedOut ? "Dock back into Helm" : "Pop out window"}
-          </button>}
+          <PopoutMenuItem popoutKey={appKey} onPicked={closeMenu} />
           <button type="button" role="menuitem"
             onClick={() => { setMenu(undefined); toggleTray(); }}
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
@@ -611,14 +684,19 @@ export function SidebarChatRow({ thread, title, active, live, waiting, onOpen, o
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const { roles, primaryCount, modHeld, scopeDisplay, defaultId, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
-    openAgent, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, decisions, secretRequests } = useHelmStore(useShallow((s) => ({
+    openAgent, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, decisions, secretRequests, hasNative } = useHelmStore(useShallow((s) => ({
     roles: s.roles, primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
     modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), defaultId: defaultRoleOf(s)?.id, section: s.section, threadId: s.threadId,
     threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
     openAgent: s.openAgent, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
     navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
-    decisions: s.decisions, secretRequests: s.secretRequests,
+    decisions: s.decisions, secretRequests: s.secretRequests, hasNative: canPopOut(s),
   })));
+  const [chatMenu, setChatMenu] = useState<MenuAnchor>();
+  const chatMenuRef = useRef<HTMLDivElement>(null);
+  const closeChatMenu = useCallback(() => setChatMenu(undefined), []);
+  useSidebarMenuDismiss(!!chatMenu, closeChatMenu, chatMenuRef);
+  const chatKey = popoutKeyForSection("agents");
   const pending = { decisions, secretRequests };
   const waiting = roles.map(role => roleWaiting(pending, role.id)).filter(isWaiting);
   // Unread chats, the same set the Chats rail's `Unread` tab lists (plus main threads, which `Chat` itself opens).
@@ -630,15 +708,25 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const chatOpen = section === "agents" && recent.items.some((thread) => thread.id === threadId);
   const headerActive = section === "agents" && !chatOpen;
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
-    <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
-      onClick={() => defaultId ? openAgent(defaultId) : navigate("agents")}
-      className={cx(row, headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-      <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
-      <span className="min-w-0 flex-1 truncate text-left">Chat</span>
-      {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
-      {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} />
-        : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
-    </button>
+    <div className="group relative flex items-center rounded-md"
+      onContextMenu={(event) => { if (!hasNative) return; event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
+      <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}${hasNative ? "\nRight-click for options" : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
+        onClick={() => defaultId ? openAgent(defaultId) : navigate("agents")}
+        className={cx(row, hasNative && !modHeld && "group-hover:pr-7", headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+        <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+        <span className="min-w-0 flex-1 truncate text-left">Chat</span>
+        <PoppedOutMark popoutKey={chatKey} />
+        {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
+        {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} />
+          : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
+      </button>
+      <div className="absolute right-1.5 flex items-center gap-0.5">
+        <SidebarPopoutButton popoutKey={chatKey} label="Chat" />
+      </div>
+    </div>
+    {chatMenu && <SidebarMenu ref={chatMenuRef} anchor={chatMenu} label="Chat options">
+      <PopoutMenuItem popoutKey={chatKey} onPicked={closeChatMenu} />
+    </SidebarMenu>}
     {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats
       className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
       {recent.items.map((thread) => {
