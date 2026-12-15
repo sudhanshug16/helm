@@ -24,7 +24,8 @@ import { ScreenPointManager } from "./screen-point";
 import { registerTelemetryIpc } from "./telemetry";
 import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
 import {
-  DEFAULT_WINDOW, attachWindowStatePersistence, loadWindowState, resolveInitialWindowState, type WindowStatePersistence,
+  DEFAULT_WINDOW, attachWindowStatePersistence, loadPopoutWindowState, loadWindowState, resolveInitialWindowState,
+  savePopoutWindowState, type WindowStatePersistence,
 } from "./window-state";
 
 // Crash & error reporting first, before anything else can throw (no-op without a DSN or when the user opted out).
@@ -41,6 +42,8 @@ let permissionsManager: PermissionsManager | undefined;
 let clipsManager: ClipsManager | undefined;
 let screenPointManager: ScreenPointManager | undefined;
 let windowState: WindowStatePersistence | undefined;
+/** Per-window size / position / maximized / fullscreen persistence for live pop-out windows. */
+const popoutWindowStates = new Map<BrowserWindow, WindowStatePersistence>();
 /** Pop-out shell windows (the same React shell with `?popout=<key>`); the main window is `mainWindow`. */
 const shellWindows = new Set<BrowserWindow>();
 /** webContents ids of every shell window, main included (IPC trust, origin rewrite, media permissions). */
@@ -129,12 +132,19 @@ function registerShellContents(win: BrowserWindow): void {
  */
 function createPopoutWindow(request: PopoutWindowRequest): BrowserWindow {
   const mac = process.platform === "darwin";
+  const userData = app.getPath("userData");
+  const defaults = { width: request.width, height: request.height, minWidth: 520, minHeight: 420 };
+  const saved = loadPopoutWindowState(userData, request.key);
+  const resolved = resolveInitialWindowState(saved, screen.getAllDisplays(), screen.getPrimaryDisplay(), defaults);
+  diag.info("app", "pop-out window placement", {
+    key: request.key, restored: !!saved, displayId: resolved.displayId, bounds: resolved.bounds,
+    maximized: resolved.isMaximized, fullScreen: resolved.isFullScreen,
+  });
   const win = new BrowserWindow({
     title: request.title,
-    width: request.width,
-    height: request.height,
-    minWidth: 520,
-    minHeight: 420,
+    ...resolved.bounds,
+    minWidth: defaults.minWidth,
+    minHeight: defaults.minHeight,
     backgroundColor: "#090a0d",
     show: false,
     autoHideMenuBar: true,
@@ -144,9 +154,21 @@ function createPopoutWindow(request: PopoutWindowRequest): BrowserWindow {
   });
   shellWindows.add(win);
   registerShellContents(win);
-  win.on("closed", () => { shellWindows.delete(win); });
+  const persistence = attachWindowStatePersistence(win, userData, screen, {
+    initial: { ...(saved ?? { isMaximized: false, isFullScreen: false }), bounds: resolved.bounds },
+    save: (next) => savePopoutWindowState(userData, request.key, next),
+    log: (message, fields) => diag.info("app", message, { popout: request.key, ...fields }),
+  });
+  popoutWindowStates.set(win, persistence);
+  win.on("closed", () => {
+    shellWindows.delete(win);
+    popoutWindowStates.delete(win);
+  });
   win.once("ready-to-show", () => {
-    if (!win.isDestroyed()) win.show();
+    if (win.isDestroyed()) return;
+    if (resolved.isMaximized) win.maximize();
+    win.show();
+    if (resolved.isFullScreen) win.setFullScreen(true);
   });
   win.webContents.on("render-process-gone", (_event, details) => {
     diag.error("renderer", "pop-out shell render process gone", { reason: details.reason, exitCode: details.exitCode });
@@ -195,7 +217,7 @@ function createWindow(): BrowserWindow {
   });
   windowState = attachWindowStatePersistence(win, userData, screen, {
     initial: { ...(saved ?? { isMaximized: false, isFullScreen: false }), bounds: resolved.bounds },
-    extraWindows: () => browserManager?.popoutWindows() ?? [],
+    extraWindows: () => (browserManager?.popoutWindows() ?? []).filter((pop) => !popoutWindowStates.has(pop)),
     log: (message, fields) => diag.info("app", message, fields),
   });
   win.on("focus", () => diag.info("focus", "main window focused"));
@@ -583,6 +605,8 @@ let shutdownPromise: Promise<void> | undefined;
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
     // Save size / position first: the updater path ends in `app.exit()`, which skips window `close` events.
+    for (const persistence of popoutWindowStates.values()) persistence.dispose();
+    popoutWindowStates.clear();
     windowState?.dispose();
     windowState = undefined;
     screenPointManager?.dispose();
@@ -637,6 +661,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on("before-quit", (event) => {
     windowState?.flush();
+    for (const persistence of popoutWindowStates.values()) persistence.flush();
     if (quitting) return;
     event.preventDefault();
     quitting = true;

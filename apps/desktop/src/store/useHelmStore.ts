@@ -831,6 +831,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     const popout = get().popoutTarget;
     if (popout) {
       if (popout.kind === "section" && popout.section === "browser" && target.section === "browser") get().openBrowser(target.tabId);
+      else if (popout.kind === "section" && popout.section === "settings") {
+        if (target.section === "settings-browser") get().openSettings("browser");
+        else if (target.section === "settings-permissions") get().openSettings("permissions");
+      }
       return;
     }
     if (target.section === "settings-browser") get().openSettings("browser");

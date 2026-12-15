@@ -10,7 +10,7 @@ import { NavCommandDeduper } from "../lib/nav-history";
 import { nativeViewportHidden } from "../components/NativeOverlay";
 import type { DesktopAppRouteEvent, DesktopBrowserApi, DesktopOpenSectionTarget } from "../lib/desktop-bridge";
 import { navTab, popoutView, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { installMockElectron } from "./mock-electron";
+import { installMockElectron, mockMenuPopups } from "./mock-electron";
 
 const read = (rel: string) => readFileSync(join(import.meta.dir, "..", "..", rel), "utf8");
 
@@ -160,6 +160,7 @@ type Manager = {
   visibleContents(): unknown;
   emitAppRoute(appId: string, tabId?: number, reveal?: boolean): void;
   revealBrowserTab(tabId: number): void;
+  contextMenu(tab: unknown, params: Record<string, unknown>): void;
   visibleId?: number;
   popouts: Map<string, { visibleId?: number; window: FakeWindow }>;
 };
@@ -190,13 +191,13 @@ function managerHarness(proto: object, tabs: FakeTab[]) {
     },
     focus: {
       releaseToShell: () => calls.push("main:releaseToShell"), focusTab: () => calls.push("main:focusTab"),
-      focusShell: () => {}, claimForTab: () => {}, tabFocused: () => {}, focusStolen: () => {},
+      focusShell: () => {}, claimForTab: () => calls.push("main:claimForTab"), tabFocused: () => {}, focusStolen: () => {},
     },
     overlays: overlaysFor("main"),
     createOverlays: () => overlaysFor("pop"),
     extensions: {
       moveTabToWindow: (contents: unknown, win: unknown) => extensionMoves.push([contents, win]),
-      removeTab: () => {}, selectTab: () => {},
+      removeTab: () => {}, selectTab: () => {}, getContextMenuItems: () => [],
     },
     tray: { refreshAppMenu: (appId: string) => calls.push(`tray:${appId}`) },
     driver: { removeTab: () => {} },
@@ -360,6 +361,45 @@ describe("BrowserManager pop-out windows", () => {
     expect(browser!.state.closeCalls).toBe(0);
     expect(h.self.listPopouts()).toEqual(["section:browser"]);
   });
+
+  test("routing a link to a docked Web App or Browser from a popped-out window brings the unfocused main window to the front", () => {
+    const h = managerHarness(proto, [fakeTab(1, "app_slack"), fakeTab(2, "app_admin"), fakeTab(5)]);
+    h.self.popOutTarget("app:app_slack");
+    const slack = h.created[0]!.win;
+    slack.state.focused = true;
+    h.main.state.focused = false;
+    h.main.state.shown = 0;
+
+    // Clicking an Admin link in popped-out Slack routes to Admin in the main window and brings main to the front.
+    h.self.emitAppRoute("app_admin", 2, true);
+    expect(h.main.state.shown).toBe(1);
+    expect(h.main.state.focusCalls).toBe(1);
+    expect(h.calls).toContain("main:claimForTab");
+    expect(h.main.sent.at(-1)).toEqual({ channel: "helm-browser-app-route", payload: { appId: "app_admin", tabId: 2 } });
+
+    // Already focused: no redundant show / focus steal.
+    h.main.state.focused = true;
+    h.self.emitAppRoute("app_admin", 2, true);
+    expect(h.main.state.shown).toBe(1);
+
+    // Clicking a regular web link in popped-out Slack opens in the docked Browser and brings main to the front.
+    h.main.state.focused = false;
+    h.self.revealBrowserTab(5);
+    expect(h.main.state.shown).toBe(2);
+    expect(h.main.state.focusCalls).toBe(2);
+    expect(h.main.sent.at(-1)).toEqual({ channel: "helm-browser-open-section", payload: { section: "browser", tabId: 5 } });
+  });
+
+  test("contextMenu appends MenuItem separators and Inspect without throwing Invalid item", () => {
+    const h = managerHarness(proto, [fakeTab(1, "app_slack")]);
+    const tab = h.tab(1);
+    Object.assign(tab.view.webContents, { isLoading: () => false, inspectElement: () => {}, print: () => {} });
+    mockMenuPopups.length = 0;
+    expect(() => h.self.contextMenu(tab, { linkURL: "", mediaType: "none", srcURL: "", isEditable: false, selectionText: "", x: 10, y: 20 })).not.toThrow();
+    expect(mockMenuPopups).toHaveLength(1);
+    expect(mockMenuPopups[0]!.template.some((item) => item.label === "Inspect")).toBe(true);
+    expect(mockMenuPopups[0]!.template.some((item) => item.type === "separator")).toBe(true);
+  });
 });
 
 /* ------------------------------------------------------------------------ */
@@ -482,7 +522,10 @@ describe("pop-out wiring (main / preload / theme)", () => {
     expect(main).toContain("if (shellWebContentsIds.has(contents.id)) {");
     expect(main).toContain('titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 14 }');
     expect(main).toContain("createPopoutWindow,");
-    expect(main).toContain("extraWindows: () => browserManager?.popoutWindows() ?? []");
+    expect(main).toContain("loadPopoutWindowState(userData, request.key)");
+    expect(main).toContain("savePopoutWindowState(userData, request.key, next)");
+    expect(main).toContain("popoutWindowStates.set(win, persistence)");
+    expect(main).toContain("extraWindows: () => (browserManager?.popoutWindows() ?? []).filter((pop) => !popoutWindowStates.has(pop))");
   });
 
   test("preload exposes `popout` on the bridge and keeps the legacy Web App calls", () => {

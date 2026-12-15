@@ -5,17 +5,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_WINDOW,
+  POPOUT_WINDOW_STATES_FILE,
   TITLEBAR_HEIGHT,
   WINDOW_STATE_FILE,
   attachWindowStatePersistence,
   clampBoundsToWorkArea,
   displayMatchingRect,
   isMeaningfullyVisible,
+  loadPopoutWindowState,
   loadWindowState,
   parseWindowState,
   reconcileWindowOnDisplays,
   resolveInitialWindowState,
   restoreAfterReattach,
+  savePopoutWindowState,
   saveWindowState,
   type DisplayInfo,
   type Rect,
@@ -675,5 +678,48 @@ describe("attachWindowStatePersistence", () => {
     expect(() => win.emit("close")).not.toThrow();
     expect(logs).toContain("could not save window state");
     handle.dispose();
+  });
+
+  test("per-pop-out window state persists size, position, monitor, and maximized state independently per key", () => {
+    const dir = tempDir();
+    const timers = new FakeTimers();
+    const screen = new FakeScreen([laptop, externalRight], laptop);
+
+    const slackWin = new FakeWindow({ x: 1800, y: 120, width: 1100, height: 780 }, [520, 420]);
+    const browserWin = new FakeWindow({ x: 100, y: 80, width: 1280, height: 840 }, [520, 420]);
+    const slackState = attachWindowStatePersistence(slackWin, dir, screen, {
+      timers,
+      save: (next) => savePopoutWindowState(dir, "app:app_slack", next),
+    });
+    const browserState = attachWindowStatePersistence(browserWin, dir, screen, {
+      timers,
+      save: (next) => savePopoutWindowState(dir, "section:browser", next),
+    });
+
+    slackWin.moveTo({ x: 1920, y: 160, width: 1150, height: 800 });
+    browserWin.moveTo({ x: 140, y: 90, width: 1200, height: 760 });
+    browserWin.maximize();
+    slackState.flush();
+    browserState.flush();
+
+    expect(existsSync(join(dir, POPOUT_WINDOW_STATES_FILE))).toBe(true);
+    const savedSlack = loadPopoutWindowState(dir, "app:app_slack");
+    const savedBrowser = loadPopoutWindowState(dir, "section:browser");
+    expect(savedSlack).toMatchObject({ bounds: { x: 1920, y: 160, width: 1150, height: 800 }, isMaximized: false, displayId: 2 });
+    expect(savedBrowser).toMatchObject({ bounds: { x: 140, y: 90, width: 1200, height: 760 }, isMaximized: true, displayId: 1 });
+    expect(loadPopoutWindowState(dir, "section:board")).toBeUndefined();
+
+    // Reopening Slack when monitor 2 is still attached restores its exact bounds on monitor 2.
+    const resolvedSlack = resolveInitialWindowState(savedSlack, screen.displays, screen.primary, { width: 1200, height: 820, minWidth: 520, minHeight: 420 });
+    expect(resolvedSlack).toEqual({ bounds: { x: 1920, y: 160, width: 1150, height: 800 }, isMaximized: false, isFullScreen: false, displayId: 2 });
+
+    // Reopening Slack when monitor 2 is unplugged centers its saved size on the primary display.
+    const unplugged = resolveInitialWindowState(savedSlack, [laptop], laptop, { width: 1200, height: 820, minWidth: 520, minHeight: 420 });
+    expect(unplugged.displayId).toBe(1);
+    expect(unplugged.bounds.width).toBe(1150);
+    expect(unplugged.bounds.height).toBe(800);
+
+    slackState.dispose();
+    browserState.dispose();
   });
 });

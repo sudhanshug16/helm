@@ -61,11 +61,25 @@ export function installMockElectron(): void {
     // Inert stand-ins so modules like `browser-manager.ts` can be imported (only their pure methods are exercised).
     Menu: class {
       static buildFromTemplate(template: Array<Record<string, unknown>> = []) {
-        return { popup: (options?: Record<string, unknown>) => { mockMenuPopups.push({ template, options }); }, append: () => {}, items: [{}] };
+        const appended: unknown[] = [];
+        // Match real Electron: lone separators are stripped, and `append(undefined)` throws `TypeError: Invalid item`.
+        const items = template.filter((item) => item.type !== "separator" || template.length > 1);
+        return {
+          popup: (options?: Record<string, unknown>) => { mockMenuPopups.push({ template: [...template, ...appended as Array<Record<string, unknown>>], options }); },
+          append: (item: unknown) => {
+            if (!item || typeof item !== "object") throw new TypeError("Invalid item");
+            appended.push(item);
+          },
+          items,
+        };
       }
     },
     WebContentsView: class {},
-    MenuItem: class {},
+    MenuItem: class {
+      constructor(public readonly options: Record<string, unknown> = {}) {
+        Object.assign(this, options);
+      }
+    },
     protocol: { handle: () => {}, registerSchemesAsPrivileged: () => {} },
     net: { fetch: async () => new Response("") },
     nativeTheme: { shouldUseDarkColors: false, on: () => {} },

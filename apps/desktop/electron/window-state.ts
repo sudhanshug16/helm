@@ -67,6 +67,7 @@ export interface ReconcileResult {
 }
 
 export const WINDOW_STATE_FILE = "window-state.json";
+export const POPOUT_WINDOW_STATES_FILE = "popout-window-states.json";
 export const DEFAULT_WINDOW: WindowDefaults = { width: 1280, height: 840, minWidth: 960, minHeight: 620 };
 /** Height of the draggable strip at the top of the window (titlebar / traffic lights / Helm's drag bar). */
 export const TITLEBAR_HEIGHT = 48;
@@ -406,6 +407,53 @@ export function saveWindowState(userDataDir: string, state: SavedWindowState, fs
   }
 }
 
+/** Read one pop-out window's saved state from `<userData>/popout-window-states.json`. */
+export function loadPopoutWindowState(
+  userDataDir: string,
+  key: string,
+  fs: WindowStateFs = nodeFs,
+  fileName = POPOUT_WINDOW_STATES_FILE,
+): SavedWindowState | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(windowStatePath(userDataDir, fileName), "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    return parseWindowState((raw as Record<string, unknown>)[key]);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Atomically update one pop-out window's entry in `<userData>/popout-window-states.json`. */
+export function savePopoutWindowState(
+  userDataDir: string,
+  key: string,
+  state: SavedWindowState,
+  fs: WindowStateFs = nodeFs,
+  fileName = POPOUT_WINDOW_STATES_FILE,
+): void {
+  const file = windowStatePath(userDataDir, fileName);
+  let all: Record<string, SavedWindowState> = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        const parsed = parseWindowState(v);
+        if (parsed) all[k] = parsed;
+      }
+    }
+  } catch { /* fresh or corrupt file: start clean */ }
+  all[key] = state;
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.mkdirSync(userDataDir, { recursive: true });
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(all, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Electron wiring (duck-typed so tests can drive it with fakes)
 // ---------------------------------------------------------------------------
@@ -450,6 +498,8 @@ export interface WindowStatePersistenceOptions {
   timers?: Timers;
   fs?: WindowStateFs;
   fileName?: string;
+  /** Custom writer (e.g. per-key pop-out state in `popout-window-states.json`); defaults to `saveWindowState`. */
+  save?: (state: SavedWindowState) => void;
   /** Seed for the in-memory state (e.g. the resolved startup state) so a pre-move close still saves sane bounds. */
   initial?: SavedWindowState;
 }
@@ -539,7 +589,8 @@ export function attachWindowStatePersistence(
     const json = JSON.stringify(state);
     if (json === written) return;
     try {
-      saveWindowState(userDataDir, state, fs, options.fileName);
+      if (options.save) options.save(state);
+      else saveWindowState(userDataDir, state, fs, options.fileName);
       written = json;
     } catch (error) {
       log("could not save window state", { error: error instanceof Error ? error.message : String(error) });

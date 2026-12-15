@@ -7,7 +7,7 @@
  * falling back to the built-in runner over `webContents.debugger` (CDP 1.3).
  */
 import {
-  BrowserWindow, Menu, Notification, WebContentsView, app as electronApp, clipboard, session, shell,
+  BrowserWindow, Menu, MenuItem, Notification, WebContentsView, app as electronApp, clipboard, session, shell,
   type DownloadItem, type Session, type WebContents,
 } from "electron";
 import { existsSync, rmSync } from "node:fs";
@@ -441,9 +441,12 @@ export class BrowserManager {
         if (tab) this.closeTab(tab.info.tabId);
       },
       openExtensionsSettings: () => {
-        if (!this.disposed && !this.win.isDestroyed()) {
-          this.win.webContents.send(EVENTS.browserOpenSection, { section: "settings-browser" });
-        }
+        if (this.disposed) return;
+        const host = this.popouts.get("section:settings") ?? this.mainHost;
+        if (host.window.isDestroyed()) return;
+        if (!host.window.isFocused()) this.showHostWindow(host);
+        host.window.webContents.send(EVENTS.browserOpenSection, { section: "settings-browser" });
+        this.focusShell(host);
       },
       onChanged: (extensions) => this.broadcast(EVENTS.browserExtensionsChanged, extensions),
     }, opts.appRoot);
@@ -2197,8 +2200,9 @@ export class BrowserManager {
   }
 
   /**
-   * Switch the Browser's shell (the main window, or a popped-out Browser window, brought to the front) to `tabId`;
-   * a real page (not `about:blank`) gets keyboard focus when shown.
+   * Switch the Browser's shell (the main window, or a popped-out Browser window) to `tabId`, bringing that
+   * window to the front if it isn't already focused (e.g. a link clicked in popped-out Slack opening in the
+   * docked Browser). A real page (not `about:blank`) gets keyboard focus when shown.
    */
   private revealBrowserTab(tabId: number): void {
     const tab = this.tabs.get(tabId);
@@ -2208,19 +2212,26 @@ export class BrowserManager {
     this.linkTabFocus = tab.info.url && tab.info.url !== "about:blank" ? { tabId, until: Date.now() + LINK_TAB_FOCUS_MS } : undefined;
     // Send the tab list first so the shell already knows the tab when it switches to it.
     this.broadcast(EVENTS.tabsChanged, this.list());
-    if (host !== this.mainHost) this.showHostWindow(host);
+    if (!host.window.isFocused()) {
+      if (this.linkTabFocus) host.focus.claimForTab();
+      this.showHostWindow(host);
+    }
     host.window.webContents.send(EVENTS.browserOpenSection, { section: "browser", tabId });
   }
 
   /**
-   * Switch to a Web App tab in the shell hosting it: its pop-out window when popped out (brought to the front
-   * when `reveal`: a link / route the user started), else the main window.
+   * Switch to a Web App tab in the shell hosting it (its pop-out window or the main window). When `reveal`
+   * (a link / route the user started) and that window is not already focused, bring it to the front so the
+   * navigation is visible immediately across windows / monitors.
    */
   private emitAppRoute(appId: string, tabId?: number, reveal = false): void {
     if (this.disposed) return;
     const host = this.hostForGroup(appId);
     if (host.window.isDestroyed()) return;
-    if (reveal && host !== this.mainHost) this.showHostWindow(host);
+    if (reveal && !host.window.isFocused()) {
+      host.focus.claimForTab();
+      this.showHostWindow(host);
+    }
     host.window.webContents.send(EVENTS.appRoute, { appId, ...(tabId !== undefined && { tabId }) });
   }
 
@@ -2561,25 +2572,27 @@ export class BrowserManager {
         {
           label: "Site Permissions…",
           click: () => {
-            if (!this.disposed && !this.win.isDestroyed()) {
-              // Settings live in the main window, even for a popped-out page.
-              if (this.hostForTab(tab) !== this.mainHost) this.showHostWindow(this.mainHost);
-              this.win.webContents.send(EVENTS.browserOpenSection, { section: "settings-permissions" });
-              this.focusShell();
-            }
+            if (this.disposed) return;
+            const settingsHost = this.popouts.get("section:settings") ?? this.mainHost;
+            if (settingsHost.window.isDestroyed()) return;
+            if (!settingsHost.window.isFocused()) this.showHostWindow(settingsHost);
+            settingsHost.window.webContents.send(EVENTS.browserOpenSection, { section: "settings-permissions" });
+            this.focusShell(settingsHost);
           },
         },
       );
     }
     // Include Chrome extension context menu items (e.g. uBlock Origin's "Block element…").
-    const extItems = this.extensions.getContextMenuItems(contents, params);
+    // Use `new MenuItem(...)` instead of `Menu.buildFromTemplate([{ type: "separator" }]).items[0]`,
+    // which Electron collapses to `[]` (lone leading/trailing separators are stripped → `append(undefined)` throws).
+    const extItems = this.extensions.getContextMenuItems(contents, params).filter((item): item is MenuItem => !!item);
     const finalMenu = Menu.buildFromTemplate(items);
     if (extItems.length > 0) {
-      finalMenu.append(Menu.buildFromTemplate([{ type: "separator" }]).items[0]!);
+      finalMenu.append(new MenuItem({ type: "separator" }));
       for (const extItem of extItems) finalMenu.append(extItem);
     }
-    finalMenu.append(Menu.buildFromTemplate([{ type: "separator" }]).items[0]!);
-    finalMenu.append(Menu.buildFromTemplate([{ label: "Inspect", click: () => { contents.inspectElement(params.x, params.y); } }]).items[0]!);
+    finalMenu.append(new MenuItem({ type: "separator" }));
+    finalMenu.append(new MenuItem({ label: "Inspect", click: () => { contents.inspectElement(params.x, params.y); } }));
     finalMenu.popup({ window: this.hostForTab(tab).window });
   }
 
