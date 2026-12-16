@@ -142,6 +142,14 @@ export const Thread = z
   });
 export type Thread = z.infer<typeof Thread>;
 
+/**
+ * How a message sent while the thread's agent is running reaches it: `steer` delivers it to the active
+ * run now (injected into the live turn, or the turn is interrupted and continued with it); `followup`
+ * queues a run that starts after the active one finishes.
+ */
+export const MessageDelivery = z.enum(["steer", "followup"]);
+export type MessageDelivery = z.infer<typeof MessageDelivery>;
+
 export const ThreadMessage = z.object({
   id: MessageId,
   threadId: ThreadId,

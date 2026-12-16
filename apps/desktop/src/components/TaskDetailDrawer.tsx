@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  canTransitionTask, isPRReadyToShip, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput,
+  canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type Breadcrumb, type Task, type TaskUpdateInput,
 } from "@helm/protocol";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
@@ -114,6 +114,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const threadId = task?.threadId ?? thread?.id;
   useThreadRead(threadId);
   const messageCount = useHelmStore((state) => threadId ? state.messages[threadId]?.length ?? 0 : 0);
+  const running = useHelmStore((state) => !!threadId && state.runs.some((run) => run.threadId === threadId && !isTerminalRunStatus(run.status)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
   useEffect(() => {
     const node = scroller.current;
@@ -267,13 +268,12 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
               <BackgroundWork parent={threadId} />
               <ActiveRunBar threadId={threadId} taskId={id} />
               <Composer placeholder={thread?.status === "archived" ? "Thread archived" : "Reply to Helm…"}
-                disabled={thread?.status === "archived"}
-
-                send={async (text) => {
+                disabled={thread?.status === "archived"} running={running}
+                send={async (text, opts) => {
                   // Replies land in the thread: show it and follow the streaming answer.
                   setPane("thread");
                   follow.current = true;
-                  await sendTaskMessage(task, text);
+                  await sendTaskMessage(task, text, opts);
                 }} />
             </div>
           </div>

@@ -220,6 +220,44 @@ describe("threads & side chats", () => {
     core.close();
   });
 
+  test("threads.send while a run is active: owner messages steer by default, followup / others queue behind", () => {
+    const core = new HelmCore({ seedDefaults: true });
+    const helm = roleId(core, "helm");
+    const thread = core.createThread({ roleId: helm, title: "Steer" });
+    const owner = { authorType: "owner" as const, authorId: "owner" };
+    const first = core.sendToThread(thread.id, { ...owner, content: "start" });
+    core.updateRunStatus(first.runId!, "running");
+    const seen: { messageId: string; active: string[] }[] = [];
+    core.setSteerHandler(({ message, activeRuns }) => {
+      seen.push({ messageId: message.id, active: activeRuns.map((r) => r.id) });
+      return { runId: first.runId! };
+    });
+
+    // Default for the owner: steer, persisted first, no new run.
+    const steered = core.sendToThread(thread.id, { ...owner, content: "use staging" });
+    expect(steered).toMatchObject({ runId: first.runId, steered: true });
+    expect(seen).toEqual([{ messageId: steered.message.id, active: [first.runId!] }]);
+    expect(core.listThreadMessages(thread.id).items.some((m) => m.id === steered.message.id)).toBe(true);
+    expect(core.listActiveRuns().filter((r) => r.threadId === thread.id)).toHaveLength(1);
+
+    // Follow-up: never reaches the handler; a queued run waits behind the active one.
+    const followup = core.sendToThread(thread.id, { ...owner, content: "then this", delivery: "followup" });
+    expect(followup.steered).toBeUndefined();
+    expect(core.runs.get(followup.runId!)?.status).toBe("queued");
+    // Non-owner authors keep the queue-behind default; wake: false never steers.
+    expect(core.sendToThread(thread.id, { authorType: "system", authorId: "watcher", content: "fyi" }).steered).toBeUndefined();
+    expect(core.sendToThread(thread.id, { ...owner, content: "note", wake: false })).not.toHaveProperty("runId");
+    expect(seen).toHaveLength(1);
+
+    // A handler that cannot steer (or throws) falls back to queueing.
+    core.setSteerHandler(() => { throw new Error("gone"); });
+    const fallback = core.sendToThread(thread.id, { ...owner, content: "again" });
+    expect(fallback.steered).toBeUndefined();
+    expect(core.runs.get(fallback.runId!)?.status).toBe("queued");
+    core.setSteerHandler(undefined);
+    core.close();
+  });
+
   test("threads.send on an imported task thread created before Helm existed wakes Helm and never posts orphan messages", () => {
     const core = new HelmCore();
     const task = core.createTask({ title: "Imported T-424" });

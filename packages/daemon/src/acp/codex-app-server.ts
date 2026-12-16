@@ -5,8 +5,8 @@
  *
  * Wire protocol verified against `codex app-server generate-ts` (codex-cli 0.176.0):
  * - client → server requests: `initialize`, `model/list`, `thread/start`, `thread/resume`,
- *   `thread/unsubscribe`, `turn/start`, `turn/interrupt`, `config/read` (internal completions;
- *   re-checked live against codex-cli 0.177.4)
+ *   `thread/unsubscribe`, `turn/start`, `turn/steer`, `turn/interrupt`, `config/read` (internal completions;
+ *   re-checked live against codex-cli 0.177.4; `turn/steer` against codex-cli 0.178.0)
  * - client → server notification: `initialized`
  * - server → client notifications: `item/agentMessage/delta`, `item/started`, `item/completed`,
  *   `turn/started`, `turn/completed`, `turn/plan/updated`, `thread/tokenUsage/updated`, `error`
@@ -45,7 +45,7 @@ import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptKey, promptLines, volatileBlock, type VolatileCursor } from "./prompt";
+import { nextCursor, promptKey, promptLines, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
 import { gateHarnessAction } from "../policy/authz-judge";
 import { harnessImpact } from "../policy/impact";
 import { riskFor, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
@@ -584,6 +584,8 @@ interface Turn {
   lastSummaryAt: number;
   thinking: boolean;
   lastError?: string;
+  /** Thread messages delivered into this turn with `turn/steer` (the session cursor moves past them). */
+  steered: Set<string>;
   usageStart?: CodexTokenUsageBreakdown;
   usageEnd?: CodexTokenUsageBreakdown;
   complete: (t: CodexTurn) => void;
@@ -891,6 +893,35 @@ export class CodexAppServerRunner {
     }
   }
 
+  /**
+   * Steer the run's live Codex turn with native `turn/steer` (`{ threadId, input, expectedTurnId }`,
+   * verified against `codex app-server generate-ts` of codex-cli 0.178.0): the message joins the turn
+   * in progress instead of waiting for it to end. Resolves false when Codex rejects it (the turn is
+   * ending, not steerable such as review / compact, or the expected turn id no longer matches).
+   * `undefined` when the run has no started turn here.
+   */
+  steer(runId: string, message: { id: string; text: string }): Promise<boolean> | undefined {
+    const turn = this.turnsByRun.get(runId);
+    const conn = this.conn;
+    if (!turn || turn.cancelled || !turn.turnId || !conn?.proc.alive) return undefined;
+    const params = {
+      threadId: turn.codexThreadId,
+      input: [{ type: "text", text: message.text, text_elements: [] }],
+      expectedTurnId: turn.turnId,
+    };
+    return conn.proc.request<{ turnId?: string }>("turn/steer", params, { timeoutMs: 30_000 }).then(
+      () => {
+        turn.steered.add(message.id);
+        this.opts.logger.info("codex turn steered", { area: "steer", runId, turnId: turn.turnId, messageId: message.id });
+        return true;
+      },
+      (e) => {
+        this.opts.logger.info("codex turn/steer rejected; interrupting instead", { area: "steer", runId, error: errorMessage(e) });
+        return false;
+      },
+    );
+  }
+
   /** Cancel the Codex turn for a Helm run: `turn/interrupt`, release pending approval waits, hard-kill after a grace period. */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
@@ -981,6 +1012,7 @@ export class CodexAppServerRunner {
       waiters: new Set(),
       lastSummaryAt: 0,
       thinking: false,
+      steered: new Set(),
       usageStart: session.usageTotal,
       complete,
       fail,
@@ -990,12 +1022,14 @@ export class CodexAppServerRunner {
     if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
     conn.turns.set(session.codexThreadId, turn);
     this.turnsByRun.set(input.run.id, turn);
-    const lastSeen = input.history.at(-1)?.id;
+    const startSeen = input.history.at(-1)?.id;
+    // Messages steered into the turn were processed by it too: the cursor moves past them.
+    const seen = () => steeredCursor(core.threads.transcript(input.thread.id), startSeen, turn.steered, turn.runId);
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       const text = this.turnText(turn);
       session.interrupted = true;
-      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: false, producedOutput: !!text || turn.toolCalls.size > 0 });
+      session.lastMessageId = nextCursor(session.lastMessageId, seen(), { completed: false, producedOutput: !!text || turn.toolCalls.size > 0 });
       return { text, messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
@@ -1017,7 +1051,7 @@ export class CodexAppServerRunner {
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
-      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
+      session.lastMessageId = nextCursor(session.lastMessageId, seen(), { completed: true, producedOutput: true });
       return { text: this.turnText(turn), messageId, toolCalls, stopReason: "end_turn" };
     } catch (e) {
       if (turn.cancelled) return partial();

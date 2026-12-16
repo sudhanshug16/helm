@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, ListPlus, LoaderCircle, Mic, Orbit, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
@@ -299,12 +299,46 @@ export type ComposerSeed = { text: string; nonce: number };
  * (context chips on the left; model, voice, and a round Send on the right).
  * Enter sends, Shift+Enter inserts a newline.
  */
-export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed }: {
-  placeholder: string; send: (text: string) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
+/** How a message sent while Helm is running reaches it (`threads.send` `delivery`). */
+export type ComposerDelivery = "steer" | "followup";
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+/** `⌘⇧↵` on macOS, `Ctrl+Shift+↵` elsewhere: always queues a follow-up while Helm is running. */
+export const FOLLOWUP_SHORTCUT = IS_MAC ? "⌘⇧↵" : "Ctrl+Shift+↵";
+
+/**
+ * What a key press in the composer does: Enter sends (Shift+Enter is a newline), ⌘↵ / Ctrl+↵ always
+ * sends, ⌘⇧↵ / Ctrl+Shift+↵ queues a follow-up (a plain send when Helm is idle), Escape leaves the field.
+ */
+export function composerKeyAction(e: { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }): "send" | "followup" | "blur" | undefined {
+  if (e.key === "Enter" && e.shiftKey && (e.metaKey || e.ctrlKey)) return "followup";
+  if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) return "send";
+  if (e.key === "Escape") return "blur";
+  return undefined;
+}
+
+/** `threads.send` delivery for a composer send: none while idle, else Steer unless Follow-up is on or forced. */
+export function composerDelivery(running: boolean, followupOn: boolean, forceFollowup = false): ComposerDelivery | undefined {
+  if (!running) return undefined;
+  return forceFollowup || followupOn ? "followup" : "steer";
+}
+
+/**
+ * Chat composer. While `running` (the thread has an active run), Enter / Send steers that run right
+ * away (`delivery: "steer"`); the compact Follow-up toggle or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
+ * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
+ */
+export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false }: {
+  placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
   seed?: ComposerSeed;
+  /** The thread has a non-terminal run: sends steer it by default (or queue with Follow-up). */
+  running?: boolean;
 }) {
   const [value, setValue] = useState("");
+  const [followup, setFollowup] = useState(false);
+  // Follow-up is a per-run choice: back to Steer once the run ends.
+  useEffect(() => { if (!running) setFollowup(false); }, [running]);
   const [dictatingHere, setDictatingHere] = useState(false);
   const [dictationPhase, setDictationPhase] = useState(() => getDictationState().phase);
   const action = useAction();
@@ -332,10 +366,16 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
       node.setSelectionRange(node.value.length, node.value.length);
     });
   }, [seed]);
-  const submit = (e?: FormEvent) => {
+  const submit = (e?: FormEvent, queue = false) => {
     e?.preventDefault();
     const text = value.trim();
-    if (text && !disabled) void action.run(async () => { await send(text); setValue(""); });
+    if (!text || disabled) return;
+    const delivery = composerDelivery(running, followup, queue);
+    void action.run(async () => {
+      await (delivery ? send(text, { delivery }) : send(text));
+      setValue("");
+      setFollowup(false);
+    });
   };
   const onMicClick = () => {
     if (disabled) return;
@@ -356,19 +396,31 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     className={cx("rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
       "focus-within:border-[color-mix(in_srgb,var(--c-fg)_24%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-composer)]",
       disabled && "opacity-60")}>
-    <textarea ref={area} aria-label={placeholder} placeholder={placeholder} rows={1} value={value} autoFocus={autoFocus}
+    <textarea ref={area} aria-label={placeholder} rows={1} value={value} autoFocus={autoFocus}
+      placeholder={running && !disabled ? (followup ? "Queue a follow-up for after this run…" : `Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)`) : placeholder}
       onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
-        // Enter sends (Shift+Enter is a newline); ⌘↵ / Ctrl+↵ always sends; Escape leaves the field.
-        if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) submit(e);
-        else if (e.key === "Escape") e.currentTarget.blur();
+        const act = composerKeyAction(e);
+        if (act === "followup") submit(e, true);
+        else if (act === "send") submit(e);
+        else if (act === "blur") e.currentTarget.blur();
       }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
-      <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>
+      <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? (running && !disabled
+        ? <><Kbd>↵</Kbd> {followup ? "queue" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
+        : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>)}</span>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {actions}
+        {running && !disabled && <button type="button" data-followup-toggle aria-pressed={followup}
+          title={followup ? "Follow-up: this message runs after Helm finishes. Click to steer the current run instead."
+            : `Queue as a follow-up after the current run instead of steering it (${FOLLOWUP_SHORTCUT})`}
+          onClick={() => { setFollowup((v) => !v); area.current?.focus(); }}
+          className={cx("flex h-7 items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors",
+            followup ? "border-transparent bg-primary text-primary-ink" : "border-line-2 text-fg-3 hover:bg-hover hover:text-fg-2")}>
+          <ListPlus size={12} strokeWidth={2} /> Follow-up
+        </button>}
         <button type="button" aria-label={listeningHere ? "Stop dictation" : "Dictate message"}
           aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere}
           title={listeningHere ? "Stop dictating" : "Dictate with voice"}
@@ -377,9 +429,14 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
           {transcribingHere ? <LoaderCircle size={14} className="animate-spin" />
             : listeningHere ? <Square size={11} className="fill-current" /> : <Mic size={15} />}
         </button>
-        <button type="submit" aria-label="Send" title="Send (Enter or ⌘↵)" disabled={!ready} data-ready={ready || undefined}
+        <button type="submit" aria-label={running && !disabled ? (followup ? "Queue follow-up" : "Steer") : "Send"}
+          title={running && !disabled
+            ? (followup ? "Queue follow-up: runs after Helm finishes (Enter)" : `Steer: send to Helm's current run now (Enter) · ${FOLLOWUP_SHORTCUT} queues a follow-up`)
+            : "Send (Enter or ⌘↵)"}
+          disabled={!ready} data-ready={ready || undefined} data-delivery={running && !disabled ? (followup ? "followup" : "steer") : undefined}
           className="grid size-8 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_1px_2px_rgb(0_0_0/0.25)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-primary-hover active:scale-95 disabled:bg-active disabled:text-fg-3 disabled:shadow-none">
-          {action.busy ? <LoaderCircle size={15} className="animate-spin" /> : <ArrowUp size={16} strokeWidth={2.3} />}
+          {action.busy ? <LoaderCircle size={15} className="animate-spin" />
+            : running && followup && !disabled ? <ListPlus size={15} strokeWidth={2.3} /> : <ArrowUp size={16} strokeWidth={2.3} />}
         </button>
       </div>
     </footer>

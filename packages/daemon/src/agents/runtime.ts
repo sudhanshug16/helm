@@ -34,7 +34,7 @@ import {
 } from "@helm/protocol";
 import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
-import { messageOrigins, type PromptCore } from "../acp/prompt";
+import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
@@ -77,6 +77,10 @@ interface RunState {
   turns: number;
   hop: number;
   abort: AbortController;
+  /** Steering messages that arrived mid-run, appended before the next LLM call. */
+  steer: ThreadMessage[];
+  /** Aborts only the in-flight LLM response (a steering message supersedes it); the run continues. */
+  iteration?: AbortController;
 }
 
 /** What `finish` needs from a run, shared by the direct-API loop and ACP turns. */
@@ -277,6 +281,8 @@ export class AgentRuntime {
   private readonly internalRuns = new Map<string, AbortController>();
   /** `${roleId}:${purpose}` → hidden `system_internal` thread id. */
   private readonly internalThreads = new Map<string, string>();
+  /** Per-thread serialization of direct-API runs (a follow-up waits for the active run). */
+  private readonly threadLocks = new Map<string, Promise<void>>();
   /** Runs roles whose provider is `acp` through local ACP harnesses. */
   readonly acp?: AcpRunner;
 
@@ -307,6 +313,7 @@ export class AgentRuntime {
     if (this.unsubscribe) return;
     this.unsubscribe = core.subscribe((e, remote) => this.onCoreEvent(e, remote));
     this.unsubscribeLive = this.deps.hub.subscribe((frame) => this.onLiveEvent(frame.event));
+    core.setSteerHandler(({ thread, message, activeRuns }) => this.steer(thread.id, message, activeRuns));
     this.acp?.start();
     // Restore local work from the persisted run and decision state.
     for (const run of core.listActiveRuns()) {
@@ -320,6 +327,7 @@ export class AgentRuntime {
   }
 
   stop(): void {
+    this.deps.core.setSteerHandler(undefined);
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.unsubscribeLive?.();
@@ -513,6 +521,89 @@ export class AgentRuntime {
    */
   cancelRun(runId: string): AgentRun {
     return this.deps.core.cancelRun(runId);
+  }
+
+  /* -------------------------------- steering -------------------------------- */
+
+  /**
+   * Deliver an already-posted message to the thread's active run right away (`threads.send` with
+   * `delivery: "steer"`, the owner's default). Returns the run that acts on it, or `undefined` when
+   * nothing here can be steered (no active run on this pod, or one parked on input): the caller then
+   * queues a follow-up run. Per harness:
+   * - direct API: the message joins the live loop; an in-flight LLM response is aborted (its streamed
+   *   text is kept) and the loop continues with the message, while running tools finish first.
+   * - `codex app-server`: native `turn/steer` into the live turn; if Codex rejects it, interrupt + continue.
+   * - `claude` CLI / generic ACP: the turn is interrupted (partial output kept) and a continuation
+   *   run starts at once with the message.
+   * A run still queued (not started) simply picks the message up from the transcript.
+   */
+  steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId } | undefined {
+    const { core } = this.deps;
+    const runs = activeRuns ?? core.listActiveRuns().filter((r) => r.threadId === threadId);
+    if (!runs.length || runs.some((r) => r.podId !== core.podId)) return undefined;
+    const running = runs.find((r) => r.status === "running");
+    const queued = runs.find((r) => r.status === "queued");
+    if (!running) return queued ? { runId: queued.id } : undefined;
+    const state = this.states.get(running.id);
+    if (state) {
+      state.steer.push(message);
+      if (message.authorType === "owner" || message.authorType === "team_member") {
+        state.requester = { type: message.authorType, id: message.authorId, name: message.authorName || message.authorId };
+      }
+      // Mid-stream: drop the superseded reply now; mid-tool: the tool finishes, then the loop picks it up.
+      state.iteration?.abort(new Error("superseded by a steering message"));
+      this.deps.logger.info("steering message injected into direct-API run", { area: "steer", runId: running.id, messageId: message.id });
+      return { runId: running.id };
+    }
+    const native = this.acp?.steerNative(running.id, { id: message.id, text: steeringLine(message) });
+    if (native) {
+      void native.then(
+        (ok) => { if (!ok) this.interruptForSteer(threadId, running.id); },
+        () => this.interruptForSteer(threadId, running.id),
+      );
+      return { runId: running.id };
+    }
+    return this.interruptForSteer(threadId, running.id);
+  }
+
+  /**
+   * Steering on a harness that cannot take input mid-turn: stop the running turn (its streamed text and
+   * tool calls are kept) and start a continuation run that the per-thread lock admits as soon as the
+   * stopped turn unwinds. Reuses a run already queued on the thread instead of adding another.
+   */
+  private interruptForSteer(threadId: string, runningId: string): { runId: RunId } | undefined {
+    const { core, logger } = this.deps;
+    const running = core.runs.get(runningId);
+    if (running && !isTerminalRunStatus(running.status)) {
+      try {
+        core.updateRunStatus(runningId, "cancelled", { summary: "Interrupted by a steering message" });
+      } catch {
+        // finished concurrently
+      }
+    }
+    const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued");
+    if (queued) return { runId: queued.id };
+    const thread = core.getThread(threadId);
+    if (!thread || thread.status !== "active") return undefined;
+    const agentId = running?.agentId ?? core.getDefaultRoleId();
+    if (!agentId) return undefined;
+    const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId });
+    logger.info("steering interrupted the active turn", { area: "steer", interruptedRunId: runningId, runId: next.id });
+    return { runId: next.id };
+  }
+
+  /** Serialize direct-API runs per thread: resolves with the release once earlier runs finished. */
+  private async lockThread(threadId: string): Promise<() => void> {
+    const prev = this.threadLocks.get(threadId) ?? Promise.resolve();
+    let unlock!: () => void;
+    const mine = new Promise<void>((r) => (unlock = r));
+    const chained = prev.then(() => mine);
+    this.threadLocks.set(threadId, chained);
+    await prev;
+    return () => {
+      unlock();
+      if (this.threadLocks.get(threadId) === chained) this.threadLocks.delete(threadId);
+    };
   }
 
   /* --------------------------- internal one-shots --------------------------- */
@@ -825,23 +916,33 @@ export class AgentRuntime {
         await this.executeAcp(run, role, thread, history, note);
         return;
       }
-      core.updateRunStatus(run.id, "running");
-      const state: RunState = {
-        run,
-        role,
-        thread,
-        requester: requesterOf(history),
-        system: joinSystemPrompt(this.systemPrompt(role, thread)),
-        tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
-        messages: toLlmHistory(history, role, thread, core, note),
-        toolCalls: [],
-        partialText: "",
-        turns: 0,
-        hop,
-        abort: new AbortController(),
-      };
-      this.states.set(run.id, state);
-      await this.loop(state);
+      // A follow-up queued behind an active direct-API run on this thread starts only once it finished.
+      const release = await this.lockThread(thread.id);
+      try {
+        const current = core.runs.get(run.id);
+        if (!current || current.status !== "queued") return;
+        const latest = core.threads.transcript(thread.id).slice(-MAX_HISTORY);
+        core.updateRunStatus(run.id, "running");
+        const state: RunState = {
+          run,
+          role,
+          thread,
+          requester: requesterOf(latest),
+          system: joinSystemPrompt(this.systemPrompt(role, thread)),
+          tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
+          messages: toLlmHistory(latest, role, thread, core, note),
+          toolCalls: [],
+          partialText: "",
+          turns: 0,
+          hop,
+          abort: new AbortController(),
+          steer: [],
+        };
+        this.states.set(run.id, state);
+        await this.loop(state);
+      } finally {
+        release();
+      }
     } catch (e) {
       this.fail(runId, e);
       logger.warn("run failed", { runId, error: errorMessage(e) });
@@ -1006,23 +1107,36 @@ export class AgentRuntime {
     const maxTurns = this.deps.maxTurns;
     while (state.turns < maxTurns) {
       if (state.abort.signal.aborted) return;
+      this.drainSteer(state);
       state.turns++;
       const messageId = newId("message") as MessageId;
       state.messageId = messageId;
       state.partialText = "";
-      const res = await llm.complete({
-        config: state.role.modelConfig,
-        system: state.system,
-        messages: state.messages,
-        tools: state.tools,
-        signal: state.abort.signal,
-        onTextDelta: (delta) => {
-          if (!state.abort.signal.aborted) {
-            state.partialText += delta;
-            hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta });
-          }
-        },
-      });
+      const iteration = new AbortController();
+      state.iteration = iteration;
+      let res: Awaited<ReturnType<LlmRouter["complete"]>>;
+      try {
+        res = await llm.complete({
+          config: state.role.modelConfig,
+          system: state.system,
+          messages: state.messages,
+          tools: state.tools,
+          signal: AbortSignal.any([state.abort.signal, iteration.signal]),
+          onTextDelta: (delta) => {
+            if (!state.abort.signal.aborted && !iteration.signal.aborted) {
+              state.partialText += delta;
+              hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta });
+            }
+          },
+        });
+      } catch (e) {
+        if (state.abort.signal.aborted || !iteration.signal.aborted) throw e;
+        // A steering message superseded this response mid-stream: keep what streamed, continue with it.
+        this.keepSuperseded(state, messageId);
+        continue;
+      } finally {
+        if (state.iteration === iteration) state.iteration = undefined;
+      }
       if (state.abort.signal.aborted) return;
       core.updateRunTokens(state.run.id, {
         inputTokens: res.usage.inputTokens + res.usage.cacheWriteTokens,
@@ -1043,6 +1157,11 @@ export class AgentRuntime {
         return;
       }
       if (!calls.length) {
+        if (state.steer.length) {
+          // The answer landed just as a steering message arrived: post it and keep going with the message.
+          if (text) postAgentMessage(core, state.thread.id, messageId, { content: text, authorId: state.role.id, authorName: state.role.name, runId: state.run.id });
+          continue;
+        }
         this.finish(state, text, messageId);
         return;
       }
@@ -1066,6 +1185,28 @@ export class AgentRuntime {
       if (outcome === "parked") return;
     }
     this.finish(state, `Stopped after ${maxTurns} turns without a final answer.`, newId("message") as MessageId, "turn_limit");
+  }
+
+  /** Append queued steering messages to the conversation as the owner's next words. */
+  private drainSteer(state: RunState): void {
+    if (!state.steer.length) return;
+    const blocks = state.steer.splice(0).map((m) => ({ type: "text" as const, text: steeringLine(m) }));
+    const last = state.messages.at(-1);
+    if (last?.role === "user") last.content.push(...blocks);
+    else state.messages.push({ role: "user", content: blocks });
+  }
+
+  /** An LLM response superseded by steering: persist its streamed text (if any) and keep it in context. */
+  private keepSuperseded(state: RunState, messageId: MessageId): void {
+    const text = state.partialText.trim();
+    state.partialText = "";
+    if (!text) return;
+    state.messages.push({ role: "assistant", content: [{ type: "text", text }] });
+    try {
+      postAgentMessage(this.deps.core, state.thread.id, messageId, { content: text, authorId: state.role.id, authorName: state.role.name, runId: state.run.id });
+    } catch (e) {
+      this.deps.logger.warn("persisting superseded reply failed", { runId: state.run.id, error: errorMessage(e) });
+    }
   }
 
   private ctxFor(state: RunState): ToolContext {

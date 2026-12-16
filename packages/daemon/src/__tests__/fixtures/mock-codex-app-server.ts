@@ -4,7 +4,8 @@
  * on stdio, using the method names / payloads verified against
  * `codex app-server generate-ts` (codex-cli 0.176.0). Every inbound frame is
  * appended to $MOCK_CODEX_LOG. Prompt keywords drive turn behavior:
- * PLAIN:<reply> (text only, no tools), APPROVE_CMD, APPROVE_FILE, SLOW (waits for `turn/interrupt`), FAIL;
+ * PLAIN:<reply> (text only, no tools), APPROVE_CMD, APPROVE_FILE, SLOW (waits for `turn/interrupt`, or a
+ * `turn/steer` that it answers with `steered: <text>`; SLOW NOSTEER rejects steering), FAIL;
  * anything else streams a reply with reasoning, a command item, a plan, and usage.
  */
 import { appendFileSync } from "node:fs";
@@ -44,7 +45,7 @@ const MODELS = [
 let nextThread = 1;
 let nextTurn = 1;
 let nextItem = 1;
-const threads = new Map<string, { model: string; effort: string; usage: number; active?: { id: string; interrupt: () => void } }>();
+const threads = new Map<string, { model: string; effort: string; usage: number; active?: { id: string; interrupt: () => void; steer?: (text: string) => void } }>();
 
 const turnObj = (id: string, status: string, items: unknown[] = [], error: unknown = null) => ({ id, status, items, error, itemsView: "full", clientTurnId: null, rootTurnId: null, startedAt: null, completedAt: null, durationMs: null });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -89,8 +90,17 @@ async function runTurn(threadId: string, turnId: string, text: string): Promise<
   }
   if (text.includes("SLOW")) {
     say("working", ["work", "ing"]);
-    await new Promise<void>((resolve) => (t.active = { id: turnId, interrupt: resolve }));
-    return finish("interrupted");
+    const steerable = !text.includes("NOSTEER");
+    const steered = await new Promise<string | undefined>((resolve) => (t.active = {
+      id: turnId,
+      interrupt: () => resolve(undefined),
+      ...(steerable ? { steer: (s: string) => resolve(s) } : {}),
+    }));
+    if (steered === undefined) return finish("interrupted");
+    // The steering input joins the live turn: answer it in the same turn.
+    say(`steered: ${steered}`);
+    usage(1);
+    return finish("completed");
   }
   if (text.includes("FAIL")) {
     notify("error", { ...base, willRetry: false, error: { message: "stream disconnected", codexErrorInfo: null, additionalDetails: null } });
@@ -177,6 +187,16 @@ async function handle(m: Msg): Promise<void> {
       reply({ turn: turnObj(turnId, "inProgress") });
       const text = (params.input ?? []).map((i: any) => (i.type === "text" ? i.text : "")).join("\n");
       void runTurn(params.threadId, turnId, text);
+      return;
+    }
+    case "turn/steer": {
+      const t = threads.get(params?.threadId);
+      if (!t?.active) return fail(-32600, "no active turn to steer");
+      if (t.active.id !== params.expectedTurnId) return fail(-32600, `expected turn ${params.expectedTurnId} but active turn is ${t.active.id}`);
+      if (!t.active.steer) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "active turn is not steerable", data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: "review" } } } } });
+      const text = (params.input ?? []).map((i: any) => (i.type === "text" ? i.text : "")).join("\n");
+      reply({ turnId: t.active.id });
+      t.active.steer(text);
       return;
     }
     case "turn/interrupt": {

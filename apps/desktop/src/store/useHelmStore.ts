@@ -3,7 +3,7 @@ import {
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type UserHabit, type WorkingMemoryBlock,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type UserHabit, type WorkingMemoryBlock,
   type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -409,7 +409,7 @@ interface HelmStore extends Snapshot {
   /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to the active project; pass `null` for Global. */
   /** Board Quick Add: an unlimited prompt becomes a task (provisional title + full prompt as description) and, when dispatching, the agent's brief. */
   quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
-  sendTaskMessage(task: Task, text: string): Promise<ThreadMessage>;
+  sendTaskMessage(task: Task, text: string, opts?: { delivery?: MessageDelivery }): Promise<ThreadMessage>;
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
@@ -1928,7 +1928,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }
       }
     },
-    sendTaskMessage: async (task, content) => {
+    sendTaskMessage: async (task, content, opts) => {
       const state = get();
       let threadId = task.threadId ?? state.threads.find((item) => item.taskId === task.id && item.kind === "task_thread" && item.status === "active")?.id;
       if (!threadId) {
@@ -1936,7 +1936,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         threadId = thread.id;
         accept({ type: "thread.created", thread });
       }
-      const { message } = await state.call("threads.send", { threadId, content, wake: true });
+      const { message } = await state.call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}) });
       accept({ type: "message.created", message });
       return message;
     },

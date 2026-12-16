@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type SecretRequest, type Thread, type ThreadId, type ThreadMessage, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { composerKeyAction } from "../components/ui";
 import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { Toast, toastPlacement } from "../components/AppShell";
@@ -206,9 +207,13 @@ describe("toast placement", () => {
 
 describe("composer", () => {
   test("Enter, ⌘↵ / Ctrl+↵ send and Escape blurs", () => {
+    const k = (key: string, mods: Partial<{ shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }> = {}) =>
+      composerKeyAction({ key, shiftKey: false, metaKey: false, ctrlKey: false, ...mods });
+    expect([k("Enter"), k("Enter", { metaKey: true }), k("Enter", { ctrlKey: true })]).toEqual(["send", "send", "send"]);
+    expect(k("Enter", { shiftKey: true })).toBeUndefined();
+    expect(k("Escape")).toBe("blur");
     const source = readFileSync(join(import.meta.dir, "..", "components/ui.tsx"), "utf8");
-    expect(source).toContain('e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)');
-    expect(source).toContain('e.key === "Escape") e.currentTarget.blur()');
+    expect(source).toContain('else if (act === "blur") e.currentTarget.blur();');
   });
 
   test("tool chips can shrink inside narrow drawers", () => {

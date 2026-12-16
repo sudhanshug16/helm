@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowUpRight, FileText, Globe, Inbox, Lightbulb, Link2, ListChecks, ListTodo, X } from "lucide-react";
-import { isTerminalRunStatus, type AgentId, type AgentRole, type PodBrowserTab, type ThreadId, type WebApp } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentId, type MessageDelivery, type AgentRole, type PodBrowserTab, type ThreadId, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { defaultRoleOf, upsert, applyEvent, useHelmStore } from "../store/useHelmStore";
@@ -139,10 +139,10 @@ export function TabContextChip({ choice, onChange, fallbackTabId }: {
 }
 
 /** Send to an agent's thread, or wake it with a first message when it has none yet. */
-export async function sendToAgent(roleId: AgentId, threadId: ThreadId | undefined, content: string): Promise<ThreadId> {
+export async function sendToAgent(roleId: AgentId, threadId: ThreadId | undefined, content: string, opts?: { delivery?: MessageDelivery }): Promise<ThreadId> {
   const { call, callSystem } = useHelmStore.getState();
   if (threadId) {
-    const { message } = await call("threads.send", { threadId, content, wake: true });
+    const { message } = await call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}) });
     useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
     return threadId;
   }
@@ -223,13 +223,13 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
     })()}
     {role && <div className="shrink-0 px-3 pb-3">
       {thread && <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />}
-      <Composer key={role.id} placeholder="Ask Helm…" disabled={thread?.status === "archived"} seed={seed}
+      <Composer key={role.id} placeholder="Ask Helm…" disabled={thread?.status === "archived"} seed={seed} running={running}
         hint={browserTabs.length ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={contextTabId} />
           : <><Kbd>↵</Kbd> send</>}
         actions={<ModelSwitcher role={role} compact disabled={thread?.status === "archived"} />}
-        send={async (text) => {
+        send={async (text, opts) => {
           const { tab, app } = resolveTabContext(choice, contextTabId, browserTabs, webApps);
-          await sendToAgent(role.id, thread?.id, formatMessageWithTabContext(text, tab, app));
+          await sendToAgent(role.id, thread?.id, formatMessageWithTabContext(text, tab, app), opts);
         }} />
     </div>}
   </aside>;

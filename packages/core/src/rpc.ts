@@ -77,6 +77,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
         authorName: ctx?.actorName ?? "",
         wake: p.wake,
         targetPodId: p.targetPodId,
+        ...(p.delivery ? { delivery: p.delivery } : {}),
       }),
     "threads.search": async (p) => core.searchThreads(p),
     "threads.markRead": async (p) => {

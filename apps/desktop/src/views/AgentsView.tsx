@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Activity, Archive, ArchiveRestore, ArrowUpRight, Boxes, Check, CheckCheck, GitBranch, Inbox, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, X } from "lucide-react";
-import { isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
@@ -38,6 +38,16 @@ export async function startDraftChat(call: HelmCall, content: string, message = 
   const { message: sent } = await call("threads.send", { threadId: thread.id, content: message, wake: true });
   useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message: sent }));
   return thread;
+}
+
+/**
+ * Send the owner's message in an open chat. While Helm is running, `delivery` says whether it steers
+ * the active run (`steer`) or queues after it (`followup`); omitted when idle.
+ */
+export async function sendChatMessage(call: HelmCall, threadId: ThreadId, content: string, opts?: { delivery?: MessageDelivery }): Promise<ThreadMessage> {
+  const { message } = await call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}) });
+  useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
+  return message;
 }
 
 /** Starter chips for an agent conversation with no messages yet. */
@@ -120,11 +130,8 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
         <BackgroundWork parent={thread.id} />
         <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
         <Composer key={thread.id} autoFocus seed={seed} placeholder={thread.status === "archived" ? "This thread is archived" : "Message Helm…"}
-          disabled={thread.status === "archived"} hint={tabHint}
-          send={async (content) => {
-            const { message } = await call("threads.send", { threadId: thread.id, content: withTab(content), wake: true });
-            useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
-          }} />
+          disabled={thread.status === "archived"} hint={tabHint} running={running}
+          send={(content, opts) => sendChatMessage(call, thread.id, withTab(content), opts)} />
       </div></div>
     </> : <>
       <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">

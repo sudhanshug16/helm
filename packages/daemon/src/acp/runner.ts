@@ -331,6 +331,16 @@ export class AcpRunner {
     return true;
   }
 
+  /**
+   * Native mid-turn steering: deliver a message into the run's live turn without stopping it. Only
+   * `codex app-server` supports this (`turn/steer`); resolves false when Codex rejected it. Returns
+   * `undefined` when the run has no live turn that can take input (Claude CLI, generic ACP, or a
+   * Codex turn not started yet): the caller interrupts and continues instead.
+   */
+  steerNative(runId: string, message: { id: string; text: string }): Promise<boolean> | undefined {
+    return this.codex.steer(runId, message);
+  }
+
   /* --------------------------------- turns --------------------------------- */
 
   async runTurn(input: AcpTurnInput): Promise<AcpTurnResult> {

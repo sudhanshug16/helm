@@ -327,6 +327,9 @@ describe("rpc & stream", () => {
     const sent = parseRpcParams("threads.send", { threadId: newId("thread"), content: "hi" });
     expect(sent.wake).toBe(true);
     expect(sent.attachments).toEqual([]);
+    expect(sent.delivery).toBeUndefined();
+    expect(parseRpcParams("threads.send", { threadId: newId("thread"), content: "hi", delivery: "followup" }).delivery).toBe("followup");
+    expect(() => parseRpcParams("threads.send", { threadId: newId("thread"), content: "hi", delivery: "later" })).toThrow();
   });
 
   test("responses and stream frames", () => {

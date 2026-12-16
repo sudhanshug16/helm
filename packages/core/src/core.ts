@@ -19,6 +19,7 @@ import {
   type EventRoutingRule,
   type HelmStreamEvent,
   type InboundEvent,
+  type MessageDelivery,
   type ModelConfig,
   type OpLogEntry,
   type PeerSyncProgress,
@@ -79,6 +80,9 @@ import { systemClock, utcDay, type Clock } from "./util/clock";
 import { HelmError, notFound } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
+
+/** `HelmCore.setSteerHandler`: route a steering message to a thread's active run(s). */
+export type SteerHandler = (input: { thread: Thread; message: ThreadMessage; activeRuns: AgentRun[] }) => { runId: AgentRun["id"] } | undefined;
 
 export interface HelmCoreOptions {
   /** SQLite file path; default `":memory:"`. */
@@ -417,22 +421,51 @@ export class HelmCore {
   }
 
   /**
+   * Delivers a steering message to a thread's active run (installed by the daemon's agent runtime).
+   * Returns the run that will act on the message, or `undefined` when it cannot be steered (the
+   * caller then queues a follow-up run instead).
+   */
+  private steerHandler?: SteerHandler;
+
+  setSteerHandler(fn: SteerHandler | undefined): void {
+    this.steerHandler = fn;
+  }
+
+  /**
    * `threads.send`: post a message and, when `wake`, queue a run of Helm
    * (execution belongs to the daemon's agent runtime). A thread still tagged
    * with a legacy / unassigned role id is re-pointed at Helm before posting, so
    * a failed wake never leaves a duplicate message behind.
+   *
+   * While the thread already has an active run, `delivery` decides what the wake does: `steer` (the
+   * default for owner messages) hands the message to that run right away through the steer handler
+   * (`steered: true`, `runId` = the run acting on it); `followup` (default for everyone else) queues
+   * a new run behind the active one. The message itself is always persisted and emitted first.
    */
   sendToThread(
     threadId: string,
-    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId },
-  ): { message: ThreadMessage; runId?: AgentRun["id"] } {
+    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery },
+  ): { message: ThreadMessage; runId?: AgentRun["id"]; steered?: boolean } {
     const thread = this.threads.require(threadId);
     let agentId: AgentId | undefined;
     if (input.wake !== false) {
       agentId = this.resolveThreadWakeRole(thread);
     }
-    const message = this.replyToThread(threadId, input);
+    const { delivery: _delivery, wake: _wake, targetPodId: _target, ...post } = input;
+    const message = this.replyToThread(threadId, post);
     if (!agentId) return { message };
+    const delivery = input.delivery ?? (input.authorType === "owner" ? "steer" : "followup");
+    if (delivery === "steer" && !input.targetPodId && this.steerHandler) {
+      const activeRuns = this.listActiveRuns().filter((r) => r.threadId === threadId);
+      if (activeRuns.length) {
+        try {
+          const steered = this.steerHandler({ thread: this.threads.require(threadId), message, activeRuns });
+          if (steered) return { message, runId: steered.runId, steered: true };
+        } catch {
+          // Could not steer (run finished concurrently, harness gone): queue a follow-up run instead.
+        }
+      }
+    }
     const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId });
     return { message, runId: run.id };
   }

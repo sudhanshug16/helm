@@ -61,6 +61,36 @@ export function messageOrigins(core: PromptCore, role: Pick<AgentRole, "id">, th
   return { origin, sourceThread: (m) => (m.runId ? runThread(m.runId) : undefined) };
 }
 
+/**
+ * One steering message as the harness sees it: the same `[id] Author (type): content` line the
+ * transcript prompts use, so a message injected into a live turn reads like any other.
+ */
+export function steeringLine(m: Pick<ThreadMessage, "id" | "authorName" | "authorId" | "authorType" | "content">): string {
+  return `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${m.content}`;
+}
+
+/**
+ * Where a harness session's cursor lands after a turn that received steering messages mid-turn:
+ * past `lastSeen`, over the steered messages (and the run's own replies), stopping at the first
+ * message that was not delivered to the turn so it is still sent next.
+ */
+export function steeredCursor(
+  history: readonly { id: string; runId?: string; content: string }[],
+  lastSeen: string | undefined,
+  steered: ReadonlySet<string>,
+  runId: string,
+): string | undefined {
+  if (!steered.size) return lastSeen;
+  const idx = lastSeen ? history.findIndex((m) => m.id === lastSeen) : -1;
+  let cursor = lastSeen;
+  for (const m of history.slice(idx + 1)) {
+    if (steered.has(m.id)) cursor = m.id;
+    else if (m.runId === runId || !m.content.trim()) continue;
+    else break;
+  }
+  return cursor;
+}
+
 export interface PromptCursor {
   /** First prompt of a harness session: send the whole transcript. */
   fresh: boolean;

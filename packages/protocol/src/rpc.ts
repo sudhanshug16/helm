@@ -86,6 +86,7 @@ import {
   ThreadBulkAction,
   ThreadKind,
   ThreadMessage,
+  MessageDelivery,
   ThreadStatus,
 } from "./agents";
 import { AcpAgentInfo, AcpPreset } from "./acp";
@@ -1017,9 +1018,16 @@ export const RpcMethods = {
       /** Wake the thread's agent after posting (default true). */
       wake: z.boolean().default(true),
       targetPodId: PodId.optional(),
+      /**
+       * When the thread's agent is mid-run: `steer` (default for the owner) delivers the message to the
+       * active run right away (injected into the live turn, or the turn is interrupted and continued
+       * with it); `followup` queues a run that starts after the active one finishes.
+       */
+      delivery: MessageDelivery.optional(),
     }),
-    z.object({ message: ThreadMessage, runId: RunId.optional() }),
-    "Post a message to a thread and optionally start an agent run.",
+    z.object({ message: ThreadMessage, runId: RunId.optional(), /** True when the message went to the already-active run (steered) instead of waking a new one. */
+      steered: z.boolean().optional() }),
+    "Post a message to a thread and optionally wake its agent. While a run is active the owner's message steers it by default (`delivery: \"followup\"` queues it after the run instead).",
   ),
   "threads.search": method(
     z.object({
