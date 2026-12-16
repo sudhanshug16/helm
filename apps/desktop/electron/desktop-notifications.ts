@@ -53,6 +53,30 @@ export function bannerNotificationOptions(opts: DesktopNotificationOptions): Ban
   };
 }
 
+/**
+ * Live native notifications. Electron drops a `Notification`'s `click` listener once the object is garbage-collected,
+ * and macOS then only activates Helm (raising the main window where it was) instead of routing to the source tab /
+ * its pop-out window. Hold each one until it is clicked, closed or fails; the oldest are released past the cap
+ * (Notification Center keeps alerts for a long time, and a stale one at worst just activates Helm).
+ */
+const live: Notification[] = [];
+export const MAX_LIVE_NOTIFICATIONS = 100;
+
+function retain(notification: Notification): void {
+  live.push(notification);
+  if (live.length > MAX_LIVE_NOTIFICATIONS) live.splice(0, live.length - MAX_LIVE_NOTIFICATIONS);
+}
+
+function release(notification: Notification): void {
+  const index = live.indexOf(notification);
+  if (index >= 0) live.splice(index, 1);
+}
+
+/** Notifications currently held for click routing (tests). */
+export function liveNotificationCount(): number {
+  return live.length;
+}
+
 export function deliverDesktopNotification(opts: DesktopNotificationOptions, deps: DesktopNotificationDeps): void {
   if (deps.isDisposed()) return;
   let settled = false;
@@ -78,13 +102,17 @@ export function deliverDesktopNotification(opts: DesktopNotificationOptions, dep
       deps.reportResult?.(true);
     });
     osNotif.on("failed", (_event, error) => {
+      release(osNotif);
       deps.reportResult?.(false, error);
       showFallback();
     });
+    osNotif.on("close", () => release(osNotif));
     if (opts.onClick) {
       osNotif.on("click", () => {
+        release(osNotif);
         try { opts.onClick?.(); } catch { /* ignore */ }
       });
+      retain(osNotif);
     }
     if (deps.nativeMayBeDropped) {
       // Unsigned macOS Electron 42+ builds often fail or silently drop UNUserNotificationCenter alerts.

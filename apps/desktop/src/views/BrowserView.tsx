@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCcw, RotateCw,
+  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, House, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCw,
   Search, ShieldAlert, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
@@ -52,6 +52,29 @@ function NavButtons({ tab }: { tab?: PodBrowserTab }) {
       : <ChromeButton label={`Reload (${modKey}R · Shift+click hard reload)`} disabled={!tab}
           onClick={(event) => go(event.shiftKey ? "hard-reload" : "reload")}><RotateCw size={13} /></ChromeButton>}
   </div>;
+}
+
+/**
+ * Go to the Web App's home URL. It leaves the current page, so it asks first: the first click turns the button into an
+ * inline "Go to {app} home?" confirm (kept in the chrome row, so the native page view can't cover it). It cancels on
+ * Esc, on blur, or after a few seconds.
+ */
+function HomeButton({ appName, disabled, onConfirm }: { appName: string; disabled: boolean; onConfirm: () => void }) {
+  const [arming, setArming] = useState(false);
+  useEffect(() => {
+    if (!arming) return;
+    const timer = window.setTimeout(() => setArming(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [arming]);
+  useEffect(() => { if (disabled) setArming(false); }, [disabled]);
+  const label = `Back to ${appName} home`;
+  if (!arming) return <ChromeButton label={label} disabled={disabled} onClick={() => setArming(true)}><House size={13} /></ChromeButton>;
+  return <button type="button" autoFocus data-home-confirm className="btn btn-ghost h-7 shrink-0 px-2 text-xs text-warn"
+    title={`Leave this page and go to ${appName} home`} aria-label={`Confirm: go to ${appName} home`}
+    onBlur={() => setArming(false)} onKeyDown={(event) => { if (event.key === "Escape") setArming(false); }}
+    onClick={() => { setArming(false); onConfirm(); }}>
+    <House size={12} /> Go to {appName} home?
+  </button>;
 }
 
 /** Take over (pause the agent) / Resume agent. */
@@ -632,8 +655,8 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
       className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, tabBar),
         !isPopout && scope === "item" && scopeEdge)}>
       <NavButtons tab={tab} />
-      <ChromeButton label={`Back to ${app.name} home`} disabled={!away}
-        onClick={() => { if (tab) void revertWebAppTab(app.id, tab.tabId).catch(fail); }}><RotateCcw size={13} /></ChromeButton>
+      <HomeButton appName={app.name} disabled={!away}
+        onConfirm={() => { if (tab) void revertWebAppTab(app.id, tab.tabId).catch(fail); }} />
       {tab
         ? <AddressBar key={tab.tabId} tab={tab} />
         // Opening: the same field shape, so nothing moves when the tab arrives.

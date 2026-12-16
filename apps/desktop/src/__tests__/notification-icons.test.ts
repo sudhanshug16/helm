@@ -8,7 +8,8 @@ import {
 import { bannerIconHtml, buildBannerHtml } from "../../electron/notification-banner-html";
 import { decodeDataUrl, decodeIco, notificationIconSize, sniffImageKind } from "../../electron/icon-codec";
 import {
-  bannerNotificationOptions, deliverDesktopNotification, nativeNotificationOptions, type DesktopNotificationDeps,
+  bannerNotificationOptions, deliverDesktopNotification, liveNotificationCount, MAX_LIVE_NOTIFICATIONS, nativeNotificationOptions,
+  type DesktopNotificationDeps,
 } from "../../electron/desktop-notifications";
 
 const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -213,10 +214,12 @@ function fakeImage(empty = false) {
 
 function harness(opts: { supported?: boolean; failOnShow?: boolean } = {}) {
   const created: Record<string, unknown>[] = [];
+  const instances: Array<{ emit(event: string): void }> = [];
   const banners: Record<string, unknown>[] = [];
   class FakeNotification {
     private handlers = new Map<string, (...args: unknown[]) => void>();
-    constructor(options: Record<string, unknown>) { created.push(options); }
+    constructor(options: Record<string, unknown>) { created.push(options); instances.push(this); }
+    emit(event: string) { this.handlers.get(event)?.({}); }
     static isSupported() { return opts.supported ?? true; }
     on(event: string, handler: (...args: unknown[]) => void) { this.handlers.set(event, handler); return this; }
     show() {
@@ -230,7 +233,7 @@ function harness(opts: { supported?: boolean; failOnShow?: boolean } = {}) {
     isDisposed: () => false,
     nativeMayBeDropped: false,
   };
-  return { created, banners, deps };
+  return { created, instances, banners, deps };
 }
 
 describe("desktop notification delivery", () => {
@@ -240,6 +243,24 @@ describe("desktop notification delivery", () => {
     deliverDesktopNotification({ title: "Ana", subtitle: "Slack", body: "hi", icon, iconDataUrl: PNG_DATA_URL }, deps);
     expect(created).toHaveLength(1);
     expect(created[0]).toEqual({ title: "Ana", subtitle: "Slack", body: "hi", silent: false, icon });
+  });
+
+  test("clickable notifications stay referenced until clicked or closed, so the click still routes to the tab", () => {
+    const { instances, deps } = harness();
+    const start = liveNotificationCount();
+    let clicks = 0;
+    deliverDesktopNotification({ title: "Ana", onClick: () => { clicks += 1; } }, deps);
+    deliverDesktopNotification({ title: "Bo", onClick: () => { clicks += 1; } }, deps);
+    deliverDesktopNotification({ title: "No handler" }, deps);
+    expect(liveNotificationCount()).toBe(start + 2);
+    instances[0]!.emit("click");
+    expect(clicks).toBe(1);
+    instances[1]!.emit("close");
+    expect(liveNotificationCount()).toBe(start);
+    for (let i = 0; i < MAX_LIVE_NOTIFICATIONS + 5; i += 1) deliverDesktopNotification({ title: `n${i}`, onClick: () => {} }, deps);
+    expect(liveNotificationCount()).toBe(MAX_LIVE_NOTIFICATIONS);
+    for (const item of instances.slice(3)) item.emit("close");
+    expect(liveNotificationCount()).toBe(0);
   });
 
   test("empty or missing icons are never passed to Electron", () => {
