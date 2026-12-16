@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { BrowserAction, BrowserStreamClientMessage, newId, WEB_APPS_SETTING_KEY, type WebApp } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { BrowserAction, BrowserStreamClientMessage, newId, WEB_APPS_SETTING_KEY, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +12,8 @@ import { SNAPSHOT_SCRIPT } from "../browser/aria-snapshot";
 import { PlaywrightPod } from "../browser/playwright-pod";
 import { WebAppsStore } from "../browser/web-apps";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 class MockCdp implements CdpTransport {
   readonly calls: { method: string; params: Record<string, unknown>; sessionId?: string }[] = [];
@@ -356,7 +357,7 @@ test("agent browser tools work for an Orchestrator and runtime supplies structur
       return { text: "Done" };
     },
   });
-  const { role } = t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE });
+  const { role } = t.daemon.core.upsertRole({ role: HELM_ROLE });
   const { app } = await t.rpc("browser.apps.upsert", { app: { name: "Slack", url: "https://example.org" } });
   const call = (name: string, args: Record<string, unknown> = {}) => t.rpc("tools.call", { name, arguments: args, asRole: role.slug });
   const opened = await call("helm_browser_open", { appId: app.id });

@@ -1,5 +1,5 @@
 import {
-  isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
@@ -298,6 +298,10 @@ interface HelmStore extends Snapshot {
   chatListFilter: ChatListFilter;
   /** Bumped by `openChatList` so the Chat view reopens its Chats rail. */
   chatListNonce: number;
+  /** The Chat view shows a blank draft chat (`+ New chat`); the first message creates the side chat. */
+  chatDraft: boolean;
+  /** `+ New chat`: show Chat on a blank draft with the composer focused (no thread yet). */
+  startNewChat(): void;
   setChatListFilter(filter: ChatListFilter): void;
   /** Show Chat with its Chats rail open on a filter (the sidebar's `+N more unread` opens `Unread`). */
   openChatList(filter?: ChatListFilter): void;
@@ -355,9 +359,6 @@ interface HelmStore extends Snapshot {
   counts: Partial<Record<HistoryStatus, number>>;
   call: HelmTransport["call"];
   callSystem: HelmClient["callSystem"];
-  deleteAgent(id: AgentId): Promise<boolean>;
-  /** Make an agent the default (`agents.set_default`); the catch-all routing rule follows it. */
-  setDefaultAgent(id: AgentId): Promise<void>;
   refreshLive(): Promise<void>;
   /** Connect to one pod. Without a token, a non-loopback pod gets its saved token or the shared mesh token. */
   connect(url: string, token?: string, opts?: DesktopUpdateRuntime | { notice?: string; updateRuntime?: DesktopUpdateRuntime }): void;
@@ -480,12 +481,8 @@ interface HelmStore extends Snapshot {
   cycleBrowserTab(delta: 1 | -1): void;
   /** Tab shown when `section === "browser"`. */
   activeBrowserTabId?: number;
-  /** Agent picked from the sidebar (its thread is `threadId` once it has one). */
-  agentRoleId?: AgentId;
   /** Right-hand Agent Drawer beside a Web App / Browser tab. */
   agentDrawerOpen: boolean;
-  /** Agent the drawer talks to; falls back to the default agent. */
-  agentDrawerRoleId?: AgentId;
   webAppModal?: WebAppModalState;
   openBrowser(tabId?: number): void;
   openWebApp(appId: string, tabId?: number): void;
@@ -493,8 +490,8 @@ interface HelmStore extends Snapshot {
   newWebAppTab(appId: string, url?: string): Promise<PodBrowserTab>;
   /** Navigate an app's tab (defaults to its active/main tab) back to its configured home URL. */
   revertWebAppTab(appId: string, tabId?: number): Promise<void>;
-  /** Select an agent (its waiting thread, else main thread) and show its chat. */
-  openAgent(roleId: AgentId): void;
+  /** Show Helm's chat: the oldest thread waiting on the owner, else the main thread. */
+  openChat(): void;
   openWebAppModal(state?: WebAppModalState): void;
   refreshBrowserState(): Promise<void>;
   upsertWebApp(input: WebAppUpsertInput): Promise<WebApp>;
@@ -508,7 +505,6 @@ interface HelmStore extends Snapshot {
   /** `closed` frame from the browser stream. */
   dropBrowserTab(tabId: number): void;
   toggleAgentDrawer(open?: boolean): void;
-  setAgentDrawerRole(roleId: AgentId): void;
   /**
    * Helm Desktop's native browser (Electron `WebContentsView` tabs). When set, tab CRUD goes
    * straight to it, while Web Apps still sync through the pod. Undefined in a plain browser.
@@ -642,7 +638,7 @@ export function chatNotice(state: HelmState, run: AgentRun): string | undefined 
 }
 
 function completionNotice(state: HelmState, thread: Thread, run: AgentRun) {
-  const viewingMain = !state.threadId && thread.kind === "role_main" && thread.roleId === (state.agentRoleId ?? state.defaultRoleId);
+  const viewingMain = !state.threadId && thread.kind === "role_main";
   if (state.section === "agents" && (state.threadId === thread.id || viewingMain) ||
       state.section === "board" && thread.taskId && state.taskId === thread.taskId) return;
   const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
@@ -709,13 +705,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     }
     case "skill.updated":
       return { skills: upsert(state.skills, event.skill) };
-    case "agent.deleted": {
-      const selected = state.threads.find((thread) => thread.id === state.threadId);
-      return {
-        roles: state.roles.filter((role) => role.id !== event.agentId),
-        ...(selected?.roleId === event.agentId && { threadId: undefined, messageId: undefined }),
-      };
-    }
+    case "agent.deleted":
+      return { roles: state.roles.filter((role) => role.id !== event.agentId) };
     case "agent.default_changed":
       return { defaultRoleId: event.defaultRoleId ?? undefined };
     case "run.started":
@@ -917,7 +908,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         return;
       case "agents":
         set({
-          section: "agents", agentRoleId: target.roleId as AgentId | undefined, threadId: target.threadId as ThreadId | undefined,
+          section: "agents", threadId: target.threadId as ThreadId | undefined,
           messageId: undefined, taskId: undefined,
         });
         return;
@@ -958,7 +949,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
-    chatListFilter: "active", chatListNonce: 0,
+    chatListFilter: "active", chatListNonce: 0, chatDraft: false,
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
@@ -1267,18 +1258,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (targetId === undefined) return;
       await state.navigateBrowserTab({ tabId: targetId, url: app.url });
     },
-    openAgent: (roleId) => {
+    openChat: () => {
       const state = get();
-      const own = state.threads.filter((thread) => thread.roleId === roleId && !thread.handoff);
-      const thread = waitingThreadFor(state, own, roleId) ?? own.find((item) => item.kind === "role_main");
+      const chats = state.threads.filter((thread) => !thread.handoff);
+      const thread = waitingThreadFor(state, chats) ?? chats.find((item) => item.kind === "role_main");
       set({
         section: "agents",
-        agentRoleId: roleId,
         threadId: thread?.id,
         messageId: undefined,
         taskId: undefined,
+        chatDraft: false,
       });
     },
+    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, taskId: undefined }),
     openWebAppModal: (webAppModal) => set({ webAppModal }),
     refreshBrowserState: async () => {
       const session = get().session;
@@ -1394,7 +1386,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     dropBrowserTab: (tabId) => set((state) => state.browserTabs.some((item) => item.tabId === tabId)
       ? { browserTabs: state.browserTabs.filter((item) => item.tabId !== tabId) } : {}),
     toggleAgentDrawer: (open) => set((state) => ({ agentDrawerOpen: open ?? !state.agentDrawerOpen })),
-    setAgentDrawerRole: (agentDrawerRoleId) => set({ agentDrawerRoleId }),
     setActiveProject: (activeProjectId) => {
       saveActiveProject(activeProjectId);
       set({ activeProjectId });
@@ -1431,15 +1422,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return project;
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
-    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined }),
+    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined, chatDraft: false }),
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
       const state = get();
-      if (state.section !== "agents") {
-        const roleId = defaultRoleOf(state)?.id;
-        if (roleId) state.openAgent(roleId);
-        else state.navigate("agents");
-      }
+      if (state.section !== "agents") state.openChat();
       set((current) => ({ ...(filter && { chatListFilter: filter }), chatListNonce: current.chatListNonce + 1 }));
     },
     bulkUpdateThreads: async (threadIds, action) => {
@@ -1461,7 +1448,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           const threads = applyThreadBulk(current.threads, changed, action, nowIso());
           // Archiving the chat on screen lands on the default agent's main thread instead of a read-only transcript.
           const away = action === "archive" && current.threadId && changed.includes(current.threadId);
-          const main = away ? threads.find((thread) => thread.kind === "role_main" && thread.roleId === defaultRoleOf(current)?.id) : undefined;
+          const main = away ? threads.find((thread) => thread.kind === "role_main") : undefined;
           return { threads, ...(away && { threadId: main?.id, messageId: undefined }) };
         });
       }
@@ -1807,16 +1794,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     call: (method, params, signal) => withLiveClient((source) => source.call(method, params, signal)),
     callSystem: (method, params, signal) => withLiveClient((source) => source.callSystem(method, params, signal)),
-    deleteAgent: async (id) => {
-      const { deleted } = await withLiveClient((source) => source.deleteAgent(id));
-      accept({ type: "agent.deleted", agentId: id });
-      return deleted;
-    },
-    setDefaultAgent: async (id) => {
-      const { defaultRoleId, rule } = await get().call("agents.set_default", { id });
-      accept({ type: "agent.default_changed", defaultRoleId });
-      if (rule) set((state) => ({ rules: upsert(state.rules, rule) }));
-    },
     refreshLive: async () => { await refreshLive?.(); },
     loadTask: async (id) => {
       const { task, breadcrumbs } = await get().call("tasks.get", { id });
@@ -1955,9 +1932,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const state = get();
       let threadId = task.threadId ?? state.threads.find((item) => item.taskId === task.id && item.kind === "task_thread" && item.status === "active")?.id;
       if (!threadId) {
-        const roleId = task.ownerRoleId ?? defaultRoleOf(state)?.id;
-        if (!roleId) throw new Error("Assign an agent role to dispatch this task.");
-        const { thread } = await state.call("threads.create", { taskId: task.id, kind: "task_thread", title: task.title, roleId });
+        const { thread } = await state.call("threads.create", { taskId: task.id, kind: "task_thread", title: task.title });
         threadId = thread.id;
         accept({ type: "thread.created", thread });
       }
@@ -1968,11 +1943,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
 });
 
-/** The agent new work goes to: the default agent, else the Orchestrator, else the first permanent (then any) role. */
+/** Helm, the one agent (`DEFAULT_MAIN_AGENT_ID`); an older pod may still report another id as its only agent. */
 export function defaultRoleOf(state: Pick<Snapshot, "roles" | "defaultRoleId">): AgentRole | undefined {
-  return (state.defaultRoleId && state.roles.find((item) => item.id === state.defaultRoleId))
-    ?? state.roles.find((item) => item.slug === "orchestrator")
-    ?? state.roles.find((item) => item.kind === "permanent")
+  return state.roles.find((item) => item.id === DEFAULT_MAIN_AGENT_ID)
+    ?? (state.defaultRoleId && state.roles.find((item) => item.id === state.defaultRoleId))
     ?? state.roles[0];
 }
 
@@ -2083,7 +2057,7 @@ export function navButtonState(state: HelmState): NavButtonState {
 }
 
 const NAV_TRACKED_KEYS = [
-  "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "taskId", "agentRoleId", "threadId", "settingsTab",
+  "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "taskId", "threadId", "settingsTab",
 ] as const satisfies readonly (keyof HelmState)[];
 
 /** Record one navigation (no-op while Back / Forward is restoring a location). */

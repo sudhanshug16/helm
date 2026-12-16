@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentRole, TaskPRInfo } from "@helm/protocol";
-import { HelmCore } from "../core";
+import { DEFAULT_RISK_VERDICTS, helmAgentTemplate, type AgentRole, type TaskPRInfo } from "@helm/protocol";
+import { HelmCore, type HelmCoreOptions } from "../core";
 import { classifyPRRisk } from "../policy/policy-engine";
 import { testClock } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const READY_PR: TaskPRInfo = {
   repo: "acme/api",
@@ -17,6 +16,28 @@ const READY_PR: TaskPRInfo = {
   screenshotsAttached: false,
   deployStatus: "none",
 };
+
+/** Helm configured with an engineering policy (protected-branch pushes denied, merges need the owner, no secrets). */
+function helmCore(opts: HelmCoreOptions = {}): HelmCore {
+  const core = new HelmCore(opts);
+  core.upsertRole({
+    role: {
+      ...helmAgentTemplate(),
+      allowedTools: ["helm.*", "memory.*", "github.*", "shell.*", "fs.*", "browser.*", "slack.*", "web.search", "web.fetch"],
+      policyProfile: {
+        name: "engineering",
+        defaults: { ...DEFAULT_RISK_VERDICTS },
+        rules: [
+          { id: "build-protected-push", description: "", toolPattern: "github.push*", targetPattern: "**:{main,master,release/**}", verdict: "deny" },
+          { id: "build-branches", description: "", toolPattern: "github.{push,create_pr,update_pr,comment}*", verdict: "allow" },
+          { id: "build-merge", description: "", toolPattern: "github.merge*", verdict: "needs_approval" },
+          { id: "build-secrets", description: "", toolPattern: "**", riskClass: "payments_auth_secrets", verdict: "deny" },
+        ],
+      },
+    },
+  });
+  return core;
+}
 
 function role(core: HelmCore, slug: string): AgentRole {
   const r = core.getRole(slug);
@@ -50,9 +71,9 @@ describe("classifyPRRisk", () => {
 
 describe("evaluateToolCall", () => {
   test("tool allowlist and role rules (first match wins)", () => {
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    const builder = role(core, "builder");
-    const orchestrator = role(core, "orchestrator");
+    const core = helmCore();
+    const builder = role(core, "helm");
+    const orchestrator = role(core, "helm");
     const base = { requesterType: "owner" as const, requesterId: "owner" };
 
     expect(core.evaluateToolCall({ ...base, roleId: builder.id, tool: "calendar.create_event" }).verdict).toBe("deny");
@@ -67,8 +88,8 @@ describe("evaluateToolCall", () => {
   });
 
   test("merges require isPRReadyToShip, then owner approval; PR file risk drives the class", () => {
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    const builder = role(core, "builder");
+    const core = helmCore();
+    const builder = role(core, "helm");
     const merge = { roleId: builder.id, requesterType: "agent" as const, requesterId: "builder", tool: "github.merge_pr", target: "acme/api#42" };
 
     expect(core.evaluateToolCall({ ...merge }).reason).toContain("requires PR info");
@@ -89,8 +110,8 @@ describe("evaluateToolCall", () => {
   });
 
   test("sensitive calls require a risk-specific grant even when the tool has a general approval rule", () => {
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    const builder = role(core, "builder");
+    const core = helmCore();
+    const builder = role(core, "helm");
     const action = {
       roleId: builder.id, requesterType: "owner" as const, requesterId: "owner",
       tool: "github.merge_pr", pr: READY_PR, files: ["src/auth/session.ts"], riskClass: "code_merge" as const,
@@ -105,8 +126,8 @@ describe("evaluateToolCall", () => {
   });
 
   test("one-time approvals bind to the exact action digest and are consumed once", () => {
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    const builder = role(core, "builder");
+    const core = helmCore();
+    const builder = role(core, "helm");
     const action = { roleId: builder.id, requesterType: "agent" as const, requesterId: "builder", tool: "github.merge_pr", target: "acme/api#42", pr: READY_PR };
     expect(core.evaluateToolCall(action).verdict).toBe("needs_approval");
 
@@ -131,8 +152,8 @@ describe("evaluateToolCall", () => {
 
   test("allowances: daily budget enforced atomically, resets at UTC midnight, revocable, never override deny", () => {
     const t = testClock("2026-12-07T10:00:00.000Z");
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: t.clock });
-    const support = role(core, "support");
+    const core = helmCore({ clock: t.clock });
+    const support = role(core, "helm");
     const reply = {
       roleId: support.id,
       requesterType: "team_member" as const,
@@ -186,8 +207,8 @@ describe("evaluateToolCall", () => {
 
   test("quiet time defers owner notifications; urgent bypasses unless muted", () => {
     const t = testClock("2026-12-07T23:30:00.000Z");
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: t.clock });
-    const orchestrator = role(core, "orchestrator");
+    const core = helmCore({ clock: t.clock });
+    const orchestrator = role(core, "helm");
     core.setQuietTime({ enabled: true, timezone: "UTC", startHour: 22, endHour: 8, mutedEventKinds: ["run.finished"] });
 
     const ping = {
@@ -209,8 +230,8 @@ describe("evaluateToolCall", () => {
 
   test("deferred notifications preserve both daily budget and one-time approvals", () => {
     const t = testClock("2026-12-07T23:30:00.000Z");
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: t.clock });
-    const support = role(core, "support");
+    const core = helmCore({ clock: t.clock });
+    const support = role(core, "helm");
     const action = {
       roleId: support.id, requesterType: "owner" as const, requesterId: "owner",
       tool: "slack.post_message", target: "#support", notification: { kind: "task.updated" },
@@ -236,10 +257,10 @@ describe("evaluateToolCall", () => {
 
   test("a capped allowance can be spent on another pod and concurrent spends converge", () => {
     const clock = testClock();
-    const issuer = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: clock.clock });
+    const issuer = helmCore({ clock: clock.clock });
     const replica = new HelmCore({ clock: clock.clock });
     try {
-      const support = role(issuer, "support");
+      const support = role(issuer, "helm");
       const action = {
         roleId: support.id, requesterType: "owner" as const, requesterId: "owner",
         tool: "slack.post_message", target: "#support",
@@ -271,8 +292,8 @@ describe("evaluateToolCall", () => {
 describe("decision inbox", () => {
   test("one at a time: urgent first, then FIFO; dedupes identical pending requests; quiet time holds non-urgent", () => {
     const t = testClock("2026-12-07T12:00:00.000Z");
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: t.clock });
-    const builder = role(core, "builder");
+    const core = helmCore({ clock: t.clock });
+    const builder = role(core, "helm");
     const task = core.createTask({ title: "Ship it" });
     const ask = (summary: string, urgentBypass = false) => {
       t.advance(1_000);
@@ -319,8 +340,8 @@ describe("decision inbox", () => {
 
   test("expired decisions leave the queue", () => {
     const t = testClock("2026-12-07T12:00:00.000Z");
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: t.clock });
-    const builder = role(core, "builder");
+    const core = helmCore({ clock: t.clock });
+    const builder = role(core, "helm");
     const { decision } = core.requestDecision({
       roleId: builder.id,
       requesterType: "agent",

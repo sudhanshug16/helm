@@ -3,11 +3,12 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { T3_CODE_SETTING_KEY } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { T3_CODE_SETTING_KEY, helmAgentTemplate } from "@helm/protocol";
 import type { ToolContext } from "../agents/tool-registry";
 import { discoverLocalT3Projects, type T3CodeCommandRunner } from "../integrations/t3-code";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const names = ["status", "thread_list", "thread_show", "thread_start", "thread_send"].map((name) => `helm_t3_${name}`);
 const owner: ToolContext = { requester: { type: "owner", id: "owner", name: "Owner" } };
@@ -58,8 +59,8 @@ describe("optional T3 Code integration", () => {
   function roles() {
     const { core } = t.daemon;
     return [
-      core.upsertRole({ role: ORCHESTRATOR_ROLE }).role,
-      core.upsertRole({ role: BUILDER_ROLE }).role,
+      core.upsertRole({ role: HELM_ROLE }).role,
+      core.upsertRole({ role: HELM_ROLE }).role,
       core.getRole(core.getDefaultRoleId()!)!,
     ];
   }

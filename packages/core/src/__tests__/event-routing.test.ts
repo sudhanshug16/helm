@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { DEFAULT_MAIN_AGENT_ID, newId } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { HelmCore } from "../core";
 import { syncPair } from "./helpers";
 
@@ -38,27 +37,23 @@ test("routing projects and task origin replicate across pods on create and updat
   }
 });
 
-test("reassigning a task updates replicated active task threads and follow-up runs", () => {
+test("legacy task threads still wake Helm, replicated across pods", () => {
   const a = new HelmCore();
   const b = new HelmCore();
   try {
-    const original = a.ensureDefaultMainAgent().role!;
-    const next = a.upsertRole({ role: ORCHESTRATOR_ROLE }).role;
-    const task = a.createTask({ title: "Investigate", ownerRoleId: original.id });
-    const thread = a.createThread({ taskId: task.id, roleId: original.id, kind: "task_thread" });
-    const sideChat = a.createThread({ taskId: task.id, roleId: original.id, kind: "side_chat" });
-    syncPair(a, b);
-
-    a.updateTask(task.id, { ownerRoleId: next.id });
+    const helm = a.ensureDefaultMainAgent().role!;
+    const task = a.createTask({ title: "Investigate", ownerRoleId: helm.id });
+    const thread = a.createThread({ taskId: task.id, kind: "task_thread" });
+    const sideChat = a.createThread({ taskId: task.id, kind: "side_chat" });
     syncPair(a, b);
     for (const core of [a, b]) {
-      expect(core.getThread(thread.id)?.roleId).toBe(next.id);
-      expect(core.getThread(sideChat.id)?.roleId).toBe(original.id);
+      expect(core.getThread(thread.id)?.roleId).toBe(helm.id);
+      expect(core.getThread(sideChat.id)?.roleId).toBe(helm.id);
     }
     const { runId } = b.sendToThread(thread.id, {
       authorType: "owner", authorId: "owner", authorName: "Owner", content: "Follow up",
     });
-    expect(b.runs.get(runId!)).toMatchObject({ agentId: next.id, taskId: task.id, threadId: thread.id });
+    expect(b.runs.get(runId!)).toMatchObject({ agentId: helm.id, taskId: task.id, threadId: thread.id });
     expect(b.listEvents().items).toHaveLength(0);
   } finally {
     a.close();

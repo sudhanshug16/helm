@@ -2,13 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, type StudioAskTurn, type StudioOp } from "@helm/protocol";
-import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
+import { ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, type StudioAskTurn, type StudioOp, helmAgentTemplate } from "@helm/protocol";
 import { z } from "zod";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
 import { matchingLogLines } from "../debug/chat-debug";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const SECRET_KEY = "sk-live-abcdefghijklmnopqrstuvwxyz0123";
 const BEARER = "Bearer abcdefghijklmnopqrstuvwxyz";
@@ -49,7 +50,7 @@ async function stuckThread(t: TestDaemon) {
       return { rows: 3 };
     },
   });
-  t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "debug-builder", name: "Debug Builder" } });
+  t.daemon.core.upsertRole({ role: { ...HELM_ROLE, slug: "debug-builder", name: "Debug Builder" } });
   t.llm.setScript((req) => JSON.stringify(req.messages).includes("tool_result")
     ? { text: "All done." }
     : { text: `Checking orders (key ${SECRET_KEY}).`, toolCalls: [{ id: "toolu_hang", name: "test_debug_hang", input: { query: "orders", apiKey: SECRET_KEY } }] });
@@ -69,7 +70,7 @@ describe("chat debug: Agent threads", () => {
     const snap = ChatDebugSnapshotSchema.parse(result.snapshot);
     expect(result.uri).toBe(`helm://chat/thread/${threadId}`);
     expect(snap.target).toEqual({ kind: "thread", threadId });
-    expect(snap.model).toMatchObject({ roleSlug: "debug-builder", provider: "anthropic", harness: "direct-api:anthropic" });
+    expect(snap.model).toMatchObject({ roleSlug: "helm", provider: "anthropic", harness: "direct-api:anthropic" });
 
     // The live run: status, streamed text and the tool call that is hanging right now.
     expect(snap.activeRun?.run).toMatchObject({ id: runId, status: "running" });

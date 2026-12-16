@@ -2,8 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
 import { AppsNav, PrimaryNav } from "../components/SidebarNav";
 import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../components/WebAppModal";
@@ -15,6 +14,8 @@ import {
 } from "../lib/web-app-routing";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -29,8 +30,8 @@ function renderState(patch: Partial<HelmState>) {
 }
 
 const roleOf = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() });
-const orchestrator = roleOf(ORCHESTRATOR_ROLE);
-const builder = roleOf(BUILDER_ROLE);
+const orchestrator = roleOf(HELM_ROLE);
+const builder = roleOf(HELM_ROLE);
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
   PodBrowserTab.parse({ url: "https://app.slack.com/", title: "Slack", ...overrides });
 const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://app.slack.com/", order: 0, createdAt: nowIso() };
@@ -266,9 +267,9 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
     expect(run("6")).toBe(true);
     expect(useHelmStore.getState().section).toBe("apps");
     expect(run("7")).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents" });
     expect(run("8")).toBe(false);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents" });
     expect(run("9")).toBe(false);
 
     // Drag Board to position 2 (Slack → Board → Admin → Browser → Inbox → Automations)

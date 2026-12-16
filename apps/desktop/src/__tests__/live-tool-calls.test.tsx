@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
 import { applyEvent, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import {
   formatToolDuration, LiveToolFeed, selectStreamSignal, streamBlocks, ThreadMessages, ToolCallRow, toolCallUnsettled,
 } from "../components/ThreadMessages";
 import { buildPointChatSnapshot } from "../lib/point-ask";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -26,7 +27,7 @@ function receive(state: HelmState, event: HelmStreamEvent): HelmState {
   return { ...state, ...applyEvent(state, event) };
 }
 
-const orchestrator: AgentRole = { ...ORCHESTRATOR_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
+const orchestrator: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const threadId = "thr_01LIVETOOLS00000000000000000" as ThreadId;
 const runId = "run_01LIVETOOLS00000000000000000" as RunId;
 const messageId = "msg_01LIVETOOLS00000000000000000" as MessageId;

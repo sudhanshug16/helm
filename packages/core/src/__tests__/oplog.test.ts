@@ -3,7 +3,6 @@ import { GENESIS_HASH, HLC_REGEX, compareHlc, newId, type OpLogEntry } from "@he
 import { HelmCore } from "../core";
 import { hashOpEntry } from "../oplog/sync";
 import { replicatedSnapshot, syncPair, testClock } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 describe("op log hash chain", () => {
   test("every mutation is an HLC-stamped, hash-chained entry", () => {
@@ -38,20 +37,20 @@ describe("op log hash chain", () => {
   });
 
   test("tampered, gapped, and forged ops are rejected without partial application", () => {
-    const a = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    a.createTask({ title: "Original" });
+    const a = new HelmCore();
+    for (const title of ["First", "Original", "Third"]) a.createTask({ title });
     const ops = a.exportOpsSince();
 
     // Tamper with a payload: hash no longer matches, and every later op from that pod is refused.
     const tampered = structuredClone(ops);
     const victim = tampered[2] as OpLogEntry;
-    (victim.payload as { fields: Record<string, unknown> }).fields.name = "Evil";
+    (victim.payload as { fields: Record<string, unknown> }).fields.title = "Evil";
     const b = new HelmCore({ seedDefaults: false });
     const r1 = b.applyRemoteOps(tampered);
     expect(r1.applied).toBe(2);
     expect(r1.rejected[0]?.reason).toBe("hash mismatch");
     expect(r1.rejected.length).toBe(ops.length - 2);
-    expect(b.listRoles()).toHaveLength(2);
+    expect(b.listTasks().items.map((t) => t.title)).toEqual(["First"]);
 
     // A gap (missing seq) is refused.
     const c = new HelmCore({ seedDefaults: false });
@@ -79,13 +78,13 @@ describe("two-pod sync", () => {
   test("concurrent edits converge (per-field last-writer-wins by HLC)", () => {
     const ta = testClock("2026-12-07T12:00:00.000Z");
     const tb = testClock("2026-12-07T12:00:00.000Z");
-    const a = new HelmCore({ clock: ta.clock, seedRoles: DEFAULT_ROLE_PACKS });
+    const a = new HelmCore({ clock: ta.clock, seedDefaults: true });
     const b = new HelmCore({ clock: tb.clock, seedDefaults: false });
 
     const task = a.createTask({ title: "Shared task", priority: "normal" });
     syncPair(a, b);
     expect(b.getTask(task.key).task.title).toBe("Shared task");
-    expect(b.listRoles().map((r) => r.slug).sort()).toEqual(["bizops", "builder", "growth", "orchestrator", "support"]);
+    expect(b.listRoles().map((r) => r.slug)).toEqual(["helm"]);
 
     // Partitioned: both edit the same task.
     ta.advance(1_000);
@@ -132,7 +131,7 @@ describe("two-pod sync", () => {
   });
 
   test("shuffled batches are re-ordered per pod chain and converge", () => {
-    const a = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
+    const a = new HelmCore({ seedDefaults: true });
     const task = a.createTask({ title: "Parent" });
     a.postTaskMessage(task.id, { content: "hello", authorType: "agent", authorId: "builder", authorName: "Builder" });
     const ops = a.exportOpsSince();
@@ -150,7 +149,7 @@ describe("two-pod sync", () => {
 
   test("standalone pod persists its identity and op log across restarts", () => {
     const path = `/tmp/helm-core-test-${crypto.randomUUID()}.sqlite`;
-    const first = HelmCore.open(path, { seedRoles: DEFAULT_ROLE_PACKS });
+    const first = HelmCore.open(path, { seedDefaults: true });
     const podId = first.podId;
     first.createTask({ title: "Durable" });
     const count = first.oplog.count();
@@ -158,7 +157,7 @@ describe("two-pod sync", () => {
 
     const second = HelmCore.open(path);
     expect(second.podId).toBe(podId);
-    expect(second.listRoles()).toHaveLength(5); // not re-seeded
+    expect(second.listRoles()).toHaveLength(1); // not re-seeded
     expect(second.oplog.count()).toBe(count);
     expect(second.createTask({ title: "After restart" }).key).toBe("T-2");
     expect(second.oplog.verifyChain().ok).toBe(true);

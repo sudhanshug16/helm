@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { AgentRole, AgentRun, ThreadMessage } from "@helm/protocol";
+import type { AgentRun, ThreadMessage } from "@helm/protocol";
 import {
   MAC_SWIFT_HELPERS, modifierKeyHelperPlan, screenPointHelperPlan, swiftHelperPlan,
 } from "../../scripts/prepare-sidecar";
@@ -21,7 +21,7 @@ import {
   clampRect, composeCardHeight, isDrag, placePopover, popoverWindowSize, rectFromPoints, resizePopover, DRAG_THRESHOLD_PX,
   POINT_CHAT_CARD, POINT_COMPOSE_CARD, POINT_COMPOSE_CARD_MAX_HEIGHT, POINT_POPOVER_GAP, POINT_POPOVER_PAD,
 } from "../lib/point-geometry";
-import { buildPointChatSnapshot, fileUrl, pointAgentOptions, reservedHotkeys } from "../lib/point-ask";
+import { buildPointChatSnapshot, fileUrl, reservedHotkeys } from "../lib/point-ask";
 import { MessageRow } from "../components/ThreadMessages";
 import { buildDomHitScript, POINT_MARKDOWN_JS, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
 
@@ -585,13 +585,6 @@ describe("Point & Ask hotkey", () => {
     const manager = make("linux");
     expect(manager.configure({ enabled: true, shortcut: "Control+Shift+Space", reserved: [{ label: "Talk to Agent", shortcut: "CommandOrControl+Shift+Space" }] }))
       .toMatchObject({ ok: false, errorCode: "conflict" });
-  });
-
-  test("composer agent list puts the preferred agent first and ignores temporary agents", () => {
-    const roles = [
-      { id: "a1", name: "Main", kind: "permanent" }, { id: "a2", name: "Ops", kind: "permanent" }, { id: "a3", name: "Scratch", kind: "ephemeral" },
-    ] as unknown as AgentRole[];
-    expect(pointAgentOptions(roles, roles[1])).toEqual([{ id: "a2", name: "Ops" }, { id: "a1", name: "Main" }]);
   });
 
   test("overlay IPC is ignored when no Point session is open", async () => {

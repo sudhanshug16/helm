@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
+import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { messageOrigins, nextCursor, promptLines } from "../acp/prompt";
 import { CANCELLED_TOOL_CALL_ERROR, finalizeCancelledToolCalls } from "../agents/tool-call-stream";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 /**
  * Steering a running agent from another thread (same role on both sides, as in a parent chat and
@@ -23,8 +24,8 @@ let directRole: AgentRole;
 const events: HelmStreamEvent[] = [];
 
 const acpTemplate: AgentRoleTemplate = {
-  slug: "steer",
-  name: "Orchestrator",
+  slug: "helm",
+  name: "Helm",
   description: "Same role on parent and child threads",
   kind: "permanent",
   defaultDomain: "engineering",
@@ -84,8 +85,9 @@ beforeAll(async () => {
       return { text: `direct reply ${index}` };
     },
   });
+  // Helm is the one agent: each block configures it for the harness it exercises.
   acpRole = t.daemon.core.upsertRole({ role: acpTemplate }).role;
-  directRole = t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "steer-direct", name: "Orchestrator Direct" } }).role;
+  directRole = { ...acpRole, ...HELM_ROLE, id: acpRole.id };
   t.daemon.hub.subscribe((frame) => void events.push(frame.event));
 });
 
@@ -157,7 +159,11 @@ describe("prompt helpers", () => {
   });
 });
 
+const useAcp = () => { acpRole = t.daemon.core.upsertRole({ role: acpTemplate }).role; };
+const useDirect = () => { directRole = t.daemon.core.upsertRole({ role: HELM_ROLE }).role; };
+
 describe("ACP: same-role steering and cancelled turns", () => {
+  beforeAll(useAcp);
   test("a same-role message from the parent thread reaches the child's reused session (not '[system] Continue.')", async () => {
     const parent = await parentThread(acpRole);
     const child = t.daemon.core.createThread({ roleId: acpRole.id, kind: "side_chat", title: "child" });
@@ -166,7 +172,7 @@ describe("ACP: same-role steering and cancelled turns", () => {
     const sent = postFromParent(child.id, acpRole, parent.runId, "URGENT from parent: use a background tab", true);
     expect((await t.daemon.runtime.waitForRun(sent.runId!)).status).toBe("completed");
     const prompt = prompts(sid).at(-1)!;
-    expect(prompt).toContain(`[${sent.message.id}] Orchestrator (agent, from another thread ${parent.threadId}): URGENT from parent: use a background tab`);
+    expect(prompt).toContain(`[${sent.message.id}] Helm (agent, from another thread ${parent.threadId}): URGENT from parent: use a background tab`);
     expect(prompt).not.toContain("[system] Continue.");
     expect(prompt).not.toContain("start the subtask");
   });
@@ -223,6 +229,7 @@ describe("ACP: same-role steering and cancelled turns", () => {
 });
 
 describe("helm_thread_send", () => {
+  beforeAll(useAcp);
   const invoke = (input: Record<string, unknown>, from: { threadId: string; runId: string }) =>
     t.daemon.tools.invoke("helm_thread_send", input, {
       roleId: acpRole.id,
@@ -274,6 +281,7 @@ describe("helm_thread_send", () => {
 });
 
 describe("direct-API runtime", () => {
+  beforeAll(useDirect);
   test("same-role messages from another thread are user turns, not the agent's own assistant turns", async () => {
     const parent = await parentThread(directRole);
     const child = t.daemon.core.createThread({ roleId: directRole.id, kind: "side_chat", title: "direct child" });

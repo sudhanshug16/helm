@@ -209,18 +209,14 @@ export function getCachedDictationConfig(): DictationConfig | undefined {
 
 /* ------------------------- Talk to Agent handoff ------------------------- */
 
-/** Voice handoff target: the configured agent if it still exists, else the default (main) agent. */
-export function resolveVoiceAgent(
-  snapshot: Parameters<typeof defaultRoleOf>[0],
-  agentRoleId?: string,
-): AgentRole | undefined {
-  const explicit = agentRoleId ? snapshot.roles.find((role) => role.id === agentRoleId) : undefined;
-  return explicit ?? defaultRoleOf(snapshot);
+/** Voice handoff target: Helm, the one agent. */
+export function resolveVoiceAgent(snapshot: Parameters<typeof defaultRoleOf>[0]): AgentRole | undefined {
+  return defaultRoleOf(snapshot);
 }
 
-/** The agent's main thread, else its most recently active side chat (never archived or task threads). */
-export function pickVoiceAgentThread(threads: readonly Thread[], roleId: string): Thread | undefined {
-  const open = threads.filter((thread) => thread.roleId === roleId && thread.status !== "archived" && thread.kind !== "task_thread");
+/** Helm's main thread, else the most recently active side chat (never archived, task or hidden threads). */
+export function pickVoiceAgentThread(threads: readonly Thread[]): Thread | undefined {
+  const open = threads.filter((thread) => thread.status !== "archived" && thread.kind !== "task_thread" && thread.kind !== "system_internal" && !thread.handoff);
   return open.find((thread) => thread.kind === "role_main")
     ?? [...open].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
 }
@@ -231,17 +227,17 @@ export function pickVoiceAgentThread(threads: readonly Thread[], roleId: string)
  */
 export async function sendVoiceToAgent(
   text: string,
-  options: { agentRoleId?: string; openOnSend?: boolean } = {},
+  options: { openOnSend?: boolean } = {},
 ): Promise<{ role: AgentRole; threadId: ThreadId; created: boolean }> {
   const content = text.trim();
   if (!content) throw new Error("Nothing to send — no speech was detected.");
   const store = useHelmStore.getState();
-  const role = resolveVoiceAgent(store, options.agentRoleId);
-  if (!role) throw new Error("Create an agent first — there is no default agent to talk to.");
-  let threadId = pickVoiceAgentThread(store.threads, role.id)?.id;
+  const role = resolveVoiceAgent(store);
+  if (!role) throw new Error("Helm is not set up yet — set up Helm's model first.");
+  let threadId = pickVoiceAgentThread(store.threads)?.id;
   let created = false;
   if (!threadId) {
-    const { thread } = await store.call("threads.create", { roleId: role.id, kind: "side_chat", title: "Voice handoff" });
+    const { thread } = await store.call("threads.create", { kind: "side_chat", title: "Voice handoff" });
     useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
     threadId = thread.id;
     created = true;
@@ -257,7 +253,7 @@ export async function sendVoiceToAgent(
 
 /** Re-send a transcript whose Talk to Agent handoff failed (from the error banner). */
 export async function resendVoiceToAgent(text: string): Promise<string> {
-  const sent = await sendVoiceToAgent(text, { agentRoleId: cachedConfig?.agentRoleId, openOnSend: cachedConfig?.agentOpenOnSend });
+  const sent = await sendVoiceToAgent(text, { openOnSend: cachedConfig?.agentOpenOnSend });
   clearDictationError();
   useHelmStore.getState().notify(`Sent to ${sent.role.name}`);
   return sent.role.name;
@@ -593,7 +589,7 @@ export async function handleDictationHotkey(
 export async function startDictation(options: DictationStartOptions = {}): Promise<void> {
   if (active) return;
   const mode: DictationMode = options.mode === "agent" ? "agent" : "dictate";
-  const target = mode === "agent" ? (resolveVoiceAgent(useHelmStore.getState(), cachedConfig?.agentRoleId)?.name ?? "agent") : undefined;
+  const target = mode === "agent" ? (resolveVoiceAgent(useHelmStore.getState())?.name ?? "agent") : undefined;
   const tag = { mode, target };
   // Snapshot the view now (hotkey time), before mic setup: that is what the owner means by "this".
   const talkContext = mode === "agent" ? captureTalkContext(options.osContext) : undefined;
@@ -947,7 +943,7 @@ async function handoffToAgent(session: ActiveSession, result: StreamTranscriptRe
   emit({ ...idle, phase: "transcribing", durationMs, level: 0, target, detail: `Sending to ${target}…` });
   const content = formatTalkToAgentMessage(result.text, session.talkContext?.view, session.talkContext?.recent);
   try {
-    const sent = await sendVoiceToAgent(content, { agentRoleId: cachedConfig?.agentRoleId, openOnSend: cachedConfig?.agentOpenOnSend });
+    const sent = await sendVoiceToAgent(content, { openOnSend: cachedConfig?.agentOpenOnSend });
     markSpool("completed");
     emit({ ...idle, phase: "done", durationMs, level: 0, target: sent.role.name, detail: `Sent to ${sent.role.name} ✓`, lastError: undefined });
     useHelmStore.getState().notify(`Voice message sent to ${sent.role.name}`);

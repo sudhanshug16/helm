@@ -2,7 +2,7 @@ import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, 
 import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { isWaiting, roleWaiting, threadWaiting, waitingLabel } from "../lib/attention";
+import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
 import { chatLabel, sidebarRecentChats } from "../lib/chat-list";
 import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
@@ -10,7 +10,7 @@ import { modKey } from "../lib/presentation";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
 import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
-import { canPopOut, defaultRoleOf, errorText, markThreadRead, shownElsewhere, useHelmStore } from "../store/useHelmStore";
+import { canPopOut, errorText, markThreadRead, shownElsewhere, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
@@ -683,12 +683,12 @@ export function SidebarChatRow({ thread, title, active, live, waiting, onOpen, o
 
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
-  const { roles, primaryCount, modHeld, scopeDisplay, defaultId, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
-    openAgent, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative } = useHelmStore(useShallow((s) => ({
-    roles: s.roles, primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
-    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), defaultId: defaultRoleOf(s)?.id, section: s.section, threadId: s.threadId,
+  const { primaryCount, modHeld, scopeDisplay, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
+    openChat, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative } = useHelmStore(useShallow((s) => ({
+    primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
+    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), section: s.section, threadId: s.threadId,
     threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
-    openAgent: s.openAgent, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
+    openChat: s.openChat, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
     navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
     secretRequests: s.secretRequests, hasNative: canPopOut(s),
   })));
@@ -698,7 +698,7 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   useSidebarMenuDismiss(!!chatMenu, closeChatMenu, chatMenuRef);
   const chatKey = popoutKeyForSection("agents");
   const pending = { secretRequests };
-  const waiting = roles.map(role => roleWaiting(pending, role.id)).filter(isWaiting);
+  const waiting = [helmWaiting(pending)].filter(isWaiting);
   // Unread chats, the same set the Chats rail's `Unread` tab lists (plus main threads, which `Chat` itself opens).
   const recent = sidebarRecentChats(threads);
   const count = recent.totalUnread;
@@ -711,7 +711,7 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
     <div className="group relative flex items-center rounded-md"
       onContextMenu={(event) => { if (!hasNative) return; event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
       <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}${hasNative ? "\nRight-click for options" : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
-        onClick={() => defaultId ? openAgent(defaultId) : navigate("agents")}
+        onClick={() => openChat()}
         className={cx(row, hasNative && !modHeld && "group-hover:pr-7", headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
         <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
         <span className="min-w-0 flex-1 truncate text-left">Chat</span>

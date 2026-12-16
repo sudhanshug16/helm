@@ -3,12 +3,11 @@ import { newId, type HelmStreamEvent, type Thread } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { testClock } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 function setup() {
   const clock = testClock();
-  const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS, clock: clock.clock });
-  const builder = core.getRole("builder")!.id;
+  const core = new HelmCore({ seedDefaults: true, clock: clock.clock });
+  const builder = core.getRole("helm")!.id;
   const events: HelmStreamEvent[] = [];
   core.subscribe((event) => events.push(event));
   const updated = () => events.filter((e): e is Extract<HelmStreamEvent, { type: "thread.updated" }> => e.type === "thread.updated").map((e) => e.thread);

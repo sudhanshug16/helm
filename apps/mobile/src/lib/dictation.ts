@@ -255,7 +255,6 @@ export class DictationController {
 
   private syncNative(config: DictationConfig) {
     void this.bridge?.syncVoiceConfig({
-      agentRoleId: config.agentRoleId || null,
       autoPaste: config.autoPaste,
       snippets: config.snippets,
     }).catch(() => undefined);
@@ -398,9 +397,8 @@ export class DictationController {
     let runId: string | undefined;
     if (mode === "agent") {
       this.update({ phase: "sending", lastError: undefined, retryable: false, mode });
-      const agent = this.snapshot.config?.agentRoleId;
       try {
-        const dispatched = await this.pod.callSystem("run.dispatch", { content: transcript.text, ...(agent && { agent }) });
+        const dispatched = await this.pod.callSystem("run.dispatch", { content: transcript.text });
         threadId = dispatched.threadId;
         runId = dispatched.runId;
       } catch (error) {

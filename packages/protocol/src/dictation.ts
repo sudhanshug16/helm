@@ -79,8 +79,6 @@ export const DictationConfig = z.object({
    * transcript is sent to an agent thread instead of pasted. Empty = disabled (never hijacks ⌘Space by default).
    */
   agentShortcut: z.string().trim().max(60).default(""),
-  /** Agent that receives voice handoffs; empty = the workspace's default (main) agent. */
-  agentRoleId: z.string().trim().max(120).default(""),
   /** Bring Helm to the front and open the thread after a voice handoff (off = fire-and-forget from any app). */
   agentOpenOnSend: z.boolean().default(false),
 });
@@ -109,7 +107,6 @@ export const DictationConfigPatch = z.object({
   autoPaste: z.boolean().optional(),
   restoreClipboard: z.boolean().optional(),
   agentShortcut: z.string().trim().max(60).optional(),
-  agentRoleId: z.string().trim().max(120).optional(),
   agentOpenOnSend: z.boolean().optional(),
 });
 export type DictationConfigPatch = z.infer<typeof DictationConfigPatch>;
@@ -206,7 +203,6 @@ export function mergeDictationConfig(current: DictationConfig, patch: DictationC
     ...(patch.autoPaste !== undefined && { autoPaste: patch.autoPaste }),
     ...(patch.restoreClipboard !== undefined && { restoreClipboard: patch.restoreClipboard }),
     ...(patch.agentShortcut !== undefined && { agentShortcut: patch.agentShortcut }),
-    ...(patch.agentRoleId !== undefined && { agentRoleId: patch.agentRoleId }),
     ...(patch.agentOpenOnSend !== undefined && { agentOpenOnSend: patch.agentOpenOnSend }),
   });
 }

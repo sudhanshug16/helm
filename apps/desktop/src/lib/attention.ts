@@ -1,4 +1,4 @@
-import type { AgentRole, ProjectId, SecretRequest, Task, Thread } from "@helm/protocol";
+import type { ProjectId, SecretRequest, Task, Thread } from "@helm/protocol";
 import { matchesProject } from "./presentation";
 
 /**
@@ -20,9 +20,9 @@ export function waitingLabel(waiting: Waiting): string {
 
 type Pending = { secretRequests: readonly SecretRequest[] };
 
-/** Pending secret requests for one agent. */
-export function roleWaiting({ secretRequests }: Pending, roleId: AgentRole["id"]): Waiting {
-  return { secrets: secretRequests.filter((item) => item.status === "pending" && item.roleId === roleId).length };
+/** Pending secret requests anywhere (Helm is the one agent). */
+export function helmWaiting({ secretRequests }: Pending): Waiting {
+  return { secrets: secretRequests.filter((item) => item.status === "pending").length };
 }
 
 /** Pending items raised in this thread, or on the task the thread is linked to. */
@@ -38,16 +38,16 @@ export function taskWaiting({ secretRequests }: Pending, task: Pick<Task, "id" |
 }
 
 /**
- * The thread to open when clicking a waiting agent: the oldest pending item's thread (or its task's thread),
+ * The thread to open when Helm is waiting: the oldest pending item's thread (or its task's thread),
  * so the inline SecretRequestCard is the first thing you see. Undefined when nothing maps to a thread.
  */
-export function waitingThreadFor({ secretRequests }: Pending, roleThreads: readonly Thread[], roleId: AgentRole["id"]): Thread | undefined {
+export function waitingThreadFor({ secretRequests }: Pending, threads: readonly Thread[]): Thread | undefined {
   const pending = [...secretRequests]
-    .filter((item) => item.status === "pending" && item.roleId === roleId)
+    .filter((item) => item.status === "pending")
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   for (const item of pending) {
-    const thread = roleThreads.find((candidate) => candidate.id === item.threadId)
-      ?? (item.taskId ? roleThreads.find((candidate) => candidate.taskId === item.taskId && candidate.status !== "archived") : undefined);
+    const thread = threads.find((candidate) => candidate.id === item.threadId)
+      ?? (item.taskId ? threads.find((candidate) => candidate.taskId === item.taskId && candidate.status !== "archived") : undefined);
     if (thread) return thread;
   }
   return undefined;

@@ -5,7 +5,6 @@ import {
   isIdOf,
   isTerminalRunStatus,
   helmAgentTemplate,
-  type AgentRoleTemplate,
   newId,
   PROTOCOL_VERSION,
   type AgentId,
@@ -88,8 +87,6 @@ export interface HelmCoreOptions {
   podId?: PodId;
   /** Opt in to seeding the canonical Helm agent (with its main thread and catch-all rule) into a brand-new database (default false). */
   seedDefaults?: boolean;
-  /** Extra role templates to install into a brand-new database (tests / legacy multi-role fixtures). */
-  seedRoles?: readonly AgentRoleTemplate[];
   /** Embedding provider; default is the deterministic offline `HashEmbedder`. */
   embedder?: Embedder;
   memory?: MemoryEngineOptions;
@@ -209,13 +206,10 @@ export class HelmCore {
     // (`HelmDaemon`) or with `seedDefaults`, so a bare core still starts with an empty op log.
     this.skills.migrateLegacyGuides();
 
-    if ((opts.seedDefaults === true || opts.seedRoles?.length) && !getLocalMeta(ctx, SEEDED_META)) {
+    if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
       if (this.roles.list({ includeDeleted: true }).length === 0 && fresh) {
-        if (opts.seedDefaults === true) {
-          this.ensureDefaultMainAgent();
-          this.skills.seedBuiltins();
-        }
-        if (opts.seedRoles?.length) this.roles.seedTemplates(opts.seedRoles);
+        this.ensureDefaultMainAgent();
+        this.skills.seedBuiltins();
       }
       setLocalMeta(ctx, SEEDED_META, this.clock().toISOString());
     }
@@ -423,13 +417,10 @@ export class HelmCore {
   }
 
   /**
-   * `threads.send`: post a message and, when `wake`, queue a run of the
-   * thread's role (execution belongs to the daemon's agent runtime).
-   *
-   * If a thread's `roleId` is unassigned (e.g. an imported historical task)
-   * or references a deleted role, fall back to the task's owner or the pod's
-   * default/permanent agent and persist the assignment before posting so
-   * failed wakes never leave duplicate messages behind.
+   * `threads.send`: post a message and, when `wake`, queue a run of Helm
+   * (execution belongs to the daemon's agent runtime). A thread still tagged
+   * with a legacy / unassigned role id is re-pointed at Helm before posting, so
+   * a failed wake never leaves a duplicate message behind.
    */
   sendToThread(
     threadId: string,
@@ -446,29 +437,16 @@ export class HelmCore {
     return { message, runId: run.id };
   }
 
+  /** Helm is the only agent: every wake runs it. */
   private resolveThreadWakeRole(thread: Thread): AgentId {
-    if (this.getRole(thread.roleId)) return thread.roleId;
-    const task = thread.taskId ? this.tasks.get(thread.taskId) : undefined;
-    const taskOwner = task?.ownerRoleId ? this.getRole(task.ownerRoleId) : undefined;
-    const defaultId = this.getDefaultRoleId();
-    const defaultRole = defaultId ? this.getRole(defaultId) : undefined;
-    const roles = this.listRoles();
-    const fallback = taskOwner
-      ?? defaultRole
-      ?? roles.find((r) => r.slug === "orchestrator")
-      ?? roles.find((r) => r.kind === "permanent")
-      ?? roles[0];
-    if (!fallback) throw notFound("agent role", thread.roleId);
-    const updated = this.threads.reassignThread(thread.id, fallback.id);
-    this.emit({ type: "thread.updated", thread: updated });
-    if (task && (!task.ownerRoleId || !this.getRole(task.ownerRoleId))) {
-      this.updateTask(task.id, { ownerRoleId: fallback.id });
-    }
-    return fallback.id;
+    const helm = this.getDefaultRoleId();
+    if (!helm) throw notFound("agent role", DEFAULT_MAIN_AGENT_ID);
+    if (thread.roleId !== helm) this.emit({ type: "thread.updated", thread: this.threads.reassignThread(thread.id, helm) });
+    return helm;
   }
 
   /** Fork a thread at a message into a new side chat carrying the history up to that point. */
-  branchThread(threadId: string, branchFromMessageId: string, opts: { title?: string; roleId?: string } = {}): Thread {
+  branchThread(threadId: string, branchFromMessageId: string, opts: { title?: string } = {}): Thread {
     const thread = this.threads.branch(threadId, branchFromMessageId, opts);
     this.emit({ type: "thread.created", thread });
     return thread;
@@ -504,17 +482,16 @@ export class HelmCore {
     return this.threads.autoArchiveForTask(this.tasks.require(idOrKey).id);
   }
 
-  ensureTaskDispatchThread(taskId: string, roleId: AgentId): Thread {
+  /** The task's live thread (created on first dispatch) that a routed event wakes Helm in. */
+  ensureTaskDispatchThread(taskId: string): Thread {
     const previousId = this.tasks.require(taskId).threadId;
-    const thread = this.db.tx(() => {
-      this.threads.reassignActiveTaskThreads(taskId, roleId);
-      return this.threads.ensureTaskThread(taskId, roleId);
-    });
+    const thread = this.threads.ensureTaskThread(taskId, { dispatch: true });
     if (thread.id !== previousId) this.emit({ type: "thread.created", thread });
     return thread;
   }
 
-  ensureRoleMainThread(roleId: string): Thread {
+  /** Helm's main chat, created on first use. */
+  ensureRoleMainThread(roleId: string = DEFAULT_MAIN_AGENT_ID): Thread {
     const { thread, created } = this.threads.ensureRoleMainThreadWithResult(roleId);
     if (created) this.emit({ type: "thread.created", thread });
     return thread;
@@ -532,66 +509,21 @@ export class HelmCore {
     return this.roles.get(idOrSlug) ?? this.roles.getBySlug(idOrSlug);
   }
 
+  /** `agents.upsert`: configure the one Helm agent (model, harness, instructions, pod overrides); creates it when missing. */
   upsertRole(input: { id?: string; role: unknown }): { role: AgentRole } {
+    const before = this.getDefaultRoleId();
     const { role, main } = this.db.tx(() => {
       const { role } = this.roles.upsert(input);
       return { role, main: this.threads.ensureRoleMainThreadWithResult(role.id) };
     });
     if (main.created) this.emit({ type: "thread.created", thread: main.thread });
+    this.emitDefaultChange(before);
     return { role };
   }
 
-  /**
-   * `agents.delete`. Deleting the default agent promotes the next remaining
-   * role (permanent first) — re-targeting the catch-all rule — or clears the
-   * default when no roles remain.
-   */
-  deleteRole(id: string): boolean {
-    const before = this.getDefaultRoleId();
-    const deleted = this.db.tx(() => {
-      const deleted = this.roles.delete(id);
-      if (!deleted || deleted.id !== before) return deleted;
-      const remaining = this.roles.list();
-      const next = remaining.find((r) => r.kind === "permanent") ?? remaining[0];
-      if (next) this.applyDefaultAgent(next.id);
-      else this.settings.set(DEFAULT_AGENT_SETTING_KEY, null);
-      return deleted;
-    });
-    if (!deleted) return false;
-    this.emit({ type: "agent.deleted", agentId: deleted.id });
-    this.emitDefaultChange(before);
-    return true;
-  }
-
-  /**
-   * The default agent: the `agents.defaultRoleId` setting when it names a live
-   * role, else the seeded canonical Helm agent when it is live.
-   */
+  /** Helm, the one agent (`DEFAULT_MAIN_AGENT_ID`), when it exists on this pod. */
   getDefaultRoleId(): AgentId | undefined {
-    return this.getConfiguredDefaultRoleId() ?? this.roles.get(DEFAULT_MAIN_AGENT_ID)?.id;
-  }
-
-  /** The explicitly configured default, if it still names an existing agent. */
-  getConfiguredDefaultRoleId(): AgentId | undefined {
-    const stored = this.settings.get<string | null>(DEFAULT_AGENT_SETTING_KEY, null);
-    return stored ? this.roles.get(stored)?.id : undefined;
-  }
-
-  /** `agents.set_default`: persist the default (synced) and point the catch-all rule at it. */
-  setDefaultAgent(id: string): { defaultRoleId: AgentId; rule?: EventRoutingRule } {
-    const before = this.getDefaultRoleId();
-    const role = this.roles.get(id);
-    if (!role) throw notFound("agent role", id);
-    const rule = this.db.tx(() => this.applyDefaultAgent(role.id));
-    this.emitDefaultChange(before);
-    return rule ? { defaultRoleId: role.id, rule } : { defaultRoleId: role.id };
-  }
-
-  private applyDefaultAgent(id: AgentId): EventRoutingRule | undefined {
-    this.settings.set(DEFAULT_AGENT_SETTING_KEY, id);
-    const rule = this.events.getRule(DEFAULT_CATCH_ALL_RULE_ID);
-    if (!rule) return undefined;
-    return rule.targetRoleId === id ? rule : this.events.retargetRule(rule.id, id);
+    return this.roles.get(DEFAULT_MAIN_AGENT_ID)?.id;
   }
 
   private emitDefaultChange(before: AgentId | undefined): void {
@@ -839,7 +771,7 @@ export class HelmCore {
           this.tasks.update(existing.id, { status: "backlog" }, "system", true);
       }
       return this.tasks.update(existing.id, {
-        ownerRoleId: rule.targetRoleId,
+        ownerRoleId: this.getDefaultRoleId() ?? rule.targetRoleId,
         ...(existing.projectId ? {} : { projectId: rule.projectId }),
         status: rule.action === "create_task" ? "backlog" : "working",
       }, "system", true);
@@ -847,7 +779,7 @@ export class HelmCore {
     if (rule?.action !== "create_task" && rule?.action !== "create_task_and_wake") return undefined;
     const { threadTs, thread_ts, ts, prNumber, issueNumber } = event.payload;
     const threadRef = threadTs ?? thread_ts ?? ts ?? prNumber ?? issueNumber;
-    const role = this.roles.get(rule.targetRoleId);
+    const role = this.roles.get(DEFAULT_MAIN_AGENT_ID);
     const title = (event.summary || `${event.source} event from ${event.actorName || event.actorId}`).slice(0, 300);
     const description = [
       `From ${event.actorName || event.actorId}${event.isOwner ? " (owner)" : ""} via ${event.source}`,
@@ -860,7 +792,7 @@ export class HelmCore {
         title,
         description,
         domain: role?.defaultDomain ?? "hybrid",
-        ownerRoleId: rule.targetRoleId,
+        ownerRoleId: role?.id ?? rule.targetRoleId,
         projectId: rule.projectId,
         status: rule.action === "create_task_and_wake" ? "working" : "backlog",
         origin: {

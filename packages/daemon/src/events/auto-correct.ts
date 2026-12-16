@@ -80,12 +80,6 @@ export class AutoCorrector {
     if (this.checking || !isAnchor()) return;
     this.checking = true;
     try {
-      if (!core.getConfiguredDefaultRoleId()) {
-        const roles = core.listRoles().filter((role) => role.kind === "permanent");
-        const best = roles.find((role) => /^orchestrator$/i.test(role.name) || role.slug === "orchestrator") ??
-          roles.find((role) => /^main$/i.test(role.name) || role.slug === "main") ?? roles[0];
-        if (best) core.setDefaultAgent(best.id);
-      }
       const connector = this.observeSlack();
       const now = core.clock().getTime();
       for (const [id, at] of this.lastReload) {

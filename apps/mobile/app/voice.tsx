@@ -7,7 +7,7 @@ import { useRouter, type Href } from "expo-router";
 import type { PermissionKind, VoiceEvent } from "@helm/android-control";
 import type {
   DictationConfig, DictationConfigPatch, DictationHistoryEntry, DictationPolishProvider, DictationProvider,
-  GeminiTranscribeMode, RpcOutput, SarvamOutputMode,
+  GeminiTranscribeMode, SarvamOutputMode,
 } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, Feedback, Panel, SectionHeader, SegmentedControl, StatusDot,
@@ -24,7 +24,6 @@ const GEMINI_MODES: readonly GeminiTranscribeMode[] = ["SMART", "VERBATIM"];
 const POLISH_PROVIDERS: readonly DictationPolishProvider[] = ["auto", "groq", "openai", "gemini", "anthropic"];
 const MODES = [{ value: "dictate", label: "Dictate" }, { value: "agent", label: "Talk to Agent" }] as const;
 
-type Roles = RpcOutput<"agents.list">["roles"];
 
 const threadRoute = (id: string) => `/thread/${id}` as Href;
 
@@ -122,7 +121,6 @@ export default function VoiceScreen() {
   const [busy, setBusy] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
   const [settingsFeedback, setSettingsFeedback] = useState<{ text: string; error?: boolean }>();
-  const [roles, setRoles] = useState<Roles>([]);
   const [language, setLanguage] = useState("");
   const [term, setTerm] = useState("");
   const [trigger, setTrigger] = useState("");
@@ -134,7 +132,6 @@ export default function VoiceScreen() {
 
   const loadRoles = useCallback(async () => {
     if (pod.getSnapshot().state !== "online") return;
-    try { setRoles((await pod.rpc("agents.list", {})).roles); } catch { /* Role picker stays on Default. */ }
   }, [pod]);
 
   const refresh = useCallback(async () => {
@@ -456,7 +453,7 @@ export default function VoiceScreen() {
             </Panel>
           ) : (
             <PodSettings
-              config={config} status={status} roles={roles} language={language} setLanguage={setLanguage}
+              config={config} status={status} language={language} setLanguage={setLanguage}
               selectedDetail={selectedDetail} providerStatus={providerStatus} save={save} feedback={settingsFeedback}
             />
           )}
@@ -557,10 +554,9 @@ export default function VoiceScreen() {
   );
 }
 
-function PodSettings({ config, status, roles, language, setLanguage, selectedDetail, providerStatus, save, feedback }: {
+function PodSettings({ config, status, language, setLanguage, selectedDetail, providerStatus, save, feedback }: {
   config: DictationConfig;
   status: ReturnType<typeof useDictation>["status"];
-  roles: Roles;
   language: string;
   setLanguage: (value: string) => void;
   selectedDetail?: string;
@@ -660,15 +656,8 @@ function PodSettings({ config, status, roles, language, setLanguage, selectedDet
         value={config.autoPaste} onChange={(autoPaste) => void save({ autoPaste })} />
 
       <View style={[s.stack, s.divider]}>
-        <Text style={s.label}>Talk to Agent target</Text>
-        <View style={s.actions}>
-          <Chip label="Default agent" selected={!config.agentRoleId} onPress={() => config.agentRoleId && void save({ agentRoleId: "" }, "Voice handoffs go to the default agent")} />
-          {roles.map((role) => (
-            <Chip key={role.id} label={role.name} selected={config.agentRoleId === role.id}
-              onPress={() => config.agentRoleId !== role.id && void save({ agentRoleId: role.id }, `Voice handoffs go to ${role.name}`)} />
-          ))}
-        </View>
-        <Text style={s.muted}>Runs through Helm's agent runtime as a normal thread, from the app, keyboard or bubble.</Text>
+        <Text style={s.label}>Talk to Agent</Text>
+        <Text style={s.muted}>Voice handoffs go to Helm's chat and run through Helm's agent runtime as a normal thread, from the app, keyboard or bubble.</Text>
       </View>
 
       {config.model ? <Text style={[s.muted, { fontFamily: monoFont }]}>Model override: {config.model}</Text> : null}

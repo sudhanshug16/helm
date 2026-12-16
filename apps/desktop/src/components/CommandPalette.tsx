@@ -88,7 +88,7 @@ export const paletteSource = (state: HelmState) => ({
   matters: state.matters, webApps: state.webApps, browserTabs: state.browserTabs, activeAppTabs: state.activeAppTabs,
   browserBookmarks: state.browserBookmarks, browserTabMeta: state.browserTabMeta, navHistory: state.navHistory,
   secretRequests: state.secretRequests, pods: state.pods, podConfig: state.podConfig, podMode: state.podMode, origin: state.origin, projects: state.projects,
-  activeProjectId: state.activeProjectId, quiet: state.quiet, section: state.section, threadId: state.threadId, agentRoleId: state.agentRoleId,
+  activeProjectId: state.activeProjectId, quiet: state.quiet, section: state.section, threadId: state.threadId,
   taskId: state.taskId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId, settingsTab: state.settingsTab, appsMode: state.appsMode,
   viewDetail: state.viewDetail, nativeBrowser: state.nativeBrowser,
 });
@@ -126,14 +126,14 @@ async function openUrl(url: string) {
 }
 
 /** The chat on screen, for "Copy debug link": an Agent thread, a Board task's thread, or the open Studio App. */
-export function currentChatTarget(source: Pick<PaletteSource, "section" | "threadId" | "agentRoleId" | "taskId" | "threads" | "tasks" | "appsMode" | "viewDetail">): ChatDebugTarget | undefined {
+export function currentChatTarget(source: Pick<PaletteSource, "section" | "threadId" | "taskId" | "threads" | "tasks" | "appsMode" | "viewDetail">): ChatDebugTarget | undefined {
   if (source.taskId) {
     const task = source.tasks.find((item) => item.id === source.taskId);
     const threadId = task?.threadId ?? source.threads.find((item) => item.taskId === source.taskId && item.kind === "task_thread")?.id;
     if (threadId) return { kind: "thread", threadId };
   }
   if (source.section === "agents") {
-    const threadId = source.threadId ?? source.threads.find((item) => item.roleId === source.agentRoleId && item.kind === "role_main")?.id;
+    const threadId = source.threadId ?? source.threads.find((item) => item.kind === "role_main")?.id;
     if (threadId) return { kind: "thread", threadId };
   }
   if (source.section === "apps" && source.appsMode === "apps" && source.viewDetail?.section === "apps" && source.viewDetail.entityId.startsWith("app_")) {

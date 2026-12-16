@@ -1,6 +1,6 @@
 import {
   DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
-  type AgentId, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
+  type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
 
@@ -190,9 +190,6 @@ export class HelmClient implements HelmTransport {
     return RpcMethods[method].output.parse(result) as RpcOutput<M>;
   }
 
-  deleteAgent(id: AgentId) {
-    return this.call("agents.delete", { id });
-  }
 
   private hubApi?: HubAutomationsApi;
   private get hubAutomations(): HubAutomationsApi {

@@ -195,6 +195,6 @@ describe("SidebarNav + AgentsView keyboard affordances", () => {
     const agents = src("views/AgentsView.tsx");
     expect(agents).toContain("group-hover:opacity-100 group-focus-within:opacity-100");
     expect(agents).toContain("Fork to new chat");
-    expect(agents).toContain("useEffect(() => { setTabChoice(null); }, [thread?.id, role?.id]);");
+    expect(agents).toContain("useEffect(() => { setTabChoice(null); }, [thread?.id, role?.id, draft]);");
   });
 });

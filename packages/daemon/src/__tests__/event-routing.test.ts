@@ -1,17 +1,18 @@
 import { expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, newId } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, newId, helmAgentTemplate } from "@helm/protocol";
 import { EventBus } from "../events/bus";
 import { InternalEvents } from "../events/internal-events";
 import { silentLogger } from "../util/log";
 import { cleanupDirs, startDaemon } from "./helpers";
 
+const HELM_ROLE = helmAgentTemplate();
+
 test("board.dispatch routes the same card, applies projects, reuses its thread, and handles ignore and fallback", async () => {
   const t = await startDaemon();
   try {
     const { core } = t.daemon;
-    const agent = core.upsertRole({ role: ORCHESTRATOR_ROLE }).role;
+    const agent = core.upsertRole({ role: HELM_ROLE }).role;
     const project = core.createProject({ name: "Support" });
     const task = core.createTask({ title: "Investigate", description: "Details" });
     const { rule } = core.upsertRoutingRule({ rule: {

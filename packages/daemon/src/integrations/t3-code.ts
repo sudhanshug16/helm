@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { findExecutable, type Env } from "../acp/presets";
+import { roleAllowsMcpServer } from "../agents/mcp-access";
 import type { ToolContext, ToolRegistry } from "../agents/tool-registry";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
@@ -125,6 +126,34 @@ export function discoverLocalT3Projects(config: T3CodeConfig, env: Env): T3CodeP
   }
 }
 
+/** A registered MCP server, as far as T3 Code detection cares. */
+export interface T3McpServerCandidate {
+  id: string;
+  name?: string;
+  url?: string;
+  command?: string;
+  args?: readonly string[];
+  enabled?: boolean;
+}
+
+const T3_NAME = /t3[-_ ]?code/i;
+const T3_TOOLS = new Set(["t3_thread_launch", "t3_thread_send", "t3_project_list"]);
+
+/**
+ * Registered MCP servers that are T3 Code: matched by id / name / url / command (`t3code`, `t3-code`, `T3 Code`)
+ * or by a cached tool list exposing `t3_thread_launch` / `t3_thread_send` / `t3_project_list`.
+ */
+export function detectT3McpServers(
+  servers: readonly T3McpServerCandidate[], cachedTools?: (id: string) => readonly string[] | undefined,
+): T3McpServerCandidate[] {
+  return servers.filter((server) => {
+    if (server.enabled === false) return false;
+    const haystack = [server.id, server.name, server.url, server.command, ...(server.args ?? [])].filter(Boolean).join(" ");
+    if (T3_NAME.test(haystack)) return true;
+    return (cachedTools?.(server.id) ?? []).some((tool) => T3_TOOLS.has(tool));
+  });
+}
+
 export class T3CodeIntegration {
   private readonly env: Env;
   private readonly runner: T3CodeCommandRunner;
@@ -139,6 +168,10 @@ export class T3CodeIntegration {
     runner?: T3CodeCommandRunner;
     discoverProjects?: T3CodeProjectDiscovery;
     cacheTtlMs?: number;
+    /** Helm's registered MCP servers (to find T3 Code MCP servers). */
+    mcpServers?: () => readonly T3McpServerCandidate[];
+    /** Cached tool names per MCP server id, when discovered. */
+    mcpTools?: (serverId: string) => readonly string[] | undefined;
   }) {
     this.env = deps.env ?? process.env;
     this.runner = deps.runner ?? runCommand;
@@ -428,26 +461,53 @@ export class T3CodeIntegration {
     return { ...detail, messages: messages.reverse(), truncated: true };
   }
 
-  promptSection(_role: AgentRole, thread: Thread): string | undefined {
+  /** Registered, enabled T3 Code MCP servers this role may call. */
+  t3McpServers(role?: Pick<AgentRole, "allowedMcpServers">): T3McpServerCandidate[] {
+    let servers: readonly T3McpServerCandidate[] = [];
+    try {
+      servers = this.deps.mcpServers?.() ?? [];
+    } catch {
+      return [];
+    }
+    return detectT3McpServers(servers, this.deps.mcpTools)
+      .filter((server) => !role || roleAllowsMcpServer(role, server.id));
+  }
+
+  promptSection(role: AgentRole, thread: Thread): string | undefined {
     const config = this.getConfig();
-    if (!config.enabled) return undefined;
-    const project = this.mappedProject(config, thread.taskId);
-    const discovered = this.readDiscoveredProjects(config);
-    const projectList = discovered.length
-      ? `Available T3 Code projects on this pod: ${discovered.slice(0, 12).map((p) => `${p.title} (${p.workspaceRoot})`).join(", ")}`
-      : undefined;
-    return [
-      "## T3 Code delegation",
-      "T3 Code is enabled on this pod for coding, PR, merge, debugging, and repository tasks.",
-      "Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start. Follow up with helm_t3_thread_send, helm_t3_thread_show, or helm_t3_thread_list.",
-      "Use wait: true for short, bounded tasks such as merging main or inspecting a repo. Use wait: false for longer builds and features, and share the returned T3 Code thread link with the user.",
-      project && `T3 Code project for this thread: ${project}`,
-      projectList,
-      config.defaultWorktree && `Default worktree: ${config.defaultWorktree}`,
-      config.defaultProvider && `Default provider: ${config.defaultProvider}`,
-      config.defaultModel && `Default model: ${config.defaultModel}`,
-      config.delegationGuidance,
-    ].filter(Boolean).join("\n");
+    const mcp = this.t3McpServers(role);
+    if (!config.enabled && !mcp.length) return undefined;
+    const lines: (string | false | undefined)[] = ["## T3 Code delegation"];
+    if (mcp.length) {
+      const named = mcp.map((server) => server.name && server.name !== server.id ? `${server.id} (${server.name})` : server.id).join(", ");
+      lines.push(
+        `T3 Code is available through registered MCP server${mcp.length === 1 ? "" : "s"}: ${named}.`,
+        `For coding, PR, merge, debugging, and repository tasks, prefer the registered T3 Code MCP server${mcp.length === 1 ? "" : "s"} (${mcp.map((s) => s.id).join(", ")}) via mcp_call: t3_project_list to find the project, t3_thread_launch to start work, t3_thread_send for follow-ups, and t3_thread_read to read results.`,
+        "Helm automatically watches any t3_thread_launch or t3_thread_send run in the background and will wake this thread with the final result when it finishes—share the thread link and end your turn without polling t3_thread_wait.",
+      );
+      if (config.enabled) {
+        lines.push("Secondary fallback only: the local t3 CLI tools (helm_t3_thread_start, helm_t3_thread_send, helm_t3_thread_show, helm_t3_thread_list) are also enabled. Use them only when no registered T3 Code MCP server covers the project; never prefer them over the T3 Code MCP server.");
+      }
+    } else {
+      lines.push(
+        "T3 Code is enabled on this pod for coding, PR, merge, debugging, and repository tasks.",
+        "Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start. Follow up with helm_t3_thread_send, helm_t3_thread_show, or helm_t3_thread_list.",
+        "Use wait: true for short, bounded tasks such as merging main or inspecting a repo. Use wait: false for longer builds and features, and share the returned T3 Code thread link with the user.",
+      );
+    }
+    if (config.enabled) {
+      const project = this.mappedProject(config, thread.taskId);
+      const discovered = this.readDiscoveredProjects(config);
+      lines.push(
+        project && `T3 Code project for this thread: ${project}`,
+        discovered.length > 0 && `Available T3 Code projects on this pod: ${discovered.slice(0, 12).map((p) => `${p.title} (${p.workspaceRoot})`).join(", ")}`,
+        config.defaultWorktree && `Default worktree: ${config.defaultWorktree}`,
+        config.defaultProvider && `Default provider: ${config.defaultProvider}`,
+        config.defaultModel && `Default model: ${config.defaultModel}`,
+        config.delegationGuidance,
+      );
+    }
+    return lines.filter(Boolean).join("\n");
   }
 }
 

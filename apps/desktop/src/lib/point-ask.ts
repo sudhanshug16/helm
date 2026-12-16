@@ -4,7 +4,7 @@
  * store's existing connection, and streams the reply back to the popover by watching the store
  * (messages, streaming deltas, runs) — no second SSE / WebSocket connection.
  */
-import type { AgentRole, Attachment, ThreadId, ThreadMessage } from "@helm/protocol";
+import type { Attachment, ThreadId, ThreadMessage } from "@helm/protocol";
 import { applyEvent, errorText, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   getDesktopBridge,
@@ -19,7 +19,6 @@ import {
   pointAppLabel,
   pointToolStatus,
   readPointAskConfig,
-  type PointAgentOption,
   type PointAskConfig,
   type PointChatMessage,
   type PointChatSnapshot,
@@ -36,12 +35,6 @@ export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: strin
     { label: "Dictate & Paste", shortcut: dictation.shortcut?.trim() ?? "" },
 
   ].filter((entry) => entry.shortcut);
-}
-
-/** Composer agent choices: the preferred agent first, then every other permanent agent. */
-export function pointAgentOptions(roles: readonly AgentRole[], preferred?: AgentRole): PointAgentOption[] {
-  const rest = roles.filter((role) => role.kind === "permanent" && role.id !== preferred?.id);
-  return [...(preferred ? [preferred] : []), ...rest].slice(0, 30).map((role) => ({ id: role.id, name: role.name }));
 }
 
 let lastRegistration: DesktopPointAskRegistration | undefined;
@@ -205,7 +198,7 @@ export function fileUrl(path: string): string {
 
 /**
  * Post a Point & Ask question. The first message of a session opens a fresh side chat with the
- * chosen agent and carries the `<helm_point_context>` block + screenshot attachment; follow-ups go
+ * Helm and carries the `<helm_point_context>` block + screenshot attachment; follow-ups go
  * to the same thread as plain text.
  */
 export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<void> {
@@ -230,7 +223,7 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
     const first = !session.threadId;
     if (!session.threadId) {
       const title = payload.target ? `Ask · ${pointAppLabel(payload.target)}`.slice(0, 80) : text.slice(0, 70);
-      const { thread } = await store.call("threads.create", { roleId: role!.id, kind: "side_chat", title });
+      const { thread } = await store.call("threads.create", { kind: "side_chat", title });
       useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
       session.threadId = thread.id;
     }

@@ -43,14 +43,14 @@ function snapshotOf(s: HelmState): ActivitySnapshot {
   return {
     section: s.section, activeAppId: s.activeAppId, activeAppTabs: s.activeAppTabs, activeBrowserTabId: s.activeBrowserTabId,
     browserTabs: s.browserTabs, webApps: s.webApps, taskId: s.taskId, tasks: s.tasks, projects: s.projects, activeProjectId: s.activeProjectId,
-    threadId: s.threadId, threads: s.threads, agentRoleId: s.agentRoleId, roles: s.roles, settingsTab: s.settingsTab,
+    threadId: s.threadId, threads: s.threads, roles: s.roles, settingsTab: s.settingsTab,
     memoryEntity: s.memoryEntity, viewDetail: s.viewDetail,
   };
 }
 
 const TRACKED_KEYS = [
   "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "webApps", "taskId", "tasks", "projects",
-  "activeProjectId", "threadId", "threads", "agentRoleId", "roles", "settingsTab", "memoryEntity", "viewDetail",
+  "activeProjectId", "threadId", "threads", "roles", "settingsTab", "memoryEntity", "viewDetail",
 ] as const satisfies readonly (keyof HelmState)[];
 
 let last: Partial<Record<(typeof TRACKED_KEYS)[number], unknown>> = {};

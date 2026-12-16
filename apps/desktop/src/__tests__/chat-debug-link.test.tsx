@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId, helmAgentTemplate } from "@helm/protocol";
 import { AgentDrawer } from "../components/AgentDrawer";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
@@ -10,6 +9,8 @@ import { copyChatDebugLink, hubUsable } from "../lib/chat-debug-link";
 import { installDeepLinkBridge, routeDeepLink } from "../lib/deep-links";
 import type { CallSystemFn } from "../lib/helm-client";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -143,7 +144,7 @@ function renderState(patch: Partial<HelmState>) {
 }
 
 describe("chat headers carry the debug link", () => {
-  const role: AgentRole = { ...ORCHESTRATOR_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
+  const role: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
   const base = { roleId: role.id, title: "Main", status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as const;
 
   test("Agent drawer header", () => {

@@ -529,10 +529,8 @@ describe("Talk to Agent settings & dispatch", () => {
     expect(source).not.toContain('toggleDictation({ appName: "Helm Settings", mode: "agent" })');
   });
 
-  test("resolveVoiceAgent prefers an existing explicit agent, else the default agent; pickVoiceAgentThread skips archived & task threads", () => {
-    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id }, "agt_builder")?.name).toBe("Builder");
-    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id }, "agt_deleted")?.name).toBe("Main");
-    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id }, "")?.name).toBe("Main");
+  test("resolveVoiceAgent is Helm; pickVoiceAgentThread skips archived, task and hidden threads (never filters by role)", () => {
+    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id })?.name).toBe("Main");
     expect(resolveVoiceAgent({ roles: [], defaultRoleId: undefined })).toBeUndefined();
 
     const threads = [
@@ -543,19 +541,19 @@ describe("Talk to Agent settings & dispatch", () => {
       thread("thr_main_arch", "agt_main", "role_main", "archived"),
       thread("thr_main", "agt_main", "role_main"),
     ];
-    expect(pickVoiceAgentThread(threads, "agt_main")?.id).toBe("thr_main");
-    expect(pickVoiceAgentThread(threads, "agt_builder")?.id).toBe("thr_new");
-    expect(pickVoiceAgentThread(threads, "agt_new")).toBeUndefined();
+    expect(pickVoiceAgentThread(threads)?.id).toBe("thr_main");
+    expect(pickVoiceAgentThread(threads.filter((t) => t.kind !== "role_main"))?.id).toBe("thr_new");
+    expect(pickVoiceAgentThread([])).toBeUndefined();
   });
 
-  test("sendVoiceToAgent posts to the default / explicit agent's thread, creates one if needed, and never pastes", async () => {
+  test("sendVoiceToAgent posts to Helm's main chat, creates one if needed, and never pastes", async () => {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     let created = 0;
     const call = (async (method: string, params: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "threads.create") {
         created++;
-        return { thread: thread(`thr_created_${created}`, String(params.roleId), "side_chat") };
+        return { thread: thread(`thr_created_${created}`, "agt_main", "side_chat") };
       }
       if (method === "threads.send") {
         const message = { id: `msg_${calls.length}`, threadId: params.threadId, content: params.content, createdAt: now } as unknown as ThreadMessage;
@@ -579,25 +577,19 @@ describe("Talk to Agent settings & dispatch", () => {
       } },
     };
 
-    const toDefault = await sendVoiceToAgent("  Ship the release notes  ");
-    expect(toDefault).toMatchObject({ threadId: "thr_main", created: false });
-    expect(toDefault.role.name).toBe("Main");
+    const toHelm = await sendVoiceToAgent("  Ship the release notes  ");
+    expect(toHelm).toMatchObject({ threadId: "thr_main", created: false });
+    expect(toHelm.role.name).toBe("Main");
     expect(calls.at(-1)).toEqual({ method: "threads.send", params: { threadId: "thr_main", content: "Ship the release notes", wake: true } });
 
-    const toBuilder = await sendVoiceToAgent("Fix the flaky test", { agentRoleId: "agt_builder" });
-    expect(toBuilder).toMatchObject({ threadId: "thr_b", created: false });
-
-    const missing = await sendVoiceToAgent("Fallback please", { agentRoleId: "agt_gone" });
-    expect(missing.role.id).toBe("agt_main");
-
-    const fresh = await sendVoiceToAgent("Hello scout", { agentRoleId: "agt_new", openOnSend: true });
+    useHelmStore.setState({ threads: [] });
+    const fresh = await sendVoiceToAgent("Hello scout", { openOnSend: true });
     expect(fresh).toMatchObject({ threadId: "thr_created_1", created: true });
-    expect(calls.find((c) => c.method === "threads.create")?.params).toEqual({ roleId: "agt_new", kind: "side_chat", title: "Voice handoff" });
+    expect(calls.find((c) => c.method === "threads.create")?.params).toEqual({ kind: "side_chat", title: "Voice handoff" });
     expect(useHelmStore.getState().threads.some((t) => t.id === "thr_created_1")).toBe(true);
     expect(useHelmStore.getState().threadId).toBe("thr_created_1");
     expect(useHelmStore.getState().messages["thr_created_1"]?.length).toBe(1);
     expect(focusCalls).toBe(1);
-
     await expect(sendVoiceToAgent("   ")).rejects.toThrow("no speech");
     expect(pasted).toEqual([]);
 

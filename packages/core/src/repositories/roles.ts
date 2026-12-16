@@ -1,7 +1,8 @@
 import {
   AgentRoleTemplate,
-  instantiateRole,
-  newId,
+  DEFAULT_MAIN_AGENT_ID,
+  HELM_AGENT_NAME,
+  HELM_AGENT_SLUG,
   type AgentId,
   type AgentKind,
   type AgentRole,
@@ -10,7 +11,7 @@ import {
   type PolicyRule,
   type TaskDomain,
 } from "@helm/protocol";
-import { badRequest, conflict, notFound } from "../util/errors";
+import { badRequest, notFound } from "../util/errors";
 import { compact, parseJson, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 
@@ -105,39 +106,27 @@ export class RoleRepository {
     return r;
   }
 
-  /** `agents.upsert`: create (no id) or replace a role's definition. Slugs are unique among live roles. */
+  /**
+   * `agents.upsert`: configure the one Helm agent. Helm is always
+   * `DEFAULT_MAIN_AGENT_ID` with slug `helm`; it is created when missing.
+   */
   upsert(input: { id?: string; role: unknown }): { role: AgentRole } {
-    const role = AgentRoleTemplate.parse(input.role);
+    if (input.id && input.id !== DEFAULT_MAIN_AGENT_ID) throw notFound("agent role", input.id);
+    const role = AgentRoleTemplate.parse({ ...(input.role as object), slug: HELM_AGENT_SLUG, name: HELM_AGENT_NAME });
     return this.ctx.db.tx(() => {
-      const clash = this.getBySlug(role.slug);
-      if (clash && clash.id !== input.id) throw conflict(`role slug already in use: ${role.slug}`);
       const now = nowOf(this.ctx);
-      if (input.id) {
-        const existing = this.get(input.id);
-        if (!existing) throw notFound("agent role", input.id);
-        this.ctx.oplog.commit("agent_roles", input.id, "patch", { ...roleFields(role), updated_at: now });
-        return { role: this.get(input.id) as AgentRole };
+      if (this.get(DEFAULT_MAIN_AGENT_ID)) {
+        this.ctx.oplog.commit("agent_roles", DEFAULT_MAIN_AGENT_ID, "patch", { ...roleFields(role), updated_at: now });
+      } else {
+        this.ctx.oplog.commit("agent_roles", DEFAULT_MAIN_AGENT_ID, "upsert", {
+          id: DEFAULT_MAIN_AGENT_ID,
+          ...roleFields(role),
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+        });
       }
-      const id = newId("agent");
-      this.ctx.oplog.commit("agent_roles", id, "upsert", {
-        id,
-        ...roleFields(role),
-        created_at: now,
-        updated_at: now,
-        deleted_at: null,
-      });
-      return { role: this.get(id) as AgentRole };
-    });
-  }
-
-  /** Soft delete (keeps history for runs / threads that reference it). */
-  delete(id: string): AgentRole | undefined {
-    return this.ctx.db.tx(() => {
-      const role = this.get(id);
-      if (!role) return undefined;
-      const now = nowOf(this.ctx);
-      this.ctx.oplog.commit("agent_roles", role.id, "patch", { deleted_at: now, updated_at: now });
-      return role;
+      return { role: this.require(DEFAULT_MAIN_AGENT_ID) };
     });
   }
 
@@ -175,24 +164,5 @@ export class RoleRepository {
       updated_at: nowOf(this.ctx),
     });
     return this.require(roleId);
-  }
-
-  /** Install role templates (e.g. legacy fixtures or an import). Skips slugs that already exist. */
-  seedTemplates(templates: readonly AgentRoleTemplate[]): AgentRole[] {
-    return this.ctx.db.tx(() => {
-      const out: AgentRole[] = [];
-      for (const role of templates.map((t) => instantiateRole(t, nowOf(this.ctx)))) {
-        if (this.getBySlug(role.slug)) continue;
-        this.ctx.oplog.commit("agent_roles", role.id, "upsert", {
-          id: role.id,
-          ...roleFields(role),
-          created_at: role.createdAt,
-          updated_at: role.updatedAt,
-          deleted_at: null,
-        });
-        out.push(this.get(role.id) as AgentRole);
-      }
-      return out;
-    });
   }
 }

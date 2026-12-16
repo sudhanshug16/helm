@@ -133,8 +133,6 @@ export interface VoiceSettings {
   podOrigin: string;
   token: string;
   mode?: VoiceMode;
-  /** Agent for Talk-to-Agent (`run.dispatch` `agent`); empty = the pod's default agent. */
-  agentRoleId?: string | null;
   /** Insert dictation into the focused field via the accessibility bridge (else clipboard only). */
   autoPaste?: boolean;
   snippets?: VoiceSnippet[];

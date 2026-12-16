@@ -5,7 +5,6 @@ import { HashEmbedder, cosineSimilarity, type Embedder } from "../memory/embedde
 import { validateReadOnlySql } from "../memory/memory-engine";
 import { HelmError } from "../util/errors";
 import { testClock } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 describe("tier 2: bi-temporal facts", () => {
   test("changing a fact supersedes instead of overwriting", () => {
@@ -38,8 +37,8 @@ describe("tier 2: bi-temporal facts", () => {
   });
 
   test("role-scoped facts stay private to the role; multi-valued predicates accumulate", () => {
-    const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    const builder = core.getRole("builder");
+    const core = new HelmCore({ seedDefaults: true });
+    const builder = core.getRole("helm");
     if (!builder) throw new Error("seed");
     core.memory.upsertFact({ entity: "repo", predicate: "deploy_cmd", object: "make ship", scopeRoleId: builder.id });
     expect(core.memory.getCurrentFacts({ entity: "repo" })).toHaveLength(0);

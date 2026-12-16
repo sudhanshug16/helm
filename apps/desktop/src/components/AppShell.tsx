@@ -26,7 +26,7 @@ import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
 } from "../lib/nav-history";
 import {
-  defaultRoleOf, errorText, navButtonState, navTab, shownElsewhere, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section,
+  errorText, navButtonState, navTab, shownElsewhere, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section,
 } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForApp, popoutKeyForSection, type PopoutKey, type PopoutSectionId } from "../lib/popout";
 import { BoardView } from "../views/BoardView";
@@ -257,9 +257,7 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
     return true;
   }
   if (index === primary.length) {
-    const role = defaultRoleOf(state);
-    if (role) state.openAgent(role.id);
-    else state.navigate("agents");
+    state.openChat();
     return true;
   }
   return false;

@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { type HelmStreamEvent, type ToolCall, newId } from "@helm/protocol";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
+import { DEFAULT_MAIN_AGENT_ID, type HelmStreamEvent, type ToolCall, helmAgentTemplate, newId } from "@helm/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,24 +8,22 @@ import { HelmCore } from "../core";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { testClock } from "./helpers";
 
-const roleTemplate = DEFAULT_ROLE_PACKS[0];
+const roleTemplate = helmAgentTemplate();
 
-test("role upsert creates and emits the main thread once, including for legacy roles", () => {
-  const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
+test("Helm upsert creates and emits its main thread once", () => {
+  const core = new HelmCore();
   try {
-    const legacy = core.listRoles()[0]!;
-    expect(core.listThreads({ roleId: legacy.id }).items).toHaveLength(0);
     const created: string[] = [];
     core.subscribe((event) => {
       if (event.type === "thread.created") created.push(event.thread.id);
     });
-    core.upsertRole({ id: legacy.id, role: legacy });
-    const { role } = core.upsertRole({ role: { ...roleTemplate, slug: "new-agent", name: "New Agent" } });
+    const { role } = core.upsertRole({ role: roleTemplate });
+    expect(role.id).toBe(DEFAULT_MAIN_AGENT_ID);
     const main = core.ensureRoleMainThread(role.id);
-    expect(main).toMatchObject({ kind: "role_main", roleId: role.id, title: "New Agent", status: "active" });
-    core.upsertRole({ id: role.id, role: { ...role, name: "Renamed" } });
-    expect(core.listThreads({ roleId: role.id }).items.map((thread) => thread.id)).toEqual([main.id]);
-    expect(created).toEqual([core.ensureRoleMainThread(legacy.id).id, main.id]);
+    expect(main).toMatchObject({ kind: "role_main", roleId: role.id, title: "Helm", status: "active" });
+    core.upsertRole({ id: role.id, role: { ...role, systemInstructions: "Renamed" } });
+    expect(core.listThreads({ kind: "role_main" }).items.map((thread) => thread.id)).toEqual([main.id]);
+    expect(created).toEqual([main.id]);
   } finally {
     core.close();
   }
@@ -127,8 +124,9 @@ test("remote stream events follow the committed projection and coalesce replayed
     });
 
     expect(b.pullFrom(a).rejected).toEqual([]);
+    // Helm arriving on b makes it b's agent (`agent.default_changed`).
     expect(events.map((event) => event.type).sort()).toEqual([
-      "allowance.changed", "decision.requested", "message.created", "run.started", "task.created", "thread.created",
+      "agent.default_changed", "allowance.changed", "decision.requested", "message.created", "run.started", "task.created", "thread.created",
     ]);
     expect(events).toContainEqual({ type: "task.created", task: b.getTask(task.id).task });
     expect(b.getTask(task.id).task).toMatchObject({ title: "Final", status: "needs_decision" });
@@ -178,12 +176,11 @@ test("bulk backfill keeps execution events and publishes a refresh edge", () => 
     const cancelled = source.startRun({ agentId: role.id, threadId: thread.id });
     source.cancelRun(cancelled.id);
     for (let i = 0; i < 55; i++) source.createTask({ title: `Backfill ${i}` });
-    source.deleteRole(role.id);
     const events: HelmStreamEvent[] = [];
     peer.subscribe((event) => events.push(event));
     expect(peer.pullFrom(source).rejected).toEqual([]);
     expect(events.map((event) => event.type)).toEqual([
-      "run.updated", "decision.resolved", "run.started", "run.finished", "agent.deleted", "mesh.sync.progress", "mesh.sync.progress",
+      "run.updated", "decision.resolved", "run.started", "run.finished", "mesh.sync.progress", "mesh.sync.progress",
     ]);
     expect(events).toContainEqual({ type: "run.started", run: queued });
     expect(events.at(-1)).toMatchObject({ progress: { phase: "idle", appliedOps: expect.any(Number) } });
@@ -217,8 +214,8 @@ test("a queued remote run projects when its dependencies arrive on a different p
   }
 });
 
-test("repairing the same legacy role on two pods converges on one main thread", () => {
-  const first = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
+test("repairing Helm's main thread on two pods converges on one main thread", () => {
+  const first = new HelmCore({ seedDefaults: true });
   const second = new HelmCore();
   try {
     const role = first.listRoles()[0]!;
@@ -227,9 +224,9 @@ test("repairing the same legacy role on two pods converges on one main thread", 
     second.upsertRole({ id: role.id, role });
     expect(first.pullFrom(second).rejected).toEqual([]);
     expect(second.pullFrom(first).rejected).toEqual([]);
-    const threads = first.listThreads({ roleId: role.id }).items;
+    const threads = first.listThreads({ kind: "role_main" }).items;
     expect(threads).toHaveLength(1);
-    expect(second.listThreads({ roleId: role.id }).items).toEqual(threads);
+    expect(second.listThreads({ kind: "role_main" }).items).toEqual(threads);
   } finally {
     second.close();
     first.close();

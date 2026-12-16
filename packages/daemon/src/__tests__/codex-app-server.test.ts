@@ -195,7 +195,7 @@ describe("CodexAppServerRunner", () => {
     expect(start.config["mcp_servers.helm"]).toEqual({
       url: "http://127.0.0.1:9/mcp",
       bearer_token_env_var: CODEX_MCP_TOKEN_ENV,
-      http_headers: { "X-Helm-Role": "codex-coder", "X-Helm-Thread": thread.id },
+      http_headers: { "X-Helm-Thread": thread.id },
     });
     expect(JSON.stringify(start)).not.toContain("owner-secret");
     const ts = turnStarts().at(-1)!.m.params;

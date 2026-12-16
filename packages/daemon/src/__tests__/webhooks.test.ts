@@ -1,8 +1,10 @@
+import { helmAgentTemplate } from "@helm/protocol";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ORCHESTRATOR_ROLE, SUPPORT_ROLE } from "@helm/protocol/role-fixtures";
 import { hmacSha256Hex } from "../util/crypto";
 import { parseCodexReviewState } from "../events/connectors/github";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const GH_SECRET = "gh-webhook-secret";
 const SLACK_SECRET = "slack-signing-secret";
@@ -152,7 +154,7 @@ describe("Slack Events API", () => {
   });
 
   test("a wake_role rule wakes the routed agent with the event in its main thread", async () => {
-    const { role: support } = t.daemon.core.upsertRole({ role: SUPPORT_ROLE });
+    const { role: support } = t.daemon.core.upsertRole({ role: HELM_ROLE });
     await t.rpc("routing.rules.upsert", { rule: { name: "support channel", source: "slack", matchPattern: "C-SUPPORT:**", targetRoleId: support.id, action: "wake_role" } });
     const before = t.llm.callCount;
     const r = (await (await slack(slackEvent("Ev4", "UTEAM", "<@UHELMBOT> customer cannot log in"))).json()) as any;
@@ -178,7 +180,7 @@ describe("generic webhook connector", () => {
   test("HMAC-verified, idempotent, and a create_task rule files a task with zero LLM calls", async () => {
     process.env.HELM_TEST_HOOK_SECRET = "hook-secret";
     const { connector } = await t.rpc("connectors.upsert", { connector: { kind: "webhook", name: "uptime", config: { auth: "hmac", secret: "env:HELM_TEST_HOOK_SECRET" } } });
-    const { role: orch } = t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE });
+    const { role: orch } = t.daemon.core.upsertRole({ role: HELM_ROLE });
     await t.rpc("routing.rules.upsert", { rule: { name: "outages", source: "webhook", matchPattern: "uptime:*DOWN*", targetRoleId: orch.id, action: "create_task" } });
     // SecretStore reads env captured at daemon construction; inject through the daemon's store.
     t.daemon.secrets.set("uptime-hook", "hook-secret");

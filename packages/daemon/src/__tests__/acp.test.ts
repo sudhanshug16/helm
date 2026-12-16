@@ -203,7 +203,7 @@ describe("ACP protocol + launch", () => {
 });
 
 describe("ACP agent runs inside Helm", () => {
-  test("initialize → session/new hands the agent Helm's /mcp with role + thread headers", async () => {
+  test("initialize → session/new hands the agent Helm's /mcp with the thread header", async () => {
     const thread = t.daemon.core.ensureRoleMainThread(role.id);
     const runId = await send(thread.id, "MCPCHECK please");
     const run = await t.daemon.runtime.waitForRun(runId);
@@ -224,7 +224,6 @@ describe("ACP agent runs inside Helm", () => {
         url: `${t.url}/mcp`,
         headers: [
           { name: "Authorization", value: `Bearer ${OWNER_TOKEN}` },
-          { name: "X-Helm-Role", value: "coder" },
           { name: "X-Helm-Thread", value: thread.id },
         ],
       },

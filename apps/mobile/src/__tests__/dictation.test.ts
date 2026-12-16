@@ -9,7 +9,7 @@ type Pod = import("../lib/dictation").DictationPod;
 
 beforeEach(() => resetNative());
 
-const config = { agentRoleId: "", autoPaste: true, snippets: [{ trigger: "my link", replacement: "https://x.dev" }] };
+const config = { autoPaste: true, snippets: [{ trigger: "my link", replacement: "https://x.dev" }] };
 const entry = (text: string) => ({
   id: `d-${Math.random()}`, status: "completed" as const, rawText: text, text, provider: "groq", polished: true,
   durationMs: 1000, createdAt: now(),
@@ -46,14 +46,14 @@ const bridgeSpy = () => {
   return { bridge: { syncVoiceConfig: async (options: unknown) => { synced.push(options); } }, synced };
 };
 
-test("loadConfig caches settings and pushes snippets / agent / autoPaste to native voice", async () => {
-  const { pod } = fakePod({ "dictation.get": () => ({ config: { ...config, agentRoleId: "agt_x" }, status: { ready: true }, history: [entry("hi")] }) });
+test("loadConfig caches settings and pushes snippets / autoPaste to native voice", async () => {
+  const { pod } = fakePod({ "dictation.get": () => ({ config, status: { ready: true }, history: [entry("hi")] }) });
   const { bridge, synced } = bridgeSpy();
   const controller = new DictationController(pod, bridge as never, fakeCapture);
   const result = await controller.loadConfig();
   expect(result?.history).toHaveLength(1);
-  expect(controller.getSnapshot().config?.agentRoleId).toBe("agt_x");
-  expect(synced).toEqual([{ agentRoleId: "agt_x", autoPaste: true, snippets: config.snippets }]);
+  expect(controller.getSnapshot().config?.autoPaste).toBe(true);
+  expect(synced).toEqual([{ autoPaste: true, snippets: config.snippets }]);
 });
 
 test("dictate mode records, transcribes and returns polished text", async () => {
@@ -70,11 +70,11 @@ test("dictate mode records, transcribes and returns polished text", async () => 
   expect(controller.getSnapshot().history[0]!.text).toBe("Hello there");
 });
 
-test("talk-to-agent dispatches the transcript through run.dispatch with the configured agent", async () => {
+test("talk-to-agent dispatches the transcript to Helm through run.dispatch", async () => {
   const runId = newId("run");
   const threadId = newId("thread");
   const { pod, calls } = fakePod({
-    "dictation.get": () => ({ config: { ...config, agentRoleId: "agt_helper" }, status: { ready: true }, history: [] }),
+    "dictation.get": () => ({ config, status: { ready: true }, history: [] }),
     "dictation.transcribe": () => ({ entry: entry("Book a flight"), text: "Book a flight", rawText: "book a flight", provider: "groq", polished: true, latencyMs: 300 }),
     "run.dispatch": () => ({ runId, threadId }),
   });
@@ -83,7 +83,7 @@ test("talk-to-agent dispatches the transcript through run.dispatch with the conf
   await controller.startRecording("agent");
   const result = await controller.stopAndProcess();
   expect(result).toEqual({ ok: true, mode: "agent", text: "Book a flight", threadId, runId });
-  expect(calls.at(-1)).toEqual({ method: "run.dispatch", params: { content: "Book a flight", agent: "agt_helper" } });
+  expect(calls.at(-1)).toEqual({ method: "run.dispatch", params: { content: "Book a flight" } });
   expect(controller.getSnapshot()).toMatchObject({ phase: "idle", lastThreadId: threadId });
 });
 

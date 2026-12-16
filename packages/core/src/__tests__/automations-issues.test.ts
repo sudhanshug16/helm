@@ -76,7 +76,7 @@ describe("automation tables (migrations v7 + v13)", () => {
     const core = new HelmCore({ path });
     cores.push(core);
     expect(core.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(13);
+    expect(LATEST_SCHEMA_VERSION).toBe(15);
     expect(core.automationRuns.get("run-old")).toMatchObject({ automationId: "pr-triage", automationName: "PR triage", status: "ok" });
     expect(core.automationKv.get("pr-triage", "cursor")).toBe(42);
     expect(core.issues.list({ automationId: "pr-triage" }).map((i) => [i.id, i.kind])).toEqual([["iss-old", "automation_bug"]]);

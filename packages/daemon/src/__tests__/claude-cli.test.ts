@@ -308,7 +308,7 @@ describe("ClaudeCliRunner", () => {
         helm: {
           type: "http",
           url: "http://127.0.0.1:4545/mcp",
-          headers: { Authorization: "Bearer owner-secret", "X-Helm-Role": "coder", "X-Helm-Thread": "thr_1" },
+          headers: { Authorization: "Bearer owner-secret", "X-Helm-Thread": "thr_1" },
         },
       },
     });

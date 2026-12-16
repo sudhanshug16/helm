@@ -433,7 +433,7 @@ export function DictationSettings() {
     setConfig(res.config);
     setStatus(res.status);
     setCachedDictationConfig(res.config);
-    if (patch.shortcut !== undefined || patch.enabled !== undefined || patch.agentShortcut !== undefined || patch.agentRoleId !== undefined) {
+    if (patch.shortcut !== undefined || patch.enabled !== undefined || patch.agentShortcut !== undefined) {
       const reg = await syncDictationShortcut(res.config);
       setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");

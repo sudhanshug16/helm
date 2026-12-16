@@ -198,13 +198,12 @@ export class RunRepository {
   }
 
   list(
-    q: { agentId?: string; threadId?: string; taskId?: string; status?: AgentRunStatus[]; limit?: number; cursor?: string } = {},
+    q: { threadId?: string; taskId?: string; status?: AgentRunStatus[]; limit?: number; cursor?: string } = {},
   ): { items: AgentRun[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
     const where: string[] = [];
     const params: SqlParam[] = [];
-    if (q.agentId) (where.push("agent_id = ?"), params.push(q.agentId));
     if (q.threadId) (where.push("thread_id = ?"), params.push(q.threadId));
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
     if (q.status?.length) (where.push(`status IN (${placeholders(q.status.length)})`), params.push(...q.status));

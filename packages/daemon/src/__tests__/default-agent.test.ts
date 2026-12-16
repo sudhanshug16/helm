@@ -2,11 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ACP_DEFAULT_MODEL, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, type AcpAgentInfo } from "@helm/protocol";
-import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
+import { ACP_DEFAULT_MODEL, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, type AcpAgentInfo, helmAgentTemplate } from "@helm/protocol";
 import { chooseMainAgentModel } from "../agents/default-agent";
 import { hmacSha256Hex } from "../util/crypto";
-import { cleanupDirs, openStream, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const SLACK_SECRET = "slack-signing-secret";
 const started: TestDaemon[] = [];
@@ -65,18 +66,19 @@ describe("fresh daemon defaults", () => {
     expect(d.llm.callCount).toBeGreaterThan(0);
   });
 
-  test("restarting on the same database does not re-seed a deleted Main agent", async () => {
+  test("restarting on the same database keeps the one Helm agent and its configuration", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "helmd-default-"));
     tmp.push(dataDir);
     const config = { dataDir, dbPath: join(dataDir, "helm.db") };
     const first = await pod({ config });
-    expect((await first.rpc("agents.delete", { id: DEFAULT_MAIN_AGENT_ID })).deleted).toBe(true);
-    expect((await first.rpc("agents.list")).defaultRoleId).toBeUndefined();
+    await first.rpc("agents.upsert", { id: DEFAULT_MAIN_AGENT_ID, role: { ...HELM_ROLE, systemInstructions: "Kept across restarts" } });
     await first.stop();
     started.splice(started.indexOf(first), 1);
 
     const second = await pod({ config });
-    expect(await second.rpc("agents.list")).toEqual({ roles: [] });
+    const { roles, defaultRoleId } = await second.rpc("agents.list");
+    expect(roles.map((r: { id: string; systemInstructions: string }) => [r.id, r.systemInstructions])).toEqual([[DEFAULT_MAIN_AGENT_ID, "Kept across restarts"]]);
+    expect(defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
   });
 
   test("opt out with seedMainAgent: false or HELM_SEED_MAIN_AGENT=0", async () => {
@@ -86,31 +88,17 @@ describe("fresh daemon defaults", () => {
     }
   });
 
-  test("agents.set_default over RPC re-targets the catch-all and streams agent.default_changed", async () => {
+  test("multi-agent RPCs are gone and agents.upsert only ever updates Helm", async () => {
     const d = await pod();
-    const stream = await openStream(d.url);
-    try {
-      await stream.waitFor((f) => f.kind === "hello");
-      stream.send({ kind: "subscribe", topics: ["agent"] });
-      stream.send({ kind: "rpc", request: { id: "ready", method: "system.health", params: {} } });
-      await stream.waitFor((f) => f.kind === "rpc_result" && f.response.id === "ready");
-
-      const { role } = await d.rpc("agents.upsert", { role: BUILDER_ROLE });
-      const out = await d.rpc("agents.set_default", { id: role.id });
-      expect(out).toEqual({ defaultRoleId: role.id, rule: expect.objectContaining({ id: DEFAULT_CATCH_ALL_RULE_ID, targetRoleId: role.id }) });
-      expect(await stream.waitEvent("agent.default_changed")).toEqual({ type: "agent.default_changed", defaultRoleId: role.id });
-      expect((await d.rpc("agents.list")).defaultRoleId).toBe(role.id);
-
-      const missing = await d.rpcRaw("agents.set_default", { id: "agt_01JZZZZZZZZZZZZZZZZZZZZZZZ" });
-      expect(missing.body).toMatchObject({ ok: false, error: { code: "not_found" } });
-
-      // Deleting the default hands it back to the remaining permanent agent.
-      await d.rpc("agents.delete", { id: role.id });
-      expect(await stream.waitEvent("agent.default_changed", (e) => e.defaultRoleId === DEFAULT_MAIN_AGENT_ID)).toBeTruthy();
-      expect((await d.rpc("routing.rules.list")).rules[0].targetRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
-    } finally {
-      stream.close();
+    for (const method of ["agents.set_default", "agents.delete"]) {
+      expect((await d.rpcRaw(method, { id: DEFAULT_MAIN_AGENT_ID })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
     }
+    const { role } = await d.rpc("agents.upsert", { role: { ...HELM_ROLE, slug: "builder", name: "Builder" } });
+    expect(role).toMatchObject({ id: DEFAULT_MAIN_AGENT_ID, slug: "helm", name: "Helm" });
+    expect((await d.rpc("agents.list")).roles).toHaveLength(1);
+    const other = await d.rpcRaw("agents.upsert", { id: "agt_01JZZZZZZZZZZZZZZZZZZZZZZZ", role: HELM_ROLE });
+    expect(other.body).toMatchObject({ ok: false, error: { code: "not_found" } });
+    expect((await d.rpc("routing.rules.list")).rules[0].targetRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
   });
 });
 

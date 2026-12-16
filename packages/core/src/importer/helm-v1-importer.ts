@@ -213,8 +213,8 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
     preferences: 0,
     statuses: {},
   };
-  const builder = core.roles.getBySlug("builder");
-  const support = core.roles.getBySlug("support");
+  // Every imported task belongs to Helm (the one agent) when it is set up.
+  const helm = core.getDefaultRoleId();
   const fallbackNow = core.clock().toISOString();
 
   core.db.tx(() => {
@@ -256,7 +256,7 @@ export function importHelmV1FromJson(core: HelmCore, data: HelmV1Export | Record
         status,
         domain,
         priority: "normal",
-        ownerRoleId: (isSupport ? support : builder)?.id,
+        ownerRoleId: helm,
         labels,
         pr: prFromRow(row),
         createdBy: row.author || "helm_v1",

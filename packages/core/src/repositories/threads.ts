@@ -1,5 +1,6 @@
 import {
   Attachment,
+  DEFAULT_MAIN_AGENT_ID,
   newId,
   Thread as ThreadSchema,
   ThreadId as ThreadIdSchema,
@@ -133,7 +134,8 @@ const taskMessageAsThreadMessage = (r: TaskMessageRow): ThreadMessage =>
   });
 
 export interface CreateThreadInput {
-  roleId: string;
+  /** Legacy: every thread belongs to Helm (`DEFAULT_MAIN_AGENT_ID`) whatever is passed. */
+  roleId?: string;
   title?: string;
   kind?: ThreadKind;
   taskId?: string;
@@ -215,13 +217,12 @@ export class ThreadRepository {
   }
 
   list(
-    q: { roleId?: string; taskId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; limit?: number; cursor?: string } = {},
+    q: { taskId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; limit?: number; cursor?: string } = {},
   ): { items: Thread[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
     const where: string[] = [];
     const params: SqlParam[] = [];
-    if (q.roleId) (where.push("role_id = ?"), params.push(q.roleId));
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
     if (q.status) (where.push("status = ?"), params.push(q.status));
     if (q.kind) (where.push("kind = ?"), params.push(q.kind));
@@ -387,7 +388,7 @@ export class ThreadRepository {
   private insertThread(input: CreateThreadInput, id = newId("thread"), opts: { seed?: boolean } = {}): Thread {
     const kind = input.kind ?? "side_chat";
     const allowUnassigned = kind === "task_thread" && input.roleId === ThreadRepository.UNASSIGNED_TASK_ROLE_ID;
-    const role = allowUnassigned ? undefined : this.roles.require(input.roleId);
+    const role = allowUnassigned ? undefined : this.roles.require(DEFAULT_MAIN_AGENT_ID);
     if (input.branchFromMessageId && !input.parentThreadId) throw badRequest("branchFromMessageId requires parentThreadId");
     if (input.taskId && !this.ctx.db.get("SELECT 1 FROM tasks WHERE id = ?", input.taskId)) {
       throw notFound("task", input.taskId);
@@ -422,10 +423,10 @@ export class ThreadRepository {
   }
 
   /** Fork `threadId` at `branchFromMessageId` into a new side chat (inherits role and task). */
-  branch(threadId: string, branchFromMessageId: string, opts: { title?: string; roleId?: string } = {}): Thread {
+  branch(threadId: string, branchFromMessageId: string, opts: { title?: string } = {}): Thread {
     const parent = this.require(threadId);
     return this.create({
-      roleId: opts.roleId ?? parent.roleId,
+      roleId: this.roles.get(DEFAULT_MAIN_AGENT_ID)?.id ?? parent.roleId,
       title: opts.title ?? (parent.title ? `${parent.title} (branch)` : "Branch"),
       kind: "side_chat",
       taskId: parent.taskId,
@@ -549,24 +550,21 @@ export class ThreadRepository {
     return id;
   }
 
-  ensureTaskThread(taskId: string, dispatchRoleId?: AgentId): Thread {
-    const task = this.ctx.db.get<{ id: string; title: string; thread_id: string | null; assigned_role_id: string | null; key_num: number }>(
-      "SELECT id, title, thread_id, assigned_role_id, key_num FROM tasks WHERE id = ?",
+  /** The task's thread, created lazily and owned by Helm. `dispatch` replaces an archived one. */
+  ensureTaskThread(taskId: string, opts: { dispatch?: boolean } = {}): Thread {
+    const task = this.ctx.db.get<{ id: string; title: string; thread_id: string | null; key_num: number }>(
+      "SELECT id, title, thread_id, key_num FROM tasks WHERE id = ?",
       taskId,
     );
     if (!task) throw notFound("task", taskId);
     if (task.thread_id) {
       const t = this.get(task.thread_id);
-      if (t && (!dispatchRoleId || t.status === "active")) return t;
+      if (t && (!opts.dispatch || t.status === "active")) return t;
     }
-    const role =
-      (dispatchRoleId ? this.roles.require(dispatchRoleId) : undefined) ??
-      (task.assigned_role_id ? this.roles.get(task.assigned_role_id) : undefined) ??
-      this.roles.getBySlug("orchestrator") ??
-      this.roles.list()[0];
+    const helm = this.roles.get(DEFAULT_MAIN_AGENT_ID);
     return this.ctx.db.tx(() => {
       const thread = this.insertThread({
-        roleId: role?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
+        roleId: helm?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
         kind: "task_thread",
         taskId,
         title: `T-${task.key_num}: ${task.title}`,
@@ -582,15 +580,6 @@ export class ThreadRepository {
     const now = nowOf(this.ctx);
     this.ctx.oplog.commit("threads", threadId, "patch", { role_id: roleId, updated_at: now });
     return this.require(threadId);
-  }
-
-  reassignActiveTaskThreads(taskId: string, roleId: AgentId): void {
-    const rows = this.ctx.db.all<{ id: string }>(
-      "SELECT id FROM threads WHERE task_id = ? AND kind = 'task_thread' AND status = 'active' AND role_id <> ?",
-      taskId,
-      roleId,
-    );
-    for (const { id } of rows) this.ctx.oplog.commit("threads", id, "patch", { role_id: roleId });
   }
 
   markRead(threadId: string): void {

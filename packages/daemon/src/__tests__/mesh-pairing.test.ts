@@ -2,11 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, parseMeshJoinCode } from "@helm/protocol";
-import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
+import { DaemonSystemMethods, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, parseMeshJoinCode, helmAgentTemplate } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
-import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const started: TestDaemon[] = [];
 afterAll(async () => {
@@ -40,7 +41,7 @@ describe("live mesh pairing", () => {
 
     const { task: onA } = await a.rpc("tasks.create", { title: "Made on A before pairing" });
     const { task: onB } = await b.rpc("tasks.create", { title: "Made on B before pairing" });
-    const { role } = await a.rpc("agents.upsert", { role: BUILDER_ROLE });
+    const { role } = await a.rpc("agents.upsert", { role: HELM_ROLE });
 
     const info = DaemonSystemMethods["mesh.join_info"].output.parse(await a.rpc("mesh.join_info"));
     expect(info.joinCode.startsWith("helm-mesh:")).toBe(true);
@@ -82,49 +83,31 @@ describe("live mesh pairing", () => {
     // Converged: one Main agent, one main thread, one catch-all rule — no duplicates from the independent seeds.
     const listA = await a.rpc("agents.list");
     expect(await b.rpc("agents.list")).toEqual(listA);
-    expect(roleIds(listA)).toEqual([DEFAULT_MAIN_AGENT_ID, role.id]);
-    expect(listA.roles).toContainEqual(role);
+    expect(roleIds(listA)).toEqual([DEFAULT_MAIN_AGENT_ID]);
+    expect(role.id).toBe(DEFAULT_MAIN_AGENT_ID);
     expect(listA.defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
     for (const d of [a, b]) {
       expect((await d.rpc("routing.rules.list")).rules.map((r: { id: string }) => r.id)).toEqual([DEFAULT_CATCH_ALL_RULE_ID]);
-      expect((await d.rpc("threads.list", { roleId: DEFAULT_MAIN_AGENT_ID })).items.filter((t: { kind: string }) => t.kind === "role_main")).toHaveLength(1);
+      expect((await d.rpc("threads.list", {})).items.filter((t: { kind: string }) => t.kind === "role_main")).toHaveLength(1);
     }
   });
 
-  test("Desktop agent deletion reaches both pods' live streams and preserves thread history", async () => {
-    const a = await pod("delete-origin");
-    const b = await pod("delete-peer");
+  test("a Helm config edit on one pod reaches the other and keeps existing chats", async () => {
+    const a = await pod("config-origin");
+    const b = await pod("config-peer");
     const origin = new HelmClient(a.url);
     const peer = new HelmClient(b.url);
-    const { role } = await origin.call("agents.upsert", { role: BUILDER_ROLE });
-    const { thread } = await origin.call("threads.create", { roleId: role.id, title: "Existing chat" });
+    const { thread } = await origin.call("threads.create", { title: "Existing chat" });
     const info = await origin.callSystem("mesh.join_info", {});
     await peer.callSystem("mesh.add_peer", { joinCode: info.joinCode });
-    expect((await peer.call("agents.list", {})).roles).toContainEqual(role);
-
-    const streams = await Promise.all([openStream(a.url), openStream(b.url)]);
-    try {
-      await Promise.all(streams.map(async (stream) => {
-        await stream.waitFor((frame) => frame.kind === "hello");
-        stream.send({ kind: "subscribe", topics: ["agent"] });
-        stream.send({ kind: "rpc", request: { id: "ready", method: "system.health", params: {} } });
-        await stream.waitFor((frame) => frame.kind === "rpc_result" && frame.response.id === "ready");
-      }));
-
-      expect(await peer.deleteAgent(role.id)).toEqual({ deleted: true });
-      await peer.callSystem("mesh.sync", {});
-      for (const stream of streams) {
-        expect(await stream.waitEvent("agent.deleted")).toEqual({ type: "agent.deleted", agentId: role.id });
-      }
-      for (const client of [origin, peer]) {
-        expect(roleIds(await client.call("agents.list", {}))).toEqual([DEFAULT_MAIN_AGENT_ID]);
-        expect((await client.call("threads.list", { roleId: role.id })).items).toEqual([
-          thread, expect.objectContaining({ kind: "role_main", roleId: role.id }),
-        ]);
-        expect(await client.deleteAgent(role.id)).toEqual({ deleted: false });
-      }
-    } finally {
-      for (const stream of streams) stream.close();
+    const { role } = await peer.call("agents.upsert", { id: DEFAULT_MAIN_AGENT_ID, role: { ...HELM_ROLE, systemInstructions: "Edited on the peer" } });
+    expect(role.id).toBe(DEFAULT_MAIN_AGENT_ID);
+    await peer.callSystem("mesh.sync", {});
+    for (const client of [origin, peer]) {
+      const list = await client.call("agents.list", {});
+      expect(roleIds(list)).toEqual([DEFAULT_MAIN_AGENT_ID]);
+      expect(list.roles[0]?.systemInstructions).toBe("Edited on the peer");
+      expect((await client.call("threads.list", {})).items).toContainEqual(thread);
     }
   });
 

@@ -24,7 +24,7 @@ const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) 
  * Helm's native MCP server (Streamable HTTP, JSON responses). External
  * agents — T3 Code, Claude Code, Codex — get the exact tool surface Helm's own
  * agents use. Calls run as the owner, or policy-gated as the Helm agent when the
- * client sends `X-Helm-Thread: <thread id>` (optionally `X-Helm-Role: <slug|id>`);
+ * client sends `X-Helm-Thread: <thread id>`;
  * gated calls needing approval return a tool error carrying the decision id.
  */
 export class McpServer {
@@ -34,23 +34,17 @@ export class McpServer {
     private readonly core: HelmCore,
     private readonly tools: ToolRegistry,
     /** Context for calls tagged `X-Helm-Thread` (ACP agents acting inside a Helm run). */
-    private readonly threadContext?: (roleId: string, threadId: string) => Partial<ToolContext> | undefined,
+    private readonly threadContext?: (threadId: string) => Partial<ToolContext> | undefined,
   ) {}
 
   /**
-   * The agent a call acts as. `X-Helm-Role` is optional: a call tagged only with `X-Helm-Thread`
-   * acts as that thread's agent (the canonical Helm agent, or the pod default for a legacy thread),
-   * so worker context such as a browser skill's tool scope still applies. Neither header = owner.
+   * The agent a call acts as: a call tagged with `X-Helm-Thread` acts as Helm (the one agent) inside
+   * that thread, so worker context such as a browser skill's tool scope still applies. No header = owner.
    */
-  private actingRole(roleRef: string | undefined, threadRef: string | undefined): AgentRole | undefined {
-    if (roleRef) return this.core.getRole(roleRef);
-    if (!threadRef) return undefined;
-    const thread = this.core.getThread(threadRef);
-    if (!thread) return undefined;
-    const own = this.core.getRole(thread.roleId);
-    if (own) return own;
-    const fallback = this.core.getDefaultRoleId();
-    return fallback ? this.core.getRole(fallback) : undefined;
+  private actingRole(threadRef: string | undefined): AgentRole | undefined {
+    if (!threadRef || !this.core.getThread(threadRef)) return undefined;
+    const helm = this.core.getDefaultRoleId();
+    return helm ? this.core.getRole(helm) : undefined;
   }
 
   async handle(req: Request, allowSecretWait?: () => void): Promise<Response> {
@@ -68,7 +62,6 @@ export class McpServer {
     } catch {
       return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
     }
-    const roleRef = req.headers.get("x-helm-role") ?? undefined;
     const threadRef = req.headers.get("x-helm-thread") ?? undefined;
     const batch = Array.isArray(body);
     const messages = (batch ? body : [body]) as JsonRpcMessage[];
@@ -76,7 +69,7 @@ export class McpServer {
     const responses: unknown[] = [];
     for (const msg of messages) {
       if (msg?.method === "tools/call" && msg.params?.name === "helm_request_secret") allowSecretWait?.();
-      const out = await this.dispatch(msg, roleRef, headers, req.headers.get("mcp-session-id"), threadRef, req.signal);
+      const out = await this.dispatch(msg, headers, req.headers.get("mcp-session-id"), threadRef, req.signal);
       if (out !== undefined) responses.push(out);
     }
     if (!responses.length) return new Response(null, { status: 202, headers });
@@ -85,7 +78,6 @@ export class McpServer {
 
   private async dispatch(
     msg: JsonRpcMessage,
-    roleRef: string | undefined,
     headers: Headers,
     sessionId: string | null,
     threadRef: string | undefined,
@@ -112,14 +104,14 @@ export class McpServer {
               capabilities: { tools: { listChanged: false } },
               serverInfo: { name: "helmd", title: "Helm", version: HELMD_VERSION },
               instructions:
-                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*: read peeks at the latest message, send steers, branch forks), background work (helm_handoff), memory (memory_search, memory_remember), browser (helm_browser_*), Slack via the owner's Helm session (slack_*), MCP servers, CLIs. Skills: skill_list / skill_read. Send X-Helm-Thread (or X-Helm-Role) to act as Helm; a high-impact call may return needs_chat_confirmation: ask the user in chat, then retry.",
+                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*: read peeks at the latest message, send steers, branch forks), background work (helm_handoff), memory (memory_search, memory_remember), browser (helm_browser_*), Slack via the owner's Helm session (slack_*), MCP servers, CLIs. Skills: skill_list / skill_read. Send X-Helm-Thread to act as Helm; a high-impact call may return needs_chat_confirmation: ask the user in chat, then retry.",
             },
           };
         }
         case "ping":
           return isNotification ? undefined : { jsonrpc: "2.0", id, result: {} };
         case "tools/list": {
-          const role = this.actingRole(roleRef, threadRef);
+          const role = this.actingRole(threadRef);
           const list = role ? this.tools.forRole(role, threadRef) : this.tools.list();
           return {
             jsonrpc: "2.0",
@@ -141,10 +133,10 @@ export class McpServer {
           const tool = this.tools.get(name);
           if (!tool) return rpcError(id, -32602, `Unknown tool: ${name}`);
           let ctx: ToolContext = { requester: { type: "owner", id: "owner", name: "Owner" } };
-          if (roleRef || threadRef) {
-            const role = this.actingRole(roleRef, threadRef);
-            if (!role) return rpcError(id, -32602, roleRef ? `Unknown Helm role: ${roleRef}` : `Unknown Helm thread: ${threadRef}`);
-            const extra = threadRef ? this.threadContext?.(role.id, threadRef) : undefined;
+          if (threadRef) {
+            const role = this.actingRole(threadRef);
+            if (!role) return rpcError(id, -32602, `Unknown Helm thread: ${threadRef}`);
+            const extra = threadRef ? this.threadContext?.(threadRef) : undefined;
             // A tagged thread always scopes the call (e.g. a browser worker's tool lock), even between runs.
             const thread = threadRef ? this.core.getThread(threadRef) : undefined;
             ctx = { requester: { type: "owner", id: "owner", name: "Owner" }, ...(thread && { threadId: thread.id }), ...extra, roleId: role.id };

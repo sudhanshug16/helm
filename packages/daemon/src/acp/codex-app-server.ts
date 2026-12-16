@@ -17,7 +17,7 @@
  * Helm's `/mcp` endpoint is attached per thread through `thread/start.config`
  * (`mcp_servers.helm = { url, http_headers, bearer_token_env_var }`), so one
  * shared app-server process hosts every Helm thread with its own
- * `X-Helm-Role` / `X-Helm-Thread` headers. The owner token never travels in
+ * `X-Helm-Thread` header. The owner token never travels in
  * thread config (which Codex persists): it is read from the process env.
  */
 import {
@@ -870,9 +870,9 @@ export class CodexAppServerRunner {
   }
 
   /** Tool context for MCP calls Codex makes back into helmd (`X-Helm-Thread`). */
-  toolContextFor(roleId: string, threadId: string): Partial<ToolContext> | undefined {
+  toolContextFor(threadId: string): Partial<ToolContext> | undefined {
     const thread = this.opts.core.getThread(threadId);
-    if (!thread || thread.roleId !== roleId) return undefined;
+    if (!thread) return undefined;
     const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
     return {
       threadId: thread.id,
@@ -1159,7 +1159,7 @@ export class CodexAppServerRunner {
         "mcp_servers.helm": {
           url: this.opts.mcpUrl(),
           bearer_token_env_var: CODEX_MCP_TOKEN_ENV,
-          http_headers: { "X-Helm-Role": input.role.slug, "X-Helm-Thread": input.thread.id },
+          http_headers: { "X-Helm-Thread": input.thread.id },
         },
       },
     };

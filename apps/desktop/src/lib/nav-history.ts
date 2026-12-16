@@ -37,8 +37,7 @@ export interface NavLocation {
   browserTabId?: number;
   /** Board task detail. */
   taskId?: string;
-  /** Agents: the agent and its thread. */
-  roleId?: string;
+  /** Chat: the open thread (Helm's main chat when absent). */
   threadId?: string;
   /** Settings sub-page. */
   settingsTab?: string;
@@ -61,7 +60,6 @@ export interface NavStateView {
   activeBrowserTabId?: number;
   browserTabs: readonly PodBrowserTab[];
   taskId?: string;
-  agentRoleId?: string;
   threadId?: string;
   settingsTab?: string;
 }
@@ -96,7 +94,7 @@ export function locationOf(state: NavStateView): NavLocation {
     case "board":
       return { section, ...(state.taskId && { taskId: state.taskId }) };
     case "agents":
-      return { section, ...(state.agentRoleId && { roleId: state.agentRoleId }), ...(state.threadId && { threadId: state.threadId }) };
+      return { section, ...(state.threadId && { threadId: state.threadId }) };
     case "settings":
       return { section, ...(state.settingsTab && { settingsTab: state.settingsTab }) };
     default:
@@ -104,7 +102,7 @@ export function locationOf(state: NavStateView): NavLocation {
   }
 }
 
-const KEYS = ["section", "appId", "tabId", "browserTabId", "taskId", "roleId", "threadId", "settingsTab"] as const;
+const KEYS = ["section", "appId", "tabId", "browserTabId", "taskId", "threadId", "settingsTab"] as const;
 
 export function sameLocation(a: NavLocation | undefined, b: NavLocation | undefined): boolean {
   if (!a || !b) return a === b;
@@ -119,7 +117,7 @@ function refines(prev: NavLocation, next: NavLocation): boolean {
   if (prev.section !== next.section) return false;
   if (prev.section === "app") return prev.appId === next.appId && prev.tabId === undefined;
   if (prev.section === "browser") return prev.browserTabId === undefined;
-  if (prev.section === "agents") return prev.roleId === next.roleId && prev.threadId === undefined;
+  if (prev.section === "agents") return prev.threadId === undefined;
   return false;
 }
 
@@ -166,10 +164,7 @@ export function resolveNavLocation(location: NavLocation, world: NavWorld): NavL
     case "board":
       return location.taskId && !findTask(world, location.taskId) ? { section: "board" } : location;
     case "agents": {
-      if (location.roleId && !world.roles.some((role) => role.id === location.roleId)) return undefined;
-      if (location.threadId && !world.threads.some((thread) => thread.id === location.threadId)) {
-        return location.roleId ? { section: "agents", roleId: location.roleId } : undefined;
-      }
+      if (location.threadId && !world.threads.some((thread) => thread.id === location.threadId)) return { section: "agents" };
       return location;
     }
     default:
@@ -230,7 +225,7 @@ export function navKeyScope(kind: NavKeyKind): NavScope {
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
-  app: "Web App", browser: "Browser", board: "Board", inbox: "Inbox", agents: "Agents", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
+  app: "Web App", browser: "Browser", board: "Board", inbox: "Inbox", agents: "Chat", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
 };
 
 const SETTINGS_LABELS: Record<string, string> = {
@@ -252,7 +247,7 @@ export function navLocationLabel(location: NavLocation, world: NavWorld): string
       return task?.title ? `${task.title}` : SECTION_LABELS.board;
     }
     case "agents":
-      return world.roles.find((role) => role.id === location.roleId)?.name || SECTION_LABELS.agents;
+      return SECTION_LABELS.agents;
     case "settings": {
       const sub = location.settingsTab ? SETTINGS_LABELS[location.settingsTab] : undefined;
       return sub ? `Settings → ${sub}` : SECTION_LABELS.settings;

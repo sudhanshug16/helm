@@ -261,8 +261,8 @@ export interface LiveRunSnapshot {
  * authorization gate: high-impact calls without a habit or an explicit go-ahead
  * come back as `needs_chat_confirmation` results, so the agent asks the user in
  * plain chat and the run never parks on a click-to-approve card. Tokens and
- * cost are recorded on every turn. Side chats of ephemeral agents archive and
- * post their result to the Task Board when they finish.
+ * cost are recorded on every turn. A task side chat whose task lands during the
+ * run posts its result to the Task Board.
  */
 export class AgentRuntime {
   private readonly states = new Map<string, RunState>();
@@ -454,25 +454,27 @@ export class AgentRuntime {
     };
   }
 
-  /** Start a run: post `content` (if any) to the thread and wake its agent. */
+  /**
+   * Start a run: post `content` (if any) to the thread and wake Helm. Without a thread it goes to Helm's
+   * main chat (or a new side chat on `taskId`); a legacy `agent` value is accepted and ignored.
+   */
   dispatch(input: DispatchInput): { runId: RunId; threadId: string; messageId?: string } {
     const { core } = this.deps;
     let thread: Thread | undefined = input.threadId ? core.getThread(input.threadId) : undefined;
     if (input.threadId && !thread) throw new Error(`unknown thread ${input.threadId}`);
+    const helm = core.getDefaultRoleId();
+    if (!helm) throw new Error("Helm is not set up on this pod");
     if (!thread) {
-      if (!input.agent) throw new Error("agent or threadId is required");
-      const role = core.getRole(input.agent.replace(/^@/, ""));
-      if (!role) throw new Error(`unknown agent ${input.agent}`);
       thread = input.taskId
-        ? core.createThread({ roleId: role.id, kind: "side_chat", title: input.title ?? "", taskId: core.getTask(input.taskId).task.id })
-        : core.ensureRoleMainThread(role.id);
+        ? core.createThread({ kind: "side_chat", title: input.title ?? "", taskId: core.getTask(input.taskId).task.id })
+        : core.ensureRoleMainThread(helm);
     }
     const author = input.author ?? { type: "owner", id: "owner", name: "Owner" };
     if (input.content) {
       const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content, wake: true, targetPodId: input.targetPodId });
       return { runId: r.runId as RunId, threadId: thread.id, messageId: r.message.id };
     }
-    const run = core.startRun({ agentId: thread.roleId, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
+    const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
     return { runId: run.id, threadId: thread.id };
   }
 
@@ -570,7 +572,7 @@ export class AgentRuntime {
     if (!backends.length) {
       throw new InternalCompleteError("unavailable", `No internal model backend is available on this pod (configured: ${base.mode}). Install the Codex CLI, configure an ACP harness, or add a cloud API key in Settings → Harnesses & Runs.`);
     }
-    const thread = this.internalThread(input.purpose, input.roleId);
+    const thread = this.internalThread(input.purpose);
     const firstModel = backendModel(backends[0] as InternalBackend);
     const run = core.startRun({ agentId: thread.roleId, threadId: thread.id, model: firstModel, targetPodId: core.podId, status: "running" });
     const stop = new AbortController();
@@ -781,17 +783,16 @@ export class AgentRuntime {
   }
 
   /** The hidden `system_internal` thread for a purpose (created once, reused for every request). */
-  private internalThread(purpose: string, roleId?: string): Thread {
+  private internalThread(purpose: string): Thread {
     const { core } = this.deps;
-    const role = roleId ? core.getRole(roleId) : undefined;
-    const ownerId = role?.id ?? core.getDefaultRoleId() ?? core.roles.list()[0]?.id;
-    if (!ownerId) throw new InternalCompleteError("unavailable", "Internal requests need at least one agent on this pod.");
+    const ownerId = core.getDefaultRoleId();
+    if (!ownerId) throw new InternalCompleteError("unavailable", "Internal requests need the Helm agent on this pod.");
     const title = `internal:${purpose}`;
     const key = `${ownerId}:${purpose}`;
     const cached = this.internalThreads.get(key);
     const known = cached ? core.getThread(cached) : undefined;
     if (known && known.status === "active" && known.kind === "system_internal") return known;
-    const existing = core.listThreads({ kind: "system_internal", roleId: ownerId, status: "active", limit: 200 }).items.find((t) => t.title === title);
+    const existing = core.listThreads({ kind: "system_internal", status: "active", limit: 200 }).items.find((t) => t.title === title);
     const thread = existing ?? core.createThread({ roleId: ownerId, kind: "system_internal", title });
     this.internalThreads.set(key, thread.id);
     return thread;
@@ -922,7 +923,7 @@ export class AgentRuntime {
         "Every side-effecting tool call is checked by the owner's policy engine. If a call needs approval the run pauses until the owner decides; never try to route around a denial.",
         "Messages in history are prefixed with [message id] author (type).",
         MEMORY_RULE,
-        "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
+        "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. For T3 Code work, a registered T3 Code MCP server (mcp_call t3_thread_launch / t3_thread_send) is preferred over the local helm_t3_* CLI tools, which are a fallback. Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
         "When handling browser work directly in the browser worker or if handoff is unavailable, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
         "Sub-agents: there is one Helm agent. Start background work with helm_handoff (clean slate, its final answer returns to this chat automatically; no nesting). Fork a chat at a message with helm_thread_branch. helm_thread_read peeks at a thread's status and latest message only. Messages labelled \"from another thread\" are incoming (a handoff result or a steering message), not your own earlier replies.",
         "To steer another thread's agent while it is running (an urgent correction, \"stop\", a changed requirement), call helm_thread_send with interrupt: true: its current turn is cancelled and it restarts immediately with your message. Without interrupt the message queues until that turn finishes; the result's queuedBehindActiveRun tells you when that happened. Use helm_thread_send for follow-up questions or summaries too.",
@@ -1203,18 +1204,15 @@ export class AgentRuntime {
 
   /**
    * Side chats linked to a task: when the task landed during the run (core
-   * auto-archived the chat) or an ephemeral agent finished its side chat,
-   * archive it and post the outcome to the Task Board.
+   * auto-archived the chat), post the outcome to the Task Board.
    */
   private autoArchive(state: FinishState, text: string): void {
     const { core } = this.deps;
     const thread = core.getThread(state.thread.id);
     if (!thread || thread.kind !== "side_chat" || !thread.taskId) return;
     const landedNow = thread.status === "archived" && state.thread.status !== "archived";
-    const ephemeralDone = state.role.kind === "ephemeral" && thread.autoArchiveOnTaskLand && thread.status === "active";
-    if (!landedNow && !ephemeralDone) return;
+    if (!landedNow) return;
     try {
-      if (ephemeralDone) core.archiveThread(thread.id);
       if (text || state.toolCalls.length > 0) {
         core.postTaskResult(thread.taskId, {
           authorType: "agent",

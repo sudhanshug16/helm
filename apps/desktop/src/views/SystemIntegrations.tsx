@@ -10,7 +10,7 @@ import {
 } from "@helm/protocol";
 import { McpOAuthControls, parseScopes, showsMcpOAuth, useMcpOAuthSignIn } from "../components/McpOAuth";
 import { mcpOAuthApi } from "../lib/helm-client";
-import { grantMcpServerToAgents } from "../lib/mcp-access";
+import { grantMcpServerToHelm } from "../lib/mcp-access";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
@@ -81,8 +81,8 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
         const { server: saved } = await callSystem("mcp.servers.register", config);
         onSaved(saved);
         if (roles.length) {
-          const updated = await grantMcpServerToAgents((input) => call("agents.upsert", input), roles, saved.id);
-          if (updated.length) useHelmStore.setState((state) => ({ roles: updated.reduce(upsert, state.roles) }));
+          const updated = await grantMcpServerToHelm((input) => call("agents.upsert", input), defaultRoleOf({ roles, defaultRoleId: undefined }), saved.id);
+          if (updated) useHelmStore.setState((state) => ({ roles: upsert(state.roles, updated) }));
         }
         close();
       });

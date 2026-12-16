@@ -1,8 +1,8 @@
+import { DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { LlmRequest, MockTurn } from "../llm/router";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const SLACK_SECRET = "slack-secret";
 let t: TestDaemon;
@@ -56,7 +56,7 @@ beforeAll(async () => {
     },
   });
   t = await startDaemon({
-    coreOptions: { seedRoles: DEFAULT_ROLE_PACKS },
+    coreOptions: { seedDefaults: true },
     script: supportScript,
     config: {
       slack: { signingSecret: SLACK_SECRET, botToken: "xoxb-test", apiBaseUrl: `http://127.0.0.1:${slackApi.port}/api`, ownerUserId: "UOWNER", botUserId: "UHELM" },
@@ -76,7 +76,7 @@ describe("collaborative request → plain-chat confirmation → habit → resume
     stream.send({ kind: "subscribe", topics: [] });
 
     const { roles } = await t.rpc("agents.list");
-    const support = roles.find((r: { slug: string }) => r.slug === "support");
+    const support = roles[0]; // Helm, the one agent
     await t.rpc("routing.rules.upsert", { rule: { name: "support", source: "slack", matchPattern: "C-SUPPORT:**", targetRoleId: support.id, action: "wake_role" } });
 
     // A task in "ready" with a linked side chat that should auto-archive when it lands.
@@ -156,33 +156,23 @@ describe("collaborative request → plain-chat confirmation → habit → resume
     stream.close();
   });
 
-  test("ephemeral helper side chat auto-archives and posts its result to the Task Board", async () => {
-    // Agents no longer clone roles (helm_agent_create is gone); an ephemeral role configured by the owner still auto-archives.
-    const { task } = await t.rpc("tasks.create", { title: "Research competitor pricing" });
-    t.llm.setScript((req) => (req.system.includes("Find competitor pricing.") ? { text: "Competitor charges $49/mo." } : { text: "ok" }));
-    const base = t.daemon.core.getRole("orchestrator")!;
-    t.daemon.core.upsertRole({ role: {
-      slug: "pricing-scout", name: "Pricing Scout", description: "", kind: "ephemeral", defaultDomain: base.defaultDomain,
-      systemInstructions: "Find competitor pricing.", modelConfig: base.modelConfig, allowedTools: base.allowedTools,
-      allowedMcpServers: base.allowedMcpServers, policyProfile: base.policyProfile, autoArchiveSideChats: true, isDefaultPack: false,
-    } });
-    const created = t.daemon.core.createThread({ roleId: t.daemon.core.getRole("pricing-scout")!.id, title: "Pricing Scout", kind: "side_chat", taskId: task.id, autoArchiveOnTaskLand: true });
-    await t.rpc("threads.send", { threadId: created.id, content: "Find the price." });
-    const scout = t.daemon.core.getRole("pricing-scout")!;
-    expect(scout.kind).toBe("ephemeral");
-    const threads = (await t.rpc("threads.list", { taskId: task.id })).items as { id: string; roleId: string; status: string }[];
-    const scoutThread = threads.find((x) => x.roleId === scout.id)!;
-    const scoutRun = await (async () => {
-      for (let i = 0; i < 100; i++) {
-        const runs = (await t.rpc("runs.list", { threadId: scoutThread.id })).items;
-        if (runs[0] && ["completed", "failed"].includes(runs[0].status)) return runs[0];
-        await Bun.sleep(20);
-      }
-      throw new Error("scout run did not finish");
-    })();
-    expect(scoutRun.status).toBe("completed");
-    const after = t.daemon.core.getThread(scoutThread.id)!;
-    expect(after.status).toBe("archived");
+  test("a task side chat whose run lands the task auto-archives and posts its result to the Task Board", async () => {
+    const toolOutputs: string[] = [];
+    const { task } = await t.rpc("tasks.create", { title: "Research competitor pricing", status: "working" });
+    await t.rpc("tasks.update", { id: task.id, patch: { status: "ready" } });
+    t.llm.setScript((req) => {
+      const last = req.messages.at(-1)!;
+      const results = last.content.filter((b) => b.type === "tool_result");
+      if (!results.length) return { toolCalls: [{ name: "helm_task_move", input: { task: task.key, status: "shipped", note: "researched" } }] };
+      toolOutputs.push(JSON.stringify(results));
+      return { text: "Competitor charges $49/mo." };
+    });
+    const created = t.daemon.core.createThread({ title: "Pricing scout", kind: "side_chat", taskId: task.id, autoArchiveOnTaskLand: true });
+    const { runId } = await t.rpc("threads.send", { threadId: created.id, content: "Find the price." });
+    const run = await t.daemon.runtime.waitForRun(runId);
+    expect(run).toMatchObject({ status: "completed", agentId: DEFAULT_MAIN_AGENT_ID });
+    expect(toolOutputs.join("")).not.toContain("isError\":true");
+    expect(t.daemon.core.getThread(created.id)!.status).toBe("archived");
     expect(t.daemon.core.listTaskMessages(task.id).some((m) => m.content === "Competitor charges $49/mo.")).toBe(true);
   });
 });

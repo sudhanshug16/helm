@@ -49,7 +49,7 @@ const MAX_DICTIONARY = 200;
 const MAX_SNIPPETS = 100;
 
 export interface HubTemplateDeps {
-  core: Pick<HelmCore, "settings" | "roles" | "memory" | "clock" | "upsertRole" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId" | "getConfiguredDefaultRoleId" | "setDefaultAgent">;
+  core: Pick<HelmCore, "settings" | "roles" | "memory" | "clock" | "upsertRole" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
   /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
@@ -317,8 +317,7 @@ export async function applyHubMasterTemplate(
   }
 
   /* routing rules (all route to Helm's single canonical agent) */
-  const defaultRoleId = core.getDefaultRoleId() ?? DEFAULT_MAIN_AGENT_ID;
-  const targetRole = core.roles.get(defaultRoleId) ?? core.roles.list()[0];
+  const targetRole = core.roles.get(core.getDefaultRoleId() ?? DEFAULT_MAIN_AGENT_ID);
   const rules = core.listRoutingRules().rules;
   for (const rule of template.routingRules) {
     const key = `rule:${rule.id}`;
@@ -525,7 +524,7 @@ export async function applyHubMasterTemplate(
 
 /** What `exportHubMasterTemplate` reads (nothing is written). */
 export interface HubTemplateExportDeps {
-  core: Pick<HelmCore, "roles" | "memory" | "listRoutingRules" | "getConfiguredDefaultRoleId">;
+  core: Pick<HelmCore, "roles" | "memory" | "listRoutingRules">;
   webApps: { listApps(): WebApp[] };
   mcp: { list(): McpServerConfig[] };
   dictation: { getConfig(): DictationConfig };

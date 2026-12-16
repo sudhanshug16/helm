@@ -10,7 +10,7 @@ import { ModelSwitcher } from "./ModelSwitcher";
 import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "./ThreadMessages";
 import { Composer, cx, EmptyState, Kbd, RoleAvatar, type ComposerSeed } from "./ui";
 import { modKey } from "../lib/presentation";
-import { isWaiting, roleWaiting } from "../lib/attention";
+import { helmWaiting, isWaiting } from "../lib/attention";
 
 export const DRAWER_MIN_WIDTH = 320;
 export const DRAWER_MAX_WIDTH = 720;
@@ -147,7 +147,7 @@ export async function sendToAgent(roleId: AgentId, threadId: ThreadId | undefine
     return threadId;
   }
   const started = await callSystem("run.dispatch", { agent: roleId, content });
-  const { items } = await call("threads.list", { roleId, limit: 100 });
+  const { items } = await call("threads.list", { limit: 100 });
   useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
   return started.threadId as ThreadId;
 }
@@ -178,18 +178,18 @@ export function HelmDrawerTitle({ role, running = false, waiting = false }: { ro
 
 /** Collapsible right-hand chat with Helm, docked beside a Web App or Browser tab. */
 export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
-  const { role, thread, running, toggleAgentDrawer, openAgent, browserTabs, webApps, waiting } = useHelmStore(useShallow((state) => {
-    const role = (state.agentDrawerRoleId && state.roles.find((item) => item.id === state.agentDrawerRoleId)) || defaultRoleOf(state);
-    const own = role ? state.threads.filter((item) => item.roleId === role.id) : [];
-    const thread = own.find((item) => item.kind === "role_main")
-      ?? own.filter((item) => item.status === "active").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  const { role, thread, running, toggleAgentDrawer, openChat, browserTabs, webApps, waiting } = useHelmStore(useShallow((state) => {
+    const role = defaultRoleOf(state);
+    const chats = role ? state.threads.filter((item) => !item.handoff && item.kind !== "task_thread") : [];
+    const thread = chats.find((item) => item.kind === "role_main")
+      ?? chats.filter((item) => item.status === "active").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     return {
       role, thread,
       running: !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)),
-      toggleAgentDrawer: state.toggleAgentDrawer, openAgent: state.openAgent,
+      toggleAgentDrawer: state.toggleAgentDrawer, openChat: state.openChat,
       browserTabs: state.browserTabs, webApps: state.webApps,
       // A pending secure-input request anywhere in Helm's chats.
-      waiting: state.roles.some((item) => isWaiting(roleWaiting(state, item.id))),
+      waiting: isWaiting(helmWaiting(state)),
     };
   }));
   const { width, handle } = useDrawerWidth();
@@ -207,7 +207,7 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-line pr-2 pl-2">
       <HelmDrawerTitle role={role} running={running} waiting={waiting} />
       {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
-      {role && <button type="button" className="icon-btn" title="Open full view" aria-label="Open full view" onClick={() => openAgent(role.id)}>
+      {role && <button type="button" className="icon-btn" title="Open full view" aria-label="Open full view" onClick={() => openChat()}>
         <ArrowUpRight size={14} /></button>}
       <button type="button" className="icon-btn" title={`Close (${modKey}J)`} aria-label="Close agent drawer" onClick={() => toggleAgentDrawer(false)}><X size={14} /></button>
     </header>

@@ -19,7 +19,7 @@ const initial: HelmState = { ...serverState };
 let stopTracking: (() => void) | undefined;
 /** Other test files share this process's store: start every test from a clean navigation state. */
 const cleanNav: Partial<HelmState> = {
-  section: "board", taskId: undefined, threadId: undefined, agentRoleId: undefined, activeAppId: undefined, activeAppTabs: {},
+  section: "board", taskId: undefined, threadId: undefined, activeAppId: undefined, activeAppTabs: {},
   activeBrowserTabId: undefined, settingsTab: "general", browserTabs: [], webApps: [], poppedOutApps: [], overlayModalCount: 0, navHistory: EMPTY_NAV_HISTORY,
 };
 beforeEach(() => {
@@ -67,11 +67,11 @@ describe("nav history stack", () => {
     // The Browser's tabs loaded: same place, now with its tab id — no extra Back step.
     history = recordNavLocation(history, browser7);
     expect(history).toEqual({ entries: [board, browser7], index: 1 });
-    // An agent whose thread appears later.
-    history = recordNavLocation(history, { section: "agents", roleId: "agent_1" });
-    history = recordNavLocation(history, { section: "agents", roleId: "agent_1", threadId: "thread_1" });
+    // Chat whose thread appears later.
+    history = recordNavLocation(history, { section: "agents" });
+    history = recordNavLocation(history, { section: "agents", threadId: "thread_1" });
     expect(history.entries).toHaveLength(3);
-    expect(history.entries[2]).toEqual({ section: "agents", roleId: "agent_1", threadId: "thread_1" });
+    expect(history.entries[2]).toEqual({ section: "agents", threadId: "thread_1" });
   });
 
   test("back / forward move through entries; a new navigation drops the forward branch", () => {
@@ -99,9 +99,9 @@ describe("nav history stack", () => {
     expect(history.entries[0]).toEqual({ section: "board", taskId: "task_25" });
   });
 
-  test("skips and prunes closed Browser tabs, deleted Web Apps and removed agents — never lands on a broken screen", () => {
+  test("skips and prunes closed Browser tabs and deleted Web Apps — never lands on a broken screen", () => {
     const w = world({ webApps: [], browserTabs: [tab({ tabId: 8, title: "Docs" })], roles: [] });
-    const history = at(inbox, slack, { section: "agents", roleId: "agent_1" }, browser7, { section: "browser", browserTabId: 8 });
+    const history = at(inbox, slack, browser7, { section: "browser", browserTabId: 8 });
     const step = stepNavHistory(history, "back", w, { section: "browser", browserTabId: 8 });
     expect(step.target).toEqual(inbox);
     expect(step.history).toEqual({ entries: [inbox, { section: "browser", browserTabId: 8 }], index: 0 });
@@ -112,7 +112,7 @@ describe("nav history stack", () => {
   test("degrades a deleted task, a removed thread and a closed Web App sub-tab to their parent", () => {
     const w = world({ tasks: [], threads: [], browserTabs: [tab({ tabId: 2, appId: "app_slack" })], activeAppTabs: { app_slack: 2 } });
     expect(resolveNavLocation({ section: "board", taskId: "task_gone" }, w)).toEqual(board);
-    expect(resolveNavLocation({ section: "agents", roleId: "agent_1", threadId: "thread_gone" }, w)).toEqual({ section: "agents", roleId: "agent_1" });
+    expect(resolveNavLocation({ section: "agents", threadId: "thread_gone" }, w)).toEqual({ section: "agents" });
     expect(resolveNavLocation(slack, w)).toEqual({ section: "app", appId: "app_slack", tabId: 2 });
     // Shipped / archived tasks loaded for Board's history still count.
     expect(resolveNavLocation({ section: "board", taskId: "task_9" }, { ...w, history: { shipped: [{ id: "task_9", title: "Old" }] } }))
@@ -127,7 +127,7 @@ describe("nav history stack", () => {
     expect(navLocationLabel(slack, w)).toBe("Slack");
     expect(navLocationLabel(browser7, w)).toBe("PR #1");
     expect(navLocationLabel({ section: "board", taskId: "task_1" }, w)).toBe("Ship it");
-    expect(navLocationLabel({ section: "agents", roleId: "agent_1" }, w)).toBe("Builder");
+    expect(navLocationLabel({ section: "agents" }, w)).toBe(navLocationLabel({ section: "agents", threadId: "thread_1" }, w));
     expect(navLocationLabel({ section: "settings", settingsTab: "updates" }, w)).toBe("Settings → Updates");
     expect(navLocationLabel({ section: "apps" }, w)).toBe("Apps");
   });
@@ -269,11 +269,10 @@ describe("app stack vs. tab history", () => {
     const store = () => useHelmStore.getState();
     store().openWebApp("app_slack", 2);
     store().openTask("task_1" as never);
-    store().openAgent("agent_1" as never);
+    store().openChat();
     store().openSettings("updates");
     runNavHistory("back", store());
     expect(store().section).toBe("agents");
-    expect(store().agentRoleId).toBe("agent_1" as never);
     runNavHistory("back", store());
     expect([store().section, store().taskId]).toEqual(["board", "task_1" as never]);
     runNavHistory("back", store());

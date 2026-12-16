@@ -63,7 +63,7 @@ export async function diagnostics({ core, secrets, mcpServers, t3Code }: Diagnos
       cause: rule ? `The rule "${rule.name}" matches this event now.` : "No enabled rule matches this source and channel.",
     });
   }
-  if (!core.getDefaultRoleId()) issues.push({ kind: "missing_default_agent", target: core.podId, message: "Choose a default agent to receive general requests." });
+  if (!core.getDefaultRoleId()) issues.push({ kind: "missing_default_agent", target: core.podId, message: "Helm is not set up on this pod: choose Helm's model to receive general requests." });
   if (core.listEvents({ limit: 50 }).items.some((event) => event.source !== "internal") &&
       !rules.some((rule) => rule.enabled && rule.source === "all" && rule.matchPattern === "**" && core.getRole(rule.targetRoleId))) {
     issues.push({ kind: "missing_catch_all", target: core.podId, message: "Events are arriving without a catch-all routing rule." });

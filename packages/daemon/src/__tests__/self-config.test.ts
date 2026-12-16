@@ -1,12 +1,13 @@
 import { afterAll, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DaemonSystemMethods, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, helmAgentTemplate } from "@helm/protocol";
 import { AutoCorrector } from "../events/auto-correct";
 import { EventBus } from "../events/bus";
 import { SecretStore } from "../secrets";
 import { silentLogger } from "../util/log";
-import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 afterAll(cleanupDirs);
 
@@ -83,7 +84,7 @@ test("disabling or deleting built-in event connectors takes effect without resta
 test("routing tools update and list rules, and event tools filter by status and source", async () => {
   const t = await startDaemon();
   try {
-    const role = t.daemon.core.upsertRole({ role: BUILDER_ROLE }).role;
+    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
     const { rule } = await tool(t, "routing_upsert", {
       name: "Billing", source: "slack", matchPattern: "C123:**", targetRoleId: role.id,
       action: "ignore", priority: 12,
@@ -105,10 +106,10 @@ test("routing tools update and list rules, and event tools filter by status and 
   }
 });
 
-test("agent tools patch model and role fields and retarget the default catch-all", async () => {
+test("agent_update patches Helm's model and fields; there is no tool to switch agents", async () => {
   const t = await startDaemon();
   try {
-    const role = t.daemon.core.upsertRole({ role: BUILDER_ROLE }).role;
+    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
     const result = await tool(t, "agent_update", { id: role.id, patch: {
       description: "Handles billing", systemInstructions: "Check billing.", allowedTools: ["helm.*"],
       modelConfig: { model: "updated-model", apiKeyEnvOrRef: "secret:agent-key" },
@@ -119,9 +120,9 @@ test("agent tools patch model and role fields and retarget the default catch-all
     });
     const patched = await tool(t, "agent_update", { id: role.id, patch: { description: "Updated only" } });
     expect(patched.role).toMatchObject({ allowedTools: ["helm.*"], modelConfig: result.role.modelConfig });
-    expect(await tool(t, "agent_set_default", { id: role.id })).toMatchObject({
-      defaultRoleId: role.id, rule: { id: DEFAULT_CATCH_ALL_RULE_ID, targetRoleId: role.id },
-    });
+    // The id is optional: Helm is the only agent.
+    expect((await tool(t, "agent_update", { patch: { description: "No id needed" } })).role).toMatchObject({ id: DEFAULT_MAIN_AGENT_ID, description: "No id needed" });
+    expect((await t.rpc("tools.call", { name: "helm_agent_set_default", arguments: { id: role.id } })).status).not.toBe("ok");
   } finally {
     await t.stop();
   }
@@ -145,7 +146,7 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
   const t = await startDaemon({ seedMainAgent: false });
   try {
     const { core, bus } = t.daemon;
-    const { role } = core.upsertRole({ role: BUILDER_ROLE });
+    const { role } = core.upsertRole({ role: HELM_ROLE });
     const slack = t.daemon.slack.connector!;
     await tool(t, "connector_upsert", { id: slack.id, config: { botToken: "secret:missing-slack" } });
     core.setConnectorStatus(slack.id, "error", "Slack authentication failed");
@@ -167,7 +168,6 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
       expect.objectContaining({ kind: "connector_unavailable", target: "Connector Slack", cause: expect.stringContaining("secret:missing-slack") }),
       expect.objectContaining({ kind: "pending_event", target: event.id, cause: expect.stringContaining("No enabled rule") }),
       expect.objectContaining({ kind: "failed_run", target: run.id, message: "Unknown model ID", cause: expect.stringContaining("invalid") }),
-      expect.objectContaining({ kind: "missing_default_agent" }),
       expect.objectContaining({ kind: "missing_catch_all" }),
     ]));
     const { rule } = await tool(t, "routing_upsert", {
@@ -181,7 +181,7 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
   }
 });
 
-test("auto-correction repairs a stale default and reconnects eligible Slack only after the age and cooldown windows", async () => {
+test("auto-correction reconnects eligible Slack only after the age and cooldown windows", async () => {
   let now = Date.now();
   const core = new HelmCore({ clock: () => new Date(now) });
   const bus = new EventBus(core, silentLogger);
@@ -196,16 +196,10 @@ test("auto-correction repairs a stale default and reconnects eligible Slack only
     reloadSlack: async () => { reloads++; },
   });
   try {
-    core.upsertRole({ role: BUILDER_ROLE });
-    const orchestrator = core.upsertRole({ role: ORCHESTRATOR_ROLE }).role;
-    core.settings.set(DEFAULT_AGENT_SETTING_KEY, DEFAULT_MAIN_AGENT_ID);
-    await corrector.runCheck();
-    expect(core.getConfiguredDefaultRoleId()).toBeUndefined();
+    core.upsertRole({ role: HELM_ROLE });
     anchor = true;
     corrector.start();
-    const internal = bus.ensureConnector("internal", "Internal");
-    bus.ingest({ source: "internal", connectorId: internal.id, dedupeKey: "pod.offline", channelOrRepo: "pod.offline" });
-    await until(() => core.getConfiguredDefaultRoleId() === orchestrator.id);
+    await corrector.runCheck();
 
     secrets.set("app", "valid-app");
     now += 120_001;

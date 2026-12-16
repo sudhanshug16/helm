@@ -1,21 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, mainAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type AgentRoleTemplate, type EventRoutingRule, type RpcInput, type RpcMethod, type Task } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type AgentRoleTemplate, type RpcInput, type RpcMethod, type Task } from "@helm/protocol";
 import { applyEvent, defaultRoleOf, snapshot, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { routingSourceLabel, ruleDraftForEvent } from "../views/SystemIntegrations";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const initial = useHelmStore.getInitialState();
 afterEach(() => { useHelmStore.setState(initial, true); });
 
 const roleOf = (template: AgentRoleTemplate, id: AgentId = newId("agent") as AgentId): AgentRole =>
   ({ ...template, id, createdAt: nowIso(), updatedAt: nowIso() });
-const main = roleOf(mainAgentTemplate(), DEFAULT_MAIN_AGENT_ID);
-const builder = roleOf(BUILDER_ROLE);
-const orchestrator = roleOf(ORCHESTRATOR_ROLE);
-const catchAll: EventRoutingRule = {
-  id: DEFAULT_CATCH_ALL_RULE_ID, name: "Default catch-all", enabled: true, source: "all", matchPattern: "**",
-  targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "wake_role", priority: -100,
-};
+const main = roleOf(helmAgentTemplate(), DEFAULT_MAIN_AGENT_ID);
+const builder = roleOf(HELM_ROLE);
+const orchestrator = roleOf(HELM_ROLE);
 
 function fakeTransport(handlers: Partial<Record<string, (params: never) => unknown>>) {
   const calls: { method: string; params: unknown }[] = [];
@@ -55,24 +52,19 @@ describe("default agent in the store", () => {
     expect(state.defaultRoleId).toBeUndefined();
   });
 
-  test("setDefaultAgent calls agents.set_default and applies the re-targeted catch-all", async () => {
-    useHelmStore.setState({ roles: [main, builder], defaultRoleId: main.id, rules: [catchAll] });
-    const retargeted = { ...catchAll, targetRoleId: builder.id };
-    const calls = fakeTransport({ "agents.set_default": () => ({ defaultRoleId: builder.id, rule: retargeted }) });
-    await useHelmStore.getState().setDefaultAgent(builder.id);
-    expect(calls).toEqual([{ method: "agents.set_default", params: { id: builder.id } }]);
-    expect(useHelmStore.getState().defaultRoleId).toBe(builder.id);
-    expect(useHelmStore.getState().rules).toEqual([retargeted]);
+  test("the store has no way to switch or delete agents (Helm is the one agent)", () => {
+    const store = useHelmStore.getState() as unknown as Record<string, unknown>;
+    for (const name of ["setDefaultAgent", "deleteAgent", "openAgent", "setAgentDrawerRole", "agentRoleId", "agentDrawerRoleId"]) {
+      expect(name in store).toBe(false);
+    }
   });
 });
 
 describe("Quick Add picks the default agent", () => {
-  test("defaultRoleOf: default → orchestrator → permanent → first", () => {
-    const temp = roleOf({ ...BUILDER_ROLE, slug: "temp", kind: "ephemeral" });
-    expect(defaultRoleOf({ roles: [orchestrator, builder], defaultRoleId: builder.id })?.id).toBe(builder.id);
-    expect(defaultRoleOf({ roles: [builder, orchestrator], defaultRoleId: undefined })?.id).toBe(orchestrator.id);
-    expect(defaultRoleOf({ roles: [temp, builder], defaultRoleId: "agt_01JZZZZZZZZZZZZZZZZZZZZZZZ" as AgentId })?.id).toBe(builder.id);
-    expect(defaultRoleOf({ roles: [temp], defaultRoleId: undefined })?.id).toBe(temp.id);
+  test("defaultRoleOf: the canonical Helm agent, else an older pod's reported agent", () => {
+    expect(defaultRoleOf({ roles: [builder, main], defaultRoleId: builder.id })?.id).toBe(main.id);
+    expect(defaultRoleOf({ roles: [builder, orchestrator], defaultRoleId: orchestrator.id })?.id).toBe(orchestrator.id);
+    expect(defaultRoleOf({ roles: [builder], defaultRoleId: "agt_01JZZZZZZZZZZZZZZZZZZZZZZZ" as AgentId })?.id).toBe(builder.id);
     expect(defaultRoleOf({ roles: [], defaultRoleId: undefined })).toBeUndefined();
   });
 

@@ -20,13 +20,12 @@ internal data class VoiceConfig(
   val podOrigin: String,
   val token: String,
   val mode: String = HelmVoiceConfig.MODE_DICTATE,
-  val agentRoleId: String? = null,
   val autoPaste: Boolean = true,
   val snippets: List<VoiceSnippet> = emptyList()
 ) {
   val rpcUrl: String get() = "$podOrigin/api/rpc"
   // Never print the bearer token through logs or crash reports.
-  override fun toString(): String = "VoiceConfig(podOrigin=$podOrigin, mode=$mode, agentRoleId=$agentRoleId, autoPaste=$autoPaste, snippets=${snippets.size})"
+  override fun toString(): String = "VoiceConfig(podOrigin=$podOrigin, mode=$mode, autoPaste=$autoPaste, snippets=${snippets.size})"
 }
 
 internal data class LastRecording(val wavBytes: ByteArray, val durationMs: Long, val mode: String, val savedAt: Long)
@@ -92,8 +91,6 @@ internal object HelmVoiceConfig {
     require(token.isNotBlank() && token.none { it.isWhitespace() }) { "Pod token is invalid" }
     val mode = (settings["mode"] as? String) ?: MODE_DICTATE
     require(mode == MODE_DICTATE || mode == MODE_AGENT) { "Voice mode must be dictate or agent" }
-    val role = (settings["agentRoleId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
-    require(role == null || role.length <= 120) { "Agent role id is too long" }
     val snippets = (settings["snippets"] as? List<*>).orEmpty().mapNotNull { entry ->
       val map = entry as? Map<*, *> ?: return@mapNotNull null
       val trigger = (map["trigger"] as? String)?.trim().orEmpty()
@@ -101,7 +98,7 @@ internal object HelmVoiceConfig {
       if (trigger.isEmpty() || replacement.isEmpty() || trigger.length > 120 || replacement.length > 2_000) null
       else VoiceSnippet(trigger, replacement)
     }.take(MAX_SNIPPETS)
-    return VoiceConfig(origin, token, mode, role, settings["autoPaste"] as? Boolean ?: true, snippets)
+    return VoiceConfig(origin, token, mode, settings["autoPaste"] as? Boolean ?: true, snippets)
   }
 
   // ---- Retry spool: the last failed recording stays on disk (app-private cache) for a one-tap retry. ----
@@ -167,7 +164,6 @@ internal object HelmVoiceConfig {
         .put("podOrigin", config.podOrigin)
         .put("token", config.token)
         .put("mode", config.mode)
-        .put("agentRoleId", config.agentRoleId ?: JSONObject.NULL)
         .put("autoPaste", config.autoPaste)
         .put("snippets", JSONArray(config.snippets.map { JSONObject().put("trigger", it.trigger).put("replacement", it.replacement) }))
         .toString().toByteArray(Charsets.UTF_8)
@@ -191,7 +187,6 @@ internal object HelmVoiceConfig {
         podOrigin = json.getString("podOrigin"),
         token = json.getString("token"),
         mode = json.optString("mode", MODE_DICTATE).takeIf { it == MODE_AGENT } ?: MODE_DICTATE,
-        agentRoleId = if (json.isNull("agentRoleId")) null else json.optString("agentRoleId").takeIf { it.isNotBlank() },
         autoPaste = json.optBoolean("autoPaste", true),
         snippets = (0 until snippets.length()).map {
           val item = snippets.getJSONObject(it)

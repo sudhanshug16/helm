@@ -54,7 +54,6 @@ internal object HelmPodVoiceClient {
 
   fun dispatchToAgent(config: VoiceConfig, content: String): DispatchOutcome {
     val params = JSONObject().put("content", content)
-    config.agentRoleId?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("agent", it) }
     return when (val response = call(config, "run.dispatch", params, DISPATCH_READ_TIMEOUT_MS)) {
       is RpcResult.Failure -> DispatchOutcome.Failure(response.message)
       is RpcResult.Success -> {

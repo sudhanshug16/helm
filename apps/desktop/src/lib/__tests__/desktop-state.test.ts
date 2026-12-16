@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type AgentId, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand } from "@helm/protocol";
-import { instantiateDefaultRolePacks } from "@helm/protocol/role-fixtures";
+import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand, helmAgentTemplate, DEFAULT_MAIN_AGENT_ID, type AgentRole } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { applyEvent, readActiveProject, useHelmStore, validActiveProject } from "../../store/useHelmStore";
 import { emptyPodConfig } from "../pod-config";
@@ -28,7 +27,7 @@ if (!globalThis.localStorage) {
 /** A minimal in-memory Helm pod speaking the real RPC + WebSocket protocol. */
 function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults?: boolean } = {}) {
   const podId = newId("pod");
-  const roles = seedDefaults ? instantiateDefaultRolePacks() : [];
+  const roles = seedDefaults ? [{ ...helmAgentTemplate(), id: DEFAULT_MAIN_AGENT_ID, createdAt: nowIso(), updatedAt: nowIso() } as AgentRole] : [];
   const tasks: Task[] = [];
   const projects: Project[] = [];
   const threads: Thread[] = [];
@@ -58,12 +57,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       const project = projects.find((p) => p.id === id)!;
       if (archived) project.archivedAt = nowIso(); else delete project.archivedAt;
       return { project };
-    },
-    "agents.delete": ({ id }: { id: AgentId }) => {
-      const index = roles.findIndex((role) => role.id === id);
-      if (index === -1) return { deleted: false };
-      roles.splice(index, 1);
-      return { deleted: true };
     },
     "threads.list": () => page(threads),
     "decisions.list": () => page([]),
@@ -324,7 +317,7 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     await waitFor(() => useHelmStore.getState().streamOnline, "dispatch stream");
     const task = await live.quickAdd("Verify immediate dispatch");
     expect(task.status).toBe("working");
-    expect(task.ownerRoleId).toBe(pod.roles.find((role) => role.slug === "orchestrator")?.id);
+    expect(task.ownerRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
     expect(useHelmStore.getState().tasks.map(({ id }) => id)).toEqual([task.id]);
     expect(pod.threads).toHaveLength(1);
     expect(pod.threads[0]).toMatchObject({ taskId: task.id, kind: "task_thread" });
@@ -333,27 +326,6 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     expect(received).toHaveLength(1);
     expect(received[0]?.id).toBe(pod.messages[0]!.id);
     expect(useHelmStore.getState().notices.at(-1)).toContain("dispatched");
-  } finally {
-    pod.stop();
-  }
-});
-
-test("agent deletion updates Desktop state while retaining thread history", async () => {
-  const pod = mockPod({ seedDefaults: true });
-  try {
-    useHelmStore.getState().connect(pod.origin);
-    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
-    const task = await live.quickAdd("Existing agent chat");
-    const [thread] = pod.threads;
-    const agentId = task.ownerRoleId!;
-    live.openThread(thread!.id, pod.messages[0]?.id);
-    expect(await live.deleteAgent(agentId)).toBe(true);
-    const state = useHelmStore.getState();
-    expect(state.roles).toEqual(pod.roles);
-    expect(state.threadId).toBeUndefined();
-    expect(state.messageId).toBeUndefined();
-    expect(state.threads).toEqual([thread!]);
-    expect(applyEvent(state, { type: "agent.deleted", agentId }).roles).toEqual(state.roles);
   } finally {
     pod.stop();
   }

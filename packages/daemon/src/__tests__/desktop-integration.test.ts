@@ -5,14 +5,13 @@ import type { HelmStreamEvent } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { podRoutes, podSettings } from "../../../../apps/mobile/src/lib/pod-address";
 import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, until } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 afterAll(cleanupDirs);
 
 test("Desktop HelmClient uses live system RPCs and both clients receive memory events", async () => {
   const t = await startDaemon({
     config: { allowLoopbackNoAuth: false },
-    coreOptions: { seedRoles: DEFAULT_ROLE_PACKS },
+    coreOptions: { seedDefaults: true },
     script: [
       { toolCalls: [
         { name: "memory_remember", input: { title: "Workspace tests", summary: "Run tests with bun run test", text: "Remember: the workspace runs tests with bun run test." } },
@@ -57,7 +56,7 @@ test("Desktop HelmClient uses live system RPCs and both clients receive memory e
     expect(items.map((task) => task.title).sort()).toEqual(["JSON task", "SQLite task"]);
 
     const { roles } = await desktop.call("agents.list", {});
-    const roleId = roles.find((role) => role.slug === "builder")!.id;
+    const roleId = roles[0]!.id; // Helm, the one agent
     const { thread } = await desktop.call("threads.create", { roleId, title: "Memory integration" });
     const { runId } = await desktop.call("threads.send", { threadId: thread.id, content: "Remember that the workspace runs tests with bun run test." });
     await mobile.waitEvent("memory.matter.updated", ({ matter }) => matter.title === "Workspace tests", 2500);

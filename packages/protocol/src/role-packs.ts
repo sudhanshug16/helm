@@ -1,7 +1,5 @@
 import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_POLICY_RULES } from "./acp";
-import { AgentRole, AgentRoleTemplate, type ModelConfig } from "./agents";
-import { nowIso } from "./common";
-import { newId } from "./ids";
+import { AgentRoleTemplate, type ModelConfig } from "./agents";
 import { DEFAULT_RISK_VERDICTS } from "./policy";
 
 /**
@@ -78,12 +76,4 @@ ${HELM_OPERATING_RULES}`,
     autoArchiveSideChats: true,
     isDefaultPack: false,
   });
-}
-
-/** @deprecated Use `helmAgentTemplate`: the seeded default agent is the canonical Helm agent. */
-export const mainAgentTemplate = helmAgentTemplate;
-
-/** Materialize a template into a persisted role with a fresh id and timestamps. */
-export function instantiateRole(template: AgentRoleTemplate, now: string = nowIso()): AgentRole {
-  return AgentRole.parse({ ...AgentRoleTemplate.parse(template), id: newId("agent"), createdAt: now, updatedAt: now });
 }

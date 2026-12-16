@@ -35,6 +35,7 @@ import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpClientManager } from "../tools/mcp-client";
+import { T3_IDLE_STATUSES, t3LaunchInfo, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { shellCommandImpact } from "../policy/impact";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
 import { compactMcpCallResult, compactToolSummary, promptToolNames } from "./mcp-compact";
@@ -54,6 +55,30 @@ export interface ToolServices {
   slackWorkspace?: SlackWorkspaceClient;
   /** Cancel a run through the agent runtime (same path as the owner's Stop button). Defaults to `core.cancelRun`. */
   cancelRun?: (runId: string) => unknown;
+  /** Watches T3 Code MCP runs started via `mcp_call` and wakes the calling thread when they settle. */
+  t3McpWatcher?: T3McpWatcher;
+}
+
+const T3_WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
+
+/**
+ * After a successful `t3_thread_launch` / `t3_thread_send`, register a background watch so Helm is
+ * woken with the result instead of polling `t3_thread_wait`. Returns the hint to attach, if any.
+ */
+function autoWatchT3(s: ToolServices, server: string, tool: string, raw: unknown, ctx: ToolContext): Record<string, unknown> | undefined {
+  if (!s.t3McpWatcher || !ctx.threadId || !T3_WATCHED_TOOLS.has(tool)) return undefined;
+  if (raw && typeof raw === "object" && (raw as { isError?: unknown }).isError) return undefined;
+  const info = t3LaunchInfo(raw);
+  if (!info?.threadId) return undefined;
+  if (info.status && T3_IDLE_STATUSES.has(info.status.toLowerCase())) return undefined;
+  const { watch, deduped } = s.t3McpWatcher.watch({
+    serverName: server, t3ThreadId: info.threadId, t3RunId: info.runId, environmentId: info.environmentId,
+    link: info.link, helmThreadId: ctx.threadId,
+  });
+  return {
+    watching: true, watchId: watch.id, ...(deduped ? { alreadyWatching: true } : {}),
+    note: "Helm is watching this T3 Code run in the background and will wake this thread with the final result. Share the thread link and end your turn; do not poll t3_thread_wait.",
+  };
 }
 
 const TaskRef = z.string().min(1).describe("Task id (task_...) or key (T-12)");
@@ -878,7 +903,15 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         const role = core.getRole(ctx.roleId);
         if (!(role && roleAllowsMcpServer(role, i.server))) throw new Error(mcpAccessDeniedMessage(role?.slug ?? String(ctx.roleId), [i.server]));
       }
-      return compactMcpCallResult(await s.mcp.callTool(i.server, i.tool, i.arguments));
+      const raw = await s.mcp.callTool(i.server, i.tool, i.arguments);
+      const out = compactMcpCallResult(raw);
+      try {
+        const helmAutoWatch = autoWatchT3(s, i.server, i.tool, raw, ctx);
+        if (helmAutoWatch) out.helmAutoWatch = helmAutoWatch;
+      } catch {
+        // Watching is best-effort; the call itself succeeded.
+      }
+      return out;
     },
   });
 

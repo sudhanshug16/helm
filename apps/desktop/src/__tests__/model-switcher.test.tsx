@@ -2,12 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, newId, nowIso, type AgentId, type AgentRole, type ModelConfig } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { AgentDrawer } from "../components/AgentDrawer";
 import { primeAcpModels } from "../components/ModelPicker";
 import { buildSwitchedRoleTemplate, ModelSwitcher, modelTriggerLabel } from "../components/ModelSwitcher";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -23,7 +24,7 @@ function renderState(patch: Partial<HelmState>) {
 
 function makeRole(modelConfig: ModelConfig, extra: Partial<AgentRole> = {}): AgentRole {
   return {
-    ...ORCHESTRATOR_ROLE,
+    ...HELM_ROLE,
     id: newId("agent") as AgentId,
     modelConfig,
     createdAt: nowIso(),
@@ -64,7 +65,7 @@ describe("buildSwitchedRoleTemplate", () => {
   test("adds ACP default tools and policy rules when moving an API agent onto an ACP harness", () => {
     const apiRole = makeRole(
       { provider: "anthropic", model: "claude-sonnet-4-6" },
-      { allowedTools: ["helm.*", "memory.*"], policyProfile: { name: "custom", defaults: ORCHESTRATOR_ROLE.policyProfile.defaults, rules: [] } },
+      { allowedTools: ["helm.*", "memory.*"], policyProfile: { name: "custom", defaults: HELM_ROLE.policyProfile.defaults, rules: [] } },
     );
     const next = buildSwitchedRoleTemplate(apiRole, { provider: "acp", model: "sonnet", acpPreset: "claude-acp" });
     for (const tool of ACP_DEFAULT_ALLOWED_TOOLS) expect(next.allowedTools).toContain(tool);
@@ -119,7 +120,7 @@ describe("ModelSwitcher UI", () => {
 
   test("AgentDrawer includes the inline model switcher in its composer", () => {
     const role = makeRole({ provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
-    renderState({ roles: [role], agentDrawerRoleId: role.id, threads: [], browserTabs: [], webApps: [] });
+    renderState({ roles: [role], threads: [], browserTabs: [], webApps: [] });
     const html = renderToStaticMarkup(<AgentDrawer />);
     expect(html).toContain("data-model-switcher");
     expect(html).toContain("Antigravity · gemini-4-neon");

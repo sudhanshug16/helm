@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  AgentRole,
   allowanceCovers,
   Allowance,
   AndroidCommand,
@@ -39,8 +38,9 @@ import {
   tickHlc,
   ulid,
   ulidTime,
+  DEFAULT_RISK_VERDICTS,
+  type PolicyProfile,
 } from "../index";
-import { BUILDER_ROLE, DEFAULT_ROLE_PACKS, instantiateDefaultRolePacks } from "../role-fixtures";
 
 const NOW = "2026-12-07T12:00:00.000Z";
 
@@ -145,23 +145,26 @@ describe("agents", () => {
     expect(Thread.safeParse({ ...base, kind: "side_chat", branchFromMessageId: newId("message") }).success).toBe(false);
   });
 
-  test("legacy persona fixtures: five roles, valid, unique slugs, no secrets, never exported from the index", async () => {
+  test("Helm is one agent: no legacy persona packs are exported", async () => {
     const index = await import("../index");
-    for (const name of ["DEFAULT_ROLE_PACKS", "ORCHESTRATOR_ROLE", "BUILDER_ROLE", "instantiateDefaultRolePacks"]) expect(name in index).toBe(false);
-    expect(DEFAULT_ROLE_PACKS.map((r) => r.slug)).toEqual(["orchestrator", "builder", "support", "bizops", "growth"]);
-    const roles = instantiateDefaultRolePacks(NOW);
-    for (const role of roles) {
-      expect(AgentRole.safeParse(role).success).toBe(true);
-      expect(role.isDefaultPack).toBe(true);
-      expect(role.modelConfig.apiKeyEnvOrRef?.startsWith("env:")).toBe(true);
+    for (const name of ["DEFAULT_ROLE_PACKS", "ORCHESTRATOR_ROLE", "BUILDER_ROLE", "instantiateDefaultRolePacks", "instantiateRole", "mainAgentTemplate"]) {
+      expect(name in index).toBe(false);
     }
-    expect(new Set(roles.map((r) => r.id)).size).toBe(5);
-    expect(JSON.stringify(DEFAULT_ROLE_PACKS)).not.toMatch(/sk-[A-Za-z0-9]|xox[bp]-|ghp_/);
   });
 });
 
 describe("policy", () => {
-  const builderPolicy = BUILDER_ROLE.policyProfile;
+  const builderPolicy: PolicyProfile = {
+    name: "builder",
+    defaults: { ...DEFAULT_RISK_VERDICTS },
+    rules: [
+      // Order matters: first match wins, so the protected-branch deny precedes the general allow.
+      { id: "build-protected-push", description: "", toolPattern: "github.push*", targetPattern: "**:{main,master,release/**}", verdict: "deny" },
+      { id: "build-branches", description: "", toolPattern: "github.{push,create_pr,update_pr,comment}*", verdict: "allow" },
+      { id: "build-merge", description: "", toolPattern: "github.merge*", verdict: "needs_approval" },
+      { id: "build-secrets", description: "", toolPattern: "**", riskClass: "payments_auth_secrets", verdict: "deny" },
+    ],
+  };
 
   test("glob matching", () => {
     expect(globMatch("github.*", "github.merge_pr")).toBe(true);

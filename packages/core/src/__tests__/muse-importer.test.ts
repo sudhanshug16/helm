@@ -6,7 +6,6 @@ import { dirname, join } from "node:path";
 import { importHelmV1FromJson } from "../importer/helm-v1-importer";
 import { importMuseBundle, importMuseBundleFromDir, isSecretFileName, parseMarkdown } from "../importer/muse-importer";
 import { makeCore, replicatedSnapshot, syncPair } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -142,7 +141,7 @@ describe("markdown parsing", () => {
 
 describe("Muse bundle import", () => {
   test("imports tasks, breadcrumbs, core docs, skills and memory notes into all tiers — idempotently", () => {
-    const core = makeCore({ seedRoles: DEFAULT_ROLE_PACKS });
+    const core = makeCore({ seedDefaults: true });
     const root = exportDir();
     const first = importMuseBundleFromDir(core, root);
 
@@ -237,7 +236,7 @@ describe("Muse bundle import", () => {
   });
 
   test("structured JSON bundle with a .sqlite board; imported work replicates to a new pod", () => {
-    const core = makeCore({ seedRoles: DEFAULT_ROLE_PACKS });
+    const core = makeCore({ seedDefaults: true });
     const root = mkdtempSync(join(tmpdir(), "muse-sqlite-"));
     dirs.push(root);
     const db = new Database(join(root, "board.sqlite"));

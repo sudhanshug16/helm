@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { codeLanguage, Composer, Markdown } from "../components/ui";
 import { ChatWelcome, MessageRow, ThreadMessages } from "../components/ThreadMessages";
 import { AgentDrawer, drawerStarterPrompts } from "../components/AgentDrawer";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { agentStarterPrompts } from "../views/AgentsView";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -23,7 +24,7 @@ function renderState(patch: Partial<HelmState>) {
   useHelmStore.setState(patch);
 }
 
-const orchestrator: AgentRole = { ...ORCHESTRATOR_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
+const orchestrator: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const threadId = "thr_01CHATPOLISH000000000000000" as ThreadId;
 
 function message(index: number, overrides: Partial<ThreadMessage> = {}): ThreadMessage {

@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { handleScopeStepUpShortcut, handleSectionNumberShortcut, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
 import { browserTabMenuEntries, runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { AgentsNav, NavScopeFrame, PrimaryNav } from "../components/SidebarNav";
@@ -15,6 +14,8 @@ import { modKey } from "../lib/presentation";
 import { navScopeLock, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
 import { installMockElectron } from "./mock-electron";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -62,7 +63,7 @@ const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserT
   PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
 const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://app.slack.com/", order: 0, createdAt: nowIso() };
 const gmailApp: WebApp = { id: "app_gmail", name: "Gmail", url: "https://mail.google.com/", order: 1, createdAt: nowIso() };
-const orchestrator: AgentRole = { ...ORCHESTRATOR_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
+const orchestrator: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 
 // Default sidebar order: Slack (1), Gmail (2), Browser (3), Board (4), Inbox (5), Automations (6), then Agents (7…).
 const slackMain = tab({ tabId: 10, appId: "app_slack", title: "Slack | #ops", url: "https://app.slack.com/client/T1/C1" });
@@ -371,7 +372,7 @@ describe("global scope: ⌘1–9 targets top-level items and re-locks", () => {
     expect(run("4")).toBe(true);
     expect(get().section).toBe("board");
     expect(run("7")).toBe(true);
-    expect(get()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id });
+    expect(get()).toMatchObject({ section: "agents" });
     expect(effectiveNavScope(get())).toBe("global");
     expect(run("8")).toBe(false);
   });
@@ -633,7 +634,7 @@ describe("debounced ⌘1–9 lock", () => {
   test("a pending lock never fires after moving to a section without tabs by other means", () => {
     const { run, get } = shell();
     run("4");
-    get().openAgent(orchestrator.id);
+    get().openChat();
     clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
     expect(get()).toMatchObject({ section: "agents", navScope: "global", navScopeLockPending: false });
   });

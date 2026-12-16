@@ -52,7 +52,6 @@ export default function TaskDetail() {
   const [threads, setThreads] = useState<Thread[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [roles, setRoles] = useState<AgentRole[]>([]);
-  const [defaultRoleId, setDefaultRoleId] = useState<AgentRole["id"]>();
   const [selectedThreadId, setSelectedThreadId] = useState<ThreadId>();
   const [loadError, setLoadError] = useState<string>();
   const [loading, setLoading] = useState(false);
@@ -85,7 +84,6 @@ export default function TaskDetail() {
       if (projectList.status === "fulfilled") setProjects(projectList.value.projects);
       if (agents.status === "fulfilled") {
         setRoles(agents.value.roles);
-        setDefaultRoleId(agents.value.defaultRoleId);
       }
     } finally {
       setLoading(false);
@@ -141,9 +139,8 @@ export default function TaskDetail() {
   });
 
   const startThread = () => act("thread", async () => {
-    const roleId = task?.ownerRoleId ?? defaultRoleId ?? roles[0]?.id;
-    if (!roleId) throw new Error("Set up an agent on desktop first");
-    const { thread: created } = await pod.rpc("threads.create", { roleId, kind: "task_thread", taskId, title: task?.title ?? "" });
+    if (!roles.length) throw new Error("Set up Helm on desktop first");
+    const { thread: created } = await pod.rpc("threads.create", { kind: "task_thread", taskId, title: task?.title ?? "" });
     setThreads((current) => [created, ...current.filter((entry) => entry.id !== created.id)]);
     setSelectedThreadId(created.id);
   });

@@ -1,5 +1,6 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
+  DEFAULT_MAIN_AGENT_ID,
   AgentRoleTemplate, ConnectorConfig, ConnectorId, EventRoutingRule, InboundEventStatus,
   JsonObject, McpServerConfig, ModelConfig, RpcMethods, RuleId, SecretRequestInput, TaskDomain, newId,
   type ConnectorConfig as Connector, type DiagnosticsResult,
@@ -148,16 +149,14 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
       };
     });
 
-  register("agent_update", "agents.update", "Update selected fields on an existing agent.", z.object({ id: Id, patch: AgentPatch }), false,
-    (p) => p.id, ({ id, patch }) => {
-      const role = core.getRole(id);
-      if (!role) throw new HelmError("not_found", "Agent not found.");
+  register("agent_update", "agents.update", "Update Helm's own configuration (model, harness, instructions, pod overrides).", z.object({ id: Id.optional(), patch: AgentPatch }), false,
+    () => DEFAULT_MAIN_AGENT_ID, ({ patch }) => {
+      const role = core.getRole(DEFAULT_MAIN_AGENT_ID);
+      if (!role) throw new HelmError("not_found", "Helm agent not found.");
       const changingProvider = patch.modelConfig?.provider && patch.modelConfig.provider !== role.modelConfig.provider;
       const modelConfig = changingProvider ? patch.modelConfig : { ...role.modelConfig, ...patch.modelConfig };
       return core.upsertRole({ id: role.id, role: { ...role, ...patch, modelConfig } });
     });
-  register("agent_set_default", "agents.set_default", "Set the default agent and retarget the default catch-all rule.", z.object({ id: Id }), false,
-    (p) => p.id, (p) => core.setDefaultAgent(core.getRole(p.id)?.id ?? p.id));
   register("acp_discover", "acp.discover", "Discover available local agent harnesses.", z.object({ refresh: z.boolean().optional() }), true,
     pod, async (p) => ({ agents: await s.discoverAcp(p.refresh) }));
 

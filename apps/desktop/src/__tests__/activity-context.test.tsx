@@ -96,7 +96,7 @@ describe("deriveActivityView", () => {
     expect(deriveActivityView(snapshot({ section: "agents", threadId: "thr_01" as never })))
       .toEqual({ kind: "thread", section: "agents", title: "Deploy plan", subtitle: "@builder", entityId: "thr_01" });
     expect(deriveActivityView(snapshot({ section: "agents", threadId: "thr_main" as never }))?.title).toBe("Builder main chat");
-    expect(deriveActivityView(snapshot({ section: "agents", agentRoleId: "agt_builder" as never })))
+    expect(deriveActivityView(snapshot({ section: "agents" })))
       .toEqual({ kind: "agent", section: "agents", title: "Builder", subtitle: "@builder", entityId: "agt_builder" });
     expect(deriveActivityView(snapshot({ section: "inbox" }))).toEqual({ kind: "inbox", section: "inbox", title: "Inbox" });
     expect(deriveActivityView(snapshot({ section: "apps" }))).toEqual({ kind: "app", section: "apps", title: "Apps" });

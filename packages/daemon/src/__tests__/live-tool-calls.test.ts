@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { type HelmStreamEvent, type ToolCall } from "@helm/protocol";
-import { BUILDER_ROLE } from "@helm/protocol/role-fixtures";
+import { type HelmStreamEvent, type ToolCall, helmAgentTemplate } from "@helm/protocol";
 import { LIVE_TOOL_FIELD_CHARS, liveToolCall, publishToolCall } from "../agents/tool-call-stream";
 import { EventHub } from "../stream/event-hub";
 import { cleanupDirs, openStream, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 type ToolEvent = Extract<HelmStreamEvent, { type: "message.tool_call" }>;
 
@@ -32,7 +33,7 @@ beforeAll(async () => {
       return { text: "Done." };
     },
   });
-  t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "live-builder" } });
+  t.daemon.core.upsertRole({ role: { ...HELM_ROLE, slug: "live-builder" } });
   stream = await openStream(t.url);
   await stream.waitFor((f) => f.kind === "hello");
   stream.send({ kind: "subscribe", topics: [] });

@@ -124,7 +124,7 @@ describe("AcpRunner native backend routing", () => {
     expect(res.stopReason).toBe("end_turn");
     expect(res.text).toContain("Hello from");
     expect(inbound(CODEX_LOG, "thread/start")).toHaveLength(1);
-    expect(inbound(CODEX_LOG, "thread/start")[0].m.params.config["mcp_servers.helm"].http_headers).toEqual({ "X-Helm-Role": "codex-native", "X-Helm-Thread": first.thread.id });
+    expect(inbound(CODEX_LOG, "thread/start")[0].m.params.config["mcp_servers.helm"].http_headers).toEqual({ "X-Helm-Thread": first.thread.id });
     expect(lines(ACP_LOG)).toEqual([]);
     expect(runner.hasSession(first.thread.id)).toBe(true);
     expect(runner.sessionInfo(first.thread.id)?.pid).toBeGreaterThan(0);
@@ -133,10 +133,10 @@ describe("AcpRunner native backend routing", () => {
     const slow = startTurn(role, "SLOW please", first.thread);
     await until(() => inbound(CODEX_LOG, "turn/start").length === 2);
     expect(runner.busy(first.thread.id)).toBe(true);
-    const ctx = runner.toolContextFor(role.id, first.thread.id);
+    const ctx = runner.toolContextFor(first.thread.id);
     expect(ctx).toMatchObject({ threadId: first.thread.id, runId: slow.runId, requester: { type: "owner", id: "owner" } });
     expect(ctx?.signal?.aborted).toBe(false);
-    expect(runner.toolContextFor("someone-else", first.thread.id)).toBeUndefined();
+    expect(runner.toolContextFor("thr_unknown")).toBeUndefined();
 
     // A wake requested mid-turn fires exactly once, after the turn ends (like the runtime: run goes terminal → cancel).
     runner.requestWake(first.thread.id);
@@ -150,7 +150,7 @@ describe("AcpRunner native backend routing", () => {
     await sleep(50);
     expect(queued()).toHaveLength(1);
     // Without an active turn, the context is just the thread.
-    expect(runner.toolContextFor(role.id, first.thread.id)?.runId).toBeUndefined();
+    expect(runner.toolContextFor(first.thread.id)?.runId).toBeUndefined();
 
     runner.dropSession(first.thread.id);
     expect(runner.hasSession(first.thread.id)).toBe(false);
@@ -171,7 +171,7 @@ describe("AcpRunner native backend routing", () => {
     const hang = startTurn(role, "HANG on", first.thread);
     await until(() => lines(CLAUDE_LOG).length === 2);
     expect(runner.busy(first.thread.id)).toBe(true);
-    expect(runner.toolContextFor(role.id, first.thread.id)).toMatchObject({ runId: hang.runId, requester: { type: "owner", name: "Owner" } });
+    expect(runner.toolContextFor(first.thread.id)).toMatchObject({ runId: hang.runId, requester: { type: "owner", name: "Owner" } });
     expect(runner.cancel(hang.runId)).toBe(true);
     expect((await hang.done).stopReason).toBe("cancelled");
     expect(runner.busy(first.thread.id)).toBe(false);
@@ -193,7 +193,7 @@ describe("AcpRunner native backend routing", () => {
     // Generic ACP turns still resolve their own tool context.
     const slow = startTurn(custom, "SLOW", b.thread);
     await until(() => inbound(ACP_LOG, "session/prompt").length === 3);
-    expect(runner.toolContextFor(custom.id, b.thread.id)?.runId).toBe(slow.runId);
+    expect(runner.toolContextFor(b.thread.id)?.runId).toBe(slow.runId);
     expect(runner.cancel(slow.runId)).toBe(true);
     expect((await slow.done).stopReason).toBe("cancelled");
     expect(runner.cancel("run_unknown")).toBe(false);

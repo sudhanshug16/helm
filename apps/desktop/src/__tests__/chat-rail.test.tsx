@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, type AgentRole, type Thread } from "@helm/protocol";
+import { newId, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
+import { draftChatTitle } from "../lib/chat-list";
 import { useHelmStore } from "../store/useHelmStore";
-import { AgentsView, chatLabel, chatPeriod } from "../views/AgentsView";
+import { AgentsView, chatLabel, chatPeriod, startDraftChat } from "../views/AgentsView";
 
 const roleId = newId("agent");
 const chat = (title: string, overrides: Partial<Thread> = {}): Thread => ({
@@ -30,4 +31,105 @@ test("large chat histories start with 60 recent chats and hide archived and auto
     expect(html.match(/title="Question number/g)).toHaveLength(60);
     for (const text of ["Hidden work", "Archived work", "Question number 60?", "Point &amp; Ask · Slack"]) expect(html).not.toContain(text);
   } finally { Object.assign(state, original); }
+});
+
+test("opening a task thread without a matching roleId selects that thread instead of falling back to main", () => {
+  const state = useHelmStore.getInitialState();
+  const original = { ...state };
+  const main = chat("Main", { kind: "role_main" });
+  const unownedTask = chat("T-440: Live chat fix", { kind: "task_thread", roleId: undefined });
+  const legacyRoleTask = chat("T-444: Legacy role task", { kind: "task_thread", roleId: newId("agent") });
+  try {
+    for (const target of [unownedTask, legacyRoleTask]) {
+      Object.assign(state, {
+        roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent" } as AgentRole],
+        defaultRoleId: roleId,
+        threadId: target.id,
+        threads: [main, unownedTask, legacyRoleTask],
+      });
+      const html = renderToStaticMarkup(<AgentsView />);
+      expect(html).toContain(`<span class="truncate">${target.title}</span>`);
+      expect(html).toContain(`aria-current="page" title="${target.title}"`);
+    }
+  } finally { Object.assign(state, original); }
+});
+
+test("+ New chat opens a blank draft with the composer ready, never a title modal", () => {
+  const state = useHelmStore.getInitialState();
+  const original = { ...state };
+  const main = chat("Main", { kind: "role_main" });
+  const existing = chat("Payroll");
+  try {
+    Object.assign(state, { roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent" } as AgentRole], defaultRoleId: roleId,
+      threads: [main, existing], threadId: existing.id, chatDraft: false });
+    const before = renderToStaticMarkup(<AgentsView />);
+    expect(before).toContain("data-new-chat");
+    expect(before).toContain(`aria-current="page" title="Payroll"`);
+
+    // `+ New chat` (rail header or welcome footer) flips the store into a draft.
+    state.startNewChat();
+    expect(useHelmStore.getState().chatDraft).toBe(true);
+    Object.assign(state, { chatDraft: true, section: "agents" });
+    const html = renderToStaticMarkup(<AgentsView />);
+    expect(html).toContain("data-draft-chat");
+    expect(html).toContain(`<span class="truncate">New chat</span>`);
+    expect(html).toContain("Message Helm…");
+    for (const text of ["New side chat", "Create side chat", "Linked task", "What are you exploring?", "role=\"dialog\""]) expect(html).not.toContain(text);
+    // No existing chat is highlighted while drafting; the rail still lists them.
+    expect(html).not.toContain(`aria-current="page"`);
+    expect(html).toContain(`title="Payroll"`);
+
+    // Clicking any existing chat leaves the draft.
+    state.openThread(existing.id);
+    expect(useHelmStore.getState().chatDraft).toBe(false);
+    state.startNewChat();
+    state.openChat();
+    expect(useHelmStore.getState().chatDraft).toBe(false);
+  } finally {
+    Object.assign(state, original);
+    useHelmStore.setState({ chatDraft: false });
+  }
+});
+
+test("the draft's first message creates the side chat titled from it and sends it right away", async () => {
+  const state = useHelmStore.getInitialState();
+  const original = { ...state };
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const created = chat("Why did the March payroll run fail?");
+  const fake = (async (method: string, params: Record<string, unknown>) => {
+    calls.push({ method, params });
+    if (method === "threads.create") return { thread: created };
+    if (method === "threads.send") {
+      const message: ThreadMessage = {
+        id: newId("message"), threadId: created.id, authorType: "owner", authorId: "owner", authorName: "Owner",
+        content: params.content as string, createdAt: "2026-12-08T09:00:01.000Z",
+      } as ThreadMessage;
+      return { message };
+    }
+    throw new Error(`unexpected ${method}`);
+  }) as unknown as Parameters<typeof startDraftChat>[0];
+  try {
+    useHelmStore.setState({ threads: [], messages: {} });
+    const typed = "  \nWhy did the March payroll run fail?\nSee the logs.";
+    const withContext = `${typed}\n<helm_point_context>\ntab: payroll\n</helm_point_context>`;
+    const thread = await startDraftChat(fake, typed, withContext);
+    expect(thread.id).toBe(created.id);
+    expect(calls.map((c) => c.method)).toEqual(["threads.create", "threads.send"]);
+    expect(calls[0]!.params).toEqual({ kind: "side_chat", title: "Why did the March payroll run fail?" });
+    expect(calls[1]!.params).toEqual({ threadId: created.id, content: withContext, wake: true });
+    expect(useHelmStore.getState().threads.some((t) => t.id === created.id)).toBe(true);
+    expect(useHelmStore.getState().messages[created.id]?.[0]?.content).toBe(withContext);
+  } finally {
+    Object.assign(state, original);
+    useHelmStore.setState({ threads: original.threads, messages: original.messages });
+  }
+});
+
+test("draft chat titles use the first line, drop attached context, and stay short", () => {
+  expect(draftChatTitle("\n  Fix the login bug  \nmore detail")).toBe("Fix the login bug");
+  expect(draftChatTitle("<helm_point_context>\nsecret\n</helm_point_context>")).toBe("New chat");
+  expect(draftChatTitle("   ")).toBe("New chat");
+  const long = draftChatTitle("Please investigate why the nightly export to the analytics warehouse keeps timing out on Tuesdays");
+  expect(long.length).toBeLessThanOrEqual(60);
+  expect(long.endsWith("…")).toBe(true);
 });

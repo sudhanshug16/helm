@@ -2,18 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { HubConfigSchema, HubMasterTemplateSchema, AutomationManifestSchema, type HubTemplateApplyResult, AutomationSourceSchema, type HubStatus, type IssueReport, type AutomationRunRecord, type AutomationSummary, type AutomationUiRenderResult, type AutomationUiSpec } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { HubConfigSchema, HubMasterTemplateSchema, AutomationManifestSchema, type HubTemplateApplyResult, AutomationSourceSchema, type HubStatus, type IssueReport, type AutomationRunRecord, type AutomationSummary, type AutomationUiRenderResult, type AutomationUiSpec, nowIso, newId } from "@helm/protocol";
 import { ConfirmActionModal, AppUiRenderer, TelemetryStrip } from "../components/AppUiRenderer";
 import { buildSandboxDocument, createSandboxBridge, AppSandboxFrame, SANDBOX_CSP } from "../components/AppSandboxFrame";
 import { IssueFiledNotice, IssueReportModal } from "../components/IssueReportModal";
 import { hubAutomationsApi, mcpOAuthApi, type CallSystemFn, type HubAutomationsApi } from "../lib/helm-client";
 import { mcpOAuthBadge, McpOAuthControls, parseScopes, pollMcpOAuth, showsMcpOAuth, signInMcpOAuth } from "../components/McpOAuth";
 import { IntegrationsSettings, RegisterMcpDialog } from "../views/SystemIntegrations";
-import { DEFAULT_MAIN_AGENT_ID, instantiateRole, mainAgentTemplate, McpServerConfig, type AgentRole, type AgentRoleTemplate, type McpOAuthStatus } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, McpServerConfig, type AgentRole, type AgentRoleTemplate, type McpOAuthStatus } from "@helm/protocol";
 import { AgentForm, McpServerAccessPicker } from "../components/AgentForm";
 import {
-  agentsWithMcpAccess, grantMcpServerTemplate, grantMcpServerToAgents, revokeMcpServerTemplate, setAllMcpServers, syncMcpServerAgentAccess, toggleMcpServer,
+  grantMcpServerTemplate, grantMcpServerToHelm, setAllMcpServers, toggleMcpServer,
 } from "../lib/mcp-access";
 import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
 import {
@@ -29,6 +28,9 @@ import { AutomationsView, runAutomationNow } from "../views/AutomationsView";
 import { SETTINGS_TABS } from "../views/SettingsView";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import { sections } from "../components/AppShell";
+
+const HELM_ROLE = helmAgentTemplate();
+const instantiateHelm = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent"), createdAt: nowIso(), updatedAt: nowIso() } as AgentRole);
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -801,9 +803,9 @@ describe("agent MCP access", () => {
     McpServerConfig.parse({ id: "crm", name: "CRM", transport: "http", url: "https://crm.test/mcp" }),
   ];
   // An older pod: Main seeded before MCP defaults existed (no servers, no mcp.* tools).
-  const legacyMain = { ...instantiateRole(mainAgentTemplate()), id: DEFAULT_MAIN_AGENT_ID, allowedMcpServers: [], allowedTools: ["helm.*", "memory.*"] } as AgentRole;
-  const orchestrator = instantiateRole(ORCHESTRATOR_ROLE);
-  const builder = instantiateRole(BUILDER_ROLE);
+  const legacyMain = { ...instantiateHelm(helmAgentTemplate()), id: DEFAULT_MAIN_AGENT_ID, allowedMcpServers: [], allowedTools: ["helm.*", "memory.*"] } as AgentRole;
+  const orchestrator = instantiateHelm(HELM_ROLE);
+  const builder = instantiateHelm(HELM_ROLE);
   const checkbox = (html: string, label: string) => html.match(new RegExp(`<label[^>]*><input[^>]*>(?:(?!</label>).)*?<span>${label}</span>`))?.[0] ?? "";
 
   test("wildcard toggle: \"*\" ⇄ individual picks", () => {
@@ -828,11 +830,11 @@ describe("agent MCP access", () => {
     expect(picked).not.toContain("Allowed tools");
   });
 
-  test("AgentForm: new agents default to all MCP servers; existing agents keep their selection", () => {
+  test("AgentForm: Helm defaults to all MCP servers; a narrowed Helm keeps its selection", () => {
     useHelmStore.setState({ mcpServers: servers });
     Object.assign(serverState, { mcpServers: servers });
     expect(inputTag(renderToStaticMarkup(<AgentForm close={noop} />), "mcpAll")).toContain("checked");
-    expect(inputTag(renderToStaticMarkup(<AgentForm role={builder} close={noop} />), "mcpAll")).not.toContain("checked");
+    expect(inputTag(renderToStaticMarkup(<AgentForm role={legacyMain} close={noop} />), "mcpAll")).not.toContain("checked");
     expect(inputTag(renderToStaticMarkup(<AgentForm role={orchestrator} close={noop} />), "mcpAll")).toContain("checked");
   });
 
@@ -846,36 +848,25 @@ describe("agent MCP access", () => {
     expect(panel).not.toContain("Target role");
   });
 
-  test("granting adds the server only where missing; revoking expands wildcard cleanly", async () => {
+  test("granting adds the server to Helm only when its access was narrowed", async () => {
     const granted = grantMcpServerTemplate(legacyMain, "noscrubs")!;
     expect(granted.allowedMcpServers).toEqual(["noscrubs"]);
     expect(granted.allowedTools).toEqual(legacyMain.allowedTools);
     expect("id" in granted).toBe(false);
     expect(grantMcpServerTemplate(orchestrator, "noscrubs")).toBeUndefined();
 
-    // Revoking one server from a wildcard (`*`) agent keeps its other servers intact.
-    const revokedWildcard = revokeMcpServerTemplate(orchestrator, "noscrubs", ["noscrubs", "crm"])!;
-    expect(revokedWildcard.allowedMcpServers).toEqual(["crm"]);
-    expect(revokeMcpServerTemplate(builder, "noscrubs", ["noscrubs", "crm"])).toBeUndefined();
-
     const calls: { id: string; role: AgentRoleTemplate }[] = [];
-    const updated = await grantMcpServerToAgents(async (input) => {
+    const upsert = async (input: { id: AgentRole["id"]; role: AgentRoleTemplate }) => {
       calls.push(input);
-      return { role: { ...(input.id === builder.id ? builder : legacyMain), ...input.role } as AgentRole };
-    }, [legacyMain, orchestrator, builder], "noscrubs");
-    expect(calls.map((c) => c.id)).toEqual([legacyMain.id, builder.id]);
-    expect(agentsWithMcpAccess([...updated, orchestrator], "noscrubs")).toHaveLength(3);
-
-    // Syncing per-agent access grants selected and revokes unselected in one pass.
-    const syncCalls: { id: string; allowedMcpServers: string[] }[] = [];
-    await syncMcpServerAgentAccess(async (input) => {
-      syncCalls.push({ id: input.id, allowedMcpServers: input.role.allowedMcpServers });
-      return { role: { ...(input.id === orchestrator.id ? orchestrator : builder), ...input.role } as AgentRole };
-    }, [orchestrator, builder], "noscrubs", new Set([builder.id]), ["noscrubs", "crm"]);
-    expect(syncCalls).toEqual([
-      { id: orchestrator.id, allowedMcpServers: ["crm"] },
-      { id: builder.id, allowedMcpServers: ["noscrubs"] },
-    ]);
+      return { role: { ...legacyMain, ...input.role } as AgentRole };
+    };
+    const updated = await grantMcpServerToHelm(upsert, legacyMain, "noscrubs");
+    expect(calls.map((c) => c.id)).toEqual([legacyMain.id]);
+    expect(updated?.allowedMcpServers).toEqual(["noscrubs"]);
+    // Helm on the default wildcard (or not set up) needs no write.
+    expect(await grantMcpServerToHelm(upsert, orchestrator, "noscrubs")).toBeUndefined();
+    expect(await grantMcpServerToHelm(upsert, undefined, "noscrubs")).toBeUndefined();
+    expect(calls).toHaveLength(1);
   });
 
   test("Register / Edit MCP dialog omits per-agent access checkboxes (Helm is one assistant)", () => {

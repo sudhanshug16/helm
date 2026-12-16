@@ -473,9 +473,6 @@ export class TaskRepository {
           payload: { from: before.projectId ?? null, to: p.projectId },
         });
       }
-      if (p.ownerRoleId && p.ownerRoleId !== before.ownerRoleId) {
-        this.threads.reassignActiveTaskThreads(before.id, p.ownerRoleId);
-      }
       if (p.ownerRoleId !== undefined && p.ownerRoleId !== (before.ownerRoleId ?? null)) {
         this.addBreadcrumb({
           taskId: before.id,

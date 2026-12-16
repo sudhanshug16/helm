@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import type { AgentId, AgentRole, Thread, ThreadSearchHit } from "@helm/protocol";
+import type { AgentRole, Thread, ThreadSearchHit } from "@helm/protocol";
 import {
-  Badge, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, Screen, SectionHeader,
+  Badge, Banner, Button, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, Screen, SectionHeader,
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
@@ -53,7 +53,6 @@ export default function Chat() {
   const query = useMemo(() => ({ status, limit: 100 } as const), [status]);
   const [threads, setThreads] = useState<{ status: string; revision: number; items: Thread[] }>();
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
-  const [defaultRoleId, setDefaultRoleId] = useState<AgentId | undefined>(() => pod.cached("agents.list", {})?.defaultRoleId);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
   const generation = useRef(0);
@@ -67,7 +66,6 @@ export default function Chat() {
   const [actionThread, setActionThread] = useState<Thread>();
   const [actionBusy, setActionBusy] = useState(false);
   const [newChat, setNewChat] = useState(false);
-  const [newRoleId, setNewRoleId] = useState<AgentId>();
   const [newTitle, setNewTitle] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string>();
@@ -86,7 +84,6 @@ export default function Chat() {
     } else setError(errorText(list.reason));
     if (agents.status === "fulfilled") {
       setRoles(agents.value.roles);
-      setDefaultRoleId(agents.value.defaultRoleId);
     }
   }, [connection.revision, live, pod, query]);
 
@@ -171,19 +168,17 @@ export default function Chat() {
   }
 
   function openNewChat() {
-    setNewRoleId(defaultRoleId ?? roles[0]?.id);
     setNewTitle("");
     setCreateError(undefined);
     setNewChat(true);
   }
 
   async function createChat() {
-    const roleId = newRoleId ?? defaultRoleId ?? roles[0]?.id;
-    if (!roleId || creating) return;
+    if (!roles.length || creating) return;
     setCreating(true);
     setCreateError(undefined);
     try {
-      const { thread } = await pod.rpc("threads.create", { roleId, title: newTitle.trim(), kind: "side_chat" });
+      const { thread } = await pod.rpc("threads.create", { title: newTitle.trim(), kind: "side_chat" });
       setNewChat(false);
       router.push(`/thread/${thread.id}`);
     } catch (failure) {
@@ -325,17 +320,8 @@ export default function Chat() {
       {/* New chat */}
       <ModalSheet
         visible={newChat} onClose={() => setNewChat(false)} title="New chat"
-        footer={<Button label="Start chat" tone="primary" loading={creating} disabled={!newRoleId} onPress={() => void createChat()} />}
+        footer={<Button label="Start chat" tone="primary" loading={creating} disabled={!roles.length} onPress={() => void createChat()} />}
       >
-        <View style={{ gap: 6 }}>
-          <Text style={s.label}>Agent</Text>
-          <View style={s.actions}>
-            {roles.map((role) => (
-              <Chip key={role.id} label={role.id === defaultRoleId ? `${role.name} ★` : role.name} tone="violet" selected={newRoleId === role.id} onPress={() => setNewRoleId(role.id)} />
-            ))}
-          </View>
-          {newRoleId && roleById.get(newRoleId)?.description ? <Text style={s.muted}>{roleById.get(newRoleId)?.description}</Text> : null}
-        </View>
         <Field label="Title (optional)" placeholder="Helm will name it from your first message" value={newTitle} onChangeText={setNewTitle} maxLength={120} />
         <Feedback text={createError} error />
       </ModalSheet>

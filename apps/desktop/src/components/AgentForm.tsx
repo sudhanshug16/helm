@@ -177,7 +177,7 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
         });
         onSaved?.(result.role);
         close();
-        const { items } = await call("threads.list", { roleId: result.role.id, limit: 100 });
+        const { items } = await call("threads.list", { limit: 100 });
         useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
       });
     }}>

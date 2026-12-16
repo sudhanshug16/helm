@@ -13,7 +13,7 @@ import {
   type StudioSuggestInput,
 } from "@helm/protocol";
 import { LlmError, type LlmRequest, type MockTurn } from "../llm/router";
-import { STUDIO_APP_BUILDER_SLUG, StudioSuggestError, suggestStudioEdit } from "../studio/suggest";
+import { StudioSuggestError, suggestStudioEdit } from "../studio/suggest";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 const MOCK_ACP = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
@@ -198,7 +198,8 @@ beforeAll(async () => {
   const main = d.core.roles.get(d.core.getDefaultRoleId() as string) as AgentRole;
   const { id: _id, createdAt: _c, updatedAt: _u, ...template } = main;
   builder = d.core.upsertRole({
-    role: { ...template, slug: STUDIO_APP_BUILDER_SLUG, name: "App Builder", isDefaultPack: false, allowedMcpServers: ["backend"] },
+    // Helm (the one agent) with MCP access narrowed to one server: Studio offers only that connection.
+    role: { ...template, allowedMcpServers: ["backend"] },
   }).role;
 });
 
@@ -516,17 +517,18 @@ describe("studio.suggest engine", () => {
       }
     });
 
-    test("without an App Builder role the default agent's grants apply", async () => {
-      t.daemon.core.roles.delete(builder.id);
+    test("Helm's MCP grants scope Studio's connections: a wildcard offers every server", async () => {
+      const { id: _i, createdAt: _c, updatedAt: _u, ...template } = builder;
+      t.daemon.core.upsertRole({ id: builder.id, role: { ...template, allowedMcpServers: ["*"] } });
       try {
         t.llm.setScript([reply("Rename.", [{ op: "setApp", name: "Orientation sessions" }])]);
         const proposal = await suggestStudioEdit(t.daemon, doc, suggestInput(doc, anchor));
         expect(proposal.ops).toEqual([{ op: "setApp", name: "Orientation sessions" }]);
-        // Main grants every server, so both connections are offered.
         expect(sentContext(t.llm.requests[0] as LlmRequest).connections.map((c: any) => c.id).sort()).toEqual(["backend", "billing"]);
       } finally {
-        builder = t.daemon.core.upsertRole({ role: (({ id: _i, createdAt: _c, updatedAt: _u, ...r }) => r)(builder) }).role;
+        builder = t.daemon.core.upsertRole({ id: builder.id, role: template }).role;
       }
     });
+
   });
 });

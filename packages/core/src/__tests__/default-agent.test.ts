@@ -2,8 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ACP_DEFAULT_MODEL, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, type HelmStreamEvent } from "@helm/protocol";
-import { BUILDER_ROLE, SUPPORT_ROLE, DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
+import { ACP_DEFAULT_MODEL, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, type HelmStreamEvent } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { makeCore, replicatedSnapshot, syncPair } from "./helpers";
 
@@ -47,7 +46,7 @@ describe("ensureDefaultMainAgent", () => {
     });
     expect(core.getDefaultRoleId()).toBe(DEFAULT_MAIN_AGENT_ID);
     expect(core.settings.get<string | null>(DEFAULT_AGENT_SETTING_KEY, null)).toBe(DEFAULT_MAIN_AGENT_ID);
-    const mains = core.listThreads({ roleId: DEFAULT_MAIN_AGENT_ID }).items.filter((t) => t.kind === "role_main");
+    const mains = core.listThreads({}).items.filter((t) => t.kind === "role_main");
     expect(mains.map((t) => t.id)).toEqual(["thr_00000000000000000000000001" as never]);
     expect(core.ensureRoleMainThread(DEFAULT_MAIN_AGENT_ID).id).toBe(mains[0]!.id);
     expect(events.map((e) => e.type)).toEqual(["thread.created", "agent.default_changed"]);
@@ -66,28 +65,6 @@ describe("ensureDefaultMainAgent", () => {
     expect(role?.allowedTools).toContain("acp.*");
   });
 
-  test("never seeds into a pod that already has agents", () => {
-    const core = makeCore({ seedRoles: DEFAULT_ROLE_PACKS });
-    expect(core.ensureDefaultMainAgent()).toEqual({ created: false });
-    expect(core.getRole(DEFAULT_MAIN_AGENT_ID)).toBeUndefined();
-    expect(core.listRoutingRules().rules).toEqual([]);
-  });
-
-  test("a deleted Main agent stays deleted across restarts, even with zero agents left", () => {
-    const path = dbPath();
-    let core = HelmCore.open(path);
-    core.ensureDefaultMainAgent();
-    expect(core.deleteRole(DEFAULT_MAIN_AGENT_ID)).toBe(true);
-    expect(core.listRoles()).toEqual([]);
-    core.close();
-
-    core = HelmCore.open(path);
-    expect(core.needsDefaultMainAgent()).toBe(false);
-    expect(core.ensureDefaultMainAgent()).toEqual({ created: false });
-    expect(core.listRoles()).toEqual([]);
-    core.close();
-  });
-
   test("a deleted catch-all rule stays deleted across restarts", () => {
     const path = dbPath();
     let core = HelmCore.open(path);
@@ -99,8 +76,6 @@ describe("ensureDefaultMainAgent", () => {
     expect(core.ensureDefaultMainAgent()).toEqual({ created: false });
     expect(core.listRoutingRules().rules).toEqual([]);
     expect(core.events.ruleEverExisted(DEFAULT_CATCH_ALL_RULE_ID)).toBe(true);
-    // Re-targeting the default leaves the (deleted) rule alone.
-    expect(core.setDefaultAgent(DEFAULT_MAIN_AGENT_ID)).toEqual({ defaultRoleId: DEFAULT_MAIN_AGENT_ID });
     core.close();
   });
 });
@@ -123,24 +98,22 @@ describe("mesh convergence", () => {
     }
   });
 
-  test("a pod that boots fresh later never undoes the mesh's choices (seeds lose to real edits)", () => {
+  test("a pod that boots fresh later never undoes Helm's configured model (seeds lose to real edits)", () => {
     const a = makeCore();
     a.ensureDefaultMainAgent();
-    const { role: builder } = a.upsertRole({ role: BUILDER_ROLE });
-    a.setDefaultAgent(builder.id);
-    expect(a.deleteRole(DEFAULT_MAIN_AGENT_ID)).toBe(true);
+    a.upsertRole({ id: DEFAULT_MAIN_AGENT_ID, role: { ...helmAgentTemplate(), modelConfig: { provider: "openai", model: "gpt-6" } } });
     a.upsertRoutingRule({ rule: { ...a.events.getRule(DEFAULT_CATCH_ALL_RULE_ID)!, priority: -50 } });
 
-    // B boots fresh (seeding its own Main + catch-all) and only then joins the mesh.
+    // B boots fresh (seeding its own Helm + catch-all) and only then joins the mesh.
     const b = makeCore();
     expect(b.ensureDefaultMainAgent().created).toBe(true);
     syncPair(a, b);
 
     expect(replicatedSnapshot(a)).toEqual(replicatedSnapshot(b));
     for (const core of [a, b]) {
-      expect(core.listRoles().map((r) => r.id)).toEqual([builder.id]);
-      expect(core.getDefaultRoleId()).toBe(builder.id);
-      expect(core.listRoutingRules().rules).toEqual([expect.objectContaining({ id: DEFAULT_CATCH_ALL_RULE_ID, targetRoleId: builder.id, priority: -50 })]);
+      expect(core.listRoles().map((r) => [r.id, r.modelConfig.model])).toEqual([[DEFAULT_MAIN_AGENT_ID, "gpt-6"]]);
+      expect(core.getDefaultRoleId()).toBe(DEFAULT_MAIN_AGENT_ID);
+      expect(core.listRoutingRules().rules).toEqual([expect.objectContaining({ id: DEFAULT_CATCH_ALL_RULE_ID, targetRoleId: DEFAULT_MAIN_AGENT_ID, priority: -50 })]);
     }
   });
 
@@ -156,96 +129,19 @@ describe("mesh convergence", () => {
       expect(core.listRoles().map((r) => r.id)).toEqual([DEFAULT_MAIN_AGENT_ID]);
     }
   });
-
-  test("a default change on one pod streams agent.default_changed on the other", () => {
-    const a = makeCore();
-    const b = makeCore();
-    a.ensureDefaultMainAgent();
-    syncPair(a, b);
-    const { role } = a.upsertRole({ role: SUPPORT_ROLE });
-    a.setDefaultAgent(role.id);
-    const events = record(b);
-    syncPair(a, b);
-    expect(defaultChanges(events)).toEqual([role.id]);
-    expect(b.getDefaultRoleId()).toBe(role.id);
-    expect(b.events.getRule(DEFAULT_CATCH_ALL_RULE_ID)?.targetRoleId).toBe(role.id);
-  });
-});
-
-describe("setDefaultAgent / deleteRole", () => {
-  test("set_default persists the id, re-targets the catch-all rule and emits once", () => {
-    const core = makeCore();
-    core.ensureDefaultMainAgent();
-    const { role } = core.upsertRole({ role: BUILDER_ROLE });
-    const events = record(core);
-    const result = core.setDefaultAgent(role.id);
-    expect(result.defaultRoleId).toBe(role.id);
-    expect(result.rule).toMatchObject({ id: DEFAULT_CATCH_ALL_RULE_ID, targetRoleId: role.id, priority: -100 });
-    expect(core.getDefaultRoleId()).toBe(role.id);
-    expect(core.settings.get<string | null>(DEFAULT_AGENT_SETTING_KEY, null)).toBe(role.id);
-    expect(defaultChanges(events)).toEqual([role.id]);
-
-    // Setting the same default again is quiet.
-    core.setDefaultAgent(role.id);
-    expect(defaultChanges(events)).toEqual([role.id]);
-    expect(core.ingestEvent(slackDm("e1")).event.routedRoleId).toBe(role.id);
-  });
-
-  test("set_default rejects unknown and deleted agents", () => {
-    const core = makeCore();
-    core.ensureDefaultMainAgent();
-    const { role } = core.upsertRole({ role: BUILDER_ROLE });
-    core.deleteRole(role.id);
-    expect(() => core.setDefaultAgent(role.id)).toThrow(/not found/);
-    expect(() => core.setDefaultAgent("agt_01JZZZZZZZZZZZZZZZZZZZZZZZ")).toThrow(/not found/);
-    expect(core.getDefaultRoleId()).toBe(DEFAULT_MAIN_AGENT_ID);
-  });
-
-  test("deleting the default promotes the next permanent role (and the rule follows); the last delete clears it", () => {
-    const core = makeCore();
-    core.ensureDefaultMainAgent();
-    const { role: temp } = core.upsertRole({ role: { ...BUILDER_ROLE, slug: "scratch", name: "Scratch", kind: "ephemeral" } });
-    const { role: support } = core.upsertRole({ role: SUPPORT_ROLE });
-    const events = record(core);
-
-    expect(core.deleteRole(DEFAULT_MAIN_AGENT_ID)).toBe(true);
-    expect(core.getDefaultRoleId()).toBe(support.id);
-    expect(core.events.getRule(DEFAULT_CATCH_ALL_RULE_ID)?.targetRoleId).toBe(support.id);
-
-    // Deleting a non-default role leaves the default alone.
-    expect(core.deleteRole(temp.id)).toBe(true);
-    expect(core.getDefaultRoleId()).toBe(support.id);
-
-    expect(core.deleteRole(support.id)).toBe(true);
-    expect(core.getDefaultRoleId()).toBeUndefined();
-    expect(core.settings.get(DEFAULT_AGENT_SETTING_KEY, "unset")).toBeNull();
-    expect(defaultChanges(events)).toEqual([support.id, null]);
-    expect(events.filter((e) => e.type === "agent.deleted")).toHaveLength(3);
-    // The rule now points at a deleted agent: events stay Pending instead of "routing" to nobody.
-    expect(core.ingestEvent(slackDm("e2")).event.status).toBe("pending");
-  });
-
-  test("an ephemeral role is promoted when it is all that remains", () => {
-    const core = makeCore();
-    core.ensureDefaultMainAgent();
-    const { role: temp } = core.upsertRole({ role: { ...BUILDER_ROLE, slug: "scratch", name: "Scratch", kind: "ephemeral" } });
-    core.deleteRole(DEFAULT_MAIN_AGENT_ID);
-    expect(core.getDefaultRoleId()).toBe(temp.id);
-  });
 });
 
 describe("routing with the catch-all", () => {
-  test("an unmatched Slack DM routes to Main; a user rule at priority 0 overrides it", () => {
+  test("an unmatched Slack DM routes to Helm; a user rule at priority 0 overrides the catch-all", () => {
     const core = makeCore();
     core.ensureDefaultMainAgent();
     const dm = core.ingestEvent(slackDm("d1"));
     expect(dm.event).toMatchObject({ status: "routed", routedRoleId: DEFAULT_MAIN_AGENT_ID });
     expect(dm.rule?.id).toBe(DEFAULT_CATCH_ALL_RULE_ID);
 
-    const { role } = core.upsertRole({ role: SUPPORT_ROLE });
-    core.upsertRoutingRule({ rule: { name: "support", source: "slack", matchPattern: "#support:**", targetRoleId: role.id, action: "wake_role" } });
-    expect(core.ingestEvent({ ...slackDm("d2"), channelOrRepo: "#support" }).event.routedRoleId).toBe(role.id);
-    expect(core.ingestEvent({ ...slackDm("d3"), channelOrRepo: "#random" }).event.routedRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
+    const { rule } = core.upsertRoutingRule({ rule: { name: "support", source: "slack", matchPattern: "#support:**", targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "ignore" } });
+    expect(core.ingestEvent({ ...slackDm("d2"), channelOrRepo: "#support" }).rule?.id).toBe(rule.id);
+    expect(core.ingestEvent({ ...slackDm("d3"), channelOrRepo: "#random" }).rule?.id).toBe(DEFAULT_CATCH_ALL_RULE_ID);
     expect(core.ingestEvent({ ...slackDm("d4"), source: "github" }).event.routedRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
   });
 });

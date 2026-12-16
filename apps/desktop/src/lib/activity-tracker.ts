@@ -1,5 +1,6 @@
 import {
   activityTargetKey,
+  DEFAULT_MAIN_AGENT_ID,
   sanitizeActivityUrl,
   type ActivityKind,
   type AgentRole,
@@ -36,7 +37,6 @@ export interface ActivitySnapshot {
   activeProjectId?: string | null;
   threadId?: string;
   threads: readonly Pick<Thread, "id" | "title" | "kind" | "roleId" | "taskId">[];
-  agentRoleId?: string;
   roles: readonly Pick<AgentRole, "id" | "name" | "slug">[];
   settingsTab?: string;
   memoryEntity?: string;
@@ -93,7 +93,7 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
       return view({ kind: "board", section: "board", title: "Board", subtitle: project?.name ?? "All projects", projectId: project?.id });
     case "agents": {
       const thread = s.threadId ? s.threads.find((t) => t.id === s.threadId) : undefined;
-      const role = s.roles.find((r) => r.id === (thread?.roleId ?? s.agentRoleId));
+      const role = s.roles.find((r) => r.id === DEFAULT_MAIN_AGENT_ID) ?? s.roles[0];
       if (s.threadId) {
         const title = thread?.title?.trim() || (thread?.kind === "role_main" && role ? `${role.name} main chat` : "Chat");
         return view({ kind: "thread", section: "agents", title, subtitle: role ? `@${role.slug}` : undefined, entityId: s.threadId });

@@ -20,7 +20,6 @@ import {
 } from "../memory/writer";
 import { silentLogger } from "../util/log";
 import { cleanupDirs, startDaemon, until } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const work = mkdtempSync(join(tmpdir(), "helm-memory-writer-"));
 const EMPTY_BIN = join(work, "empty-bin");
@@ -33,7 +32,7 @@ afterAll(() => {
 type Planner = (input: CompleteInput<unknown>, call: number) => MemoryWriterPlan | Promise<MemoryWriterPlan> | Error;
 
 function harness(planner: Planner, settleMs = 20, maxWaitMs?: number) {
-  const core = new HelmCore({ seedRoles: DEFAULT_ROLE_PACKS });
+  const core = new HelmCore({ seedDefaults: true });
   const calls: CompleteInput<unknown>[] = [];
   const complete = async <T,>(input: CompleteInput<T>): Promise<CompleteResult<T>> => {
     calls.push(input as CompleteInput<unknown>);

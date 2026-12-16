@@ -1,6 +1,8 @@
+import { helmAgentTemplate } from "@helm/protocol";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 let t: TestDaemon;
 
@@ -68,7 +70,7 @@ describe("projects over the daemon", () => {
   });
 
   test("project tools are allowed by role policy (helm.*) and decisions inherit the task's project", async () => {
-    const role = t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE }).role;
+    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
     const { projects } = await tool("helm_project_list", {}, role.id);
     const core = projects.find((p: { slug: string }) => p.slug === "core");
     const task = t.daemon.core.createTask({ title: "Merge the CI fix", projectId: core.id });

@@ -2,8 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type SecretRequest, type Thread, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type SecretRequest, type Thread, type ThreadId, type ThreadMessage, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
@@ -12,6 +11,8 @@ import { AgentDrawer, clampDrawerWidth, DRAWER_DEFAULT_WIDTH, HelmDrawerTitle } 
 import { MessageRow } from "../components/ThreadMessages";
 import { BrowserView, LoadingStrip } from "../views/BrowserView";
 import { BrowserTabRow } from "../components/SidebarNav";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -27,8 +28,8 @@ function renderState(patch: Partial<HelmState>) {
 }
 
 const roleOf = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() });
-const orchestrator = roleOf(ORCHESTRATOR_ROLE);
-const builder = roleOf(BUILDER_ROLE);
+const orchestrator = roleOf(HELM_ROLE);
+const builder = roleOf(HELM_ROLE);
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab => PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
 const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://noscrubsgroup.slack.com/", order: 0, createdAt: nowIso() };
 const fakeNative = { setBounds() {}, openDevTools: async () => {} } as unknown as DesktopBrowserApi;

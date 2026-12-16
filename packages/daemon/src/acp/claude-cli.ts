@@ -15,7 +15,7 @@
  *
  * The prompt goes over stdin (default `--input-format text`), so long and
  * multiline prompts never hit argv limits. Helm's `/mcp` endpoint is passed
- * as an HTTP MCP server with bearer + `X-Helm-Role` / `X-Helm-Thread` headers
+ * as an HTTP MCP server with bearer + `X-Helm-Thread` header
  * in a 0600 temp file removed after the turn.
  */
 import {
@@ -390,9 +390,9 @@ export class ClaudeCliRunner {
     this.sessions.delete(threadId);
   }
 
-  toolContextFor(roleId: string, threadId: string): Partial<ToolContext> | undefined {
+  toolContextFor(threadId: string): Partial<ToolContext> | undefined {
     const thread = this.opts.core.getThread(threadId);
-    if (!thread || thread.roleId !== roleId) return undefined;
+    if (!thread) return undefined;
     const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
     return {
       threadId: thread.id,
@@ -574,7 +574,6 @@ export class ClaudeCliRunner {
           url: this.opts.mcpUrl(),
           headers: {
             Authorization: `Bearer ${this.opts.ownerToken}`,
-            "X-Helm-Role": input.role.slug,
             "X-Helm-Thread": input.thread.id,
           },
         },

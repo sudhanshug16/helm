@@ -131,7 +131,7 @@ describe("Helm Voice native bridge", () => {
   test("passes voice settings, overlay and IME calls through", async () => {
     const { native, calls } = fakeNative();
     const control = createAndroidControl("android", () => native as never);
-    const settings = { podOrigin: "https://pod.example", token: "secret", mode: "agent" as const, agentRoleId: "main", snippets: [{ trigger: "sig", replacement: "Thanks!" }] };
+    const settings = { podOrigin: "https://pod.example", token: "secret", mode: "agent" as const, snippets: [{ trigger: "sig", replacement: "Thanks!" }] };
     await control.configureVoice(settings);
     await control.configureVoice(null);
     expect(await control.startVoiceOverlay()).toEqual({ ok: true });

@@ -77,9 +77,11 @@ export class EventBus {
       try {
         const ev = result.event;
         const task = ev.source === "board" || rule.action === "create_task_and_wake" ? result.task : undefined;
+        // Helm is the only agent: every wake runs it, whatever a legacy rule targets.
+        const agentId = this.core.getDefaultRoleId() ?? rule.targetRoleId;
         const thread = task
-          ? this.core.ensureTaskDispatchThread(task.id, rule.targetRoleId)
-          : this.core.ensureRoleMainThread(rule.targetRoleId);
+          ? this.core.ensureTaskDispatchThread(task.id)
+          : this.core.ensureRoleMainThread(agentId);
         result.threadId = thread.id;
         if (task) result.task = this.core.tasks.require(task.id);
         const where = ev.channelOrRepo ? ` ${ev.channelOrRepo}` : "";
@@ -89,7 +91,7 @@ export class EventBus {
           authorName: ev.actorName || ev.actorId || ev.source,
           content: `[${ev.source}${where}] ${opts.body ?? ev.summary}`.trim(),
         });
-        const run = this.core.startRun({ agentId: rule.targetRoleId, threadId: thread.id, taskId: task?.id, triggerEventId: ev.id });
+        const run = this.core.startRun({ agentId, threadId: thread.id, taskId: task?.id, triggerEventId: ev.id });
         result.runId = run.id;
       } catch (e) {
         this.logger.error("event wake failed", { eventId: result.event.id, error: (e as Error).message });

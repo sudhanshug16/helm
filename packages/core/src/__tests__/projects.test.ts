@@ -8,7 +8,6 @@ import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { replicatedSnapshot, syncPair } from "./helpers";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
 
 const cores: HelmCore[] = [];
 const dirs: string[] = [];
@@ -52,6 +51,7 @@ function downgradeToV1(path: string): void {
     DROP TABLE IF EXISTS automation_runs;
     DROP TABLE IF EXISTS automation_kv;
     DROP TABLE IF EXISTS issue_reports;
+    DROP TABLE IF EXISTS t3_mcp_watches;
   `);
   db.exec(MIGRATIONS[0]!.sql); // recreates the v1 views (everything else is IF NOT EXISTS)
   db.exec("PRAGMA user_version = 1");
@@ -86,7 +86,7 @@ describe("migration v1 → v11", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(13);
+    expect(LATEST_SCHEMA_VERSION).toBe(15);
     expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
     // Legacy memory → Matters: the fact entity and the non-guide block (matter + event + link each).
@@ -128,7 +128,7 @@ describe("migration v1 → v11", () => {
 describe("ProjectRepository", () => {
   test("fresh pods start with zero projects", () => {
     expect(core().listProjects({ includeArchived: true })).toEqual([]);
-    expect(core({ seedRoles: DEFAULT_ROLE_PACKS }).listProjects({ includeArchived: true })).toEqual([]);
+    expect(core({ seedDefaults: true }).listProjects({ includeArchived: true })).toEqual([]);
   });
 
   test("create, slug generation, update, archive and restore", () => {

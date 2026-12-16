@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { type OpLogEntry } from "@helm/protocol";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
+import { type OpLogEntry, helmAgentTemplate } from "@helm/protocol";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody } from "../mesh/sync-manager";
 import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const daemons: TestDaemon[] = [];
 
@@ -34,7 +35,7 @@ test("a run addressed to a remote pod executes there (tools included) and persis
   });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
-  const { role } = a.upsertRole({ role: { ...DEFAULT_ROLE_PACKS[0], preferredPodId: b.podId } });
+  const { role } = a.upsertRole({ role: { ...HELM_ROLE, preferredPodId: b.podId } });
   const task = a.createTask({ title: "Remote task", status: "working", ownerRoleId: role.id });
   const thread = a.createThread({ roleId: role.id, kind: "task_thread", taskId: task.id });
   const sent = await owner.rpc("threads.send", { threadId: thread.id, content: "Look up the task" });
@@ -75,7 +76,7 @@ test("replicated cancellation aborts an in-flight model even when its running up
   });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
-  const { role } = a.upsertRole({ role: { ...DEFAULT_ROLE_PACKS[0], preferredPodId: a.podId } });
+  const { role } = a.upsertRole({ role: { ...HELM_ROLE, preferredPodId: a.podId } });
   const { runId, threadId } = await owner.rpc("run.dispatch", { agent: role.slug, targetPodId: b.podId });
   pull(b, a);
   await until(() => receivedSignal);
@@ -98,7 +99,7 @@ test("runtime startup fails a run left parked on a retired approval card (asks a
   const path = join(dir, "helm.db");
   const local = HelmCore.open(path);
   try {
-    const { role } = local.upsertRole({ role: DEFAULT_ROLE_PACKS[0] });
+    const { role } = local.upsertRole({ role: HELM_ROLE });
     const thread = local.ensureRoleMainThread(role.id);
     const run = local.startRun({ agentId: role.id, threadId: thread.id });
     local.requestDecision({
@@ -138,7 +139,7 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
     };
     const { role } = await owner.rpc("agents.upsert", {
       role: {
-        ...DEFAULT_ROLE_PACKS[0],
+        ...HELM_ROLE,
         preferredPodId: b.podId,
         podOverrides: overrides,
         modelConfig: { provider: "acp", model: "default", acpCommand: "/missing-binary", acpArgs: ["unused.ts"], acpCwd: "/missing-directory" },
@@ -185,7 +186,7 @@ test("an inbound mesh push publishes a Desktop refresh edge once and wakes the t
   const stream = await openStream(destination.url);
   try {
     stream.send({ kind: "subscribe", topics: ["mesh", "run"] });
-    const { role } = source.upsertRole({ role: DEFAULT_ROLE_PACKS[0] });
+    const { role } = source.upsertRole({ role: HELM_ROLE });
     const thread = source.ensureRoleMainThread(role.id);
     const b = destination.daemon.core;
     const run = source.startRun({ agentId: role.id, threadId: thread.id, targetPodId: b.podId });

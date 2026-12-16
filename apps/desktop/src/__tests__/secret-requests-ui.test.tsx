@@ -15,7 +15,7 @@ import { SecretRequestsStrip } from "../views/InboxView";
 import { AgentsView } from "../views/AgentsView";
 import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
-import { anyAgentWaiting, anyTaskWaiting, roleWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
+import { anyAgentWaiting, anyTaskWaiting, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
 import type { Task, TaskId } from "@helm/protocol";
 import { textLabel } from "../lib/presentation";
 
@@ -287,7 +287,7 @@ describe("DiagnosticsPanel", () => {
 
   test("Ask agent to fix fails clearly with no agents", async () => {
     fakeTransport({});
-    await expect(askAgentToFix(issues)).rejects.toThrow("no default agent");
+    await expect(askAgentToFix(issues)).rejects.toThrow("Helm is not set up");
   });
 });
 
@@ -311,8 +311,8 @@ describe("waiting-on-you visibility", () => {
     const pending = {
       secretRequests: [secretRequest({ taskId: side.taskId }), secretRequest({ status: "submitted" }), secretRequest({ roleId: otherRoleId, threadId: main.id })],
     };
-    expect(roleWaiting(pending, roleId)).toEqual({ secrets: 1 });
-    expect(roleWaiting(pending, otherRoleId)).toEqual({ secrets: 1 });
+    // Helm is the one agent: every pending request counts, whatever legacy role id it carries.
+    expect(helmWaiting(pending)).toEqual({ secrets: 2 });
     expect(threadWaiting(pending, side)).toEqual({ secrets: 1 });
     expect(threadWaiting(pending, main)).toEqual({ secrets: 1 });
     expect(threadWaiting({ secretRequests: [] }, main)).toEqual({ secrets: 0 });
@@ -320,21 +320,22 @@ describe("waiting-on-you visibility", () => {
     expect(waitingLabel({ secrets: 1 })).toBe("Needs input");
     expect(waitingLabel({ secrets: 2 })).toBe("2 waiting");
     // Clicking a waiting agent prefers the thread holding the card over its main thread.
-    expect(waitingThreadFor(pending, [main, side], roleId)?.id).toBe(side.id);
-    expect(waitingThreadFor({ secretRequests: [] }, [main, side], roleId)).toBeUndefined();
+    expect(waitingThreadFor(pending, [main, side])?.id).toBe(side.id);
+    expect(waitingThreadFor({ secretRequests: [] }, [main, side])).toBeUndefined();
     expect(anyAgentWaiting(pending)).toBe(true);
     expect(anyAgentWaiting({ secretRequests: [] })).toBe(false);
     expect(anyTaskWaiting(pending, [{ id: side.taskId! }])).toBe(true);
     expect(anyTaskWaiting(pending, [{ id: newId("task") as TaskId }])).toBe(false);
   });
 
-  test("sidebar Agents flag waiting agents; AgentsView flags the waiting threads in the side rail", () => {
+  test("sidebar Chat flags everything Helm waits on; AgentsView flags the waiting threads in the side rail", () => {
     const main = thread("role_main");
     const side = thread("side_chat", { title: "Deploy notes" });
     renderState({ roles: [builder, otherRole], threads: [main, side], secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
     const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
     expect(html).not.toContain("Approval needed");
-    expect(html).toContain("Needs input");
+    // Both requests count for Helm, whatever legacy role id one carries.
+    expect(html).toContain('aria-label="2 waiting"');
     expect(html).toContain("border-warn/50");
     expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(2); // unified Chat + the main thread row
     expect(html).toMatch(/Main thread.*?>Secret</);

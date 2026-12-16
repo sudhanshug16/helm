@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { PodId } from "@helm/protocol";
-import { DEFAULT_ROLE_PACKS } from "@helm/protocol/role-fixtures";
+import { PodId, helmAgentTemplate } from "@helm/protocol";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 class SlackSocket {
   static instances: SlackSocket[] = [];
@@ -165,7 +166,7 @@ test("routing.rules.delete, scoped threads.message, and unfiltered tasks.list co
   const daemon = await startDaemon({ seedMainAgent: false });
   try {
     const core = daemon.daemon.core;
-    const { role } = core.upsertRole({ role: DEFAULT_ROLE_PACKS[0] });
+    const { role } = core.upsertRole({ role: HELM_ROLE });
     const { rule } = await daemon.rpc("routing.rules.upsert", {
       rule: { name: "Intake", source: "github", matchPattern: "**", targetRoleId: role.id, action: "create_task" },
     });

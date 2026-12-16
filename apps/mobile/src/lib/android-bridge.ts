@@ -34,7 +34,6 @@ export interface BridgeSnapshot {
 /** Native voice options layered on top of the active pod origin + token. */
 export interface VoiceSyncOptions {
   mode?: VoiceMode;
-  agentRoleId?: string | null;
   autoPaste?: boolean;
   snippets?: VoiceSnippet[];
 }
@@ -144,7 +143,6 @@ export class AndroidBridge {
       podOrigin: settings.url,
       token: settings.token,
       ...(voice.mode && { mode: voice.mode }),
-      ...(voice.agentRoleId !== undefined && { agentRoleId: voice.agentRoleId }),
       ...(voice.autoPaste !== undefined && { autoPaste: voice.autoPaste }),
       ...(voice.snippets && { snippets: voice.snippets }),
     } : null;

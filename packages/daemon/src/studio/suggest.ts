@@ -58,7 +58,6 @@ import { currentStudioTrace } from "./live";
  * validated. Only the Ask worker can commit a checked proposal directly.
  */
 
-export const STUDIO_APP_BUILDER_SLUG = "app-builder";
 /** Wall-clock bound for the one model request. */
 export const STUDIO_SUGGEST_TIMEOUT_MS = 120_000;
 
@@ -383,10 +382,8 @@ function summarize(doc: AppDoc, modelSummary: string, ops: readonly StudioOp[], 
 // Role, grants and context
 // ---------------------------------------------------------------------------
 
-/** The App Builder role when one exists, else the default agent. */
+/** Helm, the one agent, whose MCP grants scope Studio's connections. */
 export function builderRole(d: HelmDaemon): AgentRole | undefined {
-  const builder = d.core.roles.getBySlug(STUDIO_APP_BUILDER_SLUG);
-  if (builder) return builder;
   const id = d.core.getDefaultRoleId();
   return id ? d.core.roles.get(id) : undefined;
 }

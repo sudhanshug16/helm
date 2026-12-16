@@ -155,6 +155,7 @@ const method = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O, d
 });
 
 export const RunDispatchInput = z.object({
+  /** Legacy (multi-agent pods): ignored, every run is Helm's. */
   agent: z.string().optional(),
   threadId: z.string().optional(),
   taskId: z.string().optional(),
@@ -467,7 +468,7 @@ export const DaemonSystemMethods = {
       targetPodId: PodId.optional(),
     }),
     z.object({ runId: RunId, threadId: z.string(), messageId: z.string().optional() }),
-    "Start an agent run: post `content` to a thread (or the agent's main chat / a new task side chat) and wake it. Without content it re-wakes the thread.",
+    "Start a Helm run: post `content` to a thread (or Helm's main chat / a new task side chat) and wake it. Without content it re-wakes the thread. `agent` is legacy and ignored.",
   ),
   "cli.list": method(Empty, z.object({
     clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
@@ -986,13 +987,14 @@ export const RpcMethods = {
 
   /* threads */
   "threads.list": method(
-    Page.extend({ roleId: AgentId.optional(), taskId: TaskId.optional(), status: ThreadStatus.optional(), includeQuestions: z.boolean().optional() }),
+    Page.extend({ taskId: TaskId.optional(), status: ThreadStatus.optional(), includeQuestions: z.boolean().optional() }),
     pageOut(Thread),
     "List threads.",
   ),
   "threads.create": method(
     z.object({
-      roleId: AgentId,
+      /** Ignored beyond legacy compatibility: every chat belongs to Helm. */
+      roleId: AgentId.optional(),
       title: z.string().default(""),
       kind: z.enum(["side_chat", "task_thread"]).default("side_chat"),
       taskId: TaskId.optional(),
@@ -1052,22 +1054,15 @@ export const RpcMethods = {
   "agents.list": method(
     Empty,
     z.object({ roles: z.array(AgentRole), defaultRoleId: AgentId.optional() }),
-    "List agent roles and the default agent's id.",
+    "Helm's agent configuration: the one canonical Helm agent (when seeded) and its id.",
   ),
   "agents.upsert": method(
     AgentRoleUpsertInput,
     z.object({ role: AgentRole }),
-    "Create or update an agent role.",
-  ),
-  "agents.delete": method(z.object({ id: AgentId }), z.object({ deleted: z.boolean() }), "Delete an agent role and retain its history."),
-  "agents.set_default": method(
-    z.object({ id: AgentId }),
-    z.object({ defaultRoleId: AgentId, rule: EventRoutingRule.optional() }),
-    "Make an agent the default; the seeded catch-all routing rule follows it.",
+    "Update Helm's agent configuration (model, harness, instructions, pod overrides).",
   ),
   "runs.list": method(
     Page.extend({
-      agentId: AgentId.optional(),
       threadId: ThreadId.optional(),
       taskId: TaskId.optional(),
       status: z.array(AgentRunStatus).optional(),

@@ -2,8 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { mainAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp } from "@helm/protocol";
 import {
   browserStreamUrl, snapshot, useHelmStore, type HelmState,
 } from "../store/useHelmStore";
@@ -16,6 +15,8 @@ import { AgentsNav, AppsNav, BrowserTabRow, PrimaryNav, sidebarAgents } from "..
 import { AgentDrawer, resolveTabContext } from "../components/AgentDrawer";
 import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -47,9 +48,9 @@ function fakeTransport(handlers: Partial<Record<string, (params: never) => unkno
 
 const roleOf = (template: AgentRoleTemplate, overrides: Partial<AgentRole> = {}): AgentRole =>
   ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso(), ...overrides });
-const orchestrator = roleOf(ORCHESTRATOR_ROLE);
-const builder = roleOf(BUILDER_ROLE);
-const temp = roleOf(mainAgentTemplate(), { name: "Scratch helper", slug: "scratch", kind: "ephemeral" } as Partial<AgentRole>);
+const orchestrator = roleOf(HELM_ROLE);
+const builder = roleOf(HELM_ROLE);
+const temp = roleOf(helmAgentTemplate(), { name: "Scratch helper", slug: "scratch", kind: "ephemeral" } as Partial<AgentRole>);
 
 const app = (overrides: Partial<WebApp> = {}): WebApp => ({
   id: `app_${Math.random().toString(36).slice(2, 8)}`, name: "Slack", url: "https://app.slack.com/", order: 0, createdAt: nowIso(), ...overrides,
@@ -197,16 +198,17 @@ describe("store actions", () => {
     expect(useHelmStore.getState().activeBrowserTabId).toBe(4);
   });
 
-  test("openAgent selects the agent's waiting thread, else its main thread, and shows Agents", () => {
+  test("openChat selects Helm's waiting thread, else the main thread, and shows Chat", () => {
     const main: Thread = {
-      id: newId("thread"), roleId: builder.id, kind: "role_main", title: "Builder", status: "active", unreadCount: 0,
+      id: newId("thread"), roleId: builder.id, kind: "role_main", title: "Helm", status: "active", unreadCount: 0,
       createdAt: nowIso(), updatedAt: nowIso(),
     } as unknown as Thread;
-    useHelmStore.setState({ roles: [orchestrator, builder], threads: [main], section: "browser" });
-    useHelmStore.getState().openAgent(builder.id);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: builder.id, threadId: main.id });
-    useHelmStore.getState().openAgent(orchestrator.id);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", agentRoleId: orchestrator.id, threadId: undefined });
+    useHelmStore.setState({ roles: [builder], threads: [main], section: "browser" });
+    useHelmStore.getState().openChat();
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: main.id });
+    useHelmStore.setState({ threads: [], section: "browser" });
+    useHelmStore.getState().openChat();
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: undefined });
   });
 
   test("openBrowser, agent drawer toggles, and stream meta frames", () => {
@@ -221,8 +223,6 @@ describe("store actions", () => {
     expect(useHelmStore.getState().agentDrawerOpen).toBe(true);
     store.toggleAgentDrawer(false);
     expect(useHelmStore.getState().agentDrawerOpen).toBe(false);
-    store.setAgentDrawerRole(builder.id);
-    expect(useHelmStore.getState().agentDrawerRoleId).toBe(builder.id);
     store.receiveBrowserTab(tab({ tabId: 3, title: "Loading", loading: true }));
     store.receiveBrowserTab(tab({ tabId: 3, title: "Ready" }));
     expect(useHelmStore.getState().browserTabs).toHaveLength(1);
@@ -364,15 +364,15 @@ describe("BrowserView", () => {
     expect(pinned).not.toContain('aria-label="Close Two"');
   });
 
-  test("AgentDrawer talks to Helm: the default agent, no agent switcher", () => {
-    renderState({ mode: "live", roles: [builder, orchestrator, temp], defaultRoleId: orchestrator.id });
+  test("AgentDrawer talks to Helm, the one agent: no agent switcher", () => {
+    renderState({ mode: "live", roles: [{ ...builder, name: "Legacy Builder" }], defaultRoleId: builder.id });
     const html = renderToStaticMarkup(<AgentDrawer />);
     expect(html).toContain("data-helm-title");
     expect(html).not.toContain("data-agent-switcher");
     expect(html).not.toContain('role="listbox"');
     expect(html).not.toContain("<select");
     expect(html).toContain("Ask Helm");
-    expect(html).not.toContain(builder.name);
+    expect(html).not.toContain("Legacy Builder");
   });
 });
 

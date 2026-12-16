@@ -95,6 +95,7 @@ import { createLogger, errorMessage, type Logger } from "./util/log";
 import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-log";
 import { redactDiagText, type PodDiagnosticsBundle, type RotatingDiagLog } from "@helm/protocol";
 import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
+import { T3McpWatcher } from "./integrations/t3-mcp-watcher";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
 import { ClipsService, registerClipsTools, type ClipUploadMeta } from "./clips/service";
@@ -179,6 +180,8 @@ export class HelmDaemon {
   readonly llm: LlmRouter;
   readonly tools: ToolRegistry;
   readonly t3Code: T3CodeIntegration;
+  /** Background `t3_thread_wait` watcher for T3 Code MCP runs (wakes the originating Helm thread). */
+  readonly t3McpWatcher: T3McpWatcher;
   readonly dictation: DictationService;
   readonly clips: ClipsService;
   /** Impact-tier authorization gate (habits + `authz_judge`) for agent tool calls and harness permissions. */
@@ -494,7 +497,12 @@ export class HelmDaemon {
       reloadSlack: () => this.slack.reload(true),
     });
     this.tools = new ToolRegistry(this.core, this.authz);
-    this.t3Code = new T3CodeIntegration({ core: this.core, env, logger: this.logger, runner: opts.t3CodeRunner });
+    this.t3Code = new T3CodeIntegration({
+      core: this.core, env, logger: this.logger, runner: opts.t3CodeRunner,
+      mcpServers: () => this.mcpClients.list(),
+      mcpTools: (serverId) => this.mcpClients.cachedTools(serverId)?.map((tool) => tool.name),
+    });
+    this.t3McpWatcher = new T3McpWatcher({ core: this.core, mcp: this.mcpClients, logger: this.logger });
     this.dictation = new DictationService({
       core: this.core,
       secrets: this.secrets,
@@ -526,6 +534,7 @@ export class HelmDaemon {
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
       slackWorkspace: this.slackWorkspace,
       cancelRun: (runId) => this.runtime.cancelRun(runId),
+      t3McpWatcher: this.t3McpWatcher,
     });
     registerSelfConfigTools(this.tools, {
       core: this.core,
@@ -581,7 +590,7 @@ export class HelmDaemon {
 
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
     this.rpcHandlers = createRpcHandlers(this.core);
-    this.mcpServer = new McpServer(this.core, this.tools, (roleId, threadId) => this.runtime.acp?.toolContextFor(roleId, threadId));
+    this.mcpServer = new McpServer(this.core, this.tools, (threadId) => this.runtime.acp?.toolContextFor(threadId));
     this.app = this.buildApp();
   }
 
@@ -1023,6 +1032,7 @@ export class HelmDaemon {
     await this.seedMainAgent();
     this.internalEvents.start(this.opts.background !== false);
     this.runtime.start();
+    this.t3McpWatcher.start();
     await Promise.all([this.cdpBrowser.detect(), this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
@@ -1078,6 +1088,7 @@ export class HelmDaemon {
     this.memoryWriter.stop();
     this.extHub.shutdown();
     this.studio.jobs.stop();
+    await this.t3McpWatcher.stop();
     this.mcpClients.close();
     this.mcpOAuth.close();
     await Promise.all([this.cdpBrowser.stop(), this.playwright.close()]);
@@ -1276,7 +1287,7 @@ export class HelmDaemon {
         return c.body(null, 204, {
           "access-control-allow-origin": origin,
           "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-          "access-control-allow-headers": "content-type, authorization, x-helm-scope, idempotency-key, mcp-session-id, mcp-protocol-version, x-helm-role, last-event-id, x-helm-client-id",
+          "access-control-allow-headers": "content-type, authorization, x-helm-scope, idempotency-key, mcp-session-id, mcp-protocol-version, last-event-id, x-helm-client-id",
           "access-control-max-age": "600",
           vary: "origin",
         });

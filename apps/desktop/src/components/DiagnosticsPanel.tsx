@@ -28,10 +28,10 @@ export function diagnosticsPrompt(issues: DiagnosticIssue[]): string {
 export async function askAgentToFix(issues: DiagnosticIssue[]): Promise<ThreadId> {
   const state = useHelmStore.getState();
   const role = defaultRoleOf(state);
-  if (!role) throw new Error("Create an agent first — there is no default agent to ask.");
-  let threadId = state.threads.find((thread) => thread.roleId === role.id && thread.kind === "role_main")?.id;
+  if (!role) throw new Error("Helm is not set up yet — set up Helm's model first.");
+  let threadId = state.threads.find((thread) => thread.kind === "role_main")?.id;
   if (!threadId) {
-    const { thread } = await state.call("threads.create", { roleId: role.id, kind: "side_chat", title: "Workspace diagnostics" });
+    const { thread } = await state.call("threads.create", { kind: "side_chat", title: "Workspace diagnostics" });
     useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
     threadId = thread.id;
   }

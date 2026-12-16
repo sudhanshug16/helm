@@ -14,7 +14,6 @@ import {
   HelmStreamEvent,
   HELM_AGENT_SLUG,
   helmAgentTemplate,
-  mainAgentTemplate,
   matchRoutingRule,
   newId,
   parseRpcParams,
@@ -23,7 +22,6 @@ import {
   RpcMethods,
   type AgentId,
 } from "../index";
-import { DEFAULT_ROLE_PACKS, ORCHESTRATOR_ROLE } from "../role-fixtures";
 
 const role = newId("agent") as AgentId;
 const rule = (over: Partial<EventRoutingRule>): EventRoutingRule =>
@@ -44,7 +42,7 @@ describe("RoutingSource", () => {
 
   test("deterministic ids are valid prefixed ids", () => {
     expect(EventRoutingRule.shape.id.parse(DEFAULT_CATCH_ALL_RULE_ID)).toBe(DEFAULT_CATCH_ALL_RULE_ID);
-    expect(AgentRoleTemplate.safeParse(mainAgentTemplate()).success).toBe(true);
+    expect(AgentRoleTemplate.safeParse(helmAgentTemplate()).success).toBe(true);
     expect(DEFAULT_MAIN_AGENT_ID).toBe("agt_00000000000000000000000001" as AgentId);
     expect(DEFAULT_CATCH_ALL_RULE_ID).toBe("rule_00000000000000000000000001" as never);
   });
@@ -100,7 +98,6 @@ describe("matchRoutingRule", () => {
 describe("Canonical Helm agent template", () => {
   test("API default: one Helm agent, Anthropic flagship, standard policy, Helm + integration tools", () => {
     const main = helmAgentTemplate();
-    expect(mainAgentTemplate).toBe(helmAgentTemplate);
     expect(main).toMatchObject({ slug: HELM_AGENT_SLUG, name: "Helm", kind: "permanent", isDefaultPack: false });
     expect(HELM_AGENT_SLUG).toBe("helm");
     expect(main.systemInstructions).toContain("You are Helm");
@@ -114,7 +111,7 @@ describe("Canonical Helm agent template", () => {
   });
 
   test("ACP model adds harness tool kinds and no forced approval rules (open by default)", () => {
-    const main = mainAgentTemplate({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" });
+    const main = helmAgentTemplate({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" });
     expect(main.allowedTools).toContain("acp.*");
     expect(main.policyProfile.rules).toEqual([]);
   });
@@ -124,24 +121,14 @@ describe("default MCP access", () => {
   test("\"*\" matches any MCP server id", () => {
     for (const id of ["noscrubs", "linear", "crm_v2", "a-b-c"]) expect(globMatch(ALL_MCP_SERVERS, id)).toBe(true);
   });
-
-  test("general-purpose roles (Main, Orchestrator) get every server; specialists start empty", () => {
-    expect(ORCHESTRATOR_ROLE.allowedMcpServers).toEqual(["*"]);
-    expect(ORCHESTRATOR_ROLE.allowedTools).toContain("mcp.*");
-    for (const r of DEFAULT_ROLE_PACKS.filter((p: (typeof DEFAULT_ROLE_PACKS)[number]) => p.slug !== "orchestrator")) {
-      expect(r.allowedMcpServers).toEqual([]);
-      expect(r.allowedTools).not.toContain("mcp.*");
-    }
-  });
 });
 
 describe("RPC + stream schemas", () => {
-  test("agents.set_default", () => {
-    const def = RpcMethods["agents.set_default"];
-    expect(parseRpcParams("agents.set_default", { id: DEFAULT_MAIN_AGENT_ID })).toEqual({ id: DEFAULT_MAIN_AGENT_ID });
-    expect(() => parseRpcParams("agents.set_default", { id: "nope" })).toThrow();
-    expect(def.output.parse({ defaultRoleId: role })).toEqual({ defaultRoleId: role });
-    expect(def.output.parse({ defaultRoleId: role, rule: catchAll }).rule?.id).toBe(DEFAULT_CATCH_ALL_RULE_ID);
+  test("multi-agent management RPCs are gone: only Helm's config get/update remain", () => {
+    for (const name of ["agents.set_default", "agents.delete", "agents.create"]) expect(name in RpcMethods).toBe(false);
+    expect("agents.list" in RpcMethods).toBe(true);
+    expect("agents.upsert" in RpcMethods).toBe(true);
+    expect(parseRpcParams("threads.list", { roleId: DEFAULT_MAIN_AGENT_ID })).not.toHaveProperty("roleId");
   });
 
   test("agents.list keeps defaultRoleId optional (older pods omit it)", () => {

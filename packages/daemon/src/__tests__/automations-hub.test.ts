@@ -1,7 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, McpServerConfig, mainAgentTemplate, type HubIdentity, type HubQueuedEvent, type AutomationManifestInput } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, McpServerConfig, helmAgentTemplate, type HubIdentity, type HubQueuedEvent, type AutomationManifestInput } from "@helm/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +16,8 @@ import { AutomationStore } from "../automations/store";
 import { SecretStore } from "../secrets";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { cleanupDirs, startDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 const tmpDirs: string[] = [];
 const cores: HelmCore[] = [];
@@ -111,12 +112,11 @@ describe("agent MCP access", () => {
     McpServerConfig.parse({ id: "off", transport: "stdio", command: "off-mcp", enabled: false }),
   ];
 
-  test("general-purpose defaults allow every MCP server via \"*\"; specialists start empty", () => {
-    expect(mainAgentTemplate().allowedMcpServers).toEqual(["*"]);
-    expect(ORCHESTRATOR_ROLE.allowedMcpServers).toEqual(["*"]);
-    expect(BUILDER_ROLE.allowedMcpServers).toEqual([]);
+  test("Helm defaults allow every MCP server via \"*\"", () => {
+    expect(helmAgentTemplate().allowedMcpServers).toEqual(["*"]);
+    expect(HELM_ROLE.allowedMcpServers).toEqual(["*"]);
     const core = newCore();
-    const main = core.upsertRole({ role: mainAgentTemplate() }).role;
+    const main = core.upsertRole({ role: helmAgentTemplate() }).role;
     const guard = serverGuardFor(core, { roleId: main.id, requester: { type: "owner", id: "owner", name: "Owner" } } as never)!;
     expect(["noscrubs", "crm", "anything-else"].every((id) => guard(id))).toBe(true);
   });
@@ -152,10 +152,10 @@ describe("agent MCP access", () => {
 
   test("denied MCP servers fail with an actionable agent-access message (run, render, and ctx.mcp.call)", async () => {
     const { core, store, runner } = runnerSetup({ "crm:list": () => json([{ id: "a" }]) });
-    const scoped = core.upsertRole({ role: { ...BUILDER_ROLE, slug: "scoped", name: "Scoped", allowedMcpServers: ["db"] } }).role;
+    const scoped = core.upsertRole({ role: { ...HELM_ROLE, slug: "scoped", name: "Scoped", allowedMcpServers: ["db"] } }).role;
     const ctx = { roleId: scoped.id, requester: { type: "owner", id: "owner", name: "Owner" } } as never;
-    const expected = mcpAccessDeniedMessage("scoped", ["crm"]);
-    expect(expected).toBe('MCP server(s) not allowed for agent @scoped: crm. Grant access in Edit Agent → MCP servers (or allow "*").');
+    const expected = mcpAccessDeniedMessage(scoped.slug, ["crm"]);
+    expect(expected).toBe('MCP server(s) not allowed for agent @helm: crm. Grant access in Edit Agent → MCP servers (or allow "*").');
 
     store.save({ manifest: manifest({ id: "req", requiredMcps: ["crm"] }), code: "export async function run(ctx) { return 1 }" });
     expect((await runner.run("req", { allowServer: serverGuardFor(core, ctx) })).error).toBe(expected);
@@ -854,12 +854,13 @@ describe("daemon RPC", () => {
       expect(system).toContain("- noscrubs (NoScrubs, http): auth sign-in required [disconnected]; agent access allowed");
       expect(t.daemon.tools.forRole(main).map((x) => x.name)).toEqual(expect.arrayContaining(["mcp_list_tools", "mcp_call", "helm_automation_render"]));
 
-      // An agent without the server gets a direct diagnosis, not an auth error.
-      const scoped = t.daemon.core.upsertRole({ role: { ...mainAgentTemplate(), slug: "scoped", name: "Scoped", allowedMcpServers: [] } }).role;
+      // Helm narrowed to no servers gets a direct diagnosis, not an auth error.
+      const scoped = t.daemon.core.upsertRole({ role: { ...helmAgentTemplate(), allowedMcpServers: [] } }).role;
       const listed = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: {}, asRole: scoped.id });
-      expect(listed.output.servers.noscrubs).toEqual({ error: "not_allowed_for_agent", message: mcpAccessDeniedMessage("scoped", ["noscrubs"]) });
+      expect(listed.output.servers.noscrubs).toEqual({ error: "not_allowed_for_agent", message: mcpAccessDeniedMessage("helm", ["noscrubs"]) });
       const called = await t.rpc("tools.call", { name: "mcp_call", arguments: { server: "noscrubs", tool: "orders_list" }, asRole: scoped.id });
-      expect(called).toMatchObject({ status: "error", error: mcpAccessDeniedMessage("scoped", ["noscrubs"]) });
+      expect(called).toMatchObject({ status: "error", error: mcpAccessDeniedMessage("helm", ["noscrubs"]) });
+      t.daemon.core.upsertRole({ role: helmAgentTemplate() });
 
       // helm_automation_render: live render with real rows, honoring allowedMcpServers.
       (t.daemon.mcpClients as unknown as { callTool: () => Promise<McpCallResult> }).callTool = async () => json([{ id: "o1", total: 42 }]);
@@ -880,8 +881,9 @@ describe("daemon RPC", () => {
       expect(rendered.output.telemetry.mcpCalls).toBe(1);
       expect(rendered.output.runId).toBeTruthy();
 
+      t.daemon.core.upsertRole({ role: { ...helmAgentTemplate(), allowedMcpServers: [] } });
       const blocked = await t.rpc("tools.call", { name: "helm_automation_render", arguments: { id: "orders" }, asRole: scoped.id });
-      expect(blocked.output.error).toBe(mcpAccessDeniedMessage("scoped", ["noscrubs"]));
+      expect(blocked.output.error).toBe(mcpAccessDeniedMessage("helm", ["noscrubs"]));
     } finally {
       await t.stop();
     }

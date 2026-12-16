@@ -210,7 +210,7 @@ beforeEach(() => {
   themeSet = [];
   pinned = [];
   useHelmStore.setState({
-    section: "board", taskId: undefined, threadId: undefined, messageId: undefined, agentRoleId: undefined, activeAppId: undefined, activeAppTabs: {},
+    section: "board", taskId: undefined, threadId: undefined, messageId: undefined, activeAppId: undefined, activeAppTabs: {},
     activeBrowserTabId: 7, settingsTab: "general", appsMode: "apps", studioLink: undefined, entityLink: undefined, viewDetail: undefined,
     webApps: [slackApp, gmailApp],
     browserTabs: [

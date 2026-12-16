@@ -1,4 +1,6 @@
 import {
+  DEFAULT_AGENT_SETTING_KEY,
+  DEFAULT_MAIN_AGENT_ID,
   decodeHlc,
   encodeHlc,
   GENESIS_HASH,
@@ -50,6 +52,38 @@ export const SYNCED_TABLES = {
   user_habits: "id",
 } as const;
 export type SyncedTable = keyof typeof SYNCED_TABLES;
+
+/**
+ * Agent-role reference columns. Helm is one agent (schema v14): whatever role id a
+ * legacy pod's op carries, it projects onto the canonical Helm agent.
+ */
+const ROLE_REF_COLUMNS: Partial<Record<SyncedTable, readonly string[]>> = {
+  threads: ["role_id"],
+  agent_runs: ["agent_id"],
+  tasks: ["assigned_role_id"],
+  decisions: ["role_id"],
+  allowances: ["role_id"],
+  memory_episodes: ["role_id"],
+  memory_facts: ["scope_role_id"],
+  event_routing_rules: ["target_role_id"],
+};
+const HELM_ASSIGNEES = JSON.stringify([DEFAULT_MAIN_AGENT_ID]);
+
+/** Rewrite legacy role references in a projected doc onto the canonical Helm agent. */
+export function canonicalizeRoleRefs(table: SyncedTable, doc: Record<string, FieldValue>): Record<string, FieldValue> {
+  const out = { ...doc };
+  for (const col of ROLE_REF_COLUMNS[table] ?? []) {
+    if (typeof out[col] === "string" && out[col] !== DEFAULT_MAIN_AGENT_ID) out[col] = DEFAULT_MAIN_AGENT_ID;
+  }
+  if (table === "tasks" && typeof out.assignee_role_ids_json === "string" && out.assignee_role_ids_json !== "[]") {
+    out.assignee_role_ids_json = HELM_ASSIGNEES;
+  }
+  if (table === "working_memory_blocks" && out.scope === "role" && typeof out.scope_id === "string") out.scope_id = DEFAULT_MAIN_AGENT_ID;
+  if (table === "settings" && out.key === DEFAULT_AGENT_SETTING_KEY && out.value_json !== null && out.value_json !== undefined) {
+    out.value_json = JSON.stringify(DEFAULT_MAIN_AGENT_ID);
+  }
+  return out;
+}
 
 type BeforeProjection = (table: SyncedTable, entityId: string) => void;
 
@@ -386,10 +420,13 @@ export class OpLogEngine {
     let maxClock = "";
     for (const c of Object.values(clocks)) if (c > maxClock) maxClock = c;
     try {
+      // Legacy multi-role pods may still replicate their other agents: Helm is the only one.
+      if (table === "agent_roles" && entityId !== DEFAULT_MAIN_AGENT_ID) return true;
       if (deletedHlc && deletedHlc > maxClock) {
         this.db.run(`DELETE FROM ${table} WHERE ${pk} = ?`, pkValue(table, entityId));
         return true;
       }
+      doc = canonicalizeRoleRefs(table, doc);
       if (table === "agent_runs") {
         // Run and dependency ops can arrive through different pod chains.
         if (!this.db.get("SELECT 1 FROM agent_roles WHERE id = ?", doc.agent_id ?? null) ||

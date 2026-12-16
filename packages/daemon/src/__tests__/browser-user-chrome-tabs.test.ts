@@ -1,14 +1,15 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_DESKTOP_BROWSER, type BrowserTabInfo } from "@helm/protocol";
-import { ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_DESKTOP_BROWSER, type BrowserTabInfo, helmAgentTemplate } from "@helm/protocol";
 import { CHROME_TOKEN, cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 let t: TestDaemon;
 let role: string;
 
 beforeAll(async () => {
   t = await startDaemon();
-  role = t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE }).role.slug;
+  role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role.slug;
 });
 afterAll(async () => {
   await t.stop();

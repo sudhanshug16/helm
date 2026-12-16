@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { PROTOCOL_VERSION, RpcMethods, RpcResponse } from "@helm/protocol";
-import { BUILDER_ROLE, ORCHESTRATOR_ROLE } from "@helm/protocol/role-fixtures";
+import { PROTOCOL_VERSION, RpcMethods, RpcResponse, helmAgentTemplate } from "@helm/protocol";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveConfig } from "../config";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, type TestDaemon } from "./helpers";
+
+const HELM_ROLE = helmAgentTemplate();
 
 let t: TestDaemon;
 
@@ -116,7 +117,7 @@ describe("health + canonical RPC", () => {
   });
 
   test("CLI runs are classified by their command line: routine commands run, a force-push needs a go-ahead in chat", async () => {
-    const { role } = t.daemon.core.upsertRole({ role: { ...BUILDER_ROLE, slug: "cli-builder" } });
+    const { role } = t.daemon.core.upsertRole({ role: { ...HELM_ROLE, slug: "cli-builder" } });
     const judged = t.authz.judgeCalls.length;
     const result = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["--version"] }, asRole: role.id });
     expect(result).toMatchObject({ status: "ok", output: { exitCode: 0 } });
@@ -159,7 +160,7 @@ describe("live event stream", () => {
   });
 
   test("mobile /ws accepts a bearer-authenticated upgrade; streamed agent deltas finalize under the same message id", async () => {
-    t.daemon.core.upsertRole({ role: BUILDER_ROLE });
+    t.daemon.core.upsertRole({ role: HELM_ROLE });
     const s = await openStream(t.url, "/ws", { Authorization: `Bearer ${OWNER_TOKEN}` });
     await s.waitFor((f) => f.kind === "hello");
     s.send({ kind: "subscribe", topics: ["task", "decision", "memory", "thread", "message", "run", "pod"] });
@@ -234,21 +235,25 @@ describe("/mcp server", () => {
     expect(items.length).toBe(1);
   });
 
-  test("X-Helm-Role gates high-impact MCP calls: a plain ask-in-chat result, not an error or a decision", async () => {
-    t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE });
+  test("X-Helm-Thread gates high-impact MCP calls as Helm: a plain ask-in-chat result, not an error or a decision; X-Helm-Role is ignored", async () => {
+    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
+    const chat = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "Gated" });
     const r = await mcp(
       { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "slack_post_message", arguments: { channel: "C9", text: "hi" } } },
-      { "x-helm-role": "orchestrator" },
+      { "x-helm-thread": chat.id },
     );
     expect(r.body.result.isError).toBeUndefined();
     expect(r.body.result.structuredContent).toMatchObject({ status: "needs_chat_confirmation", tool: "slack_post_message", action: "slack.post_message", target: "C9" });
     expect(r.body.result.content[0].text).toContain("Ask the user plainly in chat");
-    const ok = await mcp({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-role": "orchestrator" });
+    const ok = await mcp({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-thread": chat.id });
     expect(ok.body.result.isError).toBe(false);
+    // A legacy role header alone no longer selects an agent: the call runs as the owner.
+    const legacy = await mcp({ jsonrpc: "2.0", id: 16, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-role": "orchestrator" });
+    expect(legacy.body.result.isError).toBe(false);
   });
 
-  test("X-Helm-Role is optional: X-Helm-Thread acts as that thread's agent and keeps the browser worker's skill lock", async () => {
-    const role = t.daemon.core.getRole("orchestrator") ?? t.daemon.core.upsertRole({ role: ORCHESTRATOR_ROLE }).role;
+  test("X-Helm-Thread acts as Helm in that thread and keeps the browser worker's skill lock", async () => {
+    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
     const parent = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "Parent" });
     const origin = t.daemon.core.startRun({ agentId: role.id, threadId: parent.id, model: "test" });
     const worker = t.daemon.core.createThread({

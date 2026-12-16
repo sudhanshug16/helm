@@ -29,11 +29,11 @@ test("records the last 12 native voice events and refreshes capabilities on over
 
 test("syncVoiceConfig merges options with the active pod and clears when unpaired", async () => {
   const bridge = new AndroidBridge(podWith({ url: "https://helm.example", token: "tok" }));
-  await bridge.syncVoiceConfig({ agentRoleId: "agt_x", snippets: [{ trigger: "a", replacement: "b" }] });
+  await bridge.syncVoiceConfig({ snippets: [{ trigger: "a", replacement: "b" }] });
   await bridge.syncVoiceConfig({ autoPaste: false });
   const configs = androidCalls.filter((call) => call.method === "configureVoice").map((call) => call.args[0]);
   expect(configs.at(-1)).toEqual({
-    podOrigin: "https://helm.example", token: "tok", agentRoleId: "agt_x", autoPaste: false,
+    podOrigin: "https://helm.example", token: "tok", autoPaste: false,
     snippets: [{ trigger: "a", replacement: "b" }],
   });
 

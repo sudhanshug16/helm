@@ -12,6 +12,8 @@
  *   replicated rows always project cleanly.
  */
 
+import { DEFAULT_AGENT_SETTING_KEY, DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
+
 export interface Migration {
   version: number;
   name: string;
@@ -809,6 +811,183 @@ UPDATE user_activity SET kind = 'app' WHERE kind = 'macro';
 UPDATE user_activity SET section = 'apps' WHERE section = 'macros';
 `;
 
+/**
+ * v14 — Helm is one agent. Consolidates a legacy multi-role pod (Orchestrator,
+ * Builder, Researcher, `main`, ...) onto the single canonical Helm agent
+ * (`DEFAULT_MAIN_AGENT_ID`, slug `helm`):
+ *
+ * - The canonical row takes the owner's real configuration (model / provider /
+ *   instructions / tools / policy) from the configured default agent, else the
+ *   existing canonical row, else the legacy `main` / `orchestrator` role, else
+ *   the oldest live role. MCP access becomes all servers (`*`): there are no
+ *   per-agent pickers any more.
+ * - Exactly one `role_main` thread survives (the default agent's, else the
+ *   canonical one's, else the most recently active); every other legacy main
+ *   chat becomes a `side_chat`, so no conversation is lost.
+ * - Every role reference (threads, runs, tasks, decisions, allowances, memory,
+ *   working-memory blocks, routing rules, routed events, the default-agent
+ *   setting, dictation's voice target) is rewritten to the canonical id.
+ * - Every other `agent_roles` row is deleted.
+ * - The op-log LWW docs (`sync_entity_state`) are rewritten to match, so a
+ *   later patch to a migrated row does not re-project a legacy value.
+ *
+ * A no-op on a fresh database (no `agent_roles` rows) and idempotent.
+ */
+const HELM = `'${DEFAULT_MAIN_AGENT_ID}'`;
+const M014_SINGLE_AGENT = /* sql */ `
+CREATE TEMP TABLE m14_source AS
+  SELECT r.id, r.slug FROM agent_roles r
+  ORDER BY
+    CASE
+      WHEN r.deleted_at IS NULL AND r.id = (SELECT json_extract(value_json, '$') FROM settings WHERE key = '${DEFAULT_AGENT_SETTING_KEY}') THEN 0
+      WHEN r.deleted_at IS NULL AND r.id = ${HELM} THEN 1
+      WHEN r.deleted_at IS NULL AND r.slug IN ('helm', 'main') THEN 2
+      WHEN r.deleted_at IS NULL AND r.slug = 'orchestrator' THEN 3
+      WHEN r.deleted_at IS NULL AND r.kind = 'permanent' THEN 4
+      WHEN r.deleted_at IS NULL THEN 5
+      WHEN r.id = ${HELM} THEN 6
+      ELSE 7
+    END,
+    r.created_at, r.id
+  LIMIT 1;
+
+CREATE TEMP TABLE m14_legacy AS SELECT id, slug FROM agent_roles WHERE id <> ${HELM};
+
+-- The canonical Helm row, carrying the owner's configuration.
+INSERT INTO agent_roles (id, slug, name, description, kind, default_domain, system_instructions, model_config_json,
+  allowed_tools_json, allowed_mcp_servers_json, policy_profile_json, auto_archive_side_chats, is_default_pack,
+  created_at, updated_at, deleted_at)
+SELECT ${HELM}, 'helm', 'Helm', r.description, 'permanent', r.default_domain, r.system_instructions, r.model_config_json,
+  r.allowed_tools_json, '["*"]', r.policy_profile_json, r.auto_archive_side_chats, 0,
+  r.created_at, r.updated_at, NULL
+FROM agent_roles r JOIN m14_source s ON s.id = r.id
+WHERE true
+ON CONFLICT(id) DO UPDATE SET
+  slug = 'helm', name = 'Helm', kind = 'permanent', is_default_pack = 0, deleted_at = NULL,
+  allowed_mcp_servers_json = '["*"]',
+  description = excluded.description, default_domain = excluded.default_domain,
+  system_instructions = excluded.system_instructions, model_config_json = excluded.model_config_json,
+  allowed_tools_json = excluded.allowed_tools_json, policy_profile_json = excluded.policy_profile_json,
+  auto_archive_side_chats = excluded.auto_archive_side_chats,
+  updated_at = max(agent_roles.updated_at, excluded.updated_at);
+
+-- One main chat; other legacy main chats become side chats.
+CREATE TEMP TABLE m14_main AS
+  SELECT t.id FROM threads t
+  WHERE t.kind = 'role_main' AND EXISTS (SELECT 1 FROM agent_roles WHERE id = ${HELM})
+  ORDER BY
+    CASE WHEN t.role_id = (SELECT id FROM m14_source) THEN 0 WHEN t.role_id = ${HELM} THEN 1 ELSE 2 END,
+    CASE WHEN t.status = 'active' THEN 0 ELSE 1 END,
+    t.updated_at DESC, t.id
+  LIMIT 1;
+CREATE TEMP TABLE m14_demoted AS
+  SELECT id FROM threads WHERE kind = 'role_main' AND id NOT IN (SELECT id FROM m14_main) AND EXISTS (SELECT 1 FROM m14_main);
+UPDATE threads SET kind = 'side_chat' WHERE id IN (SELECT id FROM m14_demoted);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.kind', 'side_chat')
+  WHERE tbl = 'threads' AND entity_id IN (SELECT id FROM m14_demoted) AND json_extract(doc_json, '$.kind') IS NOT NULL;
+
+-- Role-scoped working-memory blocks: one block per label keeps its label (the
+-- default agent's, else Helm's, else the latest); the rest get a role suffix.
+CREATE TEMP TABLE m14_block_keep AS
+  SELECT id FROM (
+    SELECT w.id, row_number() OVER (PARTITION BY w.label ORDER BY
+      CASE WHEN w.scope_id = (SELECT id FROM m14_source) THEN 0 WHEN w.scope_id = ${HELM} THEN 1 ELSE 2 END,
+      w.updated_at DESC, w.id) AS n
+    FROM working_memory_blocks w WHERE w.scope = 'role'
+  ) WHERE n = 1;
+UPDATE working_memory_blocks
+  SET label = label || ' (' || coalesce((SELECT slug FROM agent_roles r WHERE r.id = working_memory_blocks.scope_id), 'legacy') || ')'
+  WHERE scope = 'role' AND id NOT IN (SELECT id FROM m14_block_keep)
+    AND EXISTS (SELECT 1 FROM agent_roles WHERE id = ${HELM});
+
+-- Rewrite every role reference (only once the canonical row exists).
+CREATE TEMP TABLE m14_go AS SELECT 1 AS ok WHERE EXISTS (SELECT 1 FROM agent_roles WHERE id = ${HELM});
+UPDATE threads SET role_id = ${HELM} WHERE role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE agent_runs SET agent_id = ${HELM} WHERE agent_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE tasks SET assigned_role_id = ${HELM} WHERE assigned_role_id IS NOT NULL AND assigned_role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE tasks SET assignee_role_ids_json = '["' || ${HELM} || '"]'
+  WHERE assignee_role_ids_json NOT IN ('[]', '["' || ${HELM} || '"]') AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE decisions SET role_id = ${HELM} WHERE role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE allowances SET role_id = ${HELM} WHERE role_id IS NOT NULL AND role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE memory_episodes SET role_id = ${HELM} WHERE role_id IS NOT NULL AND role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE memory_facts SET scope_role_id = ${HELM} WHERE scope_role_id IS NOT NULL AND scope_role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE working_memory_blocks SET scope_id = ${HELM} WHERE scope = 'role' AND scope_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE event_routing_rules SET target_role_id = ${HELM} WHERE target_role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE event_inbox SET routed_role_id = ${HELM} WHERE routed_role_id IS NOT NULL AND routed_role_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE settings SET value_json = json_quote(${HELM})
+  WHERE key = '${DEFAULT_AGENT_SETTING_KEY}' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE settings SET value_json = json_set(value_json, '$.agentRoleId', '')
+  WHERE key = 'workspace.dictation' AND json_valid(value_json) AND json_type(value_json, '$.agentRoleId') = 'text';
+
+-- Same rewrites in the op-log LWW docs.
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.role_id', ${HELM})
+  WHERE tbl IN ('threads', 'decisions', 'allowances', 'memory_episodes') AND json_type(doc_json, '$.role_id') = 'text'
+    AND json_extract(doc_json, '$.role_id') <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.agent_id', ${HELM})
+  WHERE tbl = 'agent_runs' AND json_type(doc_json, '$.agent_id') = 'text' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.assigned_role_id', ${HELM})
+  WHERE tbl = 'tasks' AND json_type(doc_json, '$.assigned_role_id') = 'text' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.assignee_role_ids_json', '["' || ${HELM} || '"]')
+  WHERE tbl = 'tasks' AND json_type(doc_json, '$.assignee_role_ids_json') = 'text'
+    AND json_extract(doc_json, '$.assignee_role_ids_json') <> '[]' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.scope_role_id', ${HELM})
+  WHERE tbl = 'memory_facts' AND json_type(doc_json, '$.scope_role_id') = 'text' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.scope_id', ${HELM},
+    '$.label', (SELECT label FROM working_memory_blocks w WHERE w.id = sync_entity_state.entity_id))
+  WHERE tbl = 'working_memory_blocks' AND json_extract(doc_json, '$.scope') = 'role'
+    AND entity_id IN (SELECT id FROM working_memory_blocks) AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.target_role_id', ${HELM})
+  WHERE tbl = 'event_routing_rules' AND json_type(doc_json, '$.target_role_id') = 'text' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.value_json', json_quote(${HELM}))
+  WHERE tbl = 'settings' AND json_extract(doc_json, '$.key') = '${DEFAULT_AGENT_SETTING_KEY}' AND EXISTS (SELECT 1 FROM m14_go);
+UPDATE sync_entity_state SET doc_json = json_set(doc_json, '$.value_json', (SELECT value_json FROM settings WHERE key = 'workspace.dictation'))
+  WHERE tbl = 'settings' AND json_extract(doc_json, '$.key') = 'workspace.dictation' AND EXISTS (SELECT 1 FROM settings WHERE key = 'workspace.dictation');
+
+-- Only Helm remains.
+DELETE FROM agent_roles WHERE id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+DELETE FROM sync_entity_state WHERE tbl = 'agent_roles' AND entity_id <> ${HELM} AND EXISTS (SELECT 1 FROM m14_go);
+INSERT INTO sync_entity_state (entity_id, tbl, doc_json, clocks_json, deleted_hlc, projected)
+  SELECT id, 'agent_roles', '{}', '{}', NULL, 1 FROM agent_roles WHERE id = ${HELM}
+  ON CONFLICT(entity_id) DO NOTHING;
+UPDATE sync_entity_state SET deleted_hlc = NULL, projected = 1, doc_json = (
+    SELECT json_object('id', id, 'slug', slug, 'name', name, 'description', description, 'kind', kind,
+      'default_domain', default_domain, 'system_instructions', system_instructions, 'model_config_json', model_config_json,
+      'allowed_tools_json', allowed_tools_json, 'allowed_mcp_servers_json', allowed_mcp_servers_json,
+      'policy_profile_json', policy_profile_json, 'auto_archive_side_chats', auto_archive_side_chats,
+      'is_default_pack', is_default_pack, 'created_at', created_at, 'updated_at', updated_at, 'deleted_at', deleted_at)
+    FROM agent_roles WHERE id = ${HELM})
+  WHERE entity_id = ${HELM} AND EXISTS (SELECT 1 FROM agent_roles WHERE id = ${HELM});
+
+DROP TABLE m14_source;
+DROP TABLE m14_legacy;
+DROP TABLE m14_main;
+DROP TABLE m14_demoted;
+DROP TABLE m14_go;
+DROP TABLE m14_block_keep;
+`;
+
+/**
+ * v15 — pod-local watches over T3 Code MCP runs. Only the pod holding the MCP connection polls
+ * `t3_thread_wait`, so this table is deliberately NOT replicated (no oplog / sync registration).
+ */
+const M015_T3_MCP_WATCHES = `
+CREATE TABLE t3_mcp_watches (
+  id TEXT PRIMARY KEY,
+  server_name TEXT NOT NULL,
+  t3_thread_id TEXT NOT NULL,
+  t3_run_id TEXT,
+  environment_id TEXT,
+  link TEXT,
+  helm_thread_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'watching' CHECK (status IN ('watching','completed','failed','cancelled','timed_out')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX idx_t3_mcp_watches_status ON t3_mcp_watches(status);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -861,6 +1040,8 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 11, name: "first-class skills", sql: M011_SKILLS },
   { version: 12, name: "user habits and authorization audit", sql: M012_HABITS_AUTHZ },
   { version: 13, name: "apps and automations naming", sql: M013_AUTOMATIONS },
+  { version: 14, name: "single canonical Helm agent", sql: M014_SINGLE_AGENT },
+  { version: 15, name: "pod-local T3 Code MCP run watches", sql: M015_T3_MCP_WATCHES },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

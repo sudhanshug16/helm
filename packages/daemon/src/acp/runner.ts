@@ -281,18 +281,17 @@ export class AcpRunner {
   }
 
   /**
-   * Tool context for MCP calls the agent makes back into helmd (`X-Helm-Role`
-   * + `X-Helm-Thread`): the active turn's run / requester from whichever
+   * Tool context for MCP calls the agent makes back into helmd (`X-Helm-Thread`): the active turn's run / requester from whichever
    * backend is running the thread, else just the thread / task.
    */
-  toolContextFor(roleId: string, threadId: string): Partial<ToolContext> | undefined {
+  toolContextFor(threadId: string): Partial<ToolContext> | undefined {
     const thread = this.opts.core.getThread(threadId);
-    if (!thread || thread.roleId !== roleId) return undefined;
+    if (!thread) return undefined;
     const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
     if (!turn) {
-      const native = this.codex.toolContextFor(roleId, threadId);
+      const native = this.codex.toolContextFor(threadId);
       if (native?.runId) return native;
-      const claude = this.claude.toolContextFor(roleId, threadId);
+      const claude = this.claude.toolContextFor(threadId);
       if (claude?.runId) return claude;
     }
     return {
@@ -520,7 +519,7 @@ export class AcpRunner {
     const conn = await this.connection(launch, env);
     let res: AcpNewSessionResult;
     try {
-      res = await acp.newSession(conn.proc, launch.cwd, this.mcpServersFor(conn, input.role, input.thread));
+      res = await acp.newSession(conn.proc, launch.cwd, this.mcpServersFor(conn, input.thread));
     } catch (e) {
       if (e instanceof AcpRpcError && e.code === ACP_ERRORS.authRequired) {
         const methods = (conn.init.authMethods ?? []).map((m) => m.name || m.id).join(", ");
@@ -613,11 +612,10 @@ export class AcpRunner {
     }
   }
 
-  private mcpServersFor(conn: Conn, role: AgentRole, thread: Thread): AcpMcpServer[] {
+  private mcpServersFor(conn: Conn, thread: Thread): AcpMcpServer[] {
     const url = this.opts.mcpUrl();
     const headers = [
       { name: "Authorization", value: `Bearer ${this.opts.ownerToken}` },
-      { name: "X-Helm-Role", value: role.slug },
       { name: "X-Helm-Thread", value: thread.id },
     ];
     if (conn.init.agentCapabilities?.mcpCapabilities?.http) return [{ type: "http", name: "helm", url, headers }];

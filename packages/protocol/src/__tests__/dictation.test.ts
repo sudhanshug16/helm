@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { DictationConfig, DictationConfigPatch, mergeDictationConfig } from "../dictation";
 
 describe("DictationConfig Talk to Agent fields", () => {
-  test("defaults keep the agent hotkey off, target the default agent, and stay fire-and-forget", () => {
+  test("defaults keep the agent hotkey off, always target Helm, and stay fire-and-forget", () => {
     const config = DictationConfig.parse({});
     expect(config.agentShortcut).toBe("");
-    expect(config.agentRoleId).toBe("");
+    // Helm is the one agent: a legacy per-agent voice target is dropped.
+    expect("agentRoleId" in DictationConfig.parse({ agentRoleId: "agt_builder" })).toBe(false);
     expect(config.agentOpenOnSend).toBe(false);
     // Existing dictation defaults are untouched.
     expect(config.shortcut).toBe("Alt+Space");
@@ -19,25 +20,22 @@ describe("DictationConfig Talk to Agent fields", () => {
     expect(legacy.agentOpenOnSend).toBe(false);
   });
 
-  test("mergeDictationConfig applies and then preserves agentShortcut, agentRoleId and agentOpenOnSend", () => {
+  test("mergeDictationConfig applies and then preserves agentShortcut and agentOpenOnSend", () => {
     const base = DictationConfig.parse({});
     const set = mergeDictationConfig(base, DictationConfigPatch.parse({
       agentShortcut: " CommandOrControl+Space ",
-      agentRoleId: "agt_builder",
       agentOpenOnSend: true,
     }));
     expect(set.agentShortcut).toBe("CommandOrControl+Space");
-    expect(set.agentRoleId).toBe("agt_builder");
     expect(set.agentOpenOnSend).toBe(true);
 
     // Unrelated patches keep the agent settings.
     const kept = mergeDictationConfig(set, { shortcut: "RightOption", polish: false });
-    expect(kept).toMatchObject({ shortcut: "RightOption", polish: false, agentShortcut: "CommandOrControl+Space", agentRoleId: "agt_builder", agentOpenOnSend: true });
+    expect(kept).toMatchObject({ shortcut: "RightOption", polish: false, agentShortcut: "CommandOrControl+Space", agentOpenOnSend: true });
 
-    // Empty strings clear the agent hotkey / fall back to the default agent.
-    const cleared = mergeDictationConfig(kept, { agentShortcut: "", agentRoleId: "" });
+    // An empty string clears the agent hotkey.
+    const cleared = mergeDictationConfig(kept, { agentShortcut: "" });
     expect(cleared.agentShortcut).toBe("");
-    expect(cleared.agentRoleId).toBe("");
     expect(cleared.agentOpenOnSend).toBe(true);
   });
 });
