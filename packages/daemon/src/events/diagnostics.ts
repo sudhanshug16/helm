@@ -14,12 +14,12 @@ interface DiagnosticsServices {
 export async function diagnostics({ core, secrets, mcpServers, t3Code }: DiagnosticsServices): Promise<DiagnosticsResult> {
   const issues: DiagnosticIssue[] = [];
   if (t3Code?.isEnabled()) {
-    const detection = await t3Code.detect();
-    if (!detection.available && t3Code.isEnabled()) {
+    const status = await t3Code.status();
+    if (!status.connected) {
       issues.push({
         kind: "connector_unavailable", target: "T3 Code",
-        message: "T3 Code is enabled but the t3 CLI is unavailable on this pod.",
-        cause: detection.error ? redactTokens(detection.error) : undefined,
+        message: status.serverName ? `T3 Code is enabled but its MCP server ${status.serverName} is not answering.` : "T3 Code is enabled but no T3 Code MCP server is connected.",
+        cause: status.error ? redactTokens(status.error) : undefined,
       });
     }
   }

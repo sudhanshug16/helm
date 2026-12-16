@@ -247,13 +247,13 @@ export const DaemonMethods = {
   "agents.internal_model.set": system(DaemonSystemMethods["agents.internal_model.set"], (p, d) => ({ config: d.runtime.setInternalModel(p.config) })),
 
   "integrations.t3_code.get": system(DaemonSystemMethods["integrations.t3_code.get"], async (p, d) => ({
-    config: d.t3Code.getConfig(), detection: await d.t3Code.detect(p.refresh),
+    config: d.t3Code.getConfig(), status: await d.t3Code.status(p.refresh),
   })),
   "integrations.t3_code.set": system(DaemonSystemMethods["integrations.t3_code.set"], async (p, d) => {
     const config = d.t3Code.setConfig(p.config);
-    return { config, detection: await d.t3Code.detect(true) };
+    return { config, status: await d.t3Code.status(true) };
   }),
-  "integrations.t3_code.test": system(DaemonSystemMethods["integrations.t3_code.test"], (p, d) => d.t3Code.test(p.config, p.project)),
+  "integrations.t3_code.connect": system(DaemonSystemMethods["integrations.t3_code.connect"], (p, d) => d.t3Code.connect(p)),
   "dictation.get": system(DaemonSystemMethods["dictation.get"], (_p, d) => ({
     config: d.dictation.getConfig(),
     status: d.dictation.getStatus(),

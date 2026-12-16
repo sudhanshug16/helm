@@ -254,7 +254,7 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "hub-webhooks", tab: "hub", title: "Universal webhooks & issue reports", keywords: ["webhook", "issues", "feedback"] },
   { id: "mcp-servers", tab: "integrations", title: "MCP servers", keywords: ["mcp", "model context protocol", "tools", "oauth"] },
   { id: "connectors", tab: "integrations", title: "Event connectors & routing rules", keywords: ["slack", "github", "stripe", "linear", "gmail", "connectors", "routing", "webhooks"] },
-  { id: "t3-code", tab: "integrations", title: "T3 Code delegation", keywords: ["t3", "coding agent", "delegate"] },
+  { id: "t3-code", tab: "integrations", title: "T3 Code delegation", keywords: ["t3", "mcp", "coding agent", "delegate"] },
   { id: "diagnostics", tab: "integrations", title: "Pod diagnostics", keywords: ["diagnostics bundle", "logs", "debug", "crash logs"] },
   { id: "harness-list", tab: "harnesses", title: "Agent harnesses (Codex, Claude, OpenCode…)", keywords: ["codex", "claude", "claude code", "opencode", "antigravity", "gemini", "acp", "harness"] },
   { id: "models", tab: "harnesses", title: "Models & reasoning effort", keywords: ["model", "reasoning effort", "thinking", "llm"] },

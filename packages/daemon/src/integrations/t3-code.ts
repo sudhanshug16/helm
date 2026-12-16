@@ -1,130 +1,16 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
-  mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeThreadSummary,
-  type AgentRole, type T3CodeConfigPatch, type T3CodeDetection, type T3CodeProject, type Thread,
+  mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeConnectInput,
+  type AgentRole, type McpServerConfig, type T3CodeConfigPatch, type T3CodeEnvironment, type T3CodeMcpServer,
+  type T3CodeProject, type T3CodeStatus, type Thread,
 } from "@helm/protocol";
-import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { z } from "zod";
-import { findExecutable, type Env } from "../acp/presets";
 import { roleAllowsMcpServer } from "../agents/mcp-access";
-import type { ToolContext, ToolRegistry } from "../agents/tool-registry";
-import { childEnv } from "../util/child-path";
+import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { errorMessage, type Logger } from "../util/log";
-
-export interface T3CodeExecResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}
-
-interface CommandOptions {
-  env: Env;
-  stdin?: string;
-  timeoutMs: number;
-  signal?: AbortSignal;
-}
-
-export type T3CodeCommandRunner = (binary: string, argv: string[], options: CommandOptions) => Promise<T3CodeExecResult>;
-
-const runCommand: T3CodeCommandRunner = async (binary, argv, { env, stdin, timeoutMs, signal }) => {
-  signal?.throwIfAborted();
-  const proc = Bun.spawn([binary, ...argv], {
-    env: childEnv(env, binary),
-    stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  // End the local CLI wait even when the CLI ignores SIGTERM.
-  const kill = () => { proc.kill("SIGKILL"); };
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    kill();
-  }, timeoutMs);
-  signal?.addEventListener("abort", kill, { once: true });
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
-    ]);
-    signal?.throwIfAborted();
-    if (timedOut) throw new Error(`timed out after ${timeoutMs} ms. A submitted T3 Code turn may still be running`);
-    return { exitCode, stdout, stderr };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", kill);
-  }
-};
+import { t3McpPayload } from "./t3-mcp-watcher";
 
 const SETTINGS = "Settings → Integrations → T3 Code";
-const DISABLED = `T3 Code is disabled. Enable it in ${SETTINGS}.`;
-const COMMAND_TIMEOUT_MS = 15_000;
-const MAX_SHOW_CHARS = 40_000;
-
-const text = z.string().trim().min(1);
-const positional = text.refine((value) => !value.startsWith("-"), "Must not start with a dash");
-const message = z.string().min(1);
-const statusInput = z.object({ refresh: z.boolean().optional() });
-const listInput = z.object({ project: text.optional(), limit: z.number().int().min(1).max(50).optional() });
-const startInput = z.object({
-  project: positional.optional(), message, title: text.optional(), generateTitle: z.boolean().optional(),
-  provider: text.optional(), model: text.optional(),
-  options: z.union([
-    z.array(text.regex(/^[^=]+=/, "Expected id=value")),
-    z.record(text.regex(/^[^=]+$/, "Expected an option id"), z.union([z.string(), z.number(), z.boolean()])),
-  ]).optional(),
-  worktree: text.optional(), branch: text.optional(), wait: z.boolean().optional(),
-});
-const sendInput = z.object({ threadId: positional, message, wait: z.boolean().optional() });
-const showInput = z.object({ threadId: positional, messages: z.number().int().nonnegative().optional() });
-const statusOutput = z.object({
-  service: z.object({ supported: z.boolean(), installed: z.boolean(), installedVersion: z.string().nullish() }),
-  connect: z.object({ enabled: z.boolean() }),
-  lan: z.object({ enabled: z.boolean() }),
-});
-const threadListExtras = z.object({
-  createdAt: z.string().optional().catch(undefined),
-  latestRunId: z.string().optional().catch(undefined),
-});
-const showLink = z.object({ thread: z.object({ link: z.string().nullish() }) });
-const threadOutput = z.looseObject({ threadId: z.string().min(1).optional(), link: z.string().nullish() });
-
-const baseDirArgs = (config: T3CodeConfig) => config.baseDir ? ["--base-dir", config.baseDir] : [];
-
-export type T3CodeProjectDiscovery = (config: T3CodeConfig, env: Env) => T3CodeProject[];
-
-const SCRATCH_TITLES = new Set(["no project"]);
-
-/** Read T3 Code's local project catalog (`<baseDir || ~/.t3>/userdata/statev2.sqlite`) read-only. */
-export function discoverLocalT3Projects(config: T3CodeConfig, env: Env): T3CodeProject[] {
-  const home = env.HOME || env.USERPROFILE || homedir();
-  const baseDir = config.baseDir || env.T3CODE_HOME || (home ? join(home, ".t3") : "");
-  if (!baseDir) return [];
-  const dbPath = join(baseDir, "userdata", "statev2.sqlite");
-  if (!existsSync(dbPath)) return [];
-  let db: Database | undefined;
-  try {
-    db = new Database(dbPath, { readonly: true });
-    const rows = db
-      .query<{ project_id: string; title: string | null; workspace_root: string | null }, []>(
-        "SELECT project_id, title, workspace_root FROM projection_projects WHERE deleted_at IS NULL AND workspace_root IS NOT NULL ORDER BY title COLLATE NOCASE",
-      )
-      .all();
-    return rows
-      .filter((row) => row.project_id && row.workspace_root && !SCRATCH_TITLES.has((row.title ?? "").trim().toLowerCase()))
-      .map((row) => ({
-        id: row.project_id,
-        title: (row.title ?? "").trim() || row.workspace_root!.split("/").filter(Boolean).at(-1) || row.project_id,
-        workspaceRoot: row.workspace_root!,
-      }));
-  } catch {
-    return [];
-  } finally {
-    try { db?.close(); } catch { /* ignore */ }
-  }
-}
+const STATUS_TIMEOUT_MS = 8_000;
 
 /** A registered MCP server, as far as T3 Code detection cares. */
 export interface T3McpServerCandidate {
@@ -134,6 +20,7 @@ export interface T3McpServerCandidate {
   command?: string;
   args?: readonly string[];
   enabled?: boolean;
+  transport?: "stdio" | "http";
 }
 
 const T3_NAME = /t3[-_ ]?code/i;
@@ -154,29 +41,79 @@ export function detectT3McpServers(
   });
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
+
+/** Projects from a `t3_project_list` payload (`{ projects: [{ id, title, workspaceRoot }] }`). */
+export function parseT3Projects(payload: Record<string, unknown> | undefined): T3CodeProject[] {
+  const list = Array.isArray(payload?.projects) ? payload.projects : [];
+  return list.flatMap((p): T3CodeProject[] => {
+    if (!isRecord(p)) return [];
+    const id = str(p.id) ?? str(p.projectId);
+    if (!id || p.deletedAt || p.archivedAt) return [];
+    const workspaceRoot = str(p.workspaceRoot) ?? str(p.path) ?? "";
+    const title = str(p.title) ?? str(p.name) ?? workspaceRoot.split("/").filter(Boolean).at(-1) ?? id;
+    const environmentId = str(p.environmentId);
+    return [{ id, title, workspaceRoot, ...(environmentId ? { environmentId } : {}) }];
+  });
+}
+
+/** Linked machines from a `t3_environment_links` payload (`{ environmentId, links: [{ environmentId, label, status }] }`). */
+export function parseT3Environments(payload: Record<string, unknown> | undefined): T3CodeEnvironment[] {
+  const list = Array.isArray(payload?.links) ? payload.links : Array.isArray(payload?.environments) ? payload.environments : [];
+  return list.flatMap((e): T3CodeEnvironment[] => {
+    if (!isRecord(e)) return [];
+    const id = str(e.environmentId) ?? str(e.id);
+    if (!id) return [];
+    const status = str(e.status);
+    return [{ id, name: str(e.label) ?? str(e.name) ?? id, ...(status ? { status } : {}), ...(id === str(payload?.environmentId) ? { current: true } : {}) }];
+  });
+}
+
+/** The slice of `McpClientManager` the T3 Code integration uses. */
+export interface T3McpAccess {
+  list(): McpServerConfig[];
+  get(id: string): McpServerConfig | undefined;
+  register(input: unknown): McpServerConfig;
+  callTool(id: string, tool: string, args?: Record<string, unknown>, opts?: McpCallOptions): Promise<McpCallResult>;
+  cachedTools?(id: string): readonly { name: string }[] | undefined;
+}
+
+const toServer = (s: T3McpServerCandidate): T3CodeMcpServer => ({
+  id: s.id, ...(s.name ? { name: s.name } : {}), ...(s.url ? { url: s.url } : {}),
+  ...(s.transport ? { transport: s.transport } : {}), ...(s.enabled !== undefined ? { enabled: s.enabled } : {}),
+});
+
+/** Safe display form of an MCP URL (no userinfo / query). */
+function displayUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * First-party T3 Code integration: T3 Code is reached only through a
+ * registered MCP server (never a local CLI). Holds the delegation defaults,
+ * reads live status (projects + linked machines) over MCP, can register /
+ * adopt the T3 MCP server, and writes the agent prompt's delegation section.
+ */
 export class T3CodeIntegration {
-  private readonly env: Env;
-  private readonly runner: T3CodeCommandRunner;
-  private readonly projectDiscovery: T3CodeProjectDiscovery;
-  private cache?: { binaryPath?: string; baseDir?: string; expiresAt: number; detection: Promise<T3CodeDetection> };
+  private cache?: { key: string; expiresAt: number; status: Promise<T3CodeStatus> };
   private knownProjects: T3CodeProject[] = [];
 
   constructor(private readonly deps: {
     core: HelmCore;
-    env?: Env;
+    mcp: T3McpAccess;
+    /** Stores a pasted bearer token for an inline-connected server. */
+    secrets?: { set(name: string, value: string): void };
     logger?: Logger;
-    runner?: T3CodeCommandRunner;
-    discoverProjects?: T3CodeProjectDiscovery;
     cacheTtlMs?: number;
-    /** Helm's registered MCP servers (to find T3 Code MCP servers). */
-    mcpServers?: () => readonly T3McpServerCandidate[];
-    /** Cached tool names per MCP server id, when discovered. */
-    mcpTools?: (serverId: string) => readonly string[] | undefined;
-  }) {
-    this.env = deps.env ?? process.env;
-    this.runner = deps.runner ?? runCommand;
-    this.projectDiscovery = deps.discoverProjects ?? discoverLocalT3Projects;
-  }
+    timeoutMs?: number;
+  }) {}
 
   getConfig(): T3CodeConfig {
     const stored = T3CodeConfig.safeParse(this.deps.core.settings.get<unknown>(T3_CODE_SETTING_KEY, undefined));
@@ -184,10 +121,9 @@ export class T3CodeIntegration {
   }
 
   setConfig(patch: T3CodeConfigPatch): T3CodeConfig {
-    const current = this.getConfig();
-    const next = mergeT3CodeConfig(current, patch);
+    const next = mergeT3CodeConfig(this.getConfig(), patch);
     this.deps.core.settings.set(T3_CODE_SETTING_KEY, next);
-    if (next.binaryPath !== current.binaryPath || next.baseDir !== current.baseDir) this.cache = undefined;
+    this.cache = undefined;
     return next;
   }
 
@@ -195,111 +131,115 @@ export class T3CodeIntegration {
     return this.getConfig().enabled;
   }
 
-  async detect(refresh = false, configOverride?: T3CodeConfig): Promise<T3CodeDetection> {
-    let config: T3CodeConfig;
+  /** Every registered, enabled MCP server that looks like T3 Code (the configured one first). */
+  detectedServers(config = this.getConfig()): T3McpServerCandidate[] {
+    let servers: McpServerConfig[] = [];
     try {
-      config = configOverride ?? this.getConfig();
-    } catch (error) {
-      return { available: false, error: errorMessage(error) };
-    }
-    if (configOverride) return this.probe(config);
-    const cached = this.cache;
-    if (!refresh && cached && cached.expiresAt > Date.now() &&
-        cached.binaryPath === config.binaryPath && cached.baseDir === config.baseDir) {
-      return cached.detection;
-    }
-    const entry = {
-      binaryPath: config.binaryPath, baseDir: config.baseDir, expiresAt: Infinity,
-      detection: this.probe(config),
-    };
-    this.cache = entry;
-    const detection = await entry.detection;
-    entry.expiresAt = Date.now() + (this.deps.cacheTtlMs ?? 30_000);
-    return detection;
-  }
-
-  private binary(config: T3CodeConfig): string {
-    const command = config.binaryPath ? resolve(config.binaryPath) : "t3";
-    const path = findExecutable(command, this.env)?.path;
-    if (!path) throw new Error(config.binaryPath ? `t3 CLI is missing or not executable at ${command}` : "t3 CLI not found on PATH or in standard install locations");
-    return resolve(path);
-  }
-
-  private async execute(binary: string, argv: string[], options: Omit<CommandOptions, "env">): Promise<T3CodeExecResult> {
-    try {
-      return await this.runner(binary, argv, { env: this.env, ...options });
-    } catch (error) {
-      throw new Error(`t3 ${argv.slice(0, argv[0] === "thread" ? 2 : 1).join(" ")}: ${errorMessage(error)}`);
-    }
-  }
-
-  private checkExit(command: string, result: T3CodeExecResult): void {
-    if (result.exitCode === 0) return;
-    const details = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n").slice(0, 4000);
-    throw new Error(`t3 ${command} exited with code ${result.exitCode}${details ? `: ${details}` : ""}`);
-  }
-
-  private async probe(config: T3CodeConfig): Promise<T3CodeDetection> {
-    let binaryPath: string | undefined;
-    let cliVersion: string | undefined;
-    try {
-      binaryPath = this.binary(config);
-      const options = { timeoutMs: COMMAND_TIMEOUT_MS };
-      const version = await this.execute(binaryPath, ["--version"], options);
-      this.checkExit("--version", version);
-      cliVersion = `${version.stdout}\n${version.stderr}`.match(/\bv?(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)\b/)?.[1];
-      if (!cliVersion) throw new Error("t3 --version returned an unrecognized version");
-      const result = await this.execute(binaryPath, ["status", ...baseDirArgs(config), "--json"], options);
-      this.checkExit("status", result);
-      const { service, connect, lan } = statusOutput.parse(JSON.parse(result.stdout));
-      const projects = this.readDiscoveredProjects(config);
-      return {
-        available: true, binaryPath, cliVersion,
-        serviceSupported: service.supported, serviceInstalled: service.installed, serviceVersion: service.installedVersion ?? undefined,
-        connectEnabled: connect.enabled, lanEnabled: lan.enabled,
-        ...(projects.length ? { projects } : {}),
-      };
-    } catch (error) {
-      return { available: false, binaryPath, cliVersion, error: errorMessage(error) };
-    }
-  }
-
-  async test(patch?: T3CodeConfigPatch, project?: string) {
-    const config = mergeT3CodeConfig(this.getConfig(), patch ?? {});
-    const detection = await this.detect(true, config);
-    if (!detection.available) return { ok: false, detection, error: detection.error ?? "t3 CLI not available" };
-    const resolved = project ?? config.defaultProject;
-    if (!resolved) return { ok: true, detection };
-    try {
-      const threads = await this.readThreads(config, resolved);
-      return { ok: true, detection, sampleThreadCount: threads.length };
-    } catch (error) {
-      return { ok: false, detection, error: errorMessage(error) };
-    }
-  }
-
-  private enabledConfig(): T3CodeConfig {
-    const config = this.getConfig();
-    if (!config.enabled) throw new HelmError("bad_request", DISABLED);
-    return config;
-  }
-
-  async status(refresh?: boolean): Promise<T3CodeDetection> {
-    this.enabledConfig();
-    return this.detect(refresh);
-  }
-
-  private readDiscoveredProjects(config: T3CodeConfig): T3CodeProject[] {
-    try {
-      const projects = this.projectDiscovery(config, this.env);
-      this.knownProjects = projects;
-      return projects;
+      servers = this.deps.mcp.list();
     } catch {
-      return this.knownProjects;
+      return [];
     }
+    const tools = (id: string) => this.deps.mcp.cachedTools?.(id)?.map((t) => t.name);
+    const detected = detectT3McpServers(servers, tools);
+    const configured = config.mcpServerName ? servers.find((s) => s.id === config.mcpServerName && s.enabled) : undefined;
+    return configured ? [configured, ...detected.filter((s) => s.id !== configured.id)] : detected;
   }
 
-  private matchDiscoveredProject(key: string, projects: readonly T3CodeProject[]): T3CodeProject | undefined {
+  /** The MCP server status / delegation use: the configured one when registered, else the first detected. */
+  activeServer(config = this.getConfig()): T3McpServerCandidate | undefined {
+    return this.detectedServers(config)[0];
+  }
+
+  /** Registered, enabled T3 Code MCP servers this role may call. */
+  t3McpServers(role?: Pick<AgentRole, "allowedMcpServers">): T3McpServerCandidate[] {
+    return this.detectedServers().filter((server) => !role || roleAllowsMcpServer(role, server.id));
+  }
+
+  /** Live MCP status: `t3_project_list` + `t3_environment_links` on the active server (cached briefly). */
+  async status(refresh = false): Promise<T3CodeStatus> {
+    const config = this.getConfig();
+    const server = this.activeServer(config);
+    const key = `${config.mcpServerName ?? ""}|${server?.id ?? ""}|${server?.url ?? ""}`;
+    const cached = this.cache;
+    if (!refresh && cached && cached.key === key && cached.expiresAt > Date.now()) return cached.status;
+    const entry = { key, expiresAt: Infinity, status: this.probe(config, server) };
+    this.cache = entry;
+    const status = await entry.status;
+    entry.expiresAt = Date.now() + (this.deps.cacheTtlMs ?? 30_000);
+    return status;
+  }
+
+  private async call(serverId: string, tool: string): Promise<Record<string, unknown> | undefined> {
+    const result = await this.deps.mcp.callTool(serverId, tool, {}, { timeoutMs: this.deps.timeoutMs ?? STATUS_TIMEOUT_MS });
+    if (result.isError) throw new Error(result.content.map((b) => b.text ?? "").join("\n").trim().slice(0, 500) || `${tool} returned an error`);
+    return t3McpPayload(result);
+  }
+
+  private async probe(config: T3CodeConfig, server: T3McpServerCandidate | undefined): Promise<T3CodeStatus> {
+    const detectedServers = this.detectedServers(config).map(toServer);
+    const base = { detectedServers, projects: [], environments: [] };
+    if (!server) {
+      const missing = config.mcpServerName && !this.deps.mcp.get(config.mcpServerName)
+        ? `MCP server '${config.mcpServerName}' is not registered on this pod.`
+        : config.mcpServerName ? `MCP server '${config.mcpServerName}' is disabled.` : "No T3 Code MCP server is connected.";
+      return { connected: false, ...base, error: `${missing} Connect one in ${SETTINGS}.` };
+    }
+    const serverUrl = displayUrl(server.url);
+    const ident = { serverName: server.id, ...(serverUrl ? { serverUrl } : {}) };
+    const [projects, environments] = await Promise.allSettled([this.call(server.id, "t3_project_list"), this.call(server.id, "t3_environment_links")]);
+    if (projects.status === "rejected") {
+      const error = errorMessage(projects.reason);
+      this.deps.logger?.warn("T3 Code MCP status check failed", { area: "t3", serverId: server.id, error });
+      return { connected: false, ...ident, ...base, error };
+    }
+    const parsed = parseT3Projects(projects.value);
+    this.knownProjects = parsed;
+    return {
+      connected: true, ...ident, ...base, projects: parsed,
+      environments: environments.status === "fulfilled" ? parseT3Environments(environments.value) : [],
+    };
+  }
+
+  /**
+   * Adopt a registered T3 Code MCP server (`serverName` only) or register /
+   * update an HTTP one (`url`, optional bearer token or OAuth), then enable
+   * T3 Code on it.
+   */
+  async connect(raw: unknown): Promise<{ config: T3CodeConfig; status: T3CodeStatus; server: McpServerConfig }> {
+    const input = T3CodeConnectInput.parse(raw);
+    const existing = this.deps.mcp.get(input.serverName);
+    let server: McpServerConfig;
+    if (!input.url) {
+      if (!existing) throw new HelmError("bad_request", `No MCP server '${input.serverName}' is registered. Pass its MCP URL to connect it.`);
+      if (input.bearerToken || input.oauth !== undefined) throw new HelmError("bad_request", "Pass the MCP URL along with a token or OAuth setting.");
+      server = existing.enabled ? existing : this.deps.mcp.register({ ...existing, enabled: true });
+    } else {
+      if (existing && existing.transport !== "http") throw new HelmError("bad_request", `MCP server '${input.serverName}' is a stdio server. Pick another name.`);
+      const headers = { ...(existing?.headers ?? {}) };
+      if (input.bearerToken) {
+        if (!this.deps.secrets) throw new HelmError("bad_request", "This pod cannot store MCP tokens.");
+        const secretName = `mcp_${input.serverName.replaceAll("-", "_")}_token`;
+        this.deps.secrets.set(secretName, input.bearerToken.replace(/^Bearer\s+/i, ""));
+        headers.Authorization = `Bearer \${secret:${secretName}}`;
+      }
+      if (input.oauth) delete headers.Authorization;
+      server = this.deps.mcp.register({
+        ...(existing ?? {}),
+        id: input.serverName,
+        name: existing?.name || "T3 Code",
+        transport: "http",
+        url: input.url,
+        headers,
+        enabled: true,
+        ...(input.oauth !== undefined ? { oauth: { ...(existing?.oauth ?? {}), enabled: input.oauth } } : {}),
+      });
+    }
+    const config = this.setConfig({ enabled: true, mcpServerName: server.id });
+    this.deps.logger?.info("T3 Code MCP server connected", { area: "t3", serverId: server.id, adopted: !input.url });
+    return { config, status: await this.status(true), server };
+  }
+
+  private matchProject(key: string, projects: readonly T3CodeProject[]): T3CodeProject | undefined {
     const trimmed = key.trim();
     if (!trimmed) return undefined;
     const lower = trimmed.toLowerCase();
@@ -309,223 +249,52 @@ export class T3CodeIntegration {
       ?? (repoLeaf ? projects.find((p) => p.title.toLowerCase() === repoLeaf || p.workspaceRoot.toLowerCase().endsWith(`/${repoLeaf}`)) : undefined);
   }
 
-  private mappedProject(config: T3CodeConfig, taskId?: ToolContext["taskId"]): string | undefined {
+  /** T3 project for a Helm thread: task/project mapping, then the default, then a discovered name match. */
+  projectFor(config: T3CodeConfig, taskId?: Thread["taskId"]): string | undefined {
     const task = taskId ? this.deps.core.tasks.get(taskId) : undefined;
     const helmProject = task?.projectId ? this.deps.core.getProject(task.projectId) : undefined;
     if (task) {
       const mappings = Object.entries(config.projectMappings);
       for (const key of [task.projectId, helmProject?.slug, task.origin?.channelOrRepo]) {
         if (!key) continue;
-        const match = mappings.find(([name]) => name === key) ??
-          mappings.find(([name]) => name.toLowerCase() === key.toLowerCase());
+        const match = mappings.find(([name]) => name === key) ?? mappings.find(([name]) => name.toLowerCase() === key.toLowerCase());
         if (match) return match[1];
       }
     }
     if (config.defaultProject) return config.defaultProject;
-    const discovered = this.readDiscoveredProjects(config);
     if (task) {
       for (const key of [helmProject?.slug, helmProject?.name, task.origin?.channelOrRepo]) {
-        if (!key) continue;
-        const auto = this.matchDiscoveredProject(key, discovered);
-        if (auto) return auto.workspaceRoot;
+        const auto = key ? this.matchProject(key, this.knownProjects) : undefined;
+        if (auto) return auto.workspaceRoot || auto.id;
       }
     }
-    if (discovered.length === 1) return discovered[0]!.workspaceRoot;
     return undefined;
-  }
-
-  resolveProject(explicitProject?: string, ctx?: ToolContext): string {
-    const config = this.getConfig();
-    if (explicitProject) {
-      const discovered = this.readDiscoveredProjects(config);
-      const matched = this.matchDiscoveredProject(explicitProject, discovered);
-      return matched ? matched.workspaceRoot : explicitProject;
-    }
-    const project = this.mappedProject(config, ctx?.taskId);
-    if (project) return project;
-    throw new HelmError("bad_request", `Pass project or configure a default project or project mapping in ${SETTINGS}.`);
-  }
-
-  private async readThreads(config: T3CodeConfig, project: string, signal?: AbortSignal): Promise<unknown[]> {
-    const result = await this.execute(this.binary(config),
-      ["thread", "list", ...baseDirArgs(config), "--project", project, "--json"], { timeoutMs: COMMAND_TIMEOUT_MS, signal });
-    this.checkExit("thread list", result);
-    return z.array(z.unknown()).parse(JSON.parse(result.stdout));
-  }
-
-  async listThreads(input: z.infer<typeof listInput>, ctx?: ToolContext) {
-    const config = this.enabledConfig();
-    const project = this.resolveProject(input.project, ctx);
-    const threads = await this.readThreads(config, project, ctx?.signal);
-    return threads.flatMap((entry) => {
-      const parsed = T3CodeThreadSummary.safeParse(entry);
-      if (!parsed.success) return [];
-      return [{ ...threadListExtras.parse(entry), ...parsed.data }];
-    }).slice(0, Math.min(input.limit ?? 20, 50));
-  }
-
-  async startThread(input: z.infer<typeof startInput>, ctx?: ToolContext) {
-    const config = this.enabledConfig();
-    const project = this.resolveProject(input.project, ctx);
-    if (!positional.safeParse(project).success) throw new HelmError("bad_request", "The T3 Code project must be nonempty and cannot start with a dash.");
-    const provider = input.provider ?? config.defaultProvider;
-    const model = input.model ?? config.defaultModel;
-    const worktree = input.worktree ?? config.defaultWorktree;
-    const options = Array.isArray(input.options) ? input.options : Object.entries(input.options ?? {}).map(([id, value]) => `${id}=${value}`);
-    if (input.provider && !model) throw new HelmError("bad_request", "Pass a model when specifying a T3 Code provider.");
-    if (options.length && (!provider || !model)) throw new HelmError("bad_request", "T3 Code model options require both a provider and a model.");
-    const args = [
-      ...(input.title ? ["--title", input.title] : []),
-      ...(input.generateTitle ? ["--generate-title"] : []),
-      ...(provider && model ? ["--provider", provider] : []),
-      ...(model ? ["--model", model] : []),
-      ...options.flatMap((option) => ["--option", option]),
-      ...(worktree ? ["--worktree", worktree] : []),
-      ...(input.branch ? ["--branch", input.branch] : []),
-    ];
-    const result = await this.submit(config, "start", args, project, input, ctx);
-    if (ctx?.taskId && result.threadId) {
-      try {
-        this.deps.core.addBreadcrumb({
-          taskId: ctx.taskId, kind: "note", label: `Delegated to T3 Code: ${input.title ?? result.threadId}`.slice(0, 300),
-          actorId: ctx.roleId ?? "owner",
-          payload: { integration: "t3_code", threadId: result.threadId, link: result.link, project, status: result.status },
-        });
-      } catch (error) {
-        this.deps.logger?.warn("could not record T3 Code task breadcrumb", { error: errorMessage(error) });
-      }
-    }
-    return result;
-  }
-
-  async sendThread(input: z.infer<typeof sendInput>, ctx?: ToolContext) {
-    const config = this.enabledConfig();
-    return this.submit(config, "send", [], positional.parse(input.threadId), input, ctx);
-  }
-
-  private async submit(config: T3CodeConfig, command: "start" | "send", args: string[], target: string,
-    input: { wait?: boolean; message: string }, ctx?: ToolContext) {
-    const wait = input.wait ?? config.waitByDefault;
-    const result = await this.execute(this.binary(config),
-      ["thread", command, ...baseDirArgs(config), ...args, ...(wait ? ["--wait"] : []), "--json", target, "-"],
-      { stdin: input.message, timeoutMs: wait ? config.waitTimeoutMs : COMMAND_TIMEOUT_MS, signal: ctx?.signal });
-    const waiting = wait && result.exitCode === 2;
-    if (!waiting) this.checkExit(`thread ${command}`, result);
-    const output = result.stdout.trim();
-    let body: z.infer<typeof threadOutput>;
-    try {
-      body = threadOutput.parse(JSON.parse(output));
-    } catch (error) {
-      if (!waiting) throw new Error(`t3 thread ${command} returned invalid JSON: ${errorMessage(error)}`);
-      body = { detail: (output || result.stderr.trim()).slice(0, 4000) };
-    }
-    const threadId = body.threadId ?? (command === "send" ? target : undefined);
-    let link = body.link ?? undefined;
-    // The CLI's wait response carries a run result without a thread link.
-    if (!link && threadId) {
-      try {
-        const detail = await this.showThread({ threadId, messages: 0 }, ctx);
-        const parsed = showLink.safeParse(detail);
-        if (parsed.success) link = parsed.data.thread.link ?? undefined;
-      } catch {
-        // A failed lookup must not turn a submitted message into a failed call.
-      }
-    }
-    return {
-      ...body, threadId, link,
-      status: waiting ? "waiting_input" : wait ? "completed" : typeof body.status === "string" ? body.status : "queued",
-    };
-  }
-
-  async showThread(input: z.infer<typeof showInput>, ctx?: ToolContext) {
-    const config = this.enabledConfig();
-    const result = await this.execute(this.binary(config), [
-      "thread", "show", ...baseDirArgs(config),
-      ...(input.messages !== undefined ? ["--messages", String(input.messages)] : []), "--json", positional.parse(input.threadId),
-    ], { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx?.signal });
-    this.checkExit("thread show", result);
-    const output = JSON.parse(result.stdout) as unknown;
-    if (result.stdout.length <= MAX_SHOW_CHARS) return output;
-    const detail = z.object({ thread: z.unknown(), messages: z.array(z.unknown()), error: z.unknown() }).parse(output);
-    const messages = [];
-    let remaining = MAX_SHOW_CHARS;
-    for (const entry of detail.messages.slice().reverse()) {
-      const encoded = JSON.stringify(entry);
-      if (encoded.length > remaining) {
-        if (!messages.length) messages.push({ preview: encoded.slice(0, remaining) });
-        break;
-      }
-      messages.push(entry);
-      remaining -= encoded.length;
-    }
-    return { ...detail, messages: messages.reverse(), truncated: true };
-  }
-
-  /** Registered, enabled T3 Code MCP servers this role may call. */
-  t3McpServers(role?: Pick<AgentRole, "allowedMcpServers">): T3McpServerCandidate[] {
-    let servers: readonly T3McpServerCandidate[] = [];
-    try {
-      servers = this.deps.mcpServers?.() ?? [];
-    } catch {
-      return [];
-    }
-    return detectT3McpServers(servers, this.deps.mcpTools)
-      .filter((server) => !role || roleAllowsMcpServer(role, server.id));
   }
 
   promptSection(role: AgentRole, thread: Thread): string | undefined {
     const config = this.getConfig();
-    const mcp = this.t3McpServers(role);
-    if (!config.enabled && !mcp.length) return undefined;
-    const lines: (string | false | undefined)[] = ["## T3 Code delegation"];
-    if (mcp.length) {
-      const named = mcp.map((server) => server.name && server.name !== server.id ? `${server.id} (${server.name})` : server.id).join(", ");
-      lines.push(
-        `T3 Code is available through registered MCP server${mcp.length === 1 ? "" : "s"}: ${named}.`,
-        `For coding, PR, merge, debugging, and repository tasks, prefer the registered T3 Code MCP server${mcp.length === 1 ? "" : "s"} (${mcp.map((s) => s.id).join(", ")}) via mcp_call: t3_project_list to find the project, t3_thread_launch to start work, t3_thread_send for follow-ups, and t3_thread_read to read results.`,
-        "Helm automatically watches any t3_thread_launch or t3_thread_send run in the background and will wake this thread with the final result when it finishes—share the thread link and end your turn without polling t3_thread_wait.",
-      );
-      if (config.enabled) {
-        lines.push("Secondary fallback only: the local t3 CLI tools (helm_t3_thread_start, helm_t3_thread_send, helm_t3_thread_show, helm_t3_thread_list) are also enabled. Use them only when no registered T3 Code MCP server covers the project; never prefer them over the T3 Code MCP server.");
-      }
-    } else {
-      lines.push(
-        "T3 Code is enabled on this pod for coding, PR, merge, debugging, and repository tasks.",
-        "Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start. Follow up with helm_t3_thread_send, helm_t3_thread_show, or helm_t3_thread_list.",
-        "Use wait: true for short, bounded tasks such as merging main or inspecting a repo. Use wait: false for longer builds and features, and share the returned T3 Code thread link with the user.",
-      );
-    }
-    if (config.enabled) {
-      const project = this.mappedProject(config, thread.taskId);
-      const discovered = this.readDiscoveredProjects(config);
-      lines.push(
-        project && `T3 Code project for this thread: ${project}`,
-        discovered.length > 0 && `Available T3 Code projects on this pod: ${discovered.slice(0, 12).map((p) => `${p.title} (${p.workspaceRoot})`).join(", ")}`,
-        config.defaultWorktree && `Default worktree: ${config.defaultWorktree}`,
-        config.defaultProvider && `Default provider: ${config.defaultProvider}`,
-        config.defaultModel && `Default model: ${config.defaultModel}`,
-        config.delegationGuidance,
-      );
-    }
+    const servers = this.t3McpServers(role);
+    if (!servers.length) return undefined;
+    const many = servers.length > 1;
+    const named = servers.map((s) => s.name && s.name !== s.id ? `${s.id} (${s.name})` : s.id).join(", ");
+    const primary = servers[0]!.id;
+    const project = this.projectFor(config, thread.taskId);
+    const mappings = Object.entries(config.projectMappings);
+    const lines: (string | false | undefined)[] = [
+      "## T3 Code delegation",
+      `T3 Code is connected through the MCP server${many ? "s" : ""} ${named}${many ? `; use ${primary} unless the project lives elsewhere` : ""}.`,
+      `For coding, PR, merge, debugging, and repository tasks, delegate to T3 Code with mcp_call on ${primary}: t3_project_list to find the project, t3_environment_links to see linked machines (pass a link's environmentId to act on that machine), t3_thread_launch to start work, t3_thread_send for follow-ups, and t3_thread_read to read results.`,
+      "Helm's T3McpWatcher automatically watches every t3_thread_launch and t3_thread_send run and wakes this thread with the final result when it finishes. Share the T3 thread link and end your turn; do not poll t3_thread_wait.",
+      project && `T3 Code project for this thread: ${project}`,
+      mappings.length > 0 && `Project map (Helm project or repo → T3 project): ${mappings.map(([k, v]) => `${k} → ${v}`).join("; ")}`,
+      this.knownProjects.length > 0 && `Known T3 Code projects: ${this.knownProjects.slice(0, 12).map((p) => p.workspaceRoot ? `${p.title} (${p.workspaceRoot})` : p.title).join(", ")}`,
+      config.defaultWorktree && `Default worktree base for t3_thread_launch: ${config.defaultWorktree}`,
+      config.defaultProvider && `Default provider: ${config.defaultProvider}`,
+      config.defaultModel && `Default model: ${config.defaultModel}`,
+      config.delegationGuidance,
+    ];
+    // Keep the project list fresh for later prompts without blocking this one.
+    if (!this.cache) void this.status().catch(() => undefined);
     return lines.filter(Boolean).join("\n");
   }
-}
-
-export function registerT3CodeTools(registry: ToolRegistry, t3: T3CodeIntegration): void {
-  function register<I>(suffix: string, description: string, input: z.ZodType<I>, readOnly: boolean,
-    run: (input: I, ctx: ToolContext) => Promise<unknown>) {
-    const policyName = `helm.t3.${suffix}`;
-    registry.register({
-      name: `helm_t3_${suffix.replaceAll(".", "_")}`, policyName, title: description, description, input, readOnly,
-      riskClass: readOnly ? "read" : "low_write",
-      enabled: () => t3.isEnabled(),
-      disabledMessage: DISABLED,
-      run,
-    });
-  }
-  register("status", "Check local T3 Code CLI and service availability.", statusInput, true, (p) => t3.status(p.refresh));
-  register("thread.list", "List recent T3 Code threads in a project.", listInput, true, (p, ctx) => t3.listThreads(p, ctx));
-  register("thread.show", "Read a T3 Code thread and its latest messages.", showInput, true, (p, ctx) => t3.showThread(p, ctx));
-  register("thread.start", "Delegate work by starting a T3 Code thread.", startInput, false, (p, ctx) => t3.startThread(p, ctx));
-  register("thread.send", "Send a follow-up message to a T3 Code thread.", sendInput, false, (p, ctx) => t3.sendThread(p, ctx));
 }

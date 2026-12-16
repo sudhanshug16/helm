@@ -45,7 +45,7 @@ describe("redaction", () => {
     const names = [
       "helm_browser_action", "helm_browser_open", "helm_browser_close", "helm_browser_tabs", "helm_thread_send", "helm_thread_reply",
       "helm_task_get", "helm_task_create", "helm_debug_chat", "helm_user_activity", "helm_dictation_dictionary_add",
-      "helm_t3_thread_send", "helm_t3_thread_start", "helm_handoff", "helm_hub_info", "helm_point_context",
+      "helm_handoff", "helm_hub_info", "helm_point_context",
     ];
     const text = `called ${names.join(", ")} and <helm_point_context>page</helm_point_context> then mcp__helm__helm_task_get`;
     expect(redactDiagText(text)).toBe(text);

@@ -152,6 +152,59 @@ describe("listeners", () => {
     expect(await reachable(tailUrl)).toBe(false);
   });
 
+  test.skipIf(!extraIp)("late-arriving Tailscale IP: the watcher binds it, re-advertises the pod, never double-binds, and stop() closes it", async () => {
+    const ip = extraIp!;
+    let current: string | undefined;
+    let detections = 0;
+    d = await startDaemon({
+      config: { host: "auto", tailscale: true },
+      detectTailscaleIp: async () => (detections++, current),
+      tailscaleWatch: { fastMs: 20, slowMs: 20, fastWindowMs: 60_000 },
+    });
+    const port = d.daemon.port;
+    const loopUrl = `http://127.0.0.1:${port}`;
+    const tailUrl = `http://${ip}:${port}`;
+    expect(d.daemon.listeners.map((l) => l.kind)).toEqual(["loopback"]);
+    expect(d.daemon.advertisedUrl).toBe(loopUrl);
+    expect((await d.rpc("mesh.join_info")).reachable).toBe(false);
+
+    // Tailscale comes up after helmd booted: the background watcher picks it up.
+    current = ip;
+    const deadline = Date.now() + 3000;
+    while (d.daemon.listeners.length < 2 && Date.now() < deadline) await Bun.sleep(10);
+    expect(d.daemon.listeners.map((l) => [l.kind, l.url])).toEqual([["loopback", loopUrl], ["tailnet", tailUrl]]);
+    expect(d.daemon.advertisedUrl).toBe(tailUrl);
+    const viaTail = await health(tailUrl, { authorization: `Bearer ${OWNER_TOKEN}` });
+    expect(viaTail.body.listen).toEqual([loopUrl, tailUrl]);
+    expect(viaTail.body.advertiseUrl).toBe(tailUrl);
+    const info = await d.rpc("mesh.join_info");
+    expect(info.reachable).toBe(true);
+    expect(info.advertiseUrl).toBe(tailUrl);
+    const self = d.daemon.core.listPods().pods.find((p) => p.id === d!.daemon.core.podId);
+    expect(self?.baseUrl).toBe(tailUrl);
+
+    // Later ticks see the same address and leave the listener alone.
+    const before = detections;
+    while (detections < before + 3) await Bun.sleep(10);
+    expect(await d.daemon.refreshTailscaleListener()).toBe(false);
+    expect(d.daemon.listeners.filter((l) => l.kind === "tailnet")).toHaveLength(1);
+
+    await d.stop();
+    d = undefined;
+    expect(await reachable(loopUrl)).toBe(false);
+    expect(await reachable(tailUrl)).toBe(false);
+  });
+
+  test("late-arriving Tailscale IP that can't be bound keeps loopback and reports why", async () => {
+    let current: string | undefined;
+    d = await startDaemon({ config: { host: "auto", tailscale: true }, detectTailscaleIp: async () => current, tailscaleWatch: false });
+    expect(await d.daemon.refreshTailscaleListener()).toBe(false);
+    current = "203.0.113.7";
+    expect(await d.daemon.refreshTailscaleListener()).toBe(false);
+    expect(d.daemon.listeners.map((l) => l.kind)).toEqual(["loopback"]);
+    expect((await d.rpc("mesh.join_info")).warning).toContain("could not listen on its Tailscale address");
+  });
+
   test("auto mode keeps serving loopback when the Tailscale address can't be bound", async () => {
     // TEST-NET-3: never assigned to this machine, so binding fails with EADDRNOTAVAIL.
     d = await startDaemon({ config: { host: "auto", tailscale: true }, detectTailscaleIp: async () => "203.0.113.7" });

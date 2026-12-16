@@ -94,7 +94,7 @@ import { CliRunner } from "./tools/cli-runner";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-log";
 import { redactDiagText, type PodDiagnosticsBundle, type RotatingDiagLog } from "@helm/protocol";
-import { registerT3CodeTools, T3CodeIntegration, type T3CodeCommandRunner } from "./integrations/t3-code";
+import { T3CodeIntegration } from "./integrations/t3-code";
 import { T3McpWatcher } from "./integrations/t3-mcp-watcher";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
@@ -126,12 +126,16 @@ export interface HelmDaemonOptions {
   background?: boolean;
   /** This machine's Tailscale IPv4 (default: network interfaces, then `tailscale ip -4`). Injected by tests. */
   detectTailscaleIp?: () => Promise<string | undefined>;
+  /**
+   * `auto` mode's background Tailscale watcher (binds a late-arriving tailnet IP).
+   * Default: every 5 s for 2 minutes, then every 30 s. `false` disables it.
+   */
+  tailscaleWatch?: false | { fastMs?: number; slowMs?: number; fastWindowMs?: number };
   /** Backfill chunk sizes / progress pacing (tests shrink these). */
   meshSync?: Partial<SyncTuning>;
   /** How long `mesh.add_peer` waits for the initial backfill before returning `syncing: true` (default 2000 ms). */
   addPeerWaitMs?: number;
   updateInstaller?: InstallerHooks;
-  t3CodeRunner?: T3CodeCommandRunner;
   /**
    * Seed the Main agent + catch-all routing rule on a pod with no agents
    * (default true; `HELM_SEED_MAIN_AGENT=0` also disables it).
@@ -245,6 +249,8 @@ export class HelmDaemon {
   /** `http://<tailscale-ip>:<port>` detected at startup when no advertise URL is configured. */
   private detectedAdvertiseUrl?: string;
   private tailscaleIp?: string;
+  private tailscaleWatchTimer?: ReturnType<typeof setTimeout>;
+  private tailscaleChecking = false;
   /** Serializes live mesh pairing changes (token adoption is all-or-nothing). */
   private pairing: Promise<unknown> = Promise.resolve();
 
@@ -497,11 +503,7 @@ export class HelmDaemon {
       reloadSlack: () => this.slack.reload(true),
     });
     this.tools = new ToolRegistry(this.core, this.authz);
-    this.t3Code = new T3CodeIntegration({
-      core: this.core, env, logger: this.logger, runner: opts.t3CodeRunner,
-      mcpServers: () => this.mcpClients.list(),
-      mcpTools: (serverId) => this.mcpClients.cachedTools(serverId)?.map((tool) => tool.name),
-    });
+    this.t3Code = new T3CodeIntegration({ core: this.core, mcp: this.mcpClients, secrets: this.secrets, logger: this.logger });
     this.t3McpWatcher = new T3McpWatcher({ core: this.core, mcp: this.mcpClients, logger: this.logger });
     this.dictation = new DictationService({
       core: this.core,
@@ -521,7 +523,6 @@ export class HelmDaemon {
     });
     registerClipsTools(this.tools, this.clips);
     registerDebugTools(this.tools, this);
-    registerT3CodeTools(this.tools, this.t3Code);
     registerCoreTools(this.tools, {
       core: this.core,
       browser: this.browser,
@@ -635,30 +636,109 @@ export class HelmDaemon {
     if (!this.config.tailscale) return;
     const auto = isAutoHost(this.config.host);
     if (!auto && this.config.advertiseUrl) return;
-    let ip: string | undefined;
-    try {
-      ip = await (this.opts.detectTailscaleIp ?? detectTailscaleIpv4)();
-    } catch (e) {
-      this.logger.warn("Tailscale detection failed", { error: errorMessage(e) });
-    }
+    const ip = await this.detectTailscale();
     if (!ip) return;
     this.tailscaleIp = ip;
-    const tailnetUrl = httpUrl(ip, this.port);
     if (auto) {
-      try {
-        this.servers.push({ server: this.listen(ip, this.port), host: ip, kind: "tailnet" });
-      } catch (e) {
-        this.tailnetBindError = errorMessage(e);
-        this.logger.warn("could not listen on the Tailscale address; serving loopback only", { url: tailnetUrl, error: this.tailnetBindError });
-        return;
-      }
-    } else {
-      const host = this.config.host;
-      if (host !== "0.0.0.0" && host !== "::" && host !== ip) return;
+      this.bindTailnet(ip);
+      return;
     }
+    const host = this.config.host;
+    if (host !== "0.0.0.0" && host !== "::" && host !== ip) return;
     if (this.config.advertiseUrl) return;
-    this.detectedAdvertiseUrl = tailnetUrl;
-    this.logger.info("advertising Tailscale URL", { url: tailnetUrl });
+    this.detectedAdvertiseUrl = httpUrl(ip, this.port);
+    this.logger.info("advertising Tailscale URL", { url: this.detectedAdvertiseUrl });
+  }
+
+  private async detectTailscale(): Promise<string | undefined> {
+    try {
+      return await (this.opts.detectTailscaleIp ?? detectTailscaleIpv4)();
+    } catch (e) {
+      this.logger.warn("Tailscale detection failed", { error: errorMessage(e) });
+      return undefined;
+    }
+  }
+
+  /** The current tailnet listener (`auto` mode), if bound. */
+  private get tailnetListener() {
+    return this.servers.find((s) => s.kind === "tailnet");
+  }
+
+  /**
+   * Listen on `<ip>:<port>` with the shared handlers and advertise it. Returns
+   * false (recording why) when the address can't be bound, e.g. EADDRINUSE.
+   */
+  private bindTailnet(ip: string): boolean {
+    const tailnetUrl = httpUrl(ip, this.port);
+    try {
+      this.servers.push({ server: this.listen(ip, this.port), host: ip, kind: "tailnet" });
+    } catch (e) {
+      this.tailnetBindError = errorMessage(e);
+      this.logger.warn("could not listen on the Tailscale address; serving loopback only", { url: tailnetUrl, error: this.tailnetBindError });
+      return false;
+    }
+    this.tailnetBindError = undefined;
+    if (!this.config.advertiseUrl) {
+      this.detectedAdvertiseUrl = tailnetUrl;
+      this.logger.info("advertising Tailscale URL", { url: tailnetUrl });
+    }
+    return true;
+  }
+
+  /**
+   * `auto` mode: keep watching for the Tailscale address so a helmd that booted
+   * before `tailscale0` came up (or whose tailnet IP changed) starts serving
+   * the tailnet without a restart. Polls fast for the first minutes, then slow.
+   */
+  private startTailscaleWatch(): void {
+    const tuning = this.opts.tailscaleWatch;
+    if (tuning === false || !this.config.tailscale || !isAutoHost(this.config.host)) return;
+    const fastMs = tuning?.fastMs ?? 5_000;
+    const slowMs = tuning?.slowMs ?? 30_000;
+    const fastUntil = Date.now() + (tuning?.fastWindowMs ?? 2 * 60_000);
+    const schedule = () => {
+      if (!this.server) return;
+      this.tailscaleWatchTimer = setTimeout(() => {
+        void this.refreshTailscaleListener().finally(schedule);
+      }, Date.now() < fastUntil ? fastMs : slowMs);
+      this.tailscaleWatchTimer.unref?.();
+    };
+    schedule();
+  }
+
+  /**
+   * One watcher tick: when the detected Tailscale IP isn't bound yet, bind it
+   * (dropping a listener on a stale tailnet IP) and re-advertise this pod.
+   * Returns true when a new listener was bound.
+   */
+  async refreshTailscaleListener(): Promise<boolean> {
+    if (!this.server || this.tailscaleChecking) return false;
+    this.tailscaleChecking = true;
+    try {
+      const ip = await this.detectTailscale();
+      if (!ip || !this.server) return false;
+      const current = this.tailnetListener;
+      if (current?.host === ip) return false;
+      this.tailscaleIp = ip;
+      if (current) {
+        this.servers.splice(this.servers.indexOf(current), 1);
+        current.server.stop(true);
+        this.logger.info("closed listener on stale Tailscale address", { url: httpUrl(current.host, this.port) });
+      }
+      if (!this.bindTailnet(ip)) return false;
+      this.logger.info("bound late-arriving Tailscale listener", {
+        area: "app", url: httpUrl(ip, this.port), urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl,
+      });
+      try {
+        this.mesh.registerSelf();
+      } catch (e) {
+        this.logger.warn("could not re-register this pod after binding Tailscale", { error: errorMessage(e) });
+      }
+      this.syncSharedPods();
+      return true;
+    } finally {
+      this.tailscaleChecking = false;
+    }
   }
 
   /* ================================ mesh pairing ============================ */
@@ -699,10 +779,10 @@ export class HelmDaemon {
   private unreachableHint(advertiseUrl: string, auto: boolean): string {
     const ts = this.tailscaleIp;
     if (auto && ts && this.tailnetBindError) {
-      return `helmd could not listen on its Tailscale address http://${ts}:${this.port} (${this.tailnetBindError}), so it serves 127.0.0.1 only. Restart helmd once Tailscale is up.`;
+      return `helmd could not listen on its Tailscale address http://${ts}:${this.port} (${this.tailnetBindError}), so it serves 127.0.0.1 only for now. helmd keeps retrying and binds it as soon as it can.`;
     }
     if (auto && !this.config.tailscale) return `HELM_TAILSCALE=0, so helmd listens on 127.0.0.1 only. Unset it (with Tailscale running) or set HELM_HOST and HELM_ADVERTISE_URL so other pods can reach this one.`;
-    if (auto) return `No Tailscale address found, so helmd listens on 127.0.0.1 only. Start Tailscale and restart helmd so other pods can reach it.`;
+    if (auto) return `No Tailscale address found, so helmd listens on 127.0.0.1 only. Start Tailscale; helmd binds the Tailscale address automatically once it appears.`;
     if (ts) return `HELM_HOST=${this.config.host} keeps helmd on that address only. Unset HELM_HOST so it also listens on Tailscale (http://${ts}:${this.port}).`;
     return `This pod advertises ${advertiseUrl}, which other machines cannot reach. Unset HELM_HOST and run Tailscale, or set HELM_ADVERTISE_URL to an address peers can reach.`;
   }
@@ -1038,6 +1118,7 @@ export class HelmDaemon {
     this.mesh.electAnchor();
     this.reconcileMesh();
     this.syncSharedPods();
+    this.startTailscaleWatch();
     if (this.opts.background !== false) {
       this.mesh.start();
       this.autoCorrector.start();
@@ -1073,6 +1154,8 @@ export class HelmDaemon {
   async stop(): Promise<void> {
     if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
+    clearTimeout(this.tailscaleWatchTimer);
+    this.tailscaleWatchTimer = undefined;
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();
     this.internalEvents.stop();

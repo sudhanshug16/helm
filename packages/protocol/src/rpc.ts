@@ -112,7 +112,7 @@ import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
 import { AuthzVerdictRecord, HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
-import { T3CodeConfig, T3CodeConfigPatch, T3CodeDetection } from "./t3-code";
+import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus } from "./t3-code";
 import { DeviceTabSnapshot, PodBrowserTab, PodTabsSnapshot, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
@@ -554,26 +554,18 @@ export const DaemonSystemMethods = {
   ),
   "integrations.t3_code.get": method(
     z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
-    z.object({ config: T3CodeConfig, detection: T3CodeDetection }),
-    "Read the optional T3 Code integration settings and local CLI detection snapshot.",
+    z.object({ config: T3CodeConfig, status: T3CodeStatus }),
+    "Read the T3 Code (MCP) integration settings and the live MCP connection status (projects, linked machines).",
   ),
   "integrations.t3_code.set": method(
     z.object({ config: T3CodeConfigPatch }),
-    z.object({ config: T3CodeConfig, detection: T3CodeDetection }),
-    "Update the optional T3 Code integration settings (disabled by default).",
+    z.object({ config: T3CodeConfig, status: T3CodeStatus }),
+    "Update the T3 Code (MCP) integration settings (disabled by default).",
   ),
-  "integrations.t3_code.test": method(
-    z.object({
-      config: T3CodeConfigPatch.optional(),
-      project: optionalText,
-    }).default({}),
-    z.object({
-      ok: z.boolean(),
-      detection: T3CodeDetection,
-      sampleThreadCount: z.number().int().nonnegative().optional(),
-      error: z.string().optional(),
-    }),
-    "Verify the T3 Code CLI connection (and optional project thread listing) without modifying saved settings.",
+  "integrations.t3_code.connect": method(
+    T3CodeConnectInput,
+    z.object({ config: T3CodeConfig, status: T3CodeStatus, server: McpServerConfig }),
+    "Adopt a registered T3 Code MCP server, or register/update an HTTP one (optional bearer token or OAuth), and enable T3 Code on it.",
   ),
   "slack.session.sync": method(
     SlackSessionSyncInput,

@@ -94,7 +94,7 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
 
 /**
  * True for `helm_`-prefixed values that look like credentials rather than identifiers. Helm tool names,
- * settings keys and tags are lowercase snake_case words (`helm_thread_send`, `helm_t3_thread_send`,
+ * settings keys and tags are lowercase snake_case words (`helm_thread_send`, `helm_hub_info`,
  * `helm_point_context`); tokens carry random material: uppercase letters (base64 / base64url), a long
  * segment mixing letters and digits or made of digits (hex, ULIDs), or one very long segment.
  */

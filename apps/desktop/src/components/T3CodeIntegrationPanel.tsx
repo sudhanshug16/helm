@@ -1,48 +1,29 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, FlaskConical, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
+import { ChevronDown, Link2, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import type { DaemonSystemOutput, Project, T3CodeConfig, T3CodeConfigPatch, T3CodeDetection } from "@helm/protocol";
+import type { Project, T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus } from "@helm/protocol";
 import { activeProjects } from "../lib/presentation";
 import { errorText, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { cx, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "./ui";
 
 /* ------------------------------- pure helpers ------------------------------ */
 
-export type T3CodeSnapshot = { config: T3CodeConfig; detection: T3CodeDetection };
-export type T3CodeTestResult = DaemonSystemOutput<"integrations.t3_code.test">;
+export type T3CodeSnapshot = { config: T3CodeConfig; status: T3CodeStatus };
 type CallSystem = HelmState["callSystem"];
 
-export const T3_WAIT_MIN_S = 5;
-export const T3_WAIT_MAX_S = 600;
-export const T3_DEFAULT_WAIT_TIMEOUT_MS = 180_000;
-const OPTIONAL_KEYS = ["defaultProject", "defaultProvider", "defaultModel", "defaultWorktree", "delegationGuidance", "binaryPath", "baseDir"] as const;
+const OPTIONAL_KEYS = ["defaultProject", "defaultProvider", "defaultModel", "defaultWorktree", "delegationGuidance"] as const;
 type OptionalKey = (typeof OPTIONAL_KEYS)[number];
 
-/** Editable form state: plain strings (blank = unset) and ordered mapping rows. */
+/** Editable delegation defaults: plain strings (blank = unset) and ordered mapping rows. */
 export type T3CodeDraft = Record<OptionalKey, string> & {
   enabled: boolean;
-  waitByDefault: boolean;
-  /** Seconds, as typed. */
-  waitTimeoutSeconds: string;
   /** `custom` marks rows typed as a free-form key (e.g. `owner/repo`) instead of picked from Helm projects. */
   mappings: { key: string; value: string; custom?: boolean }[];
 };
 
 export function t3Draft(config: T3CodeConfig): T3CodeDraft {
   const strings = Object.fromEntries(OPTIONAL_KEYS.map((key) => [key, config[key] ?? ""])) as Record<OptionalKey, string>;
-  return {
-    ...strings,
-    enabled: config.enabled,
-    waitByDefault: config.waitByDefault,
-    waitTimeoutSeconds: String(Math.round(config.waitTimeoutMs / 1000)),
-    mappings: Object.entries(config.projectMappings).map(([key, value]) => ({ key, value })),
-  };
-}
-
-export function waitTimeoutMs(seconds: string, fallbackMs = T3_DEFAULT_WAIT_TIMEOUT_MS): number {
-  const value = Number(seconds);
-  if (!seconds.trim() || !Number.isFinite(value)) return fallbackMs;
-  return Math.round(Math.min(T3_WAIT_MAX_S, Math.max(T3_WAIT_MIN_S, value))) * 1000;
+  return { ...strings, enabled: config.enabled, mappings: Object.entries(config.projectMappings).map(([key, value]) => ({ key, value })) };
 }
 
 /** Complete rows only; a later duplicate key wins. */
@@ -70,60 +51,69 @@ export function mappingIssue(rows: T3CodeDraft["mappings"]): string | undefined 
   return undefined;
 }
 
-/** Full patch describing the draft: blank optional fields become `null` so the daemon clears them. */
-export function t3FullPatch(draft: T3CodeDraft, fallbackTimeoutMs?: number): T3CodeConfigPatch {
-  const patch: T3CodeConfigPatch = {
-    enabled: draft.enabled,
-    projectMappings: mappingRecord(draft.mappings),
-    waitByDefault: draft.waitByDefault,
-    waitTimeoutMs: waitTimeoutMs(draft.waitTimeoutSeconds, fallbackTimeoutMs),
-  };
-  for (const key of OPTIONAL_KEYS) patch[key] = draft[key].trim() || null;
-  return patch;
-}
-
 const sameRecord = (a: Record<string, string>, b: Record<string, string>) => {
   const ak = Object.keys(a);
   return ak.length === Object.keys(b).length && ak.every((key) => b[key] === a[key]);
 };
 
 /**
- * Minimal patch for Save: only fields that differ from the saved config, with
- * `null` for cleared overrides. `enabled` is saved by the toggle, never here.
+ * Minimal patch for Save: only delegation defaults that differ from the saved
+ * config, with `null` for cleared overrides. `enabled` is saved by the toggle.
  */
 export function t3SavePatch(saved: T3CodeConfig, draft: T3CodeDraft): T3CodeConfigPatch {
-  const full = t3FullPatch(draft, saved.waitTimeoutMs);
   const patch: T3CodeConfigPatch = {};
-  for (const key of OPTIONAL_KEYS) if ((saved[key] ?? null) !== full[key]) patch[key] = full[key];
-  if (!sameRecord(saved.projectMappings, full.projectMappings ?? {})) patch.projectMappings = full.projectMappings;
-  if (saved.waitByDefault !== full.waitByDefault) patch.waitByDefault = full.waitByDefault;
-  if (saved.waitTimeoutMs !== full.waitTimeoutMs) patch.waitTimeoutMs = full.waitTimeoutMs;
+  for (const key of OPTIONAL_KEYS) {
+    const next = draft[key].trim() || null;
+    if ((saved[key] ?? null) !== next) patch[key] = next;
+  }
+  const mappings = mappingRecord(draft.mappings);
+  if (!sameRecord(saved.projectMappings, mappings)) patch.projectMappings = mappings;
   return patch;
 }
 
-/** Header status pill: calm when off, explicit about a missing CLI when on. */
-export function t3StatusBadge(config: Pick<T3CodeConfig, "enabled">, detection?: Pick<T3CodeDetection, "available">): { label: string; tone: Tone } {
-  if (!config.enabled) return { label: "Optional · Off", tone: "quiet" };
-  return detection?.available ? { label: "Connected", tone: "ok" } : { label: "CLI not found", tone: "warn" };
-}
-
-/** Compact pod detection facts, e.g. `["t3 v0.1.16", "Service installed", "T3 Connect on"]`. */
-export function t3DetectionSummary(detection: T3CodeDetection): string[] {
-  if (!detection.available) return ["t3 CLI not detected on this pod"];
-  return [
-    detection.cliVersion ? `t3 v${detection.cliVersion.replace(/^v/, "")}` : "t3 CLI",
-    detection.serviceInstalled ? `Service installed${detection.serviceVersion ? ` (v${detection.serviceVersion.replace(/^v/, "")})` : ""}` : "CLI only",
-    ...(detection.connectEnabled ? ["T3 Connect on"] : []),
-    ...(detection.projects?.length ? [`${detection.projects.length} ${detection.projects.length === 1 ? "project" : "projects"}`] : []),
-  ];
-}
-
-/** True when any optional override is set — i.e. the user has customized beyond the zero-config defaults. */
+/** True when any delegation default is set beyond the zero-config defaults. */
 export function hasCustomT3Overrides(config: T3CodeConfig): boolean {
-  return OPTIONAL_KEYS.some((key) => !!config[key]?.trim())
-    || Object.keys(config.projectMappings ?? {}).length > 0
-    || config.waitByDefault
-    || config.waitTimeoutMs !== T3_DEFAULT_WAIT_TIMEOUT_MS;
+  return OPTIONAL_KEYS.some((key) => !!config[key]?.trim()) || Object.keys(config.projectMappings ?? {}).length > 0;
+}
+
+/** Header pill: `Connected` / `Offline` / `Not configured`. */
+export function t3StatusBadge(status: Pick<T3CodeStatus, "connected" | "serverName" | "detectedServers">): { label: string; tone: Tone } {
+  if (status.connected) return { label: "Connected", tone: "ok" };
+  if (status.serverName || status.detectedServers.length) return { label: "Offline", tone: "warn" };
+  return { label: "Not configured", tone: "quiet" };
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** Compact connection facts, e.g. `["t3code_jalebi", "2 projects", "1 linked machine"]`. */
+export function t3StatusSummary(status: T3CodeStatus): string[] {
+  if (!status.serverName) return ["No T3 Code MCP server connected"];
+  if (!status.connected) return [status.serverName, "Not answering"];
+  return [status.serverName, plural(status.projects.length, "project"), plural(status.environments.length, "linked machine")];
+}
+
+export type T3ConnectForm = { serverName: string; url: string; auth: "none" | "bearer" | "oauth"; token: string };
+export const emptyConnectForm = (): T3ConnectForm => ({ serverName: "t3code", url: "", auth: "none", token: "" });
+
+/** Validate the inline connect form into an RPC input, or return why it can't be sent. */
+export function connectInput(form: T3ConnectForm): { input?: T3CodeConnectInput; error?: string } {
+  const serverName = form.serverName.trim() || "t3code";
+  if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(serverName)) return { error: "Server name: lowercase letters, digits, - or _." };
+  const url = form.url.trim();
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("bad protocol");
+  } catch {
+    return { error: "Enter the T3 Code MCP URL (http:// or https://)." };
+  }
+  if (form.auth === "bearer" && !form.token.trim()) return { error: "Paste the bearer token, or pick another auth option." };
+  return {
+    input: {
+      serverName, url,
+      ...(form.auth === "bearer" ? { bearerToken: form.token.trim() } : {}),
+      ...(form.auth === "oauth" ? { oauth: true } : {}),
+    },
+  };
 }
 
 /** Value the mapping dropdown stores for a Helm project: its slug, else its id. */
@@ -137,36 +127,43 @@ export const setT3Enabled = (callSystem: CallSystem, enabled: boolean) =>
   callSystem("integrations.t3_code.set", { config: { enabled } });
 export const saveT3Code = (callSystem: CallSystem, patch: T3CodeConfigPatch) =>
   callSystem("integrations.t3_code.set", { config: patch });
-export const testT3Code = (callSystem: CallSystem, patch: T3CodeConfigPatch) =>
-  callSystem("integrations.t3_code.test", { config: patch });
+/** One-click adopt of an already-registered T3 MCP server. */
+export const adoptT3Server = (callSystem: CallSystem, serverName: string) =>
+  callSystem("integrations.t3_code.connect", { serverName });
+export const connectT3Server = (callSystem: CallSystem, input: T3CodeConnectInput) =>
+  callSystem("integrations.t3_code.connect", input);
 
 /* ----------------------------------- view ---------------------------------- */
 
 const CUSTOM = "__custom__";
-const DATALIST_ID = "t3-detected-projects";
+const DATALIST_ID = "t3-mcp-projects";
 const inputClass = "field font-mono text-sm";
 
 /**
- * Settings → Integrations card for the optional T3 Code delegation integration.
- * Off by default and compact (status, one-liner, detection, toggle). Turning it
- * on is one click with zero required fields: the card shows auto-discovered T3
- * projects and a Test connection button, while every override lives behind a
- * collapsed `Customize (optional)` disclosure (auto-expanded only when overrides
- * are already saved). `initial` seeds the snapshot (tests).
+ * Settings → Integrations card for the first-party T3 Code integration. T3
+ * Code is reached only through a T3 Code MCP server: adopt one already
+ * registered on this pod or connect one inline (URL + optional bearer token /
+ * OAuth). When connected it lists T3 projects and linked machines; the
+ * delegation defaults live behind a disclosure. `initial` seeds the snapshot (tests).
  */
 export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3CodeSnapshot; initialError?: string }) {
   const { callSystem, notify, projects } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify, projects: state.projects })));
   const [snapshot, setSnapshot] = useState<T3CodeSnapshot | undefined>(initial);
   const [loadError, setLoadError] = useState<string | undefined>(initialError);
   const [draft, setDraft] = useState<T3CodeDraft | undefined>(initial && t3Draft(initial.config));
-  const [testResult, setTestResult] = useState<T3CodeTestResult>();
-  const [advanced, setAdvanced] = useState(false);
-  // Zero-config by default: the overrides form stays collapsed unless this pod already has custom overrides.
+  const [form, setForm] = useState<T3ConnectForm>(emptyConnectForm);
+  const [formError, setFormError] = useState<string>();
+  const [showConnect, setShowConnect] = useState(() => !!initial && !initial.status.detectedServers.length);
   const [customize, setCustomize] = useState(() => !!initial && hasCustomT3Overrides(initial.config));
   const toggle = useAction();
-  const rescan = useAction();
+  const refresh = useAction();
   const save = useAction();
-  const test = useAction();
+  const connect = useAction();
+
+  const apply = (result: T3CodeSnapshot) => {
+    setSnapshot(result);
+    setDraft((d) => d ? { ...d, enabled: result.config.enabled } : t3Draft(result.config));
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -175,17 +172,17 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
       setSnapshot(result);
       setDraft(t3Draft(result.config));
       setCustomize((open) => open || hasCustomT3Overrides(result.config));
+      setShowConnect((open) => open || !result.status.detectedServers.length);
       setLoadError(undefined);
     }, (reason: unknown) => { if (!controller.signal.aborted) setLoadError(errorText(reason)); });
     return () => controller.abort();
   }, [callSystem]);
 
   const config = snapshot?.config;
-  const badge = config ? t3StatusBadge(config, snapshot.detection) : undefined;
   const patch = config && draft ? t3SavePatch(config, draft) : {};
   const dirty = Object.keys(patch).length > 0;
   const issue = draft ? mappingIssue(draft.mappings) : undefined;
-  const busy = save.busy || toggle.busy;
+  const busy = save.busy || toggle.busy || connect.busy;
   const update = (next: Partial<T3CodeDraft>) => setDraft((d) => d && { ...d, ...next });
   const setRow = (index: number, row: Partial<T3CodeDraft["mappings"][number]>) =>
     setDraft((d) => d && { ...d, mappings: d.mappings.map((item, i) => (i === index ? { ...item, ...row } : item)) });
@@ -195,10 +192,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   const onToggle = (enabled: boolean) => void toggle.run(async () => {
     update({ enabled });
     try {
-      const result = await setT3Enabled(callSystem, enabled);
-      setSnapshot(result);
-      setDraft((d) => d && { ...d, enabled: result.config.enabled });
-      setTestResult(undefined);
+      apply(await setT3Enabled(callSystem, enabled));
       notify(enabled ? "T3 Code delegation enabled" : "T3 Code delegation turned off");
     } catch (error) {
       update({ enabled: !enabled });
@@ -206,13 +200,33 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
     }
   });
 
+  const onAdopt = (serverName: string) => void connect.run(async () => {
+    const result = await adoptT3Server(callSystem, serverName);
+    apply(result);
+    notify(result.status.connected ? `T3 Code connected via ${serverName}` : `Using ${serverName} for T3 Code (offline right now)`);
+  });
+
+  const onConnect = () => {
+    const { input, error } = connectInput(form);
+    setFormError(error);
+    if (!input) return;
+    void connect.run(async () => {
+      const result = await connectT3Server(callSystem, input);
+      apply(result);
+      setForm(emptyConnectForm());
+      setShowConnect(false);
+      notify(result.status.connected ? "T3 Code MCP server connected" : "T3 Code MCP server saved, but it isn’t answering yet");
+    });
+  };
+
+  const badge = snapshot ? t3StatusBadge(snapshot.status) : undefined;
   const actions = <>
     {badge && <Pill tone={badge.tone}>{badge.label}</Pill>}
-    {snapshot && <button type="button" className="btn h-6 px-2 text-xs" title="Rescan this pod for the t3 CLI" aria-label="Rescan T3 Code" disabled={rescan.busy}
-      onClick={() => void rescan.run(async () => {
+    {snapshot && <button type="button" className="btn h-6 px-2 text-xs" title="Re-check the T3 Code MCP server" aria-label="Refresh T3 Code" disabled={refresh.busy}
+      onClick={() => void refresh.run(async () => {
         const result = await loadT3Code(callSystem, true);
-        setSnapshot((s) => s && { ...s, detection: result.detection });
-      })}>{rescan.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Rescan</button>}
+        setSnapshot((s) => s && { ...s, status: result.status });
+      })}>{refresh.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Refresh</button>}
   </>;
 
   if (!snapshot || !draft || !config) {
@@ -226,60 +240,104 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
     </Panel>;
   }
 
-  const { detection } = snapshot;
-  const t3Projects = detection.projects ?? [];
+  const { status } = snapshot;
   return <Panel title="T3 Code" icon={SquareTerminal} actions={actions}>
     <div className="flex flex-col gap-3 p-4">
       <Toggle name="t3-enabled" checked={draft.enabled} onChange={onToggle} label="Enable T3 Code delegation"
-        description="Optional. Delegate coding, PR, and repository tasks to T3 Code on this pod. Leave off for a standalone Helm setup." />
-      <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-[42px] text-2xs text-fg-3" aria-label="T3 Code detection">
-        {t3DetectionSummary(detection).map((part, i) => <span key={part} className="contents">
+        description="Optional. Delegate coding, PR, and repository tasks to T3 Code through its MCP server. Leave off for a standalone Helm setup." />
+      <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-[42px] text-2xs text-fg-3" aria-label="T3 Code MCP status">
+        {t3StatusSummary(status).map((part, i) => <span key={part} className="contents">
           {i > 0 && <span aria-hidden className="opacity-50">·</span>}
-          <span className={cx(i === 0 && detection.available && "text-fg-2")}>{part}</span></span>)}
-        {detection.available && detection.binaryPath && <><span aria-hidden className="opacity-50">·</span>
-          <span className="max-w-[320px] truncate font-mono" title={detection.binaryPath}>{detection.binaryPath}</span></>}
-        {!detection.available && detection.error && draft.enabled && <><span aria-hidden className="opacity-50">·</span>
-          <span className="max-w-[420px] truncate" title={detection.error}>{detection.error}</span></>}
+          <span className={cx(i === 0 && status.connected && "font-mono text-fg-2")}>{part}</span></span>)}
+        {status.serverUrl && <><span aria-hidden className="opacity-50">·</span>
+          <span className="max-w-[320px] truncate font-mono" title={status.serverUrl}>{status.serverUrl}</span></>}
+        {!status.connected && status.error && <><span aria-hidden className="opacity-50">·</span>
+          <span className="max-w-[420px] truncate" title={status.error}>{status.error}</span></>}
       </p>
     </div>
 
-    {draft.enabled && <div className="flex flex-col gap-2.5 border-t border-line px-4 py-3 animate-fade-in" aria-label="T3 Code ready">
-      {t3Projects.length ? <>
-        <ul className="flex flex-wrap gap-1.5" aria-label="Discovered T3 projects">
-          {t3Projects.map((project) => <li key={project.id}>
-            <Pill title={project.workspaceRoot} className="font-mono">{project.title || project.workspaceRoot}</Pill></li>)}
+    <div className="flex flex-col gap-2.5 border-t border-line px-4 py-3" aria-label="T3 Code MCP server">
+      <span className="text-xs font-medium text-fg-2">T3 Code MCP server</span>
+      {status.detectedServers.length > 0 && <ul className="flex flex-col gap-1.5" aria-label="Registered T3 Code MCP servers">
+        {status.detectedServers.map((server) => {
+          const inUse = server.id === config.mcpServerName;
+          return <li key={server.id} className="flex min-w-0 items-center gap-2 text-sm">
+            <span className="font-mono text-fg">{server.id}</span>
+            {server.url && <span className="min-w-0 truncate font-mono text-2xs text-fg-3" title={server.url}>{server.url}</span>}
+            {inUse
+              ? <Pill tone={status.connected ? "ok" : "warn"} className="ml-auto">In use</Pill>
+              : <button type="button" className="btn ml-auto h-6 px-2 text-xs" disabled={busy} onClick={() => onAdopt(server.id)}>
+                <Link2 size={12} /> Use for T3 Code</button>}
+          </li>;
+        })}
+      </ul>}
+      <button type="button" className="flex items-center gap-1.5 text-xs font-medium text-fg-2" aria-expanded={showConnect}
+        onClick={() => setShowConnect((open) => !open)}>
+        <ChevronDown size={12} className={cx("transition-transform", !showConnect && "-rotate-90")} /> Connect T3 Code MCP server
+      </button>
+      {showConnect && <div className="grid gap-3 md:grid-cols-2" aria-label="Connect T3 Code MCP server">
+        <label className="label">Server name
+          <input className={inputClass} spellCheck={false} autoComplete="off" value={form.serverName} placeholder="t3code"
+            onChange={(e) => setForm({ ...form, serverName: e.target.value })} /></label>
+        <label className="label">MCP URL
+          <input className={inputClass} spellCheck={false} autoComplete="off" value={form.url} placeholder="http://100.75.158.99:3773/mcp"
+            onChange={(e) => setForm({ ...form, url: e.target.value })} /></label>
+        <label className="label">Authentication
+          <select className="field" value={form.auth} onChange={(e) => setForm({ ...form, auth: e.target.value as T3ConnectForm["auth"] })}>
+            <option value="none">None</option>
+            <option value="bearer">Bearer token</option>
+            <option value="oauth">OAuth sign-in</option>
+          </select></label>
+        {form.auth === "bearer" && <label className="label">Bearer token
+          <input className={inputClass} type="password" autoComplete="off" value={form.token} placeholder="Stored in this pod’s secret store"
+            onChange={(e) => setForm({ ...form, token: e.target.value })} /></label>}
+        <div className="flex flex-wrap items-center gap-2 md:col-span-2">
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={onConnect}>
+            {connect.busy && <Spinner size={12} className="text-primary-ink" />} Connect</button>
+          {formError && <span className="text-2xs text-warn">{formError}</span>}
+          <span className="text-2xs text-fg-3">Registers the server in Helm’s MCP servers and turns T3 Code on.</span>
+        </div>
+      </div>}
+    </div>
+
+    {status.connected && <div className="flex flex-col gap-2.5 border-t border-line px-4 py-3" aria-label="T3 Code discovery">
+      <span className="text-xs font-medium text-fg-2">Projects</span>
+      {status.projects.length
+        ? <ul className="flex flex-wrap gap-1.5" aria-label="T3 Code projects">
+          {status.projects.map((project) => <li key={project.id}>
+            <Pill title={project.workspaceRoot || project.id} className="font-mono">{project.title}</Pill></li>)}
         </ul>
-        <p className="text-2xs text-fg-3">Agents see these projects automatically — no setup needed.</p>
-      </> : detection.available && <p className="text-2xs text-fg-3">Ready — agents can pass any repository path on this pod.</p>}
-      <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className="btn h-7 px-2.5 text-xs" disabled={test.busy} onClick={() => void test.run(async () => {
-          setTestResult(undefined);
-          setTestResult(await testT3Code(callSystem, t3FullPatch(draft, config.waitTimeoutMs)));
-        })}>{test.busy ? <Spinner size={12} /> : <FlaskConical size={12} />} Test connection</button>
-        {testResult && <div className="min-w-0 flex-1"><T3TestResultBanner result={testResult} project={draft.defaultProject} /></div>}
-      </div>
+        : <p className="text-2xs text-fg-3">No projects in T3 Code yet.</p>}
+      <span className="text-xs font-medium text-fg-2">Linked machines</span>
+      {status.environments.length
+        ? <ul className="flex flex-wrap gap-1.5" aria-label="T3 Code linked machines">
+          {status.environments.map((env) => <li key={env.id}>
+            <Pill tone={env.status === "expired" ? "warn" : env.status === "connected" || env.status === "online" ? "ok" : "quiet"} title={env.id}>
+              {env.name}{env.status ? ` · ${env.status}` : ""}</Pill></li>)}
+        </ul>
+        : <p className="text-2xs text-fg-3">No other machines linked.</p>}
     </div>}
 
-    {draft.enabled && <div className="border-t border-line">
+    <div className="border-t border-line">
       <button type="button" className="flex w-full items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-fg-2" aria-expanded={customize}
         onClick={() => setCustomize((open) => !open)}>
-        <ChevronDown size={12} className={cx("transition-transform", !customize && "-rotate-90")} /> Customize (optional)
-        <span className="font-normal text-fg-3">{hasCustomT3Overrides(config) ? "Custom overrides active" : "Using defaults"}</span>
+        <ChevronDown size={12} className={cx("transition-transform", !customize && "-rotate-90")} /> Delegation defaults
+        <span className="font-normal text-fg-3">{hasCustomT3Overrides(config) ? "Custom defaults active" : "Using defaults"}</span>
         {dirty && !customize && <span className="ml-auto font-normal text-warn">Unsaved changes</span>}
       </button>
       {customize && <div className="flex flex-col gap-5 border-t border-line p-4 animate-fade-in">
-        {t3Projects.length > 0 && <datalist id={DATALIST_ID}>
-          {t3Projects.map((project) => <option key={project.id} value={project.workspaceRoot}>{project.title}</option>)}
+        {status.projects.length > 0 && <datalist id={DATALIST_ID}>
+          {status.projects.map((project) => <option key={project.id} value={project.workspaceRoot || project.id}>{project.title}</option>)}
         </datalist>}
-        <label className="label">Default T3 project
+        <label className="label">Default project
           <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProject} placeholder="/path/to/repo or T3 project id"
-            list={t3Projects.length ? DATALIST_ID : undefined} onChange={(e) => update({ defaultProject: e.target.value })} />
-          <span className="text-2xs font-normal text-fg-3">Used when a task or Helm project isn’t mapped below.</span>
+            list={status.projects.length ? DATALIST_ID : undefined} onChange={(e) => update({ defaultProject: e.target.value })} />
+          <span className="text-2xs font-normal text-fg-3">Used when a task or Helm project isn’t in the project map.</span>
         </label>
 
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-fg-2">Project mappings</span>
+            <span className="text-xs font-medium text-fg-2">Project map</span>
             <span className="text-2xs text-fg-3">Helm project or <span className="font-mono">owner/repo</span> → T3 project path or id</span>
             <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs" onClick={() => update({ mappings: [...draft.mappings, { key: "", value: "" }] })}>
               <Plus size={12} /> Add mapping</button>
@@ -287,9 +345,8 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
           {draft.mappings.length ? <ul className="flex flex-col gap-2">
             {draft.mappings.map((row, index) => {
               const custom = !!row.custom || (!!row.key && !projectKeys.has(row.key));
-              const selectValue = custom ? CUSTOM : row.key;
               return <li key={index} className="flex flex-wrap items-center gap-2">
-                <select className="field w-[180px]" aria-label={`Mapping ${index + 1} Helm project`} value={selectValue}
+                <select className="field w-[180px]" aria-label={`Mapping ${index + 1} Helm project`} value={custom ? CUSTOM : row.key}
                   onChange={(e) => setRow(index, e.target.value === CUSTOM ? { custom: true, key: custom ? row.key : "" } : { custom: false, key: e.target.value })}>
                   <option value="" disabled>Choose project…</option>
                   {projectList.map((project) => <option key={project.id} value={projectMappingKey(project)}>{project.name}</option>)}
@@ -299,7 +356,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
                   placeholder="owner/repo" value={row.key} onChange={(e) => setRow(index, { key: e.target.value })} />}
                 <span aria-hidden className="text-fg-3">→</span>
                 <input className={cx(inputClass, "min-w-[160px] flex-1")} spellCheck={false} autoComplete="off" aria-label={`Mapping ${index + 1} T3 project`}
-                  list={t3Projects.length ? DATALIST_ID : undefined} placeholder="/path/to/repo or project id" value={row.value} onChange={(e) => setRow(index, { value: e.target.value })} />
+                  list={status.projects.length ? DATALIST_ID : undefined} placeholder="/path/to/repo or project id" value={row.value} onChange={(e) => setRow(index, { value: e.target.value })} />
                 <button type="button" className="icon-btn size-7 hover:text-bad" aria-label={`Remove mapping ${index + 1}`} title="Remove mapping"
                   onClick={() => update({ mappings: draft.mappings.filter((_, i) => i !== index) })}><Trash2 size={12} /></button>
               </li>;
@@ -308,46 +365,23 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
           {issue && <p className="text-2xs text-warn">{issue}</p>}
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-3">
+          <label className="label">Default worktree <span className="text-2xs font-normal text-fg-3">optional</span>
+            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultWorktree} placeholder="origin/main"
+              onChange={(e) => update({ defaultWorktree: e.target.value })} /></label>
           <label className="label">Default provider <span className="text-2xs font-normal text-fg-3">optional</span>
-            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProvider} placeholder="claudeAgent, codex, antigravity"
+            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultProvider} placeholder="claudeAgent, codex"
               onChange={(e) => update({ defaultProvider: e.target.value })} /></label>
           <label className="label">Default model <span className="text-2xs font-normal text-fg-3">optional</span>
-            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultModel} placeholder="claude-opus-5-5, gpt-6.2-sol"
+            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultModel} placeholder="claude-opus-5-5"
               onChange={(e) => update({ defaultModel: e.target.value })} /></label>
-          <label className="label">Default worktree base <span className="text-2xs font-normal text-fg-3">optional</span>
-            <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.defaultWorktree} placeholder="origin/main"
-              onChange={(e) => update({ defaultWorktree: e.target.value })} />
-            <span className="text-2xs font-normal text-fg-3">Leave blank to work in the project directory.</span></label>
         </div>
-
-        <Toggle name="t3-wait" checked={draft.waitByDefault} onChange={(waitByDefault) => update({ waitByDefault })} label="Wait for completion by default"
-          description={<>Block the Helm turn until T3 Code finishes (<span className="font-mono">--wait</span>). Turn off for async fire-and-link delegation.</>} />
 
         <label className="label">Delegation guidance <span className="text-2xs font-normal text-fg-3">optional</span>
           <textarea className="field text-sm" rows={3} maxLength={2000} value={draft.delegationGuidance}
             placeholder="e.g. Delegate anything that touches the monorepo; keep customer replies in Helm."
             onChange={(e) => update({ delegationGuidance: e.target.value })} />
-          <span className="text-2xs font-normal text-fg-3">Optional instructions appended to agents when deciding what to delegate to T3 Code.</span></label>
-
-        <div className="rounded-lg border border-line bg-field/40">
-          <button type="button" className="flex w-full items-center gap-1.5 px-3 py-2 text-xs font-medium text-fg-2" aria-expanded={advanced}
-            onClick={() => setAdvanced((open) => !open)}>
-            <ChevronDown size={12} className={cx("transition-transform", !advanced && "-rotate-90")} /> Advanced
-            <span className="font-normal text-fg-3">CLI path, data dir, wait timeout</span>
-          </button>
-          {advanced && <div className="grid gap-3 border-t border-line p-3 md:grid-cols-3">
-            <label className="label">CLI binary path
-              <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.binaryPath} placeholder={detection.binaryPath ?? "auto-detect"}
-                onChange={(e) => update({ binaryPath: e.target.value })} /></label>
-            <label className="label">T3 Code data dir
-              <input className={inputClass} spellCheck={false} autoComplete="off" value={draft.baseDir} placeholder="default (--base-dir)"
-                onChange={(e) => update({ baseDir: e.target.value })} /></label>
-            <label className="label">Wait timeout (seconds)
-              <input className="field tnum" type="number" min={T3_WAIT_MIN_S} max={T3_WAIT_MAX_S} step={1} value={draft.waitTimeoutSeconds}
-                onChange={(e) => update({ waitTimeoutSeconds: e.target.value })} /></label>
-          </div>}
-        </div>
+          <span className="text-2xs font-normal text-fg-3">Appended to agents’ instructions when deciding what to delegate to T3 Code.</span></label>
 
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
           {dirty && <span className="text-xs text-warn">Unsaved changes</span>}
@@ -361,21 +395,6 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
           })}>{save.busy && <Spinner size={12} className="text-primary-ink" />} Save changes</button>
         </div>
       </div>}
-    </div>}
+    </div>
   </Panel>;
-}
-
-
-/** Inline Test connection outcome: version + sample thread count, or the actionable error. */
-export function T3TestResultBanner({ result, project }: { result: T3CodeTestResult; project?: string }) {
-  const where = project?.trim() || "the default project";
-  const detail = result.ok
-    ? [t3DetectionSummary(result.detection)[0], result.sampleThreadCount !== undefined
-      ? `${result.sampleThreadCount} ${result.sampleThreadCount === 1 ? "thread" : "threads"} in ${where}`
-      : "CLI reachable"].join(" · ")
-    : result.error ?? result.detection.error ?? "T3 Code didn’t respond.";
-  return <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-field/50 px-3 py-2 text-sm">
-    <Pill tone={result.ok ? "ok" : "bad"}>{result.ok ? "Connected" : "Failed"}</Pill>
-    <span className={cx("min-w-0 flex-1 break-words", result.ok ? "text-fg-2" : "text-fg")}>{detail}</span>
-  </div>;
 }

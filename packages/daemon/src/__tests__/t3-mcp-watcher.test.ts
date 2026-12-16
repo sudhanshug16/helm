@@ -210,29 +210,25 @@ describe("T3 Code MCP delegation", () => {
       .toEqual(["t3code_jalebi", "remote", "other", "tooly"]);
   });
 
-  test("prompt prefers the registered T3 MCP server, even with the local CLI disabled, and says not to poll", async () => {
-    t = await startDaemon({ env: { ...process.env, T3CODE_HOME: "/tmp/helm-nonexistent-t3-home" } });
+  test("prompt names the registered T3 MCP server and says not to poll", async () => {
+    t = await startDaemon();
     const { core, t3Code } = t.daemon;
     const role = core.getRole(core.getDefaultRoleId()!)!;
     const thread = core.createThread({ roleId: role.id });
     expect(t3Code.promptSection(role, thread)).toBeUndefined();
-    await t.rpc("mcp.servers.register", { id: "t3code_jalebi", name: "T3 Code", transport: "http", url: "https://t3.test/mcp" });
-    const mcpOnly = t3Code.promptSection(role, thread)!;
-    expect(mcpOnly).toContain("## T3 Code delegation");
-    expect(mcpOnly).toContain("prefer the registered T3 Code MCP server (t3code_jalebi)");
-    expect(mcpOnly).toContain("t3_thread_launch");
-    expect(mcpOnly).toContain("without polling t3_thread_wait");
-    expect(mcpOnly).not.toContain("helm_t3_thread_start");
-
+    // Enabling with no T3 MCP server registered still emits nothing: T3 Code is MCP-only.
     t3Code.setConfig({ enabled: true });
-    const both = t3Code.promptSection(role, thread)!;
-    expect(both).toContain("prefer the registered T3 Code MCP server (t3code_jalebi)");
-    expect(both).toContain("Secondary fallback only");
-    expect(both).not.toContain("Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start");
-    expect(both.indexOf("t3code_jalebi")).toBeLessThan(both.indexOf("helm_t3_thread_start"));
+    expect(t3Code.promptSection(role, thread)).toBeUndefined();
+    await t.rpc("mcp.servers.register", { id: "t3code_jalebi", name: "T3 Code", transport: "http", url: "https://t3.test/mcp" });
+    const prompt = t3Code.promptSection(role, thread)!;
+    expect(prompt).toContain("## T3 Code delegation");
+    expect(prompt).toContain("t3code_jalebi (T3 Code)");
+    expect(prompt).toContain("t3_thread_launch");
+    expect(prompt).toContain("do not poll t3_thread_wait");
+    expect(prompt).not.toContain("helm_t3_");
 
     // A role that may not call the server does not get steered to it.
-    expect(t3Code.promptSection({ ...role, allowedMcpServers: ["crm"] }, thread)).toContain("Prefer delegating engineering, code, PR, and git work with helm_t3_thread_start");
+    expect(t3Code.promptSection({ ...role, allowedMcpServers: ["crm"] }, thread)).toBeUndefined();
   });
 
   test("mcp_call on t3_thread_launch auto-registers a watch that wakes the calling thread", async () => {
