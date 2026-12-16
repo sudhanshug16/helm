@@ -1,4 +1,5 @@
 import { HelmError } from "@helm/core";
+import { parseStudioMeshRecord, putStudioMeshRecord, STUDIO_MESH_SETTING_PREFIX, type StudioMeshCore, studioHeadNewer, studioMeshKey } from "./mesh-sync";
 import {
   actionAvailability,
   type AppDoc,
@@ -110,6 +111,11 @@ export interface StudioServiceOptions {
   actionTimeoutMs?: number;
   /** Timeout per metadata call (default 15s). */
   metadataTimeoutMs?: number;
+  /**
+   * Replicated settings (`HelmCore`). When set, every local App change is
+   * mirrored to `studio.mesh.<appId>` and `reconcileFromMesh` imports peers' Apps.
+   */
+  core?: StudioMeshCore;
 }
 
 export type StudioSaveParams = z.output<typeof StudioSaveInputSchema>;
@@ -156,7 +162,12 @@ export class StudioService {
   private readonly runningActions = new Set<string>();
 
   constructor(private readonly opts: StudioServiceOptions) {
-    this.store = new StudioStore({ dataDir: opts.dataDir, clock: opts.clock, logger: opts.logger });
+    this.store = new StudioStore({
+      dataDir: opts.dataDir,
+      clock: opts.clock,
+      logger: opts.logger,
+      onMutated: opts.core ? (appId, change) => this.publishToMesh(appId, change) : undefined,
+    });
     this.live = new StudioLiveTracker(opts.clock);
     this.jobs = new StudioAskJobs(this.store, opts.clock, this.buildAsk.bind(this), opts.logger, this.live);
   }
@@ -232,6 +243,62 @@ export class StudioService {
   delete(appId: string): boolean {
     this.jobs.cancel(appId);
     return this.store.delete(appId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mesh replication
+  // ---------------------------------------------------------------------------
+
+  private publishToMesh(appId: AppId, change: "upsert" | "delete"): void {
+    const core = this.opts.core;
+    if (!core) return;
+    if (change === "delete") {
+      putStudioMeshRecord(core, { kind: "deleted", appId, updatedAt: this.opts.clock().toISOString() });
+      return;
+    }
+    const head = this.store.exportMeshHead(appId);
+    if (head) putStudioMeshRecord(core, head);
+  }
+
+  /**
+   * Converge with the mesh: publish local Apps the mesh lacks (or holds an
+   * older head of — e.g. Apps created before replication existed), then import
+   * every newer head / tombstone from `studio.mesh.*`. Idempotent.
+   */
+  reconcileFromMesh(): { pushed: number; imported: number; deleted: number } {
+    const core = this.opts.core;
+    const out = { pushed: 0, imported: 0, deleted: 0 };
+    if (!core) return out;
+    const entries = core.settings.list(STUDIO_MESH_SETTING_PREFIX);
+    const pushed = new Set<string>();
+    for (const local of this.store.list()) {
+      const remote = parseStudioMeshRecord(entries[studioMeshKey(local.id)]);
+      const mine = { updatedAt: local.updatedAt, draftRevision: local.draft.revision, publishedRevision: local.published?.revision ?? null };
+      const stale = !remote
+        || (remote.kind === "deleted" && Date.parse(local.updatedAt) > Date.parse(remote.updatedAt))
+        || (remote.kind === "app" && studioHeadNewer(mine, { updatedAt: remote.updatedAt, draftRevision: remote.draft.revision, publishedRevision: remote.published?.revision ?? null }));
+      if (!stale) continue;
+      const head = this.store.exportMeshHead(local.id);
+      if (head && putStudioMeshRecord(core, head)) out.pushed++;
+      pushed.add(local.id);
+    }
+    for (const [key, value] of Object.entries(entries)) {
+      const record = parseStudioMeshRecord(value);
+      if (!record || key !== studioMeshKey(record.appId) || pushed.has(record.appId)) continue;
+      try {
+        const existed = !!this.store.get(record.appId);
+        if (!this.store.importMeshHead(record)) continue;
+        if (record.kind === "deleted") {
+          if (existed) {
+            this.jobs.cancel(record.appId);
+            out.deleted++;
+          }
+        } else out.imported++;
+      } catch (e) {
+        this.opts.logger?.warn("studio: could not import App from mesh", { area: "studio", appId: record.appId, error: errorMessage(e) });
+      }
+    }
+    return out;
   }
 
   /** Each query keeps its connection. Discover additional sources for new data,

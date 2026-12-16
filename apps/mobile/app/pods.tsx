@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AppState, KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Text, View } from "react-native";
+import { AppState, KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { DaemonSystemOutput } from "@helm/protocol";
 import {
@@ -45,7 +45,7 @@ async function changePod(task: () => Promise<unknown>) {
 export default function PodsScreen() {
   const s = useUi();
   const c = useThemeColors();
-  const { pods, activeUrl, connection, pod } = usePods();
+  const { pods, autoFailover, activeUrl, connection, pod } = usePods();
   const online = connection.state === "online";
 
   const [busy, setBusy] = useState<string>();
@@ -131,6 +131,7 @@ export default function PodsScreen() {
               <StatusDot tone={status.tone} pulse={active && connection.state === "checking"} />
               <Text style={[s.label, { fontSize: 15, flexShrink: 1 }]} numberOfLines={1}>{saved.name || host(saved.url)}</Text>
               {active ? <Chip label="Active" tone="green" selected /> : null}
+              {saved.discoveredViaMesh ? <Chip label="Mesh" tone="violet" /> : null}
             </View>
             <Text style={[s.muted, { fontFamily: monoFont, fontSize: 12 }]} numberOfLines={1}>{saved.url}</Text>
           </View>
@@ -173,6 +174,23 @@ export default function PodsScreen() {
               <Button tone="primary" label="+ Add Pod" onPress={() => { setFormError(undefined); setAdding(true); }} />
               <Button label="Probe all" disabled={pods.length === 0} loading={busy === "probe"}
                 onPress={() => void act("probe", () => pod.probePods(), "Probed every saved pod")} />
+              <Button label="Sync peers" disabled={!online} loading={busy === "peers"}
+                onPress={() => void act("peers", async () => {
+                  const added = await pod.syncMeshPeers();
+                  await pod.probePods();
+                  setFeedback({ text: added ? `Found ${added} new mesh pod${added === 1 ? "" : "s"}` : "Mesh pods are up to date" });
+                })} />
+            </View>
+            <View style={[s.spread, s.divider]}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={s.label}>Auto-failover across mesh</Text>
+                <Text style={s.muted}>Automatically switch to another online pod in your mesh if the active pod goes offline.</Text>
+              </View>
+              <Switch
+                accessibilityLabel="Auto-failover across mesh" value={autoFailover}
+                onValueChange={(enabled) => void pod.setAutoFailover(enabled).catch((error: unknown) => setFeedback({ text: errorText(error), error: true }))}
+                thumbColor={autoFailover ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
+              />
             </View>
             {connection.error && connection.url ? <Feedback text={connection.error} error /> : null}
           </Panel>

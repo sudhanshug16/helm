@@ -19,6 +19,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rea
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { errorMessage, type Logger } from "../util/log";
+import { type StudioMeshRecord, StudioMeshRecordSchema, studioHeadNewer } from "./mesh-sync";
 
 /**
  * Pod-local store for Helm Studio Apps (`<dataDir>/studio`).
@@ -94,6 +95,11 @@ export interface StudioStoreOptions {
   dataDir: string;
   clock: () => Date;
   logger?: Logger;
+  /**
+   * A local change moved an App's head (create, save/restore, publish) or deleted
+   * it. Not called for heads imported from the mesh.
+   */
+  onMutated?: (appId: AppId, change: "upsert" | "delete") => void;
 }
 
 /** Atomically replace `file` with JSON (0600, fsynced, temp + rename). */
@@ -171,6 +177,7 @@ export class StudioStore {
     };
     this.writeSnapshot(draft);
     this.writeRecord(record);
+    this.mutated(record.id, "upsert");
     return clone(record);
   }
 
@@ -241,6 +248,7 @@ export class StudioStore {
     } catch (e) {
       this.opts.logger?.warn("studio: unable to prune snapshots", { area: "studio", appId, error: errorMessage(e) });
     }
+    this.mutated(appId, "upsert");
     return clone(record);
   }
 
@@ -259,6 +267,7 @@ export class StudioStore {
       history: [{ revision, kind: "publish" as const, at, summary: `Published revision ${revision}` }, ...current.history].slice(0, STUDIO_MAX_HISTORY),
     };
     this.writeRecord(record);
+    this.mutated(appId, "upsert");
     return clone(record);
   }
 
@@ -280,6 +289,93 @@ export class StudioStore {
 
   /** Remove an App with its snapshots, published copy and history. */
   delete(appId: string): boolean {
+    const removed = this.remove(appId);
+    if (removed) this.mutated(appId as AppId, "delete");
+    return removed;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mesh replication (head only: summary, draft, published copy)
+  // ---------------------------------------------------------------------------
+
+  /** The App's replicated head, or null when it does not exist. */
+  exportMeshHead(appId: AppId): StudioMeshRecord | null {
+    const record = this.get(appId);
+    if (!record) return null;
+    return StudioMeshRecordSchema.parse({
+      kind: "app",
+      appId: record.id,
+      summary: {
+        id: record.id,
+        name: record.draft.name,
+        ...(record.draft.description ? { description: record.draft.description } : {}),
+        draftRevision: record.draft.revision,
+        publishedRevision: record.published?.revision ?? null,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        publishedAt: record.publishedAt,
+        hasUnpublishedChanges: record.published?.revision !== record.draft.revision,
+      },
+      draft: record.draft,
+      published: record.published,
+      updatedAt: record.updatedAt,
+    });
+  }
+
+  /**
+   * Apply a head replicated from another pod. Returns true when the local
+   * store changed; re-importing the same (or an older) head is a no-op.
+   * Local history gains one entry, Ask turns stay local, and nothing is re-published.
+   */
+  importMeshHead(input: StudioMeshRecord): boolean {
+    const incoming = StudioMeshRecordSchema.parse(input);
+    const local = this.load().get(incoming.appId);
+    if (incoming.kind === "deleted") {
+      if (!local || Date.parse(local.updatedAt) > Date.parse(incoming.updatedAt)) return false;
+      return this.remove(incoming.appId);
+    }
+    const draft = incoming.draft;
+    const published = incoming.published;
+    if (draft.id !== incoming.appId || (published && published.id !== incoming.appId)) return false;
+    const head = { updatedAt: incoming.updatedAt, draftRevision: draft.revision, publishedRevision: published?.revision ?? null };
+    if (local) {
+      const mine = { updatedAt: local.updatedAt, draftRevision: local.draft.revision, publishedRevision: local.published?.revision ?? null };
+      if (!studioHeadNewer(head, mine)) return false;
+    }
+    const at = incoming.updatedAt;
+    const entry: StudioHistoryEntry = { revision: draft.revision, kind: local ? "save" : "create", at, summary: "Synced from another pod" };
+    const history = local
+      ? local.draft.revision === draft.revision && JSON.stringify(local.draft) === JSON.stringify(draft) ? local.history : [entry, ...local.history]
+      : [entry];
+    const publishedAt = published ? incoming.summary.publishedAt ?? at : null;
+    const record: StudioAppRecord = {
+      version: STUDIO_STORE_VERSION,
+      id: incoming.appId,
+      createdAt: local?.createdAt ?? incoming.summary.createdAt,
+      updatedAt: at,
+      draft,
+      published,
+      publishedAt,
+      history: history.slice(0, STUDIO_MAX_HISTORY),
+      turns: local?.turns ?? [],
+    };
+    // Snapshots first, then the head that points at them (same order as local commits).
+    this.writeSnapshot(draft);
+    if (published && published.revision !== draft.revision) this.writeSnapshot(published);
+    this.writeRecord(record);
+    return true;
+  }
+
+  private mutated(appId: AppId, change: "upsert" | "delete"): void {
+    try {
+      this.opts.onMutated?.(appId, change);
+    } catch (e) {
+      // The local commit already happened; replication catches up on the next reconcile.
+      this.opts.logger?.warn("studio: mesh publish failed", { area: "studio", appId, error: errorMessage(e) });
+    }
+  }
+
+  private remove(appId: string): boolean {
     const parsed = AppIdSchema.safeParse(appId);
     if (!parsed.success) return false;
     const records = this.load();

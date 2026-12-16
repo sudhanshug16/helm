@@ -1,22 +1,56 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 const REF = /^(env|secret):([\w./-]+)$/;
 /** `${secret:name}` / `${env:VAR}` placeholders embedded in a larger value (e.g. `Bearer ${secret:token}`). */
 const EMBEDDED_REF = /\$\{((?:env|secret):[\w./-]+)\}/g;
+const NAME = /^[\w./-]+$/;
+
+/** Per-key last-writer-wins metadata (`<file>.meta.json`); `deleted` marks a tombstone. */
+export interface SecretMeta {
+  updatedAt: number;
+  deleted?: boolean;
+}
+
+/** One key of a mesh secret-sync exchange. Only ever sent encrypted between mesh peers. */
+export interface SecretSyncEntry {
+  value?: string;
+  updatedAt: number;
+  deleted?: boolean;
+}
+export type SecretSyncState = Record<string, SecretSyncEntry>;
+
+/** Atomically replace `file` (0600, temp + rename). */
+function writePrivateAtomic(file: string, text: string): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
 
 /**
  * Local, per-pod secret store (`<dataDir>/secrets.json`, mode 0600). Values
  * never enter the replicated op log, RPC responses, or logs — only references
- * (`env:VAR` / `secret:name`) travel.
+ * (`env:VAR` / `secret:name`) travel. Mesh peers exchange values directly,
+ * AES-256-GCM encrypted, over `POST /api/mesh/secrets` (see `mesh/secrets-sync.ts`),
+ * reconciled per key by last-writer-wins on the metadata kept beside the file.
  */
 export class SecretStore {
   private cache?: Record<string, string>;
+  private metaCache?: Record<string, SecretMeta>;
 
   constructor(
     private readonly file: string | undefined,
     private readonly env: Record<string, string | undefined> = process.env,
   ) {}
+
+  private get metaFile(): string | undefined {
+    return this.file ? `${this.file}.meta.json` : undefined;
+  }
 
   private load(): Record<string, string> {
     if (this.cache) return this.cache;
@@ -29,33 +63,121 @@ export class SecretStore {
     return this.cache;
   }
 
+  /**
+   * LWW metadata. Keys stored before metadata existed get the file's mtime
+   * (or 1), so any fresh edit on another pod wins over them.
+   */
+  private meta(): Record<string, SecretMeta> {
+    if (this.metaCache) return this.metaCache;
+    let meta: Record<string, SecretMeta> = {};
+    const file = this.metaFile;
+    if (file && existsSync(file)) {
+      try {
+        const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+        for (const [name, m] of Object.entries(raw ?? {})) {
+          const entry = m as Partial<SecretMeta> | null;
+          if (!NAME.test(name) || !entry || typeof entry.updatedAt !== "number" || !Number.isFinite(entry.updatedAt)) continue;
+          meta[name] = { updatedAt: entry.updatedAt, ...(entry.deleted ? { deleted: true } : {}) };
+        }
+      } catch {
+        meta = {};
+      }
+    }
+    let fallback = 1;
+    if (this.file && existsSync(this.file)) {
+      try {
+        fallback = Math.max(1, Math.floor(statSync(this.file).mtimeMs));
+      } catch {
+        fallback = 1;
+      }
+    }
+    for (const name of Object.keys(this.load())) {
+      const m = meta[name];
+      if (!m || m.deleted) meta[name] = { updatedAt: m?.updatedAt ?? fallback };
+    }
+    return (this.metaCache = meta);
+  }
+
+  private persist(all: Record<string, string>, meta: Record<string, SecretMeta>): void {
+    if (this.file) {
+      writePrivateAtomic(this.file, JSON.stringify(all, null, 2));
+      writePrivateAtomic(this.metaFile!, JSON.stringify(meta, null, 2));
+    }
+    this.cache = all;
+    this.metaCache = meta;
+  }
+
   set(name: string, value: string): void {
     this.setMany([[name, value]]);
   }
 
   setMany(entries: readonly (readonly [string, string])[]): void {
     for (const [name] of entries) {
-      if (!/^[\w./-]+$/.test(name)) throw new Error("invalid secret name");
+      if (!NAME.test(name)) throw new Error("invalid secret name");
     }
     const all = { ...this.load(), ...Object.fromEntries(entries) };
-    if (this.file) {
-      mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-      const temporary = `${this.file}.${crypto.randomUUID()}.tmp`;
-      try {
-        writeFileSync(temporary, JSON.stringify(all, null, 2), { mode: 0o600, flag: "wx" });
-        renameSync(temporary, this.file);
-      } finally {
-        rmSync(temporary, { force: true });
-      }
-    }
-    this.cache = all;
+    const meta = { ...this.meta() };
+    const now = Date.now();
+    for (const [name] of entries) meta[name] = { updatedAt: Math.max(now, (meta[name]?.updatedAt ?? 0) + 1) };
+    this.persist(all, meta);
   }
 
   delete(name: string): void {
     const all = { ...this.load() };
     delete all[name];
-    this.cache = all;
-    if (this.file) writeFileSync(this.file, JSON.stringify(all, null, 2), { mode: 0o600 });
+    const meta = { ...this.meta() };
+    // Tombstone, so deleting a secret on one pod removes it from mesh peers too.
+    meta[name] = { updatedAt: Math.max(Date.now(), (meta[name]?.updatedAt ?? 0) + 1), deleted: true };
+    this.persist(all, meta);
+  }
+
+  /**
+   * Full LWW state (values + tombstones) for an encrypted mesh exchange.
+   * Never return this from an RPC, log it, or write it to the op log.
+   */
+  exportSyncState(): SecretSyncState {
+    const all = this.load();
+    const out: SecretSyncState = {};
+    for (const [name, m] of Object.entries(this.meta())) {
+      if (m.deleted) out[name] = { updatedAt: m.updatedAt, deleted: true };
+      else if (Object.hasOwn(all, name)) out[name] = { value: all[name], updatedAt: m.updatedAt };
+    }
+    return out;
+  }
+
+  /**
+   * Merge a peer's state: per key, the strictly newer `updatedAt` wins; on a
+   * tie a live value beats a tombstone, then the lexicographically greater
+   * value wins (deterministic on both sides). Persists only when something changed.
+   */
+  mergeSyncState(incoming: unknown): { applied: number; deleted: number } {
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return { applied: 0, deleted: 0 };
+    const all = { ...this.load() };
+    const meta = { ...this.meta() };
+    let applied = 0;
+    let deleted = 0;
+    let changed = false;
+    for (const [name, raw] of Object.entries(incoming as Record<string, unknown>)) {
+      if (!NAME.test(name) || !raw || typeof raw !== "object") continue;
+      const entry = raw as Partial<SecretSyncEntry>;
+      if (typeof entry.updatedAt !== "number" || !Number.isFinite(entry.updatedAt) || entry.updatedAt <= 0) continue;
+      const isDelete = entry.deleted === true;
+      if (!isDelete && (typeof entry.value !== "string" || !entry.value)) continue;
+      const local = meta[name];
+      if (local && !incomingWins(local, all[name], entry.updatedAt, isDelete, entry.value)) continue;
+      if (isDelete) {
+        if (Object.hasOwn(all, name)) deleted++;
+        delete all[name];
+        meta[name] = { updatedAt: entry.updatedAt, deleted: true };
+      } else {
+        all[name] = entry.value as string;
+        meta[name] = { updatedAt: entry.updatedAt };
+        applied++;
+      }
+      changed = true;
+    }
+    if (changed) this.persist(all, meta);
+    return { applied, deleted };
   }
 
   /** Whether a stored (non-empty) secret exists under `name`. */
@@ -113,4 +235,13 @@ export class SecretStore {
     }
     return out;
   }
+}
+
+/** Strict LWW with a deterministic tie-break (live beats tombstone, then greater value). Equal states never "win". */
+function incomingWins(local: SecretMeta, localValue: string | undefined, updatedAt: number, isDelete: boolean, value: string | undefined): boolean {
+  if (updatedAt !== local.updatedAt) return updatedAt > local.updatedAt;
+  const localDeleted = !!local.deleted || localValue === undefined;
+  if (isDelete) return false;
+  if (localDeleted) return true;
+  return (value ?? "") > (localValue ?? "");
 }

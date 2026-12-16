@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { resetNative, secure, storage } from "./helpers/native-mocks";
-import { FakeSocket, healthFixture, inboundEventFixture, installRpc, taskFixture } from "./helpers/fixtures";
+import { newId } from "@helm/protocol";
+import { FakeSocket, healthFixture, inboundEventFixture, installRpc, now, taskFixture } from "./helpers/fixtures";
 
-const { PodClient, PODS_LIST_KEY, podTokenKey, systemMethodTimeout, STREAM_TOPICS } = await import("../lib/pod-client");
+const {
+  AUTO_FAILOVER_KEY, PodClient, PODS_LIST_KEY, meshPeerOrigin, podTokenKey, systemMethodTimeout, STREAM_TOPICS,
+} = await import("../lib/pod-client");
 
 const ORIGIN_KEY = "helm.pod.origin";
 const LEGACY_KEY = "helm.pod.secret";
@@ -177,8 +180,9 @@ test("offline quick-add queues with dispatch and flushes create + board.dispatch
   healthy = true;
   pod.start();
   await waitFor(() => pod.getQueued().length === 0);
-  expect(rpc.calls.map((call) => call.method)).toEqual(["system.health", "tasks.create", "board.dispatch"]);
-  expect(rpc.calls[2]!.params).toEqual({ taskId: task.id });
+  // Mesh discovery also runs once the pod comes online; it is best-effort and unrelated to the queue.
+  expect(rpc.calls.map((call) => call.method).filter((method) => !method.startsWith("mesh."))).toEqual(["system.health", "tasks.create", "board.dispatch"]);
+  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id });
 });
 
 test("a failed dispatch keeps the created task and retry only re-dispatches it", async () => {
@@ -270,4 +274,145 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   const third = FakeSocket.instances[2]!;
   third.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s2", protocolVersion: 1 }) });
   expect(JSON.parse(third.sent[0]!).sinceSeq).toBeUndefined();
+});
+
+
+/* ------------------------------------------------------------------------ */
+/* Mesh discovery + auto-failover                                           */
+/* ------------------------------------------------------------------------ */
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function podNode(patch: { id: string; name: string; baseUrl: string; tailscaleIp?: string }) {
+  return {
+    capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, os: "macos", arch: "arm64", labels: [] },
+    status: "online", isAnchor: false, lastHeartbeatAt: now(), version: "1.0.0", ...patch,
+  };
+}
+
+test("meshPeerOrigin keeps reachable origins and maps loopback to the Tailscale IP", () => {
+  expect(meshPeerOrigin("http://100.64.0.20:4242/")).toBe("http://100.64.0.20:4242");
+  expect(meshPeerOrigin("http://127.0.0.1:4242")).toBeUndefined();
+  expect(meshPeerOrigin("http://localhost:4242")).toBeUndefined();
+  expect(meshPeerOrigin("http://127.0.0.1:4242", "100.64.0.30")).toBe("http://100.64.0.30:4242");
+  expect(meshPeerOrigin("not a url")).toBeUndefined();
+});
+
+test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore only", async () => {
+  const health = healthFixture();
+  const selfId = health.podId;
+  const mbaId = newId("pod");
+  const linuxId = newId("pod");
+  const loopId = newId("pod");
+  const meshToken = "mesh-secret-token";
+  const rpc = installRpc({
+    "system.health": () => health,
+    "mesh.status": () => ({
+      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", mode: "mesh", isAnchor: true,
+      peers: [{ baseUrl: "http://100.64.0.20:4242", podId: mbaId, podName: "sudhanshu-mba", failures: 0, source: "tailscale" }],
+      pods: [
+        podNode({ id: selfId, name: "jalebi", baseUrl: "https://jalebi.example" }),
+        podNode({ id: mbaId, name: "sudhanshu-mba", baseUrl: "http://100.64.0.20:4242" }),
+        podNode({ id: linuxId, name: "linux-box", baseUrl: "http://127.0.0.1:4242", tailscaleIp: "100.64.0.30" }),
+        podNode({ id: loopId, name: "loopback-only", baseUrl: "http://127.0.0.1:5252" }),
+      ],
+    }),
+    "mesh.join_info": () => ({
+      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", reachable: true,
+      meshToken, joinCode: "helm-mesh:abc", peers: [],
+    }),
+  });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  await pod.save("https://jalebi.example", "owner-token");
+  pod.start();
+  // Discovery runs automatically once the pod comes online.
+  await waitFor(() => pod.getPods().length === 3);
+
+  const [active, mba, linux] = pod.getPods();
+  expect(active).toMatchObject({ url: "https://jalebi.example", podId: selfId, name: "jalebi" });
+  expect(active!.discoveredViaMesh).toBeUndefined();
+  expect(mba).toEqual({ url: "http://100.64.0.20:4242", podId: mbaId, name: "sudhanshu-mba", discoveredViaMesh: true });
+  expect(linux).toEqual({ url: "http://100.64.0.30:4242", podId: linuxId, name: "linux-box", discoveredViaMesh: true });
+  expect(pod.getPods().some((entry) => entry.url.includes("127.0.0.1"))).toBe(false);
+  expect(secure.get(podTokenKey("http://100.64.0.20:4242"))).toBe(meshToken);
+  expect(secure.get(podTokenKey("http://100.64.0.30:4242"))).toBe(meshToken);
+  // The active pod keeps its own owner token.
+  expect(secure.get(podTokenKey("https://jalebi.example"))).toBe("owner-token");
+  noTokenInStorage(meshToken);
+  noTokenInStorage("owner-token");
+  expect(JSON.parse(storage.get(PODS_LIST_KEY)!)).toHaveLength(3);
+
+  // A second sync finds nothing new and does not duplicate pods.
+  expect(await pod.syncMeshPeers()).toBe(0);
+  expect(pod.getPods()).toHaveLength(3);
+});
+
+test("syncMeshPeers is a silent no-op when the pod has no mesh methods", async () => {
+  const rpc = installRpc({ "system.health": () => healthFixture() });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  await pod.save("https://solo.example", "tok");
+  expect(await pod.syncMeshPeers()).toBe(0); // Not online yet.
+  pod.start();
+  await waitFor(() => pod.getSnapshot().state === "online");
+  expect(await pod.syncMeshPeers()).toBe(0);
+  expect(pod.getPods()).toEqual([{ url: "https://solo.example" }]);
+});
+
+test("auto-failover switches to the fastest healthy pod when the active pod goes offline", async () => {
+  const rpc = installRpc({
+    "system.health": async (_params, url) => {
+      if (url.startsWith("https://down.example")) throw new Error("Pod is down");
+      if (url.startsWith("https://broken.example")) throw new Error("Also down");
+      if (url.startsWith("https://slow.example")) await sleep(80);
+      return healthFixture();
+    },
+  });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  expect(pod.getAutoFailover()).toBe(true);
+  await pod.addPod("https://down.example", "a");
+  await pod.addPod("https://slow.example", "b", undefined, false);
+  await pod.addPod("https://fast.example", "c", undefined, false);
+  await pod.addPod("https://broken.example", "d", undefined, false);
+  pod.start();
+
+  await waitFor(() => pod.getSettings()?.url === "https://fast.example", 2_000);
+  expect(storage.get(ORIGIN_KEY)).toBe("https://fast.example");
+  await waitFor(() => pod.getSnapshot().state === "online");
+  const byUrl = new Map(pod.getPods().map((entry) => [entry.url, entry]));
+  expect(typeof byUrl.get("https://fast.example")!.lastLatencyMs).toBe("number");
+  expect(byUrl.get("https://slow.example")!.lastLatencyMs!).toBeGreaterThanOrEqual(byUrl.get("https://fast.example")!.lastLatencyMs!);
+  expect(byUrl.get("https://broken.example")!.lastError).toBe("Also down");
+});
+
+test("with auto-failover off the client stays on the offline active pod", async () => {
+  const rpc = installRpc({
+    "system.health": (_params, url) => {
+      if (url.startsWith("https://down.example")) throw new Error("Pod is down");
+      return healthFixture();
+    },
+  });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  let notified = 0;
+  pod.subscribePods(() => { notified++; });
+  await pod.setAutoFailover(false);
+  expect(pod.getAutoFailover()).toBe(false);
+  expect(storage.get(AUTO_FAILOVER_KEY)).toBe("false");
+  expect(notified).toBeGreaterThan(0);
+  await pod.addPod("https://down.example", "a");
+  await pod.addPod("https://up.example", "b", undefined, false);
+  pod.start();
+
+  await waitFor(() => pod.getSnapshot().state === "offline");
+  await sleep(50);
+  expect(pod.getSettings()?.url).toBe("https://down.example");
+  expect(rpc.calls.some((call) => call.url.startsWith("https://up.example"))).toBe(false);
+
+  // The preference survives a restart.
+  const next = client();
+  await next.restore();
+  expect(next.getAutoFailover()).toBe(false);
 });

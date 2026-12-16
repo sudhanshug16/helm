@@ -154,6 +154,7 @@ export function useHelm(topics = '') {
   const android = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot);
   const queued = useSyncExternalStore(pod.subscribeQueue, pod.getQueued, pod.getQueued);
   const pods = useSyncExternalStore(pod.subscribePods, pod.getPods, pod.getPods);
+  const autoFailover = useSyncExternalStore(pod.subscribePods, pod.getAutoFailover, pod.getAutoFailover);
   const badges = useSyncExternalStore(streamStore.subscribe, getBadges, getBadges);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -170,7 +171,7 @@ export function useHelm(topics = '') {
     const timer = setInterval(() => setRefresh((count) => count + 1), 10_000);
     return () => clearInterval(timer);
   }, [connection.state, connection.streaming, topics]);
-  return { pod, bridge, connection, android, queued, refresh, streamStore, dictation, pods, badges };
+  return { pod, bridge, connection, android, queued, refresh, streamStore, dictation, pods, autoFailover, badges };
 }
 
 export function useStreamSnapshot(): StreamSnapshot {
@@ -207,6 +208,7 @@ export function useDictation(): DictationSnapshot & { controller: DictationContr
 
 export function usePods() {
   const pods = useSyncExternalStore(pod.subscribePods, pod.getPods, pod.getPods);
+  const autoFailover = useSyncExternalStore(pod.subscribePods, pod.getAutoFailover, pod.getAutoFailover);
   const connection = useSyncExternalStore(pod.subscribe, pod.getSnapshot, pod.getSnapshot);
-  return { pods, activeUrl: connection.url, connection, pod };
+  return { pods, autoFailover, activeUrl: connection.url, connection, pod };
 }

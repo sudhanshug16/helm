@@ -13,7 +13,8 @@ import type { HelmDaemon } from "../server";
 import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
-import { MeshPeerError } from "../mesh/sync-manager";
+import { localOs, MeshPeerError } from "../mesh/sync-manager";
+import { listMeshTabs, publishMeshTabs } from "../browser/mesh-tabs";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { suggestStudioEdit } from "../studio/suggest";
 import { inspectChat, publishChatDebug } from "../debug/chat-debug";
@@ -144,6 +145,11 @@ export const DaemonMethods = {
   "browser.tabs.navigate": system(DaemonSystemMethods["browser.tabs.navigate"], async (p, d) => ({
     tab: await d.cdpBrowser.navigateTab(p),
   })),
+  "browser.mesh_tabs.publish": system(DaemonSystemMethods["browser.mesh_tabs.publish"], (p, d) => ({
+    ok: true as const,
+    snapshot: publishMeshTabs(d.core, { podId: d.core.podId, podName: d.config.podName, os: localOs() }, p.tabs, d.core.clock()),
+  })),
+  "browser.mesh_tabs.list": system(DaemonSystemMethods["browser.mesh_tabs.list"], (p, d) => listMeshTabs(d.core, d.core.podId, p.includeSelf)),
   "browser.pairing": system(DaemonSystemMethods["browser.pairing"], (_p, d) => ({
     token: d.config.chromeToken,
     endpoint: `${d.url.replace(/^http/, "ws")}/ws/chrome-ext`,

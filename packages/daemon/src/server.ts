@@ -84,6 +84,9 @@ import {
 } from "./mesh/sync-manager";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { SecretStore } from "./secrets";
+import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
+import { STUDIO_MESH_SETTING_PREFIX } from "./studio/mesh-sync";
+import { AUTOMATIONS_MESH_SETTING_PREFIX } from "./automations/mesh-sync";
 import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
@@ -281,6 +284,7 @@ export class HelmDaemon {
       logger: this.logger,
       clock: () => this.core.clock(),
       configSnapshot: () => this.configSnapshot(),
+      core: this.core,
     });
     this.hubClient = new HubClient({
       core: this.core,
@@ -318,6 +322,7 @@ export class HelmDaemon {
       logger: this.logger,
       sites: () => this.webApps.listApps().map((app) => app.id),
       identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
+      core: this.core,
     });
     this.automationCron = new AutomationCronRunner({
       list: () => this.automationStore.list(),
@@ -390,6 +395,7 @@ export class HelmDaemon {
       sync: opts.meshSync,
       onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
       onAnchorChanged: () => this.reloadConnectors(),
+      secrets: this.secrets,
     });
 
     const releases = new ReleaseClient(HELMD_VERSION, { fetch: opts.fetch, token: env.HELM_GITHUB_TOKEN || env.GITHUB_TOKEN });
@@ -414,6 +420,13 @@ export class HelmDaemon {
       installer: new UpdateInstaller(releases, { env, shutdown: () => this.stop(), ...opts.updateInstaller }),
       publish: (event) => this.hub.publish(event),
     });
+    // Studio Apps / personal Automations replicated by peers land in pod-local stores.
+    this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
+      if (origin !== "remote" || entry.payload.table !== "settings") return;
+      const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
+      if (key.startsWith(STUDIO_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("studio");
+      else if (key.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
+    }));
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
       if (origin === "remote" && entry.payload.table === "settings" && /^updates\.(autoUpdate|repo)$/.test(String((entry.payload.fields as { key?: string } | undefined)?.key))) {
         queueMicrotask(() => {
@@ -971,6 +984,37 @@ export class HelmDaemon {
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
   }
 
+  private readonly pendingMeshReconcile = new Set<"studio" | "automations">();
+
+  /** Coalesce a burst of replicated ops into one reconcile per store. */
+  private scheduleMeshReconcile(kind: "studio" | "automations"): void {
+    if (this.pendingMeshReconcile.has(kind)) return;
+    this.pendingMeshReconcile.add(kind);
+    setTimeout(() => {
+      this.pendingMeshReconcile.delete(kind);
+      this.reconcileMesh(kind);
+    }, 0);
+  }
+
+  /** Import Studio Apps / personal Automations replicated through the mesh (and backfill local ones). */
+  reconcileMesh(kind?: "studio" | "automations"): void {
+    if (!kind || kind === "studio") {
+      try {
+        this.studio.reconcileFromMesh();
+      } catch (e) {
+        this.logger.warn("studio mesh reconcile failed", { area: "studio", error: errorMessage(e) });
+      }
+    }
+    if (!kind || kind === "automations") {
+      try {
+        // The automation cron runner re-reads the store every tick, so imported schedules apply right away.
+        this.automationStore.reconcilePersonalFromMesh();
+      } catch (e) {
+        this.logger.warn("automations mesh reconcile failed", { error: errorMessage(e) });
+      }
+    }
+  }
+
   async start(): Promise<this> {
     const auto = isAutoHost(this.config.host);
     const host = auto ? "127.0.0.1" : this.config.host;
@@ -982,6 +1026,7 @@ export class HelmDaemon {
     await Promise.all([this.cdpBrowser.detect(), this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
+    this.reconcileMesh();
     this.syncSharedPods();
     if (this.opts.background !== false) {
       this.mesh.start();
@@ -1661,6 +1706,17 @@ export class HelmDaemon {
       const parsed = HeartbeatBody.safeParse(r.body);
       if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
       return signedJson(c, this.mesh.acceptHeartbeat(parsed.data, "heartbeat", { remoteIp: c.env?.ip }));
+    });
+    app.post(MESH_SECRETS_PATH, async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      try {
+        // Values only ever travel AES-256-GCM encrypted under the mesh token; never logged.
+        const { encrypted } = handleMeshSecrets(this.secrets, cfg.meshToken, r.body);
+        return signedJson(c, { encrypted });
+      } catch {
+        return c.json({ error: "invalid secrets payload" }, 400);
+      }
     });
     app.post("/api/mesh/browser/action", async (c) => {
       const r = await meshBody(c);

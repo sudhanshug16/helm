@@ -8,6 +8,7 @@ import {
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { startActivityTracking } from "../lib/activity-sharing";
+import { startMeshTabsPublishing } from "../lib/mesh-tabs-publisher";
 import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, startPointAsk, syncPointAsk } from "../lib/point-ask";
 import { installDeepLinkBridge } from "../lib/deep-links";
@@ -507,6 +508,8 @@ export function AppShell() {
   useEffect(() => { void start(); return stop; }, [start, stop]);
   // Unified navigation history for agents (helm_user_activity) + Talk to Agent view context.
   useEffect(() => startActivityTracking(), []);
+  // Mesh Open Tabs: this window's open Browser / Web App tab URLs (main window only; AppShell never renders in a pop-out).
+  useEffect(() => startMeshTabsPublishing(useHelmStore), []);
   // App-stack history (sidebar ‹ ›, ⌘[ / ⌘], and ⌘← / Alt+← / mouse thumb buttons on native views).
   useEffect(() => startNavHistoryTracking(), []);
   useEffect(() => {

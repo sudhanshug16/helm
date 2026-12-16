@@ -11,6 +11,7 @@ import {
   BookmarksBar, BookmarkStarButton, BrowserSidePanel, ExtensionActionButtons, FindBar, TargetUrlBar,
 } from "../components/BrowserChrome";
 import { WebAppIcon } from "../components/WebAppIcon";
+import { MeshTabsPopover } from "../components/MeshTabsPopover";
 import { HorizontalTabBar, popoutTabs, popoutTitlebarPad, showsHorizontalTabBar, type TabBarApp } from "../components/HorizontalTabBar";
 import { PoppedOutPlaceholder } from "../components/PoppedOutPlaceholder";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
@@ -573,6 +574,7 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
         <AddressBar key={active.tabId} tab={active} />
         <ExtensionActionButtons tab={active} />
         <BrowserPanelButtons />
+        <MeshTabsPopover inPopout={isPopout} />
         <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
           {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
         <InspectButton tab={active} />
@@ -591,6 +593,7 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
           <Plus size={12} /> New tab
         </button>
         <div data-drag-region className="h-full flex-1" />
+        <MeshTabsPopover inPopout={isPopout} />
         {popOut}
       </header>}
     <BookmarksBar onOpen={openUrlFromChrome} />

@@ -15,8 +15,16 @@ const TOKEN_KEY = "helm.pod.secret";
 /** Non-secret saved pod metadata (`SavedPod[]` JSON). Tokens never live here. */
 export const PODS_LIST_KEY = "helm.pods.list";
 const TOKEN_KEY_PREFIX = "helm.pod.token.";
+/** Non-secret auto-failover preference (`"true"` / `"false"`, defaults to on). */
+export const AUTO_FAILOVER_KEY = "helm.pods.auto_failover";
 const HEALTH_INTERVAL_MS = 15_000;
 const PROBE_TIMEOUT_MS = 5_000;
+/** Per-pod probe budget while looking for a failover target. */
+const FAILOVER_PROBE_TIMEOUT_MS = 4_000;
+/** Minimum gap between automatic failover sweeps, so a flapping network never thrashes pods. */
+const FAILOVER_COOLDOWN_MS = 15_000;
+/** Minimum gap between automatic mesh peer discoveries for one pod. */
+const MESH_SYNC_THROTTLE_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
 const MAX_SAVED_PODS = 20;
 const MAX_QUEUE = 30;
@@ -35,6 +43,10 @@ export interface PodSnapshot {
 export interface SavedPod {
   url: string;
   name?: string;
+  /** Pod id reported by the pod's mesh status (filled in once known). */
+  podId?: string;
+  /** Learned automatically from the active pod's mesh instead of added by hand. */
+  discoveredViaMesh?: boolean;
   lastLatencyMs?: number;
   lastOkAt?: string;
   lastError?: string;
@@ -128,6 +140,8 @@ function sanitizePods(value: unknown): SavedPod[] {
     const raw = entry as Record<string, unknown>;
     const pod: SavedPod = { url: raw.url as string };
     if (typeof raw.name === "string" && raw.name.trim()) pod.name = raw.name.trim().slice(0, 80);
+    if (typeof raw.podId === "string" && raw.podId) pod.podId = raw.podId.slice(0, 120);
+    if (raw.discoveredViaMesh === true) pod.discoveredViaMesh = true;
     if (typeof raw.lastLatencyMs === "number") pod.lastLatencyMs = raw.lastLatencyMs;
     if (typeof raw.lastOkAt === "string") pod.lastOkAt = raw.lastOkAt;
     if (typeof raw.lastError === "string") pod.lastError = raw.lastError;
@@ -137,6 +151,29 @@ function sanitizePods(value: unknown): SavedPod[] {
 }
 
 const message = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
+
+/** A phone can never reach another machine's loopback or wildcard address. */
+function loopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0.0.0.0" || host === "::" ||
+    /^127\./.test(host);
+}
+
+/**
+ * Origin a phone can use to reach a mesh peer: its advertised `baseUrl`, or (when that is loopback-only)
+ * its Tailscale IP on the same port. Returns `undefined` when neither is reachable.
+ */
+export function meshPeerOrigin(baseUrl: string, tailscaleIp?: string): string | undefined {
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { return undefined; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+  if (!loopbackHost(url.hostname)) return url.origin;
+  if (!tailscaleIp) return undefined;
+  const ip = tailscaleIp.includes(":") ? `[${tailscaleIp}]` : tailscaleIp;
+  return `http://${ip}${url.port ? `:${url.port}` : ""}`;
+}
+
+interface MeshCandidate { url: string; podId?: string; name?: string }
 
 export class PodClient {
   private settings?: PodSettings;
@@ -159,6 +196,11 @@ export class PodClient {
   private podListeners = new Set<() => void>();
   /** Serializes pod list writes so concurrent edits never interleave. */
   private podWrites: Promise<unknown> = Promise.resolve();
+  private autoFailover = true;
+  private failoverPending = false;
+  private lastFailoverAt = 0;
+  private meshSync?: Promise<number>;
+  private lastMeshSyncAt = new Map<string, number>();
   private lastSeq?: number;
   private streamId?: string;
 
@@ -166,6 +208,7 @@ export class PodClient {
   getQueued = () => this.queue;
   getSettings = () => this.settings;
   getPods = () => this.pods;
+  getAutoFailover = () => this.autoFailover;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -221,8 +264,14 @@ export class PodClient {
 
   async restore() {
     const signal = this.session.signal;
-    let [pods, origin] = await Promise.all([this.readPods(), AsyncStorage.getItem(ORIGIN_KEY)]);
+    let [pods, origin, failover] = await Promise.all([
+      this.readPods(), AsyncStorage.getItem(ORIGIN_KEY), AsyncStorage.getItem(AUTO_FAILOVER_KEY),
+    ]);
     if (signal.aborted) return;
+    if (failover === "false" || failover === "true") {
+      this.autoFailover = failover === "true";
+      this.podListeners.forEach((listener) => listener());
+    }
     if (pods.length === 0) {
       const migrated = await this.migrateLegacy(origin);
       if (signal.aborted) return;
@@ -312,23 +361,24 @@ export class PodClient {
     await this.persistPods(this.pods.map((pod) => pod.url === url ? { ...pod, name: trimmed || undefined } : pod));
   }
 
-  /** Probes every saved pod's `system.health` in parallel (5s each) and records latency or the error. */
-  async probePods(): Promise<SavedPod[]> {
-    const results = await Promise.all(this.pods.map(async (pod): Promise<SavedPod> => {
-      const started = Date.now();
-      try {
-        const token = await readSecure(podTokenKey(pod.url));
-        if (!token) throw new Error("Access token missing");
-        const health = RpcMethods["system.health"].output.parse(
-          await this.postRpc({ url: pod.url, token }, "system.health", {}, { timeoutMs: PROBE_TIMEOUT_MS }),
-        );
-        if (!health.ok || health.protocolVersion !== PROTOCOL_VERSION) throw new Error("Pod protocol version differs from this app");
-        return { ...pod, lastLatencyMs: Date.now() - started, lastOkAt: new Date().toISOString(), lastError: undefined };
-      } catch (error) {
-        return { ...pod, lastError: message(error, "Pod unavailable") };
-      }
-    }));
-    // Keep edits that happened while probing (renames, removals).
+  /** Probes one pod's `system.health` with its stored token, recording latency or the error. */
+  private async probePod(pod: SavedPod, timeoutMs: number): Promise<SavedPod> {
+    const started = Date.now();
+    try {
+      const token = await readSecure(podTokenKey(pod.url));
+      if (!token) throw new Error("Access token missing");
+      const health = RpcMethods["system.health"].output.parse(
+        await this.postRpc({ url: pod.url, token }, "system.health", {}, { timeoutMs }),
+      );
+      if (!health.ok || health.protocolVersion !== PROTOCOL_VERSION) throw new Error("Pod protocol version differs from this app");
+      return { ...pod, lastLatencyMs: Date.now() - started, lastOkAt: new Date().toISOString(), lastError: undefined };
+    } catch (error) {
+      return { ...pod, lastError: message(error, "Pod unavailable") };
+    }
+  }
+
+  /** Writes probe results onto the current list, keeping edits that happened while probing (renames, removals). */
+  private async mergeProbes(results: SavedPod[]): Promise<SavedPod[]> {
     const byUrl = new Map(results.map((pod) => [pod.url, pod]));
     const merged = this.pods.map((pod) => {
       const probed = byUrl.get(pod.url);
@@ -336,6 +386,126 @@ export class PodClient {
     });
     await this.persistPods(merged);
     return merged;
+  }
+
+  /** Probes every saved pod's `system.health` in parallel (5s each) and records latency or the error. */
+  async probePods(): Promise<SavedPod[]> {
+    const results = await Promise.all(this.pods.map((pod) => this.probePod(pod, PROBE_TIMEOUT_MS)));
+    return this.mergeProbes(results);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Mesh discovery + automatic failover                                    */
+  /* ---------------------------------------------------------------------- */
+
+  /** Turns automatic failover to the fastest reachable saved pod on or off (persisted, defaults to on). */
+  async setAutoFailover(enabled: boolean) {
+    this.autoFailover = enabled;
+    this.podListeners.forEach((listener) => listener());
+    await AsyncStorage.setItem(AUTO_FAILOVER_KEY, enabled ? "true" : "false");
+    if (enabled && this.snapshot.state === "offline") void this.failover();
+  }
+
+  /**
+   * Learns the active pod's mesh (`mesh.status` + `mesh.join_info`) and saves every peer the phone can reach,
+   * using the shared mesh token (stored in SecureStore only). Best effort: returns the number of newly saved pods,
+   * or `0` when the pod is offline, not meshed, or the calls fail.
+   */
+  syncMeshPeers(): Promise<number> {
+    this.meshSync ??= this.discoverMeshPeers().catch(() => 0).finally(() => { this.meshSync = undefined; });
+    return this.meshSync;
+  }
+
+  private async discoverMeshPeers(): Promise<number> {
+    const settings = this.settings;
+    if (!settings || this.snapshot.state !== "online") return 0;
+    const [status, join] = await Promise.all([
+      this.callSystem("mesh.status", {}).catch(() => undefined),
+      this.callSystem("mesh.join_info", {}).catch(() => undefined),
+    ]);
+    if (!status || this.settings?.url !== settings.url) return 0;
+
+    const meshToken = join?.meshToken?.trim();
+    const candidates = new Map<string, MeshCandidate>();
+    const consider = (baseUrl: string, podId?: string, name?: string, tailscaleIp?: string) => {
+      if (podId && podId === status.podId) return;
+      const origin = meshPeerOrigin(baseUrl, tailscaleIp);
+      if (!origin || origin === settings.url || !meshToken) return;
+      try { podSettings(origin, meshToken); } catch { return; }
+      const existing = candidates.get(origin);
+      candidates.set(origin, { url: origin, podId: podId ?? existing?.podId, name: name ?? existing?.name });
+    };
+    for (const node of status.pods) consider(node.baseUrl, node.id, node.name, node.tailscaleIp);
+    for (const peer of status.peers) consider(peer.baseUrl, peer.podId, peer.podName);
+
+    // Token writes first so a saved pod always has its secret.
+    const fresh: MeshCandidate[] = [];
+    for (const candidate of candidates.values()) {
+      const saved = this.pods.find((pod) => pod.url === candidate.url);
+      const sameMachine = candidate.podId && this.pods.some((pod) => pod.podId === candidate.podId && pod.url !== candidate.url);
+      if (saved ? !saved.discoveredViaMesh : sameMachine) continue;
+      if (!saved && this.pods.length + fresh.length >= MAX_SAVED_PODS) continue;
+      await writeSecure(podTokenKey(candidate.url), meshToken!);
+      if (!saved) fresh.push(candidate);
+    }
+    if (this.settings?.url !== settings.url) return 0;
+
+    const refreshed = this.pods.map((pod): SavedPod => {
+      if (pod.url === settings.url) {
+        return { ...pod, podId: pod.podId ?? status.podId, name: pod.name ?? (status.podName.trim().slice(0, 80) || undefined) };
+      }
+      const candidate = pod.discoveredViaMesh ? candidates.get(pod.url) : undefined;
+      return candidate
+        ? { ...pod, ...(candidate.podId && { podId: candidate.podId }), ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }) }
+        : pod;
+    });
+    const added = fresh.map((candidate): SavedPod => ({
+      url: candidate.url, discoveredViaMesh: true,
+      ...(candidate.podId && { podId: candidate.podId }),
+      ...(candidate.name?.trim() && { name: candidate.name.trim().slice(0, 80) }),
+    }));
+    const next = [...refreshed, ...added];
+    if (JSON.stringify(next) !== JSON.stringify(this.pods)) await this.persistPods(next);
+    return added.length;
+  }
+
+  /** Runs mesh discovery at most once per minute per pod, after it comes online. */
+  private scheduleMeshSync(url: string) {
+    const now = Date.now();
+    if (now - (this.lastMeshSyncAt.get(url) ?? 0) < MESH_SYNC_THROTTLE_MS) return;
+    this.lastMeshSyncAt.set(url, now);
+    void this.syncMeshPeers();
+  }
+
+  /**
+   * When the active pod is offline, probes the other saved pods in parallel and switches to the fastest healthy
+   * one. Cooled down and single-flight so a flaky network never thrashes between pods.
+   */
+  private async failover() {
+    const from = this.settings?.url;
+    if (!this.autoFailover || !this.enabled || !from || this.failoverPending || this.snapshot.state !== "offline") return;
+    if (Date.now() - this.lastFailoverAt < FAILOVER_COOLDOWN_MS) return;
+    const others = this.pods.filter((pod) => pod.url !== from);
+    if (others.length === 0) return;
+    this.failoverPending = true;
+    this.lastFailoverAt = Date.now();
+    try {
+      const withTokens = (await Promise.all(others.map(async (pod) => await readSecure(podTokenKey(pod.url)) ? pod : undefined)))
+        .filter((pod): pod is SavedPod => Boolean(pod));
+      if (withTokens.length === 0) return;
+      const results = await Promise.all(withTokens.map((pod) => this.probePod(pod, FAILOVER_PROBE_TIMEOUT_MS)));
+      await this.mergeProbes(results);
+      // The owner may have switched, or the active pod recovered, while we probed.
+      if (!this.autoFailover || !this.enabled || this.settings?.url !== from || this.snapshot.state !== "offline") return;
+      const fastest = results
+        .filter((pod) => !pod.lastError && pod.lastLatencyMs !== undefined && this.pods.some((saved) => saved.url === pod.url))
+        .sort((a, b) => a.lastLatencyMs! - b.lastLatencyMs!)[0];
+      if (fastest) await this.selectPod(fastest.url);
+    } catch {
+      // Best effort: stay on the current pod and retry after the cooldown.
+    } finally {
+      this.failoverPending = false;
+    }
   }
 
   async save(value: string, token: string) {
@@ -413,10 +583,12 @@ export class PodClient {
       this.update({ state: "online", health, error: undefined });
       this.connectStream();
       if (recovered || this.queue.some((entry) => entry.state === "queued")) void this.flushQueue();
+      if (recovered && this.settings) this.scheduleMeshSync(this.settings.url);
     } catch (error) {
       if (session.aborted) return;
       this.closeStream();
       this.update({ state: "offline", health: undefined, error: message(error, "Pod unavailable") });
+      void this.failover();
     } finally {
       if (!session.aborted) this.healthPending = false;
     }

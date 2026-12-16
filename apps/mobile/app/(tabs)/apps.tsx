@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
 import { useFocusEffect, useRouter, type Href } from "expo-router";
-import type { AutomationSummary, AutomationTrigger, StudioAppSummary } from "@helm/protocol";
+import type { AutomationSummary, AutomationTrigger, PodTabsSnapshot, StudioAppSummary, WebApp } from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
+import { SitesAndTabs, openOnPhone } from "../../src/components/sites-tabs";
 import { errorText, useHelm } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
-type Tab = "studio" | "automations";
+type Tab = "studio" | "automations" | "sites";
 type KindFilter = "all" | "ui" | "headless";
 
-const TABS = [{ value: "studio", label: "Studio Apps" }, { value: "automations", label: "Automations" }] as const;
+const TABS = [
+  { value: "studio", label: "Studio" }, { value: "automations", label: "Automations" }, { value: "sites", label: "Sites & Tabs" },
+] as const;
 const KIND_FILTERS: { value: KindFilter; label: string }[] = [
   { value: "all", label: "All" }, { value: "ui", label: "UI Apps" }, { value: "headless", label: "Headless" },
 ];
@@ -50,6 +53,8 @@ export default function AppsScreen() {
   const [kind, setKind] = useState<KindFilter>("all");
   const [apps, setApps] = useState<StudioAppSummary[]>();
   const [automations, setAutomations] = useState<AutomationSummary[]>();
+  const [meshTabs, setMeshTabs] = useState<{ selfPodId: string; pods: PodTabsSnapshot[] }>();
+  const [webApps, setWebApps] = useState<WebApp[]>();
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
@@ -59,7 +64,23 @@ export default function AppsScreen() {
     if (pod.getSnapshot().state !== "online") return;
     try {
       if (which === "studio") setApps((await pod.callSystem("studio.list", {})).items);
-      else setAutomations((await pod.callSystem("automations.list", {})).items);
+      else if (which === "automations") setAutomations((await pod.callSystem("automations.list", {})).items);
+      else {
+        // includeSelf: the connected pod is one of the owner's machines too, so its tabs belong in the list.
+        const [tabs, sites] = await Promise.allSettled([
+          pod.callSystem("browser.mesh_tabs.list", { includeSelf: true }),
+          pod.callSystem("browser.apps.list", {}),
+        ]);
+        if (tabs.status === "fulfilled") setMeshTabs(tabs.value);
+        if (sites.status === "fulfilled") setWebApps(sites.value.apps);
+        // Show whichever half loaded; an older pod may not serve one of the two methods yet.
+        if (tabs.status === "rejected" && sites.status === "rejected") throw tabs.reason;
+        if (tabs.status === "rejected") setMeshTabs({ selfPodId: "", pods: [] });
+        if (sites.status === "rejected") setWebApps([]);
+        const failed = tabs.status === "rejected" ? tabs.reason : sites.status === "rejected" ? sites.reason : undefined;
+        setError(failed ? errorText(failed) : undefined);
+        return;
+      }
       setError(undefined);
     } catch (cause) {
       setError(errorText(cause));
@@ -69,6 +90,8 @@ export default function AppsScreen() {
   useEffect(() => {
     setApps(undefined);
     setAutomations(undefined);
+    setMeshTabs(undefined);
+    setWebApps(undefined);
   }, [connection.revision]);
 
   // Reloads on focus, tab switch, reconnect and pod change.
@@ -113,11 +136,16 @@ export default function AppsScreen() {
     }
   }
 
+  function openUrl(url: string) {
+    setFeedback(undefined);
+    openOnPhone(url).catch((cause: unknown) => setFeedback({ text: errorText(cause), error: true }));
+  }
+
   const visible = (automations ?? []).filter((item) => kind === "all" || item.manifest.kind === kind);
 
   return (
     <Screen
-      title="Apps" subtitle="Studio Apps & Automations from your pod"
+      title="Apps" subtitle="Studio Apps, Automations, Sites & open tabs"
       refreshing={refreshing} onRefresh={connection.url ? () => void refresh() : undefined}
     >
       {!connection.url ? <ConnectPodCard /> : (
@@ -127,7 +155,11 @@ export default function AppsScreen() {
           {error ? <Banner tone="red" title="Couldn't load" body={error} action={<View style={s.actions}><Button size="sm" label="Retry" onPress={() => void refresh()} /></View>} /> : null}
           <Feedback {...feedback} />
 
-          {tab === "studio" ? (
+          {tab === "sites" ? (
+            meshTabs === undefined && webApps === undefined && !online ? null : (
+              <SitesAndTabs selfPodId={meshTabs?.selfPodId} pods={meshTabs?.pods} apps={webApps} onOpen={openUrl} />
+            )
+          ) : tab === "studio" ? (
             apps === undefined ? (online && !error ? <Text style={s.muted}>Loading Studio Apps…</Text> : null)
               : apps.length === 0 ? (
                 <EmptyState icon="▦" title="No Studio Apps yet" body="Build an App in Helm Desktop's Studio and publish it to run it live here." />

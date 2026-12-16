@@ -11,7 +11,9 @@ import {
 import { arch, platform } from "node:os";
 import { z } from "zod";
 import type { BrowserPeer, BrowserPeerDirectory } from "../browser/router";
+import type { SecretStore } from "../secrets";
 import { hmacSha256Hex, safeEqual } from "../util/crypto";
+import { decryptSecretsPayload, encryptSecretsPayload, MESH_SECRETS_PATH, MeshSecretsBody } from "./secrets-sync";
 import { errorMessage, type Logger } from "../util/log";
 
 export const SIGNATURE_HEADER = "x-helm-signature";
@@ -165,6 +167,8 @@ export class SyncManager implements BrowserPeerDirectory {
       /** Live per-peer sync progress (published as `mesh.sync.progress`). */
       onProgress?: (progress: PeerSyncProgress) => void;
       sync?: Partial<SyncTuning>;
+      /** Pod secrets exchanged (AES-256-GCM encrypted, never via the op log) with each peer after op sync. */
+      secrets?: SecretStore;
     },
   ) {
     this.tuning = { ...DEFAULT_SYNC_TUNING, ...opts.sync };
@@ -481,6 +485,8 @@ export class SyncManager implements BrowserPeerDirectory {
         await yieldToLoop();
       }
 
+      await this.syncPeerSecrets(peer);
+
       peer.lastOkAt = Date.now();
       peer.failures = 0;
       peer.lastError = undefined;
@@ -499,6 +505,27 @@ export class SyncManager implements BrowserPeerDirectory {
       else this.store(run);
       this.publishReceivedOps(p.pulledOps, p.appliedOps);
       throw e;
+    }
+  }
+
+  /**
+   * Exchange encrypted pod secrets with `peer` (both directions in one round
+   * trip). A peer without the endpoint (older helmd, 404) is skipped, and a
+   * failure here never fails the op-log sync. Values are never logged.
+   */
+  private async syncPeerSecrets(peer: PeerState): Promise<void> {
+    const store = this.opts.secrets;
+    if (!store) return;
+    try {
+      const token = this.opts.meshToken();
+      const res = await this.postToPeer(peer.baseUrl, MESH_SECRETS_PATH, { encrypted: encryptSecretsPayload(token, store.exportSyncState()) });
+      if (res.status === 404) return;
+      const text = await res.text();
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = MeshSecretsBody.parse(JSON.parse(text));
+      store.mergeSyncState(decryptSecretsPayload(token, body.encrypted));
+    } catch (e) {
+      this.opts.logger.warn("mesh secret sync failed", { peer: peer.baseUrl, error: errorMessage(e) });
     }
   }
 

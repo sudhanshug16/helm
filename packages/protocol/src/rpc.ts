@@ -113,7 +113,7 @@ import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTi
 import { AuthzVerdictRecord, HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeDetection } from "./t3-code";
-import { PodBrowserTab, WebApp, WebAppUpsertInput } from "./browser-workspace";
+import { DeviceTabSnapshot, PodBrowserTab, PodTabsSnapshot, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
 /**
@@ -416,6 +416,16 @@ export const DaemonSystemMethods = {
     }),
     z.object({ tab: PodBrowserTab }),
     "Navigate a pod browser tab to a URL or trigger back/forward/reload.",
+  ),
+  "browser.mesh_tabs.publish": method(
+    z.object({ tabs: z.array(DeviceTabSnapshot).max(200) }),
+    z.object({ ok: z.literal(true), snapshot: PodTabsSnapshot }),
+    "Publish this pod's current open browser/site tab URLs to the mesh (URL-only, no cookies or sessions).",
+  ),
+  "browser.mesh_tabs.list": method(
+    z.object({ includeSelf: z.boolean().default(false) }).default({ includeSelf: false }),
+    z.object({ selfPodId: PodId, pods: z.array(PodTabsSnapshot) }),
+    "List recent open tab URLs published by pods in the mesh.",
   ),
   "mcp.servers.list": method(Empty, z.object({ servers: z.array(McpServerConfig) }), "Registered MCP servers."),
   "mcp.servers.register": method(McpServerConfig, z.object({ server: McpServerConfig }), "Register a stdio or HTTP MCP server."),

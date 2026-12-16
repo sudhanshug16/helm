@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
+import { PodId } from "./ids";
 
 /** Synced setting key storing user-created sidebar Web Apps (Slack, Admin, Gmail, etc.). */
 export const WEB_APPS_SETTING_KEY = "workspace.web_apps";
@@ -135,3 +136,56 @@ export const BrowserStreamServerMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("error"), message: z.string() }),
 ]);
 export type BrowserStreamServerMessage = z.infer<typeof BrowserStreamServerMessage>;
+
+/* ------------------------------ Mesh Open Tabs ------------------------------ */
+
+/**
+ * Synced setting key prefix (`mesh.tabs.<podId>`) holding each pod's latest
+ * open-tab snapshot. URL-only: never cookies, sessions, storage or credentials.
+ */
+export const MESH_TABS_SETTING_PREFIX = "mesh.tabs.";
+/** Tabs kept per published pod snapshot. */
+export const MESH_TABS_MAX_PER_POD = 100;
+
+/** One open tab on a device, as shared with the mesh (URL + title only). */
+export const DeviceTabSnapshot = z.object({
+  id: z.string().min(1).max(120),
+  url: z.string().min(1).max(2048),
+  title: z.string().max(300).default(""),
+  appId: z.string().max(120).optional(),
+  pinned: z.boolean().optional(),
+  active: z.boolean().optional(),
+  updatedAt: Timestamp.optional(),
+});
+export type DeviceTabSnapshot = z.infer<typeof DeviceTabSnapshot>;
+
+/** A pod's published open tabs (`mesh.tabs.<podId>`). */
+export const PodTabsSnapshot = z.object({
+  podId: PodId,
+  podName: z.string().min(1),
+  os: z.enum(["macos", "linux", "windows", "android", "ios"]).optional(),
+  updatedAt: Timestamp,
+  tabs: z.array(DeviceTabSnapshot).max(200),
+});
+export type PodTabsSnapshot = z.infer<typeof PodTabsSnapshot>;
+
+/**
+ * Normalize a tab URL for the mesh: only `http:` / `https:` URLs without
+ * embedded credentials (`user:pass@`) pass; everything else returns `null`.
+ */
+export function sanitizeMeshTabUrl(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (!url.hostname) return null;
+  const out = url.toString();
+  return out.length > 2048 ? null : out;
+}

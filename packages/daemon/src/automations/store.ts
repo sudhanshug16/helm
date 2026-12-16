@@ -15,6 +15,16 @@ import type { z } from "zod";
 import { childEnv } from "../util/child-path";
 import type { Logger } from "../util/log";
 import { lintAutomationCode, loaderFor, type AutomationLintWarning } from "./lint";
+import {
+  AUTOMATIONS_MESH_SETTING_PREFIX,
+  type AutomationMeshCore,
+  type AutomationMeshRecord,
+  AutomationMeshRecordSchema,
+  automationMeshKey,
+  parseAutomationMeshRecord,
+  putAutomationMeshRecord,
+  timeOf,
+} from "./mesh-sync";
 
 export type AutomationSaveInput = z.input<typeof AutomationSourceSchema>;
 
@@ -85,6 +95,11 @@ export interface AutomationStoreOptions {
   clock?: () => Date;
   /** Non-secret Helm config exported to `config/` before each sync. */
   configSnapshot?: () => Record<string, unknown>;
+  /**
+   * Replicated settings (`HelmCore`). When set, personal automation changes are
+   * mirrored to `automations.mesh.<id>` and `reconcilePersonalFromMesh` imports peers' copies.
+   */
+  core?: AutomationMeshCore;
 }
 
 /** Strip anything that looks like a credential from a git error before it is logged or returned. */
@@ -317,12 +332,21 @@ export class AutomationStore {
 
   /** Validate, lint, write and commit an automation. Throws `bad_request` on syntax errors. */
   save(input: AutomationSaveInput): AutomationSaveResult {
+    const result = this.write(input, false);
+    if (result.source.manifest.scope === "personal") this.publishPersonal(result.source.manifest.id);
+    return result;
+  }
+
+  /** `fromMesh` keeps the replicated timestamps and commits with a sync message. */
+  private write(input: AutomationSaveInput, fromMesh: boolean): AutomationSaveResult {
     const parsed = AutomationSourceSchema.parse(input);
     const existing = this.readFrom(parsed.manifest.scope, parsed.manifest.id);
     let manifest: AutomationManifest = AutomationManifestSchema.parse({
       ...parsed.manifest,
-      createdAt: existing?.manifest.createdAt ?? parsed.manifest.createdAt ?? this.now(),
-      updatedAt: this.now(),
+      createdAt: fromMesh
+        ? parsed.manifest.createdAt ?? existing?.manifest.createdAt ?? this.now()
+        : existing?.manifest.createdAt ?? parsed.manifest.createdAt ?? this.now(),
+      updatedAt: fromMesh ? parsed.manifest.updatedAt ?? this.now() : this.now(),
     });
     if (parsed.uiCode !== undefined && !manifest.uiEntryFile) {
       const looksHtml = /^\s*(<!doctype|<html|<head|<body|<div|<!--|<main|<section)/i.test(parsed.uiCode);
@@ -362,13 +386,19 @@ export class AutomationStore {
 
     const repo = manifest.scope === "shared" ? this.sharedDir : this.root;
     if (manifest.scope === "shared") this.ensureRepo(this.sharedDir);
-    const commitSha = this.commit(repo, [relative(repo, dir) || "."], `feat(automation): save ${manifest.id}`);
+    const commitSha = this.commit(repo, [relative(repo, dir) || "."], `${fromMesh ? "chore(automation): sync" : "feat(automation): save"} ${manifest.id}`);
     const source = this.readFrom(manifest.scope, manifest.id) as AutomationSource;
     return { source, warnings, ...(commitSha ? { commitSha } : {}) };
   }
 
   /** Delete a personal automation (shared automations are managed in the org repo). */
   delete(id: string): boolean {
+    const deleted = this.removePersonal(id);
+    if (deleted) this.publishTombstone(id);
+    return deleted;
+  }
+
+  private removePersonal(id: string, message = `feat(automation): delete ${id}`): boolean {
     AutomationIdSchema.parse(id);
     const dir = join(this.personalDir, id);
     if (!existsSync(join(dir, MANIFEST_FILE))) {
@@ -376,7 +406,7 @@ export class AutomationStore {
       return false;
     }
     rmSync(dir, { recursive: true, force: true });
-    this.commit(this.root, [relative(this.root, dir)], `feat(automation): delete ${id}`);
+    this.commit(this.root, [relative(this.root, dir)], message);
     return true;
   }
 
@@ -388,6 +418,7 @@ export class AutomationStore {
     writeFileSync(join(dir, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
     const repo = manifest.scope === "shared" ? this.sharedDir : this.root;
     this.commit(repo, [relative(repo, dir)], `feat(automation): ${enabled ? "enable" : "disable"} ${id}`);
+    if (manifest.scope === "personal") this.publishPersonal(id);
     return manifest;
   }
 
@@ -413,6 +444,8 @@ export class AutomationStore {
     const commitSha = this.commit(this.sharedDir, [id], message ?? `feat(automation): publish ${id}`);
     rmSync(from, { recursive: true, force: true });
     this.commit(this.root, [relative(this.root, from)], `feat(automation): move ${id} to shared`);
+    // No longer personal on any pod: the shared copy travels through the org repo.
+    this.publishTombstone(id);
     let pushed = false;
     let error: string | undefined;
     if (hubSync?.identity.gitOrgRepoUrl) {
@@ -421,6 +454,98 @@ export class AutomationStore {
       if (!push.ok) error = push.error;
     }
     return { manifest, ...(commitSha ? { commitSha } : {}), pushed, ...(error ? { error } : {}) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mesh replication (personal automations only)
+  // ---------------------------------------------------------------------------
+
+  /** The replicated record of a personal automation, or null when there is none. */
+  exportMeshRecord(id: string): AutomationMeshRecord | null {
+    if (!AutomationIdSchema.safeParse(id).success) return null;
+    const source = this.readFrom("personal", id);
+    if (!source) return null;
+    return AutomationMeshRecordSchema.parse({
+      kind: "automation",
+      id,
+      manifest: source.manifest,
+      code: source.code,
+      ...(source.uiCode !== undefined ? { uiCode: source.uiCode } : {}),
+      updatedAt: source.manifest.updatedAt ?? source.manifest.createdAt ?? new Date(0).toISOString(),
+    });
+  }
+
+  private publishPersonal(id: string): void {
+    const core = this.opts.core;
+    if (!core) return;
+    try {
+      const record = this.exportMeshRecord(id);
+      if (record) putAutomationMeshRecord(core, record);
+    } catch (e) {
+      this.opts.logger?.warn("automation workspace: mesh publish failed", { id, error: (e as Error).message });
+    }
+  }
+
+  private publishTombstone(id: string): void {
+    const core = this.opts.core;
+    if (!core) return;
+    try {
+      putAutomationMeshRecord(core, { kind: "deleted", id, updatedAt: this.now() });
+    } catch (e) {
+      this.opts.logger?.warn("automation workspace: mesh publish failed", { id, error: (e as Error).message });
+    }
+  }
+
+  /**
+   * Converge personal automations with the mesh: publish local ones the mesh
+   * lacks or holds an older copy of (pre-upgrade automations, Hub Git pulls),
+   * then apply newer copies and tombstones from `automations.mesh.*` without
+   * re-publishing them. `changed` is true when local files changed.
+   */
+  reconcilePersonalFromMesh(core: AutomationMeshCore | undefined = this.opts.core): { pushed: number; imported: number; deleted: number; changed: boolean } {
+    const out = { pushed: 0, imported: 0, deleted: 0, changed: false };
+    if (!core) return out;
+    const entries = core.settings.list(AUTOMATIONS_MESH_SETTING_PREFIX);
+    const pushed = new Set<string>();
+    for (const id of this.idsIn("personal")) {
+      const local = this.exportMeshRecord(id);
+      if (!local || local.kind !== "automation") continue;
+      const remote = parseAutomationMeshRecord(entries[automationMeshKey(id)]);
+      if (remote && timeOf(local.updatedAt) <= timeOf(remote.updatedAt)) continue;
+      if (putAutomationMeshRecord(core, local)) out.pushed++;
+      pushed.add(id);
+    }
+    for (const [key, value] of Object.entries(entries)) {
+      const record = parseAutomationMeshRecord(value);
+      if (!record || key !== automationMeshKey(record.id) || pushed.has(record.id)) continue;
+      try {
+        const local = this.exportMeshRecord(record.id);
+        if (record.kind === "deleted") {
+          if (!local || timeOf(local.updatedAt) > timeOf(record.updatedAt)) continue;
+          if (this.removePersonal(record.id, `chore(automation): sync delete ${record.id}`)) {
+            out.deleted++;
+            out.changed = true;
+          }
+          continue;
+        }
+        if (local) {
+          const newer = timeOf(record.updatedAt) > timeOf(local.updatedAt);
+          // Same timestamp, different content: the replicated (LWW-converged) copy wins on every pod.
+          const tie = timeOf(record.updatedAt) === timeOf(local.updatedAt) && JSON.stringify(local) !== JSON.stringify(record);
+          if (!newer && !tie) continue;
+        }
+        this.write({
+          manifest: { ...record.manifest, scope: "personal", updatedAt: record.manifest.updatedAt ?? record.updatedAt },
+          code: record.code,
+          ...(record.uiCode !== undefined ? { uiCode: record.uiCode } : {}),
+        }, true);
+        out.imported++;
+        out.changed = true;
+      } catch (e) {
+        this.opts.logger?.warn("automation workspace: could not import automation from mesh", { id: record.id, error: (e as Error).message });
+      }
+    }
+    return out;
   }
 
   /** Write the non-secret config snapshot into `config/` and commit it if it changed. */
