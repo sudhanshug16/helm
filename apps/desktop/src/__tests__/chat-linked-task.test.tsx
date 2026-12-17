@@ -168,10 +168,11 @@ describe("TaskTopPanel", () => {
 });
 
 describe("TaskDetailDrawer (Board)", () => {
-  test("keeps its thread tab, composer, labelled properties and modal dialog", () => {
+  test("keeps its thread tab, composer and labelled properties in a non-modal docked sheet", () => {
     renderState({ mode: "live", roles: [role], threads: [taskThread], tasks: [task], messages: { [taskThread.id]: [transcript] }, messageCursors: {}, breadcrumbs: { [taskId]: [crumb] } });
     const html = renderToStaticMarkup(<TaskDetailDrawer id={taskId} initial={task} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
-    expect(html).toContain("<dialog");
+    expect(html).not.toContain("<dialog");
+    expect(html).toContain(`data-task-sheet="${taskId}"`);
     expect(html).toContain('aria-label="Task pane"');
     expect(html).toContain("Reply to Helm");
     expect(html).toContain('data-task-properties="rows"');
@@ -185,7 +186,7 @@ describe("TaskDetailDrawer (Board)", () => {
     expect(code.match(/call\("tasks\.update"/g)).toHaveLength(1);
     expect(code.match(/call\("tasks\.get"/g)).toHaveLength(1);
     expect(code.match(/useTaskEditor\(id, initial\)/g)).toHaveLength(2);
-    // The top panel is not a modal: only the drawer hides native views.
-    expect(code.match(/useOverlayModal\(\);/g)).toHaveLength(1);
+    // Neither surface is a modal: both dock inside their view, so the sidebar stays usable.
+    expect(code).not.toContain("useOverlayModal");
   });
 });

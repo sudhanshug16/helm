@@ -526,7 +526,8 @@ export function AgentsView() {
   const selectedUnread = selectedThreads.some(t => t.unreadCount > 0);
   const archivable = selectedThreads.filter(t => t.kind !== "role_main" && t.status !== "archived").map(t => t.id);
 
-  return <div className="flex min-h-0 flex-1 flex-col">
+  // `relative`: "Open full sheet" docks the task sheet inside Chat, never over the sidebar.
+  return <div className="relative flex min-h-0 flex-1 flex-col">
     {!role ? <>
       <ViewHeader title="Chat" icon={MessageSquare} />
       <EmptyState icon={Boxes} title="Set up Helm"

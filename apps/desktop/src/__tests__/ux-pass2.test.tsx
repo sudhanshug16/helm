@@ -110,8 +110,9 @@ describe("SecretRequestCard", () => {
 
 describe("TaskDetailDrawer", () => {
   const code = src("components/TaskDetailDrawer.tsx");
-  test("hides native browser views while open", () => {
-    expect(code).toContain("useOverlayModal();");
+  test("is docked inside the Board, not a window-wide modal (the sidebar and other sections stay usable)", () => {
+    expect(code).not.toContain("useOverlayModal();");
+    expect(code).not.toContain("showModal()");
   });
   test("Escape cancels the title edit without saving on blur or closing the drawer", () => {
     expect(code).toMatch(/e\.key === "Escape"\) \{ e\.preventDefault\(\); e\.stopPropagation\(\); skipBlurSave\.current = true; setEditing\(undefined\)/);

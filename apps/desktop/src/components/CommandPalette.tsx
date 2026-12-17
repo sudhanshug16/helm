@@ -125,7 +125,7 @@ async function openUrl(url: string) {
 
 /** The chat on screen, for "Copy debug link": an Agent thread, a Board task's thread, or the open Studio App. */
 export function currentChatTarget(source: Pick<PaletteSource, "section" | "threadId" | "taskId" | "threads" | "tasks" | "appsMode" | "viewDetail">): ChatDebugTarget | undefined {
-  if (source.taskId) {
+  if (source.section === "board" && source.taskId) {
     const task = source.tasks.find((item) => item.id === source.taskId);
     const threadId = task?.threadId ?? source.threads.find((item) => item.taskId === source.taskId && item.kind === "task_thread")?.id;
     if (threadId) return { kind: "thread", threadId };

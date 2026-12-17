@@ -101,11 +101,11 @@ describe("settings navigation", () => {
   const initial = useHelmStore.getInitialState();
   afterEach(() => { useHelmStore.setState(initial, true); });
 
-  test("starts on General; openSettings(tab) switches sub-page and closes the task drawer", () => {
+  test("starts on General; openSettings(tab) switches sub-page and keeps the Board's open task for later", () => {
     expect(useHelmStore.getState().settingsTab).toBe("general");
     useHelmStore.setState({ taskId: "task_1" as never });
     useHelmStore.getState().openSettings("integrations");
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations", taskId: undefined });
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations", taskId: "task_1" });
     useHelmStore.getState().navigate("board");
     useHelmStore.getState().openSettings();
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations" });
@@ -119,9 +119,9 @@ describe("settings navigation", () => {
 
   test("openPods / openUpdates land on their sub-pages", () => {
     useHelmStore.getState().openPods();
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods", taskId: undefined });
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods" });
     useHelmStore.getState().openUpdates();
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "updates", taskId: undefined });
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "updates" });
     expect("podsFocus" in useHelmStore.getState()).toBe(false);
     expect("updatesFocus" in useHelmStore.getState()).toBe(false);
   });

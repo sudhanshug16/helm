@@ -14,8 +14,8 @@ import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { BackgroundWork } from "./BackgroundWork";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
-import { selectStreamSignal, ThreadMessages, useThreadRead } from "./ThreadMessages";
-import { Composer, cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useOverlayModal, type Tone } from "./ui";
+import { ThreadMessages, useThreadRead } from "./ThreadMessages";
+import { Composer, cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
@@ -298,6 +298,18 @@ function TaskActivity({ crumbs, roles }: { crumbs: Breadcrumb[]; roles: AgentRol
   </ol> : <p className="text-sm text-fg-3">No activity recorded yet.</p>;
 }
 
+/** Whether a keydown came from a field that owns its own keys (title / description editors, Composer, selects). */
+const fromField = (target: EventTarget | null) => target instanceof HTMLElement && target.matches("input, textarea, select, [contenteditable=true]");
+
+/**
+ * The Board's task sheet: a non-modal panel docked inside its parent view (the Board, or Chat's "Open full
+ * sheet") — it never covers the sidebar or the rest of the app, so the user can go elsewhere and come back
+ * to it as it was (`taskId` survives section changes). The parent must be `relative`.
+ *
+ * Left column works like regular Chat: a compact elevated header (title, collapsible description,
+ * Thread | Activity) over an independently scrolling transcript that opens at the latest reply, with the
+ * run bar and Composer pinned below. The right rail keeps properties, side chats and PR gates.
+ */
 export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, canNext }: {
   id: Task["id"]; initial?: Task; onClose: () => void; onNavigate: (direction: number) => void; canPrev: boolean; canNext: boolean;
 }) {
@@ -309,35 +321,31 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   })));
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
   const [pane, setPane] = useState<"thread" | "activity">("thread");
-  const scroller = useRef<HTMLDivElement>(null);
-  /** Follow new replies to the bottom (set when the owner sends, cleared when they scroll away). */
-  const follow = useRef(false);
-  const actions = useRef({ onNavigate, canPrev, canNext });
-  actions.current = { onNavigate, canPrev, canNext };
-  const dialog = useRef<HTMLDialogElement>(null);
-  const focus = useRef<HTMLElement | null>(null);
-  // The native browser view paints above the page; hide it while the drawer is open.
-  useOverlayModal();
+  const [showDescription, setShowDescription] = useState(true);
+  /** Bumped when the owner sends, so the transcript remounts pinned to the bottom and follows the reply. */
+  const [followNonce, setFollowNonce] = useState(0);
+  const actions = useRef({ onNavigate, canPrev, canNext, onClose, editing, setEditing });
+  actions.current = { onNavigate, canPrev, canNext, onClose, editing, setEditing };
   const threadId = task?.threadId ?? thread?.id;
   useThreadRead(threadId);
   const messageCount = useHelmStore((state) => threadId ? state.messages[threadId]?.length ?? 0 : 0);
   const running = useHelmStore((state) => !!threadId && state.runs.some((run) => run.threadId === threadId && !isTerminalRunStatus(run.status)));
-  const streamed = useHelmStore(selectStreamSignal(threadId));
-  useEffect(() => {
-    const node = scroller.current;
-    if (pane === "thread" && follow.current && node) node.scrollTop = node.scrollHeight;
-  }, [pane, messageCount, streamed]);
 
   useEffect(() => {
-    focus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialog.current?.showModal();
-    return () => focus.current?.focus({ preventScroll: true });
-  }, []);
-  useEffect(() => {
     const handle = (event: KeyboardEvent) => {
-      if (event.target instanceof HTMLElement && event.target.matches("input, textarea, select, [contenteditable=true]")) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      // A real modal (Command Palette, a dialog) above the Board owns the keyboard.
+      if (useHelmStore.getState().overlayModalCount > 0 || document.querySelector("dialog[open]")) return;
       const options = actions.current;
+      if (fromField(event.target)) {
+        if (event.key === "Escape" && options.editing === "description") { event.preventDefault(); options.setEditing(undefined); }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (options.editing) options.setEditing(undefined); else options.onClose();
+        return;
+      }
       if ((event.key === "[" || event.key === "k") && options.canPrev) { event.preventDefault(); options.onNavigate(-1); }
       if ((event.key === "]" || event.key === "j") && options.canNext) { event.preventDefault(); options.onNavigate(1); }
     };
@@ -345,10 +353,13 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     return () => window.removeEventListener("keydown", handle);
   }, []);
 
-  return <dialog ref={dialog} aria-label={task?.title ?? "Task detail"}
-    className="fixed inset-y-0 right-0 left-auto m-0 hidden h-full max-h-none w-[min(1080px,calc(100vw-72px))] max-w-none flex-col border-l border-line-2 bg-canvas p-0 text-fg shadow-pop animate-slide-in backdrop:bg-scrim backdrop:animate-fade-in open:flex"
-    onCancel={(event) => { event.preventDefault(); if (editing) setEditing(undefined); else onClose(); }}
-    onMouseDown={(event) => { if (event.target === event.currentTarget && event.clientX < event.currentTarget.getBoundingClientRect().left) onClose(); }}>
+  // Docked inside the parent view (never a top-layer <dialog>): the sidebar, app nav, ⌘P and every other
+  // section stay usable while a task is open. The scrim only covers the Board itself.
+  return <div data-task-sheet={id} className="absolute inset-0 z-20 overflow-hidden">
+    <button type="button" tabIndex={-1} aria-label="Close task" data-task-sheet-scrim onClick={onClose}
+      className="absolute inset-0 block size-full cursor-default bg-scrim/60 animate-fade-in" />
+    <section role="region" aria-label={task?.title ?? "Task detail"}
+      className="absolute inset-y-0 right-0 flex w-[min(1080px,calc(100%-36px))] flex-col border-l border-line-2 bg-canvas text-fg shadow-pop animate-slide-in">
     <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
       <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
       {task && <StatusIcon status={task.status} size={13} />}
@@ -364,36 +375,46 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     {!task ? <div className="grid flex-1 place-items-center">{error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}</div>
       : <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onScroll={(event) => {
-            const node = event.currentTarget;
-            follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 120;
-          }}>
-            <div className="mx-auto flex max-w-[720px] flex-col gap-7 px-8 pt-7 pb-8">
-              <TaskTitle editor={editor} />
-              <TaskDescription editor={editor} />
-
-              <section className="flex flex-col gap-4">
-                <div className="flex items-center gap-3 border-b border-line pb-2">
-                  <Segmented label="Task pane" size="sm" value={pane} onChange={setPane} options={[
-                    { value: "thread", label: <><MessageSquare size={12} /> Thread</>, count: messageCount },
-                    { value: "activity", label: <><Activity size={12} /> Activity</>, count: crumbs.length },
-                  ]} />
-                </div>
-                {pane === "thread" ? <ThreadMessages key={threadId} threadId={threadId} variant="document" />
-                  : <TaskActivity crumbs={crumbs} roles={roles} />}
-              </section>
+          {/* Elevated header tray: title, collapsible brief, pane switcher. Never scrolls with the chat. */}
+          <div data-task-sheet-header className="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock">
+            <div className="mx-auto flex max-w-[788px] flex-col gap-3 px-6 pt-4 pb-3">
+              <TaskTitle editor={editor} compact />
+              {(showDescription || editing === "description") && <div data-task-description
+                className={cx("overflow-y-auto overscroll-contain", editing !== "description" && "fade-bottom max-h-[24vh]")}>
+                <TaskDescription editor={editor} />
+              </div>}
+              <div className="flex items-center gap-3">
+                <Segmented label="Task pane" size="sm" value={pane} onChange={setPane} options={[
+                  { value: "thread", label: <><MessageSquare size={12} /> Thread</>, count: messageCount },
+                  { value: "activity", label: <><Activity size={12} /> Activity</>, count: crumbs.length },
+                ]} />
+                <button type="button" data-task-description-toggle aria-expanded={showDescription} onClick={() => setShowDescription(!showDescription)}
+                  className="btn btn-ghost ml-auto h-7 px-2 text-xs text-fg-3">
+                  {showDescription ? <ChevronUp size={12} /> : <ChevronDown size={12} />} Description
+                </button>
+              </div>
             </div>
           </div>
-          <div className="shrink-0 px-8 pb-5">
-            <div className="mx-auto max-w-[720px]">
+
+          {/* Independent scroll area: the transcript opens at the latest reply and follows new ones. */}
+          {pane === "thread"
+            ? <div data-task-sheet-pane="thread" className="flex min-h-0 flex-1 flex-col">
+              <ThreadMessages key={`${threadId ?? "none"}:${followNonce}`} threadId={threadId} variant="chat" docked />
+            </div>
+            : <div data-task-sheet-pane="activity" className="min-h-0 flex-1 overflow-y-auto">
+              <div className="mx-auto max-w-[788px] px-6 py-6"><TaskActivity crumbs={crumbs} roles={roles} /></div>
+            </div>}
+
+          <div className="shrink-0 px-6 pb-5">
+            <div className="mx-auto max-w-[740px]">
               <BackgroundWork parent={threadId} />
               <ActiveRunBar threadId={threadId} taskId={id} />
               <Composer placeholder={thread?.status === "archived" ? "Thread archived" : "Reply to Helm…"}
                 disabled={thread?.status === "archived"} running={running}
                 send={async (text, opts) => {
-                  // Replies land in the thread: show it and follow the streaming answer.
+                  // Replies land in the thread: show it, pinned to the bottom, following the streaming answer.
                   setPane("thread");
-                  follow.current = true;
+                  setFollowNonce((value) => value + 1);
                   await sendTaskMessage(task, text, opts);
                 }} />
             </div>
@@ -418,7 +439,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
           <TaskPullRequest editor={editor} />
         </aside>
       </div>}
-  </dialog>;
+    </section>
+  </div>;
 }
 
 /**

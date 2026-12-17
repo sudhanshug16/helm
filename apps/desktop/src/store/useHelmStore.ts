@@ -934,13 +934,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         if (target.browserTabId !== undefined) void state.updateBrowserTab({ tabId: target.browserTabId, active: true }).catch(() => {});
         return;
       case "board":
+        // History is exact: a Board entry without a task lands on the closed Board.
         state.navigate("board");
-        if (target.taskId) get().openTask(target.taskId as TaskId);
+        get().openTask(target.taskId as TaskId | undefined);
         return;
       case "agents":
         set({
           section: "agents", threadId: target.threadId as ThreadId | undefined,
-          messageId: undefined, taskId: undefined,
+          messageId: undefined,
         });
         return;
       case "settings":
@@ -1227,10 +1228,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     popOutWebApp: (appId) => get().popOutTarget(popoutKeyForApp(appId)),
     dockWebApp: (appId) => get().dockTarget(popoutKeyForApp(appId)),
-    navigate: (section) => set({ section, taskId: undefined, ...settleNavScope(isScopedSection(section) ? "item" : "global") }),
+    // `taskId` is the Board's open task: it only shows while `section === "board"`, so leaving the Board keeps it and
+    // coming back restores the task exactly as it was. Only `openTask()` (close) or a Back / Forward step clears it.
+    navigate: (section) => set({ section, ...settleNavScope(isScopedSection(section) ? "item" : "global") }),
     openBrowser: (tabId) => set((state) => ({
       section: "browser",
-      taskId: undefined,
       ...settleNavScope("item"),
       activeBrowserTabId: tabId ?? state.activeBrowserTabId,
     })),
@@ -1240,7 +1242,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const targetTabId = tabId ?? state.activeAppTabs[activeAppId] ?? appTabs[0]?.tabId;
       const alreadyViewing = state.section === "app"
         && state.activeAppId === activeAppId
-        && !state.taskId
         && !state.appUnread[activeAppId]
         && (targetTabId === undefined || state.activeAppTabs[activeAppId] === targetTabId);
       if (alreadyViewing) {
@@ -1255,7 +1256,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({
         section: "app",
         activeAppId,
-        taskId: undefined,
         ...settleNavScope("item"),
         appUnread: nextUnread,
         ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
@@ -1273,7 +1273,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set((state) => ({
         section: "app",
         activeAppId: appId,
-        taskId: undefined,
         ...settleNavScope("item"),
         appUnread: nextUnread,
         activeAppTabs: { ...state.activeAppTabs, [appId]: tab.tabId },
@@ -1297,12 +1296,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         section: "agents",
         threadId: thread?.id,
         messageId: undefined,
-        taskId: undefined,
         chatDraft: false,
         ...settleNavScope("item"),
       });
     },
-    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, taskId: undefined }),
+    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined }),
     openWebAppModal: (webAppModal) => set({ webAppModal }),
     refreshBrowserState: async () => {
       const session = get().session;
@@ -1454,7 +1452,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return project;
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
-    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined, chatDraft: false, ...settleNavScope("item") }),
+    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, chatDraft: false, ...settleNavScope("item") }),
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
       const state = get();
@@ -1498,20 +1496,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       }
     },
     openStudioApp: (appId, pageId) => set({
-      section: "apps", appsMode: "apps", taskId: undefined, ...settleNavScope("global"),
+      section: "apps", appsMode: "apps", ...settleNavScope("global"),
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
     }),
     clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
     clearEntityLink: (nonce) => { if (get().entityLink?.nonce === nonce) set({ entityLink: undefined }); },
     openAutomation: (id, kind) => set({
-      section: "apps", appsMode: kind === "ui" ? "scripted" : "automations", taskId: undefined, ...settleNavScope("global"),
+      section: "apps", appsMode: kind === "ui" ? "scripted" : "automations", ...settleNavScope("global"),
       entityLink: { kind: "automation", id, nonce: Date.now() + Math.random() },
     }),
     openClip: (id) => set({
-      section: "clips", taskId: undefined, ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
+      section: "clips", ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
     }),
     openMatter: (id) => set({
-      section: "memory", taskId: undefined, memoryEntity: id, ...settleNavScope("global"),
+      section: "memory", memoryEntity: id, ...settleNavScope("global"),
       entityLink: { kind: "matter", id, nonce: Date.now() + Math.random() },
     }),
     openDeepLink: (url) => {
@@ -1534,10 +1532,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ viewDetail });
     },
     setAppsMode: (appsMode) => set({ appsMode }),
-    openApps: (mode) => set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, taskId: undefined, ...settleNavScope("global") })),
-    openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, taskId: undefined })),
-    openPods: () => set({ section: "settings", settingsTab: "pods", taskId: undefined }),
-    openUpdates: () => set({ section: "settings", settingsTab: "updates", taskId: undefined }),
+    openApps: (mode) => set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, ...settleNavScope("global") })),
+    openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab })),
+    openPods: () => set({ section: "settings", settingsTab: "pods" }),
+    openUpdates: () => set({ section: "settings", settingsTab: "updates" }),
     notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {

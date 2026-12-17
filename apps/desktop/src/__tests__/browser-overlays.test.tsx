@@ -257,7 +257,7 @@ describe("External links open in the Browser and land focused (unless opened in 
     expect(menu).toContain("this.openLinkTab(buildSearchUrl(selected, prefs), false);");
   });
 
-  test("the shell switches to the Browser on that tab and leaves any task view", () => {
+  test("the shell switches to the Browser on that tab and keeps the Board's open task for later", () => {
     const native = fakeNative([tab({ tabId: 41 })]);
     renderState({ mode: "live", section: "app", activeAppId: "app_slack", taskId: "task_x" as HelmState["taskId"], activeBrowserTabId: 3 });
     useHelmStore.getState().bindNativeBrowser(native.api);
@@ -265,7 +265,7 @@ describe("External links open in the Browser and land focused (unless opened in 
     const state = useHelmStore.getState();
     expect(state.section).toBe("browser");
     expect(state.activeBrowserTabId).toBe(41);
-    expect(state.taskId).toBeUndefined();
+    expect(state.taskId).toBe("task_x");
     useHelmStore.getState().bindNativeBrowser(undefined);
   });
 });

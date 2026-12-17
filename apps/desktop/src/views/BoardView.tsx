@@ -198,7 +198,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const clearFilters = () => { setFilter(""); setWaitingOnly(false); };
   const loadingHistory = collection !== "active" && !history[collection];
 
-  return <div className="flex min-h-0 flex-1 flex-col">
+  // `relative`: the task sheet docks inside the Board, so the sidebar and every other section stay usable.
+  return <div className="relative flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Board" icon={LayoutGrid}>
       <label className="relative block">
         <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
