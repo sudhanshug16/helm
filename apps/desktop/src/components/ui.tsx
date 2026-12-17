@@ -7,7 +7,7 @@ import { getDictationState, subscribeDictationState, toggleDictation } from "../
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { roleIcons } from "../lib/presentation";
-import { convertSlackDeepLink, matchWebAppForUrl } from "../lib/web-app-routing";
+import { convertSlackDeepLink, externalAppUrl, matchWebAppForUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
 
@@ -230,7 +230,7 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
 const markdownComponents: Components = {
   pre: MarkdownPre,
   a: ({ href, children }) => {
-    const url = href && (validWebUrl(href) ?? (convertSlackDeepLink(href) ? href.trim() : undefined));
+    const url = href && (validWebUrl(href) ?? (convertSlackDeepLink(href) ? href.trim() : undefined) ?? externalAppUrl(href)?.url);
     return url ? <ExternalLink url={url}>{children}</ExternalLink> : <span>{children}</span>;
   },
   img: ({ src, alt }) => {
@@ -252,9 +252,12 @@ const markdownComponents: Components = {
   table: ({ children }) => <div className="markdown-table"><table>{children}</table></div>,
 };
 const remarkPlugins = [remarkGfm];
-/** Default sanitizing, except an `<img src>` may be an inline raster `data:image/*` (the CSP allows `data:` images). */
-const urlTransform: UrlTransform = (url, key, node) =>
-  key === "src" && node.tagName === "img" && safeImageSource(url)?.kind === "inline" ? url : defaultUrlTransform(url);
+/** Default sanitizing, except inline `data:image/*` previews and validated desktop-app links (`slack://`, `t3-thread://`, …). */
+const urlTransform: UrlTransform = (url, key, node) => {
+  if (key === "src" && node.tagName === "img" && safeImageSource(url)?.kind === "inline") return url;
+  if (key === "href" && node.tagName === "a" && (convertSlackDeepLink(url) || externalAppUrl(url))) return url.trim();
+  return defaultUrlTransform(url);
+};
 
 /** GitHub-flavored Markdown (tables, task lists, strikethrough, autolinks); raw HTML is never rendered. */
 export const Markdown = memo(function Markdown({ content, className }: { content: string; className?: string }) {
@@ -286,6 +289,16 @@ export async function openExternal(value: string) {
  */
 export async function openInHelm(value: string, opts: { background?: boolean } = {}) {
   const raw = value.trim();
+  const ext = externalAppUrl(raw);
+  if (ext) {
+    const bridge = getDesktopBridge();
+    if (bridge?.browser.openUrl) {
+      await bridge.browser.openUrl(ext.url, opts);
+      return;
+    }
+    window.open(ext.url, "_blank", "noopener,noreferrer");
+    return;
+  }
   const converted = convertSlackDeepLink(raw);
   const url = converted ? validWebUrl(converted) : validWebUrl(raw);
   if (!url) throw new Error("This link is not an HTTP or HTTPS URL.");

@@ -9,7 +9,7 @@ import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, type IpcMain
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
-import { convertSlackDeepLink } from "../src/lib/web-app-routing";
+import { convertSlackDeepLink, externalAppUrl } from "../src/lib/web-app-routing";
 import { normalizePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src/lib/popout";
 import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
@@ -129,10 +129,10 @@ const shellWebPreferences = (): Electron.WebPreferences => ({
 /** The shell never navigates away or opens windows itself: web links route into Helm's Web Apps or built-in Browser. */
 function guardShellNavigation(win: BrowserWindow): void {
   win.webContents.setWindowOpenHandler(({ url }) => {
-    // Studio Live contact links: hand mail/phone links to the system handler (no navigation).
-    if (/^(mailto|tel):[^\s]{1,320}$/i.test(url)) {
-      void shell.openExternal(url).catch(() => {});
-      diag.info("browser", "shell contact link opened", { url: url.split(":")[0] + ":" });
+    const ext = externalAppUrl(url);
+    if (ext) {
+      void shell.openExternal(ext.url).catch(() => {});
+      diag.info("browser", "shell external app scheme opened", { scheme: ext.scheme });
       return { action: "deny" };
     }
     try {
@@ -511,8 +511,14 @@ function registerIpc(): void {
 
   handle(IPC.browserList, () => browser().list());
   handle(IPC.browserOpen, (input: Parameters<BrowserManager["openTab"]>[0]) => browser().openTab(input ?? {}));
-  handle(IPC.browserOpenUrl, (url: unknown, opts?: unknown) => {
+  handle(IPC.browserOpenUrl, async (url: unknown, opts?: unknown) => {
     const raw = typeof url === "string" ? url.trim() : "";
+    const ext = externalAppUrl(raw);
+    if (ext) {
+      await shell.openExternal(ext.url);
+      diag.info("browser", "external app scheme opened", { scheme: ext.scheme });
+      return;
+    }
     const converted = convertSlackDeepLink(raw);
     const valid = converted ? validExternalUrl(converted) : validExternalUrl(raw);
     const background = Boolean(opts && typeof opts === "object" && (opts as { background?: unknown }).background === true);

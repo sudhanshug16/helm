@@ -27,7 +27,7 @@ import type {
   DesktopBridgeStatus, DesktopShortcut, DesktopTabBounds, DesktopTabNavigateInput, DesktopTabOpenInput, DesktopTabUpdateInput,
 } from "../src/lib/desktop-bridge";
 import {
-  convertSlackDeepLink, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
+  convertSlackDeepLink, externalAppUrl, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
   type RawWebNotification, type WebAppBadge,
 } from "../src/lib/web-app-routing";
 import { planNotificationIcon } from "../src/lib/notification-icons";
@@ -2195,16 +2195,25 @@ export class BrowserManager {
     contents.on("media-started-playing", syncAudio);
     contents.on("media-paused", syncAudio);
     contents.on("audio-state-changed" as "media-paused", syncAudio);
-    contents.on("will-navigate", (event, url) => {
+    const interceptExternalNav = (event: Electron.Event, url: string): boolean => {
       if (/^slack:\/\//i.test(url)) {
         event.preventDefault();
         this.routeUrl(url, { sourceTab: tab, background: false, allowSameAppNewTab: false });
-        return;
+        return true;
       }
-      if (!/^(https?:|about:blank)/.test(url) && !this.extensions.isLoadedExtensionUrl(url)) {
+      if (!/^(https?:|about:blank)/i.test(url) && !this.extensions.isLoadedExtensionUrl(url)) {
         event.preventDefault();
-        return;
+        const ext = externalAppUrl(url);
+        if (ext) {
+          diag.info("browser", "external app scheme opened", { scheme: ext.scheme });
+          void shell.openExternal(ext.url).catch((error) => diag.warn("browser", "external app scheme failed", { scheme: ext.scheme, error }));
+        }
+        return true;
       }
+      return false;
+    };
+    contents.on("will-navigate", (event, url) => {
+      if (interceptExternalNav(event, url)) return;
       // If a Web App navigates to a URL owned by a DIFFERENT Helm Web App, switch straight to that app.
       if (tab.info.appId) {
         const matched = matchWebAppForUrl(url, this.webApps);
@@ -2213,6 +2222,9 @@ export class BrowserManager {
           this.routeUrl(url, { sourceTab: tab, background: false, allowSameAppNewTab: false });
         }
       }
+    });
+    contents.on("will-redirect", (event, url) => {
+      interceptExternalNav(event, url);
     });
     attachSignInIdentity(contents, this.identity);
     contents.setWindowOpenHandler((details) => this.handleWindowOpen(details, tab));
@@ -2576,9 +2588,12 @@ export class BrowserManager {
       } else {
         diag.info("browser", "link routed", { decision: "web-app", background, url: urlSummary(details.url) });
       }
-    } else if (/^mailto:/i.test(details.url)) {
-      diag.info("browser", "link routed", { decision: "external", url: "mailto:" });
-      void shell.openExternal(details.url).catch((error) => diag.warn("browser", "external link failed", { url: "mailto:", error }));
+    } else {
+      const ext = externalAppUrl(details.url);
+      if (ext) {
+        diag.info("browser", "link routed", { decision: "external-app", scheme: ext.scheme });
+        void shell.openExternal(ext.url).catch((error) => diag.warn("browser", "external app scheme failed", { scheme: ext.scheme, error }));
+      }
     }
     return { action: "deny" };
   }
@@ -2684,6 +2699,7 @@ export class BrowserManager {
     const contents = tab.view.webContents;
     const items: Electron.MenuItemConstructorOptions[] = [];
     const link = normalizeTabUrl(params.linkURL) ?? convertSlackDeepLink(params.linkURL);
+    const extLink = !link ? externalAppUrl(params.linkURL) : undefined;
     if (link) {
       items.push(
         {
@@ -2699,6 +2715,15 @@ export class BrowserManager {
           void shell.openExternal(link).catch((error) => diag.warn("browser", "external link failed", { url: urlSummary(link), error }));
         } },
         { label: "Copy Link Address", click: () => clipboard.writeText(link) },
+        { type: "separator" },
+      );
+    } else if (extLink) {
+      items.push(
+        { label: "Open in Desktop App", click: () => {
+          diag.info("browser", "external app scheme opened", { scheme: extLink.scheme });
+          void shell.openExternal(extLink.url).catch((error) => diag.warn("browser", "external app scheme failed", { scheme: extLink.scheme, error }));
+        } },
+        { label: "Copy Link Address", click: () => clipboard.writeText(extLink.url) },
         { type: "separator" },
       );
     }

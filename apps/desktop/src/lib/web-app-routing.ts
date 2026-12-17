@@ -73,6 +73,35 @@ export function convertSlackDeepLink(rawUrl: string): string | undefined {
   }
 }
 
+const BLOCKED_EXTERNAL_SCHEMES = new Set([
+  "http", "https", "slack", "helm",
+  "javascript", "data", "vbscript", "blob", "about", "file", "filesystem",
+  "chrome", "chrome-extension", "devtools", "view-source", "edge", "brave", "opera", "vivaldi",
+  "ws", "wss", "ftp", "ftps", "smb", "afp", "nfs", "ldap", "ldaps", "ssh", "rlogin", "telnet",
+  "search-ms", "ms-msdt", "mhtml", "jar", "shell", "cmd", "powershell", "bash", "sh", "osascript", "applescript",
+]);
+
+/**
+ * Validate a custom desktop-app protocol URL (`t3://`, `t3-thread://`, `mailto:`, `tel:`,
+ * `zoommtg://`, `linear://`, `vscode://`, `figma://`, etc.) that should be handed to the OS.
+ * Rejects web URLs (handled inside Helm), `slack:` (routed to Slack Web App), `helm:`, and
+ * dangerous / local-file / code-execution schemes.
+ */
+export function externalAppUrl(rawUrl: string | undefined): { scheme: string; url: string } | undefined {
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!url || url.length > 4096 || /[\u0000-\u001f\u007f]/.test(url)) return undefined;
+  const match = /^([a-z][a-z0-9+.-]{1,31}):/i.exec(url);
+  if (!match) return undefined;
+  const scheme = match[1]!.toLowerCase();
+  if (BLOCKED_EXTERNAL_SCHEMES.has(scheme)) return undefined;
+  try {
+    new URL(url);
+  } catch {
+    return undefined;
+  }
+  return { scheme, url };
+}
+
 /** Safely test a user-supplied regex pattern against a candidate URL. */
 export function testUrlPattern(pattern: string, candidate: string): boolean {
   try {
