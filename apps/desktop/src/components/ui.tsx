@@ -409,10 +409,11 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     const text = value.trim();
     if (!text || disabled) return;
     const delivery = composerDelivery(running, followup, queue);
+    // One message at a time: the next message starts unchecked (steer) again.
+    setFollowup(false);
     void action.run(async () => {
       await (delivery ? send(text, { delivery }) : send(text));
       setValue("");
-      setFollowup(false);
     });
   };
   const onMicClick = () => {
@@ -451,14 +452,14 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
         : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>)}</span>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {actions}
-        {running && !disabled && <button type="button" data-followup-toggle aria-pressed={followup}
-          title={followup ? "Follow-up: this message runs after Helm finishes. Click to steer the current run instead."
-            : `Queue as a follow-up after the current run instead of steering it (${FOLLOWUP_SHORTCUT})`}
-          onClick={() => { setFollowup((v) => !v); area.current?.focus(); }}
-          className={cx("flex h-7 items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors",
-            followup ? "border-transparent bg-primary text-primary-ink" : "border-line-2 text-fg-3 hover:bg-hover hover:text-fg-2")}>
-          <ListPlus size={12} strokeWidth={2} /> Follow-up
-        </button>}
+        {running && !disabled && <label data-followup-toggle
+          title={`Queue after the current run instead of steering immediately (${FOLLOWUP_SHORTCUT})`}
+          className="mr-1 flex h-7 cursor-pointer select-none items-center gap-1.5 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors hover:text-fg-2 has-[:checked]:text-fg-2 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-line-2">
+          <input type="checkbox" checked={followup} aria-label="Follow-up: queue after the current run"
+            onChange={(e) => { setFollowup(e.target.checked); area.current?.focus(); }}
+            className="size-3.5 cursor-pointer accent-[var(--c-primary)]" />
+          Follow-up
+        </label>}
         <button type="button" aria-label={listeningHere ? "Stop dictation" : "Dictate message"}
           aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere}
           title={listeningHere ? "Stop dictating" : "Dictate with voice"}

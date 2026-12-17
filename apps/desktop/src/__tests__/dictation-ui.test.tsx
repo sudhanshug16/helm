@@ -482,14 +482,20 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     expect(main).toContain("movable: true");
   });
 
-  test("the listening pill remembers a drag across monitors and remains reachable when displays change", async () => {
+  test("the listening pill follows the active display, reusing a drag only on the display it was saved on", async () => {
     const { dictationHudPoint } = await import("../../electron/dictation");
     const primary = { id: 1, workArea: { x: 0, y: 24, width: 1280, height: 800 } };
     const left = { id: 2, workArea: { x: -1024, y: -80, width: 1024, height: 768 } };
     const size = [360, 56];
     const saved = { displayId: 2, left: 54, top: 86 };
-    expect(dictationHudPoint([primary, left], primary, size, saved)).toEqual({ x: -970, y: 6 });
-    expect(dictationHudPoint([primary, left], primary, size, { ...saved, left: -80, top: 9999 })).toEqual({ x: -1024, y: 632 });
+    // Saved on display 2, working on display 2: the dragged spot (clamped on screen).
+    expect(dictationHudPoint([primary, left], left, size, saved)).toEqual({ x: -970, y: 6 });
+    expect(dictationHudPoint([primary, left], left, size, { ...saved, left: -80, top: 9999 })).toEqual({ x: -1024, y: 632 });
+    // Saved on display 2, working on display 1: bottom-center of display 1 (never stranded on 2).
+    expect(dictationHudPoint([primary, left], primary, size, saved)).toEqual({ x: 460, y: 746 });
+    // Saved on display 1 (primary), working on secondary display 2: follows display 2.
+    expect(dictationHudPoint([primary, left], left, size, { displayId: 1, left: 10, top: 10 })).toEqual({ x: -692, y: 610 });
+    expect(dictationHudPoint([primary, left], primary, size, { displayId: 1, left: 10, top: 10 })).toEqual({ x: 10, y: 34 });
     expect(dictationHudPoint([primary], primary, size, saved)).toEqual({ x: 460, y: 746 });
     expect(dictationHudPoint([primary], primary, size)).toEqual({ x: 460, y: 746 });
   });

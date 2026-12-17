@@ -627,12 +627,14 @@ export function selectStreamSignal(threadId?: ThreadId) {
  * full-width); `drawer` is the same at narrow width; `document` is the compact inline form used
  * inside the task inspector. Agent replies never sit in bubbles.
  */
-export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "chat", emptyState }: {
+export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "chat", emptyState, docked = false }: {
   threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
   /** `drawer` is the chat transcript with compact padding, for the narrow Agent Drawer. */
   variant?: TranscriptVariant;
   /** Replaces the default welcome when the thread has no messages yet (chat/drawer only). */
   emptyState?: ReactNode;
+  /** A pinned panel (Chat's linked task) sits right above: extra top room + a soft top fade (chat only). */
+  docked?: boolean;
 }) {
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
@@ -710,7 +712,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
   });
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
 
-  const list = <div className={cx("flex flex-col", compact ? "w-full gap-3 px-4 py-4" : chat ? "mx-auto w-full max-w-[788px] gap-4 px-6 pt-8 pb-6" : "gap-5")}>
+  const list = <div className={cx("flex flex-col", compact ? "w-full gap-3 px-4 py-4" : chat ? cx("mx-auto w-full max-w-[788px] gap-4 px-6 pb-6", docked ? "pt-10" : "pt-8") : "gap-5")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
@@ -725,7 +727,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
 
   if (!chat) return list;
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript={variant}>
-    <div ref={timeline} className="min-h-0 flex-1 overflow-y-auto"
+    <div ref={timeline} className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
       onScroll={(event) => {
         const node = event.currentTarget;
         nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;

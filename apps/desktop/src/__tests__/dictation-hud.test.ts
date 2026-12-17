@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installMockElectron } from "./mock-electron";
@@ -556,6 +556,79 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     expect(hud.calls.focus).toBe(0);
     expect(hud.calls.show).toBe(0);
     expect(main.focused()).toBe(0);
+    manager.dispose();
+  });
+
+  test("pill follows a focused Helm window's display and re-joins the current macOS Space on each new recording", async () => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const primary = { id: 1, workArea: { x: 0, y: 24, width: 1280, height: 800 }, bounds: { x: 0, y: 0, width: 1280, height: 832 } };
+    const secondary = { id: 2, workArea: { x: 1280, y: 0, width: 1920, height: 1080 }, bounds: { x: 1280, y: 0, width: 1920, height: 1080 } };
+    const contains = (d: typeof primary, p: { x: number; y: number }) => p.x >= d.bounds.x && p.x < d.bounds.x + d.bounds.width && p.y >= d.bounds.y && p.y < d.bounds.y + d.bounds.height;
+    const multiScreen = {
+      getAllDisplays: () => [primary, secondary],
+      getCursorScreenPoint: () => cursor,
+      getDisplayNearestPoint: (p: { x: number; y: number }) => (contains(secondary, p) ? secondary : primary),
+      getDisplayMatching: (r: { x: number; y: number }) => (contains(secondary, r) ? secondary : primary),
+    };
+    spoolDir = mkdtempSync(join(tmpdir(), "helm-hud-"));
+    writeFileSync(join(spoolDir, ".hud-position"), JSON.stringify({ displayId: 1, left: 100, top: 100 }));
+    const hud = fakeHud();
+    const workspaces: unknown[] = [];
+    const onTop: unknown[] = [];
+    let focused: unknown = null;
+    let hudWin: { setPosition: (x: number, y: number) => void } | undefined;
+    const main = fakeMain();
+    const manager = new DictationManager(main.win as never, {
+      platform: "darwin",
+      spoolDir,
+      screen: multiScreen as never,
+      createHudWindow: (opts) => {
+        const win = hud.create(opts) as unknown as Record<string, unknown>;
+        win.setVisibleOnAllWorkspaces = (...args: unknown[]) => { workspaces.push(args); };
+        win.setAlwaysOnTop = (...args: unknown[]) => { onTop.push(args); };
+        hudWin = win as never;
+        return win as never;
+      },
+      getFocusedWindow: () => focused as never,
+    });
+
+    // Cursor on primary, but a focused Helm window on the secondary display wins.
+    cursor = { x: 300, y: 300 };
+    focused = { isDestroyed: () => false, getBounds: () => ({ x: 1500, y: 100, width: 1200, height: 800 }) };
+    manager.updateHud(listening);
+    expect(hud.bounds()).toEqual({ x: 1280 + 780, y: 1002, width: 360, height: 56 });
+
+    // No focused Helm window: cursor display, using the drag saved on display 1.
+    manager.updateHud({ phase: "done", mode: "dictate" });
+    manager.updateHud({ phase: "idle" });
+    focused = null;
+    manager.updateHud(listening);
+    expect(hud.bounds()).toEqual({ x: 100, y: 124, width: 360, height: 56 });
+
+    // Pill still visible from the `done` timer when the next recording starts on display 2's Space:
+    // re-positioned there and re-joined to all workspaces before showInactive.
+    manager.updateHud({ phase: "done", mode: "dictate" });
+    workspaces.length = 0;
+    onTop.length = 0;
+    const shows = hud.calls.showInactive;
+    cursor = { x: 2000, y: 500 };
+    manager.updateHud(listening);
+    expect(hud.bounds()).toEqual({ x: 1280 + 780, y: 1002, width: 360, height: 56 });
+    expect(workspaces).toEqual([[true, { visibleOnFullScreen: true, skipTransformProcessType: true }]]);
+    expect(onTop).toEqual([[true, "screen-saver"]]);
+    expect(hud.calls.showInactive).toBe(shows + 1);
+
+    // Level updates while listening never re-position (a drag in progress is never snapped back).
+    hud.calls.moves = 0;
+    cursor = { x: 300, y: 300 };
+    manager.updateHud({ ...listening, level: 0.9 });
+    expect(hud.bounds()).toEqual({ x: 1280 + 780, y: 1002, width: 360, height: 56 });
+    expect(workspaces.length).toBe(1);
+
+    // A 1-2px rounding delta on hide never saves a spurious drag position.
+    hudWin!.setPosition(2062, 1001);
+    manager.updateHud({ phase: "idle" });
+    expect(JSON.parse(readFileSync(join(spoolDir, ".hud-position"), "utf8"))).toEqual({ displayId: 1, left: 100, top: 100 });
     manager.dispose();
   });
 

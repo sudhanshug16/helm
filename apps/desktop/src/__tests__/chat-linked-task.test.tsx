@@ -122,6 +122,10 @@ describe("TaskTopPanel", () => {
     expect(html).toContain(`data-task-top-panel="${taskId}"`);
     expect(html).toContain("max-h-[38vh]");
     expect(html).toContain("overflow-y-auto");
+    // A clearly separated pinned surface over the chat: elevated, crisp edge, shadow, and only the
+    // inner area scrolls (fading at its bottom so clipped content never slices against the chat).
+    expect(html).toMatch(/<section data-task-top-panel="[^"]+"[^>]*class="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock/);
+    expect(html).toMatch(/<div data-task-top-scroll="true" class="fade-bottom max-h-\[38vh\] overflow-y-auto/);
     expect(html).toContain("Dock linked tasks beside chat");
     expect(html).toContain('title="Edit title (Enter / F2)"');
     expect(html).toContain("<strong>inline</strong>");

@@ -439,10 +439,14 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, crumbs } = editor;
   const [showActivity, setShowActivity] = useState(false);
+  // A pinned header surface over the chat: opaque, crisp bottom edge and a soft shadow cast onto the
+  // transcript. Only the inner area scrolls, fading out at its bottom so a clipped description / PR
+  // card dissolves instead of slicing against the chat below.
   return <section data-task-top-panel={id} aria-label={task ? `Task ${task.key}` : "Linked task"}
-    className="max-h-[38vh] shrink-0 overflow-y-auto border-b border-line bg-surface/60 animate-fade-in">
+    className="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock animate-fade-in">
+    <div data-task-top-scroll className="fade-bottom max-h-[38vh] overflow-y-auto overscroll-contain">
     {!task ? <div className="grid place-items-center px-6 py-6">{error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}</div>
-      : <div className="mx-auto flex max-w-[740px] flex-col gap-4 px-6 pt-3 pb-4">
+      : <div className="mx-auto flex max-w-[740px] flex-col gap-4 px-6 pt-3 pb-5">
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1"><TaskTitle editor={editor} compact /></div>
           <div className="flex shrink-0 items-center gap-0.5 pt-0.5">
@@ -464,5 +468,6 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
           {showActivity && <div className="mt-2"><TaskActivity crumbs={crumbs} roles={roles} /></div>}
         </section>
       </div>}
+    </div>
   </section>;
 }

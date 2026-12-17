@@ -44,13 +44,15 @@ test("idle composer stays clean: no Follow-up toggle, plain Send", () => {
   expect(html).not.toContain("data-delivery");
 });
 
-test("running composer: Steer is the default send, with a compact Follow-up toggle and the shortcut hint", () => {
+test("running composer: Steer is the default send, with an unchecked Follow-up checkbox and the shortcut hint", () => {
   const html = renderToStaticMarkup(<Composer placeholder="Message Helm…" running send={async () => {}} />);
   expect(html).toContain('aria-label="Steer"');
   expect(html).toContain('data-delivery="steer"');
-  expect(html).toContain("data-followup-toggle");
-  expect(html).toContain('aria-pressed="false"');
-  expect(html).toContain("Follow-up</button>");
+  // Follow-up is a plain checkbox (never a pill that reads like a send button), unchecked by default.
+  expect(html).toMatch(/<label data-followup-toggle[^>]*title="Queue after the current run instead of steering immediately \(/);
+  expect(html).toContain(`steering immediately (${FOLLOWUP_SHORTCUT})"`);
+  expect(html).toMatch(/<input type="checkbox"(?![^>]*checked)[^>]*>Follow-up<\/label>/);
+  expect(html).not.toContain("<button type=\"button\" data-followup-toggle");
   expect(html).toContain(`placeholder="Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)"`);
   // The field keeps its accessible name.
   expect(html).toContain('aria-label="Message Helm…"');

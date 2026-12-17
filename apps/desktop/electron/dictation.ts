@@ -150,6 +150,8 @@ export interface DictationManagerOptions {
   createHudWindow?: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow;
   /** Override for tests: display / cursor geometry. */
   screen?: Pick<Electron.Screen, "getAllDisplays" | "getCursorScreenPoint" | "getDisplayNearestPoint" | "getDisplayMatching">;
+  /** Override for tests: `BrowserWindow.getFocusedWindow` (the pill follows a focused Helm window's display). */
+  getFocusedWindow?: () => BrowserWindow | null;
   /** Override for tests: Electron `powerSaveBlocker` (prevents display sleep / screen lock while dictating). */
   powerSaveBlocker?: Pick<Electron.PowerSaveBlocker, "start" | "stop" | "isStarted">;
 }
@@ -206,12 +208,16 @@ export function parseHudLayout(value: unknown): HudDragLayout | undefined {
   return { pill: pillRect, noDrag: noDrag.slice(0, 16).map(finiteRect).filter((r): r is HudRect => Boolean(r)) };
 }
 
-/** Keep a dragged pill on its chosen display, even if the display origin changes. */
-export function dictationHudPoint(displays: HudDisplay[], active: HudDisplay, [w = HUD_WIDTH, h = HUD_PILL_HEIGHT]: number[], saved?: HudPosition) {
-  const display = saved && displays.find((d) => d.id === saved.displayId);
-  const { x, y, width, height } = (display ?? active).workArea;
-  const left = display && Number.isFinite(saved?.left) ? saved!.left : (width - w) / 2;
-  const top = display && Number.isFinite(saved?.top) ? saved!.top : height - h - 22;
+/**
+ * Place the pill on the display the owner is working on (`active`). A dragged position is reused
+ * only on the display it was saved on; on any other display the pill sits bottom-center, so it never
+ * gets stranded on the primary display while the owner works on a secondary one.
+ */
+export function dictationHudPoint(_displays: HudDisplay[], active: HudDisplay, [w = HUD_WIDTH, h = HUD_PILL_HEIGHT]: number[], saved?: HudPosition) {
+  const useSaved = Boolean(saved && saved.displayId === active.id);
+  const { x, y, width, height } = active.workArea;
+  const left = useSaved && Number.isFinite(saved?.left) ? saved!.left : (width - w) / 2;
+  const top = useSaved && Number.isFinite(saved?.top) ? saved!.top : height - h - 22;
   return { x: x + Math.max(0, Math.min(width - w, Math.round(left))), y: y + Math.max(0, Math.min(height - h, Math.round(top))) };
 }
 
@@ -381,7 +387,8 @@ export class DictationManager {
 
   /** Focused Helm window (main or a pop-out shell), excluding the floating dictation pill itself. */
   private focusedHelmWindow(): BrowserWindow | undefined {
-    const focused = typeof BrowserWindow.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() : null;
+    const getFocused = this.opts.getFocusedWindow ?? (typeof BrowserWindow.getFocusedWindow === "function" ? () => BrowserWindow.getFocusedWindow() : undefined);
+    const focused = getFocused?.() ?? null;
     if (focused && !focused.isDestroyed() && focused !== this.hud) return focused;
     if (!this.win.isDestroyed() && this.win.isFocused()) return this.win;
     return undefined;
@@ -559,18 +566,41 @@ export class DictationManager {
     return dictationHudAnchor({ x, y }, this.picker);
   }
 
+  /** The display the owner is working on: a focused Helm window's display, else the cursor's. */
+  private activeDisplay(): Electron.Display {
+    const scr = this.screenApi;
+    const focused = this.focusedHelmWindow();
+    if (focused) {
+      try { return scr.getDisplayMatching(focused.getBounds()); } catch { /* fall back to the cursor */ }
+    }
+    return scr.getDisplayNearestPoint(scr.getCursorScreenPoint());
+  }
+
   private positionHud(hud: BrowserWindow): void {
     try {
       const scr = this.screenApi;
-      const active = scr.getDisplayNearestPoint(scr.getCursorScreenPoint());
+      const active = this.activeDisplay();
       const point = dictationHudPoint(scr.getAllDisplays(), active, [HUD_WIDTH, HUD_PILL_HEIGHT], this.hudPosition);
       this.setHudBounds(hud, { ...point, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
       this.hudStart = this.hudAnchor(hud);
     } catch { /* Some window managers choose the position. */ }
   }
 
+  /** Save the pill's position if the owner dragged it since it was placed (ignoring 1-2px Retina rounding). */
+  private rememberHudDrag(anchor: Electron.Point): void {
+    try {
+      const start = this.hudStart;
+      if (start && (Math.abs(anchor.x - start.x) > 2 || Math.abs(anchor.y - start.y) > 2)) {
+        const { id, workArea } = this.screenApi.getDisplayMatching({ ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
+        this.hudPosition = { displayId: id, left: anchor.x - workArea.x, top: anchor.y - workArea.y };
+        mkdirSync(this.spoolDir, { recursive: true });
+        writeFileSync(this.positionPath, JSON.stringify(this.hudPosition));
+      }
+    } catch { /* Position storage is optional. */ }
+  }
+
   // Compare once when hiding, so audio level updates never snap a drag back
-  // or write preferences on each frame. Until dragged, follow the cursor display.
+  // or write preferences on each frame. Until dragged, follow the active display.
   private hideHud(): void {
     const hud = this.hud;
     this.endDrag();
@@ -580,14 +610,7 @@ export class DictationManager {
     }
     // The pill's anchor, even when hidden with the mic list open above it.
     const anchor = this.hudAnchor(hud);
-    try {
-      if (this.hudStart && (anchor.x !== this.hudStart.x || anchor.y !== this.hudStart.y)) {
-        const { id, workArea } = this.screenApi.getDisplayMatching({ ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
-        this.hudPosition = { displayId: id, left: anchor.x - workArea.x, top: anchor.y - workArea.y };
-        mkdirSync(this.spoolDir, { recursive: true });
-        writeFileSync(this.positionPath, JSON.stringify(this.hudPosition));
-      }
-    } catch { /* Position storage is optional. */ }
+    this.rememberHudDrag(anchor);
     this.hudStart = undefined;
     hud.hide();
     if (this.picker) {
@@ -717,17 +740,33 @@ export class DictationManager {
     clearTimeout(this.hideTimer);
     this.setCancelShortcut(state.phase === "listening");
     this.setSleepBlocked(state.phase === "listening" || state.phase === "transcribing" || state.phase === "polishing");
-    this.hudState = state;
 
     if (state.phase === "idle") {
+      this.hudState = state;
       this.hideHud();
       return;
     }
 
+    const previousPhase = this.hudState?.phase;
+    this.hudState = state;
     const hud = this.ensureHud();
-    if (!hud.isVisible()) {
+    const visible = hud.isVisible();
+    // A new recording while the pill still lingers from the last one (`done` timer) starts over on the
+    // display / Space the owner is on now.
+    const restart = visible && state.phase === "listening" && previousPhase !== "listening" && this.platform === "darwin";
+    if (!visible || restart) {
+      if (restart) {
+        this.endDrag();
+        this.rememberHudDrag(this.hudAnchor(hud));
+      }
       this.picker = undefined;
       this.positionHud(hud);
+      if (this.platform === "darwin") {
+        // Re-join the current Space (incl. full-screen Spaces / secondary Desktops) before showing, so
+        // macOS renders the pill where the owner is instead of on the Space it was first shown on.
+        try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
+        try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* ignore */ }
+      }
       hud.showInactive();
     }
     if (this.picker) {

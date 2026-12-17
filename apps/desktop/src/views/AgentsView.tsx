@@ -201,7 +201,8 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
     {taskId && onToggleTask && taskExpanded && <TaskTopPanel key={taskId} id={taskId} initial={linkedTask}
       onCollapse={onToggleTask} onOpenSheet={onOpenTaskSheet} onOpenBoard={onOpenTaskBoard} />}
     {thread ? <>
-      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} emptyState={welcome} />
+      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} emptyState={welcome}
+        docked={Boolean(taskId && onToggleTask && taskExpanded)} />
       <div className="shrink-0 px-6 pb-5"><div className="mx-auto flex max-w-[740px] flex-col">
         <BackgroundWork parent={thread.id} />
         <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
