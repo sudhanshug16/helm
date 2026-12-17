@@ -95,7 +95,7 @@ export function t3StatusSummary(status: T3CodeStatus): string[] {
 }
 
 export type T3ConnectForm = { serverName: string; url: string; auth: "none" | "bearer" | "oauth"; token: string };
-export const emptyConnectForm = (): T3ConnectForm => ({ serverName: "t3code", url: "", auth: "bearer", token: "" });
+export const emptyConnectForm = (): T3ConnectForm => ({ serverName: "t3code", url: "", auth: "oauth", token: "" });
 
 /** True when the T3 Code MCP server answered 401 / OAuth sign-in required. */
 export const t3NeedsAuth = (status: Pick<T3CodeStatus, "connected" | "serverName" | "error">): boolean =>
@@ -233,7 +233,13 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
       apply(result);
       setForm(emptyConnectForm());
       setShowConnect(false);
-      notify(result.status.connected ? "T3 Code MCP server connected" : "T3 Code MCP server saved, but it isn’t answering yet");
+      if (result.status.connected) {
+        notify("T3 Code MCP server connected");
+      } else if (input.oauth) {
+        onSignIn(input.serverName);
+      } else {
+        notify("T3 Code MCP server saved, but it isn’t answering yet");
+      }
     });
   };
 
@@ -306,14 +312,13 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
             onChange={(e) => setForm({ ...form, url: e.target.value })} /></label>
         <label className="label">Authentication
           <select className="field" value={form.auth} onChange={(e) => setForm({ ...form, auth: e.target.value as T3ConnectForm["auth"] })}>
-            <option value="bearer">Bearer token (recommended)</option>
-            <option value="oauth">OAuth sign-in</option>
+            <option value="oauth">OAuth sign-in (recommended)</option>
+            <option value="bearer">Bearer token</option>
             <option value="none">None</option>
           </select></label>
         {form.auth === "bearer" && <label className="label">Bearer token
           <input className={inputClass} type="password" autoComplete="off" value={form.token} placeholder="Stored in this pod’s secret store"
             onChange={(e) => setForm({ ...form, token: e.target.value })} />
-          <span className="text-2xs font-normal text-fg-3">Run <code className="font-mono text-fg-2">t3 auth session issue --token-only</code> on your T3 Code machine to mint a token.</span>
         </label>}
         <div className="flex flex-wrap items-center gap-2 md:col-span-2">
           <button type="button" className="btn btn-primary" disabled={busy} onClick={onConnect}>

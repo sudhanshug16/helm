@@ -58,7 +58,7 @@ describe("T3 Code (MCP) integration card", () => {
     expect(html).toContain("Refresh");
     expect(html).toContain("No T3 Code MCP server connected");
     expect(html).toMatch(/aria-expanded="true"[^>]*>.*Connect T3 Code MCP server/);
-    for (const field of ["Server name", "MCP URL", "Authentication", "Bearer token", "OAuth sign-in", "t3 auth session issue --token-only"]) expect(html).toContain(field);
+    for (const field of ["Server name", "MCP URL", "Authentication", "OAuth sign-in (recommended)", "Bearer token"]) expect(html).toContain(field);
     for (const cli of ["CLI binary path", "data dir", "t3 CLI", "--base-dir", "Wait for completion", "Test connection", "binaryPath"]) expect(html).not.toContain(cli);
   });
 
