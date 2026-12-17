@@ -282,24 +282,24 @@ describe("Browser sidebar item: muted open-tab counter", () => {
 
   test("renders a subtle count beside Browser when tabs are open", () => {
     renderState({ webApps: [slackApp], browserTabs: [tab({ tabId: 1 }), tab({ tabId: 2 }), tab({ tabId: 3, appId: "app_slack" })] });
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const browserRow = html.slice(html.indexOf('data-sidebar-key="section:browser"'));
     expect(browserRow).toContain('data-browser-tab-count="true" aria-label="2 open browser tabs" title="2 open browser tabs"');
     expect(browserRow).toMatch(/data-browser-tab-count="true"[^>]*class="tnum shrink-0 text-2xs text-fg-3 tabular-nums[^"]*">2</);
-    // Muted: no alert pill / colored background like the Inbox badge.
+    // Muted: no alert pill / colored background like an attention badge.
     expect(browserRow.slice(0, browserRow.indexOf("</button>"))).not.toContain("bg-warn-soft");
   });
 
   test("hidden at zero (including when only Web App tabs are open)", () => {
     renderState({ webApps: [slackApp], browserTabs: [tab({ tabId: 3, appId: "app_slack" })] });
-    expect(renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />)).not.toContain("data-browser-tab-count");
+    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).not.toContain("data-browser-tab-count");
     renderState({ browserTabs: [] });
-    expect(renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />)).not.toContain("data-browser-tab-count");
+    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).not.toContain("data-browser-tab-count");
   });
 
   test("singular label for one tab", () => {
     renderState({ browserTabs: [tab({ tabId: 1 })] });
-    expect(renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />)).toContain('aria-label="1 open browser tab"');
+    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).toContain('aria-label="1 open browser tab"');
   });
 });
 
@@ -804,7 +804,7 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     const nav = readFileSync(join(import.meta.dir, "../components/SidebarNav.tsx"), "utf8");
     expect(nav).not.toContain("z-30 mt-1 mb-1 flex flex-col");
     expect(nav).toContain('className="fixed z-50 flex flex-col gap-0.5 rounded-lg');
-    // App, sub-tab, Browser and Board / Inbox / Apps menus share PrimaryNav's menu ref; Chat has its own.
+    // App, sub-tab, Browser and Board / Apps menus share PrimaryNav's menu ref; Chat has its own.
     expect(nav.match(/<SidebarMenu ref=\{menuRef\}/g)).toHaveLength(4);
     expect(nav.match(/<SidebarMenu ref=\{chatMenuRef\}/g)).toHaveLength(1);
   });

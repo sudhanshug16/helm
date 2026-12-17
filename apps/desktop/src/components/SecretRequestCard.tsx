@@ -137,3 +137,17 @@ export function SecretRequestCard({ request, compact = false, showThreadLink = f
     </form>
   </article>;
 }
+
+/**
+ * Every pending secure-input request (Slack, cron, background runs — even ones without a chat thread),
+ * completable right here. Lives at the top of Settings → Secrets & Data; in-thread cards render in `ActiveRunBar`.
+ */
+export function SecretRequestsStrip() {
+  const requests = useHelmStore(useShallow((state) => state.secretRequests.filter((item) => item.status === "pending")));
+  if (!requests.length) return null;
+  const sorted = [...requests].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return <section aria-label="Secret requests" className="flex flex-col gap-3">
+    <p className="section-title flex items-center gap-1.5"><KeyRound size={12} /> Secret requests <Pill tone="warn">{sorted.length}</Pill></p>
+    {sorted.map((request) => <SecretRequestCard key={request.id} request={request} showThreadLink />)}
+  </section>;
+}

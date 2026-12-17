@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  PodBrowserTab, type AgentRole, type ClipRecord, type AutomationSummary, type Matter, type SecretRequest,
+  PodBrowserTab, type AgentRole, type ClipRecord, type AutomationSummary, type Matter, type SecretRequest, type ThreadId,
   type StudioAppSummary, type Task, type Thread, type ThreadSearchHit, type WebApp,
 } from "@helm/protocol";
 import {
@@ -117,7 +117,7 @@ describe("palette-search: fuzzy scoring", () => {
 });
 
 describe("palette-search: deep Settings directory", () => {
-  const tabs: SettingsTab[] = ["general", "habits", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"];
+  const tabs: SettingsTab[] = ["general", "habits", "quiet", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"];
 
   test("every Settings page is listed and every deep entry points at a real page", () => {
     expect(SETTINGS_TABS.map((item) => item.tab)).toEqual(tabs);
@@ -329,7 +329,7 @@ describe("CommandPalette: tabs, apps, chats", () => {
   });
 });
 
-describe("CommandPalette: tasks, inbox, memory, clips", () => {
+describe("CommandPalette: tasks, secret requests, memory, clips", () => {
   test("tasks: active, shipped history and pod hits; `#` scopes to tasks", async () => {
     const items = build({ tasks: [task("tsk_99", "T-99", "Remote only task", "parked")] });
     expect(keys(search("ord 4821"))[0]).toBe("task:tsk_12");
@@ -339,12 +339,22 @@ describe("CommandPalette: tasks, inbox, memory, clips", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "board", taskId: "tsk_13" });
   });
 
-  test("Inbox: pending secret requests jump to Inbox (no approval cards)", async () => {
+  test("pending secret requests without a thread open Settings → Secrets & Data (no approval cards)", async () => {
     const items = build();
     expect(items.some((item) => item.key.startsWith("decision:"))).toBe(false);
+    expect(items.some((item) => item.key === "go-inbox")).toBe(false);
     expect(keys(search("linear key"))).toContain("secret:sr_1");
+    expect(find(items, "secret:sr_1").group).toBe("Waiting on you");
     await find(items, "secret:sr_1").run();
-    expect(useHelmStore.getState().section).toBe("inbox");
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "secrets" });
+  });
+
+  test("pending secret requests from a chat jump straight to that thread", async () => {
+    const threadId = "thr_secret" as ThreadId;
+    useHelmStore.setState({ secretRequests: [{ ...secretRequest, threadId } as SecretRequest] });
+    const items = build();
+    await find(items, "secret:sr_1").run();
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId });
   });
 
   test("memory: Matters (local + search hits) open in Memory; archived ones only via search", async () => {

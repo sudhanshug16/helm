@@ -201,7 +201,7 @@ export function groupPaletteResults<T extends PaletteSearchable>(
 /* ------------------------------------------------------------------------ */
 
 /** Mirrors the store's `SettingsTab` (kept local so this module stays dependency-free). */
-export type PaletteSettingsTab = "general" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type PaletteSettingsTab = "general" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 
 export interface SettingsEntry {
   id: string;
@@ -214,6 +214,7 @@ export interface SettingsEntry {
 export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "general", tab: "general", title: "General", keywords: ["appearance", "theme", "pod", "connection", "typing", "preferences"] },
   { id: "habits", tab: "habits", title: "Habits", keywords: ["approvals", "always ask", "allow", "permissions", "confirm", "force push", "send"] },
+  { id: "quiet", tab: "quiet", title: "Quiet Time", keywords: ["do not disturb", "dnd", "focus", "schedule", "notifications", "hours"] },
   { id: "permissions", tab: "permissions", title: "Permissions", keywords: ["os access", "privacy", "site permissions"] },
   { id: "dictation", tab: "dictation", title: "Dictation", keywords: ["voice", "speech", "transcribe"] },
   { id: "browser", tab: "browser", title: "Browser & Extensions", keywords: ["chrome", "extensions", "ublock", "search engine", "bookmarks"] },
@@ -222,7 +223,7 @@ export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "integrations", tab: "integrations", title: "Integrations", keywords: ["connectors", "routing rules", "mcp", "events"] },
   { id: "skills", tab: "skills", title: "Skills", keywords: ["skills", "runbooks", "guides", "playbooks", "browser", "builder", "instructions"] },
   { id: "harnesses", tab: "harnesses", title: "Harnesses & Runs", keywords: ["acp", "cli", "runs", "tokens", "cost", "spend"] },
-  { id: "secrets", tab: "secrets", title: "Secrets & Data", keywords: ["api keys", "vault", "import", "data"] },
+  { id: "secrets", tab: "secrets", title: "Secrets & Data", keywords: ["api keys", "vault", "import", "data", "secret requests", "credentials"] },
   { id: "updates", tab: "updates", title: "Updates", keywords: ["release", "version", "upgrade"] },
 ];
 

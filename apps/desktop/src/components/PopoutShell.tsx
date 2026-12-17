@@ -24,7 +24,6 @@ import { BoardView } from "../views/BoardView";
 import { cx, Dot, Spinner } from "./ui";
 
 const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
-const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));
 const AppsView = lazy(() => import("../views/AppsView").then((module) => ({ default: module.AppsView })));
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
 const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ default: module.ClipsView })));
@@ -265,8 +264,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
 
   const section = target.kind === "section" ? target.section : undefined;
   const view = section === "board" ? <BoardView addFocus={boardFocus} />
-    : section === "inbox" ? <InboxView quietFocus={0} />
-      : section === "apps" ? <AppsView />
+    : section === "apps" ? <AppsView />
         : section === "agents" ? <AgentsView />
           : section === "clips" ? <ClipsView />
             : section === "memory" ? <MemoryView />

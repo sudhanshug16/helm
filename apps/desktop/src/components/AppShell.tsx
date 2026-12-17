@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Blocks, Brain, ChevronLeft, ChevronRight, Download, Globe, Inbox, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
+  ArrowDownToLine, ArrowUpFromLine, Blocks, Brain, ChevronLeft, ChevronRight, Download, Globe, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
   type LucideIcon,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
@@ -42,7 +42,6 @@ import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerNam
 import { cx, Dot, Kbd, ProgressBar, Spinner, useAction } from "./ui";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
-const InboxView = lazy(() => import("../views/InboxView").then((module) => ({ default: module.InboxView })));
 const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SettingsView = lazy(() => import("../views/SettingsView").then((module) => ({ default: module.SettingsView })));
 const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
@@ -51,13 +50,12 @@ const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ de
 
 
 /**
- * Primary nav (⌘1…⌘4). Agents and Sites (Web Apps) have their own sidebar sections; Memory sits beside Settings.
- * `apps` is the Apps section (Studio Apps, Scripted apps and Automations) on ⌘4.
+ * Primary nav (⌘1…⌘3). Agents and Sites (Web Apps) have their own sidebar sections; Memory sits beside Settings.
+ * `apps` is the Apps section (Studio Apps, Scripted apps and Automations) on ⌘3.
  */
 export const sections = [
   { id: "browser", label: "Browser", icon: Globe },
   { id: "board", label: "Board", icon: LayoutGrid },
-  { id: "inbox", label: "Inbox", icon: Inbox },
   { id: "apps", label: "Apps", icon: Blocks },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 
@@ -232,7 +230,7 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
  * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first). Locked onto
  * Chat, ⌘1 opens the main thread and ⌘2… the recent chats nested under `Chat`, top to bottom.
  * In `"global"` scope it follows the user's exact top-to-bottom sidebar order (Web Apps + Browser /
- * Board / Inbox / Automations in their custom order, followed by Chat). Landing on a Web App / Browser / Chat does not
+ * Board / Automations in their custom order, followed by Chat). Landing on a Web App / Browser / Chat does not
  * lock onto its tabs right away: the lock waits until ⌘ / Ctrl is released and `SCOPE_LOCK_DEBOUNCE_MS`
  * passes without another jump, so holding ⌘ and tapping 1 → 2 → 3… zips past multi-tab items.
  */
@@ -506,8 +504,8 @@ export function AppShell() {
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
 
-    // Inbox badge: secure-input requests and tasks awaiting your answer.
-    count: state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, state.activeProjectId).length,
+    // OS Dock badge: secure-input requests and tasks awaiting your answer (across every project).
+    count: state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, null).length,
     // Static amber dots on Agents / Board when something there waits on secure input.
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),
@@ -521,7 +519,6 @@ export function AppShell() {
   const [palette, setPalette] = useState(false);
 
   const [focus, setFocus] = useState(0);
-  const [quietFocus, setQuietFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
   let quietActive = false;
   try { quietActive = isQuietTime(quiet, clock); } catch { /* The Quiet Time settings can correct an invalid timezone. */ }
@@ -742,7 +739,7 @@ export function AppShell() {
     return startSlackSessionSync();
   }, [mode, session]);
   useEffect(() => {
-    // Show Helm's Inbox attention count on Helm's single OS Dock badge.
+    // Show Helm's attention count (secret requests + tasks awaiting you) on Helm's single OS Dock badge.
     getDesktopBridge()?.setAppBadge?.(mode === "live" ? count : 0);
   }, [mode, count]);
   useEffect(() => {
@@ -782,7 +779,7 @@ export function AppShell() {
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
         <NavScopeFrame>
-          <PrimaryNav count={count} boardWaiting={boardWaiting} />
+          <PrimaryNav boardWaiting={boardWaiting} />
           <AgentsNav />
         </NavScopeFrame>
       </div>
@@ -793,7 +790,7 @@ export function AppShell() {
           data-ask-agent-sidebar className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
           <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
         </button>
-        <button type="button" onClick={() => { navigate("inbox"); setQuietFocus((value) => value + 1); }}
+        <button type="button" onClick={() => openSettings("quiet")}
           className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
           <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
           <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
@@ -819,7 +816,7 @@ export function AppShell() {
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
         {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
           : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
-          : section === "inbox" ? <InboxView quietFocus={quietFocus} /> : section === "agents" ? <AgentsView />
+          : section === "agents" ? <AgentsView />
           : section === "apps" ? <AppsView />
           : section === "clips" ? <ClipsView /> : section === "memory" ? <MemoryView /> : <SettingsView />}
       </Suspense>

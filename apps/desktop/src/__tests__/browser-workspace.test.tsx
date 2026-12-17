@@ -235,7 +235,7 @@ describe("store actions", () => {
 describe("sidebar layout", () => {
   const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
 
-  test("Web Apps lead by default, then Browser, Board and Inbox, Chat and Projects; Memory sits beside Settings", () => {
+  test("Web Apps lead by default, then Browser, Board and Apps, Chat and Projects; Memory sits beside Settings", () => {
     live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
     const html = renderToStaticMarkup(<AppShell />);
     const at = (needle: string) => {
@@ -243,7 +243,7 @@ describe("sidebar layout", () => {
       expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
       return index;
     };
-    const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Inbox<", 'aria-label="Chat and projects"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
+    const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Apps<", 'aria-label="Chat and projects"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(html).toContain(">Projects<");
     expect(html).toContain('title="Browser  ');
@@ -307,7 +307,7 @@ describe("BrowserView", () => {
     expect(html).toContain("Take over");
 
     // Pinned first, then regular tabs, nested under Browser in the sidebar; Web App tabs stay under their app.
-    const nav = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const nav = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const browserGroup = nav.slice(nav.indexOf('aria-label="Browser tabs"'));
     expect(browserGroup.indexOf('data-browser-tab="5"')).toBeGreaterThan(-1);
     expect(browserGroup.indexOf('data-browser-tab="5"')).toBeLessThan(browserGroup.indexOf('data-browser-tab="3"'));

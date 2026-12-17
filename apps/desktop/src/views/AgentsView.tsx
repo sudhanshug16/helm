@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Boxes, Check, CheckCheck, GitBranch, Inbox, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, GitBranch, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, X } from "lucide-react";
 import { isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
@@ -52,7 +52,7 @@ export async function sendChatMessage(call: HelmCall, threadId: ThreadId, conten
 
 /** Starter chips for an agent conversation with no messages yet. */
 export const agentStarterPrompts: readonly StarterPrompt[] = [
-  { label: "What needs my attention?", icon: Inbox },
+  { label: "What needs my attention?", icon: Bell },
   { label: "Give me a status update", prompt: "Give me a quick status update on what you’re working on.", icon: Activity },
   { label: "Review my open tasks", prompt: "Review my open tasks and suggest what to tackle next.", icon: ListTodo },
   { label: "What can you help me with?", icon: Sparkles },

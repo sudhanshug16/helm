@@ -1,11 +1,11 @@
-import { AppWindow, Blocks, Brain, Globe, Inbox, LayoutGrid, MessageSquare, Settings2, Video, type LucideIcon } from "lucide-react";
+import { AppWindow, Blocks, Brain, Globe, LayoutGrid, MessageSquare, Settings2, Video, type LucideIcon } from "lucide-react";
 import { popoutLabel, type PopoutSectionId, type PopoutTarget } from "../lib/popout";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { EmptyState } from "./ui";
 
 /** Sidebar / title-bar icon of each poppable section. */
 export const POPOUT_SECTION_ICONS: Record<PopoutSectionId, LucideIcon> = {
-  browser: Globe, board: LayoutGrid, inbox: Inbox, apps: Blocks, agents: MessageSquare, clips: Video, memory: Brain, settings: Settings2,
+  browser: Globe, board: LayoutGrid, apps: Blocks, agents: MessageSquare, clips: Video, memory: Brain, settings: Settings2,
 };
 
 export const popoutTargetIcon = (target: PopoutTarget): LucideIcon =>

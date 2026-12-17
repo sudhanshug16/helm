@@ -224,7 +224,7 @@ describe("BrowserManager tab page focus state", () => {
     h.self.syncTabFocus(h.tab(2));
     expect(h.lastFor(2)).toBe(true);
 
-    h.show(undefined); // → Board / Inbox (a shell view)
+    h.show(undefined); // → Board / Settings (a shell view)
     expect(h.lastFor(2)).toBe(false);
   });
 

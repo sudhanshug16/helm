@@ -101,7 +101,7 @@ test("secret requests are tracked live and counted in badges", () => {
   expect(selectThreadLive(store.getSnapshot(), run.threadId).pendingSecrets.map((entry) => entry.id)).toEqual([request.id]);
   emit({ type: "secret_request.resolved", request: { ...request, status: "submitted" } });
   expect(store.getSnapshot().pendingSecrets).toHaveLength(1);
-  expect(store.getSnapshot().badges.inboxTotal).toBe(1);
+  expect(store.getSnapshot().badges.pendingSecrets).toBe(1);
   store.stop();
 });
 
@@ -116,7 +116,7 @@ test("refreshSummary hydrates secrets, active runs, unread threads and needs-you
   const store = new HelmStreamStore(pod, 10_000);
   await store.refreshSummary();
   const { badges, activeRunsByThread } = store.getSnapshot();
-  expect(badges).toEqual({ pendingSecrets: 1, unreadThreads: 2, needsYouTasks: 3, activeRuns: 1, inboxTotal: 6 });
+  expect(badges).toEqual({ pendingSecrets: 1, unreadThreads: 2, needsYouTasks: 3, activeRuns: 1 });
   expect(activeRunsByThread[active.threadId]?.id).toBe(active.id);
   expect(calls.find((call) => call.method === "secrets.requests.list")!.params).toEqual({ status: ["pending"] });
   expect(calls.find((call) => call.method === "runs.list")!.params).toEqual({ status: ["queued", "running", "waiting_decision", "waiting_input"], limit: 50 });

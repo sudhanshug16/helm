@@ -7,11 +7,10 @@ import {
 } from "@helm/protocol";
 import { applyEvent, snapshot, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
-  cancelSecretRequest, missingSecretFields, SecretRequestCard, secretDeliveryCaption, secretSubmitPayload, selectThreadSecretRequests, submitSecretRequest,
+  cancelSecretRequest, missingSecretFields, SecretRequestCard, SecretRequestsStrip, secretDeliveryCaption, secretSubmitPayload, selectThreadSecretRequests, submitSecretRequest,
 } from "../components/SecretRequestCard";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { askAgentToFix, diagnosticsPrompt, DiagnosticsView, HEALTHY_DIAGNOSTICS_TEXT } from "../components/DiagnosticsPanel";
-import { SecretRequestsStrip } from "../views/InboxView";
 import { AgentsView } from "../views/AgentsView";
 import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
@@ -122,7 +121,7 @@ describe("secret request store wiring", () => {
     expect(selectThreadSecretRequests(undefined, undefined)(state)).toEqual([]);
   });
 
-  test("the inbox badge counts pending secret requests", () => {
+  test("the OS Dock badge counts pending secret requests", () => {
     const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
     expect(source).toContain("state.secretRequests.filter((request) => request.status === \"pending\").length");
   });
@@ -203,7 +202,7 @@ describe("SecretRequestCard", () => {
     expect(renderToStaticMarkup(<ActiveRunBar threadId={newId("thread") as ThreadId} />)).toBe("");
   });
 
-  test("Inbox strip lists pending requests with a jump-to-thread link", () => {
+  test("Settings → Secrets & Data strip lists pending requests with a jump-to-thread link", () => {
     expect(renderToStaticMarkup(<SecretRequestsStrip />)).toBe("");
     renderState({ roles: [role], secretRequests: [secretRequest({ threadId: newId("thread") as ThreadId }), secretRequest({ title: "Connect Stripe" })] });
     const html = renderToStaticMarkup(<SecretRequestsStrip />);

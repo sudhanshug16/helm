@@ -112,7 +112,7 @@ describe("settings navigation", () => {
   });
 
   test("openSettings(\"habits\") lands on Settings → Habits", () => {
-    useHelmStore.getState().navigate("inbox");
+    useHelmStore.getState().navigate("board");
     useHelmStore.getState().openSettings("habits");
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "habits" });
   });
@@ -155,9 +155,9 @@ describe("SettingsView", () => {
 
   test("renders every sub-page, one at a time", () => {
     const pages: Record<string, string> = {
-      general: "Appearance", habits: "Money and credentials are never learned from repetition", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", browser: "Ad Blocker &amp; Chrome Extensions", pods: "Pods &amp; browser routing", hub: "Universal Webhook URL", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Appearance", habits: "Money and credentials are never learned from repetition", quiet: "Let urgent requests break through", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", browser: "Ad Blocker &amp; Chrome Extensions", pods: "Pods &amp; browser routing", hub: "Universal Webhook URL", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
-    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
+    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "quiet", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {
       const html = renderToStaticMarkup(<SettingsLayout tab={tab.id} onSelect={() => {}} />);
       expect(html).toContain(pages[tab.id]!);

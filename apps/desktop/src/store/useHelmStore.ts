@@ -59,14 +59,14 @@ type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
-export type Section = "browser" | "app" | "board" | "inbox" | "apps" | "agents" | "clips" | "memory" | "settings";
+export type Section = "browser" | "app" | "board" | "apps" | "agents" | "clips" | "memory" | "settings";
 /**
  * Which part of the Apps section (`section === "apps"`) is showing: Apps built in Studio (the default),
  * existing scripted UI apps (structured / sandbox `kind: "ui"` automations), or headless Automations.
  */
 export type AppsMode = "apps" | "scripted" | "automations";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 /**
  * A specific item another surface (⌘P) asked a section view to show: the Apps section selects the automation,
@@ -288,7 +288,7 @@ interface HelmStore extends Snapshot {
   session: number;
   issue?: string;
   section: Section;
-  /** Board / Inbox / Memory project filter. `null` = All projects (Global + every project). */
+  /** Board / Memory project filter. `null` = All projects (Global + every project). */
   activeProjectId: ProjectId | null;
   /** Create / edit project modal (rendered by the shell so any view or the palette can open it). */
   projectModal?: ProjectModalState;

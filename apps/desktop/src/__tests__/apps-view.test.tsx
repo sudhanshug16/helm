@@ -6,7 +6,7 @@ import { AutomationManifestSchema, AutomationSourceSchema, type AutomationSummar
 import { sections } from "../components/AppShell";
 import { PrimaryNav } from "../components/SidebarNav";
 import { deriveActivityView } from "../lib/activity-tracker";
-import { resolveSidebarItems } from "../lib/sidebar-order";
+import { readSidebarOrder, resolveSidebarItems, SIDEBAR_ORDER_STORAGE_KEY, type SidebarItemKey } from "../lib/sidebar-order";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { APPS_MODES, AppsFrame, AppsView, appsModeKind } from "../views/AppsView";
 import { automationNoun, NewAutomationModal } from "../views/AutomationsView";
@@ -36,12 +36,32 @@ const tabState = (html: string, label: string) => html.split('role="tab" ').slic
 const switchButton = (html: string, label: string) => html.match(new RegExp(`<button[^>]*aria-pressed="(true|false)"[^>]*>${label}</button>`))?.[1];
 
 describe("Apps section frame", () => {
-  test("Apps is the `apps` nav section, keeping its order and ⌘4", () => {
+  test("a legacy `section:inbox` left in localStorage is silently dropped", () => {
+    // Another suite may already have installed a (read-only) localStorage; reuse it, else install a temporary one.
+    const store = new Map<string, string>();
+    const installed = typeof localStorage === "undefined";
+    if (installed) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); }, removeItem: (key: string) => { store.delete(key); },
+    } });
+    const previous = localStorage.getItem(SIDEBAR_ORDER_STORAGE_KEY);
+    try {
+      localStorage.setItem(SIDEBAR_ORDER_STORAGE_KEY, JSON.stringify(["section:apps", "section:inbox", "section:board", "app:app_x"]));
+      expect(readSidebarOrder()).toEqual(["section:apps", "section:board", "app:app_x"]);
+    } finally {
+      if (installed) delete (globalThis as { localStorage?: unknown }).localStorage;
+      else if (previous === null) localStorage.removeItem(SIDEBAR_ORDER_STORAGE_KEY);
+      else localStorage.setItem(SIDEBAR_ORDER_STORAGE_KEY, previous);
+    }
+    const legacy = ["section:apps", "section:inbox", "section:board"] as unknown as SidebarItemKey[];
+    expect(resolveSidebarItems([], legacy).map((item) => item.key)).toEqual(["section:apps", "section:board", "section:browser"]);
+  });
+
+  test("Apps is the `apps` nav section, keeping its order and ⌘3", () => {
     expect(sections.at(-1)).toMatchObject({ id: "apps", label: "Apps" });
-    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:inbox", "section:apps"]);
-    const nav = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:apps"]);
+    const nav = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const row = nav.slice(nav.indexOf('data-sidebar-key="section:apps"'));
-    expect(row).toMatch(/title="Apps[^"]*4/);
+    expect(row).toMatch(/title="Apps[^"]*3/);
     expect(row).toContain(">Apps</span>");
     expect(nav).not.toMatch(/macro/i);
     // Sites (Slack, Gmail…) are a separate sidebar group, not "Apps".
@@ -162,7 +182,7 @@ describe("Apps section frame", () => {
     expect(shell).toContain('section === "apps" ? <AppsView />');
     expect(shell).not.toContain("<AutomationsView");
     const palette = readFileSync(join(import.meta.dir, "../components/CommandPalette.tsx"), "utf8");
-    expect(palette).toContain('{ id: "apps", label: "Apps", icon: Blocks, shortcut: 4 }');
+    expect(palette).toContain('{ id: "apps", label: "Apps", icon: Blocks, shortcut: 3 }');
     expect(palette).toContain('openApps("automations")');
     expect(palette).toContain('openApps("scripted")');
     expect(palette).toContain('group: "Sites"');

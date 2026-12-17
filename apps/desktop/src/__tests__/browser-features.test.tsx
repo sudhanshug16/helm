@@ -324,7 +324,7 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(html).toContain("120%");
     // The audio indicator moved with the tabs into the sidebar (Arc-style), under Browser.
     expect(html).not.toContain('role="tablist"');
-    const nav = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const nav = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(nav).toMatch(/data-browser-tab="7"[\s\S]*title="Mute tab" aria-label="Mute [^"]+"/);
     expect(html).toContain('data-browser-panel="extensions"');
     expect(html).toContain("Dashboard &amp; Filter Lists");

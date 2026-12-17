@@ -3,10 +3,9 @@ import { View } from "react-native";
 import { useBadges } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
-type TabKind = "inbox" | "board" | "chat" | "apps" | "device";
+type TabKind = "board" | "chat" | "apps" | "device";
 
 const tabs: { name: TabKind; title: string }[] = [
-  { name: "inbox", title: "Inbox" },
   { name: "board", title: "Board" },
   { name: "chat", title: "Chat" },
   { name: "apps", title: "Apps" },
@@ -18,19 +17,6 @@ function TabIcon({ kind, color, focused }: { kind: TabKind; color: string; focus
   const stroke = focused ? 2.2 : 1.8;
   const box = 22;
   switch (kind) {
-    case "inbox":
-      // Tray: rounded box with a shelf and a center notch.
-      return (
-        <View style={{ width: box, height: box, alignItems: "center", justifyContent: "center" }}>
-          <View style={{ width: 20, height: 16, borderWidth: stroke, borderColor: color, borderRadius: 4, justifyContent: "flex-end", overflow: "hidden" }}>
-            <View style={{ flexDirection: "row", alignItems: "flex-end", height: 7 }}>
-              <View style={{ flex: 1, height: stroke, backgroundColor: color, marginBottom: 5 }} />
-              <View style={{ width: 7, height: 5 + stroke, borderLeftWidth: stroke, borderRightWidth: stroke, borderBottomWidth: stroke, borderColor: color, borderBottomLeftRadius: 2, borderBottomRightRadius: 2, marginBottom: 2 }} />
-              <View style={{ flex: 1, height: stroke, backgroundColor: color, marginBottom: 5 }} />
-            </View>
-          </View>
-        </View>
-      );
     case "board":
       // Kanban: three columns of different heights.
       return (
@@ -76,7 +62,6 @@ export default function TabsLayout() {
   const c = useThemeColors();
   const badges = useBadges();
   const badgeFor = (name: TabKind) => {
-    if (name === "inbox") return badges.inboxTotal > 0 ? badges.inboxTotal : undefined;
     if (name === "chat") return badges.unreadThreads > 0 ? badges.unreadThreads : undefined;
     return undefined;
   };

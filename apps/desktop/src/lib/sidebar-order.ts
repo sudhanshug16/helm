@@ -1,11 +1,11 @@
 import type { WebApp } from "@helm/protocol";
 import { sortWebApps } from "./browser";
 
-export type CoreSectionKey = "section:browser" | "section:board" | "section:inbox" | "section:apps";
-export type CoreSectionId = "browser" | "board" | "inbox" | "apps";
+export type CoreSectionKey = "section:browser" | "section:board" | "section:apps";
+export type CoreSectionId = "browser" | "board" | "apps";
 export type SidebarItemKey = CoreSectionKey | `app:${string}`;
 
-export const CORE_SECTION_KEYS: readonly CoreSectionKey[] = ["section:browser", "section:board", "section:inbox", "section:apps"];
+export const CORE_SECTION_KEYS: readonly CoreSectionKey[] = ["section:browser", "section:board", "section:apps"];
 export const SIDEBAR_ORDER_STORAGE_KEY = "helm.sidebarOrder";
 
 export type SidebarEntry =
@@ -34,8 +34,9 @@ export function writeSidebarOrder(order: readonly SidebarItemKey[]): void {
 }
 
 /**
- * Resolve the user's top-level sidebar items (Web Apps + Browser / Board / Inbox / Automations).
- * Default order puts Web Apps first at the top, followed by Browser, Board, Inbox, Automations.
+ * Resolve the user's top-level sidebar items (Web Apps + Browser / Board / Automations).
+ * Default order puts Web Apps first at the top, followed by Browser, Board, Automations.
+ * Unknown keys left in storage by older builds (e.g. the retired `section:inbox`) are silently dropped.
  * Custom drag-and-drop order is preserved while cleanly inserting newly added Web Apps.
  */
 export function resolveSidebarItems(webApps: readonly WebApp[], savedOrder: readonly SidebarItemKey[]): SidebarEntry[] {
@@ -44,7 +45,6 @@ export function resolveSidebarItems(webApps: readonly WebApp[], savedOrder: read
   const sectionMap: Record<CoreSectionKey, CoreSectionId> = {
     "section:browser": "browser",
     "section:board": "board",
-    "section:inbox": "inbox",
     "section:apps": "apps",
   };
 
@@ -59,7 +59,7 @@ export function resolveSidebarItems(webApps: readonly WebApp[], savedOrder: read
   const out: SidebarEntry[] = [];
   for (const key of savedOrder) {
     if (seen.has(key)) continue;
-    if (key in sectionMap) {
+    if (Object.hasOwn(sectionMap, key)) {
       seen.add(key);
       out.push({ kind: "section", key: key as CoreSectionKey, sectionId: sectionMap[key as CoreSectionKey] });
     } else if (appByKey.has(key)) {

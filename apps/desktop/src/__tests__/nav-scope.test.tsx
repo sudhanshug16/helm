@@ -70,7 +70,7 @@ const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://app.sla
 const gmailApp: WebApp = { id: "app_gmail", name: "Gmail", url: "https://mail.google.com/", order: 1, createdAt: nowIso() };
 const orchestrator: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 
-// Default sidebar order: Slack (1), Gmail (2), Browser (3), Board (4), Inbox (5), Automations (6), then Agents (7…).
+// Default sidebar order: Slack (1), Gmail (2), Browser (3), Board (4), Automations (5), then Agents (6…).
 const slackMain = tab({ tabId: 10, appId: "app_slack", title: "Slack | #ops", url: "https://app.slack.com/client/T1/C1" });
 const slackSub = tab({ tabId: 11, appId: "app_slack", title: "Slack | #eng", url: "https://app.slack.com/client/T1/C2" });
 const gmailMain = tab({ tabId: 20, appId: "app_gmail", title: "Inbox", url: "https://mail.google.com/" });
@@ -119,8 +119,8 @@ describe("effective ⌘1–9 scope", () => {
     expect(browser?.kind === "browser" && browser.tabs.map((t) => t.tabId)).toEqual([32, 30, 31]);
   });
 
-  test("auto global on Board / Inbox / Agents, a 1-tab Web App or a 1-tab Browser", () => {
-    for (const section of ["board", "inbox", "agents", "apps", "clips", "memory", "settings"]) {
+  test("auto global on Board / Agents, a 1-tab Web App or a 1-tab Browser", () => {
+    for (const section of ["board", "agents", "apps", "clips", "memory", "settings"]) {
       expect(effectiveNavScope({ ...base, section })).toBe("global");
     }
     expect(effectiveNavScope({ ...base, section: "app", activeAppId: "app_gmail" })).toBe("global");
@@ -142,7 +142,7 @@ describe("effective ⌘1–9 scope", () => {
     get().openBrowser(30);
     expect(get().navScope).toBe("item");
     expect(effectiveNavScope(get())).toBe("item");
-    get().navigate("inbox");
+    get().navigate("memory");
     expect(get().navScope).toBe("global");
     get().openWebApp("app_slack");
     expect(get().navScope).toBe("item");
@@ -444,10 +444,10 @@ describe("global scope: ⌘1–9 targets top-level items and re-locks", () => {
     expect(effectiveNavScope(get())).toBe("global");
     expect(run("4")).toBe(true);
     expect(get().section).toBe("board");
-    expect(run("7")).toBe(true);
+    expect(run("6")).toBe(true);
     expect(get()).toMatchObject({ section: "agents" });
     expect(effectiveNavScope(get())).toBe("global");
-    expect(run("8")).toBe(false);
+    expect(run("7")).toBe(false);
   });
 });
 
@@ -462,7 +462,7 @@ describe("Arc-style Browser tabs in the sidebar", () => {
       browserTabs: [slackMain, docs, tab({ tabId: 31, title: "News", loading: true }), mail],
       browserTabMeta: { 30: { zoomFactor: 1, audible: true, muted: false }, 32: { zoomFactor: 1, audible: false, muted: true } },
     });
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const browserEntry = html.slice(html.indexOf('data-sidebar-key="section:browser"'), html.indexOf('data-sidebar-key="section:board"'));
     expect(browserEntry).toContain('aria-label="New browser tab"');
     const group = browserEntry.slice(browserEntry.indexOf('aria-label="Browser tabs"'));
@@ -481,11 +481,11 @@ describe("Arc-style Browser tabs in the sidebar", () => {
 
   test("the active Browser tab carries the highlight; the header highlights only on the start page", () => {
     renderState({ mode: "live", section: "browser", browserTabs: [docs, news], activeBrowserTabId: 31 });
-    let html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    let html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).toMatch(/data-browser-tab="31"[^>]*class="[^"]*bg-active/);
     expect(html.slice(html.indexOf('data-browser-tab="31"'))).toContain('aria-current="page"');
     renderState({ browserTabs: [], activeBrowserTabId: undefined });
-    html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).not.toContain("data-browser-tabs");
     expect(html.slice(html.indexOf('data-sidebar-key="section:browser"'))).toMatch(/aria-current="page"[^>]*title="Browser/);
   });
@@ -609,11 +609,11 @@ describe("NavScopeLockScheduler", () => {
 });
 
 describe("debounced ⌘1–9 lock", () => {
-  // Slack (1, 2 tabs), Gmail (2), Board (3), Browser (4, 3 tabs), Inbox (5), Automations (6).
-  const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:inbox", "section:apps"] as const;
+  // Slack (1, 2 tabs), Gmail (2), Board (3), Browser (4, 3 tabs), Apps (5).
+  const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:apps"] as const;
   const shell = (patch: Partial<HelmState> = {}) => liveShell({ section: "board", navScope: "global", sidebarOrder: [...order], ...patch });
 
-  test("holding ⌘ and tapping 1 → 2 → 3 → 4 → 5 zips past the multi-tab Slack and Browser to Inbox", () => {
+  test("holding ⌘ and tapping 1 → 2 → 3 → 4 → 5 zips past the multi-tab Slack and Browser to Apps", () => {
     const { run, get } = shell();
     cmdDown();
     for (const key of ["1", "2", "3", "4"]) {
@@ -624,10 +624,10 @@ describe("debounced ⌘1–9 lock", () => {
     expect(get()).toMatchObject({ section: "browser", navScope: "global", navScopeLockPending: true });
     expect(navScopeDisplay(get())).toBe("global"); // pending: top-level keycaps, not the stepped-up frame
     expect(run("5")).toBe(true);
-    expect(get()).toMatchObject({ section: "inbox", navScope: "global", navScopeLockPending: false });
+    expect(get()).toMatchObject({ section: "apps", navScope: "global", navScopeLockPending: false });
     cmdUp();
     clock.advance(SCOPE_LOCK_DEBOUNCE_MS * 3);
-    expect(get()).toMatchObject({ section: "inbox", navScope: "global" });
+    expect(get()).toMatchObject({ section: "apps", navScope: "global" });
   });
 
   test("holding ⌘ on Browser for 2000ms does not lock; it locks 650ms after ⌘ is released", () => {
@@ -644,7 +644,7 @@ describe("debounced ⌘1–9 lock", () => {
     expect(effectiveNavScope(get())).toBe("item");
   });
 
-  test("tap ⌘4, release, ⌘5 250ms later (within the debounce): still global, lands on Inbox", () => {
+  test("tap ⌘4, release, ⌘5 250ms later (within the debounce): still global, lands on Apps", () => {
     const { run, get } = shell();
     cmdDown();
     run("4");
@@ -653,9 +653,9 @@ describe("debounced ⌘1–9 lock", () => {
     cmdDown();
     expect(run("5")).toBe(true);
     cmdUp();
-    expect(get()).toMatchObject({ section: "inbox", navScope: "global" });
+    expect(get()).toMatchObject({ section: "apps", navScope: "global" });
     clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
-    expect(get()).toMatchObject({ section: "inbox", navScope: "global" });
+    expect(get()).toMatchObject({ section: "apps", navScope: "global" });
   });
 
   test("tap ⌘4, release, wait 650ms: locked onto the Browser's tabs, so ⌘2 picks its 2nd tab", () => {
@@ -722,9 +722,7 @@ describe("visual scope highlighting", () => {
   const keycaps = (html: string) => [...html.matchAll(/data-scope-keycap="([^"]+)"/g)].map((match) => match[1]);
   const slackOf = (html: string) => html.slice(html.indexOf('data-app-id="app_slack"'), html.indexOf('data-app-id="app_gmail"'));
   const browserOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:browser"'), html.indexOf('data-sidebar-key="section:board"'));
-  const inboxOf = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:inbox"'), html.indexOf('data-sidebar-key="section:apps"'));
   const unreadSlack = { appUnread: { app_slack: 7 } };
-  const inbox = 3;
 
   test("keycap text: ⌘N on macOS, Ctrl+N elsewhere, nothing past 9", () => {
     expect(shortcutKeycap(0, "⌘")).toBe("⌘1");
@@ -736,14 +734,13 @@ describe("visual scope highlighting", () => {
   test("⌘ not held: zero keycaps in item, global and stepped-up states; counts stay visible", () => {
     // item
     liveShell({ section: "app", activeAppId: "app_slack", activeAppTabs: { app_slack: 11 }, ...unreadSlack });
-    let html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    let html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(navScopeDisplay(useHelmStore.getState())).toBe("item");
     expect(badges(html)).toEqual([]);
     expect(html).toContain('data-browser-tab-count'); // Browser's "3"
-    expect(inboxOf(html)).toContain(`>${inbox}</span>`);
     // global
     liveShell({ section: "board", ...unreadSlack });
-    html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(badges(html)).toEqual([]);
     expect(slackOf(html)).toContain('aria-label="7 unread notifications"');
     expect(browserOf(html)).toContain('aria-label="3 open browser tabs"');
@@ -753,14 +750,14 @@ describe("visual scope highlighting", () => {
     handleScopeStepUpShortcut(cmdEsc, get(), true);
     Object.assign(serverState, { navScope: "global" });
     expect(navScopeDisplay(get())).toBe("stepped-up");
-    html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(badges(html)).toEqual([]);
     expect(browserOf(html)).toContain("data-browser-tab-count");
   });
 
   test("⌘ held, item scope (2-tab Slack): ⌘1, ⌘2 on its tabs replace the unread badge; workspace edge lit", () => {
     liveShell({ section: "app", activeAppId: "app_slack", activeAppTabs: { app_slack: 11 }, navModHeld: true, ...unreadSlack });
-    const html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).toContain('data-nav-scope="item"');
     const slack = slackOf(html);
     expect(slack).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 ring-\[color-mix\(in_srgb,var\(--c-fg\)_18%,transparent\)\] bg-hover\/40/);
@@ -780,7 +777,7 @@ describe("visual scope highlighting", () => {
 
   test("⌘ held, item scope (3-tab Browser): keycaps 1–3 on the Browser tabs in sidebar order; close buttons step aside", () => {
     liveShell({ section: "browser", activeBrowserTabId: 30, navModHeld: true });
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const browser = browserOf(html);
     expect(browser).toContain('data-scope-locked="true"');
     expect(badges(browser)).toEqual(["1", "2", "3"]);
@@ -791,22 +788,20 @@ describe("visual scope highlighting", () => {
 
   test("⌘ held, global scope: crisp keycaps on top-level items and agents replace their counts", () => {
     liveShell({ section: "board", navModHeld: true, ...unreadSlack });
-    const html = renderToStaticMarkup(<PrimaryNav count={inbox} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).toContain('data-nav-scope="global"');
     expect(html).not.toContain("data-scope-locked");
-    expect(badges(html)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(badges(html)).toEqual(["1", "2", "3", "4", "5"]);
     expect(html).toMatch(/data-scope-badge="1" data-scope-keycap="[^"]+1" class="[^"]*rounded-\[4px\] border border-line-2 bg-raised px-1 font-mono text-2xs/);
     expect(html).not.toMatch(/data-scope-badge="\d" [^>]*opacity-60/);
-    // Swapped, never side by side: no "7 ⌘1", "3 ⌘3", "3 ⌘5".
+    // Swapped, never side by side: no "7 ⌘1", "3 ⌘3".
     expect(slackOf(html)).not.toContain("unread notifications");
     expect(browserOf(html)).not.toContain("data-browser-tab-count");
     expect(badges(browserOf(html))).toEqual(["3"]);
-    expect(inboxOf(html)).not.toContain(`>${inbox}</span>`);
-    expect(badges(inboxOf(html))).toEqual(["5"]);
     const agents = renderToStaticMarkup(<AgentsNav onCreate={() => {}} />);
-    expect(badges(agents)).toEqual(["7"]);
-    // Agent tooltips continue the top-level order (the Workspace group has 6 items here, so the first agent is 7).
-    expect(agents).toMatch(/title="[^"]*  (⌘|Ctrl)7"/);
+    expect(badges(agents)).toEqual(["6"]);
+    // Agent tooltips continue the top-level order (the Workspace group has 5 items here, so the first agent is 6).
+    expect(agents).toMatch(/title="[^"]*  (⌘|Ctrl)6"/);
     const frame = renderToStaticMarkup(<NavScopeFrame><span /></NavScopeFrame>);
     expect(frame).toContain('data-nav-scope="global"');
     expect(frame).not.toContain("data-nav-stepped-up");
@@ -818,9 +813,9 @@ describe("visual scope highlighting", () => {
     cmdDown();
     run("3"); // Browser, 3 tabs
     Object.assign(serverState, { section: get().section, navScope: get().navScope, navScopeLockPending: get().navScopeLockPending, navModHeld: get().navModHeld });
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).not.toContain("data-scope-locked");
-    expect(badges(html)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(badges(html)).toEqual(["1", "2", "3", "4", "5"]);
     expect(renderToStaticMarkup(<NavScopeFrame><span /></NavScopeFrame>)).not.toContain("data-nav-stepped-up");
   });
 
@@ -831,9 +826,9 @@ describe("visual scope highlighting", () => {
     const frame = renderToStaticMarkup(<NavScopeFrame><span /></NavScopeFrame>);
     expect(frame).toContain('data-nav-scope="global" data-nav-stepped-up="true"');
     expect(frame).toContain("ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_16%,transparent)]");
-    const html = renderToStaticMarkup(<PrimaryNav count={0} boardWaiting={false} />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).not.toContain("data-scope-locked");
-    expect(badges(html)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(badges(html)).toEqual(["1", "2", "3", "4", "5"]);
     const view = renderToStaticMarkup(<BrowserView />);
     expect(view).toContain('data-nav-scope="global"');
     expect(view).not.toContain("shadow-[inset_0_1px_0");
@@ -849,13 +844,13 @@ describe("visual scope highlighting", () => {
   test("all top-level sidebar rows align trailing ⌘1…⌘9 badges cleanly on one right edge", () => {
     liveShell({ section: "board", navScope: "global", navModHeld: true });
     Object.assign(serverState, { section: "board", navScope: "global", navModHeld: true });
-    const primary = renderToStaticMarkup(<PrimaryNav count={3} boardWaiting={false} />);
+    const primary = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const agents = renderToStaticMarkup(<AgentsNav />);
-    // No permanent `pr-7` gutter pushing Workspace rows' ⌘1–⌘6 left of Chat's ⌘7.
+    // No permanent `pr-7` gutter pushing Workspace rows' ⌘1–⌘5 left of Chat's ⌘6.
     expect(primary).not.toMatch(/\bpr-7\b/);
     expect(agents).not.toMatch(/\bpr-7\b/);
-    expect(badges(primary)).toEqual(["1", "2", "3", "4", "5", "6"]);
-    expect(badges(agents)).toEqual(["7"]);
+    expect(badges(primary)).toEqual(["1", "2", "3", "4", "5"]);
+    expect(badges(agents)).toEqual(["6"]);
   });
 });
 
@@ -1017,7 +1012,7 @@ describe("double-tap ⌘ in the shell", () => {
   });
 
   test("a ⌘1 jump's pending lock is cancelled by double-tap ⌘ and stays global", () => {
-    const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:inbox", "section:apps"] as const;
+    const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:apps"] as const;
     const { run, get } = liveShell({ section: "board", navScope: "global", sidebarOrder: [...order] });
     cmdDown();
     trackNavModifier({ type: "keydown", key: "4", metaKey: true, ctrlKey: false }, get(), true);
@@ -1088,7 +1083,7 @@ describe("Chat scope", () => {
     get().navigate("board");
     get().openThread(recent.id);
     expect(get()).toMatchObject({ section: "agents", threadId: recent.id, navScope: "item" });
-    get().navigate("inbox");
+    get().navigate("memory");
     get().navigate("agents");
     expect(get().navScope).toBe("item");
   });
@@ -1123,14 +1118,14 @@ describe("Chat scope", () => {
   test("global ⌘N onto Chat: pending while ⌘ is held (zips past), locks 650ms after release", () => {
     const { run, get } = liveShell({ section: "board", navScope: "global", threads });
     cmdDown();
-    expect(run("7")).toBe(true); // Slack, Gmail, Browser, Board, Inbox, Automations, then Chat
+    expect(run("6")).toBe(true); // Slack, Gmail, Browser, Board, Automations, then Chat
     expect(get()).toMatchObject({ section: "agents", navScope: "global", navScopeLockPending: true });
     expect(effectiveNavScope(get())).toBe("global");
     clock.advance(2_000);
     expect(get().navScopeLockPending).toBe(true); // ⌘ still held: never locks
     expect(run("1")).toBe(true); // zips on to Slack
     expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack" });
-    expect(run("7")).toBe(true);
+    expect(run("6")).toBe(true);
     cmdUp();
     clock.advance(SCOPE_LOCK_DEBOUNCE_MS - 1);
     expect(get().navScope).toBe("global");
@@ -1143,7 +1138,7 @@ describe("Chat scope", () => {
 
   test("global ⌘N onto a Chat with no nested chats never traps", () => {
     const { run, get } = liveShell({ section: "board", navScope: "global", threads: [main] });
-    expect(run("7")).toBe(true);
+    expect(run("6")).toBe(true);
     clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
     expect(effectiveNavScope(get())).toBe("global");
     expect(run("4")).toBe(true);
@@ -1193,7 +1188,7 @@ describe("Chat scope", () => {
     liveShell({ section: "board", navScope: "global", navModHeld: true, threads });
     html = renderToStaticMarkup(<AgentsNav />);
     expect(html).not.toContain("data-scope-locked");
-    expect(badges(html)).toEqual(["7"]);
+    expect(badges(html)).toEqual(["6"]);
 
     const { get } = liveShell({ section: "agents", threadId: main.id, navScope: "item", navModHeld: true, threads });
     handleScopeStepUpShortcut(cmdEsc, get(), true);
@@ -1201,6 +1196,6 @@ describe("Chat scope", () => {
     expect(navScopeDisplay(get())).toBe("stepped-up");
     html = renderToStaticMarkup(<AgentsNav />);
     expect(html).not.toContain("data-scope-locked");
-    expect(badges(html)).toEqual(["7"]);
+    expect(badges(html)).toEqual(["6"]);
   });
 });

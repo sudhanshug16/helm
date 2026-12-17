@@ -273,7 +273,7 @@ describe("sidebar pop-out controls", () => {
     for (const key of keys) expect(nav).toContain(`data-sidebar-dock="${key}"`);
     expect(nav).not.toContain("data-sidebar-popout");
     expect(nav.match(/aria-label="Open in separate window"/g)?.length).toBe(keys.length);
-    expect(nav).toContain('aria-label="Dock Inbox back into Helm"');
+    expect(nav).toContain('aria-label="Dock Board back into Helm"');
   });
 
   test("without a pop-out bridge: no hover buttons", () => {
@@ -312,7 +312,7 @@ describe("PoppedOutPlaceholder", () => {
   });
 
   test("the main window shows it for every popped-out section, and for a popped-out Web App", () => {
-    for (const section of ["board", "inbox", "apps", "agents", "clips", "memory", "settings"] as const) {
+    for (const section of ["board", "apps", "agents", "clips", "memory", "settings"] as const) {
       renderState({ mode: "live", section, poppedOutTargets: [popoutKeyForSection(section)] });
       expect(poppedOutSectionOf(useHelmStore.getState())).toBe(section);
       const shell = html(<AppShell />);
@@ -370,7 +370,7 @@ describe("PopoutShell", () => {
   });
 
   test("non-browser sections render with the Dock title bar (and a connecting screen before live)", async () => {
-    for (const section of ["board", "inbox", "apps", "agents", "clips", "memory", "settings"] as const) {
+    for (const section of ["board", "apps", "agents", "clips", "memory", "settings"] as const) {
       const sectionTarget = target(`section:${section}`);
       renderState({ mode: "connecting", section, popoutTarget: sectionTarget });
       const connecting = html(<PopoutShell target={sectionTarget} />);

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
+import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { isDesktop } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
@@ -14,6 +15,7 @@ import { BrowserSettings } from "./BrowserSettings";
 import { DictationSettings } from "./DictationSettings";
 import { HabitsSettings } from "./HabitsSettings";
 import { PermissionsSettings } from "./PermissionsSettings";
+import { QuietTimeSettings } from "./QuietTimeSettings";
 import { HubSettings } from "./HubSettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
@@ -452,6 +454,7 @@ function RunsOverview() {
 export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
   { id: "habits", label: "Habits", icon: Repeat, description: "What Helm may do without asking. High-impact actions are confirmed in plain chat unless a habit allows them." },
+  { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "OS hardware access (mic, camera, screen), per-site allow/block rules, and live OS-vs-site activity log." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
   { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
@@ -460,7 +463,7 @@ export const SETTINGS_TABS = [
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
-  { id: "secrets", label: "Secrets & Data", icon: KeyRound, description: "Write-only pod secrets and history imports." },
+  { id: "secrets", label: "Secrets & Data", icon: KeyRound, description: "Pending secret requests, write-only pod secrets, and history imports." },
   { id: "updates", label: "Updates", icon: Download, description: "Helm releases for every pod and connected client." },
 ] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; description: string }[];
 
@@ -468,6 +471,7 @@ export const SETTINGS_TABS = [
 function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
     case "general": return <GeneralSettings />;
+    case "quiet": return <QuietTimeSettings />;
     case "habits": return <HabitsSettings />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
@@ -477,7 +481,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "integrations": return <IntegrationsSettings />;
     case "skills": return <SkillsSettings />;
     case "harnesses": return <><InternalModelSettings /><HarnessesPanel /><RunsOverview /><CliPanel /></>;
-    case "secrets": return <><SecretsPanel /><ImportersPanel /></>;
+    case "secrets": return <><SecretRequestsStrip /><SecretsPanel /><ImportersPanel /></>;
     case "updates": return <SystemUpdates />;
   }
 }

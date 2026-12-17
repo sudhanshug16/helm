@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { newId, nowIso, type ProjectId, type RpcInput, type RpcMethod, type Task } from "@helm/protocol";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
-import { InboxView, tasksNeedingYou } from "../views/InboxView";
+import { tasksNeedingYou } from "../lib/attention";
+import { SettingsLayout } from "../views/SettingsView";
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -149,7 +150,7 @@ describe("Board Quick Add", () => {
   });
 });
 
-describe("Inbox surfaces tasks that need you", () => {
+describe("tasks that need you (OS Dock badge)", () => {
   const projectA = "prj_00000000000000000000000001" as ProjectId;
   const decision = task({ key: "T-10", title: "Which pricing tier gets SSO?", status: "needs_decision", updatedAt: "2026-12-08T10:00:00.000Z", projectId: projectA });
   const uxPr = task({ key: "T-11", title: "New settings layout", status: "ready", pr: pr(true), updatedAt: "2026-12-09T10:00:00.000Z" });
@@ -164,28 +165,34 @@ describe("Inbox surfaces tasks that need you", () => {
     expect(tasksNeedingYou([plainPr, working], null)).toEqual([]);
   });
 
-  test("Inbox lists waiting tasks instead of Inbox zero", () => {
-    renderState({ tasks: [decision, uxPr, working] });
-    const html = renderToStaticMarkup(<InboxView quietFocus={0} />);
-    expect(html).not.toContain("Inbox zero");
-    expect(html).toContain("Tasks awaiting your answer");
-    expect(html).toContain("Which pricing tier gets SSO?");
-    expect(html).toContain("New settings layout");
-    expect(html).toContain("Open &amp; reply");
-    expect(html).toContain("UX PR #42");
-    expect(html).not.toContain("Nothing waiting on you");
+  test("the Dock badge counts pending secret requests plus tasks needing you across every project", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
+    expect(source).toContain("tasksNeedingYou(state.tasks, null).length");
+    expect(source).toContain("setAppBadge?.(mode === \"live\" ? count : 0)");
   });
 
-  test("true empty state is the calm all-clear", () => {
-    renderState({ tasks: [working, plainPr] });
-    const html = renderToStaticMarkup(<InboxView quietFocus={0} />);
-    expect(html).toContain("Inbox zero");
-    expect(html).toContain("All clear — agents handle routine work on their own and ask in chat before anything high-impact.");
-    expect(html).not.toContain("Tasks awaiting your answer");
+  test("the Inbox view is gone", () => {
+    expect(existsSync(join(import.meta.dir, "..", "views/InboxView.tsx"))).toBe(false);
+  });
+});
+
+describe("Quiet Time lives in Settings", () => {
+  test("Settings → Quiet Time renders the schedule form", () => {
+    renderState({ mode: "live" });
+    const html = renderToStaticMarkup(<SettingsLayout tab="quiet" onSelect={() => {}} />);
+    expect(html).toContain("Enable Quiet Time");
+    expect(html).toContain("Let urgent requests break through");
+    expect(html).toContain("Save schedule");
   });
 
-  test("Inbox keeps useShallow selector discipline", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "views/InboxView.tsx"), "utf8");
+  test("Quiet Time keeps useShallow selector discipline", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "views/QuietTimeSettings.tsx"), "utf8");
     expect(source).not.toMatch(/useHelmStore\(\)/);
+  });
+
+  test("the sidebar Quiet Time button opens Settings → Quiet Time", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
+    expect(source).toContain('onClick={() => openSettings("quiet")}');
+    expect(source).not.toContain('navigate("inbox")');
   });
 });

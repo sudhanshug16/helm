@@ -31,7 +31,9 @@ describe("pop-out keys", () => {
   });
 
   test("normalize accepts canonical keys and bare legacy Web App ids, never a malformed prefixed key", () => {
-    expect(normalizePopoutKey("section:inbox")).toBe("section:inbox");
+    expect(normalizePopoutKey("section:memory")).toBe("section:memory");
+    // The retired Inbox section is dropped from any saved pop-out list.
+    expect(normalizePopoutKey("section:inbox")).toBeUndefined();
     expect(normalizePopoutKey("app:app_gmail")).toBe("app:app_gmail");
     expect(normalizePopoutKey("app_gmail")).toBe("app:app_gmail");
     expect(normalizePopoutKey("section:nope")).toBeUndefined();
@@ -55,7 +57,7 @@ describe("pop-out keys", () => {
     const keys: PopoutKey[] = ["app:a", "section:board", "app:b", "section:browser"];
     expect(poppedOutAppIds(keys)).toEqual(["a", "b"]);
     expect(isTargetPoppedOut(keys, "section:board")).toBe(true);
-    expect(isTargetPoppedOut(keys, "section:inbox")).toBe(false);
+    expect(isTargetPoppedOut(keys, "section:memory")).toBe(false);
     expect(popoutSectionLabel("agents")).toBe("Chat");
     expect(popoutLabel(parsePopoutKey("app:a")!, [{ id: "a", name: "Slack" }])).toBe("Slack");
     expect(popoutLabel(parsePopoutKey("app:zz")!, [])).toBe("zz");
@@ -522,8 +524,8 @@ describe("store in a pop-out window", () => {
     useHelmStore.setState({ section: "board" });
     useHelmStore.getState().bindNativeBrowser(native.api);
     expect(native.calls).toContain("setWebApps");
-    native.handlers.section!({ section: "inbox" });
-    expect(useHelmStore.getState().section).toBe("inbox");
+    native.handlers.section!({ section: "memory" });
+    expect(useHelmStore.getState().section).toBe("memory");
     native.handlers.section!({ section: "settings" });
     expect(useHelmStore.getState().section).toBe("settings");
     native.handlers.section!({ section: "browser", tabId: 9 });

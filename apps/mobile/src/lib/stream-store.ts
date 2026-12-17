@@ -20,7 +20,6 @@ export interface Badges {
   unreadThreads: number;
   needsYouTasks: number;
   activeRuns: number;
-  inboxTotal: number;
 }
 
 export interface StreamSnapshot {
@@ -50,7 +49,7 @@ export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_decision", "wa
 const TERMINAL = new Set<AgentRun["status"]>(["completed", "failed", "cancelled"]);
 export const isActiveRun = (run: Pick<AgentRun, "status">) => !TERMINAL.has(run.status);
 const SUMMARY_DEBOUNCE_MS = 300;
-const emptyBadges: Badges = { pendingSecrets: 0, unreadThreads: 0, needsYouTasks: 0, activeRuns: 0, inboxTotal: 0 };
+const emptyBadges: Badges = { pendingSecrets: 0, unreadThreads: 0, needsYouTasks: 0, activeRuns: 0 };
 
 const without = <T>(record: Record<string, T>, key: string): Record<string, T> => {
   if (!(key in record)) return record;
@@ -66,7 +65,6 @@ function withBadges(snapshot: StreamSnapshot, patch: Partial<Badges> = {}): Stre
     pendingSecrets: snapshot.pendingSecrets.length,
     activeRuns: Object.keys(snapshot.activeRunsByThread).length,
   };
-  badges.inboxTotal = badges.pendingSecrets + badges.needsYouTasks + badges.unreadThreads;
   return { ...snapshot, badges };
 }
 

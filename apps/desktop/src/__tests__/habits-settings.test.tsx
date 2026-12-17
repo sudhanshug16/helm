@@ -6,7 +6,8 @@ import { newId, type AgentRun, type HelmStreamEvent, type SecretRequest, type Th
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { HabitRow, HabitsSettings, habitFormInput, habitSentence, sortHabits } from "../views/HabitsSettings";
-import { InboxView } from "../views/InboxView";
+import { SecretRequestsStrip } from "../components/SecretRequestCard";
+import { SettingsLayout } from "../views/SettingsView";
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
@@ -91,19 +92,17 @@ describe("approval-card chrome is gone; secure input stays", () => {
     fields: [{ name: "api_key", label: "API key", secret: true, required: true }], ...over,
   } as unknown as SecretRequest);
 
-  test("Inbox shows secure-input requests and no decision queue, Allowances tab or approval-mode pill", () => {
+  test("Settings → Secrets & Data lists pending secure-input requests and no decision queue, Allowances tab or approval-mode pill", () => {
     renderState({ mode: "live", secretRequests: [request()] });
-    const html = renderToStaticMarkup(<InboxView quietFocus={0} />);
+    const html = renderToStaticMarkup(<SettingsLayout tab="secrets" onSelect={() => {}} />);
     expect(html).toContain("Secret requests");
     expect(html).toContain("Connect Linear");
-    expect(html).toContain("Waiting on you");
-    expect(html).toContain("Habits");
     expect(html).not.toMatch(/Allowances|Tool approvals|Decision Model|Open · Auto|Resolved/);
   });
 
-  test("Inbox zero explains that high-impact actions are asked in chat", () => {
-    renderState({ mode: "live", secretRequests: [] });
-    expect(renderToStaticMarkup(<InboxView quietFocus={0} />)).toContain("ask in chat before anything high-impact");
+  test("the secret-requests strip stays hidden when nothing is pending", () => {
+    renderState({ mode: "live", secretRequests: [request({ status: "fulfilled" } as unknown as Partial<SecretRequest>)] });
+    expect(renderToStaticMarkup(<SecretRequestsStrip />)).toBe("");
   });
 
   test("ActiveRunBar renders secret requests and the live run, never an approval card", () => {

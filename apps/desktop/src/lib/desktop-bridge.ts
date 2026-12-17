@@ -470,7 +470,7 @@ export interface DesktopPointAskApi {
 export interface HelmDesktopBridge {
   platform: string;
   window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
-  /** Set Helm's own OS Dock / app badge count (kept strictly for Helm's Inbox, never mixed with Web Apps). */
+  /** Set Helm's own OS Dock / app badge count (kept strictly for Helm's own attention count, never mixed with Web Apps). */
   setAppBadge?(count: number): void;
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
   externalUrl(url: string, open: boolean): Promise<void>;

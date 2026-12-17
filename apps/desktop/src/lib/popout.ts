@@ -9,7 +9,7 @@
  */
 import type { WebApp } from "@helm/protocol";
 
-export const POPOUT_SECTIONS = ["browser", "board", "inbox", "apps", "agents", "clips", "memory", "settings"] as const;
+export const POPOUT_SECTIONS = ["browser", "board", "apps", "agents", "clips", "memory", "settings"] as const;
 export type PopoutSectionId = (typeof POPOUT_SECTIONS)[number];
 export type PopoutKey = `app:${string}` | `section:${PopoutSectionId}`;
 export type PopoutTarget =
@@ -20,7 +20,7 @@ export type PopoutTarget =
 export const POPOUT_QUERY_PARAM = "popout";
 
 const SECTION_LABELS: Record<PopoutSectionId, string> = {
-  browser: "Browser", board: "Board", inbox: "Inbox", apps: "Apps", agents: "Chat", clips: "Clips", memory: "Memory", settings: "Settings",
+  browser: "Browser", board: "Board", apps: "Apps", agents: "Chat", clips: "Clips", memory: "Memory", settings: "Settings",
 };
 
 export const popoutKeyForApp = (appId: string): PopoutKey => `app:${appId}`;

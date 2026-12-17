@@ -178,11 +178,10 @@ describe("CommandPalette", () => {
     expect(code).toContain("onMouseEnter={() => setSelected(i)}");
     expect(code).not.toContain("onMouseMove");
   });
-  test("Inbox meta leads with what's waiting", () => {
-    expect(sectionMeta("inbox", 3, 0, "⌘")).toBe("⌘3");
-    expect(sectionMeta("inbox", 3, 2, "⌘")).toBe("2 waiting · ⌘3");
-    expect(sectionMeta("board", 2, 5, "⌘")).toBe("⌘2");
-    expect(sectionMeta("agents", undefined, 5, "⌘")).toBeUndefined();
+  test("section meta is just the number shortcut", () => {
+    expect(sectionMeta(3, "⌘")).toBe("⌘3");
+    expect(sectionMeta(2, "⌘")).toBe("⌘2");
+    expect(sectionMeta(undefined, "⌘")).toBeUndefined();
   });
 });
 

@@ -1548,7 +1548,7 @@ export class BrowserManager {
           else host.focus.releaseToShell();
         }
       } else {
-        // Switching from a Web App / Browser tab to a shell view (Board, Inbox, Automations, Agents, Settings…)
+        // Switching from a Web App / Browser tab to a shell view (Board, Automations, Agents, Settings…)
         // hides the focused WebContentsView; hand keyboard focus explicitly back to the shell so
         // ⌘1–9, ⌘P, C, / etc. keep working immediately without requiring a click.
         if (prev && !this.disposed && !win.isDestroyed() && win.isFocused()) this.focusShell(host);

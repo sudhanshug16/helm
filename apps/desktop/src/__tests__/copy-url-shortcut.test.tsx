@@ -194,7 +194,7 @@ describe("⇧⌘C / Ctrl+Shift+C with the Helm shell focused (renderer)", () => 
   });
 
   test("Board / Settings / blank tab: leaves the clipboard alone, silently", async () => {
-    for (const section of ["board", "settings", "inbox", "agents"] as const) {
+    for (const section of ["board", "settings", "apps", "agents"] as const) {
       useHelmStore.setState({ mode: "live", section, activeBrowserTabId: 1, activeAppId: "app_slack", browserTabs, notices: [] });
       expect(handleCopyUrlShortcut(useHelmStore.getState())).toBe(false);
     }

@@ -11,7 +11,7 @@ import { sidebarRecentChats } from "./chat-list";
  *
  * The store keeps the *requested* scope: entering an item requests `"item"`; double-tapping ⌘ / Ctrl
  * (`NavModifierDoubleTap`) or ⌘Esc / Ctrl+Esc requests `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
- * really has ≥ 2 tabs (Chat: main + ≥ 1 nested chat) — a single-tab app, Board, Inbox, a Chat with no nested chats… always resolve to `"global"`, so the
+ * really has ≥ 2 tabs (Chat: main + ≥ 1 nested chat) — a single-tab app, Board, a Chat with no nested chats… always resolve to `"global"`, so the
  * lock can never trap you somewhere there is nothing to switch between.
  *
  * A click locks right away; a ⌘1–9 *jump* onto a Web App / Browser locks only once ⌘ / Ctrl is released and
@@ -235,7 +235,7 @@ export class NavScopeLockScheduler {
  * - `"item"`: locked onto a multi-tab item (its sidebar group + the workspace edge light up, its tabs get 1…9).
  * - `"stepped-up"`: ⌘Esc lifted the lock off the multi-tab item still on screen — the whole top-level
  *   sidebar lights up with 1…9, unmistakably.
- * - `"global"`: nothing to lock onto (Board, Inbox, a single-tab app…), or a ⌘1–9 jump's lock is still pending —
+ * - `"global"`: nothing to lock onto (Board, a single-tab app…), or a ⌘1–9 jump's lock is still pending —
  *   1…9 targets the top-level items.
  */
 export type NavScopeDisplay = "item" | "stepped-up" | "global";

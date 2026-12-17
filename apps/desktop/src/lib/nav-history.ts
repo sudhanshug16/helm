@@ -25,7 +25,7 @@ import { currentTab } from "./browser";
  *   Web App or agent — and degrades a deleted task or thread to its section, so it never lands on a broken screen.
  */
 
-export type NavSection = "app" | "browser" | "board" | "inbox" | "agents" | "apps" | "clips" | "memory" | "settings";
+export type NavSection = "app" | "browser" | "board" | "agents" | "apps" | "clips" | "memory" | "settings";
 export type NavDirection = "back" | "forward";
 
 export interface NavLocation {
@@ -76,7 +76,7 @@ export interface NavWorld {
   threads: readonly { id: string }[];
 }
 
-const SECTIONS = new Set<string>(["app", "browser", "board", "inbox", "agents", "apps", "clips", "memory", "settings"]);
+const SECTIONS = new Set<string>(["app", "browser", "board", "agents", "apps", "clips", "memory", "settings"]);
 
 /** Where the user is right now. */
 export function locationOf(state: NavStateView): NavLocation {
@@ -213,7 +213,7 @@ export type NavScope = "app" | "tab" | "auto";
 
 /**
  * `auto` → `tab` while a Browser / Web App page is on screen (its `WebContentsView` visible, or a popped-out
- * window), otherwise `app` (Board, Inbox, Apps, Agents, Clips, Memory, Settings, the Browser start page).
+ * window), otherwise `app` (Board, Apps, Agents, Clips, Memory, Settings, the Browser start page).
  */
 export function resolveNavScope(scope: NavScope, pageOnScreen: boolean): "app" | "tab" {
   return scope === "auto" ? (pageOnScreen ? "tab" : "app") : scope;
@@ -225,11 +225,11 @@ export function navKeyScope(kind: NavKeyKind): NavScope {
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
-  app: "Web App", browser: "Browser", board: "Board", inbox: "Inbox", agents: "Chat", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
+  app: "Web App", browser: "Browser", board: "Board", agents: "Chat", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
 };
 
 const SETTINGS_LABELS: Record<string, string> = {
-  general: "General", habits: "Habits", permissions: "Permissions", dictation: "Dictation", browser: "Browser", pods: "Pods & Mesh",
+  general: "General", quiet: "Quiet Time", habits: "Habits", permissions: "Permissions", dictation: "Dictation", browser: "Browser", pods: "Pods & Mesh",
   hub: "Helm Hub", integrations: "Integrations", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 

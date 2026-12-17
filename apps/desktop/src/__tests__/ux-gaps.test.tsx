@@ -286,7 +286,7 @@ describe("selector stability (useShallow regressions)", () => {
   test("high-traffic views never subscribe to the whole store", () => {
     const files = [
       "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/ActiveRunBar.tsx",
-      "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/InboxView.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
+      "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/QuietTimeSettings.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
       "views/HabitsSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx", "components/T3CodeIntegrationPanel.tsx",
       "views/BoardView.tsx", "components/AppShell.tsx", "components/WaitingPill.tsx",
       "views/BrowserView.tsx", "components/BrowserCanvas.tsx", "components/AgentDrawer.tsx", "components/WebAppModal.tsx", "components/SidebarNav.tsx",

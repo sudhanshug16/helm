@@ -36,7 +36,7 @@ export function ProjectSelect({ value, onChange, disabled, className, label = "P
 }
 
 /**
- * Header switcher shared by Board, Inbox and Memory. `All projects` shows
+ * Header switcher shared by Board and Memory. `All projects` shows
  * Global + every project; picking a project scopes the view to it.
  */
 export function ProjectPicker() {

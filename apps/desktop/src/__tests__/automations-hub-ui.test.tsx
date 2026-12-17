@@ -655,8 +655,8 @@ describe("AutomationsView", () => {
   });
 
   test("Apps sits in the workspace nav under the stable `automations` id (sidebar order + ⌘ shortcuts)", () => {
-    expect(sections.map((item) => [item.id, item.label])).toEqual([["browser", "Browser"], ["board", "Board"], ["inbox", "Inbox"], ["apps", "Apps"]]);
-    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:inbox", "section:apps"]);
+    expect(sections.map((item) => [item.id, item.label])).toEqual([["browser", "Browser"], ["board", "Board"], ["apps", "Apps"]]);
+    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:apps"]);
   });
 });
 

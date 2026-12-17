@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, Inbox, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
+import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
@@ -197,16 +197,15 @@ export function NavScopeFrame({ children }: { children: ReactNode }) {
 const SECTION_META = {
   browser: { label: "Browser", icon: Globe },
   board: { label: "Board", icon: LayoutGrid },
-  inbox: { label: "Inbox", icon: Inbox },
   apps: { label: "Apps", icon: Blocks },
 } as const;
 
 /**
- * Unified, drag-and-drop reorderable top sidebar navigation (Sites + Browser / Board / Inbox / Apps).
- * Defaults to Web Apps first at the top, followed by Browser, Board, Inbox — drag any row to customize
+ * Unified, drag-and-drop reorderable top sidebar navigation (Sites + Browser / Board / Apps).
+ * Defaults to Web Apps first at the top, followed by Browser, Board, Apps — drag any row to customize
  * your order, and ⌘1…⌘9 automatically follows your exact order top-to-bottom.
  */
-export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaiting: boolean }) {
+export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
   const {
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
     activeBrowserId, browserTabMeta, scopeDisplay, modHeld,
@@ -360,7 +359,6 @@ export function PrimaryNav({ count, boardWaiting }: { count: number; boardWaitin
               <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
               <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
               <PoppedOutMark popoutKey={sectionKey} />
-              {!badge && entry.sectionId === "inbox" && count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-warn-soft px-1.5 py-px text-2xs font-semibold text-warn">{count}</span>}
               {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
               {badge}
             </button>

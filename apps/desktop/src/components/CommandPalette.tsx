@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft, ArrowRight, Blocks, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
-  Inbox, KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
-  Settings2, Shield, Sparkles, Sun, Undo2, UserPlus, Video, Volume2, Zap,
+  KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
+  Settings2, Shield, Sparkles, Sun, Undo2, UserPlus, Video, Volume2, Zap, type LucideIcon,
 } from "lucide-react";
 import {
   TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type AutomationSummary, type Matter, type StudioAppSummary, type Task,
@@ -31,11 +31,9 @@ import { WebAppIcon } from "./WebAppIcon";
 import { StatusIcon } from "./TaskGlyphs";
 import { cx, Kbd, Spinner, useAction, useOverlayModal } from "./ui";
 
-/** Palette meta for a section: Inbox leads with what's waiting (e.g. `3 waiting · ⌘3`). */
-export function sectionMeta(id: Section, shortcut: number | undefined, waiting: number, mod = modKey): string | undefined {
-  const keys = shortcut ? `${mod}${shortcut}` : undefined;
-  if (id !== "inbox" || waiting <= 0) return keys;
-  return keys ? `${waiting} waiting · ${keys}` : `${waiting} waiting`;
+/** Palette meta for a section: its number shortcut (e.g. `⌘2`), if any. */
+export function sectionMeta(shortcut: number | undefined, mod = modKey): string | undefined {
+  return shortcut ? `${mod}${shortcut}` : undefined;
 }
 
 /** The Point & Ask hotkey label for the palette (`⌥⇧Space`), when one is set. */
@@ -58,10 +56,10 @@ export interface PaletteItem extends PaletteSearchable {
   run: () => void | Promise<unknown>;
 }
 
-/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Inbox ⌘3, Apps ⌘4 (id `apps`); Agents and Memory have no number shortcut. */
-const sectionItems: { id: Section; label: string; icon: typeof Inbox; shortcut?: number }[] = [
+/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Apps ⌘3 (id `apps`); Agents and Memory have no number shortcut. */
+const sectionItems: { id: Section; label: string; icon: LucideIcon; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
-  { id: "inbox", label: "Inbox", icon: Inbox, shortcut: 3 }, { id: "apps", label: "Apps", icon: Blocks, shortcut: 4 }, { id: "agents", label: "Chat", icon: MessagesSquare },
+  { id: "apps", label: "Apps", icon: Blocks, shortcut: 3 }, { id: "agents", label: "Chat", icon: MessagesSquare },
   { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
 ];
 const sectionIcon = (section: string) => sectionItems.find((item) => item.id === section)?.icon ?? (section === "settings" ? Settings2 : Globe);
@@ -152,7 +150,6 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   const items: PaletteItem[] = [];
   const push = (...rows: PaletteItem[]) => { items.push(...rows); };
   const roleName = (id: string | undefined) => source.roles.find((role) => role.id === id)?.name;
-  const inboxWaiting = source.secretRequests.filter((item) => item.status === "pending").length;
   const currentUrl = copyableTabUrl(currentTab(source)?.url);
   const resolvedTheme = resolveTheme(opts.theme);
 
@@ -226,7 +223,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     });
   }
 
-  /* ---- Tasks: board + shipped / archived + pod search; Inbox ---- */
+  /* ---- Tasks: board + shipped / archived + pod search; pending secret requests ---- */
   const remoteTaskIds = new Set(remote.tasks.map((task) => task.id));
   const tasks = [...new Map([...source.tasks, ...(source.history.archived ?? []), ...(source.history.shipped ?? []), ...remote.tasks].map((task) => [task.id, task])).values()];
   push(...tasks.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((task): PaletteItem => ({
@@ -237,9 +234,10 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
   })));
   push(...source.secretRequests.filter((item) => item.status === "pending").map((request): PaletteItem => ({
-    key: `secret:${request.id}`, category: "tasks", group: "Inbox", title: request.title, subtitle: request.reason, meta: "Secret request",
-    keywords: ["secret", "inbox", "credential", ...request.fields.map((field) => field.label)], recencyMs: ms(request.createdAt), boost: 4,
-    icon: <KeyRound size={15} />, run: () => navigate("inbox"),
+    key: `secret:${request.id}`, category: "tasks", group: "Waiting on you", title: request.title, subtitle: request.reason, meta: "Secret request",
+    keywords: ["secret", "credential", "waiting", ...request.fields.map((field) => field.label)], recencyMs: ms(request.createdAt), boost: 4,
+    // Complete it inline in its chat; requests without a thread live in Settings → Secrets & Data.
+    icon: <KeyRound size={15} />, run: () => request.threadId ? openThread(request.threadId) : openSettings("secrets"),
   })));
 
   /* ---- Memory: Matters (recent ones locally, older ones through search) ---- */
@@ -377,7 +375,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     { key: "new-web-app", group: "Commands", title: "Add site", keywords: ["web app", "new site"], icon: <Plus size={15} />, run: () => openWebAppModal({}) },
 
     ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
-      key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: sectionMeta(id, shortcut, inboxWaiting), quick: true, icon: <Icon size={15} />, run: () => navigate(id),
+      key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: sectionMeta(shortcut), quick: true, icon: <Icon size={15} />, run: () => navigate(id),
     })),
     // Parts of the Apps section that have no sidebar row of their own.
     { key: "go-apps-scripted", group: "Navigate", title: "Go to Scripted apps", icon: <LayoutDashboard size={15} />, run: () => useHelmStore.getState().openApps("scripted") },
@@ -413,10 +411,10 @@ export function paletteSections(items: readonly PaletteItem[], query: string, ca
     const chats = items.filter((item) => item.group === "Chats" && item.key.startsWith("thread:") && (item.boost ?? 0) > -6)
       .sort((a, b) => (b.recencyMs ?? 0) - (a.recencyMs ?? 0)).slice(0, 4);
     const tasks = items.filter((item) => item.group === "Tasks" && (item.boost ?? 0) >= 0).sort((a, b) => (b.recencyMs ?? 0) - (a.recencyMs ?? 0)).slice(0, 4);
-    const inbox = items.filter((item) => item.group === "Inbox").slice(0, 3);
+    const waiting = items.filter((item) => item.group === "Waiting on you").slice(0, 3);
     const quick = items.filter((item) => item.quick);
     return [
-      { title: "Jump back in", items: jump }, { title: "Waiting on you", items: inbox }, { title: "Recent chats", items: chats },
+      { title: "Jump back in", items: jump }, { title: "Waiting on you", items: waiting }, { title: "Recent chats", items: chats },
       { title: "Recent tasks", items: tasks }, { title: "Quick actions & navigate", items: quick },
     ].filter((section) => section.items.length);
   }

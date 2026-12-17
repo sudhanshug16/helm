@@ -98,7 +98,8 @@ describe("deriveActivityView", () => {
     expect(deriveActivityView(snapshot({ section: "agents", threadId: "thr_main" as never }))?.title).toBe("Builder main chat");
     expect(deriveActivityView(snapshot({ section: "agents" })))
       .toEqual({ kind: "agent", section: "agents", title: "Builder", subtitle: "@builder", entityId: "agt_builder" });
-    expect(deriveActivityView(snapshot({ section: "inbox" }))).toEqual({ kind: "inbox", section: "inbox", title: "Inbox" });
+    // The retired Inbox section is no longer recorded.
+    expect(deriveActivityView(snapshot({ section: "inbox" }))).toBeUndefined();
     expect(deriveActivityView(snapshot({ section: "apps" }))).toEqual({ kind: "app", section: "apps", title: "Apps" });
     expect(deriveActivityView(snapshot({ section: "apps", viewDetail: { section: "apps", entityId: "refund-lookup", title: "Refund lookup" } })))
       .toEqual({ kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" });
@@ -162,7 +163,7 @@ describe("ActivityTracker", () => {
     expect(h.sent.flatMap((b) => b.entries).filter((e) => e.id === recent[0]!.id).at(-1)!.title).toBe("Order #4821");
 
     // A quick A → B → A within the debounce never records B.
-    h.tracker.observe(deriveActivityView(snapshot({ section: "inbox" })));
+    h.tracker.observe(deriveActivityView(snapshot({ section: "board" })));
     await h.advance(300);
     h.tracker.observe(deriveActivityView(app("https://manage.example.com/admin/orders/4821", "Order #4821")));
     await h.advance(2_000);
@@ -190,7 +191,7 @@ describe("ActivityTracker", () => {
   test("opt-out stops recording, drops queued batches and hides context; re-enabling resumes", async () => {
     let enabled = true;
     const h = harness({ enabled: () => enabled });
-    await h.go({ section: "inbox" }, 500);
+    await h.go({ section: "board" }, 500);
     await h.go({ section: "memory" }, 500);
     enabled = false;
     await h.advance(2_000);
@@ -210,14 +211,14 @@ describe("ActivityTracker", () => {
   test("skips flushing offline and retries the batch later; clear() forgets everything", async () => {
     let online = false;
     const h = harness({ online: () => online });
-    await h.go({ section: "inbox" }, 2_000);
+    await h.go({ section: "board" }, 2_000);
     expect(h.sent).toHaveLength(0);
     online = true;
     await h.go({ section: "memory" }, 3_000);
-    expect(h.sent.flatMap((b) => b.entries).map((e) => e.kind)).toEqual(expect.arrayContaining(["inbox", "memory"]));
+    expect(h.sent.flatMap((b) => b.entries).map((e) => e.kind)).toEqual(expect.arrayContaining(["board", "memory"]));
 
     const failing = harness({ fail: true });
-    await failing.go({ section: "inbox" }, 2_000);
+    await failing.go({ section: "board" }, 2_000);
     await failing.tracker.flush();
     expect(failing.sent).toHaveLength(0);
 

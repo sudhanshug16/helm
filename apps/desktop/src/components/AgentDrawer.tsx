@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { ArrowUpRight, FileText, Globe, Inbox, Lightbulb, Link2, ListChecks, ListTodo, X } from "lucide-react";
+import { ArrowUpRight, Bell, FileText, Globe, Lightbulb, Link2, ListChecks, ListTodo, X } from "lucide-react";
 import { isTerminalRunStatus, type AgentId, type MessageDelivery, type AgentRole, type PodBrowserTab, type ThreadId, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
@@ -161,7 +161,7 @@ export function drawerStarterPrompts(hasTab: boolean): StarterPrompt[] {
       { label: "Explain what I’m looking at", prompt: "Explain what I’m looking at on this page.", icon: Lightbulb },
     ]
     : [
-      { label: "What needs my attention?", icon: Inbox },
+      { label: "What needs my attention?", icon: Bell },
       { label: "Review my open tasks", prompt: "Review my open tasks and suggest what to tackle next.", icon: ListTodo },
     ];
 }

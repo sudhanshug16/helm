@@ -66,7 +66,7 @@ const view = (v: ActivityView): ActivityView => compact(v);
 /** Where the owner is in Helm right now, or `undefined` for views not worth recording (blank tabs). */
 export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefined {
   const project = s.activeProjectId ? s.projects.find((p) => p.id === s.activeProjectId) : undefined;
-  if (s.taskId && (s.section === "board" || s.section === "inbox")) {
+  if (s.taskId && s.section === "board") {
     const task = s.tasks.find((t) => t.id === s.taskId || t.key === s.taskId);
     return view({
       kind: "task", section: s.section, title: task?.title ?? "Task", subtitle: task?.key, entityId: s.taskId,
@@ -101,8 +101,6 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
       if (!role) return view({ kind: "agent", section: "agents", title: "Agents" });
       return view({ kind: "agent", section: "agents", title: role.name, subtitle: `@${role.slug}`, entityId: role.id });
     }
-    case "inbox":
-      return view({ kind: "inbox", section: "inbox", title: "Inbox", subtitle: project?.name, projectId: project?.id });
     case "apps":
     case "clips": {
       const kind: ActivityKind = s.section === "apps" ? "app" : "clip";

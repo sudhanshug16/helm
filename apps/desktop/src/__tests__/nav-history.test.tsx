@@ -50,7 +50,7 @@ const world = (patch: Partial<NavWorld> = {}): NavWorld => ({
 
 const at = (...entries: NavLocation[]): NavHistory => ({ entries, index: entries.length - 1 });
 const board: NavLocation = { section: "board" };
-const inbox: NavLocation = { section: "inbox" };
+const memoryView: NavLocation = { section: "memory" };
 const browser7: NavLocation = { section: "browser", browserTabId: 7 };
 const slack: NavLocation = { section: "app", appId: "app_slack", tabId: 1 };
 
@@ -76,8 +76,8 @@ describe("nav history stack", () => {
 
   test("back / forward move through entries; a new navigation drops the forward branch", () => {
     const w = world();
-    let history = at(board, browser7, inbox);
-    let step = stepNavHistory(history, "back", w, inbox);
+    let history = at(board, browser7, memoryView);
+    let step = stepNavHistory(history, "back", w, memoryView);
     expect(step.target).toEqual(browser7);
     history = step.history;
     step = stepNavHistory(history, "back", w, browser7);
@@ -101,12 +101,12 @@ describe("nav history stack", () => {
 
   test("skips and prunes closed Browser tabs and deleted Web Apps — never lands on a broken screen", () => {
     const w = world({ webApps: [], browserTabs: [tab({ tabId: 8, title: "Docs" })], roles: [] });
-    const history = at(inbox, slack, browser7, { section: "browser", browserTabId: 8 });
+    const history = at(memoryView, slack, browser7, { section: "browser", browserTabId: 8 });
     const step = stepNavHistory(history, "back", w, { section: "browser", browserTabId: 8 });
-    expect(step.target).toEqual(inbox);
-    expect(step.history).toEqual({ entries: [inbox, { section: "browser", browserTabId: 8 }], index: 0 });
+    expect(step.target).toEqual(memoryView);
+    expect(step.history).toEqual({ entries: [memoryView, { section: "browser", browserTabId: 8 }], index: 0 });
     // Nothing left to go back to.
-    expect(stepNavHistory(step.history, "back", w, inbox).target).toBeUndefined();
+    expect(stepNavHistory(step.history, "back", w, memoryView).target).toBeUndefined();
   });
 
   test("degrades a deleted task, a removed thread and a closed Web App sub-tab to their parent", () => {
@@ -118,8 +118,8 @@ describe("nav history stack", () => {
     expect(resolveNavLocation({ section: "board", taskId: "task_9" }, { ...w, history: { shipped: [{ id: "task_9", title: "Old" }] } }))
       .toEqual({ section: "board", taskId: "task_9" });
     // A degraded entry equal to where you are is skipped, not a no-op step.
-    const history = at(inbox, { section: "board", taskId: "task_gone" }, board);
-    expect(stepNavHistory(history, "back", w, board).target).toEqual(inbox);
+    const history = at(memoryView, { section: "board", taskId: "task_gone" }, board);
+    expect(stepNavHistory(history, "back", w, board).target).toEqual(memoryView);
   });
 
   test("labels name the destination", () => {
@@ -246,7 +246,7 @@ describe("app stack vs. tab history", () => {
     stopTracking = startNavHistoryTracking();
     const store = () => useHelmStore.getState();
     store().openWebApp("app_slack");
-    store().navigate("inbox");
+    store().navigate("memory");
     runNavHistory("back", store(), "auto");
     expect([store().section, store().activeAppId]).toEqual(["app", "app_slack"]);
     expect(pageMoves).toEqual([]);
@@ -289,7 +289,7 @@ describe("app stack vs. tab history", () => {
     const store = () => useHelmStore.getState();
     store().openWebApp("app_slack");
     store().openBrowser(7);
-    store().navigate("inbox");
+    store().navigate("memory");
     useHelmStore.setState({ browserTabs: [tab({ tabId: 1, appId: "app_slack" })], webApps: [] });
     expect(navButtonState(store())).toMatchObject({ canBack: true, backLabel: "Board" });
     useHelmStore.setState({ overlayModalCount: 1 });
@@ -297,7 +297,7 @@ describe("app stack vs. tab history", () => {
     useHelmStore.setState({ overlayModalCount: 0 });
     runNavHistory("back", store());
     expect(store().section).toBe("board");
-    expect(store().navHistory.entries).toEqual([board, inbox]);
+    expect(store().navHistory.entries).toEqual([board, memoryView]);
     useHelmStore.setState({ mode: "offline" });
     expect(runNavHistory("forward", store())).toBe(false);
   });
@@ -712,8 +712,8 @@ describe("sidebar header", () => {
 
   test("enabled with destination tooltips when there is app history — never from the tab's own canGoBack", () => {
     renderState({
-      mode: "live", section: "inbox", webApps: [webApp("app_slack", "Slack")], browserTabs: [tab({ tabId: 1, appId: "app_slack" })],
-      navHistory: { entries: [slack, inbox, board], index: 1 },
+      mode: "live", section: "memory", webApps: [webApp("app_slack", "Slack")], browserTabs: [tab({ tabId: 1, appId: "app_slack" })],
+      navHistory: { entries: [slack, memoryView, board], index: 1 },
     });
     const html = renderToStaticMarkup(<NavHistoryButtons />);
     expect(html).not.toContain(`disabled=""`);
