@@ -7,6 +7,7 @@ import { getDictationState, subscribeDictationState, toggleDictation } from "../
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { roleIcons } from "../lib/presentation";
+import { convertSlackDeepLink, matchWebAppForUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
 
@@ -171,12 +172,19 @@ export function Modal({ title, description, children, onClose, width = 520, bare
 }
 
 function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
-  return <a href={url} target="_blank" rel="noreferrer" className={className} title={title} onClick={(e) => {
-    if (isDesktop()) {
-      e.preventDefault();
-      void openExternal(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
-    }
-  }}>{children}</a>;
+  return <a href={url} target="_blank" rel="noreferrer" className={className} title={title}
+    onClick={(e) => {
+      if (isDesktop()) {
+        e.preventDefault();
+        void openInHelm(url, { background: e.metaKey || e.ctrlKey }).catch((error) => useHelmStore.getState().notify(errorText(error)));
+      }
+    }}
+    onAuxClick={(e) => {
+      if (isDesktop() && e.button === 1) {
+        e.preventDefault();
+        void openInHelm(url, { background: true }).catch((error) => useHelmStore.getState().notify(errorText(error)));
+      }
+    }}>{children}</a>;
 }
 
 /** Inline `data:image/*` URIs render as previews; anything else stays a link (the app CSP never loads remote images). */
@@ -222,7 +230,7 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
 const markdownComponents: Components = {
   pre: MarkdownPre,
   a: ({ href, children }) => {
-    const url = href && validWebUrl(href);
+    const url = href && (validWebUrl(href) ?? (convertSlackDeepLink(href) ? href.trim() : undefined));
     return url ? <ExternalLink url={url}>{children}</ExternalLink> : <span>{children}</span>;
   },
   img: ({ src, alt }) => {
@@ -270,6 +278,36 @@ export async function openExternal(value: string) {
   const bridge = getDesktopBridge();
   if (bridge) await bridge.externalUrl(url, true);
   else window.open(url, "_blank", "noopener,noreferrer");
+}
+
+/**
+ * Open a link inside Helm: routes into a matching Web App (via its `urlPatterns`, Slack rules, or
+ * domain) or opens a tab in Helm's built-in Browser — never launching the external OS browser.
+ */
+export async function openInHelm(value: string, opts: { background?: boolean } = {}) {
+  const raw = value.trim();
+  const converted = convertSlackDeepLink(raw);
+  const url = converted ? validWebUrl(converted) : validWebUrl(raw);
+  if (!url) throw new Error("This link is not an HTTP or HTTPS URL.");
+  const bridge = getDesktopBridge();
+  if (bridge?.browser.openUrl) {
+    await bridge.browser.openUrl(converted ? raw : url, opts);
+    return;
+  }
+  if (bridge) {
+    const state = useHelmStore.getState();
+    const matched = matchWebAppForUrl(converted ? raw : url, state.webApps);
+    if (matched) {
+      const app = state.webApps.find((item) => item.id === matched.appId);
+      const opened = await state.openBrowserTab({ appId: matched.appId, url: matched.url, homeUrl: app?.url, newTab: Boolean(opts.background), activate: !opts.background });
+      if (!opts.background) state.openWebApp(matched.appId, opened.tabId);
+      return;
+    }
+    const opened = await state.openBrowserTab({ url, activate: !opts.background });
+    if (!opts.background) state.openBrowser(opened.tabId);
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 export function RoleAvatar({ slug, size = "md", live = false }: { slug?: string; size?: "sm" | "md" | "lg"; live?: boolean }) {

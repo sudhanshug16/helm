@@ -43,7 +43,7 @@ export const TaskPRInfo = z.object({
   repo: z.string().regex(/^[^/\s]+\/[^/\s]+$/),
   number: z.number().int().positive(),
   url: z.url(),
-  headSha: z.string().min(7),
+  headSha: z.string().min(7).optional(),
   ciStatus: CiStatus.default("none"),
   /** Head SHA last reviewed by the automated code reviewer. */
   codexReviewSha: z.string().optional(),
@@ -60,7 +60,7 @@ export function isPRReadyToShip(pr: TaskPRInfo): boolean {
   return (
     pr.ciStatus === "passed" &&
     pr.codexClean &&
-    pr.codexReviewSha === pr.headSha &&
+    Boolean(pr.headSha && pr.headSha !== "unknown" && pr.codexReviewSha === pr.headSha) &&
     (!pr.hasUxChanges || pr.screenshotsAttached)
   );
 }

@@ -278,7 +278,7 @@ export class GithubConnector {
         const number = Number(subject.number);
         if (state && number) {
           for (const task of this.tasksForPr(repo, number)) {
-            if (!task.pr?.headSha.startsWith(state.headSha)) continue;
+            if (!task.pr?.headSha?.startsWith(state.headSha)) continue;
             this.patchPr(
               task,
               { codexReviewSha: task.pr.headSha, codexClean: state.clean },

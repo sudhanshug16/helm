@@ -54,7 +54,7 @@ export function PriorityIcon({ priority, size = 14 }: { priority: TaskPriority; 
 
 /** Compact PR / CI / Codex / UX gate pills for a task. */
 export function PRPills({ pr, compact = false }: { pr: NonNullable<Task["pr"]>; compact?: boolean }) {
-  const codexFresh = pr.codexReviewSha === pr.headSha;
+  const codexFresh = Boolean(pr.headSha && pr.headSha !== "unknown" && pr.codexReviewSha === pr.headSha);
   return <>
     <Pill title={`${pr.repo} #${pr.number}`} tone={isPRReadyToShip(pr) ? "ok" : "quiet"}><GitPullRequest size={11} />#{pr.number}</Pill>
     <Pill tone={pr.ciStatus === "passed" ? "ok" : pr.ciStatus === "failed" ? "bad" : pr.ciStatus === "pending" || pr.ciStatus === "running" ? "warn" : "quiet"}

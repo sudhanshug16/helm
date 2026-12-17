@@ -121,9 +121,9 @@ describe("AgentRuntime.complete (codex default)", () => {
   });
 
   test("one hidden thread per purpose, reused across requests", async () => {
-    const a = await t.daemon.runtime.complete({ purpose: "habit_learner", system: "s", user: "PLAIN:one" });
-    const b = await t.daemon.runtime.complete({ purpose: "habit_learner", system: "s", user: "PLAIN:two" });
-    const c = await t.daemon.runtime.complete({ purpose: "authz_judge", system: "s", user: "PLAIN:three" });
+    const a = await t.daemon.runtime.complete({ purpose: "memory_writer", system: "s", user: "PLAIN:one" });
+    const b = await t.daemon.runtime.complete({ purpose: "memory_writer", system: "s", user: "PLAIN:two" });
+    const c = await t.daemon.runtime.complete({ purpose: "chat_title", system: "s", user: "PLAIN:three" });
     expect(a.text).toBe("one");
     expect(b.text).toBe("two");
     expect(a.threadId).toBe(b.threadId);
@@ -224,7 +224,7 @@ describe("AgentRuntime.complete (cloud, schema, fallback)", () => {
   test("schema: one repair turn on invalid JSON, then success", async () => {
     t.daemon.runtime.setInternalModel({ mode: "cloud", provider: "anthropic", model: "claude-haiku-5-5" });
     t.llm.setScript([{ text: "Sure! Here you go: not json" }, { text: '```json\n{"ok":false,"items":["x"]}\n```' }]);
-    const res = await t.daemon.runtime.complete({ purpose: "habit_learner", system: "s", user: "u", schema: Reply });
+    const res = await t.daemon.runtime.complete({ purpose: "memory_writer", system: "s", user: "u", schema: Reply });
     expect(res.json).toEqual({ ok: false, items: ["x"] });
     expect(res.repaired).toBe(true);
     expect(t.llm.requests).toHaveLength(2);
@@ -237,7 +237,7 @@ describe("AgentRuntime.complete (cloud, schema, fallback)", () => {
   test("schema: validation failure after the single repair → malformed", async () => {
     t.daemon.runtime.setInternalModel({ mode: "cloud", provider: "anthropic", model: "claude-haiku-5-5" });
     t.llm.setScript([{ text: '{"ok":"yes"}' }, { text: '{"ok":"still a string"}' }, { text: '{"ok":true}' }]);
-    const err = await expectInternalError(t.daemon.runtime.complete({ purpose: "habit_learner", system: "s", user: "u", schema: Reply }), "malformed");
+    const err = await expectInternalError(t.daemon.runtime.complete({ purpose: "memory_writer", system: "s", user: "u", schema: Reply }), "malformed");
     expect(t.llm.requests).toHaveLength(2);
     expect(err.message).toContain("ok");
     expect(t.daemon.core.runs.get(err.runId!)?.status).toBe("failed");

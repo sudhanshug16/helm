@@ -93,8 +93,8 @@ describe("ChatTitler in the daemon", () => {
       await t.rpc("threads.send", { threadId: th.id, content: POINTED });
       await t.daemon.chatTitler.waitForIdle();
       // Real runtime path (mock internal LLM): one `chat_title` request without the screen context.
-      expect(t.authz.titleCalls).toHaveLength(1);
-      const prompt = t.authz.titleCalls[0]!.messages.flatMap((m) => m.content.map((b) => (b.type === "text" ? b.text : ""))).join("\n");
+      expect(t.internal.titleCalls).toHaveLength(1);
+      const prompt = t.internal.titleCalls[0]!.messages.flatMap((m) => m.content.map((b) => (b.type === "text" ? b.text : ""))).join("\n");
       expect(prompt).toContain("Why is prod deploy not getting queued?");
       expect(prompt).toContain("pecker.skate-liberty.ts.net");
       expect(prompt).not.toContain("Pointed at");

@@ -1,6 +1,6 @@
 import { ArrowDownToLine, ArrowUpRight, Download, Laptop, RefreshCw } from "lucide-react";
 import { isNewerVersion, isUpdateActive, type PodUpdateState, type UpdateApplyInput, type UpdatePhase } from "@helm/protocol";
-import { cx, EmptyState, openExternal, Panel, Pill, ProgressBar, useAction, type Tone } from "../components/ui";
+import { cx, EmptyState, openInHelm, Panel, Pill, ProgressBar, useAction, type Tone } from "../components/ui";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { age } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
@@ -61,7 +61,7 @@ export function SystemUpdates() {
       <div className="flex flex-col gap-1">
         <span className="text-2xs font-medium uppercase tracking-wide text-fg-3">Latest release</span>
         {status?.releaseUrl ? <button className="flex items-center gap-1.5 text-left text-sm font-semibold text-fg hover:underline"
-          onClick={() => void action.run(() => openExternal(status.releaseUrl!))}>{status.releaseTag}<ArrowUpRight size={13} /></button>
+          onClick={() => void action.run(() => openInHelm(status.releaseUrl!))}>{status.releaseTag}<ArrowUpRight size={13} /></button>
           : <span className="text-sm text-fg-2">{status ? "No release checked yet" : "Update status unavailable"}</span>}
         {status?.checkedAt && <span className="text-2xs text-fg-3">Checked {age(status.checkedAt)}</span>}
       </div>

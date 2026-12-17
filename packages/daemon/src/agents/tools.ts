@@ -5,15 +5,20 @@ import {
   activityLabel,
   AgentId,
   BrowserAction,
+  CiStatus,
   DaemonSystemMethods,
+  DeployStatus,
   MATTER_SEARCH_EVENT_CHARS,
   MATTER_SEARCH_HEAD_EVENTS,
   MATTER_SEARCH_TAIL_EVENTS,
   MatterId,
+  HabitId,
+  habitDisplayText,
   MessageId,
   PROJECT_COLORS,
   ProjectColor,
   TaskDomain,
+  TaskPRInfo,
   TaskPriority,
   TaskStatus,
   ThreadId,
@@ -36,7 +41,6 @@ import { registerSlackTools } from "../slack/tools";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3LaunchInfo, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
-import { shellCommandImpact } from "../policy/impact";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
 import { compactMcpCallResult, compactToolSummary, promptToolNames } from "./mcp-compact";
 import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
@@ -414,7 +418,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_task_update",
     title: "Update task",
-    description: 'Patch task fields (title, description, priority, labels, owner, domain, project — "global" or null moves it out of any project).',
+    description: 'Patch task fields (title, description, priority, labels, owner, domain, project — "global" or null moves it out of any project — or pr to link/update/unlink a pull request).',
     input: z.object({
       task: TaskRef,
       patch: z.object({
@@ -425,15 +429,45 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         labels: z.array(z.string()).optional(),
         ownerRoleId: AgentId.nullable().optional(),
         project: z.string().nullable().optional().describe('Project id/slug; null or "global" for Global'),
+        pr: z.object({
+          repo: z.string().regex(/^[^/\s]+\/[^/\s]+$/).describe("owner/name, e.g. noscrubs-dev/noscrubs"),
+          number: z.number().int().positive(),
+          url: z.url().optional().describe("Defaults to https://github.com/<repo>/pull/<number>"),
+          headSha: z.string().min(7).optional(),
+          ciStatus: CiStatus.optional(),
+          codexReviewSha: z.string().optional(),
+          codexClean: z.boolean().optional(),
+          hasUxChanges: z.boolean().optional(),
+          screenshotsAttached: z.boolean().optional(),
+          deployStatus: DeployStatus.optional(),
+        }).nullable().optional().describe("Attach or update the task's pull request (pass null to unlink)"),
       }),
     }),
     policyName: "helm.task.update",
     riskClass: "low_write",
     target: (i) => i.task,
     run: async (i, ctx) => {
-      const { project, ...patch } = i.patch;
+      const { project, pr: prPatch, ...patch } = i.patch;
       const projectId = projectIdOf(core, project);
-      return { task: compactTask(core.updateTask(i.task, { ...patch, ...(projectId !== undefined ? { projectId } : {}) }, actorOf(ctx))) };
+      let pr: TaskPRInfo | null | undefined;
+      if (prPatch === null) {
+        pr = null;
+      } else if (prPatch) {
+        const existing = core.tasks.get(i.task)?.pr;
+        const base = existing && existing.repo === prPatch.repo && existing.number === prPatch.number ? existing : undefined;
+        pr = TaskPRInfo.parse({
+          ...base,
+          ...prPatch,
+          url: prPatch.url ?? base?.url ?? `https://github.com/${prPatch.repo}/pull/${prPatch.number}`,
+        });
+      }
+      return {
+        task: compactTask(core.updateTask(i.task, {
+          ...patch,
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(pr !== undefined ? { pr } : {}),
+        }, actorOf(ctx))),
+      };
     },
   });
 
@@ -669,6 +703,58 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
             associations,
           });
       return { matter: { id: matter.id, title: matter.title, summary: matter.summary, lockVersion: matter.lockVersion, created: !i.matterId } };
+    },
+  });
+
+  /* -------------------------------- habits ------------------------------- */
+
+  t({
+    name: "helm_habit_list",
+    title: "List habits",
+    description:
+      "List the owner's Habits & Preferences: plain-English standing preferences already included in your context. Use it to find a habit's id before editing or deleting it.",
+    input: z.object({}),
+    policyName: "helm.habit.list",
+    riskClass: "read",
+    readOnly: true,
+    run: async () => ({ habits: core.habits.list().map((h) => ({ id: h.id, text: habitDisplayText(h) })) }),
+  });
+
+  t({
+    name: "helm_habit_save",
+    title: "Save habit",
+    description:
+      "Create a habit, or update one by id: a plain-English standing preference added to every Helm agent's context " +
+      '(e.g. "Always open PRs without merging and include test output", "Ask me in chat before posting to #general on Slack"). ' +
+      'Use when the owner states how they like things done ("always…", "never…", "check with me before…") or asks you to add / change a habit.',
+    input: z.object({
+      id: HabitId.optional().describe("Existing habit to update (from helm_habit_list); omit to create a new habit"),
+      text: z.string().trim().min(1).max(1000).describe("The habit in plain English, ideally in the owner's words"),
+    }),
+    policyName: "helm.habit.save",
+    riskClass: "low_write",
+    readOnly: false,
+    target: (i) => i.id ?? clipText(i.text, 60),
+    run: async (i) => {
+      const before = i.id ? core.habits.require(i.id) : undefined;
+      const habit = core.habits.upsert({ ...(i.id ? { id: i.id } : {}), contextSummary: i.text });
+      return { habit: { id: habit.id, text: habitDisplayText(habit) }, created: !before };
+    },
+  });
+
+  t({
+    name: "helm_habit_delete",
+    title: "Delete habit",
+    description: "Delete one of the owner's habits by id (from helm_habit_list). Only when the owner asks to drop or forget that habit.",
+    input: z.object({ id: HabitId.describe("Habit id from helm_habit_list") }),
+    policyName: "helm.habit.delete",
+    riskClass: "low_write",
+    readOnly: false,
+    target: (i) => i.id,
+    run: async (i) => {
+      const habit = core.habits.require(i.id);
+      core.habits.delete(habit.id);
+      return { ok: true, deleted: { id: habit.id, text: habitDisplayText(habit) } };
     },
   });
 
@@ -943,8 +1029,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     // A process runs with the daemon user's filesystem and credential access.
     riskClass: "payments_auth_secrets",
     target: (i) => [i.cli, ...i.args].join(" ").slice(0, 500),
-    // Impact comes from the command line itself (`git push --force`, `gh pr merge`), not the generic risk class.
-    action: (i) => shellCommandImpact([i.cli, ...i.args].join(" "), i.cwd ?? process.cwd()),
     run: async (i) => s.cli.run(i),
   });
 

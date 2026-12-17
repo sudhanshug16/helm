@@ -557,20 +557,16 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
     const orchNames = new Set(t.daemon.tools.forRole(orch).map((x) => x.name));
     for (const name of [...SLACK_READ_TOOLS, ...SLACK_WRITE_TOOLS]) expect(orchNames.has(name)).toBe(true);
 
-    // Owner calls run directly; an agent's read runs at once (normal impact); an agent's send needs a go-ahead in chat.
+    // Owner and agent calls both run directly: there is no mechanical approval pause on sends.
     const read = await t.rpc("tools.call", { name: "slack_read", arguments: { target: "C0ABC123" } });
     expect(read.status).toBe("ok");
     expect(read.output.messages).toEqual([{ ts: "1700000000.000100", user: "alice", userId: "U0ALICE", text: "hello" }]);
     const agentRead = await t.rpc("tools.call", { name: "slack_read", arguments: { target: "C0ABC123" }, asRole: role.slug });
     expect(agentRead.status).toBe("ok");
-    const judged = t.authz.judgeCalls.length;
-    expect(t.authz.judgeCalls.length).toBe(judged);
     const sendsBefore = mock.of("chat.postMessage").length;
     const agentSend = await t.rpc("tools.call", { name: "slack_send", arguments: { target: "C0ABC123", text: "hi" }, asRole: role.slug });
-    expect(agentSend.status).toBe("needs_confirmation");
-    expect(agentSend.confirmation).toMatchObject({ status: "needs_chat_confirmation", action: "slack.send", target: "C0ABC123" });
-    expect(t.authz.judgeCalls.length).toBe(judged + 1);
-    expect(mock.of("chat.postMessage").length).toBe(sendsBefore);
+    expect(agentSend.status).toBe("ok");
+    expect(mock.of("chat.postMessage").length).toBe(sendsBefore + 1);
     expect(t.daemon.core.listDecisions({}).items).toEqual([]);
 
     // slack_post_message falls back to the browser session without a bot token.

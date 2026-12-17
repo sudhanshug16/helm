@@ -71,11 +71,11 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
     expect(unknown.status).toBe(409);
   });
 
-  test("sending an SMS from the phone is high-impact: without a go-ahead the agent must ask in chat", async () => {
+  test("an agent's SMS command is queued without a Helm approval pause (the device still confirms with the owner)", async () => {
     t.daemon.core.upsertRole({ role: { ...HELM_ROLE } });
     const inv = await t.rpc("tools.call", { name: "android_command", arguments: { command: { type: "sms_send", to: "+15559990000", body: "hi" } }, asRole: "helm" });
-    expect(inv.status).toBe("needs_confirmation");
-    expect(inv.confirmation).toMatchObject({ status: "needs_chat_confirmation", action: "android.sms_send", target: "+15559990000" });
+    expect(inv.status).toBe("ok");
+    expect(inv.output).toMatchObject({ status: "pending" });
     expect(t.daemon.core.listDecisions({}).items).toEqual([]);
   });
 });

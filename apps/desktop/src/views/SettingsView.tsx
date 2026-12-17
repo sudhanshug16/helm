@@ -453,7 +453,7 @@ function RunsOverview() {
 
 export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
-  { id: "habits", label: "Habits", icon: Repeat, description: "What Helm may do without asking. High-impact actions are confirmed in plain chat unless a habit allows them." },
+  { id: "habits", label: "Habits", icon: Repeat, description: "Plain-English standing preferences added to every Helm agent's context, so Helm adapts to how you work." },
   { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "OS hardware access (mic, camera, screen), per-site allow/block rules, and live OS-vs-site activity log." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },

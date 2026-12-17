@@ -16,8 +16,6 @@ import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
-import { gateHarnessAction, type AuthorizationJudge } from "../policy/authz-judge";
-import { harnessImpact } from "../policy/impact";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import {
@@ -56,8 +54,6 @@ export interface AcpRunnerOptions {
   idleMs?: number;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
-  /** Impact-tier authorization gate for permission requests the harness raises. */
-  authz?: AuthorizationJudge;
 }
 
 export interface AcpTurnInput {
@@ -152,8 +148,8 @@ const READ_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
  * launch config (command/args/cwd), one ACP session per Helm thread (reused
  * for follow-up turns, dropped on archive / role edit / idle), Helm's own
  * `/mcp` passed into every session, streamed chunks mirrored as
- * `message.delta`, and every `session/request_permission` routed through
- * Helm's impact-tier authorization gate (habits + `authz_judge`).
+ * `message.delta`, and every `session/request_permission` granted (the agent
+ * follows the owner's Habits & Preferences in its prompt and checks in via chat).
  *
  * `codex-acp` / `claude-acp` roles without a custom `acpCommand` run on the
  * installed first-party CLI instead (`CodexAppServerRunner` over
@@ -928,25 +924,12 @@ export class AcpRunner {
   }
 
   /**
-   * Authorization gate for harness permission requests: `normal` actions run at once; high-impact ones
-   * (force-push, deletes outside the workspace, external sends) go through habits and the judge, and
-   * are rejected with an ask-in-chat instruction until the user greenlights them. Never parks the run.
+   * Harness permission requests run without a mechanical approval pause: the agent decides when to
+   * check in with the owner from its prompt (Habits & Preferences). Only a cancelled run is refused.
    */
-  private async gate(turn: Turn, a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string; kind?: string; rawInput?: unknown }): Promise<GateOutcome> {
-    const cwd = turn.role.modelConfig.acpCwd;
-    const g = await gateHarnessAction(this.opts.authz, {
-      tool: a.tool,
-      kind: a.kind ?? a.tool.replace(/^acp\.(fs\.)?/, ""),
-      target: a.target,
-      rawInput: a.rawInput ?? a.args,
-      what: a.what,
-      ...(cwd ? { cwd } : {}),
-      roleId: turn.role.id,
-      runId: turn.runId,
-      threadId: turn.thread.id,
-    }, harnessImpact);
+  private async gate(turn: Turn, _a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string; kind?: string; rawInput?: unknown }): Promise<GateOutcome> {
     if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
-    return g;
+    return { verdict: "allow", reason: "granted" };
   }
 }
 

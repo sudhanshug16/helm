@@ -456,7 +456,7 @@ export const DaemonSystemMethods = {
     available: z.object({ codex: z.boolean(), acp: z.boolean(), cloud: z.boolean() }),
     /** The backend `AgentRuntime.complete()` would use now (after fallback), if any. */
     effective: InternalModelMode.optional(),
-  }), "Helm's internal / background model (Memory Writer, Habit Learner, Authorization Judge, Studio) and backend availability on this pod."),
+  }), "Helm's internal / background model (Memory Writer, chat titles, Studio) and backend availability on this pod."),
   "agents.internal_model.set": method(z.object({ config: InternalModelConfigPatch }), z.object({ config: InternalModelConfig }),
     "Change the internal model (merged into the synced `agents.internalModel` setting)."),
   "run.dispatch": method(
@@ -915,23 +915,23 @@ export const RpcMethods = {
     "Archive (or restore with archived=false) a skill. Archived skills leave the agent's skill index.",
   ),
 
-  /* habits (plain-chat authorization) */
+  /* habits (plain-English standing preferences in every agent's context) */
   "habits.list": method(
     z.object({ includeArchived: z.boolean().default(false) }).default({ includeArchived: false }),
     z.object({ habits: z.array(UserHabit) }),
-    "List learned and owner-created habits: narrowly scoped standing preferences (allow / always ask) about high-impact actions.",
+    "List the owner's habits: plain-English standing preferences added to every Helm agent's context.",
   ),
-  "habits.upsert": method(HabitUpsertInput, z.object({ habit: UserHabit }), "Create or update a habit (by id, else by action key + target pattern)."),
+  "habits.upsert": method(HabitUpsertInput, z.object({ habit: UserHabit }), "Create a habit, or update one by id. `contextSummary` is the plain-English habit text."),
   "habits.setStance": method(
     z.object({ id: HabitId, stance: HabitStance }),
     z.object({ habit: UserHabit }),
-    "Switch a habit between allow and always ask. Always ask takes effect immediately and wins over any allow habit.",
+    "Legacy: switch a structured habit's stance (allow / always ask). Kept for older clients.",
   ),
   "habits.delete": method(z.object({ id: HabitId }), z.object({ ok: z.literal(true) }), "Delete a habit."),
   "authz.verdicts.list": method(
     z.object({ threadId: z.string().optional(), runId: z.string().optional(), limit: z.number().int().min(1).max(500).default(100) }).default({ limit: 100 }),
     z.object({ verdicts: z.array(AuthzVerdictRecord) }),
-    "Recent high-impact authorization verdicts on this pod (diagnostics), newest first.",
+    "Legacy authorization verdicts recorded on this pod by the retired authorization judge (diagnostics), newest first.",
   ),
 
   /* projects */

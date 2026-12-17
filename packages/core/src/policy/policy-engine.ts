@@ -106,7 +106,7 @@ export function prReadinessGaps(pr: TaskPRInfo): string[] {
   const gaps: string[] = [];
   if (pr.ciStatus !== "passed") gaps.push(`CI is ${pr.ciStatus}`);
   if (!pr.codexClean) gaps.push("automated review is not clean");
-  if (pr.codexReviewSha !== pr.headSha) gaps.push("automated review is not on the current head SHA");
+  if (!pr.headSha || pr.headSha === "unknown" || pr.codexReviewSha !== pr.headSha) gaps.push("automated review is not on the current head SHA");
   if (pr.hasUxChanges && !pr.screenshotsAttached) gaps.push("UX change without screenshots");
   return gaps;
 }

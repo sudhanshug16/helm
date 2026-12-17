@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PROTOCOL_VERSION, RpcMethods, RpcResponse, helmAgentTemplate } from "@helm/protocol";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveConfig } from "../config";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, type TestDaemon } from "./helpers";
@@ -116,15 +117,17 @@ describe("health + canonical RPC", () => {
     expect(resolveConfig(options, {}).meshToken).toBe(config.meshToken);
   });
 
-  test("CLI runs are classified by their command line: routine commands run, a force-push needs a go-ahead in chat", async () => {
+  test("agent CLI runs are not mechanically gated: even a force-push runs (the agent checks in via chat per habits)", async () => {
     const { role } = t.daemon.core.upsertRole({ role: { ...HELM_ROLE, slug: "cli-builder" } });
-    const judged = t.authz.judgeCalls.length;
     const result = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["--version"] }, asRole: role.id });
     expect(result).toMatchObject({ status: "ok", output: { exitCode: 0 } });
-    expect(t.authz.judgeCalls.length).toBe(judged);
-    const push = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["push", "--force", "origin", "feat/x"] }, asRole: role.id });
-    expect(push).toMatchObject({ status: "needs_confirmation", confirmation: { action: "git.force_push", target: "feat/x" } });
-    expect(t.authz.judgeCalls.length).toBe(judged + 1);
+    const dir = mkdtempSync(join(tmpdir(), "helm-cli-push-"));
+    // Runs git for real (no remote configured → git's own error), proving the call was not intercepted.
+    const push = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["push", "--force", "origin", "feat/x"], cwd: dir }, asRole: role.id });
+    expect(push.status).not.toBe("needs_confirmation");
+    expect(push.confirmation).toBeUndefined();
+    expect(JSON.stringify(push)).not.toContain("needs_chat_confirmation");
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -235,16 +238,17 @@ describe("/mcp server", () => {
     expect(items.length).toBe(1);
   });
 
-  test("X-Helm-Thread gates high-impact MCP calls as Helm: a plain ask-in-chat result, not an error or a decision; X-Helm-Role is ignored", async () => {
+  test("X-Helm-Thread runs high-impact MCP calls as Helm without an approval pause; X-Helm-Role is ignored", async () => {
     const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
-    const chat = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "Gated" });
+    const chat = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "Ungated" });
     const r = await mcp(
       { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "slack_post_message", arguments: { channel: "C9", text: "hi" } } },
       { "x-helm-thread": chat.id },
     );
-    expect(r.body.result.isError).toBeUndefined();
-    expect(r.body.result.structuredContent).toMatchObject({ status: "needs_chat_confirmation", tool: "slack_post_message", action: "slack.post_message", target: "C9" });
-    expect(r.body.result.content[0].text).toContain("Ask the user plainly in chat");
+    // The call reaches the tool (Slack is not configured in tests), never a needs_chat_confirmation result.
+    expect(r.body.result.isError).toBe(true);
+    expect(r.body.result.content[0].text).toContain("Slack connector is not configured");
+    expect(JSON.stringify(r.body.result)).not.toContain("needs_chat_confirmation");
     const ok = await mcp({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-thread": chat.id });
     expect(ok.body.result.isError).toBe(false);
     // A legacy role header alone no longer selects an agent: the call runs as the owner.

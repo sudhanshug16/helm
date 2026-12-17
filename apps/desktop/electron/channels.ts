@@ -16,6 +16,7 @@ export const IPC = {
   applyUpdate: "helm:updates:apply",
   browserList: "helm:browser:list",
   browserOpen: "helm:browser:open",
+  browserOpenUrl: "helm:browser:open-url",
   browserClose: "helm:browser:close",
   browserUpdate: "helm:browser:update",
   browserNavigate: "helm:browser:navigate",

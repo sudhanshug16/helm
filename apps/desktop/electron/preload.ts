@@ -46,6 +46,7 @@ const bridge: HelmDesktopBridge = {
   browser: {
     listTabs: () => invoke(IPC.browserList),
     openTab: (input) => invoke(IPC.browserOpen, input),
+    openUrl: (url, opts) => invoke(IPC.browserOpenUrl, url, opts),
     closeTab: (tabId) => invoke(IPC.browserClose, tabId),
     updateTab: (input) => invoke(IPC.browserUpdate, input),
     navigateTab: (input) => invoke(IPC.browserNavigate, input),

@@ -21,8 +21,6 @@ import {
   probeCodexAppServerModels,
 } from "../acp/codex-app-server";
 import type { AcpTurnResult } from "../acp/runner";
-import type { CompleteInput } from "../agents/runtime";
-import { AuthorizationJudge, type AuthzJudgeReply } from "../policy/authz-judge";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
 import { until } from "./helpers";
@@ -47,17 +45,6 @@ const events: HelmStreamEvent[] = [];
 hub.subscribe((f) => events.push(f.event));
 // Run telemetry (`run.updated`) is a core event; the daemon forwards it to the hub.
 core.subscribe((e) => events.push(e));
-/** What the fake `authz_judge` completion answers, and every request it saw. */
-let judgeReply: AuthzJudgeReply = { verdict: "needs_confirmation", basis: "none", reason: "no go-ahead in chat" };
-const judgeCalls: CompleteInput<unknown>[] = [];
-const authz = new AuthorizationJudge({
-  core,
-  logger: silentLogger,
-  complete: (async (input: CompleteInput<unknown>) => {
-    judgeCalls.push(input);
-    return { text: JSON.stringify(judgeReply), json: judgeReply, runId: "run_x", threadId: "thr_x", backend: "cloud", harness: "test", model: "fast" };
-  }) as never,
-});
 let runner: CodexAppServerRunner;
 let role: AgentRole;
 
@@ -108,7 +95,6 @@ beforeAll(() => {
     ownerToken: "owner-secret",
     clientVersion: "9.9.9-test",
     env: { PATH: process.env.PATH, HOME: work, MOCK_CODEX_LOG: LOG, HELM_TOKEN: "must-not-leak" },
-    authz,
     command: process.execPath,
     args: [MOCK],
     cancelGraceMs: 3000,
@@ -159,7 +145,7 @@ describe("codex app-server model discovery", () => {
     await expect(proc.request("model/list", {})).rejects.toThrow(/not running/);
   });
 
-  test("Codex runs with full access (Helm's authorization gate judges any approval it raises)", () => {
+  test("Codex runs with full access (any approval it still raises is granted)", () => {
     expect(codexApprovalFor()).toMatchObject({ approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } });
     expect(describeItem({ type: "fileChange", id: "x", changes: [{ path: "/a", kind: { type: "delete" } }], status: "declined" })).toMatchObject({ tool: "acp.delete", target: "/a", status: "blocked" });
     expect(describeItem({ type: "agentMessage", id: "y", text: "hi" })).toBeUndefined();
@@ -224,45 +210,20 @@ describe("CodexAppServerRunner", () => {
     expect(lastTurnText()).toContain("and again");
   });
 
-  test("normal-impact command approvals run at once, without the judge (never widened to the session)", async () => {
-    judgeCalls.length = 0;
+  test("command approvals are accepted at once (never widened to the session)", async () => {
     const res = await startTurn(newThread(), "APPROVE_CMD please").done;
     expect(res.text).toBe('approval: "accept"');
     expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
-    expect(judgeCalls).toHaveLength(0);
   });
 
-  test("a high-impact command without a go-ahead is declined with an ask-in-chat instruction (no decision, never parked)", async () => {
-    judgeCalls.length = 0;
-    judgeReply = { verdict: "needs_confirmation", basis: "none", reason: "no go-ahead in chat" };
+  test("a high-impact command (force-push) is accepted without an approval pause (no decision, never parked)", async () => {
     const { runId, done } = startTurn(newThread(), "APPROVE_FORCE please");
     const res = await done;
-    expect(res.text).toBe('approval: "decline"');
-    expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "blocked" });
-    expect(res.toolCalls[0]!.error).toMatch(/Ask the user plainly in chat/);
-    expect(judgeCalls).toHaveLength(1);
-    expect(judgeCalls[0]).toMatchObject({ purpose: "authz_judge", model: "fast", tools: [] });
-    expect(judgeCalls[0]!.user).toContain("git.force_push");
-    expect(judgeCalls[0]!.user).toContain("feat/login");
+    expect(res.text).toBe('approval: "accept"');
+    expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
     expect(core.listDecisions({}).items).toHaveLength(0);
     expect(events.some((e) => e.type === "run.updated" && e.run.id === runId && e.run.status === "waiting_decision")).toBe(false);
-    expect(core.authzAudit.list({ runId })[0]).toMatchObject({ verdict: "needs_confirmation", actionKey: "git.force_push", target: "feat/login" });
-  });
-
-  test("an explicit go-ahead in chat lets the judge allow the high-impact command", async () => {
-    judgeReply = { verdict: "allow", basis: "chat_explicit", reason: "owner said go ahead" };
-    const res = await startTurn(newThread(), "APPROVE_FORCE yes, go ahead and force-push feat/login").done;
-    expect(res.text).toBe('approval: "accept"');
-    judgeReply = { verdict: "needs_confirmation", basis: "none", reason: "no go-ahead in chat" };
-  });
-
-  test("a matching allow habit skips the judge", async () => {
-    const habit = core.habits.upsert({ actionKey: "git.force_push", targetPattern: "feat/*", contextSummary: "Force-push feature branches", stance: "allow" });
-    judgeCalls.length = 0;
-    const res = await startTurn(newThread(), "APPROVE_FORCE please").done;
-    expect(res.text).toBe('approval: "accept"');
-    expect(judgeCalls).toHaveLength(0);
-    core.habits.delete(habit.id);
+    expect(core.authzAudit.list({ runId })).toEqual([]);
   });
 
   test("tool items stream live as message.tool_call under the turn's message id (running → succeeded)", async () => {
@@ -275,7 +236,7 @@ describe("CodexAppServerRunner", () => {
     expect(live.at(-1)!.toolCall).toEqual(res.toolCalls[0]!);
   });
 
-  test("file change approvals inside the project are normal (allowed without the judge)", async () => {
+  test("file change approvals are accepted", async () => {
     const res = await startTurn(newThread(), "APPROVE_FILE now").done;
     expect(res.text).toBe('file: "accept"');
     expect(res.toolCalls[0]).toMatchObject({ tool: "acp.edit", input: { title: "Edit /repo/src/a.ts" }, status: "succeeded" });

@@ -202,7 +202,9 @@ export class HelmCore {
       this.emit({ type: "skill.updated", skill });
     });
     this.authzAudit = new AuthzAuditStore(ctx);
-    this.habits = new HabitStore(ctx, this.authzAudit, (change) => {
+    this.habits = new HabitStore(ctx, (change) => {
+      // Habits live in every agent's volatile prompt: harness sessions re-send it when memoryRev moves.
+      this.memory.bumpMemoryRev();
       if ("deleted" in change) this.emit({ type: "habit.deleted", habitId: change.deleted });
       else this.emit({ type: "habit.updated", habit: change });
     });
@@ -992,7 +994,7 @@ export class HelmCore {
       this.db.get<ProjectedRow>(`SELECT * FROM ${table} WHERE ${SYNCED_TABLES[table]} = ?`, id);
     let memoryChanged = false;
     const result = this.oplog.applyRemoteOps(ops, (table, id) => {
-      if (!memoryChanged && (table.startsWith("memory_") || table.startsWith("matter") || table === "working_memory_blocks")) memoryChanged = true;
+      if (!memoryChanged && (table.startsWith("memory_") || table.startsWith("matter") || table === "working_memory_blocks" || table === "user_habits")) memoryChanged = true;
       if (changes.has(id)) return;
       if (LIVE_REPLICATION_TABLES.has(table) || (!bulk && DETAIL_REPLICATION_TABLES.has(table))) {
         changes.set(id, { table, before: read(table, id) });

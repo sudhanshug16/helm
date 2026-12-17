@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, GitBranch, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, X } from "lucide-react";
-import { isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { isPRReadyToShip, isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
 import { BackgroundWork } from "../components/BackgroundWork";
+import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
+import { StatusIcon } from "../components/TaskGlyphs";
 import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
 import { Composer, cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
@@ -15,7 +17,7 @@ import { formatMessageWithTabContext } from "../lib/browser";
 import {
   bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
-import { dateTime, shortTime } from "../lib/presentation";
+import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
 import { applyEvent, defaultRoleOf, markThreadRead, upsert, useHelmStore } from "../store/useHelmStore";
 
 export { chatLabel };
@@ -27,6 +29,64 @@ export function defaultThreadFor(threads: readonly Thread[]): Thread | undefined
 }
 
 type HelmCall = ReturnType<typeof useHelmStore.getState>["call"];
+
+/** Width of the right-hand Chats rail. */
+export const CHAT_RAIL_WIDTH = 304;
+
+/**
+ * Chat pane height from which a linked task starts expanded at the top of the chat: room for the
+ * height-capped task panel (~200–280px) plus ≥480px of transcript and composer below it. Shorter
+ * panes start with the task folded into the title bar's dropdown.
+ */
+export const TASK_HEADER_AUTO_EXPAND_HEIGHT = 760;
+export function shouldAutoExpandTaskHeader(containerHeight: number): boolean {
+  return containerHeight >= TASK_HEADER_AUTO_EXPAND_HEIGHT;
+}
+
+/**
+ * Whether the open chat's linked task panel shows: the owner's explicit toggle for this chat wins,
+ * otherwise it follows {@link shouldAutoExpandTaskHeader}.
+ */
+export function taskHeaderExpanded(override: boolean | null, containerHeight: number): boolean {
+  return override ?? shouldAutoExpandTaskHeader(containerHeight);
+}
+
+/** Height of an element, tracked with ResizeObserver (SSR / before layout: the window's height). */
+function useElementHeight<T extends HTMLElement>() {
+  // A callback ref: the measured element may mount after this view does (e.g. once Helm is set up).
+  const [node, setNode] = useState<T | null>(null);
+  const [height, setHeight] = useState(() => typeof window === "undefined" ? 900 : window.innerHeight);
+  useEffect(() => {
+    if (!node) return;
+    setHeight(node.getBoundingClientRect().height);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => { if (entry) setHeight(entry.contentRect.height); });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [node]);
+  return [setNode, height] as const;
+}
+
+/**
+ * A task-linked chat's title, doubling as the dropdown that expands / collapses the task panel at
+ * the top of the chat: status, key, title, and (while collapsed) compact status + PR badges.
+ */
+export function LinkedTaskHeader({ task, title, expanded, onToggle }: { task?: Task; title: string; expanded: boolean; onToggle: () => void }) {
+  const label = expanded ? "Collapse task details" : "Expand task details";
+  const pr = task?.pr;
+  return <button type="button" data-linked-task={task?.id ?? ""} aria-expanded={expanded} aria-label={label}
+    title={task ? `${label} · ${task.key} ${task.title}` : label} onClick={onToggle}
+    className={cx("group/task -ml-1.5 flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-hover", expanded && "bg-hover/60")}>
+    {task ? <StatusIcon status={task.status} size={13} /> : <SquareKanban size={13} className="shrink-0 text-fg-3" />}
+    <span className="shrink-0 font-mono text-xs text-fg-2">{task?.key ?? "Task"}</span>
+    <span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-fg">{title}</span>
+    {!expanded && task && <span className="hidden shrink-0 items-center gap-1.5 sm:flex">
+      <Pill className="rounded-full px-2">{taskStatuses[task.status]}</Pill>
+      {pr && <Pill tone={isPRReadyToShip(pr) ? "ok" : "quiet"} className="rounded-full px-2 tnum"><GitPullRequest size={11} />#{pr.number}</Pill>}
+    </span>}
+    {expanded ? <ChevronUp size={14} className="shrink-0 text-fg-3 group-hover/task:text-fg-2" /> : <ChevronDown size={14} className="shrink-0 text-fg-3 group-hover/task:text-fg-2" />}
+  </button>;
+}
 
 /**
  * Create a side chat from a blank draft's first message and send that message (waking Helm):
@@ -58,8 +118,17 @@ export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "What can you help me with?", icon: Sparkles },
 ];
 
-function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft }: {
+function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, onToggleTask, onOpenTaskSheet, onOpenTaskBoard }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
+  /** The open thread's task (`undefined` while it loads); the dropdown shows whenever `thread.taskId` is set. */
+  linkedTask?: Task;
+  /** The linked task's panel is expanded at the top of the chat. */
+  taskExpanded?: boolean;
+  onToggleTask?: () => void;
+  /** Open the linked task's full Board sheet. */
+  onOpenTaskSheet?: () => void;
+  /** Jump to the linked task on the Board. */
+  onOpenTaskBoard?: () => void;
   /** Fork the whole (archived) thread into a fresh active side chat. */
   onForkThread: (thread: Thread) => Promise<unknown>;
   /** Restore the archived thread on screen. */
@@ -88,6 +157,9 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
+  const taskId = draft ? undefined : thread?.taskId;
+  const title = draft ? "New chat" : isMain || !thread ? "Chat"
+    : thread.kind === "task_thread" && linkedTask ? linkedTask.title : chatLabel(thread, firstMessage).title;
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
   const startChat = async (content: string) => {
     if (!role) return;
@@ -102,12 +174,14 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
     Ask a question, pick up a project or start something new.
   </ChatWelcome>;
   return <section className="flex min-w-0 flex-1 flex-col">
-    <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2 border-b border-line pl-5", showSide ? "pr-3" : "pr-[calc(0.75rem+var(--wc-pad,0px))]")}>
+    <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2 pl-5", !(taskId && taskExpanded) && "border-b border-line", showSide ? "pr-3" : "pr-[calc(0.75rem+var(--wc-pad,0px))]")}>
       <RoleAvatar slug={role?.slug} live={running} />
-      <div data-drag-region className="flex min-w-0 flex-1 items-baseline gap-2">
-        <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
-          <span className="truncate">{draft ? "New chat" : isMain || !thread ? "Chat" : chatLabel(thread, firstMessage).title}</span>
-        </h2>
+      <div data-drag-region className="flex min-w-0 flex-1 items-center gap-2">
+        {taskId && onToggleTask
+          ? <h2 className="flex min-w-0 shrink"><LinkedTaskHeader task={linkedTask} title={title} expanded={taskExpanded} onToggle={onToggleTask} /></h2>
+          : <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
+            <span className="truncate">{title}</span>
+          </h2>}
         {thread?.handoff && thread.parentThreadId && <button className="btn btn-ghost text-xs" onClick={() => useHelmStore.getState().openThread(thread.parentThreadId!)}>Back to conversation</button>}
       </div>
       {running && <Pill tone="info" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
@@ -124,6 +198,8 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
         </button>
       </div>
     </header>
+    {taskId && onToggleTask && taskExpanded && <TaskTopPanel key={taskId} id={taskId} initial={linkedTask}
+      onCollapse={onToggleTask} onOpenSheet={onOpenTaskSheet} onOpenBoard={onOpenTaskBoard} />}
     {thread ? <>
       <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} emptyState={welcome} />
       <div className="shrink-0 px-6 pb-5"><div className="mx-auto flex max-w-[740px] flex-col">
@@ -241,6 +317,14 @@ export function AgentsView() {
   })));
   const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
+  /**
+   * The owner's expand / collapse of a chat's linked task panel. It only applies to the chat it was
+   * made in: switching chats falls back to the height-aware default.
+   */
+  const [taskOverride, setTaskOverride] = useState<{ threadId: ThreadId; expanded: boolean }>();
+  /** The chat whose linked task is open as the full Board sheet. */
+  const [sheetFor, setSheetFor] = useState<ThreadId>();
+  const [container, containerHeight] = useElementHeight<HTMLDivElement>();
   const [modal, setModal] = useState(false);
   const [search, setSearch] = useState("");
   const query = search.trim().toLowerCase();
@@ -291,6 +375,17 @@ export function AgentsView() {
   const current = draft ? undefined : (selectedId ? threads.find((thread) => thread.id === selectedId) : undefined)
     ?? defaultThreadFor(threads.filter(t => !t.handoff && t.kind !== "system_internal"));
   const pending = { secretRequests };
+  const linkedTaskId = current?.taskId;
+  const linkedTask = useHelmStore((state) => linkedTaskId ? state.tasks.find((task) => task.id === linkedTaskId)
+    ?? state.history.shipped?.find((task) => task.id === linkedTaskId) ?? state.history.archived?.find((task) => task.id === linkedTaskId) : undefined);
+  const taskExpanded = !!linkedTaskId && taskHeaderExpanded(current && taskOverride?.threadId === current.id ? taskOverride.expanded : null, containerHeight);
+  const sheetOpen = !!current && !!linkedTaskId && sheetFor === current.id;
+  // The header shows the task's key: fetch a linked task the store doesn't hold yet (e.g. Board never opened).
+  useEffect(() => {
+    if (linkedTaskId && !useHelmStore.getState().tasks.some((task) => task.id === linkedTaskId)) void useHelmStore.getState().loadTask(linkedTaskId).catch(() => {});
+  }, [linkedTaskId]);
+  const setTaskExpanded = (thread: Thread, expanded: boolean) => setTaskOverride({ threadId: thread.id, expanded });
+  const toggleTask = () => { if (current) setTaskExpanded(current, !taskExpanded); };
   const taskById = new Map(tasks.map(task => [task.id, task]));
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
   const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]));
@@ -418,7 +513,7 @@ export function AgentsView() {
         {archived
           ? <button title="Unarchive chat" aria-label="Unarchive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => unarchive(thread))}><ArchiveRestore size={13} /></button>
           : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
-        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={13} /></button>}
+        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => { select(thread); setTaskExpanded(thread, true); }}><ArrowUpRight size={13} /></button>}
         <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
         {!archived && thread.kind !== "role_main" && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(async () => {
           await bulkUpdateThreads([thread.id], "archive");
@@ -437,8 +532,11 @@ export function AgentsView() {
         action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> Connect a model</button>}>
         Connect a model to start chatting.
       </EmptyState>
-    </> : <div className="flex min-h-0 flex-1">
+    </> : <div ref={container} className="flex min-h-0 flex-1">
       <ChatCanvas key={session} role={role} thread={current} isMain={current?.id === main?.id} showSide={showSide} toggleSide={() => setShowSide(!showSide)}
+        linkedTask={linkedTask} taskExpanded={taskExpanded} onToggleTask={toggleTask}
+        onOpenTaskSheet={() => current && setSheetFor(current.id)}
+        onOpenTaskBoard={linkedTaskId ? () => openTask(linkedTaskId) : undefined}
         onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onUnarchive={unarchive}
         draft={draft} onStartDraft={startDraft}
         onNewChat={startNewChat} onStarted={(id) => { setSelectedId(id); openThread(id); }} />
@@ -495,6 +593,8 @@ export function AgentsView() {
           busy={bulk.busy} running={running} onAction={(kind) => runBulk(kind === "archive" ? archivable : [...selected.ids], kind)} />}
       </aside>}
     </div>}
+    {sheetOpen && linkedTaskId && <TaskDetailDrawer key={linkedTaskId} id={linkedTaskId} initial={linkedTask} onClose={() => setSheetFor(undefined)}
+      onNavigate={() => {}} canPrev={false} canNext={false} />}
     {modal && <AgentForm close={() => setModal(false)} onSaved={() => openChat()} />}
   </div>;
 }

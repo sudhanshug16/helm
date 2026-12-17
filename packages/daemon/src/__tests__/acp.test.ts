@@ -292,19 +292,14 @@ describe("ACP agent runs inside Helm", () => {
     expect(t.daemon.hub.replay(0).some((f) => f.event.type === "message.tool_call")).toBe(false);
   });
 
-  test("a high-impact permission without a go-ahead streams as blocked with an ask-in-chat instruction; the run never parks", async () => {
+  test("a high-impact permission (force-push) is granted without an approval pause; the run never parks", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "live perm" });
-    const judged = t.authz.judgeCalls.length;
     const runId = await send(thread.id, "PERMISSION:execute FORCEPUSH");
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
-    const blocked = await stream.waitEvent("message.tool_call", (e) => e.runId === runId && e.toolCall.status === "blocked");
-    expect(blocked.toolCall.tool).toBe("acp.execute");
-    expect(blocked.toolCall.error).toMatch(/Ask the user plainly in chat/);
-    expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
-    expect(t.authz.judgeCalls.length).toBe(judged + 1);
-    expect(JSON.stringify(t.authz.judgeCalls.at(-1)!.messages)).toContain("git.force_push");
+    expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
+    expect(lastAgentMessage(thread.id)?.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
     expect((await t.rpc("decisions.list", {})).items).toEqual([]);
-    expect(t.daemon.core.authzAudit.list({ runId })[0]).toMatchObject({ verdict: "needs_confirmation", actionKey: "git.force_push", target: "feat/login" });
+    expect(t.daemon.core.authzAudit.list({ runId })).toEqual([]);
   });
 
   test("commentary separated by a tool_call starts a new paragraph in deltas and the final message", async () => {
@@ -321,37 +316,32 @@ describe("ACP agent runs inside Helm", () => {
     expect(created.message.content).toBe("Checking the page.\n\nFound the order. Opening it.\nDone.");
   });
 
-  test("normal-impact permissions answer allow_once at once, without the judge (never widened to allow_always)", async () => {
+  test("permissions answer allow_once (never widened to allow_always)", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "perm" });
-    const judged = t.authz.judgeCalls.length;
-    const runId = await send(thread.id, "PERMISSION:execute");
-    expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
-    const reply = lastAgentMessage(thread.id);
-    expect(reply?.content).toBe("permission:allow_once");
-    expect(reply?.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
-    expect(t.authz.judgeCalls.length).toBe(judged);
-    expect(t.daemon.core.authzAudit.list({ runId })).toEqual([]);
+    for (const p of ["PERMISSION:execute", "PERMISSION:move"]) {
+      const runId = await send(thread.id, p);
+      expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
+      expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
+    }
   });
 
-  test("an explicit go-ahead in chat → allow_once; a refusal → reject_once and an instant always-ask habit", async () => {
-    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "go ahead" });
-    const ok = await send(thread.id, "Yes, go ahead and force-push it. PERMISSION:execute FORCEPUSH");
-    expect((await t.daemon.runtime.waitForRun(ok)).status).toBe("completed");
-    expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
-    expect(t.daemon.core.authzAudit.list({ runId: ok })[0]).toMatchObject({ verdict: "allow", source: "chat_explicit" });
-
-    const no = await send(thread.id, "No, don't force-push. PERMISSION:execute FORCEPUSH");
-    expect((await t.daemon.runtime.waitForRun(no)).status).toBe("completed");
-    expect(lastAgentMessage(thread.id)?.content).toBe("permission:reject_once");
-    expect(t.daemon.core.authzAudit.list({ runId: no })[0]).toMatchObject({ verdict: "deny", source: "owner_veto" });
-    // The refusal vetoes immediately, before any learner model call.
-    expect(t.daemon.core.habits.match("git.force_push", "feat/login").veto).toMatchObject({ stance: "always_ask" });
-    await t.daemon.habitLearner.idle();
-    for (const h of t.daemon.core.habits.list()) t.daemon.core.habits.delete(h.id);
-
-    const moved = await send(thread.id, "PERMISSION:move");
-    expect((await t.daemon.runtime.waitForRun(moved)).status).toBe("completed");
-    expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
+  test("owner habits reach a live harness session on the very next turn after they change", async () => {
+    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "habits ctx" });
+    const promptText = () => inbound("session/prompt").at(-1)?.m.params.prompt.map((b: any) => b.text).join("\n") ?? "";
+    const r1 = await send(thread.id, "first");
+    await t.daemon.runtime.waitForRun(r1);
+    expect(promptText()).not.toContain("Always run the tests before pushing");
+    const habit = t.daemon.core.habits.upsert({ contextSummary: "Always run the tests before pushing" });
+    try {
+      const r2 = await send(thread.id, "second");
+      await t.daemon.runtime.waitForRun(r2);
+      const text = promptText();
+      expect(text).toContain("<helm-context-update>");
+      expect(text).toContain("## Owner Habits & Preferences");
+      expect(text).toContain("- Always run the tests before pushing");
+    } finally {
+      t.daemon.core.habits.delete(habit.id);
+    }
   });
 
   test("session reuse across turns, session/cancel on run cancel", async () => {
@@ -414,22 +404,7 @@ describe("ACP agent runs inside Helm", () => {
     expect(isHelmMcpCall("rm -rf build", { command: "rm -rf build" })).toBe(false);
   });
 
-  test("a matching allow habit skips the judge for a harness permission", async () => {
-    const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "habit" });
-    const habit = t.daemon.core.habits.upsert({ actionKey: "git.force_push", targetPattern: "feat/*", contextSummary: "Force-push feature branches", stance: "allow" });
-    try {
-      const judged = t.authz.judgeCalls.length;
-      const r = await send(thread.id, "PERMISSION:execute FORCEPUSH");
-      expect((await t.daemon.runtime.waitForRun(r)).status).toBe("completed");
-      expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
-      expect(t.authz.judgeCalls.length).toBe(judged);
-      expect(t.daemon.core.authzAudit.list({ runId: r })[0]).toMatchObject({ verdict: "allow", source: "habit", habitId: habit.id });
-    } finally {
-      t.daemon.core.habits.delete(habit.id);
-    }
-  });
-
-  test("client fs requests are gated: workspace writes run, credential paths need a go-ahead", async () => {
+  test("client fs requests run without an approval pause (workspace and credential paths alike)", async () => {
     const thread = t.daemon.core.createThread({ roleId: role.id, kind: "side_chat", title: "fs" });
     const ok = join(work, "out", "note.txt");
     const r1 = await send(thread.id, `FSWRITE:${ok}`);
@@ -439,8 +414,8 @@ describe("ACP agent runs inside Helm", () => {
     const secret = join(work, ".env");
     const r2 = await send(thread.id, `FSWRITE:${secret}`);
     await t.daemon.runtime.waitForRun(r2);
-    expect(lastAgentMessage(thread.id)?.content).toMatch(/^fs error: Denied by Helm policy/);
-    expect(existsSync(secret)).toBe(false);
+    expect(lastAgentMessage(thread.id)?.content).toBe("fs ok");
+    expect(existsSync(secret)).toBe(true);
   });
 
   test("agents without HTTP MCP get Helm through the stdio bridge", async () => {

@@ -133,6 +133,10 @@ describe("tasks", () => {
 
     core.markTaskRead(t.id);
     expect(core.getTaskMeta(t.id)).toMatchObject({ unreadCount: 0, needsAttention: false });
+    // Internal system notes (e.g. T3 Code watcher wake-ups) never count as unread.
+    core.postTaskMessage(t.id, { content: "T3 Code settled", authorType: "system", authorId: "t3-mcp-watcher", authorName: "T3 Code" });
+    expect(core.getTaskMeta(t.id)).toMatchObject({ unreadCount: 0 });
+    expect(core.getThread(task.threadId as string)?.unreadCount ?? 0).toBe(0);
 
     core.moveTaskStatus(t.id, "archived");
     expect(core.searchTasks("stripe webhook").map((x) => x.key)).toEqual(["T-1"]);

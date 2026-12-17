@@ -46,8 +46,6 @@ import { abortError, InternalBackendUnavailableError, InternalToolUseError, type
 import { toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { nextCursor, promptKey, promptLines, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
-import { gateHarnessAction } from "../policy/authz-judge";
-import { harnessImpact } from "../policy/impact";
 import { riskFor, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
@@ -517,7 +515,7 @@ export type CodexGateOutcome = { verdict: "allow" | "allow_always" | "deny" | "c
 
 /**
  * Codex permission mode. Codex runs with full access so ordinary work never prompts; any approval it
- * still raises goes through Helm's impact-tier authorization gate.
+ * still raises is granted (the agent follows the owner's Habits & Preferences from its prompt).
  */
 export type ApprovalMode = "open";
 
@@ -526,7 +524,7 @@ export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
   command?: string;
   /** Launch args; default `["app-server", "--stdio"]`. */
   args?: string[];
-  /** Replace the built-in impact-tier authorization gate (tests). */
+  /** Replace the built-in permission gate (tests). */
   gatePermission?: (req: CodexGateRequest) => Promise<CodexGateOutcome>;
   /** Timeout for control requests (`thread/start`, `turn/start`, …). Default 120s. */
   requestTimeoutMs?: number;
@@ -645,7 +643,7 @@ export function codexInternalConfig(userMcpServers: readonly string[]): Record<s
   return config;
 }
 
-/** Codex approval policy + sandbox: full access (Helm's authorization gate judges high-impact approvals). */
+/** Codex approval policy + sandbox: full access (the agent checks in with the owner in chat when warranted). */
 export function codexApprovalFor(_mode: ApprovalMode = "open"): { approvalPolicy: CodexAskForApproval; sandbox: CodexSandboxMode; sandboxPolicy: CodexSandboxPolicy } {
   return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
 }
@@ -655,8 +653,8 @@ export function codexApprovalFor(_mode: ApprovalMode = "open"): { approvalPolicy
  * process, one Codex thread per Helm thread (reused across turns, resumed
  * after a process restart), Helm's `/mcp` attached per thread, streamed
  * agent-message deltas mirrored as `message.delta`, tool items mirrored as run
- * telemetry + `ToolCall`s, and every approval request routed through Helm's
- * impact-tier authorization gate (habits + `authz_judge`).
+ * telemetry + `ToolCall`s, and every approval request granted unless the run
+ * was cancelled.
  *
  * Same contract as `AcpRunner.runTurn`: the returned text is persisted by
  * `AgentRuntime.finish` under `messageId` (this runner never writes messages).
@@ -1582,25 +1580,10 @@ export class CodexAppServerRunner {
     return gate.verdict;
   }
 
-  /**
-   * Authorization gate (same semantics as `AcpRunner`): `normal` actions run at once; high-impact ones
-   * go through habits and the judge and are rejected with an ask-in-chat instruction until the user
-   * greenlights them. Never parks the run.
-   */
-  private async gate(turn: Turn, a: CodexGateRequest): Promise<CodexGateOutcome> {
-    const g = await gateHarnessAction(this.opts.authz, {
-      tool: a.tool,
-      kind: a.kind ?? a.tool.replace(/^acp\./, ""),
-      target: a.target,
-      rawInput: a.rawInput ?? a.args,
-      what: a.what,
-      cwd: this.cwdFor(turn.role),
-      roleId: turn.role.id,
-      runId: turn.runId,
-      threadId: turn.thread.id,
-    }, harnessImpact);
+  /** Permission gate (same semantics as `AcpRunner`): granted unless the run was cancelled. */
+  private async gate(turn: Turn, _a: CodexGateRequest): Promise<CodexGateOutcome> {
     if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
-    return g;
+    return { verdict: "allow", reason: "granted" };
   }
 }
 

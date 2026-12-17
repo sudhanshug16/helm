@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentRun, type HelmStreamEvent, type SecretRequest, type ThreadId, type UserHabit } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { HabitRow, HabitsSettings, habitFormInput, habitSentence, sortHabits } from "../views/HabitsSettings";
+import { HABIT_PLACEHOLDER, HabitRow, HabitsSettings, habitFormInput, sortHabits } from "../views/HabitsSettings";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { SettingsLayout } from "../views/SettingsView";
 
@@ -22,62 +22,72 @@ function renderState(patch: Partial<HelmState>) {
 }
 
 const at = "2026-12-01T00:00:00.000Z";
+const later = "2026-12-02T00:00:00.000Z";
 const habit = (over: Partial<UserHabit>): UserHabit => ({
-  id: newId("habit"), actionKey: "git.force_push", targetPattern: "feat/*", contextSummary: "", stance: "allow",
+  id: newId("habit"), actionKey: "context", targetPattern: "*", contextSummary: "", stance: "allow",
   evidenceCount: 0, evidenceRefs: [], createdAt: at, updatedAt: at, ...over,
 });
-const allowForce = habit({ contextSummary: "Force-push my feature branches without asking", evidenceCount: 5, lastConfirmedAt: at });
-const askEmail = habit({ actionKey: "email.send", targetPattern: "*@bigcorp.com", stance: "always_ask" });
-const allowSlack = habit({ actionKey: "slack.post_message", targetPattern: "#eng" });
+const prs = habit({ contextSummary: "Always open PRs without merging and include test output" });
+const slack = habit({ contextSummary: "Ask me in chat before posting to #general on Slack", createdAt: later });
+const legacy = habit({ actionKey: "git.force_push", targetPattern: "feat/*", stance: "allow", evidenceCount: 5, lastConfirmedAt: at, createdAt: "2026-11-01T00:00:00.000Z" });
 const src = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
+const pending = (async () => new Promise(() => {})) as unknown as HelmState["call"];
 
 describe("Settings → Habits", () => {
-  test("lists habits in plain English, vetoes first, with an Allow / Always ask switch and delete", () => {
-    expect(sortHabits([allowSlack, allowForce, askEmail]).map((h) => h.actionKey)).toEqual(["email.send", "git.force_push", "slack.post_message"]);
-    expect(sortHabits([{ ...allowSlack, archivedAt: at }])).toEqual([]);
-    renderState({ habits: [allowSlack, allowForce, askEmail], call: (async () => new Promise(() => {})) as unknown as HelmState["call"] });
+  test("lists plain-English habits (oldest first) with Edit and Delete, and no tool-permission UI", () => {
+    expect(sortHabits([slack, prs, legacy]).map((h) => h.id)).toEqual([legacy.id, prs.id, slack.id]);
+    expect(sortHabits([{ ...slack, archivedAt: at }])).toEqual([]);
+    renderState({ habits: [slack, prs, legacy], call: pending });
     const html = renderToStaticMarkup(<HabitsSettings />);
     expect(html).toContain("New habit");
-    expect(html).toContain("Force-push my feature branches without asking");
-    expect(html).toContain("Always ask before email send on *@bigcorp.com");
-    expect(html).toContain("Go ahead and slack post message on #eng without asking");
-    expect(html).toContain("5 confirmations");
-    expect(html.indexOf(`data-habit="${askEmail.id}"`)).toBeLessThan(html.indexOf(`data-habit="${allowForce.id}"`));
-    expect(html.match(/aria-pressed="true"[^>]*>Always ask/g)).toHaveLength(1);
-    expect(html.match(/aria-pressed="true"[^>]*>Allow</g)).toHaveLength(2);
-    expect(html).toContain(`aria-label="Delete habit git.force_push on feat/*"`);
-    expect(html).toContain("Always ask</b> wins");
+    expect(html).toContain("Always open PRs without merging and include test output");
+    expect(html).toContain("Ask me in chat before posting to #general on Slack");
+    // Legacy structured habits still read as a sentence.
+    expect(html).toContain("You don&#x27;t need to ask before git force push on feat/*.");
+    expect(html.indexOf(`data-habit="${prs.id}"`)).toBeLessThan(html.indexOf(`data-habit="${slack.id}"`));
+    expect(html).toContain(`aria-label="Edit habit: Always open PRs without merging and include test output"`);
+    expect(html).toContain(`aria-label="Delete habit: Always open PRs without merging and include test output"`);
+    expect(html).toContain("added directly to every Helm agent&#x27;s context");
+    // No tool-call permission UI.
+    expect(html).not.toMatch(/Always ask|Allow without asking|Only for|git\.force_push|confirmations|aria-pressed/);
     expect(html).not.toMatch(/Decision Model|Allowances|Approve once/);
+    expect(src("views/HabitsSettings.tsx")).not.toMatch(/habits\.setStance|Segmented|font-mono/);
   });
 
-  test("empty state teaches the chat phrases", () => {
-    renderState({ habits: [], call: (async () => new Promise(() => {})) as unknown as HelmState["call"] });
+  test("empty state points to adding here or telling Helm in chat", () => {
+    renderState({ habits: [], call: pending });
     const html = renderToStaticMarkup(<HabitsSettings />);
     // Loading spinner first; the empty copy lives in the source.
     expect(html).toContain("New habit");
-    expect(src("views/HabitsSettings.tsx")).toContain("you don't need to ask before …");
+    expect(src("views/HabitsSettings.tsx")).toContain("just tell Helm in chat");
   });
 
-  test("HabitRow renders a single habit with its stance", () => {
-    const html = renderToStaticMarkup(<ul><HabitRow habit={askEmail} busy={false} onStance={() => {}} onDelete={() => {}} /></ul>);
-    expect(html).toContain('data-stance="always_ask"');
-    expect(html).toContain("<code>email.send</code>");
+  test("HabitRow switches to an inline textarea editor", () => {
+    const view = renderToStaticMarkup(<ul><HabitRow habit={prs} busy={false} onEdit={() => {}} onDoneEditing={() => {}} onDelete={() => {}} /></ul>);
+    expect(view).not.toContain("<textarea");
+    const edit = renderToStaticMarkup(<ul><HabitRow habit={prs} busy={false} editing onEdit={() => {}} onDoneEditing={() => {}} onDelete={() => {}} /></ul>);
+    expect(edit).toContain('aria-label="Edit habit"');
+    expect(edit).toMatch(/<textarea[^>]*>Always open PRs without merging and include test output<\/textarea>/);
+    expect(edit).toContain(">Save</button>");
+    expect(edit).toContain(">Cancel</button>");
+    expect(HABIT_PLACEHOLDER).toContain("Always open PRs without merging");
+    expect(src("views/HabitsSettings.tsx")).toMatch(/e\.metaKey \|\| e\.ctrlKey/);
   });
 
-  test("form input normalizes and validates; blank target means anywhere", () => {
-    expect(habitFormInput({ actionKey: " Git.Force_Push ", targetPattern: "", contextSummary: "x", stance: "allow" }).input)
-      .toMatchObject({ actionKey: "git.force_push", targetPattern: "*", stance: "allow" });
-    expect(habitFormInput({ actionKey: "force push", targetPattern: "", contextSummary: "", stance: "allow" }).error).toMatch(/dotted action/);
-    expect(habitSentence({ actionKey: "email.send", targetPattern: "*", stance: "always_ask" })).toBe("Always ask before email send anywhere");
+  test("form input: trimmed plain-English text, id when editing; blank is rejected", () => {
+    expect(habitFormInput("  Keep Slack replies short  ")).toEqual({ input: { contextSummary: "Keep Slack replies short" } });
+    expect(habitFormInput("Keep it short", prs.id)).toEqual({ input: { id: prs.id, contextSummary: "Keep it short" } });
+    expect(habitFormInput("   ").error).toMatch(/Write the habit/);
+    expect(habitFormInput("x".repeat(1001)).error).toMatch(/1000/);
   });
 
   test("habit.updated / habit.deleted keep the store live", () => {
     let state = { ...useHelmStore.getInitialState() } as HelmState;
     const apply = (event: HelmStreamEvent) => { state = { ...state, ...applyEvent(state, event) }; };
-    apply({ type: "habit.updated", habit: allowForce });
-    apply({ type: "habit.updated", habit: { ...allowForce, stance: "always_ask" } });
-    expect(state.habits).toEqual([{ ...allowForce, stance: "always_ask" }]);
-    apply({ type: "habit.deleted", habitId: allowForce.id });
+    apply({ type: "habit.updated", habit: prs });
+    apply({ type: "habit.updated", habit: { ...prs, contextSummary: "Edited" } });
+    expect(state.habits).toEqual([{ ...prs, contextSummary: "Edited" }]);
+    apply({ type: "habit.deleted", habitId: prs.id });
     expect(state.habits).toEqual([]);
     // Retired approval events from older pods change nothing.
     const before = state;

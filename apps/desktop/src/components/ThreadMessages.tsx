@@ -1,14 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, Eye, GitBranch, Globe, History, Paperclip, RotateCcw, Sparkles, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Paperclip, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, formatTokenCount, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
-import { markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
-import { cx, Initial, Markdown, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
+import { errorText, markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
+import { cx, Initial, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
   const unreadCount = useHelmStore((state) => id ? state.threads.find((item) => item.id === id)?.unreadCount ?? 0 : 0);
@@ -267,6 +267,68 @@ export type TranscriptVariant = "chat" | "drawer" | "document";
 
 const actionButton = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
 
+/** A T3 Code run notification posted by the daemon's `t3-mcp-watcher` (an internal system note, not a chat turn). */
+export function isT3CodeEvent(message: Pick<ThreadMessage, "authorType" | "authorId" | "authorName">): boolean {
+  return message.authorType === "system" && (message.authorId === "t3-mcp-watcher" || message.authorName === "T3 Code");
+}
+
+export type T3CodeEventTone = "ok" | "warn" | "bad" | "quiet";
+export type ParsedT3CodeEvent = { summary: string; tone: T3CodeEventTone; url?: string };
+
+/** `T3 Code thread <link> (<server>) settled: **completed**.` → a one-line status, tone, and thread URL. */
+export function parseT3CodeEvent(content: string): ParsedT3CodeEvent {
+  const first = content.trimStart().split("\n", 1)[0] ?? "";
+  const url = first.match(/https?:\/\/[^\s)]+/)?.[0];
+  const status = (first.match(/settled:\s*\*{0,2}([^*.\n]+?)\*{0,2}\.?\s*$/i)?.[1] ?? "").trim().toLowerCase();
+  if (/waiting|input/.test(status)) return { summary: "T3 Code waiting for input", tone: "warn", url };
+  if (/still running|timed? ?out/.test(status)) return { summary: "T3 Code timed out", tone: "warn", url };
+  if (/fail|error|unknown/.test(status)) return { summary: "T3 Code failed", tone: "bad", url };
+  if (/cancel|interrupt|stop/.test(status)) return { summary: "T3 Code cancelled", tone: "quiet", url };
+  if (/complete|idle|done|success/.test(status)) return { summary: "T3 Code completed", tone: "ok", url };
+  return { summary: status ? `T3 Code ${status}` : "T3 Code update", tone: "quiet", url };
+}
+
+const t3ToneClass: Record<T3CodeEventTone, string> = { ok: "text-ok", warn: "text-warn", bad: "text-bad", quiet: "text-fg-3" };
+
+/**
+ * A T3 Code run notification as one quiet, collapsed-by-default event row (the weight of a tool-call
+ * group, not a chat turn): status, a link to the T3 thread, time; expanding shows the full details.
+ */
+export function T3CodeEventRow({ message, focused = false, defaultExpanded = false }: {
+  message: ThreadMessage; focused?: boolean; defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const { copied, copy } = useCopy();
+  const event = useMemo(() => parseT3CodeEvent(message.content), [message.content]);
+  const openLink = (url: string) => void openInHelm(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
+  return <div id={message.id} data-message-role="system" data-t3-code-event={expanded ? "expanded" : "collapsed"}
+    className={cx("flex min-w-0 max-w-full flex-col", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
+    <div role="button" tabIndex={0} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setExpanded((value) => !value); } }}
+      title={expanded ? "Hide T3 Code details" : "Show T3 Code details"}
+      className={cx("flex h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 self-start rounded-lg border bg-field/40 px-2.5 py-1.5 text-left text-xs text-fg-2 transition-colors",
+        "hover:border-line-2 hover:bg-hover hover:text-fg focus-visible:border-line-2", expanded ? "border-line-2" : "border-line")}>
+      <Terminal size={11} strokeWidth={2} className={cx("shrink-0", t3ToneClass[event.tone])} />
+      <span className="min-w-0 truncate font-medium">{event.summary}</span>
+      {event.url && <a href={event.url} target="_blank" rel="noreferrer" data-t3-code-link title={event.url}
+        className="inline-flex shrink-0 items-center gap-1 text-2xs text-fg-3 hover:text-fg hover:underline"
+        onClick={(e) => { e.stopPropagation(); e.preventDefault(); openLink(event.url!); }}
+        onKeyDown={(e) => e.stopPropagation()}>
+        Open thread <ExternalLink size={10} /></a>}
+      <time className="shrink-0 text-2xs text-fg-3 tnum" dateTime={message.createdAt} title={dateTime(message.createdAt)}>{shortTime(message.createdAt)}</time>
+      <ChevronRight size={12} className={cx("shrink-0 text-fg-3 transition-transform duration-150", expanded && "rotate-90")} />
+    </div>
+    {expanded && <div data-t3-code-details className="relative mt-1.5 ml-3 max-h-96 min-w-0 max-w-full overflow-y-auto rounded-lg border border-line bg-field/40 px-3 py-2 text-xs animate-fade-in">
+      <button type="button" className={cx(actionButton, "float-right -mt-0.5 -mr-1.5 ml-2", copied && "text-ok hover:text-ok")}
+        aria-label={copied ? "Copied details" : "Copy details"} title="Copy details" onClick={() => copy(message.content)}>
+        {copied ? <><Check size={12} strokeWidth={2.2} /><span>Copied</span></> : <Copy size={12} />}
+      </button>
+      <Markdown content={message.content} className="markdown-chat" />
+    </div>}
+  </div>;
+}
+
+
 /** Quiet per-message actions (Copy, Branch, time). Always laid out so revealing them on hover never shifts the transcript. */
 export function MessageActions({ copyText, createdAt, onFork, forking = false, align = "start", className }: {
   copyText: string; createdAt: string; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string;
@@ -344,6 +406,9 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const attachments = message.attachments.length > 0 && <div className={cx("mt-2 flex flex-wrap gap-1", owner && layout !== "document" && "justify-end")}>
     {message.attachments.map((item) => <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>;
   const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />;
+
+  // T3 Code run notifications: a compact event row in every layout, never a full chat turn.
+  if (isT3CodeEvent(message)) return <T3CodeEventRow message={message} focused={focused} />;
 
   if (layout === "document") {
     // Task Inspector: compact, left-aligned, no bubbles.

@@ -28,6 +28,8 @@ import {
   type ThreadMessage,
   type ToolCall,
   type Skill,
+  type UserHabit,
+  habitDisplayText,
   BROWSER_SKILL_PATTERN,
   BUILTIN_SKILLS,
   skillToolMatch,
@@ -137,7 +139,6 @@ export interface CompleteResult<T = unknown> {
 /** Text of a tool invocation that did not run. */
 function toolFailureText(inv: Exclude<ToolInvocation, { status: "ok" }>): string {
   if (inv.status === "denied") return `DENIED: ${inv.reason}`;
-  if (inv.status === "needs_confirmation") return `NEEDS CHAT CONFIRMATION: ${inv.confirmation.reason}`;
   return `ERROR: ${inv.error}`;
 }
 
@@ -187,6 +188,23 @@ export function recentMemoriesSection(matters: readonly Pick<Matter, "id" | "tit
     return `- [${m.id}] ${m.title.replace(/\s+/g, " ").trim()}${summary ? `: ${summary}` : ""}`;
   };
   return ["<helm-memory>", "## Recent memories (summaries only)", ...matters.map(line), "</helm-memory>"].join("\n");
+}
+
+/**
+ * Owner Habits & Preferences block of the volatile prompt: every active habit as one plain-English line.
+ * Habits are contextual guidance for the agent, never a mechanical gate on tool calls.
+ */
+export function habitsPromptSection(habits: readonly UserHabit[]): string | undefined {
+  const lines = habits
+    .filter((h) => !h.archivedAt)
+    .map((h) => habitDisplayText(h).replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (!lines.length) return undefined;
+  return [
+    "## Owner Habits & Preferences",
+    "Follow these standing preferences from the owner contextually when deciding how to act, communicate, or when to check in first:",
+    ...lines.map((l) => `- ${l}`),
+  ].join("\n");
 }
 
 const oneLine = (text: string, max: number): string => {
@@ -261,10 +279,10 @@ export interface LiveRunSnapshot {
 /**
  * Flagship-first agent loop. Each run hydrates the role's instructions,
  * working memory (global + role + task) and thread history, then loops model
- * turns with the role's tool surface. Every tool call passes the impact-tier
- * authorization gate: high-impact calls without a habit or an explicit go-ahead
- * come back as `needs_chat_confirmation` results, so the agent asks the user in
- * plain chat and the run never parks on a click-to-approve card. Tokens and
+ * turns with the role's tool surface. There is no mechanical approval pause:
+ * the owner's Habits & Preferences are injected into the system prompt and the
+ * agent checks in plainly in chat before high-stakes actions when warranted,
+ * so the run never parks on a click-to-approve card. Tokens and
  * cost are recorded on every turn. A task side chat whose task lands during the
  * run posts its result to the Task Board.
  */
@@ -637,8 +655,8 @@ export class AgentRuntime {
   }
 
   /**
-   * Helm's one canonical internal one-shot: a tool-less request (Memory Writer, Habit Learner,
-   * Authorization Judge, Studio, ...) recorded as a real `AgentRun` on a hidden `system_internal`
+   * Helm's one canonical internal one-shot: a tool-less request (Memory Writer, chat titles,
+   * Studio, ...) recorded as a real `AgentRun` on a hidden `system_internal`
    * thread per purpose, so tokens / cost, Stop, diagnostics and debug links work like any run. Skips
    * chat prompts, routing, history, message posting, auto-archive and `onRunFinished` listeners.
    *
@@ -999,9 +1017,9 @@ export class AgentRuntime {
   /**
    * Helm's system prompt, split for prompt caching and harness sessions. `stable` (role instructions,
    * chat rules, project, runtime rules) only changes with the role / thread and is part of harness
-   * session keys. `volatile` (recent Matter summaries, guides, context, MCP / automation inventory, integrations)
-   * follows memory and pod state: direct API runs send `stable + volatile` every turn; harness sessions
-   * get it on their first turn and again only when `MemoryEngine.memoryRev` moved.
+   * session keys. `volatile` (recent Matter summaries, owner habits, guides, context, MCP / automation inventory,
+   * integrations) follows memory and pod state: direct API runs send `stable + volatile` every turn; harness
+   * sessions get it on their first turn and again when `MemoryEngine.memoryRev` moved (habit edits bump it too).
    */
   systemPrompt(role: AgentRole, thread: Thread): SystemPrompt {
     const { core } = this.deps;
@@ -1021,7 +1039,7 @@ export class AgentRuntime {
         "## Helm runtime",
         `You are Helm, running on pod ${core.podId}.`,
         "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, memory, skills, decisions, browser, MCP servers, CLIs).",
-        "Every side-effecting tool call is checked by the owner's policy engine. If a call needs approval the run pauses until the owner decides; never try to route around a denial.",
+        "Follow the owner's Habits & Preferences (listed in your context) contextually. Before irreversible or high-stakes external actions (force-pushes, deletes, merges, payments, sending messages or email on the owner's behalf), check in with the owner in plain chat first when a habit or the context warrants it. Tool calls are not paused for approval, so this judgement is yours; never try to route around an explicit refusal. When the owner states a standing preference (\"always…\", \"never…\", \"check with me before…\") or asks you to remember how they like things done, save it with helm_habit_save.",
         "Messages in history are prefixed with [message id] author (type).",
         MEMORY_RULE,
         "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. For T3 Code work, use the registered T3 Code MCP server (mcp_call t3_thread_launch / t3_thread_send). Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
@@ -1043,6 +1061,15 @@ export class AgentRuntime {
       const recent = recentMemoriesSection(core.matters.recent(RECENT_MATTERS_IN_CONTEXT));
       if (recent) parts.push(recent);
     }
+    // Owner Habits & Preferences: read fresh every turn so Settings edits apply on the next turn.
+    let habits: UserHabit[] = [];
+    try {
+      habits = core.habits.list();
+    } catch {
+      habits = [];
+    }
+    const habitsSection = habitsPromptSection(habits);
+    if (habitsSection) parts.push(habitsSection);
     // Skills load on demand: a one-line index here, the body via skill_read. A worker whose skill
     // scope excludes skill_read gets no index.
     const scope = workerToolScope(core, thread.handoff);
@@ -1248,12 +1275,6 @@ export class AgentRuntime {
           result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: truncate(stringify(inv.output)) };
           record.status = "succeeded";
           record.output = inv.output;
-        } else if (inv.status === "needs_confirmation") {
-          // Not an error: the agent asks the user plainly in chat and retries after a go-ahead.
-          result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: stringify(inv.confirmation) };
-          record.status = "blocked";
-          record.output = inv.confirmation;
-          record.error = toolFailureText(inv);
         } else {
           const msg = toolFailureText(inv);
           result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: msg, isError: true };

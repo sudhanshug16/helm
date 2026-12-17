@@ -530,13 +530,13 @@ export class TaskRepository {
         payload: { from: prev.deployStatus, to: pr.deployStatus },
       });
     }
-    if (prev.headSha !== pr.headSha) {
+    if (pr.headSha && prev.headSha !== pr.headSha) {
       this.addBreadcrumb({
         taskId: before.id,
         kind: "pr_updated",
         label: `PR head → ${pr.headSha.slice(0, 7)}`,
         actorId: actor,
-        payload: { from: prev.headSha, to: pr.headSha },
+        payload: { from: prev.headSha ?? null, to: pr.headSha },
       });
     }
   }

@@ -190,6 +190,8 @@ export interface DesktopDictationApi {
 export interface DesktopBrowserApi {
   listTabs(): Promise<PodBrowserTab[]>;
   openTab(input: DesktopTabOpenInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
+  /** Route an HTTP(S) or `slack://` URL into a matching Web App (via `urlPatterns` / domain) or Helm's built-in Browser. */
+  openUrl?(url: string, opts?: { background?: boolean }): Promise<void>;
   closeTab(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
   updateTab(input: DesktopTabUpdateInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
   navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;

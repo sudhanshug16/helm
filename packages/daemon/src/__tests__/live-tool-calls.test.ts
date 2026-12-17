@@ -20,7 +20,7 @@ beforeAll(async () => {
     script: (req, index) => {
       const asked = JSON.stringify(req.messages);
       if (!asked.includes("LIVE_TOOLS")) return { text: "ok" };
-      // Iteration 1: commentary + two tools (the second is high-impact: it needs a go-ahead in chat); iteration 2: the answer.
+      // Iteration 1: commentary + two tools (the second is high-impact, yet runs without an approval pause); iteration 2: the answer.
       if (index % 2 === 0) {
         return {
           text: "Let me look.",
@@ -47,37 +47,31 @@ afterAll(async () => {
 });
 
 describe("direct-API runtime: live tool calls", () => {
-  test("each tool streams running → done / blocked under its iteration's message id; a go-ahead in chat runs it next turn", async () => {
+  test("each tool streams running → done under its iteration's message id; high-impact calls are not paused for approval", async () => {
     const { runId, threadId } = await t.rpc("run.dispatch", { agent: "live-builder", content: "LIVE_TOOLS please" });
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
 
     // Iteration 1's commentary was finalized before its tools ran; the tools stream under that same id.
     const commentary = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Let me look.");
-    const blocked = await until(() => toolEvents(runId).find((e) => e.toolCall.id === "toolu_sms_0" && e.toolCall.status === "blocked"));
-    expect(blocked.toolCall).toMatchObject({ tool: "android_command", output: { status: "needs_chat_confirmation", action: "android.sms_send", target: "+15559990000" } });
-    expect(blocked.toolCall.decisionId).toBeUndefined();
-    expect(blocked).toMatchObject({ threadId, messageId: commentary.message.id });
+    const sms = await until(() => toolEvents(runId).find((e) => e.toolCall.id === "toolu_sms_0" && e.toolCall.status === "succeeded"));
+    expect(sms.toolCall).toMatchObject({ tool: "android_command", output: { status: "pending" } });
+    expect(sms.toolCall.decisionId).toBeUndefined();
+    expect(sms).toMatchObject({ threadId, messageId: commentary.message.id });
     expect(toolEvents(runId).map((e) => [e.toolCall.id, e.toolCall.status])).toEqual([
       ["toolu_list", "running"],
       ["toolu_list", "succeeded"],
       ["toolu_sms_0", "running"],
-      ["toolu_sms_0", "blocked"],
+      ["toolu_sms_0", "succeeded"],
     ]);
     expect(toolEvents(runId)[1]!.toolCall.finishedAt).toBeString();
     expect(toolEvents(runId)[1]!.toolCall.output).toBeDefined();
     const final = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Done.");
-    expect(final.message.toolCalls.map((c) => [c.id, c.status])).toEqual([["toolu_list", "succeeded"], ["toolu_sms_0", "blocked"]]);
+    expect(final.message.toolCalls.map((c) => [c.id, c.status])).toEqual([["toolu_list", "succeeded"], ["toolu_sms_0", "succeeded"]]);
     expect(new Set(toolEvents(runId).map((e) => e.messageId))).toEqual(new Set([commentary.message.id]));
     // Iteration 2's deltas use its own id, matching its message.created.
     const deltas = stream.frames.flatMap((f) => (f.kind === "event" && f.event.type === "message.delta" && f.event.runId === runId ? [f.event] : []));
     expect(new Set(deltas.map((d) => d.messageId))).toEqual(new Set([commentary.message.id, final.message.id]));
     expect((await t.rpc("decisions.list", {})).items).toEqual([]);
-
-    // The owner answers plainly in chat; the retried call is authorized by the judge and runs.
-    const again = await t.rpc("threads.send", { threadId, content: "Yes, go ahead and text them." });
-    expect((await t.daemon.runtime.waitForRun(again.runId)).status).toBe("completed");
-    const done = await stream.waitEvent("message.created", (e) => e.message.runId === again.runId && e.message.content === "Done.");
-    expect(done.message.toolCalls.map((c) => [c.tool, c.status])).toEqual([["helm_task_list", "succeeded"], ["android_command", "succeeded"]]);
   });
 
   test("liveToolCall bounds huge input / output / error and leaves small calls untouched", () => {

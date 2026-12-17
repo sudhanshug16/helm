@@ -28,7 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { STUDIO_LIMITS, studioMapLocations, type StudioMapWidget, type StudioPinIcon, type StudioRow } from "@helm/protocol";
-import { cx, openExternal } from "../../components/ui";
+import { cx, openInHelm } from "../../components/ui";
 import {
   buildGoogleMapsDirectionsUrl,
   buildRouteSegments,
@@ -460,7 +460,7 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
     (url: string) => {
       if (!isLive) return;
       setExternalError(null);
-      void openExternal(url).catch((error) => {
+      void openInHelm(url).catch((error) => {
         setExternalError(error instanceof Error ? error.message : "Could not open external link.");
       });
     },

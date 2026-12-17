@@ -67,8 +67,6 @@ import { SlackWorkspaceClient, slackFilesDir } from "./slack/client";
 import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
-import { AuthorizationJudge } from "./policy/authz-judge";
-import { HabitLearner } from "./policy/habit-learner";
 import { MeshPeerStore } from "./mesh/peer-store";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
@@ -189,10 +187,6 @@ export class HelmDaemon {
   readonly t3McpWatcher: T3McpWatcher;
   readonly dictation: DictationService;
   readonly clips: ClipsService;
-  /** Impact-tier authorization gate (habits + `authz_judge`) for agent tool calls and harness permissions. */
-  readonly authz: AuthorizationJudge;
-  /** Learns User Habits from high-impact authorization outcomes (`habit_learner`). */
-  readonly habitLearner: HabitLearner;
   readonly runtime: AgentRuntime;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
@@ -486,15 +480,6 @@ export class HelmDaemon {
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
 
-    // Both run their model calls through AgentRuntime.complete() (late-bound: the runtime needs the tools).
-    this.habitLearner = new HabitLearner({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger });
-    this.authz = new AuthorizationJudge({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger, learner: this.habitLearner });
-    // Standing rules ("you don't need to ask before …") and refusals of a pending confirmation, from this pod's chats.
-    this.unsubs.push(this.core.subscribe((e, remote) => {
-      if (remote || e.type !== "message.created" || e.message.authorType !== "owner") return;
-      if (this.core.getThread(e.message.threadId)?.kind === "system_internal") return;
-      this.habitLearner.observeOwnerMessage(e.message);
-    }));
     this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub);
     this.autoCorrector = new AutoCorrector({
       core: this.core,
@@ -505,7 +490,7 @@ export class HelmDaemon {
       slackConnector: () => this.slack.configured.socketMode ? this.slack.connector : undefined,
       reloadSlack: () => this.slack.reload(true),
     });
-    this.tools = new ToolRegistry(this.core, this.authz);
+    this.tools = new ToolRegistry(this.core);
     this.t3Code = new T3CodeIntegration({ core: this.core, mcp: this.mcpClients, secrets: this.secrets, logger: this.logger });
     this.t3McpWatcher = new T3McpWatcher({ core: this.core, mcp: this.mcpClients, logger: this.logger });
     this.dictation = new DictationService({
@@ -581,7 +566,6 @@ export class HelmDaemon {
         ownerToken: this.config.ownerToken,
         clientVersion: HELMD_VERSION,
         env,
-        authz: this.authz,
       },
     });
     this.memoryWriter = new MemoryWriter({

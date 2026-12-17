@@ -9,11 +9,14 @@ let t: TestDaemon;
 let slackApi: ReturnType<typeof Bun.serve>;
 const posted: { channel: string; text: string; thread_ts?: string; auth: string | null }[] = [];
 
-/** Deterministic "support agent": reply in Slack, then ship the task if asked. */
+const CHECK_IN_HABIT = "Ask me in chat before posting in C-SUPPORT";
+
+/** Deterministic "support agent": reply in Slack (unless a habit says to check in first), then ship the task if asked. */
 function supportScript(req: LlmRequest): MockTurn {
   const last = req.messages.at(-1)!;
   const results = last.content.filter((b) => b.type === "tool_result") as { toolName: string; isError?: boolean; content: string }[];
   if (!results.length) {
+    if (req.system.includes(`- ${CHECK_IN_HABIT}`)) return { text: "Should I post that update in C-SUPPORT? Reply yes to send it." };
     const asked = JSON.stringify(last.content);
     return {
       text: "Let me let the customer know.",
@@ -21,7 +24,6 @@ function supportScript(req: LlmRequest): MockTurn {
     };
   }
   const r = results[0]!;
-  if (r.content.includes("needs_chat_confirmation")) return { text: "Should I post that update in C-SUPPORT? Reply yes to send it." };
   if (r.toolName === "slack_post_message" && !r.isError && JSON.stringify(req.messages).includes("ship T-1")) {
     return { toolCalls: [{ name: "helm_task_move", input: { task: "T-1", status: "shipped", note: "customer notified", result: "Fix shipped; customer notified in #support." } }] };
   }
@@ -69,7 +71,7 @@ afterAll(async () => {
   cleanupDirs();
 });
 
-describe("collaborative request → plain-chat confirmation → habit → resume → ship → auto-archive", () => {
+describe("collaborative request → post → ship → auto-archive; habits steer the agent contextually", () => {
   test("full flow", async () => {
     const stream = await openStream(t.url);
     await stream.waitFor((f) => f.kind === "hello");
@@ -85,36 +87,15 @@ describe("collaborative request → plain-chat confirmation → habit → resume
     const { thread: side } = await t.rpc("threads.create", { roleId: support.id, kind: "side_chat", taskId: task.id, title: "Investigate login bug" });
     expect(side.autoArchiveOnTaskLand).toBe(true);
 
-    // 1. A teammate asks in Slack. Posting to Slack is high_external: no habit, no owner go-ahead → the agent asks in chat.
+    // 1. A teammate asks in Slack. No mechanical approval pause: the agent posts and ships.
     const ev = await slack("UTEAM", "Please tell ACME we're on it and ship T-1", "1700000001.000001");
     expect(ev.runId).toMatch(/^run_/);
-    const first = await t.daemon.runtime.waitForRun(ev.runId);
-    expect(first.status).toBe("completed");
-    expect(posted.length).toBe(0);
-    expect((await t.rpc("decisions.list", {})).items.length).toBe(0);
-    const asked = t.daemon.core.threads.transcript(first.threadId).at(-1)!;
-    expect(asked.content).toBe("Should I post that update in C-SUPPORT? Reply yes to send it.");
-    expect(asked.toolCalls[0]).toMatchObject({ tool: "slack_post_message", status: "blocked", output: { status: "needs_chat_confirmation", action: "slack.post_message", target: "C-SUPPORT" } });
-    expect(t.authz.judgeCalls.length).toBe(1);
-    const { verdicts } = await t.rpc("authz.verdicts.list", { threadId: first.threadId });
-    expect(verdicts[0]).toMatchObject({ verdict: "needs_confirmation", source: "judge_block", toolName: "slack_post_message", impactTier: "high_external" });
-
-    // 2. The owner says yes in the same conversation; the agent retries, the judge sees the go-ahead, it posts and ships.
-    t.llm.setScript((req) => {
-      const last = req.messages.at(-1)!;
-      const results = last.content.filter((b) => b.type === "tool_result") as { toolName: string; isError?: boolean; content: string }[];
-      if (!results.length) return { toolCalls: [{ name: "slack_post_message", input: { channel: "C-SUPPORT", text: "We're on it and shipping the fix." } }] };
-      const r = results[0]!;
-      if (r.toolName === "slack_post_message" && !r.isError && !r.content.includes("needs_chat_confirmation")) {
-        return { toolCalls: [{ name: "helm_task_move", input: { task: "T-1", status: "shipped", note: "customer notified", result: "Fix shipped; customer notified in #support." } }] };
-      }
-      return { text: r.content.includes("needs_chat_confirmation") ? "Should I post it?" : "Done — the customer has been updated." };
-    });
-    const reply = await t.rpc("threads.send", { threadId: first.threadId, content: "Yes, go ahead and send it." });
-    const done = await t.daemon.runtime.waitForRun(reply.runId);
+    const done = await t.daemon.runtime.waitForRun(ev.runId);
     expect(done.status).toBe("completed");
     expect(posted.length).toBe(1);
     expect(posted[0]).toMatchObject({ channel: "C-SUPPORT", text: "We're on it and shipping the fix.", auth: "Bearer xoxb-test" });
+    expect((await t.rpc("decisions.list", {})).items.length).toBe(0);
+    expect((await t.rpc("authz.verdicts.list", {})).verdicts).toEqual([]);
 
     const shipped = (await t.rpc("tasks.get", { id: task.id })).task;
     expect(shipped.status).toBe("shipped");
@@ -128,31 +109,20 @@ describe("collaborative request → plain-chat confirmation → habit → resume
       ["slack_post_message", "succeeded"],
       ["helm_task_move", "succeeded"],
     ]);
-    // The greenlight was audited and fed to the Habit Learner (one approval: not a habit yet).
-    expect((await t.rpc("authz.verdicts.list", { threadId: first.threadId })).verdicts[0]).toMatchObject({ verdict: "allow", source: "chat_explicit" });
-    await t.daemon.habitLearner.idle();
-    expect(t.authz.learnerCalls.length).toBe(1);
-    expect(t.authz.learnerCalls[0]!.config.effort).toBe("none");
-    expect((await t.rpc("habits.list", {})).habits).toEqual([]);
 
-    // 3. A standing habit created by the owner lets the next teammate request post without asking or judging.
-    const { habit } = await t.rpc("habits.upsert", { actionKey: "slack.post_message", targetPattern: "C-SUPPORT", contextSummary: "Support replies in C-SUPPORT", stance: "allow" });
-    t.llm.setScript(supportScript);
-    const judged = t.authz.judgeCalls.length;
-    const ev2 = await slack("UTEAM", "Can you update them again?", "1700000002.000001");
-    expect((await t.daemon.runtime.waitForRun(ev2.runId)).status).toBe("completed");
-    expect(posted.length).toBe(2);
-    expect(t.authz.judgeCalls.length).toBe(judged);
-    expect((await t.rpc("authz.verdicts.list", { runId: ev2.runId })).verdicts[0]).toMatchObject({ verdict: "allow", source: "habit", habitId: habit.id });
+    // 2. The owner adds a plain-English habit; it is in the very next turn's prompt and the agent checks in first.
+    const { habit } = await t.rpc("habits.upsert", { contextSummary: CHECK_IN_HABIT });
+    const ev2 = await slack("UOTHER", "Post an update too", "1700000003.000001");
+    const done2 = await t.daemon.runtime.waitForRun(ev2.runId);
+    expect(done2.status).toBe("completed");
+    expect(posted.length).toBe(1);
+    expect(t.daemon.core.threads.transcript(done2.threadId).at(-1)!.content).toContain("Should I post");
 
-    // 4. Always ask (veto) wins immediately: the next request goes back to a plain question in chat.
-    await t.rpc("habits.setStance", { id: habit.id, stance: "always_ask" });
-    const ev3 = await slack("UOTHER", "Post an update too", "1700000003.000001");
-    const done3 = await t.daemon.runtime.waitForRun(ev3.runId);
-    expect(done3.status).toBe("completed");
+    // 3. Deleting the habit takes effect on the next turn too.
+    await t.rpc("habits.delete", { id: habit.id });
+    const ev3 = await slack("UTEAM", "Can you update them again?", "1700000004.000001");
+    expect((await t.daemon.runtime.waitForRun(ev3.runId)).status).toBe("completed");
     expect(posted.length).toBe(2);
-    expect(t.daemon.core.threads.transcript(done3.threadId).at(-1)!.content).toContain("Should I post");
-    expect((await t.rpc("authz.verdicts.list", { runId: ev3.runId })).verdicts[0]).toMatchObject({ verdict: "needs_confirmation", source: "owner_veto", habitId: habit.id });
     stream.close();
   });
 

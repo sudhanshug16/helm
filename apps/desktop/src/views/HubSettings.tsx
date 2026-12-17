@@ -10,7 +10,7 @@ import type {
 import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
-import { cx, EmptyState, openExternal, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "../components/ui";
+import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
@@ -504,7 +504,7 @@ export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, init
             onClick={() => void publishing.run(() => publish(false))}>
             {publishing.busy && !confirming ? <Spinner size={12} className="text-primary-ink" /> : <Upload size={12} />} Publish to Hub</button>}
           <button type="button" className="btn ml-auto" disabled={!hubUrl}
-            onClick={() => void openExternal(`${hubUrl}/dashboard#template`).catch((reason) => notify(errorText(reason)))}>
+            onClick={() => void openInHelm(`${hubUrl}/dashboard#template`).catch((reason) => notify(errorText(reason)))}>
             <ArrowUpRight size={12} /> Edit in Hub Form</button>
         </div>
         {!isAdmin && <p className="text-2xs text-fg-3">Only Hub admins can publish. Copy the JSON and send it to an admin, or paste it into the Hub dashboard if you are one.</p>}
@@ -675,7 +675,7 @@ export function HubSettings({ initial, api: apiOverride }: {
     </Panel>
 
     <Panel title="Wake-Up Throttling & Git Sync" icon={GitBranch} actions={<>
-      <button type="button" className="btn h-7 px-2.5 text-xs" disabled={!hubUrl} onClick={() => void openExternal(`${hubUrl}/dashboard`).catch((reason) => notify(errorText(reason)))}>
+      <button type="button" className="btn h-7 px-2.5 text-xs" disabled={!hubUrl} onClick={() => void openInHelm(`${hubUrl}/dashboard`).catch((reason) => notify(errorText(reason)))}>
         <ArrowUpRight size={12} /> Open Hub Dashboard</button>
       <button type="button" className="btn h-7 px-2.5 text-xs" disabled={syncing.busy || !status?.configured} onClick={() => void syncing.run(syncNow)}>
         {syncing.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Sync Now</button>

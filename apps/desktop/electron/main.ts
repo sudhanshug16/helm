@@ -9,6 +9,7 @@ import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, type IpcMain
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
+import { convertSlackDeepLink } from "../src/lib/web-app-routing";
 import { normalizePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src/lib/popout";
 import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
@@ -125,7 +126,7 @@ const shellWebPreferences = (): Electron.WebPreferences => ({
   spellcheck: true,
 });
 
-/** The shell never navigates away or opens windows itself: links go to the system browser. */
+/** The shell never navigates away or opens windows itself: web links route into Helm's Web Apps or built-in Browser. */
 function guardShellNavigation(win: BrowserWindow): void {
   win.webContents.setWindowOpenHandler(({ url }) => {
     // Studio Live contact links: hand mail/phone links to the system handler (no navigation).
@@ -135,8 +136,15 @@ function guardShellNavigation(win: BrowserWindow): void {
       return { action: "deny" };
     }
     try {
-      void shell.openExternal(validExternalUrl(url));
-      diag.info("browser", "shell link opened in system browser", { url: urlSummary(url) });
+      const converted = convertSlackDeepLink(url);
+      const valid = converted ? validExternalUrl(converted) : validExternalUrl(url);
+      if (browserManager) {
+        browserManager.openUrl(converted ? url : valid);
+        diag.info("browser", "shell link routed in Helm", { url: urlSummary(valid) });
+      } else {
+        void shell.openExternal(valid);
+        diag.info("browser", "shell link opened in system browser (no browser manager)", { url: urlSummary(valid) });
+      }
     } catch {
       diag.info("browser", "shell link blocked (not a web URL)", { url: urlSummary(url) });
     }
@@ -503,6 +511,13 @@ function registerIpc(): void {
 
   handle(IPC.browserList, () => browser().list());
   handle(IPC.browserOpen, (input: Parameters<BrowserManager["openTab"]>[0]) => browser().openTab(input ?? {}));
+  handle(IPC.browserOpenUrl, (url: unknown, opts?: unknown) => {
+    const raw = typeof url === "string" ? url.trim() : "";
+    const converted = convertSlackDeepLink(raw);
+    const valid = converted ? validExternalUrl(converted) : validExternalUrl(raw);
+    const background = Boolean(opts && typeof opts === "object" && (opts as { background?: unknown }).background === true);
+    browser().openUrl(converted ? raw : valid, { background });
+  });
   handle(IPC.browserClose, (tabId: number) => browser().closeTab(Number(tabId)));
   handle(IPC.browserUpdate, (input: Parameters<BrowserManager["updateTab"]>[0]) => browser().updateTab(input));
   handle(IPC.browserNavigate, (input: Parameters<BrowserManager["navigateTab"]>[0]) => browser().navigateTab(input));

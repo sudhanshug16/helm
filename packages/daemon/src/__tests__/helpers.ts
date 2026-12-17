@@ -3,8 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
 import { MockLlmProvider, type LlmRequest, type MockScript, type MockTurn } from "../llm/router";
-import { AUTHZ_JUDGE_SYSTEM, type AuthzJudgeReply } from "../policy/authz-judge";
-import { HABIT_LEARNER_SYSTEM, type HabitLearnerReply } from "../policy/habit-learner";
 import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
 import { silentLogger } from "../util/log";
@@ -14,50 +12,17 @@ export const OWNER_TOKEN = "owner-token-for-tests";
 export const CHROME_TOKEN = "chrome-token-for-tests";
 export const MESH_TOKEN = "mesh-token-for-tests";
 
-/** An owner message that greenlights the pending action ("yes", "go ahead", "send it"). */
-export const GREENLIGHT_RE = /\[Owner\][^\n]*\b(yes|yep|go ahead|send it|do it|ship it|approved?|confirmed?|please do)\b/i;
-export const REFUSED_RE = /\[Owner\]\s*(no|nope|don'?t|do not|stop|cancel)\b/i;
-
-/** Deterministic stand-ins for the internal `authz_judge` / `habit_learner` completions (no model involved). */
-export interface AuthzStub {
-  judge: (req: LlmRequest) => AuthzJudgeReply;
-  learner: (req: LlmRequest) => HabitLearnerReply;
-  judgeCalls: LlmRequest[];
-  learnerCalls: LlmRequest[];
+/** Deterministic stand-ins for internal completions (no model involved). */
+export interface InternalStub {
   /** `chat_title` completions (Chat Titler); the default answers "Test chat title". */
   title: (req: LlmRequest) => { title: string };
   titleCalls: LlmRequest[];
 }
 
-const userText = (req: LlmRequest) => req.messages.flatMap((m) => m.content.map((b) => (b.type === "text" ? b.text : ""))).join("\n");
-
-/** Default judge: allow only when the newest human message is an [Owner] greenlight; deny on a refusal; else ask in chat. */
-export function defaultJudge(req: LlmRequest): AuthzJudgeReply {
-  const convo = userText(req).split("## Recent conversation")[1] ?? "";
-  const owner = convo.split("\n").filter((l) => l.startsWith("[Owner]") || l.startsWith("[Teammate")).at(-1) ?? "";
-  if (REFUSED_RE.test(owner)) return { verdict: "deny", basis: "user_refused", reason: "the owner said no" };
-  if (GREENLIGHT_RE.test(owner)) return { verdict: "allow", basis: "chat_explicit", reason: "the owner said go ahead" };
-  return { verdict: "needs_confirmation", basis: "none", reason: "no explicit go-ahead from the owner" };
-}
-
-/** Default learner: record the approval on its exact target (no generalization). */
-export function defaultLearner(req: LlmRequest): HabitLearnerReply {
-  const m = /greenlit this high-impact action in chat: ([\w.*-]+) on (\S+)/.exec(userText(req));
-  return m ? { action: "record_approval", actionKey: m[1]!, targetPattern: m[2]!, contextSummary: `${m[1]} on ${m[2]}` } : { action: "none", actionKey: "", targetPattern: "", contextSummary: "" };
-}
-
-/** Wrap a mock script so internal judge / learner completions never consume or confuse it. */
-export function withAuthzStub(script: MockScript, stub: AuthzStub): MockScript {
+/** Wrap a mock script so internal completions (chat titles) never consume or confuse it. */
+export function withInternalStub(script: MockScript, stub: InternalStub): MockScript {
   let i = 0;
   return (req, callIndex) => {
-    if (req.system.startsWith(AUTHZ_JUDGE_SYSTEM.slice(0, 40))) {
-      stub.judgeCalls.push(req);
-      return { text: JSON.stringify(stub.judge(req)) };
-    }
-    if (req.system.startsWith(HABIT_LEARNER_SYSTEM.slice(0, 40))) {
-      stub.learnerCalls.push(req);
-      return { text: JSON.stringify(stub.learner(req)) };
-    }
     if (req.system.startsWith(CHAT_TITLE_SYSTEM.slice(0, 40))) {
       stub.titleCalls.push(req);
       return { text: JSON.stringify(stub.title(req)) };
@@ -72,8 +37,8 @@ export function withAuthzStub(script: MockScript, stub: AuthzStub): MockScript {
 export interface TestDaemon {
   daemon: HelmDaemon;
   llm: MockLlmProvider;
-  /** Deterministic judge / learner answers (override `judge` / `learner` per test). */
-  authz: AuthzStub;
+  /** Deterministic internal-completion answers (override `title` per test). */
+  internal: InternalStub;
   url: string;
   rpc<T = any>(method: string, params?: unknown, headers?: Record<string, string>): Promise<T>;
   rpcRaw(method: string, params?: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any }>;
@@ -87,7 +52,7 @@ export async function startDaemon(
     script?: MockScript;
     config?: DaemonConfigInput;
     /**
-     * `mock` (default): internal completions (judge, learner, memory
+     * `mock` (default): internal completions (chat titles, memory
      * writer) go to the scripted mock LLM, never to a real harness found on the machine.
      */
     internalModel?: "mock" | "real";
@@ -95,10 +60,10 @@ export async function startDaemon(
 ): Promise<TestDaemon> {
   const dataDir = mkdtempSync(join(tmpdir(), "helmd-test-"));
   dirs.push(dataDir);
-  const authz: AuthzStub = { judge: defaultJudge, learner: defaultLearner, judgeCalls: [], learnerCalls: [], title: () => ({ title: "Test chat title" }), titleCalls: [] };
-  const llm = new MockLlmProvider(withAuthzStub(opts.script ?? [{ text: "ok" }], authz), { id: "anthropic" });
+  const internal: InternalStub = { title: () => ({ title: "Test chat title" }), titleCalls: [] };
+  const llm = new MockLlmProvider(withInternalStub(opts.script ?? [{ text: "ok" }], internal), { id: "anthropic" });
   const setScript = llm.setScript.bind(llm);
-  llm.setScript = (script: MockScript) => setScript(withAuthzStub(script, authz));
+  llm.setScript = (script: MockScript) => setScript(withInternalStub(script, internal));
   const daemon = await createHelmDaemon({
     logger: silentLogger,
     background: false,
@@ -140,7 +105,7 @@ export async function startDaemon(
   return {
     daemon,
     llm,
-    authz,
+    internal,
     url,
     rpcRaw,
     async rpc(method, params, headers) {

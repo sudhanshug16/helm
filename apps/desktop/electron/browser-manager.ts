@@ -2295,6 +2295,16 @@ export class BrowserManager {
     host.focus.focusStolen();
   }
 
+  /**
+   * Open an HTTP(S) or `slack://` link clicked inside Helm's own UI:
+   * 1. Route into a matching Web App (via `urlPatterns`, Slack rules, or same-origin match).
+   * 2. Otherwise open in Helm's built-in Browser (never the OS external browser).
+   */
+  openUrl(rawUrl: string, options: { background?: boolean } = {}): boolean {
+    if (this.routeUrl(rawUrl, { background: options.background })) return true;
+    return Boolean(this.openLinkTab(rawUrl, !!options.background));
+  }
+
   /** Route a clicked URL or deep link into a matching Helm Web App (returns true when handled). */
   routeUrl(rawUrl: string, options: { sourceTab?: Tab; background?: boolean; allowSameAppNewTab?: boolean } = {}): boolean {
     const matched = matchWebAppForUrl(rawUrl, this.webApps);

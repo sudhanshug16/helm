@@ -189,8 +189,11 @@ export function threadSearchSnippet(content: string, tokens: readonly string[], 
   return `${start > 0 ? "…" : ""}${text.slice(start, end).trim()}${end < text.length ? "…" : ""}`;
 }
 
-/** Authors whose messages count as unread for the owner. */
-const countsAsUnread = (t: AuthorType): boolean => t !== "owner";
+/**
+ * Authors whose messages count as unread for the owner. Internal `system`
+ * notes (e.g. T3 Code watcher wake-ups) are not: the agent's reply to them is.
+ */
+const countsAsUnread = (t: AuthorType): boolean => t !== "owner" && t !== "system";
 
 /**
  * Threads. Role-main chats and side chats keep messages in `thread_messages`;

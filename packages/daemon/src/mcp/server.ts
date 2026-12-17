@@ -104,7 +104,7 @@ export class McpServer {
               capabilities: { tools: { listChanged: false } },
               serverInfo: { name: "helmd", title: "Helm", version: HELMD_VERSION },
               instructions:
-                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*: read peeks at the latest message, send steers, branch forks), background work (helm_handoff), memory (memory_search, memory_remember), browser (helm_browser_*), Slack via the owner's Helm session (slack_*), MCP servers, CLIs. Skills: skill_list / skill_read. Send X-Helm-Thread to act as Helm; a high-impact call may return needs_chat_confirmation: ask the user in chat, then retry.",
+                "Helm's canonical tools: tasks (helm_task_*), threads (helm_thread_*: read peeks at the latest message, send steers, branch forks), background work (helm_handoff), memory (memory_search, memory_remember), browser (helm_browser_*), Slack via the owner's Helm session (slack_*), MCP servers, CLIs. Skills: skill_list / skill_read. Send X-Helm-Thread to act as Helm. Follow the owner's Habits & Preferences (helm_habit_list) and check in with them in chat before irreversible or high-stakes external actions when warranted.",
             },
           };
         }
@@ -146,13 +146,7 @@ export class McpServer {
           const result =
             inv.status === "ok"
               ? okResult(inv.output)
-              : inv.status === "needs_confirmation"
-                ? {
-                    // Not an error: the agent should ask the user in chat, then retry after a go-ahead.
-                    content: [{ type: "text", text: JSON.stringify(inv.confirmation) }],
-                    structuredContent: inv.confirmation,
-                  }
-                : { content: [{ type: "text", text: inv.status === "denied" ? `Denied: ${inv.reason}` : inv.error }], isError: true };
+              : { content: [{ type: "text", text: inv.status === "denied" ? `Denied: ${inv.reason}` : inv.error }], isError: true };
           return { jsonrpc: "2.0", id, result };
         }
         default:

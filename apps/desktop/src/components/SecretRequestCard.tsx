@@ -4,7 +4,7 @@ import type { SecretRequest, SecretRequestField, TaskId, ThreadId } from "@helm/
 import { useShallow } from "zustand/react/shallow";
 import { shortTime } from "../lib/presentation";
 import { errorText, useHelmStore, withoutSecretRequest, type HelmState } from "../store/useHelmStore";
-import { cx, openExternal, Pill, Spinner, useAction } from "./ui";
+import { cx, openInHelm, Pill, Spinner, useAction } from "./ui";
 
 /** Plain-English reassurance shown under every secure-input card. */
 export function secretDeliveryCaption(delivery: SecretRequest["delivery"]): string {
@@ -119,7 +119,7 @@ export function SecretRequestCard({ request, compact = false, showThreadLink = f
         <time className="shrink-0 text-2xs text-fg-3 tnum">{shortTime(request.createdAt)}</time>
       </header>
       {(request.url || (showThreadLink && request.threadId)) && <div className="flex flex-wrap gap-2">
-        {request.url && <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void openExternal(request.url!).catch((error) => useHelmStore.getState().notify(errorText(error)))}>
+        {request.url && <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void openInHelm(request.url!).catch((error) => useHelmStore.getState().notify(errorText(error)))}>
           Open setup page <ArrowUpRight size={12} /></button>}
         {showThreadLink && request.threadId && <button type="button" className="btn btn-ghost h-7 px-2 text-xs" onClick={() => openThread(request.threadId!)}>
           <MessageSquare size={12} /> Open thread</button>}

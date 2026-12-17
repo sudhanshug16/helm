@@ -5,7 +5,7 @@ import { ReasoningEffort } from "./agents";
 /**
  * Helm's internal / background model (synced setting `agents.internalModel`):
  * what `AgentRuntime.complete()` uses for one-shot internal work (Memory Writer,
- * Habit Learner, Authorization Judge, Studio suggestions). Never a chat model.
+ * chat titles, Studio suggestions). Never a chat model.
  *
  * - `codex` (default): the shared `codex app-server` with `gpt-6-luna`, low effort, priority tier.
  * - `acp`: a warm, bare ACP session (preset or custom command).
@@ -90,5 +90,5 @@ export function mergeInternalModelConfig(base: InternalModelConfig, patch: Inter
 }
 
 /** Purposes with a dedicated hidden `system_internal` thread (any other string is allowed too). */
-export const INTERNAL_PURPOSES = ["memory_writer", "habit_learner", "authz_judge", "studio_suggest", "chat_title"] as const;
+export const INTERNAL_PURPOSES = ["memory_writer", "studio_suggest", "chat_title"] as const;
 export type InternalPurpose = (typeof INTERNAL_PURPOSES)[number] | (string & {});
