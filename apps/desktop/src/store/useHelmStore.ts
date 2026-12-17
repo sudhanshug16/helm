@@ -275,6 +275,8 @@ interface HelmStore extends Snapshot {
   startLocalPod(): Promise<LocalPodStatus | null>;
   /** Stop the helmd this app started (an external helmd keeps running). */
   stopLocalPod(): Promise<LocalPodStatus | null>;
+  /** Stop a hung helmd holding the local port (never a non-helmd process), start a fresh one and connect. */
+  forceRestartLocalPod(): Promise<LocalPodStatus | null>;
   setLocalPodAutoStart(enabled: boolean): void;
   /** idle: never tried / disconnected · connecting: first attempt · offline: retrying in the background · live: connected. */
   mode: ConnectionMode;
@@ -859,6 +861,32 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     podProbes: { ...state.podProbes, ...Object.fromEntries(probes.map((probe) => [probe.baseUrl, probe])) },
     podLatencies: { ...state.podLatencies, ...Object.fromEntries(probes.flatMap((probe) => probe.ok && probe.latencyMs !== undefined ? [[probe.baseUrl, probe.latencyMs]] : [])) },
   }));
+  /** Start (`ensure`) or force-restart helmd on this computer, then connect once it answers. */
+  const bootLocalPod = async (action: "ensure" | "forceRestart"): Promise<LocalPodStatus | null> => {
+    const runtime = get().localPodRuntime;
+    if (!isMainWindow() || !runtime.available() || get().startingLocalPod) return get().localPod;
+    set({ startingLocalPod: true });
+    const verb = action === "forceRestart" ? "restart" : "start";
+    try {
+      const localPod = await runtime[action]();
+      set({ localPod });
+      if (!localPod.running) {
+        get().notify(`Could not ${verb} Helm on this computer${localPod.error ? `: ${localPod.error.split("\n")[0]}` : "."}`);
+        return localPod;
+      }
+      const { mode, origin, podMode, podConfig } = get();
+      const pinnedRemote = podMode === "pinned" && !!podConfig.pinnedUrl && !isLoopbackUrl(podConfig.pinnedUrl) && mode === "live";
+      if (!pinnedRemote && !(mode === "live" && origin === LOCAL_POD_URL)) {
+        get().connect(LOCAL_POD_URL, undefined, mode === "live" ? { notice: "Connected to this computer" } : undefined);
+      }
+      return localPod;
+    } catch (error) {
+      get().notify(`Could not ${verb} Helm on this computer: ${errorText(error)}`);
+      return get().localPod;
+    } finally {
+      set({ startingLocalPod: false });
+    }
+  };
   const podName = (baseUrl: string, podId?: string) => {
     const { podConfig, pods } = get();
     return (podId && pods.find((pod) => pod.id === podId)?.name)
@@ -1580,30 +1608,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ localPod });
       return localPod;
     },
-    startLocalPod: async () => {
-      const runtime = get().localPodRuntime;
-      if (!isMainWindow() || !runtime.available() || get().startingLocalPod) return get().localPod;
-      set({ startingLocalPod: true });
-      try {
-        const localPod = await runtime.ensure();
-        set({ localPod });
-        if (!localPod.running) {
-          get().notify(`Could not start Helm on this computer${localPod.error ? `: ${localPod.error.split("\n")[0]}` : "."}`);
-          return localPod;
-        }
-        const { mode, origin, podMode, podConfig } = get();
-        const pinnedRemote = podMode === "pinned" && !!podConfig.pinnedUrl && !isLoopbackUrl(podConfig.pinnedUrl) && mode === "live";
-        if (!pinnedRemote && !(mode === "live" && origin === LOCAL_POD_URL)) {
-          get().connect(LOCAL_POD_URL, undefined, mode === "live" ? { notice: "Connected to this computer" } : undefined);
-        }
-        return localPod;
-      } catch (error) {
-        get().notify(`Could not start Helm on this computer: ${errorText(error)}`);
-        return get().localPod;
-      } finally {
-        set({ startingLocalPod: false });
-      }
-    },
+    startLocalPod: () => bootLocalPod("ensure"),
+    forceRestartLocalPod: () => bootLocalPod("forceRestart"),
     stopLocalPod: async () => {
       const runtime = get().localPodRuntime;
       if (!runtime.available()) return null;

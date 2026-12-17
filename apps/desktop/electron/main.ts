@@ -491,6 +491,7 @@ function registerIpc(): void {
   handle(IPC.localPodStatus, () => sidecar.status());
   handle(IPC.localPodEnsure, () => sidecar.ensure());
   handle(IPC.localPodStop, () => sidecar.stop());
+  handle(IPC.localPodForceRestart, () => sidecar.forceRestart());
 
   const updaterHost = () => ({
     version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,

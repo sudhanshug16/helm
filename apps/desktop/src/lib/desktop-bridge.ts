@@ -36,6 +36,10 @@ export interface DesktopLocalPodStatus {
   pid?: number;
   binaryPath?: string;
   error?: string;
+  unresponsive?: boolean;
+  otherService?: boolean;
+  blockingPid?: number;
+  blockingCommand?: string;
 }
 
 export interface DesktopClientInfo { version: string; os: string; arch: string; canSelfUpdate: boolean }
@@ -466,7 +470,7 @@ export interface HelmDesktopBridge {
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
   externalUrl(url: string, open: boolean): Promise<void>;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };
-  localPod: { status(): Promise<DesktopLocalPodStatus>; ensure(): Promise<DesktopLocalPodStatus>; stop(): Promise<DesktopLocalPodStatus> };
+  localPod: { status(): Promise<DesktopLocalPodStatus>; ensure(): Promise<DesktopLocalPodStatus>; stop(): Promise<DesktopLocalPodStatus>; forceRestart(): Promise<DesktopLocalPodStatus> };
   updates: {
     clientInfo(): Promise<DesktopClientInfo>;
     apply(input: DesktopApplyUpdateInput): Promise<void>;

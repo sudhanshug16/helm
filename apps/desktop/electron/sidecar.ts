@@ -6,10 +6,10 @@
  * the child it spawned itself: an externally started helmd (CLI, service,
  * another app) is reused and never killed.
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readSync, statSync, fstatSync, accessSync, constants } from "node:fs";
 import { request } from "node:http";
-import { delimiter, join, posix } from "node:path";
+import { basename, delimiter, join, posix } from "node:path";
 import { diag } from "./diagnostics";
 import { dataDir } from "./pods";
 
@@ -32,6 +32,14 @@ export interface LocalPodStatus {
   pid?: number;
   binaryPath?: string;
   error?: string;
+  /** Something holds the port but never answers `/health` (a hung helmd, usually). */
+  unresponsive?: boolean;
+  /** A non-helmd HTTP service answers on the port. */
+  otherService?: boolean;
+  /** PID of the process holding the port, when it could be identified. */
+  blockingPid?: number;
+  /** Command name of that process (`helmd`, `node`, ...). */
+  blockingCommand?: string;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -127,23 +135,173 @@ export function isHelmHealthResponse(status: number, body: string): boolean {
   }
 }
 
-/** `GET /health` on loopback with tight timeouts. */
-export function probeLocalHealth(port = LOCAL_PORT, timeoutMs = 750): Promise<boolean> {
+/**
+ * What answers on the loopback port:
+ * - `healthy`: helmd's `/health` (HTTP 200, `"service":"helmd"`)
+ * - `stopped`: connection refused, nothing listens
+ * - `unresponsive`: something accepted the connection (or the attempt timed out) but `/health` never answered
+ * - `other_service`: an HTTP server that is not helmd
+ */
+export type LocalHealthState = "healthy" | "stopped" | "unresponsive" | "other_service";
+
+/** `GET /health` on loopback with tight timeouts, classified (see `LocalHealthState`). */
+export function probeLocalHealthState(port = LOCAL_PORT, timeoutMs = 750): Promise<LocalHealthState> {
   return new Promise((resolve) => {
-    const req = request({ host: "127.0.0.1", port, path: "/health", method: "GET", timeout: timeoutMs, headers: { connection: "close" } }, (res) => {
+    let settled = false;
+    let connected = false;
+    let timedOut = false;
+    const done = (state: LocalHealthState) => {
+      if (settled) return;
+      settled = true;
+      resolve(state);
+    };
+    const req = request({ host: "127.0.0.1", port, path: "/health", method: "GET", timeout: timeoutMs, agent: false, headers: { connection: "close" } }, (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => {
         body += chunk;
-        if (body.length > 64 * 1024) req.destroy();
+        if (body.length > 64 * 1024) { body = ""; req.destroy(); done("other_service"); }
       });
-      res.on("end", () => resolve(isHelmHealthResponse(res.statusCode ?? 0, body)));
-      res.on("error", () => resolve(false));
+      res.on("end", () => done(isHelmHealthResponse(res.statusCode ?? 0, body) ? "healthy" : "other_service"));
+      // Headers arrived, then the body stalled or the socket died.
+      res.on("error", () => done(timedOut ? "unresponsive" : "other_service"));
+      res.on("aborted", () => done(timedOut ? "unresponsive" : "other_service"));
     });
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => resolve(false));
+    req.on("socket", (socket) => {
+      if (!socket.connecting) connected = true;
+      socket.once("connect", () => { connected = true; });
+    });
+    req.on("timeout", () => {
+      timedOut = true;
+      req.destroy();
+      done("unresponsive");
+    });
+    req.on("error", (error: NodeJS.ErrnoException) => {
+      if (timedOut) return done("unresponsive");
+      if (error.code === "ECONNREFUSED") return done("stopped");
+      if (!connected) return done("stopped");
+      // Connected, then the reply was not HTTP (parse error) or the peer hung up without one.
+      done(error.code?.startsWith("HPE_") ? "other_service" : "unresponsive");
+    });
     req.end();
   });
+}
+
+/** `GET /health` on loopback with tight timeouts: true only for a healthy helmd. */
+export async function probeLocalHealth(port = LOCAL_PORT, timeoutMs = 750): Promise<boolean> {
+  return (await probeLocalHealthState(port, timeoutMs)) === "healthy";
+}
+
+/* ------------------------------------------------------------------------ */
+/* Port holder                                                              */
+/* ------------------------------------------------------------------------ */
+
+export interface PortHolder {
+  pid: number;
+  command?: string;
+  /** The process is a helmd binary (safe for Force restart to stop). */
+  isHelmd: boolean;
+}
+
+/** Runs a command and resolves its stdout, or undefined if it is missing / fails / times out. Never throws. */
+export type CommandRunner = (command: string, args: readonly string[]) => Promise<string | undefined>;
+
+export const runCommand: CommandRunner = (command, args) => new Promise((resolve) => {
+  try {
+    execFile(command, [...args], { timeout: 2000, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      // lsof exits 1 with partial output when some fds are unreadable: keep what it printed.
+      const out = typeof stdout === "string" ? stdout : "";
+      resolve(out.trim() ? out : error ? undefined : out);
+    });
+  } catch {
+    resolve(undefined);
+  }
+});
+
+/** `helmd`, `helmd.exe`, `/Applications/Helm.app/.../helmd` → helmd. */
+export function isHelmdCommand(command: string | undefined): boolean {
+  if (!command) return false;
+  const name = basename(command.trim().replace(/\\/g, "/")).toLowerCase();
+  return name === "helmd" || name === "helmd.exe";
+}
+
+/** `lsof -Fpc` output: `p<pid>` / `c<command>` field lines. */
+export function parseLsof(output: string): { pid: number; command?: string } | undefined {
+  let pid: number | undefined;
+  let command: string | undefined;
+  for (const line of output.split(/\r?\n/)) {
+    if (line.startsWith("p")) {
+      if (pid !== undefined) break;
+      const value = Number(line.slice(1));
+      if (Number.isInteger(value) && value > 0) pid = value;
+    } else if (line.startsWith("c") && pid !== undefined && command === undefined) {
+      command = line.slice(1).trim() || undefined;
+    }
+  }
+  return pid === undefined ? undefined : { pid, ...(command && { command }) };
+}
+
+/** `ss -ltnpH` output: `users:(("helmd",pid=1234,fd=3))`. */
+export function parseSs(output: string, port: number): { pid: number; command?: string } | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    if (!new RegExp(`[:.]${port}\\s`).test(`${line} `)) continue;
+    const match = /\(\("([^"]*)",pid=(\d+)/.exec(line);
+    if (match) return { pid: Number(match[2]), ...(match[1] && { command: match[1] }) };
+  }
+  return undefined;
+}
+
+/** `netstat -ano -p TCP` output: `TCP  127.0.0.1:4242  0.0.0.0:0  LISTENING  1234`. */
+export function parseNetstat(output: string, port: number): number | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5 || !/^TCP$/i.test(cols[0]!) || !/LISTEN/i.test(cols[3]!)) continue;
+    if (!cols[1]!.endsWith(`:${port}`)) continue;
+    const pid = Number(cols[4]);
+    if (Number.isInteger(pid) && pid > 0) return pid;
+  }
+  return undefined;
+}
+
+/** `tasklist /FO CSV /NH` output: `"helmd.exe","1234",...`. */
+export function parseTasklist(output: string): string | undefined {
+  const match = /^"([^"]+)"/m.exec(output.trim());
+  return match?.[1];
+}
+
+/**
+ * Best-effort: which process listens on `port`? Uses `lsof` (macOS/Linux), then
+ * `ss` (Linux), or `netstat` + `tasklist` (Windows). Returns undefined when the
+ * tools are missing or nothing is found; never throws.
+ */
+export async function inspectPortHolder(port = LOCAL_PORT, run: CommandRunner = runCommand, platform: NodeJS.Platform = process.platform): Promise<PortHolder | undefined> {
+  try {
+    let found: { pid: number; command?: string } | undefined;
+    if (platform === "win32") {
+      const netstat = await run("netstat", ["-ano", "-p", "TCP"]);
+      const pid = netstat ? parseNetstat(netstat, port) : undefined;
+      if (pid === undefined) return undefined;
+      const tasks = await run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
+      const command = tasks ? parseTasklist(tasks) : undefined;
+      found = { pid, ...(command && { command }) };
+    } else {
+      const lsof = await run("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpc"]);
+      found = lsof ? parseLsof(lsof) : undefined;
+      if (!found && platform === "linux") {
+        const ss = await run("ss", ["-ltnpH", `sport = :${port}`]);
+        found = ss ? parseSs(ss, port) : undefined;
+      }
+      if (found && !isHelmdCommand(found.command)) {
+        // lsof truncates names (and ss may omit them): ask ps for the full executable name.
+        const comm = (await run("ps", ["-o", "comm=", "-p", String(found.pid)]))?.trim();
+        if (comm) found = { ...found, command: isHelmdCommand(comm) ? comm : found.command ?? comm };
+      }
+    }
+    if (!found) return undefined;
+    return { pid: found.pid, ...(found.command && { command: found.command }), isHelmd: isHelmdCommand(found.command) };
+  } catch {
+    return undefined;
+  }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -170,14 +328,23 @@ export function stderrErrorLines(tail: string | undefined, max = 5): string[] {
     .slice(-max).map((line) => line.slice(0, 400));
 }
 
-export function logTail(path: string): string | undefined {
+/**
+ * The last `LOG_TAIL_BYTES` of helmd's log, starting no earlier than `fromOffset`
+ * (the log size right before a spawn), so lines from earlier runs never show up
+ * in a startup error.
+ */
+export function logTail(path: string, fromOffset = 0): string | undefined {
   try {
     const fd = openSync(path, "r");
     try {
       const size = fstatSync(fd).size;
-      const length = Math.min(size, LOG_TAIL_BYTES);
+      // Truncated since (offset past the end): everything left is new.
+      const from = fromOffset > size ? 0 : Math.max(0, fromOffset);
+      const start = Math.max(from, size - LOG_TAIL_BYTES);
+      const length = size - start;
+      if (length <= 0) return undefined;
       const buffer = Buffer.alloc(length);
-      readSync(fd, buffer, 0, length, size - length);
+      readSync(fd, buffer, 0, length, start);
       const text = buffer.toString("utf8").trim();
       return text || undefined;
     } finally {
@@ -195,16 +362,38 @@ export function logTail(path: string): string | undefined {
 interface Managed {
   child: ChildProcess;
   binary: string;
+  /** Log size right before this spawn: startup errors only show bytes written after it. */
+  logOffset: number;
   exited?: { code: number | null; signal: NodeJS.Signals | null };
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** `process.kill(pid, 0)`: EPERM still means the process exists. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 export interface SidecarOptions {
   port?: number;
   findBinary?: () => string | undefined;
+  /** Legacy boolean probe (true = healthy helmd, false = nothing listening). Ignored when `probeState` is set. */
   probe?: (port: number) => Promise<boolean>;
+  probeState?: (port: number) => Promise<LocalHealthState>;
+  /** Who holds the port (`inspectPortHolder` by default). */
+  inspectPort?: (port: number) => Promise<PortHolder | undefined>;
+  /** Signal a PID that is not our child (Force restart of a verified hung helmd). */
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  isAlive?: (pid: number) => boolean;
   startTimeoutMs?: number;
+  /** SIGTERM → SIGKILL grace for Force restart, and how long to wait for the port to free up. */
+  stopGraceMs?: number;
+  portFreeTimeoutMs?: number;
   /** Extra env for the helmd child, read at spawn time (crash-reporting DSN / `HELM_TELEMETRY=0`). */
   env?: () => Record<string, string>;
 }
@@ -214,19 +403,31 @@ export class Sidecar {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly port: number;
   private readonly findBinary: () => string | undefined;
-  private readonly probe: (port: number) => Promise<boolean>;
+  private readonly probe: (port: number) => Promise<LocalHealthState>;
+  private readonly inspectPort: (port: number) => Promise<PortHolder | undefined>;
+  private readonly killPid: (pid: number, signal: NodeJS.Signals) => void;
+  private readonly isAlive: (pid: number) => boolean;
   private readonly startTimeoutMs: number;
+  private readonly stopGraceMs: number;
+  private readonly portFreeTimeoutMs: number;
   private readonly extraEnv: () => Record<string, string>;
 
   constructor(opts: SidecarOptions = {}) {
     this.port = opts.port ?? LOCAL_PORT;
     this.findBinary = opts.findBinary ?? findHelmdBinary;
-    this.probe = opts.probe ?? ((port) => probeLocalHealth(port));
+    const legacy = opts.probe;
+    this.probe = opts.probeState
+      ?? (legacy ? async (port) => (await legacy(port) ? "healthy" : "stopped") : (port) => probeLocalHealthState(port));
+    this.inspectPort = opts.inspectPort ?? ((port) => inspectPortHolder(port));
+    this.killPid = opts.kill ?? ((pid, signal) => { process.kill(pid, signal); });
+    this.isAlive = opts.isAlive ?? pidAlive;
     this.startTimeoutMs = opts.startTimeoutMs ?? START_TIMEOUT_MS;
+    this.stopGraceMs = opts.stopGraceMs ?? STOP_GRACE_MS;
+    this.portFreeTimeoutMs = opts.portFreeTimeoutMs ?? 3000;
     this.extraEnv = opts.env ?? (() => ({}));
   }
 
-  /** One operation at a time (status / ensure / stop never interleave). */
+  /** One operation at a time (status / ensure / stop / forceRestart never interleave). */
   private serial<T>(op: () => Promise<T>): Promise<T> {
     const next = this.queue.then(op, op);
     this.queue = next.catch(() => undefined);
@@ -235,6 +436,10 @@ export class Sidecar {
 
   private reap() {
     if (this.managed?.exited) this.managed = undefined;
+  }
+
+  private liveManaged(): Managed | undefined {
+    return this.managed && !this.managed.exited ? this.managed : undefined;
   }
 
   private statusFor(running: boolean): LocalPodStatus {
@@ -247,51 +452,96 @@ export class Sidecar {
     };
   }
 
+  /** Who holds the port: the OS answer, else our own child. */
+  private async holder(): Promise<PortHolder | undefined> {
+    const found = await this.inspectPort(this.port).catch(() => undefined);
+    if (found) return found;
+    const pid = this.liveManaged()?.child.pid;
+    return pid === undefined ? undefined : { pid, command: "helmd", isHelmd: true };
+  }
+
+  /** Port taken by something that is not a healthy helmd: report it, never spawn a duplicate (EADDRINUSE). */
+  private async blockedStatus(state: "unresponsive" | "other_service", holder?: PortHolder): Promise<LocalPodStatus> {
+    holder ??= await this.holder();
+    const own = holder !== undefined && holder.pid === this.liveManaged()?.child.pid;
+    const helmd = holder?.isHelmd || own;
+    const who = holder ? `${holder.command ?? "unknown"}, PID ${holder.pid}` : undefined;
+    const error = state === "unresponsive"
+      ? helmd
+        ? `An unresponsive helmd process (PID ${holder!.pid}) is holding port ${this.port}.`
+        : who
+          ? `Another process (${who}) is holding port ${this.port} and not answering.`
+          : `A process is holding port ${this.port} but not answering /health.`
+      : who
+        ? `Another process (${who}) is using port ${this.port}.`
+        : `Another service is using port ${this.port}.`;
+    return {
+      ...this.statusFor(false),
+      ...(state === "unresponsive" ? { unresponsive: true } : { otherService: true }),
+      ...(holder && { blockingPid: holder.pid }),
+      ...(holder?.command && { blockingCommand: holder.command }),
+      error,
+    };
+  }
+
   status(): Promise<LocalPodStatus> {
     return this.serial(async () => {
       this.reap();
-      return this.statusFor(await this.probe(this.port));
+      const state = await this.probe(this.port);
+      if (state === "unresponsive" || state === "other_service") return this.blockedStatus(state);
+      return this.statusFor(state === "healthy");
     });
   }
 
   ensure(): Promise<LocalPodStatus> {
-    return this.serial(async () => {
-      this.reap();
-      // Already answering (ours or external): never spawn a duplicate.
-      if (await this.probe(this.port)) return this.statusFor(true);
-      // Our child is alive but not healthy yet (still booting): wait for it instead of spawning again.
-      if (!this.managed) {
-        const binary = this.findBinary();
-        if (!binary) return { bundled: false, running: false, managed: false, url: localUrl(this.port), error: "Bundled helmd binary not found." };
-        try {
-          this.managed = this.spawn(binary);
-        } catch (error) {
-          diag.error("sidecar", "helmd spawn failed", { error });
-          return { bundled: true, running: false, managed: false, url: localUrl(this.port), binaryPath: binary, error: error instanceof Error ? error.message : String(error) };
-        }
+    return this.serial(() => this.ensureNow());
+  }
+
+  private async ensureNow(): Promise<LocalPodStatus> {
+    this.reap();
+    const state = await this.probe(this.port);
+    // Already answering (ours or external): never spawn a duplicate.
+    if (state === "healthy") return this.statusFor(true);
+    // Something else holds the port (a hung helmd, another app): spawning would only crash with EADDRINUSE.
+    if (state === "other_service" || (state === "unresponsive" && !this.liveManaged())) {
+      const status = await this.blockedStatus(state);
+      diag.warn("sidecar", "port blocked, not spawning helmd", { port: this.port, state, pid: status.blockingPid, command: status.blockingCommand });
+      return status;
+    }
+    // Our child is alive but not healthy yet (still booting): wait for it instead of spawning again.
+    if (!this.managed) {
+      const binary = this.findBinary();
+      if (!binary) return { bundled: false, running: false, managed: false, url: localUrl(this.port), error: "Bundled helmd binary not found." };
+      try {
+        this.managed = this.spawn(binary);
+      } catch (error) {
+        diag.error("sidecar", "helmd spawn failed", { error });
+        return { bundled: true, running: false, managed: false, url: localUrl(this.port), binaryPath: binary, error: error instanceof Error ? error.message : String(error) };
       }
-      const deadline = Date.now() + this.startTimeoutMs;
-      for (;;) {
-        if (await this.probe(this.port)) return this.statusFor(true);
-        const managed = this.managed;
-        if (managed?.exited) {
-          this.managed = undefined;
-          const exit = managed.exited.signal ? `signal ${managed.exited.signal}` : `exit status: ${managed.exited.code}`;
-          const path = logPath();
-          const tail = path ? logTail(path) : undefined;
-          diag.error("sidecar", "helmd exited during startup", { code: managed.exited.code, signal: managed.exited.signal, stderr: stderrErrorLines(tail) });
-          return {
-            bundled: true, running: false, managed: false, url: localUrl(this.port), binaryPath: managed.binary,
-            error: tail ? `helmd exited (${exit}).\n${tail}` : `helmd exited (${exit}).`,
-          };
-        }
-        if (Date.now() >= deadline) {
-          diag.warn("sidecar", "helmd start timed out", { timeoutMs: this.startTimeoutMs, port: this.port });
-          return { ...this.statusFor(false), error: `helmd did not answer on 127.0.0.1:${this.port} within ${Math.round(this.startTimeoutMs / 1000)}s.` };
-        }
-        await sleep(POLL_INTERVAL_MS);
+    }
+    const deadline = Date.now() + this.startTimeoutMs;
+    for (;;) {
+      const current = await this.probe(this.port);
+      if (current === "healthy") return this.statusFor(true);
+      const managed = this.managed;
+      if (managed?.exited) {
+        this.managed = undefined;
+        const exit = managed.exited.signal ? `signal ${managed.exited.signal}` : `exit status: ${managed.exited.code}`;
+        const path = logPath();
+        const tail = path ? logTail(path, managed.logOffset) : undefined;
+        diag.error("sidecar", "helmd exited during startup", { code: managed.exited.code, signal: managed.exited.signal, stderr: stderrErrorLines(tail) });
+        return {
+          bundled: true, running: false, managed: false, url: localUrl(this.port), binaryPath: managed.binary,
+          error: tail ? `helmd exited (${exit}).\n${tail}` : `helmd exited (${exit}).`,
+        };
       }
-    });
+      if (Date.now() >= deadline) {
+        diag.warn("sidecar", "helmd start timed out", { timeoutMs: this.startTimeoutMs, port: this.port, state: current });
+        if (current === "unresponsive" || current === "other_service") return this.blockedStatus(current);
+        return { ...this.statusFor(false), error: `helmd did not answer on 127.0.0.1:${this.port} within ${Math.round(this.startTimeoutMs / 1000)}s.` };
+      }
+      await sleep(POLL_INTERVAL_MS);
+    }
   }
 
   /** Stop the helmd this app started; an external helmd is left alone. */
@@ -302,23 +552,110 @@ export class Sidecar {
       this.managed = undefined;
       if (managed) {
         diag.info("sidecar", "stopping helmd", { pid: managed.child.pid });
-        await terminate(managed);
+        await terminate(managed, this.stopGraceMs);
       }
-      return this.statusFor(await this.probe(this.port));
+      const state = await this.probe(this.port);
+      if (state === "unresponsive" || state === "other_service") return this.blockedStatus(state);
+      return this.statusFor(state === "healthy");
     });
+  }
+
+  /**
+   * Force restart: stop whatever helmd holds the port (our child, or a process
+   * verified as helmd), wait for the port to free, then start a fresh helmd.
+   * Never kills a process that is not helmd: that returns an error naming it.
+   */
+  forceRestart(): Promise<LocalPodStatus> {
+    return this.serial(async () => {
+      this.reap();
+      const own = this.liveManaged();
+      const holder = await this.inspectPort(this.port).catch(() => undefined);
+      if (holder && !holder.isHelmd && holder.pid !== own?.child.pid) {
+        diag.warn("sidecar", "force restart refused: port held by another process", { port: this.port, pid: holder.pid, command: holder.command });
+        const state = await this.probe(this.port);
+        const base = await this.blockedStatus(state === "other_service" ? "other_service" : "unresponsive", holder);
+        return {
+          ...base,
+          error: `Port ${this.port} is held by ${holder.command ?? "another process"} (PID ${holder.pid}), which is not helmd. Helm will not stop it; quit that app or free the port.`,
+        };
+      }
+      if (own) {
+        diag.info("sidecar", "force restart: stopping managed helmd", { pid: own.child.pid });
+        this.managed = undefined;
+        await terminate(own, this.stopGraceMs);
+      }
+      if (holder && holder.pid !== own?.child.pid) {
+        diag.info("sidecar", "force restart: stopping helmd holding the port", { pid: holder.pid, command: holder.command });
+        const stopped = await this.terminatePid(holder.pid);
+        if (!stopped) {
+          return { ...(await this.blockedStatus("unresponsive", holder)), error: `Could not stop helmd (PID ${holder.pid}) holding port ${this.port}.` };
+        }
+      }
+      if (!holder && !own) {
+        const state = await this.probe(this.port);
+        if (state !== "stopped" && state !== "healthy") {
+          // Cannot verify what holds the port, so do not kill anything.
+          const base = await this.blockedStatus(state);
+          return { ...base, error: `${base.error} Helm could not identify the process, so it was not stopped.` };
+        }
+      }
+      if (!(await this.waitForPortFree())) {
+        const state = await this.probe(this.port);
+        if (state === "unresponsive" || state === "other_service") return this.blockedStatus(state);
+      }
+      return this.ensureNow();
+    });
+  }
+
+  /** SIGTERM, a grace period, then SIGKILL. True once the PID is gone. */
+  private async terminatePid(pid: number): Promise<boolean> {
+    const waitGone = async (ms: number) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        if (!this.isAlive(pid)) return true;
+        await sleep(50);
+      }
+      return !this.isAlive(pid);
+    };
+    try { this.killPid(pid, "SIGTERM"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+      diag.warn("sidecar", "SIGTERM failed", { pid, error });
+    }
+    if (await waitGone(this.stopGraceMs)) return true;
+    try { this.killPid(pid, "SIGKILL"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+      diag.warn("sidecar", "SIGKILL failed", { pid, error });
+    }
+    return waitGone(1000);
+  }
+
+  /** Until nothing listens on the port (true) or the timeout passes (false). */
+  private async waitForPortFree(): Promise<boolean> {
+    const deadline = Date.now() + this.portFreeTimeoutMs;
+    for (;;) {
+      const state = await this.probe(this.port);
+      if (state === "stopped") return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(POLL_INTERVAL_MS);
+    }
   }
 
   /** App exit: stop our child, if any (never an external helmd). */
   async shutdownManaged(): Promise<void> {
     const managed = this.managed;
     this.managed = undefined;
-    if (managed && !managed.exited) await terminate(managed);
+    if (managed && !managed.exited) await terminate(managed, this.stopGraceMs);
   }
 
   private spawn(binary: string): Managed {
     const path = logPath();
     let fd: number | undefined;
     try { fd = path ? openLog(path) : undefined; } catch { fd = undefined; }
+    // Append mode: the current size is where this run starts (0 when openLog truncated or created it).
+    let logOffset = 0;
+    if (fd !== undefined) {
+      try { logOffset = fstatSync(fd).size; } catch { logOffset = 0; }
+    }
     let child: ChildProcess;
     try {
       child = spawn(binary, [], {
@@ -332,14 +669,14 @@ export class Sidecar {
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
-    const managed: Managed = { child, binary };
+    const managed: Managed = { child, binary, logOffset };
     const startedAt = Date.now();
     diag.info("sidecar", "helmd spawned", { pid: child.pid, port: this.port, binary });
     child.once("exit", (code, signal) => {
       managed.exited = { code, signal };
       const clean = code === 0 || signal === "SIGTERM";
       diag[clean ? "info" : "error"]("sidecar", "helmd exited", {
-        code, signal, uptimeMs: Date.now() - startedAt, ...(!clean && path ? { stderr: stderrErrorLines(logTail(path)) } : {}),
+        code, signal, uptimeMs: Date.now() - startedAt, ...(!clean && path ? { stderr: stderrErrorLines(logTail(path, logOffset)) } : {}),
       });
     });
     child.once("error", (error) => {
@@ -351,14 +688,14 @@ export class Sidecar {
 }
 
 /** SIGTERM with a grace period, then SIGKILL. Waits for exit, so no zombie lingers. */
-async function terminate(managed: Managed): Promise<void> {
+async function terminate(managed: Managed, graceMs = STOP_GRACE_MS): Promise<void> {
   if (managed.exited) return;
   const exited = new Promise<void>((resolve) => {
     if (managed.exited) return resolve();
     managed.child.once("exit", () => resolve());
   });
   managed.child.kill(process.platform === "win32" ? undefined : "SIGTERM");
-  const graceful = await Promise.race([exited.then(() => true), sleep(STOP_GRACE_MS).then(() => false)]);
+  const graceful = await Promise.race([exited.then(() => true), sleep(graceMs).then(() => false)]);
   if (graceful) return;
   managed.child.kill("SIGKILL");
   await Promise.race([exited, sleep(1000)]);

@@ -16,6 +16,13 @@ export interface LocalPodStatus {
   pid?: number;
   binaryPath?: string;
   error?: string;
+  /** A process holds 127.0.0.1:4242 but never answers `/health` (a hung helmd, usually): offer Force restart. */
+  unresponsive?: boolean;
+  /** A non-helmd service answers on the port. */
+  otherService?: boolean;
+  /** PID / command of the process holding the port, when known. */
+  blockingPid?: number;
+  blockingCommand?: string;
 }
 
 /** The Electron bridge (injectable so tests can drive the store without Helm Desktop). */
@@ -25,6 +32,8 @@ export interface LocalPodRuntime {
   status(): Promise<LocalPodStatus>;
   ensure(): Promise<LocalPodStatus>;
   stop(): Promise<LocalPodStatus>;
+  /** Stop a hung helmd holding the port (never a non-helmd process) and start a fresh one. */
+  forceRestart(): Promise<LocalPodStatus>;
 }
 
 export const LOCAL_POD_URL = DEFAULT_DAEMON;
@@ -44,14 +53,20 @@ function parseStatus(raw: unknown): LocalPodStatus {
     ...(typeof input.pid === "number" && { pid: input.pid }),
     ...(typeof input.binaryPath === "string" && { binaryPath: input.binaryPath }),
     ...(typeof input.error === "string" && input.error && { error: input.error }),
+    ...(input.unresponsive === true && { unresponsive: true }),
+    ...(input.otherService === true && { otherService: true }),
+    ...(typeof input.blockingPid === "number" && { blockingPid: input.blockingPid }),
+    ...(typeof input.blockingCommand === "string" && input.blockingCommand && { blockingCommand: input.blockingCommand }),
   };
 }
 
-async function call(command: "status" | "ensure" | "stop"): Promise<LocalPodStatus> {
+async function call(command: "status" | "ensure" | "stop" | "forceRestart"): Promise<LocalPodStatus> {
   const bridge = getDesktopBridge();
   if (!bridge) return unavailableLocalPod();
   try {
-    return parseStatus(await bridge.localPod[command]());
+    const fn = bridge.localPod[command] as (() => Promise<unknown>) | undefined;
+    if (!fn) return unavailableLocalPod("Update Helm Desktop to use this action.");
+    return parseStatus(await fn());
   } catch (error) {
     return unavailableLocalPod(error instanceof Error ? error.message : String(error));
   }
@@ -60,12 +75,14 @@ async function call(command: "status" | "ensure" | "stop"): Promise<LocalPodStat
 export const localPodStatus = () => call("status");
 export const ensureLocalPod = () => call("ensure");
 export const stopLocalPod = () => call("stop");
+export const forceRestartLocalPod = () => call("forceRestart");
 
 export const desktopLocalPod: LocalPodRuntime = {
   available: () => isDesktop(),
   status: localPodStatus,
   ensure: ensureLocalPod,
   stop: stopLocalPod,
+  forceRestart: forceRestartLocalPod,
 };
 
 /** "Start automatically when Helm opens" (default on). */

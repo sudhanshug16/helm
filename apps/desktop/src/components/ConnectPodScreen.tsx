@@ -157,12 +157,12 @@ export function HubOnboardingSection({ defaultOpen = false }: { defaultOpen?: bo
 export function ConnectPodScreen() {
   const {
     origin, mode, probing, issue, issueCode, nextRetryAt, hasToken, findingPod, connect, retryNow, updatePodConfig,
-    localPod, startingLocalPod, startLocalPod, refreshLocalPodStatus,
+    localPod, startingLocalPod, startLocalPod, forceRestartLocalPod, refreshLocalPodStatus,
   } = useHelmStore(useShallow((state) => ({
     origin: state.origin, mode: state.mode, probing: state.probing, issue: state.issue, issueCode: state.issueCode,
     nextRetryAt: state.nextRetryAt, hasToken: state.hasToken, findingPod: state.findingPod, connect: state.connect, retryNow: state.retryNow,
     updatePodConfig: state.updatePodConfig, localPod: state.localPod, startingLocalPod: state.startingLocalPod,
-    startLocalPod: state.startLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus,
+    startLocalPod: state.startLocalPod, forceRestartLocalPod: state.forceRestartLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus,
   })));
   // Helm Desktop ships helmd: one click runs it here. Until the first status arrives, assume the bundle has it.
   const canStartLocal = localPod ? localPod.bundled : isDesktop();
@@ -224,10 +224,13 @@ export function ConnectPodScreen() {
             <RotateCw size={12} /> Retry</button>}
         </div>
         {canStartLocal && <section aria-label="This computer" className="mb-4 flex flex-col gap-2">
-          <button type="button" className="btn btn-primary btn-lg w-full" disabled={startingLocalPod} onClick={() => void startLocalPod()}>
+          {localPod?.unresponsive ? <button type="button" className="btn btn-danger btn-lg w-full" disabled={startingLocalPod} onClick={() => void forceRestartLocalPod()}>
+            {startingLocalPod ? <Spinner size={14} /> : <RotateCw size={14} />}
+            {startingLocalPod ? "Restarting…" : "Force restart on this computer"}
+          </button> : <button type="button" className="btn btn-primary btn-lg w-full" disabled={startingLocalPod} onClick={() => void startLocalPod()}>
             {startingLocalPod ? <Spinner size={14} className="text-primary-ink" /> : <Play size={14} />}
             {startingLocalPod ? "Starting…" : "Start on this computer"}
-          </button>
+          </button>}
           {localPod?.error && !startingLocalPod && !localPod.running && <p role="alert" className="line-clamp-3 text-xs text-bad selectable"
             title={localPod.error}>{localPod.error}</p>}
           <div className="mt-2 flex items-center gap-2">

@@ -36,6 +36,7 @@ const bridge: HelmDesktopBridge = {
     status: () => invoke(IPC.localPodStatus),
     ensure: () => invoke(IPC.localPodEnsure),
     stop: () => invoke(IPC.localPodStop),
+    forceRestart: () => invoke(IPC.localPodForceRestart),
   },
   updates: {
     clientInfo: () => invoke(IPC.clientInfo),

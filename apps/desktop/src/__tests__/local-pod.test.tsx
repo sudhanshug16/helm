@@ -17,7 +17,7 @@ if (!globalThis.localStorage) {
   });
 }
 
-const { ensureLocalPod, localPodStatus, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, stopLocalPod, desktopLocalPod } = await import("../lib/local-pod");
+const { ensureLocalPod, forceRestartLocalPod, localPodStatus, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, stopLocalPod, desktopLocalPod } = await import("../lib/local-pod");
 type LocalPodRuntime = import("../lib/local-pod").LocalPodRuntime;
 type LocalPodStatus = import("../lib/local-pod").LocalPodStatus;
 const { useHelmStore } = await import("../store/useHelmStore");
@@ -29,18 +29,21 @@ const { LocalEngineCard, localEngineState, SettingsLayout } = await import("../v
 const REMOTE = "http://100.75.158.99:4242";
 
 /** A fake sidecar: `ensure` "boots" helmd, after which 127.0.0.1:4242 answers `/health`. */
-function fakeRuntime(opts: { bundled?: boolean; failStart?: string } = {}) {
+function fakeRuntime(opts: { bundled?: boolean; failStart?: string; hung?: boolean } = {}) {
   const calls: string[] = [];
   let running = false;
+  let hung = opts.hung ?? false;
   const status = (): LocalPodStatus => ({
     bundled: opts.bundled ?? true, running, managed: running, url: LOCAL_POD_URL, ...(running && { pid: 4321 }),
-    ...(opts.failStart && !running && { error: opts.failStart }),
+    ...(hung && { unresponsive: true, blockingPid: 999, blockingCommand: "helmd", error: "An unresponsive helmd process (PID 999) is holding port 4242." }),
+    ...(opts.failStart && !running && !hung && { error: opts.failStart }),
   });
   const runtime: LocalPodRuntime = {
     available: () => true,
     status: async () => { calls.push("status"); return status(); },
-    ensure: async () => { calls.push("ensure"); if (!opts.failStart && (opts.bundled ?? true)) running = true; return status(); },
+    ensure: async () => { calls.push("ensure"); if (!hung && !opts.failStart && (opts.bundled ?? true)) running = true; return status(); },
     stop: async () => { calls.push("stop"); running = false; return status(); },
+    forceRestart: async () => { calls.push("forceRestart"); hung = false; running = true; return status(); },
   };
   return { runtime, calls, get running() { return running; } };
 }
@@ -96,7 +99,7 @@ describe("local-pod bridge", () => {
 
   test("outside Helm Desktop every call falls back safely", async () => {
     expect(desktopLocalPod.available()).toBe(false);
-    for (const status of [await localPodStatus(), await ensureLocalPod(), await stopLocalPod()]) {
+    for (const status of [await localPodStatus(), await ensureLocalPod(), await stopLocalPod(), await forceRestartLocalPod()]) {
       expect(status).toMatchObject({ bundled: false, running: false, managed: false, url: "http://127.0.0.1:4242" });
       expect(status.error).toBeString();
     }
@@ -189,6 +192,39 @@ describe("store: local engine", () => {
   });
 });
 
+describe("store: unresponsive local engine", () => {
+  test("ensure on a hung helmd reports it, notifies, and does not connect", async () => {
+    const fake = fakeRuntime({ hung: true });
+    useHelmStore.setState({ localPodRuntime: fake.runtime });
+    await useHelmStore.getState().startLocalPod();
+    expect(connected).toEqual([]);
+    expect(useHelmStore.getState().localPod).toMatchObject({ running: false, unresponsive: true, blockingPid: 999 });
+    expect(useHelmStore.getState().notices.at(-1)).toBe("Could not start Helm on this computer: An unresponsive helmd process (PID 999) is holding port 4242.");
+  });
+
+  test("forceRestartLocalPod restarts through the runtime and connects", async () => {
+    const fake = fakeRuntime({ hung: true });
+    useHelmStore.setState({ localPodRuntime: fake.runtime });
+    const pending = useHelmStore.getState().forceRestartLocalPod();
+    expect(useHelmStore.getState().startingLocalPod).toBe(true);
+    expect(await pending).toMatchObject({ running: true, managed: true });
+    expect(fake.calls).toEqual(["forceRestart"]);
+    expect(useHelmStore.getState().localPod?.unresponsive).toBeUndefined();
+    expect(useHelmStore.getState().startingLocalPod).toBe(false);
+    expect(connected).toEqual([DEFAULT_DAEMON]);
+  });
+
+  test("a refused force restart surfaces the error without connecting", async () => {
+    const refused: LocalPodStatus = { bundled: true, running: false, managed: false, url: LOCAL_POD_URL, unresponsive: true, blockingPid: 77, blockingCommand: "node",
+      error: "Port 4242 is held by node (PID 77), which is not helmd. Helm will not stop it; quit that app or free the port." };
+    const fake = fakeRuntime();
+    useHelmStore.setState({ localPodRuntime: { ...fake.runtime, forceRestart: async () => refused } });
+    expect(await useHelmStore.getState().forceRestartLocalPod()).toEqual(refused);
+    expect(connected).toEqual([]);
+    expect(useHelmStore.getState().notices.at(-1)).toBe(`Could not restart Helm on this computer: ${refused.error}`);
+  });
+});
+
 describe("ConnectPodScreen", () => {
   test("bundled: one-click start first, remote pods framed as optional, no CLI snippets", () => {
     renderState({ localPod: { bundled: true, running: false, managed: false, url: LOCAL_POD_URL } });
@@ -221,7 +257,39 @@ describe("Settings: Local engine panel", () => {
     expect(localEngineState({ bundled: true, running: true, managed: false, url: LOCAL_POD_URL }).label).toBe("Running externally");
   });
 
+  test("unresponsive / port-in-use labels (never Stopped)", () => {
+    expect(localEngineState({ bundled: true, running: false, managed: false, url: LOCAL_POD_URL, unresponsive: true })).toEqual({ label: "Unresponsive", tone: "bad" });
+    expect(localEngineState({ bundled: true, running: false, managed: false, url: LOCAL_POD_URL, otherService: true })).toEqual({ label: "Port in use", tone: "warn" });
+  });
+
   const noop = () => {};
+  test("unresponsive engine: Unresponsive badge, the blocking PID, and a one-click Force restart", () => {
+    let restarted = 0;
+    const pod: LocalPodStatus = { bundled: true, running: false, managed: false, url: LOCAL_POD_URL, unresponsive: true, blockingPid: 1234, blockingCommand: "helmd",
+      error: "An unresponsive helmd process (PID 1234) is holding port 4242." };
+    const html = renderToStaticMarkup(<LocalEngineCard pod={pod} starting={false} stopping={false} autoStart onStart={noop} onStop={noop} onAutoStart={noop}
+      onForceRestart={() => { restarted++; }} />);
+    expect(html).toContain("Unresponsive");
+    expect(html).not.toContain("Stopped");
+    expect(html).toContain("Force restart</button>");
+    expect(html).not.toContain("Start</button>");
+    expect(html).toContain("helmd, PID 1234");
+    expect(html).toContain("An unresponsive helmd process (PID 1234) is holding port 4242.");
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>(?:(?!<\/button>).)*Force restart<\/button>/);
+    expect(restarted).toBe(0);
+  });
+
+  test("port held by another app: Port in use, names the process, no Force restart", () => {
+    const pod: LocalPodStatus = { bundled: true, running: false, managed: false, url: LOCAL_POD_URL, otherService: true, blockingPid: 55, blockingCommand: "node",
+      error: "Another process (node, PID 55) is using port 4242." };
+    const html = renderToStaticMarkup(<LocalEngineCard pod={pod} starting={false} stopping={false} autoStart onStart={noop} onStop={noop} onAutoStart={noop} onForceRestart={noop} />);
+    expect(html).toContain("Port in use");
+    expect(html).toContain("node, PID 55");
+    expect(html).toContain("Another process (node, PID 55) is using port 4242.");
+    expect(html).not.toContain("Force restart");
+    expect(html).not.toContain("Stopped");
+  });
+
   test("managed engine shows Stop and the auto-start toggle", () => {
     const html = renderToStaticMarkup(<LocalEngineCard pod={{ bundled: true, running: true, managed: true, url: LOCAL_POD_URL, pid: 7 }}
       starting={false} stopping={false} autoStart onStart={noop} onStop={noop} onAutoStart={noop} />);

@@ -11,6 +11,7 @@ export const IPC = {
   localPodStatus: "helm:local-pod:status",
   localPodEnsure: "helm:local-pod:ensure",
   localPodStop: "helm:local-pod:stop",
+  localPodForceRestart: "helm:local-pod:force-restart",
   clientInfo: "helm:updates:client-info",
   applyUpdate: "helm:updates:apply",
   browserList: "helm:browser:list",
