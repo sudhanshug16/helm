@@ -1,15 +1,17 @@
-import type { PodBrowserTab } from "@helm/protocol";
+import type { PodBrowserTab, Thread } from "@helm/protocol";
 import { sortTabs } from "./browser";
+import { sidebarRecentChats } from "./chat-list";
 
 /**
  * Hierarchical ⌘1–9 / Ctrl+1–9 focus scope.
  *
  * - `"global"`: the number keys target the top-level sidebar items (Apps & Workspace, then Agents).
- * - `"item"`: the number keys are locked onto the tabs of the multi-tab Web App / Browser on screen.
+ * - `"item"`: the number keys are locked onto the tabs of the multi-tab Web App / Browser on screen, or onto
+ *   `Chat` (main thread + the recent chats nested under it in the sidebar).
  *
  * The store keeps the *requested* scope: entering an item requests `"item"`; double-tapping ⌘ / Ctrl
  * (`NavModifierDoubleTap`) or ⌘Esc / Ctrl+Esc requests `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
- * really has ≥ 2 tabs — a single-tab app, Board, Inbox, Agents… always resolve to `"global"`, so the
+ * really has ≥ 2 tabs (Chat: main + ≥ 1 nested chat) — a single-tab app, Board, Inbox, a Chat with no nested chats… always resolve to `"global"`, so the
  * lock can never trap you somewhere there is nothing to switch between.
  *
  * A click locks right away; a ⌘1–9 *jump* onto a Web App / Browser locks only once ⌘ / Ctrl is released and
@@ -17,10 +19,20 @@ import { sortTabs } from "./browser";
  */
 export type NavScope = "global" | "item";
 
-/** The multi-tab item on screen and its tabs in sidebar order (Web App: main tab first; Browser: pinned first). */
+/**
+ * The multi-tab item on screen and its targets in sidebar order (Web App: main tab first; Browser: pinned first;
+ * Chat: the main thread, then the recent chats nested under `Chat`).
+ */
 export type ScopeItem =
   | { kind: "app"; appId: string; tabs: PodBrowserTab[] }
-  | { kind: "browser"; tabs: PodBrowserTab[] };
+  | { kind: "browser"; tabs: PodBrowserTab[] }
+  | { kind: "chat"; mainThread?: Thread; recent: Thread[] };
+
+/** What a number key selects inside a locked item: a Web App / Browser tab, Chat's main thread, or a nested chat. */
+export type ScopeTarget =
+  | { kind: "tab"; tab: PodBrowserTab }
+  | { kind: "main"; thread?: Thread }
+  | { kind: "thread"; thread: Thread };
 
 export interface NavScopeState {
   section: string;
@@ -29,6 +41,8 @@ export interface NavScopeState {
   navScope: NavScope;
   /** A ⌘1–9 jump landed on a Web App / Browser and the `"item"` lock is waiting on the debounce (see `NavScopeLockScheduler`). */
   navScopeLockPending?: boolean;
+  /** Chats, for the `Chat` scope (main thread + the sidebar's nested recent chats). Missing = none. */
+  threads?: readonly Thread[];
 }
 
 /** Fewest tabs an item needs before ⌘1–9 locks onto it. */
@@ -37,21 +51,41 @@ export const MIN_SCOPED_TABS = 2;
 /** Highest tab / item a number key can reach. */
 export const MAX_SHORTCUT_INDEX = 9;
 
-/** The Web App / Browser on screen with its ordered tabs (undefined for every other section). */
-export function scopeItemOf(state: Pick<NavScopeState, "section" | "activeAppId" | "browserTabs">): ScopeItem | undefined {
+/** The Web App / Browser / Chat on screen with its ordered targets (undefined for every other section). */
+export function scopeItemOf(state: Pick<NavScopeState, "section" | "activeAppId" | "browserTabs" | "threads">): ScopeItem | undefined {
   if (state.section === "app" && state.activeAppId) {
     const appId = state.activeAppId;
     return { kind: "app", appId, tabs: state.browserTabs.filter((tab) => tab.appId === appId) };
   }
   if (state.section === "browser") return { kind: "browser", tabs: sortTabs(state.browserTabs.filter((tab) => !tab.appId)) };
+  if (state.section === "agents") {
+    const threads = state.threads ?? [];
+    // Same main thread `openChat` falls back to; `recent` is exactly what the sidebar nests under `Chat`.
+    const mainThread = threads.find((thread) => thread.kind === "role_main" && !thread.handoff);
+    return { kind: "chat", ...(mainThread && { mainThread }), recent: sidebarRecentChats(threads).items };
+  }
   return undefined;
 }
+
+/** The item's number-key targets in sidebar order (⌘1 first). */
+export function scopeTargets(item: ScopeItem): ScopeTarget[] {
+  if (item.kind === "chat") {
+    return [{ kind: "main", ...(item.mainThread && { thread: item.mainThread }) }, ...item.recent.map((thread) => ({ kind: "thread" as const, thread }))];
+  }
+  return item.tabs.map((tab) => ({ kind: "tab" as const, tab }));
+}
+
+/** How many targets the item has (Chat: main + its nested chats). */
+export function scopeTargetCount(item: ScopeItem): number {
+  return item.kind === "chat" ? 1 + item.recent.length : item.tabs.length;
+}
+
+const lockable = (item: ScopeItem | undefined): item is ScopeItem => !!item && scopeTargetCount(item) >= MIN_SCOPED_TABS;
 
 /** What ⌘1–9 targets right now. */
 export function effectiveNavScope(state: NavScopeState): NavScope {
   if (state.navScope !== "item") return "global";
-  const item = scopeItemOf(state);
-  return item && item.tabs.length >= MIN_SCOPED_TABS ? "item" : "global";
+  return lockable(scopeItemOf(state)) ? "item" : "global";
 }
 
 /** The locked item, or undefined while the effective scope is global. */
@@ -60,16 +94,16 @@ export function lockedScopeItem(state: NavScopeState): ScopeItem | undefined {
 }
 
 /**
- * Resolve a number key inside the locked item: the tab to select, `"noop"` when the number is past the
- * item's last tab (strict lock — it never falls through to a global item), or undefined when no item
- * is locked (the caller handles the key globally).
+ * Resolve a number key inside the locked item: the target to select (a tab, Chat's main thread or a nested chat),
+ * `"noop"` when the number is past the item's last target (strict lock — it never falls through to a global
+ * item), or undefined when no item is locked (the caller handles the key globally).
  */
-export function resolveScopedNumber(key: string, state: NavScopeState): PodBrowserTab | "noop" | undefined {
+export function resolveScopedNumber(key: string, state: NavScopeState): ScopeTarget | "noop" | undefined {
   const item = lockedScopeItem(state);
   if (!item) return undefined;
   const index = Number(key) - 1;
   if (!Number.isInteger(index) || index < 0 || index >= MAX_SHORTCUT_INDEX) return undefined;
-  return item.tabs[index] ?? "noop";
+  return scopeTargets(item)[index] ?? "noop";
 }
 
 /**
@@ -208,8 +242,7 @@ export type NavScopeDisplay = "item" | "stepped-up" | "global";
 
 export function navScopeDisplay(state: NavScopeState): NavScopeDisplay {
   if (effectiveNavScope(state) === "item") return "item";
-  const item = scopeItemOf(state);
-  return state.navScope === "global" && !state.navScopeLockPending && item && item.tabs.length >= MIN_SCOPED_TABS ? "stepped-up" : "global";
+  return state.navScope === "global" && !state.navScopeLockPending && lockable(scopeItemOf(state)) ? "stepped-up" : "global";
 }
 
 /**

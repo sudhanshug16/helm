@@ -776,7 +776,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
 
 /**
  * Debounced ⌘1–9 `"item"` lock (see `NavScopeLockScheduler`). Commits only while the jump's lock is still pending
- * and a Web App / Browser is on screen; any navigation in between cancels it.
+ * and a Web App / Browser / Chat is on screen; any navigation in between cancels it.
  */
 export const navScopeLock = new NavScopeLockScheduler({
   commit: () => {
@@ -784,10 +784,13 @@ export const navScopeLock = new NavScopeLockScheduler({
     if (!state.navScopeLockPending) return;
     useHelmStore.setState({
       navScopeLockPending: false,
-      ...((state.section === "browser" || state.section === "app") && { navScope: "item" as const }),
+      ...(isScopedSection(state.section) && { navScope: "item" as const }),
     });
   },
 });
+
+/** Sections whose ⌘1–9 can lock onto their own targets: Web App / Browser tabs, Chat's main + nested chats. */
+const isScopedSection = (section: string) => section === "browser" || section === "app" || section === "agents";
 
 /** Store patch for a deliberate scope change (click, ⌘Esc, section change): cancels the pending debounced lock. */
 const settleNavScope = (navScope: NavScope) => {
@@ -1224,7 +1227,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     popOutWebApp: (appId) => get().popOutTarget(popoutKeyForApp(appId)),
     dockWebApp: (appId) => get().dockTarget(popoutKeyForApp(appId)),
-    navigate: (section) => set({ section, taskId: undefined, ...settleNavScope(section === "browser" || section === "app" ? "item" : "global") }),
+    navigate: (section) => set({ section, taskId: undefined, ...settleNavScope(isScopedSection(section) ? "item" : "global") }),
     openBrowser: (tabId) => set((state) => ({
       section: "browser",
       taskId: undefined,
@@ -1296,6 +1299,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         messageId: undefined,
         taskId: undefined,
         chatDraft: false,
+        ...settleNavScope("item"),
       });
     },
     startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, taskId: undefined }),
@@ -1450,7 +1454,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return project;
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
-    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined, chatDraft: false }),
+    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, taskId: undefined, chatDraft: false, ...settleNavScope("item") }),
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
       const state = get();

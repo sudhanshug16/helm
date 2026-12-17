@@ -57,6 +57,7 @@ import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { EventBus } from "./events/bus";
+import { ChatTitler } from "./agents/chat-titler";
 import { InternalEvents } from "./events/internal-events";
 import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
@@ -197,6 +198,8 @@ export class HelmDaemon {
   readonly acpModels: AcpModelRegistry;
   /** Background Memory Writer: distills finished conversations and inbound events into Matters. */
   readonly memoryWriter: MemoryWriter;
+  /** Summarizes new side chats' placeholder titles after the first owner message (`chat_title`). */
+  readonly chatTitler: ChatTitler;
   readonly bus: EventBus;
   readonly internalEvents: InternalEvents;
   readonly slack: SlackConnector;
@@ -588,11 +591,23 @@ export class HelmDaemon {
       settleMs: opts.memoryWriterSettleMs,
     });
     this.memoryWriter.start();
+    this.chatTitler = new ChatTitler({ core: this.core, complete: (input) => this.runtime.complete(input), logger: this.logger });
 
     this.unsubs.push(this.core.onConnectorChange(() => this.reloadConnectors()));
-    this.rpcHandlers = createRpcHandlers(this.core);
+    this.rpcHandlers = this.withChatTitles(createRpcHandlers(this.core));
     this.mcpServer = new McpServer(this.core, this.tools, (threadId) => this.runtime.acp?.toolContextFor(threadId));
     this.app = this.buildApp();
+  }
+
+  /** `threads.send` that also asks the Chat Titler to name a new chat after its first (waking) owner message. */
+  private withChatTitles(handlers: RpcHandlers<RpcContext>): RpcHandlers<RpcContext> {
+    const send = handlers["threads.send"];
+    handlers["threads.send"] = async (p, ctx) => {
+      const res = await send(p, ctx);
+      if (p.wake !== false && res.message.authorType === "owner") this.chatTitler.maybeSummarize(p.threadId, p.content);
+      return res;
+    };
+    return handlers;
   }
 
   /** Base URL this pod is reachable at (advertised to peers). */
@@ -1169,6 +1184,7 @@ export class HelmDaemon {
     this.slack.stop();
     this.github.stop();
     this.memoryWriter.stop();
+    this.chatTitler.stop();
     this.extHub.shutdown();
     this.studio.jobs.stop();
     await this.t3McpWatcher.stop();

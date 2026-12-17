@@ -229,9 +229,10 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
  * Hierarchical ⌘1…⌘9 navigation (see `lib/nav-scope.ts`).
  *
  * Locked onto a multi-tab Web App / Browser (`"item"` scope), the number selects that item's n-th tab in
- * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first).
+ * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first). Locked onto
+ * Chat, ⌘1 opens the main thread and ⌘2… the recent chats nested under `Chat`, top to bottom.
  * In `"global"` scope it follows the user's exact top-to-bottom sidebar order (Web Apps + Browser /
- * Board / Inbox / Automations in their custom order, followed by Agents). Landing on a Web App / Browser does not
+ * Board / Inbox / Automations in their custom order, followed by Chat). Landing on a Web App / Browser / Chat does not
  * lock onto its tabs right away: the lock waits until ⌘ / Ctrl is released and `SCOPE_LOCK_DEBOUNCE_MS`
  * passes without another jump, so holding ⌘ and tapping 1 → 2 → 3… zips past multi-tab items.
  */
@@ -242,10 +243,15 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
   const scoped = resolveScopedNumber(key, state);
   if (scoped === "noop") return true;
   if (scoped) {
-    if (scoped.appId) state.openWebApp(scoped.appId, scoped.tabId);
+    if (scoped.kind === "main") {
+      // Always the main thread (a waiting nested chat already has its own number), unless there is none yet.
+      if (scoped.thread) state.openThread(scoped.thread.id);
+      else state.openChat();
+    } else if (scoped.kind === "thread") state.openThread(scoped.thread.id);
+    else if (scoped.tab.appId) state.openWebApp(scoped.tab.appId, scoped.tab.tabId);
     else {
-      state.openBrowser(scoped.tabId);
-      void state.updateBrowserTab({ tabId: scoped.tabId, active: true }).catch(() => {});
+      state.openBrowser(scoped.tab.tabId);
+      void state.updateBrowserTab({ tabId: scoped.tab.tabId, active: true }).catch(() => {});
     }
     return true;
   }
@@ -260,6 +266,7 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
   }
   if (index === primary.length) {
     state.openChat();
+    state.requestNavScopeLock();
     return true;
   }
   return false;

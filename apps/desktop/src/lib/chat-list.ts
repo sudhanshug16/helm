@@ -1,20 +1,39 @@
-import { redactChatDebugText, type Thread, type ThreadBulkAction, type ThreadId } from "@helm/protocol";
+import { redactChatDebugText, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
 
 /** The Chats rail filter (`Recent` | `Unread` | `Archived`). */
 export type ChatListFilter = "active" | "unread" | "archived";
+
+/**
+ * The owner's first message in a chat: the owner message with the earliest `createdAt` (ties: smallest id, then
+ * array order). Order-independent, so it never shifts as follow-ups arrive — the store keeps `messages[threadId]`
+ * newest-first, where a plain `.find(owner)` would return the *latest* question.
+ */
+export function earliestOwnerMessage(messages: readonly ThreadMessage[] | undefined): string | undefined {
+  let first: ThreadMessage | undefined;
+  for (const message of messages ?? []) {
+    if (message.authorType !== "owner") continue;
+    if (!first || message.createdAt < first.createdAt || (message.createdAt === first.createdAt && message.id < first.id)) first = message;
+  }
+  return first?.content;
+}
+
+/** Drop the attached `<helm_point_context>` / `<helm_view_context>` blocks (closed or trailing) from a message. */
+export function stripHelmContext(content: string): string {
+  return content.replace(/<helm_(point|view)_context>[\s\S]*?(?:<\/helm_\1_context>|$)/g, "");
+}
 
 /** A chat's list title: its own title, else the (redacted) first question for auto-titled Ask / main chats. */
 export function chatLabel(thread: Thread, firstMessage?: string) {
   const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
   const generic = source || !thread.title || thread.title === "Main";
   const question = generic && (thread.firstQuestion || (firstMessage &&
-    redactChatDebugText(firstMessage.split("<helm_point_context>", 1)[0]!).replace(/\s+/g, " ").trim().slice(0, 120)));
+    redactChatDebugText(stripHelmContext(firstMessage)).replace(/\s+/g, " ").trim().slice(0, 120)));
   return { title: question || source || thread.title || "Untitled chat", source: question ? source : undefined };
 }
 
 /** Title for a chat started from a blank draft: its first non-empty line (no attached context), ~60 chars. */
 export function draftChatTitle(content: string, max = 60): string {
-  const visible = content.split("<helm_point_context>", 1)[0] ?? "";
+  const visible = stripHelmContext(content);
   const line = visible.split(/\r?\n/).map((item) => item.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
   if (!line) return "New chat";
   if (line.length <= max) return line;

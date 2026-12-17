@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
-import { draftChatTitle } from "../lib/chat-list";
-import { useHelmStore } from "../store/useHelmStore";
+import { draftChatTitle, earliestOwnerMessage } from "../lib/chat-list";
+import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { AgentsView, chatLabel, chatPeriod, startDraftChat } from "../views/AgentsView";
 
 const roleId = newId("agent");
@@ -132,4 +132,43 @@ test("draft chat titles use the first line, drop attached context, and stay shor
   const long = draftChatTitle("Please investigate why the nightly export to the analytics warehouse keeps timing out on Tuesdays");
   expect(long.length).toBeLessThanOrEqual(60);
   expect(long.endsWith("…")).toBe(true);
+});
+
+const msg = (threadId: Thread["id"], content: string, createdAt: string, authorType: ThreadMessage["authorType"] = "owner"): ThreadMessage => ({
+  id: newId("message") as ThreadMessage["id"], threadId, authorType, authorId: authorType, authorName: authorType, content,
+  attachments: [], toolCalls: [], createdAt,
+});
+
+test("earliestOwnerMessage: the first question, whatever the order, never shifting as follow-ups arrive", () => {
+  const thread = chat("Ask · pecker.skate-liberty.ts.net");
+  const first = msg(thread.id, "Why is the build red?", "2026-12-08T09:00:00.000Z");
+  const reply = msg(thread.id, "Looking…", "2026-12-08T09:00:05.000Z", "agent");
+  // The store keeps messages newest-first (`upsert` prepends).
+  let messages: ThreadMessage[] = [reply, first];
+  expect(earliestOwnerMessage(messages)).toBe("Why is the build red?");
+  for (const [i, text] of ["Can you fix it?", "Ship it", "Thanks"].entries()) {
+    messages = [msg(thread.id, text, `2026-12-08T09:0${i + 1}:00.000Z`), ...messages];
+    expect(earliestOwnerMessage(messages)).toBe("Why is the build red?");
+    expect(chatLabel(thread, earliestOwnerMessage(messages)).title).toBe("Why is the build red?");
+  }
+  expect(earliestOwnerMessage([...messages].reverse())).toBe("Why is the build red?");
+  expect(earliestOwnerMessage([reply])).toBeUndefined();
+  expect(earliestOwnerMessage(undefined)).toBeUndefined();
+});
+
+test("chatLabel: a summarized title wins; generic titles use the first question without attached context", () => {
+  const thread = chat("Ask · host");
+  expect(chatLabel(thread, "What changed?\n<helm_view_context>\nsecret page\n</helm_view_context>")).toEqual({ title: "What changed?", source: "host" });
+  expect(chatLabel(thread, "<helm_view_context>\nx\n</helm_view_context>\nAfter the block <helm_point_context>pointed</helm_point_context>").title).toBe("After the block");
+  // `thread.updated` with a real summary title replaces the question at once.
+  expect(chatLabel({ ...thread, title: "Build failure triage" }, "What changed?")).toEqual({ title: "Build failure triage", source: undefined });
+});
+
+test("store: thread.updated with a summarized title shows it immediately (firstQuestion kept)", () => {
+  const thread = chat("Ask · host", { firstQuestion: "What changed?" });
+  const state = { ...useHelmStore.getInitialState(), threads: [thread] };
+  expect(chatLabel(state.threads[0]!).title).toBe("What changed?");
+  const { threads } = applyEvent(state, { type: "thread.updated", thread: { ...thread, title: "Build failure triage", firstQuestion: undefined } });
+  expect(threads?.[0]?.firstQuestion).toBe("What changed?");
+  expect(chatLabel(threads![0]!).title).toBe("Build failure triage");
 });

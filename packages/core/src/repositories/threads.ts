@@ -582,6 +582,30 @@ export class ThreadRepository {
     return this.require(threadId);
   }
 
+  /**
+   * Rename a thread (replicated `threads` patch, so the title syncs to paired pods). With `ifTitle`,
+   * a compare-and-set: returns `undefined` without writing when the current title differs.
+   * `updated_at` is kept so a rename doesn't pose as new activity.
+   */
+  setTitle(threadId: string, title: string, opts: { ifTitle?: string } = {}): Thread | undefined {
+    return this.ctx.db.tx(() => {
+      const t = this.require(threadId);
+      if (opts.ifTitle !== undefined && t.title !== opts.ifTitle) return undefined;
+      if (t.title === title) return t;
+      this.ctx.oplog.commit("threads", threadId, "patch", { title });
+      return this.require(threadId);
+    });
+  }
+
+  /** How many messages in a (non-task) thread were written by `authorType`. */
+  countMessages(threadId: string, authorType: AuthorType): number {
+    return this.ctx.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM thread_messages WHERE thread_id = ? AND author_type = ?",
+      threadId,
+      authorType,
+    )?.n ?? 0;
+  }
+
   markRead(threadId: string): void {
     this.require(threadId);
     const now = nowOf(this.ctx);

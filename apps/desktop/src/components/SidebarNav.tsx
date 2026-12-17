@@ -3,7 +3,7 @@ import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWind
 import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
-import { chatLabel, sidebarRecentChats } from "../lib/chat-list";
+import { chatLabel, earliestOwnerMessage, sidebarRecentChats } from "../lib/chat-list";
 import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
@@ -654,29 +654,36 @@ export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: Agent
  * One recent / unread chat nested under the sidebar's `Chat` entry (Arc-style, like a Browser tab row): live
  * spinner or kind icon, title, waiting / unread dot, and a hover quick action (Mark read when unread, else Archive).
  */
-export function SidebarChatRow({ thread, title, active, live, waiting, onOpen, onMarkRead, onArchive }: {
+export function SidebarChatRow({ thread, title, active, live, waiting, badgeIndex, modHeld = false, onOpen, onMarkRead, onArchive }: {
   thread: Thread; title: string; active: boolean; live: boolean; waiting?: string;
+  /** Locked onto Chat with ⌘ / Ctrl held: this row's ⌘N keycap (0-based), shown in place of the dots. */
+  badgeIndex?: number;
+  /** ⌘ / Ctrl held: the hover quick action steps aside so it never covers a keycap. */
+  modHeld?: boolean;
   onOpen: () => void; onMarkRead: () => void; onArchive: () => void;
 }) {
   const Icon = thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
   const unread = thread.unreadCount > 0;
+  const badged = badgeIndex !== undefined;
+  const actionClass = cx("icon-btn absolute right-0.5 size-5", hoverAction(modHeld, "group/sub"));
   return <div data-sidebar-chat={thread.id} data-unread={unread || undefined}
     className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
     <button type="button" aria-current={active ? "page" : undefined} title={title}
       onClick={(event) => { event.currentTarget.blur(); onOpen(); }}
-      className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-2 pl-1.5 text-left text-xs transition-colors group-hover/sub:pr-6",
+      className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-2 pl-1.5 text-left text-xs transition-colors", !modHeld && "group-hover/sub:pr-6",
         active || unread ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2", unread && "font-medium")}>
       {live ? <Spinner size={12} className="shrink-0" /> : <Icon size={12} strokeWidth={1.75} className={cx("shrink-0", active ? "text-info" : "text-fg-3")} />}
       <span className="min-w-0 flex-1 truncate">{title}</span>
-      {(waiting || unread) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
-        {waiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label={waiting} title={waiting} />}
-        {unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
-      </span>}
+      {badged ? <ScopeBadge index={badgeIndex} />
+        : (waiting || unread) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
+          {waiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label={waiting} title={waiting} />}
+          {unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
+        </span>}
     </button>
     {unread
-      ? <button type="button" className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+      ? <button type="button" className={actionClass}
         title="Mark read" aria-label={`Mark ${title} read`} onClick={onMarkRead}><Check size={11} /></button>
-      : <button type="button" className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+      : <button type="button" className={actionClass}
         title="Archive chat" aria-label={`Archive ${title}`} onClick={onArchive}><Archive size={10} /></button>}
   </div>;
 }
@@ -707,43 +714,52 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread) the `Chat` row does.
   const chatOpen = section === "agents" && recent.items.some((thread) => thread.id === threadId);
   const headerActive = section === "agents" && !chatOpen;
+  // ⌘1–9 locked onto Chat (like a multi-tab Web App): ⌘1 = main thread, ⌘2… = the nested recent chats.
+  const locked = scopeDisplay === "item" && section === "agents";
+  const itemBadges = modHeld && locked;
+  const globalBadges = modHeld && scopeDisplay !== "item";
+  const shortcut = locked ? `  ${shortcutKeycap(0, modKey)}` : primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : "";
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
-    <div className="group relative flex items-center rounded-md"
-      onContextMenu={(event) => { if (!hasNative) return; event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
-      <button type="button" title={`Chat${primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : ""}${hasNative ? "\nRight-click for options" : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
-        onClick={() => openChat()}
-        className={cx(row, hasNative && !modHeld && "group-hover:pr-7", headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-        <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
-        <span className="min-w-0 flex-1 truncate text-left">Chat</span>
-        <PoppedOutMark popoutKey={chatKey} />
-        {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
-        {modHeld && scopeDisplay !== "item" ? <ScopeBadge index={primaryCount} />
-          : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
-      </button>
-      <div className="absolute right-1.5 flex items-center gap-0.5">
-        <SidebarPopoutButton popoutKey={chatKey} label="Chat" />
+    <div data-sidebar-key="section:agents" data-scope-locked={locked || undefined} className={cx("flex flex-col gap-px rounded-md", locked && scopeGroupRing)}>
+      <div className="group relative flex items-center rounded-md"
+        onContextMenu={(event) => { if (!hasNative) return; event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
+        <button type="button" title={`Chat${shortcut}${locked ? `\n${stepUpHint}` : ""}${hasNative ? "\nRight-click for options" : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
+          onClick={() => openChat()}
+          className={cx(row, hasNative && !modHeld && "group-hover:pr-7", headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+          <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+          <span className="min-w-0 flex-1 truncate text-left">Chat</span>
+          <PoppedOutMark popoutKey={chatKey} />
+          {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
+          {itemBadges ? <ScopeBadge index={0} />
+            : globalBadges ? <ScopeBadge index={primaryCount} />
+            : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
+        </button>
+        <div className="absolute right-1.5 flex items-center gap-0.5">
+          <SidebarPopoutButton popoutKey={chatKey} label="Chat" />
+        </div>
       </div>
+      {chatMenu && <SidebarMenu ref={chatMenuRef} anchor={chatMenu} label="Chat options">
+        <PopoutMenuItem popoutKey={chatKey} onPicked={closeChatMenu} />
+      </SidebarMenu>}
+      {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats
+        className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
+        {recent.items.map((thread, chatIndex) => {
+          const blocked = threadWaiting(pending, thread);
+          const { title } = chatLabel(thread, earliestOwnerMessage(messages[thread.id]));
+          return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id)}
+            active={section === "agents" && threadId === thread.id} waiting={isWaiting(blocked) ? waitingLabel(blocked) : undefined}
+            badgeIndex={itemBadges ? chatIndex + 1 : undefined} modHeld={modHeld}
+            onOpen={() => openThread(thread.id)}
+            onMarkRead={() => void markThreadRead(thread.id).catch(fail)}
+            onArchive={() => void bulkUpdateThreads([thread.id], "archive").catch(fail)} />;
+        })}
+        {recent.overflowUnread > 0 && <button type="button" data-sidebar-chats-more onClick={() => openChatList("unread")}
+          title="Show every unread chat"
+          className="flex h-[22px] w-full items-center rounded-md pl-[26px] text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
+          +{recent.overflowUnread} more unread
+        </button>}
+      </div>}
     </div>
-    {chatMenu && <SidebarMenu ref={chatMenuRef} anchor={chatMenu} label="Chat options">
-      <PopoutMenuItem popoutKey={chatKey} onPicked={closeChatMenu} />
-    </SidebarMenu>}
-    {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats
-      className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
-      {recent.items.map((thread) => {
-        const blocked = threadWaiting(pending, thread);
-        const { title } = chatLabel(thread, messages[thread.id]?.find((message) => message.authorType === "owner")?.content);
-        return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id)}
-          active={section === "agents" && threadId === thread.id} waiting={isWaiting(blocked) ? waitingLabel(blocked) : undefined}
-          onOpen={() => openThread(thread.id)}
-          onMarkRead={() => void markThreadRead(thread.id).catch(fail)}
-          onArchive={() => void bulkUpdateThreads([thread.id], "archive").catch(fail)} />;
-      })}
-      {recent.overflowUnread > 0 && <button type="button" data-sidebar-chats-more onClick={() => openChatList("unread")}
-        title="Show every unread chat"
-        className="flex h-[22px] w-full items-center rounded-md pl-[26px] text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
-        +{recent.overflowUnread} more unread
-      </button>}
-    </div>}
     <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
     {projects.filter(p => !p.archivedAt).map(p => <button key={p.id} className={cx(row,
         section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}

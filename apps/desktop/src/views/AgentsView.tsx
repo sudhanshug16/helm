@@ -13,7 +13,7 @@ import { resolveTabContext, TabContextChip, type TabContextChoice } from "../com
 import { isWaiting, threadWaiting } from "../lib/attention";
 import { formatMessageWithTabContext } from "../lib/browser";
 import {
-  bulkSummary, chatLabel, draftChatTitle, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
+  bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
 import { dateTime, shortTime } from "../lib/presentation";
 import { applyEvent, defaultRoleOf, markThreadRead, upsert, useHelmStore } from "../store/useHelmStore";
@@ -85,7 +85,7 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
     return formatMessageWithTabContext(content, tab, app);
   };
   const tabHint = hasTabs ? <TabContextChip choice={tabChoice} onChange={setTabChoice} /> : undefined;
-  const firstMessage = useHelmStore(s => thread && s.messages[thread.id]?.find(m => m.authorType === "owner")?.content);
+  const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
@@ -293,7 +293,7 @@ export function AgentsView() {
   const pending = { secretRequests };
   const taskById = new Map(tasks.map(task => [task.id, task]));
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
-  const label = (t: Thread) => chatLabel(t, messages[t.id]?.find(m => m.authorType === "owner")?.content);
+  const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]));
   const terms = query.split(/\s+/);
   const listed = threads.filter(t => !t.handoff && t.id !== main?.id);
   const unreadTotal = listed.filter(t => t.status !== "archived" && t.unreadCount > 0).length;

@@ -5,6 +5,7 @@ import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@
 import { MockLlmProvider, type LlmRequest, type MockScript, type MockTurn } from "../llm/router";
 import { AUTHZ_JUDGE_SYSTEM, type AuthzJudgeReply } from "../policy/authz-judge";
 import { HABIT_LEARNER_SYSTEM, type HabitLearnerReply } from "../policy/habit-learner";
+import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
 import { silentLogger } from "../util/log";
 import type { DaemonConfigInput } from "../config";
@@ -23,6 +24,9 @@ export interface AuthzStub {
   learner: (req: LlmRequest) => HabitLearnerReply;
   judgeCalls: LlmRequest[];
   learnerCalls: LlmRequest[];
+  /** `chat_title` completions (Chat Titler); the default answers "Test chat title". */
+  title: (req: LlmRequest) => { title: string };
+  titleCalls: LlmRequest[];
 }
 
 const userText = (req: LlmRequest) => req.messages.flatMap((m) => m.content.map((b) => (b.type === "text" ? b.text : ""))).join("\n");
@@ -53,6 +57,10 @@ export function withAuthzStub(script: MockScript, stub: AuthzStub): MockScript {
     if (req.system.startsWith(HABIT_LEARNER_SYSTEM.slice(0, 40))) {
       stub.learnerCalls.push(req);
       return { text: JSON.stringify(stub.learner(req)) };
+    }
+    if (req.system.startsWith(CHAT_TITLE_SYSTEM.slice(0, 40))) {
+      stub.titleCalls.push(req);
+      return { text: JSON.stringify(stub.title(req)) };
     }
     void callIndex;
     const n = i++;
@@ -87,7 +95,7 @@ export async function startDaemon(
 ): Promise<TestDaemon> {
   const dataDir = mkdtempSync(join(tmpdir(), "helmd-test-"));
   dirs.push(dataDir);
-  const authz: AuthzStub = { judge: defaultJudge, learner: defaultLearner, judgeCalls: [], learnerCalls: [] };
+  const authz: AuthzStub = { judge: defaultJudge, learner: defaultLearner, judgeCalls: [], learnerCalls: [], title: () => ({ title: "Test chat title" }), titleCalls: [] };
   const llm = new MockLlmProvider(withAuthzStub(opts.script ?? [{ text: "ok" }], authz), { id: "anthropic" });
   const setScript = llm.setScript.bind(llm);
   llm.setScript = (script: MockScript) => setScript(withAuthzStub(script, authz));

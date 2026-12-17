@@ -90,5 +90,5 @@ export function mergeInternalModelConfig(base: InternalModelConfig, patch: Inter
 }
 
 /** Purposes with a dedicated hidden `system_internal` thread (any other string is allowed too). */
-export const INTERNAL_PURPOSES = ["memory_writer", "habit_learner", "authz_judge", "studio_suggest"] as const;
+export const INTERNAL_PURPOSES = ["memory_writer", "habit_learner", "authz_judge", "studio_suggest", "chat_title"] as const;
 export type InternalPurpose = (typeof INTERNAL_PURPOSES)[number] | (string & {});

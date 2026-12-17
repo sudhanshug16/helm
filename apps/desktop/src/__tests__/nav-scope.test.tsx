@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp, helmAgentTemplate } from "@helm/protocol";
+import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Thread, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { handleScopeStepUpShortcut, handleSectionNumberShortcut, navDoubleTap, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
 import { browserTabMenuEntries, runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { AgentsNav, NavScopeFrame, PrimaryNav } from "../components/SidebarNav";
@@ -115,7 +115,8 @@ describe("effective ⌘1–9 scope", () => {
     expect(effectiveNavScope({ ...base, section: "browser" })).toBe("item");
     expect(lockedScopeItem({ ...base, section: "app", activeAppId: "app_slack" })).toEqual({ kind: "app", appId: "app_slack", tabs: [slackMain, slackSub] });
     // Browser tabs in sidebar order: pinned first, Web App tabs excluded.
-    expect(scopeItemOf({ ...base, section: "browser" })?.tabs.map((t) => t.tabId)).toEqual([32, 30, 31]);
+    const browser = scopeItemOf({ ...base, section: "browser" });
+    expect(browser?.kind === "browser" && browser.tabs.map((t) => t.tabId)).toEqual([32, 30, 31]);
   });
 
   test("auto global on Board / Inbox / Agents, a 1-tab Web App or a 1-tab Browser", () => {
@@ -706,9 +707,9 @@ describe("debounced ⌘1–9 lock", () => {
   test("a pending lock never fires after moving to a section without tabs by other means", () => {
     const { run, get } = shell();
     run("4");
-    get().openChat();
+    get().navigate("board");
     clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
-    expect(get()).toMatchObject({ section: "agents", navScope: "global", navScopeLockPending: false });
+    expect(get()).toMatchObject({ section: "board", navScope: "global", navScopeLockPending: false });
   });
 });
 
@@ -1048,5 +1049,158 @@ describe("double-tap ⌘ in the shell", () => {
     expect(handleScopeStepUpShortcut(cmdEsc, get(), true)).toBe(true);
     expect(navDoubleTap.isArmed).toBe(false);
     expect(get().navScope).toBe("global");
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Chat: ⌘1 = main thread, ⌘2… = the recent chats nested under `Chat`        */
+/* ------------------------------------------------------------------------ */
+
+describe("Chat scope", () => {
+  const chatThread = (title: string, overrides: Partial<Thread> = {}): Thread => ({
+    id: newId("thread") as Thread["id"], roleId: orchestrator.id, title, kind: "side_chat", status: "active", autoArchiveOnTaskLand: false,
+    unreadCount: 0, createdAt: "2026-12-08T09:00:00.000Z", updatedAt: "2026-12-08T09:00:00.000Z", ...overrides,
+  });
+  const main = chatThread("Main", { kind: "role_main", updatedAt: "2026-12-08T12:00:00.000Z" });
+  // Sidebar order: unread first, then most recent read.
+  const unread = chatThread("Unread question", { unreadCount: 2, updatedAt: "2026-12-08T10:00:00.000Z" });
+  const recent = chatThread("Recent read", { updatedAt: "2026-12-08T11:00:00.000Z" });
+  const older = chatThread("Older read", { updatedAt: "2026-12-08T09:30:00.000Z" });
+  const threads = [main, older, recent, unread];
+  const badges = (html: string) => [...html.matchAll(/data-scope-badge="(\d)"/g)].map((match) => match[1]);
+  const chatGroup = (html: string) => html.slice(html.indexOf('data-sidebar-key="section:agents"'), html.indexOf("Projects"));
+
+  test("locks with ≥ 1 nested chat; stays global with none", () => {
+    const base = { browserTabs: [], navScope: "item" as const, section: "agents" };
+    expect(effectiveNavScope({ ...base, threads })).toBe("item");
+    expect(lockedScopeItem({ ...base, threads })).toEqual({ kind: "chat", mainThread: main, recent: [unread, recent, older] });
+    expect(effectiveNavScope({ ...base, threads: [main] })).toBe("global");
+    expect(effectiveNavScope(base)).toBe("global");
+    expect(navScopeDisplay({ ...base, threads: [main], navScope: "global" })).toBe("global");
+    expect(navScopeDisplay({ ...base, threads, navScope: "global" })).toBe("stepped-up");
+  });
+
+  test("store: opening Chat or a nested chat locks right away", () => {
+    const { get } = liveShell({ section: "board", navScope: "global", threads });
+    get().openChat();
+    expect(get()).toMatchObject({ section: "agents", navScope: "item", navScopeLockPending: false });
+    expect(effectiveNavScope(get())).toBe("item");
+    get().navigate("board");
+    get().openThread(recent.id);
+    expect(get()).toMatchObject({ section: "agents", threadId: recent.id, navScope: "item" });
+    get().navigate("inbox");
+    get().navigate("agents");
+    expect(get().navScope).toBe("item");
+  });
+
+  test("locked: ⌘1 = main thread, ⌘2/⌘3/⌘4 = nested chats in sidebar order, past the last is a strict no-op", () => {
+    const { run, get } = liveShell({ section: "agents", threadId: recent.id, navScope: "item", threads });
+    expect(resolveScopedNumber("1", get())).toEqual({ kind: "main", thread: main });
+    expect(resolveScopedNumber("2", get())).toEqual({ kind: "thread", thread: unread });
+    expect(resolveScopedNumber("5", get())).toBe("noop");
+    expect(run("1")).toBe(true);
+    // Main thread even though an unread nested chat exists (that one is ⌘2).
+    expect(get()).toMatchObject({ section: "agents", threadId: main.id });
+    expect(run("2")).toBe(true);
+    expect(get().threadId).toBe(unread.id);
+    expect(run("3")).toBe(true);
+    expect(get().threadId).toBe(recent.id);
+    expect(run("4")).toBe(true);
+    expect(get().threadId).toBe(older.id);
+    expect(run("5")).toBe(true); // consumed, but never falls through to global item #5
+    expect(get()).toMatchObject({ section: "agents", threadId: older.id });
+    expect(run("1")).toBe(true);
+    expect(get().threadId).toBe(main.id);
+  });
+
+  test("locked without a main thread: ⌘1 falls back to openChat", () => {
+    const { run, get } = liveShell({ section: "agents", threadId: recent.id, navScope: "item", threads: [recent, older] });
+    expect(resolveScopedNumber("1", get())).toEqual({ kind: "main" });
+    expect(run("1")).toBe(true);
+    expect(get().section).toBe("agents");
+  });
+
+  test("global ⌘N onto Chat: pending while ⌘ is held (zips past), locks 650ms after release", () => {
+    const { run, get } = liveShell({ section: "board", navScope: "global", threads });
+    cmdDown();
+    expect(run("7")).toBe(true); // Slack, Gmail, Browser, Board, Inbox, Automations, then Chat
+    expect(get()).toMatchObject({ section: "agents", navScope: "global", navScopeLockPending: true });
+    expect(effectiveNavScope(get())).toBe("global");
+    clock.advance(2_000);
+    expect(get().navScopeLockPending).toBe(true); // ⌘ still held: never locks
+    expect(run("1")).toBe(true); // zips on to Slack
+    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack" });
+    expect(run("7")).toBe(true);
+    cmdUp();
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS - 1);
+    expect(get().navScope).toBe("global");
+    clock.advance(1);
+    expect(get()).toMatchObject({ section: "agents", navScope: "item", navScopeLockPending: false });
+    expect(effectiveNavScope(get())).toBe("item");
+    expect(run("2")).toBe(true);
+    expect(get().threadId).toBe(unread.id);
+  });
+
+  test("global ⌘N onto a Chat with no nested chats never traps", () => {
+    const { run, get } = liveShell({ section: "board", navScope: "global", threads: [main] });
+    expect(run("7")).toBe(true);
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
+    expect(effectiveNavScope(get())).toBe("global");
+    expect(run("4")).toBe(true);
+    expect(get().section).toBe("board");
+  });
+
+  test("double-tap ⌘ and ⌘Esc step up from locked Chat", () => {
+    const { run, get } = liveShell({ section: "agents", threadId: main.id, navScope: "item", threads });
+    cmdDown(); cmdUp();
+    tapNow += 100;
+    cmdDown();
+    expect(effectiveNavScope(get())).toBe("global");
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+    expect(run("1")).toBe(true);
+    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack" });
+    cmdUp();
+
+    get().openChat();
+    expect(effectiveNavScope(get())).toBe("item");
+    expect(handleScopeStepUpShortcut(cmdEsc, get(), true)).toBe(true);
+    expect(effectiveNavScope(get())).toBe("global");
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+  });
+
+  test("AgentsNav: locked ring, ⌘1 on Chat and ⌘2… on nested chats while ⌘ is held; hover actions step aside", () => {
+    liveShell({ section: "agents", threadId: main.id, navScope: "item", navModHeld: true, threads });
+    const html = renderToStaticMarkup(<AgentsNav />);
+    const group = chatGroup(html);
+    expect(group).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 ring-\[color-mix\(in_srgb,var\(--c-fg\)_18%,transparent\)\] bg-hover\/40/);
+    expect(badges(group)).toEqual(["1", "2", "3", "4"]);
+    expect(group.indexOf('data-scope-badge="2"')).toBeGreaterThan(group.indexOf(`data-sidebar-chat="${unread.id}"`));
+    expect(group.indexOf('data-scope-badge="3"')).toBeGreaterThan(group.indexOf(`data-sidebar-chat="${recent.id}"`));
+    expect(group).not.toContain('aria-label="Unread"'); // the keycap replaced the dot
+    expect(group).not.toContain("unread chat"); // ⌘1 replaced the Chat count
+    expect(group).toContain(`switches tabs here · double-tap ${modKey} for global sidebar`);
+    expect(group).toMatch(/class="icon-btn absolute right-0.5 size-5 pointer-events-none opacity-0"[^>]*aria-label="Mark Unread question read"/);
+  });
+
+  test("AgentsNav: ⌘ not held shows dots and counts; global / stepped-up shows the top-level ⌘N on Chat only", () => {
+    liveShell({ section: "agents", threadId: main.id, navScope: "item", threads });
+    let html = renderToStaticMarkup(<AgentsNav />);
+    expect(chatGroup(html)).toContain('data-scope-locked="true"');
+    expect(badges(html)).toEqual([]);
+    expect(html).toContain('aria-label="Unread"');
+    expect(html).toContain('aria-label="1 unread chat"');
+
+    liveShell({ section: "board", navScope: "global", navModHeld: true, threads });
+    html = renderToStaticMarkup(<AgentsNav />);
+    expect(html).not.toContain("data-scope-locked");
+    expect(badges(html)).toEqual(["7"]);
+
+    const { get } = liveShell({ section: "agents", threadId: main.id, navScope: "item", navModHeld: true, threads });
+    handleScopeStepUpShortcut(cmdEsc, get(), true);
+    Object.assign(serverState, { navScope: "global" });
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+    html = renderToStaticMarkup(<AgentsNav />);
+    expect(html).not.toContain("data-scope-locked");
+    expect(badges(html)).toEqual(["7"]);
   });
 });
