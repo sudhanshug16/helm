@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, Link2, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
+import { ChevronDown, KeyRound, Link2, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { Project, T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus } from "@helm/protocol";
+import { mcpOAuthApi } from "../lib/helm-client";
 import { activeProjects } from "../lib/presentation";
 import { errorText, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { signInMcpOAuth } from "./McpOAuth";
 import { cx, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "./ui";
 
 /* ------------------------------- pure helpers ------------------------------ */
@@ -93,7 +95,11 @@ export function t3StatusSummary(status: T3CodeStatus): string[] {
 }
 
 export type T3ConnectForm = { serverName: string; url: string; auth: "none" | "bearer" | "oauth"; token: string };
-export const emptyConnectForm = (): T3ConnectForm => ({ serverName: "t3code", url: "", auth: "none", token: "" });
+export const emptyConnectForm = (): T3ConnectForm => ({ serverName: "t3code", url: "", auth: "bearer", token: "" });
+
+/** True when the T3 Code MCP server answered 401 / OAuth sign-in required. */
+export const t3NeedsAuth = (status: Pick<T3CodeStatus, "connected" | "serverName" | "error">): boolean =>
+  !status.connected && !!status.serverName && /\b401\b|oauth|credential|unauthorized/i.test(status.error ?? "");
 
 /** Validate the inline connect form into an RPC input, or return why it can't be sent. */
 export function connectInput(form: T3ConnectForm): { input?: T3CodeConnectInput; error?: string } {
@@ -159,6 +165,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   const refresh = useAction();
   const save = useAction();
   const connect = useAction();
+  const signIn = useAction();
 
   const apply = (result: T3CodeSnapshot) => {
     setSnapshot(result);
@@ -182,7 +189,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   const patch = config && draft ? t3SavePatch(config, draft) : {};
   const dirty = Object.keys(patch).length > 0;
   const issue = draft ? mappingIssue(draft.mappings) : undefined;
-  const busy = save.busy || toggle.busy || connect.busy;
+  const busy = save.busy || toggle.busy || connect.busy || signIn.busy;
   const update = (next: Partial<T3CodeDraft>) => setDraft((d) => d && { ...d, ...next });
   const setRow = (index: number, row: Partial<T3CodeDraft["mappings"][number]>) =>
     setDraft((d) => d && { ...d, mappings: d.mappings.map((item, i) => (i === index ? { ...item, ...row } : item)) });
@@ -204,6 +211,17 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
     const result = await adoptT3Server(callSystem, serverName);
     apply(result);
     notify(result.status.connected ? `T3 Code connected via ${serverName}` : `Using ${serverName} for T3 Code (offline right now)`);
+  });
+
+  const onSignIn = (serverId: string) => void signIn.run(async () => {
+    const final = await signInMcpOAuth({ api: mcpOAuthApi(callSystem), serverId });
+    if (final?.state === "authorized") {
+      const refreshed = await loadT3Code(callSystem, true);
+      apply(refreshed);
+      notify(`Signed in to ${serverId}`);
+    } else if (final?.lastError) {
+      notify(final.lastError);
+    }
   });
 
   const onConnect = () => {
@@ -265,7 +283,11 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
             <span className="font-mono text-fg">{server.id}</span>
             {server.url && <span className="min-w-0 truncate font-mono text-2xs text-fg-3" title={server.url}>{server.url}</span>}
             {inUse
-              ? <Pill tone={status.connected ? "ok" : "warn"} className="ml-auto">In use</Pill>
+              ? <div className="ml-auto flex items-center gap-1.5">
+                {t3NeedsAuth(status) && <button type="button" className="btn btn-primary h-6 px-2 text-xs" disabled={busy} onClick={() => onSignIn(server.id)}>
+                  {signIn.busy ? <Spinner size={11} className="text-primary-ink" /> : <KeyRound size={11} />} Sign in</button>}
+                <Pill tone={status.connected ? "ok" : "warn"}>In use</Pill>
+              </div>
               : <button type="button" className="btn ml-auto h-6 px-2 text-xs" disabled={busy} onClick={() => onAdopt(server.id)}>
                 <Link2 size={12} /> Use for T3 Code</button>}
           </li>;
@@ -284,13 +306,15 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
             onChange={(e) => setForm({ ...form, url: e.target.value })} /></label>
         <label className="label">Authentication
           <select className="field" value={form.auth} onChange={(e) => setForm({ ...form, auth: e.target.value as T3ConnectForm["auth"] })}>
-            <option value="none">None</option>
-            <option value="bearer">Bearer token</option>
+            <option value="bearer">Bearer token (recommended)</option>
             <option value="oauth">OAuth sign-in</option>
+            <option value="none">None</option>
           </select></label>
         {form.auth === "bearer" && <label className="label">Bearer token
           <input className={inputClass} type="password" autoComplete="off" value={form.token} placeholder="Stored in this pod’s secret store"
-            onChange={(e) => setForm({ ...form, token: e.target.value })} /></label>}
+            onChange={(e) => setForm({ ...form, token: e.target.value })} />
+          <span className="text-2xs font-normal text-fg-3">Run <code className="font-mono text-fg-2">t3 auth session issue --token-only</code> on your T3 Code machine to mint a token.</span>
+        </label>}
         <div className="flex flex-wrap items-center gap-2 md:col-span-2">
           <button type="button" className="btn btn-primary" disabled={busy} onClick={onConnect}>
             {connect.busy && <Spinner size={12} className="text-primary-ink" />} Connect</button>

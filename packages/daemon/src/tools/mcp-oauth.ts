@@ -141,13 +141,23 @@ export const pkceChallenge = (verifier: string) => b64url(createHash("sha256").u
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-/** HTTPS, or plain HTTP only on a loopback host. */
+/** Tailscale MagicDNS (`*.ts.net`) or CGNAT (`100.64.0.0/10`) — already WireGuard-encrypted end-to-end. */
+function isTailscaleHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host.endsWith(".ts.net") && host.length > ".ts.net".length) return true;
+  const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!parts) return false;
+  const [a, b, c, d] = parts.slice(1).map(Number);
+  return a === 100 && b! >= 64 && b! <= 127 && c! <= 255 && d! <= 255;
+}
+
+/** HTTPS, or plain HTTP only on a loopback or Tailscale (WireGuard-encrypted) host. */
 export function isSecureOAuthUrl(value: string): boolean {
   try {
     const url = new URL(value);
     if (url.username || url.password) return false;
     if (url.protocol === "https:") return true;
-    return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
+    return url.protocol === "http:" && (LOOPBACK_HOSTS.has(url.hostname) || isTailscaleHost(url.hostname));
   } catch {
     return false;
   }
@@ -155,7 +165,7 @@ export function isSecureOAuthUrl(value: string): boolean {
 
 function requireSecureUrl(value: unknown, what: string): string {
   if (typeof value !== "string" || !value) throw new McpOAuthError(`OAuth metadata is missing ${what}`, "discovery");
-  if (!isSecureOAuthUrl(value)) throw new McpOAuthError(`OAuth ${what} must use HTTPS (or loopback HTTP): ${value}`, "discovery");
+  if (!isSecureOAuthUrl(value)) throw new McpOAuthError(`OAuth ${what} must use HTTPS (or loopback/Tailscale HTTP): ${value}`, "discovery");
   return value;
 }
 
@@ -271,7 +281,7 @@ export class McpOAuthManager {
   }
 
   private async fetchProtectedResource(url: string): Promise<ProtectedResourceMetadata | undefined> {
-    if (!isSecureOAuthUrl(url)) throw new McpOAuthError(`resource_metadata must use HTTPS (or loopback HTTP): ${url}`, "discovery");
+    if (!isSecureOAuthUrl(url)) throw new McpOAuthError(`resource_metadata must use HTTPS (or loopback/Tailscale HTTP): ${url}`, "discovery");
     try {
       const { status, body } = await this.getJson(url, { headers: { accept: "application/json" } });
       if (status !== 200 || !body) return undefined;
@@ -318,7 +328,7 @@ export class McpOAuthManager {
 
   /** Discover the protected resource and its authorization server for an MCP server URL. */
   async discover(serverUrl: string): Promise<McpOAuthDiscovery> {
-    if (!isSecureOAuthUrl(serverUrl)) throw new McpOAuthError(`OAuth needs an HTTPS MCP server URL (or loopback HTTP): ${serverUrl}`, "discovery");
+    if (!isSecureOAuthUrl(serverUrl)) throw new McpOAuthError(`OAuth needs an HTTPS MCP server URL (or loopback/Tailscale HTTP): ${serverUrl}`, "discovery");
     let challenge: Record<string, string> = {};
     try {
       const probe = await this.fetchImpl(serverUrl, {

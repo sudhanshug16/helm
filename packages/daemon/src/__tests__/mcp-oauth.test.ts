@@ -222,8 +222,24 @@ describe("MCP OAuth 2.1 helpers", () => {
       "https://app.test/.well-known/oauth-protected-resource/mcp", "https://app.test/.well-known/oauth-protected-resource",
     ]);
     expect(isSecureOAuthUrl("https://auth.test/token")).toBe(true);
-    for (const ok of ["http://127.0.0.1:9/x", "http://localhost/x", "http://[::1]:8/x"]) expect(isSecureOAuthUrl(ok)).toBe(true);
-    for (const bad of ["http://auth.test/token", "https://user:pw@auth.test/", "javascript:alert(1)", "nope"]) expect(isSecureOAuthUrl(bad)).toBe(false);
+    for (const ok of [
+      "http://127.0.0.1:9/x",
+      "http://localhost/x",
+      "http://[::1]:8/x",
+      "http://jalebi.skate-liberty.ts.net:3773/mcp",
+      "http://100.75.158.99:3773/mcp",
+      "http://100.64.0.1/mcp",
+      "http://100.127.255.254/mcp",
+    ]) expect(isSecureOAuthUrl(ok)).toBe(true);
+    for (const bad of [
+      "http://auth.test/token",
+      "http://ts.net/mcp",
+      "http://100.63.0.1/mcp",
+      "http://100.128.0.1/mcp",
+      "https://user:pw@auth.test/",
+      "javascript:alert(1)",
+      "nope",
+    ]) expect(isSecureOAuthUrl(bad)).toBe(false);
     // RFC 7636 appendix B test vector.
     expect(pkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")).toBe("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
   });

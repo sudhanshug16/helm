@@ -6,7 +6,7 @@ import { T3CodeConfig, T3CodeConfigPatch, T3CodeStatus, type Project } from "@he
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   adoptT3Server, connectInput, connectT3Server, emptyConnectForm, hasCustomT3Overrides, loadT3Code, mappingIssue, saveT3Code, setT3Enabled,
-  t3Draft, t3SavePatch, t3StatusBadge, t3StatusSummary, T3CodeIntegrationPanel, type T3CodeDraft, type T3CodeSnapshot,
+  t3Draft, t3NeedsAuth, t3SavePatch, t3StatusBadge, t3StatusSummary, T3CodeIntegrationPanel, type T3CodeDraft, type T3CodeSnapshot,
 } from "../components/T3CodeIntegrationPanel";
 import { IntegrationsSettings } from "../views/SystemIntegrations";
 
@@ -58,8 +58,21 @@ describe("T3 Code (MCP) integration card", () => {
     expect(html).toContain("Refresh");
     expect(html).toContain("No T3 Code MCP server connected");
     expect(html).toMatch(/aria-expanded="true"[^>]*>.*Connect T3 Code MCP server/);
-    for (const field of ["Server name", "MCP URL", "Authentication", "Bearer token", "OAuth sign-in"]) expect(html).toContain(field);
+    for (const field of ["Server name", "MCP URL", "Authentication", "Bearer token", "OAuth sign-in", "t3 auth session issue --token-only"]) expect(html).toContain(field);
     for (const cli of ["CLI binary path", "data dir", "t3 CLI", "--base-dir", "Wait for completion", "Test connection", "binaryPath"]) expect(html).not.toContain(cli);
+  });
+
+  test("401 / OAuth-required status surfaces an inline Sign in button right on the T3 Code card", () => {
+    const authStatus = T3CodeStatus.parse({
+      connected: false, detectedServers: [jalebi], serverName: "t3code_jalebi",
+      error: "MCP HTTP 401 (OAuth sign-in required for 't3code_jalebi') for initialize",
+    });
+    expect(t3NeedsAuth(authStatus)).toBe(true);
+    expect(t3NeedsAuth(detectedOnly)).toBe(false);
+    expect(t3NeedsAuth(connected)).toBe(false);
+    const html = render({ config: inUse, status: authStatus });
+    expect(html).toContain("Sign in</button>");
+    expect(html).toContain("In use");
   });
 
   test("an already-registered T3 MCP server is offered for one-click adoption; offline shows the error", () => {
@@ -150,7 +163,7 @@ describe("T3 Code actions", () => {
 
   test("connect form validation", () => {
     const form = { ...emptyConnectForm(), url: " https://t3.test/mcp " };
-    expect(connectInput(form)).toEqual({ input: { serverName: "t3code", url: "https://t3.test/mcp" } });
+    expect(connectInput({ ...form, auth: "none" })).toEqual({ input: { serverName: "t3code", url: "https://t3.test/mcp" } });
     expect(connectInput({ ...form, auth: "oauth" }).input).toEqual({ serverName: "t3code", url: "https://t3.test/mcp", oauth: true });
     expect(connectInput({ ...form, auth: "bearer", token: " abc " }).input?.bearerToken).toBe("abc");
     expect(connectInput({ ...form, auth: "bearer" }).error).toContain("bearer token");
