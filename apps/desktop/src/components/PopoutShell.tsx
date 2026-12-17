@@ -194,7 +194,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   }, [target]);
   useEffect(() => {
     // Shortcuts pressed while this window's native tab had keyboard focus: replay them to this shell.
-    return getDesktopBridge()?.onShortcut(({ kind, ...shortcut }) => {
+    return getDesktopBridge()?.onShortcut(({ kind, chorded: _chorded, ...shortcut }) => {
       window.dispatchEvent(new KeyboardEvent(kind === "keyup" ? "keyup" : "keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
   }, []);

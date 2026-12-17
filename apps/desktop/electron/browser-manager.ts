@@ -78,11 +78,28 @@ const navModifierKeyName = () => (process.platform === "darwin" ? "Meta" : "Cont
 
 const isNavModifierInput = (input: Pick<Electron.Input, "key">): boolean => input.key === navModifierKeyName();
 
-/** Shell shortcut payload for the ⌘1–9 modifier going down / up (`kind` tells the shell which key event to replay). */
-function navModifierShortcut(kind: "keydown" | "keyup") {
+/**
+ * Shell shortcut payload for the ⌘1–9 modifier going down / up (`kind` tells the shell which key event to replay).
+ * `chorded`: on `keyup`, the hold was used with another key / a click (or the window blurred), so it must not arm
+ * double-tap ⌘ / Ctrl; on `keydown`, another key / click happened in the page before this press (or another modifier
+ * is held), so any previously armed tap must be cancelled before this press is evaluated.
+ */
+function navModifierShortcut(
+  kind: "keydown" | "keyup",
+  chorded = false,
+  otherMods?: { altKey?: boolean; shiftKey?: boolean; otherMod?: boolean },
+): DesktopShortcut {
   const mac = process.platform === "darwin";
   const down = kind === "keydown";
-  return { key: navModifierKeyName(), metaKey: mac && down, ctrlKey: !mac && down, altKey: false, shiftKey: false, kind };
+  return {
+    key: navModifierKeyName(),
+    metaKey: (mac && down) || (!mac && !!otherMods?.otherMod),
+    ctrlKey: (!mac && down) || (mac && !!otherMods?.otherMod),
+    altKey: !!otherMods?.altKey,
+    shiftKey: !!otherMods?.shiftKey,
+    kind,
+    ...(chorded ? { chorded: true } : {}),
+  };
 }
 
 /**
@@ -90,9 +107,20 @@ function navModifierShortcut(kind: "keydown" | "keyup") {
  * shows ⌘1–9 keycaps while it is held. The caller never prevents it (the page still sees it) and never moves focus.
  * Presses are sent only when `forwardDown` (non-repeat); releases always, since a release can only clear the held state.
  */
-function navModifierForward(input: Pick<Electron.Input, "type" | "isAutoRepeat">, forwardDown: boolean) {
-  if (input.type === "keyUp") return navModifierShortcut("keyup");
-  if (input.type === "keyDown" && !input.isAutoRepeat && forwardDown) return navModifierShortcut("keydown");
+function navModifierForward(
+  input: Pick<Electron.Input, "type" | "isAutoRepeat" | "alt" | "shift" | "meta" | "control">,
+  forwardDown: boolean,
+  chorded = false,
+) {
+  if (input.type === "keyUp") return navModifierShortcut("keyup", chorded);
+  if (input.type === "keyDown" && !input.isAutoRepeat && forwardDown) {
+    const mac = process.platform === "darwin";
+    return navModifierShortcut("keydown", chorded, {
+      altKey: input.alt,
+      shiftKey: input.shift,
+      otherMod: mac ? input.control : input.meta,
+    });
+  }
   return undefined;
 }
 const ZOOM_MIN = 0.25;
@@ -295,11 +323,19 @@ export class BrowserManager {
   private readonly icons: AppIconCache;
   readonly bridge: PodBridge;
 
+  /**
+   * The ⌘1–9 modifier currently held in a page / overlay was used with another key (even one the page keeps, like ⌘C)
+   * or a click. Sent as `chorded` on its forwarded release so ⌘C → ⌘V never reads as double-tap ⌘ in the shell.
+   */
+  private navModChorded = false;
+
   private readonly onWinBlur = () => {
     this.focus.windowBlurred();
     this.syncTabFocus();
     // ⌘Tab away eats the modifier's keyup: tell the shell ⌘ / Ctrl is no longer held (keycaps off, lock debounce starts).
-    if (!this.disposed && !this.win.isDestroyed()) this.win.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup"));
+    // Chorded, so ⌘Tab away and back never arms double-tap ⌘.
+    this.navModChorded = false;
+    if (!this.disposed && !this.win.isDestroyed()) this.win.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup", true));
   };
   private readonly onWinFocus = () => {
     if (this.reassertPendingPopoutFocus()) return;
@@ -807,7 +843,8 @@ export class BrowserManager {
     const onBlur = () => {
       focus.windowBlurred();
       syncPopTabFocus();
-      if (!this.disposed && !popWin.isDestroyed()) popWin.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup"));
+      this.navModChorded = false;
+      if (!this.disposed && !popWin.isDestroyed()) popWin.webContents.send(EVENTS.shortcut, navModifierShortcut("keyup", true));
     };
     // Mouse thumb buttons / media keys (Windows, Linux) and three-finger swipes (macOS): the shown page's own history.
     const onAppCommand = (_event: Electron.Event, command: string) => {
@@ -1690,15 +1727,41 @@ export class BrowserManager {
     else this.focusShell(host);
   }
 
+  /**
+   * Mirror a bare ⌘ / Ctrl press / release from a page or overlay: a fresh press carries `chorded` if a page key or
+   * click happened since the previous release (cancelling any armed 1st tap), then starts a clean hold unless another
+   * modifier (Shift/Alt/…) is already down. Its release carries `chorded` if another key or click happened during the hold.
+   */
+  private forwardNavModifier(
+    input: Pick<Electron.Input, "type" | "isAutoRepeat" | "alt" | "shift" | "meta" | "control">,
+    forwardDown: boolean,
+  ): DesktopShortcut | undefined {
+    if (input.type === "keyDown" && !input.isAutoRepeat) {
+      const otherMod = !!(input.alt || input.shift || (process.platform === "darwin" ? input.control : input.meta));
+      const chorded = !!this.navModChorded || otherMod;
+      this.navModChorded = otherMod;
+      return navModifierForward(input, forwardDown, chorded);
+    }
+    const chorded = input.type === "keyUp" && !!this.navModChorded;
+    if (input.type === "keyUp") this.navModChorded = false;
+    return navModifierForward(input, forwardDown, chorded);
+  }
+
+  /** Any other key press in a page / overlay (forwarded to the shell or not) breaks a bare ⌘ / Ctrl tap. */
+  private noteNavModifierChord(input: Pick<Electron.Input, "type">): void {
+    if (input.type === "keyDown" || input.type === "rawKeyDown") this.navModChorded = true;
+  }
+
   /** Helm shortcuts typed while an overlay (the Find input) has focus still reach the overlay's shell. */
   private forwardOverlayShortcut(event: Electron.Event, input: Electron.Input, host: WindowHost = this.mainHost): void {
     const win = host.window;
     if (win.isDestroyed()) return;
     if (isNavModifierInput(input)) {
-      const shortcut = navModifierForward(input, true);
+      const shortcut = this.forwardNavModifier(input, true);
       if (shortcut) win.webContents.send(EVENTS.shortcut, shortcut);
       return;
     }
+    this.noteNavModifierChord(input);
     if (input.type !== "keyDown") return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     if (!mod || input.alt) return;
@@ -2055,6 +2118,8 @@ export class BrowserManager {
     // Clicks / key presses in the page prove it holds focus (covers a focus move no event reported).
     contents.on("input-event", (_event, input) => {
       if (input.type === "mouseDown" || input.type === "rawKeyDown") this.syncTabFocus(tab);
+      // ⌘-click in the page: that ⌘ hold is not a bare tap toward double-tap ⌘.
+      if (input.type === "mouseDown") this.navModChorded = true;
     });
     contents.on("did-start-loading", refresh);
     contents.on("did-stop-loading", refresh);
@@ -2518,10 +2583,11 @@ export class BrowserManager {
     // ⌘1–9 keycaps); releases from anywhere, since a release can only clear the held state.
     if (isNavModifierInput(input)) {
       const docked = host === this.mainHost && host.visibleId === tab.info.tabId;
-      const shortcut = navModifierForward(input, docked);
+      const shortcut = this.forwardNavModifier(input, docked);
       if (shortcut) toShell(shortcut);
       return;
     }
+    this.noteNavModifierChord(input);
     if (input.type !== "keyDown") return;
     // ⌘Q: the quit guard's double-tap HUD, same as the Quit menu item (`quit-guard.ts`).
     if (interceptQuitShortcut(event, input, host.window, this.opts?.onQuitShortcut)) return;

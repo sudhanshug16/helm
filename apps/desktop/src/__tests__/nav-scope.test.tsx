@@ -1,14 +1,14 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp, helmAgentTemplate } from "@helm/protocol";
-import { handleScopeStepUpShortcut, handleSectionNumberShortcut, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
+import { handleScopeStepUpShortcut, handleSectionNumberShortcut, navDoubleTap, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
 import { browserTabMenuEntries, runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { AgentsNav, NavScopeFrame, PrimaryNav } from "../components/SidebarNav";
 import { isShellShortcut } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import {
-  effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, navModifierHeldAfter, navScopeDisplay, NavScopeLockScheduler, resolveScopedNumber,
-  SCOPE_LOCK_DEBOUNCE_MS, scopeItemOf, shortcutBadge, shortcutKeycap, stepUpLabel, type NavScopeLockTimers,
+  effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, NAV_DOUBLE_TAP_MS, navModifierHeldAfter, NavModifierDoubleTap, navScopeDisplay,
+  NavScopeLockScheduler, resolveScopedNumber, SCOPE_LOCK_DEBOUNCE_MS, scopeItemOf, shortcutBadge, shortcutKeycap, stepUpLabel, type NavScopeLockTimers,
 } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { navScopeLock, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -43,12 +43,17 @@ function fakeClock(): NavScopeLockTimers & { advance(ms: number): void; size(): 
   };
 }
 let clock = fakeClock();
+/** Wall clock for the shell's double-tap ⌘ detector. */
+let tapNow = 1_000;
 beforeEach(() => {
   clock = fakeClock();
   navScopeLock.useTimers(clock);
+  tapNow = 1_000;
+  navDoubleTap.useClock(() => tapNow);
 });
 afterEach(() => {
   navScopeLock.useTimers();
+  navDoubleTap.useClock();
   Object.assign(serverState, initial);
   useHelmStore.setState(initial, true);
 });
@@ -82,7 +87,11 @@ function liveShell(patch: Partial<HelmState> = {}) {
     updateBrowserTab: (async (input: { tabId: number }) => { activated.push(input.tabId); return useHelmStore.getState().browserTabs.find((t) => t.tabId === input.tabId)!; }) as HelmState["updateBrowserTab"],
     ...patch,
   });
-  const run = (key: string) => handleSectionNumberShortcut(key, useHelmStore.getState());
+  // The real shell feeds the number keydown through `trackNavModifier` first, which makes that ⌘ hold a chord.
+  const run = (key: string) => {
+    navDoubleTap.markChorded();
+    return handleSectionNumberShortcut(key, useHelmStore.getState());
+  };
   return { run, activated, get: () => useHelmStore.getState() };
 }
 
@@ -200,8 +209,8 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
     expect(isScopeStepUpShortcut(plainEsc, false)).toBe(false);
     expect(isScopeStepUpShortcut({ ...cmdEsc, shiftKey: true }, true)).toBe(false);
     expect(isScopeStepUpShortcut({ ...cmdEsc, altKey: true }, true)).toBe(false);
-    expect(stepUpLabel("⌘")).toBe("⌘Esc");
-    expect(stepUpLabel("Ctrl")).toBe("Ctrl+Esc");
+    expect(stepUpLabel("⌘")).toBe("double-tap ⌘");
+    expect(stepUpLabel("Ctrl")).toBe("double-tap Ctrl");
   });
 
   test("shell handler: ⌘Esc steps up, plain Escape leaves the scope alone", () => {
@@ -321,6 +330,69 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
       h.press({ key: "Meta", meta: true });
       h.press({ type: "keyUp", key: "Meta" });
       expect(h.sent.map((item) => (item.payload as { kind: string }).kind)).toEqual(["keyup"]);
+    });
+
+    test("bare ⌘ tap in a tab: the forwarded release is not chorded", () => {
+      const h = harness("darwin");
+      h.press({ key: "Meta", meta: true });
+      h.press({ type: "keyUp", key: "Meta" });
+      expect(h.sent[1]!.payload).not.toHaveProperty("chorded");
+    });
+
+    test("⌘C in a tab (kept by the page, never forwarded): the ⌘ release is forwarded as chorded, then resets", () => {
+      const h = harness("darwin");
+      h.press({ key: "Meta", meta: true });
+      expect(h.press({ key: "c", meta: true })).toBe(false); // the page keeps ⌘C
+      h.press({ type: "keyUp", key: "c", meta: true });
+      h.press({ type: "keyUp", key: "Meta" });
+      expect(h.sent.map((item) => item.payload)).toEqual([
+        { key: "Meta", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, kind: "keydown" },
+        { key: "Meta", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, kind: "keyup", chorded: true },
+      ]);
+      // The next clean tap is bare again.
+      h.press({ key: "Meta", meta: true });
+      h.press({ type: "keyUp", key: "Meta" });
+      expect(h.sent[3]!.payload).not.toHaveProperty("chorded");
+    });
+
+    test("Linux: Ctrl+A in a tab marks the Ctrl release chorded; a stray key before Ctrl marks the keydown chorded too", () => {
+      const h = harness("linux");
+      h.press({ key: "a" }); // typing in the page before pressing Ctrl must cancel any armed 1st tap
+      h.press({ key: "Control", control: true });
+      expect(h.sent.at(-1)!.payload).toMatchObject({ key: "Control", kind: "keydown", chorded: true });
+      h.press({ key: "a", control: true });
+      h.press({ type: "keyUp", key: "Control" });
+      expect(h.sent.at(-1)!.payload).toMatchObject({ key: "Control", kind: "keyup", chorded: true });
+    });
+
+    test("macOS: typing in a tab between two bare ⌘ taps marks the 2nd press chorded so it never false-fires double-tap", () => {
+      const h = harness("darwin");
+      h.press({ key: "Meta", meta: true });
+      h.press({ type: "keyUp", key: "Meta" });
+      h.press({ key: "x" }); // typed into the page between taps
+      h.press({ key: "Meta", meta: true });
+      expect(h.sent.at(-1)!.payload).toMatchObject({ key: "Meta", kind: "keydown", chorded: true });
+      // And holding Shift while pressing ⌘ marks both press and release chorded.
+      h.press({ type: "keyUp", key: "Meta" });
+      h.press({ key: "Meta", meta: true, shift: true });
+      expect(h.sent.at(-1)!.payload).toMatchObject({ key: "Meta", kind: "keydown", shiftKey: true, chorded: true });
+      h.press({ type: "keyUp", key: "Meta" });
+      expect(h.sent.at(-1)!.payload).toMatchObject({ key: "Meta", kind: "keyup", chorded: true });
+    });
+
+    test("overlay (Find card): ⌘ + another key marks the release chorded too", () => {
+      const h = harness("darwin");
+      const forward = (proto as unknown as { forwardOverlayShortcut: (this: unknown, event: unknown, input: unknown, host: unknown) => void }).forwardOverlayShortcut;
+      const host = { window: h.self.win };
+      const type = (input: Record<string, unknown>) =>
+        forward.call(h.self, { preventDefault() {} }, { type: "keyDown", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false, ...input }, host);
+      type({ key: "Meta", meta: true });
+      type({ key: "a", meta: true });
+      type({ type: "keyUp", key: "Meta" });
+      expect(h.sent.at(-1)!.payload).toMatchObject({ key: "Meta", kind: "keyup", chorded: true });
+      type({ key: "Meta", meta: true });
+      type({ type: "keyUp", key: "Meta" });
+      expect(h.sent.at(-1)!.payload).not.toHaveProperty("chorded");
     });
 
     test("forwarded ⌘ press / release drive the shell's held state", () => {
@@ -694,7 +766,7 @@ describe("visual scope highlighting", () => {
     expect(badges(slack)).toEqual(["1", "2"]);
     expect(keycaps(slack)).toEqual([`${modKey === "⌘" ? "⌘" : `${modKey}+`}1`, `${modKey === "⌘" ? "⌘" : `${modKey}+`}2`]);
     expect(slack).not.toContain("unread notifications"); // ⌘1 took the unread badge's place
-    expect(slack).toContain("Esc for global sidebar");
+    expect(slack).toContain(`switches tabs here · double-tap ${modKey} for global sidebar`);
     expect(badges(html)).toEqual(["1", "2"]); // nothing else numbered
     expect(browserOf(html)).toContain("data-browser-tab-count"); // not a keycap row: count stays
     expect(renderToStaticMarkup(<AgentsNav onCreate={() => {}} />)).not.toContain("data-scope-badge");
@@ -783,5 +855,198 @@ describe("visual scope highlighting", () => {
     expect(agents).not.toMatch(/\bpr-7\b/);
     expect(badges(primary)).toEqual(["1", "2", "3", "4", "5", "6"]);
     expect(badges(agents)).toEqual(["7"]);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* 8. Double-tap ⌘ / Ctrl steps up to global                                 */
+/* ------------------------------------------------------------------------ */
+
+describe("NavModifierDoubleTap", () => {
+  function detector() {
+    let now = 0;
+    const tap = new NavModifierDoubleTap({ now: () => now });
+    const key = (type: "keydown" | "keyup", key: string, extra: Partial<{ metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; repeat: boolean }> = {}) =>
+      tap.handle({ type, key, metaKey: type === "keydown" && key === "Meta", ctrlKey: false, altKey: false, shiftKey: false, repeat: false, ...extra }, true);
+    return {
+      tap,
+      down: (extra = {}) => key("keydown", "Meta", extra),
+      up: () => key("keyup", "Meta"),
+      other: (k: string) => key("keydown", k, { metaKey: true }),
+      wait: (ms: number) => { now += ms; },
+    };
+  }
+
+  test("tap then press within NAV_DOUBLE_TAP_MS fires on the 2nd keydown (not the keyup)", () => {
+    const d = detector();
+    expect(NAV_DOUBLE_TAP_MS).toBe(350);
+    expect(d.down()).toBe(false);
+    d.wait(80);
+    expect(d.up()).toBe(false);
+    expect(d.tap.isArmed).toBe(true);
+    d.wait(NAV_DOUBLE_TAP_MS);
+    expect(d.down()).toBe(true);
+    expect(d.up()).toBe(false);
+  });
+
+  test("outside the window it does not fire (the late press starts a fresh tap)", () => {
+    const d = detector();
+    d.down(); d.up();
+    d.wait(NAV_DOUBLE_TAP_MS + 1);
+    expect(d.down()).toBe(false);
+    d.up();
+    d.wait(100);
+    expect(d.down()).toBe(true);
+  });
+
+  test("auto-repeat presses are ignored and never fire or corrupt the hold", () => {
+    const d = detector();
+    d.down();
+    expect(d.down({ repeat: true })).toBe(false);
+    d.up();
+    d.wait(50);
+    expect(d.down({ repeat: true })).toBe(false); // a stray repeat doesn't consume the armed tap
+    expect(d.down()).toBe(true);
+  });
+
+  test("⌘C → ⌘V (and ⌘1 → ⌘2) never fires", () => {
+    const d = detector();
+    d.down(); d.other("c"); d.up();
+    expect(d.tap.isArmed).toBe(false);
+    d.wait(50);
+    expect(d.down()).toBe(false);
+    d.other("v"); d.up();
+    d.down(); d.other("1"); d.up();
+    expect(d.down()).toBe(false);
+  });
+
+  test("a key pressed between the taps breaks the sequence", () => {
+    const d = detector();
+    d.down(); d.up();
+    d.tap.handle({ type: "keydown", key: "a", metaKey: false, ctrlKey: false }, true);
+    expect(d.down()).toBe(false);
+  });
+
+  test("⌘-click / pointer down (markChorded) and blur (cancel) break it", () => {
+    const d = detector();
+    d.down(); d.tap.markChorded(); d.up();
+    expect(d.down()).toBe(false);
+    d.up();
+    d.tap.cancel(); // blur after a clean tap
+    expect(d.down()).toBe(false);
+    d.up();
+    d.tap.markChorded(); // click between the taps
+    expect(d.down()).toBe(false);
+  });
+
+  test("⌘ pressed with Shift / Alt / Ctrl is not a bare tap", () => {
+    const d = detector();
+    d.down({ shiftKey: true }); d.up();
+    expect(d.down()).toBe(false);
+    d.up();
+    expect(d.down({ altKey: true })).toBe(false);
+    d.up();
+    expect(d.down({ ctrlKey: true })).toBe(false);
+  });
+
+  test("a 3rd tap does not chain: tap-tap fires once, the 3rd starts over", () => {
+    const d = detector();
+    d.down(); d.up();
+    expect(d.down()).toBe(true);
+    d.up();
+    expect(d.tap.isArmed).toBe(false);
+    expect(d.down()).toBe(false);
+    d.up();
+    expect(d.down()).toBe(true);
+  });
+
+  test("Ctrl on Linux / Windows; Meta is not the modifier there", () => {
+    const tap = new NavModifierDoubleTap({ now: () => 0 });
+    const ctrl = (type: string) => tap.handle({ type, key: "Control", metaKey: false, ctrlKey: type === "keydown" }, false);
+    ctrl("keydown"); ctrl("keyup");
+    expect(ctrl("keydown")).toBe(true);
+    const tap2 = new NavModifierDoubleTap({ now: () => 0 });
+    const meta = (type: string) => tap2.handle({ type, key: "Meta", metaKey: type === "keydown", ctrlKey: false }, false);
+    meta("keydown"); meta("keyup");
+    expect(meta("keydown")).toBe(false);
+  });
+});
+
+describe("double-tap ⌘ in the shell", () => {
+  /** Bare ⌘ tap (down + up) as the shell sees it. */
+  const tapCmd = () => { cmdDown(); tapNow += 60; cmdUp(); tapNow += 120; };
+
+  test("locked Browser: tap ⌘, press-and-hold ⌘ → global + stepped-up with keycaps shown; ⌘1 jumps to Slack", () => {
+    const { run, get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
+    expect(effectiveNavScope(get())).toBe("item");
+    tapCmd();
+    expect(get().navScope).toBe("item");
+    cmdDown(); // 2nd press: fires immediately, ⌘ still held
+    expect(get().navScope).toBe("global");
+    expect(effectiveNavScope(get())).toBe("global");
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+    expect(get().navModHeld).toBe(true);
+    trackNavModifier({ type: "keydown", key: "1", metaKey: true, ctrlKey: false }, get(), true);
+    expect(run("1")).toBe(true);
+    expect(get()).toMatchObject({ section: "app", activeAppId: "app_slack" });
+  });
+
+  test("locked Slack (2 tabs): double-tap steps up; a slow second tap does not", () => {
+    const { get } = liveShell({ section: "app", activeAppId: "app_slack" });
+    expect(effectiveNavScope(get())).toBe("item");
+    tapCmd();
+    tapNow += NAV_DOUBLE_TAP_MS;
+    cmdDown();
+    expect(get().navScope).toBe("item");
+    cmdUp();
+    tapNow += 100;
+    cmdDown();
+    expect(get().navScope).toBe("global");
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+  });
+
+  test("forwarded tab releases marked chorded (⌘C → ⌘V in the page) never step up", () => {
+    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
+    cmdDown();
+    navDoubleTap.markChorded(); // onShortcut saw `chorded: true` on the forwarded keyup
+    cmdUp();
+    tapNow += 50;
+    cmdDown();
+    expect(get().navScope).toBe("item");
+  });
+
+  test("a ⌘1 jump's pending lock is cancelled by double-tap ⌘ and stays global", () => {
+    const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:inbox", "section:apps"] as const;
+    const { run, get } = liveShell({ section: "board", navScope: "global", sidebarOrder: [...order] });
+    cmdDown();
+    trackNavModifier({ type: "keydown", key: "4", metaKey: true, ctrlKey: false }, get(), true);
+    expect(run("4")).toBe(true);
+    cmdUp(); // chorded with 4: not a bare tap
+    expect(get()).toMatchObject({ section: "browser", navScopeLockPending: true });
+    tapNow += 100;
+    tapCmd();
+    cmdDown();
+    expect(get()).toMatchObject({ section: "browser", navScope: "global", navScopeLockPending: false });
+    expect(clock.size()).toBe(0);
+    cmdUp();
+    clock.advance(SCOPE_LOCK_DEBOUNCE_MS * 2);
+    expect(get().navScope).toBe("global");
+    expect(navScopeDisplay(get())).toBe("stepped-up");
+  });
+
+  test("not live: double-tap does nothing", () => {
+    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30, mode: "connecting" as HelmState["mode"] });
+    tapCmd();
+    cmdDown();
+    expect(get().navScope).toBe("item");
+  });
+
+  test("⌘Esc still steps up and resets a half-done double-tap", () => {
+    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
+    tapCmd();
+    expect(navDoubleTap.isArmed).toBe(true);
+    expect(handleScopeStepUpShortcut(cmdEsc, get(), true)).toBe(true);
+    expect(navDoubleTap.isArmed).toBe(false);
+    expect(get().navScope).toBe("global");
   });
 });

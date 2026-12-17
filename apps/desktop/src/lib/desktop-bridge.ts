@@ -72,6 +72,11 @@ export interface DesktopShortcut {
   key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
   /** `"keyup"` for a released ⌘ / Ctrl forwarded from a native tab; absent = `"keydown"`. */
   kind?: "keydown" | "keyup";
+  /**
+   * Only on a forwarded ⌘ / Ctrl `"keyup"`: that modifier hold was used with another key (⌘C, ⌘A… that the tab keeps)
+   * or a click, or the window blurred. The shell must not count it as a bare tap toward double-tap ⌘ / Ctrl.
+   */
+  chorded?: boolean;
 }
 
 /** `dictate` pastes at the cursor; `agent` (Talk to Agent) sends the transcript to an agent thread. */

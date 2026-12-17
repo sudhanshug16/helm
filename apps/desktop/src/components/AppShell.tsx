@@ -21,7 +21,9 @@ import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
 import { copyableTabUrl, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
-import { isScopeStepUpShortcut, navModifierHeldAfter, navModifierKey, resolveScopedNumber } from "../lib/nav-scope";
+import {
+  isScopeStepUpShortcut, NavModifierDoubleTap, navModifierHeldAfter, navModifierKey, resolveScopedNumber, type NavDoubleTapKeyEvent,
+} from "../lib/nav-scope";
 import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
 } from "../lib/nav-history";
@@ -269,17 +271,31 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
  */
 export function handleScopeStepUpShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }, state: HelmState, mac = macKeys): boolean {
   if (state.mode !== "live" || !isScopeStepUpShortcut(event, mac)) return false;
+  navDoubleTap.cancel();
   state.setNavScope("global");
   return true;
 }
 
 /**
- * Track whether the ⌘1–9 modifier (⌘ on macOS, Ctrl elsewhere) is held, for the sidebar's keycaps and the
- * debounced lock. Fed by the shell's own key events and by native tabs' forwarded modifier presses / releases.
- * Returns true for a bare modifier key (nothing else to handle).
+ * Double-tap ⌘ (macOS) / Ctrl (elsewhere): the primary way to step ⌘1–9 up to the global sidebar (⌘Esc / Ctrl+Esc
+ * is an alias that macOS Tahoe's Game Overlay / the Windows Start Menu can steal). Fed by `trackNavModifier`;
+ * shell blur / hidden / pointer down and chorded releases forwarded from native tabs cancel it.
  */
-export function trackNavModifier(event: { type: string; key: string; metaKey: boolean; ctrlKey: boolean }, state: HelmState, mac = macKeys): boolean {
+export const navDoubleTap = new NavModifierDoubleTap();
+
+const modalOpen = () => typeof document !== "undefined" && !!document.querySelector("dialog[open]");
+
+/**
+ * Track whether the ⌘1–9 modifier (⌘ on macOS, Ctrl elsewhere) is held, for the sidebar's keycaps and the
+ * debounced lock, and detect double-tap ⌘ / Ctrl. Fed by the shell's own key events and by native tabs' forwarded
+ * modifier presses / releases. Returns true for a bare modifier key (nothing else to handle).
+ *
+ * The double-tap fires on the 2nd press, with the modifier still held, so the top-level ⌘1–9 keycaps show at once
+ * and the next number key jumps to a top-level item.
+ */
+export function trackNavModifier(event: NavDoubleTapKeyEvent, state: HelmState, mac = macKeys): boolean {
   state.setNavModHeld(navModifierHeldAfter(event, mac));
+  if (navDoubleTap.handle(event, mac) && state.mode === "live" && !modalOpen()) state.setNavScope("global");
   return event.key === navModifierKey(mac);
 }
 
@@ -552,10 +568,19 @@ export function AppShell() {
     // ⌘ / Ctrl released, or the window lost focus / got hidden (⌘Tab away eats the keyup): never stuck "held".
     const keyup = (event: KeyboardEvent) => { trackNavModifier(event, useHelmStore.getState()); };
     const release = () => useHelmStore.getState().setNavModHeld(false);
-    const blur = () => { if (!shellBlurKeepsNavModifier(useHelmStore.getState())) release(); };
-    const visibility = () => { if (document.visibilityState === "hidden") release(); };
+    // Any blur / hide / click breaks a double-tap ⌘ in progress (⌘Tab away and back, ⌘-click…).
+    const blur = () => {
+      navDoubleTap.cancel();
+      if (!shellBlurKeepsNavModifier(useHelmStore.getState())) release();
+    };
+    const visibility = () => {
+      if (document.visibilityState !== "hidden") return;
+      navDoubleTap.cancel();
+      release();
+    };
     // A pointer over the shell with the modifier up re-syncs a held state whose keyup went missing.
     const pointer = (event: PointerEvent) => {
+      if (event.type === "pointerdown") navDoubleTap.cancel();
       if (useHelmStore.getState().navModHeld && !(macKeys ? event.metaKey : event.ctrlKey)) release();
     };
     window.addEventListener("keyup", keyup);
@@ -633,7 +658,9 @@ export function AppShell() {
   }, []);
   useEffect(() => {
     // ⌘P / ⌘J / ⌘1… (and bare ⌘ / Ctrl presses + releases) while a native browser tab had focus: replay them to the shell.
-    return getDesktopBridge()?.onShortcut(({ kind, ...shortcut }) => {
+    // A `chorded` release (⌘C / ⌘-click in the page, or the window blurred) never counts toward double-tap ⌘.
+    return getDesktopBridge()?.onShortcut(({ kind, chorded, ...shortcut }) => {
+      if (chorded) navDoubleTap.markChorded();
       window.dispatchEvent(new KeyboardEvent(kind === "keyup" ? "keyup" : "keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
   }, []);

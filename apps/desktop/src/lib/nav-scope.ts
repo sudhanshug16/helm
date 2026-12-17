@@ -7,8 +7,8 @@ import { sortTabs } from "./browser";
  * - `"global"`: the number keys target the top-level sidebar items (Apps & Workspace, then Agents).
  * - `"item"`: the number keys are locked onto the tabs of the multi-tab Web App / Browser on screen.
  *
- * The store keeps the *requested* scope: entering an item requests `"item"` and ⌘Esc / Ctrl+Esc requests
- * `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
+ * The store keeps the *requested* scope: entering an item requests `"item"`; double-tapping ⌘ / Ctrl
+ * (`NavModifierDoubleTap`) or ⌘Esc / Ctrl+Esc requests `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
  * really has ≥ 2 tabs — a single-tab app, Board, Inbox, Agents… always resolve to `"global"`, so the
  * lock can never trap you somewhere there is nothing to switch between.
  *
@@ -212,5 +212,93 @@ export function navScopeDisplay(state: NavScopeState): NavScopeDisplay {
   return state.navScope === "global" && !state.navScopeLockPending && item && item.tabs.length >= MIN_SCOPED_TABS ? "stepped-up" : "global";
 }
 
-/** `⌘Esc` on macOS, `Ctrl+Esc` elsewhere. */
-export const stepUpLabel = (mod: string): string => (mod === "⌘" ? "⌘Esc" : `${mod}+Esc`);
+/**
+ * The step-up shortcut the UI teaches: double-tapping the ⌘1–9 modifier. ⌘Esc / Ctrl+Esc still work as an alias,
+ * but macOS Tahoe's Game Overlay and the Windows Start Menu can take those system-wide.
+ */
+export const stepUpLabel = (mod: string): string => `double-tap ${mod}`;
+
+/** Longest gap between releasing the 1st bare ⌘ / Ctrl tap and pressing the 2nd for a double-tap. */
+export const NAV_DOUBLE_TAP_MS = 350;
+
+/** A key event as the double-tap detector sees it (DOM `KeyboardEvent` or a forwarded native-tab shortcut). */
+export interface NavDoubleTapKeyEvent {
+  type: string;
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  repeat?: boolean;
+}
+
+/**
+ * Double-tap ⌘ (macOS) / Ctrl (elsewhere) detector: tap the bare modifier, then press it again within
+ * `NAV_DOUBLE_TAP_MS` of the release. It fires on the 2nd *keydown*, so the user can keep holding the 2nd press
+ * and immediately see (and use) the top-level ⌘1–9 keycaps.
+ *
+ * Only clean bare taps count: any other key (⌘C, ⌘1…), a click, `markChorded()` (a native tab reported its
+ * modifier hold was used in a chord), `cancel()` (blur, hidden window, ⌘Esc) or an extra modifier (Shift, Alt…)
+ * breaks the sequence, so ⌘C → ⌘V never reads as a double-tap. Auto-repeat presses are ignored.
+ */
+export class NavModifierDoubleTap {
+  private activeClean = false;
+  private lastBareReleaseAt: number | undefined = undefined;
+  private now: () => number;
+
+  constructor(options: { now?: () => number } = {}) {
+    this.now = options.now ?? Date.now;
+  }
+
+  /** Swap the clock (tests); `undefined` restores `Date.now`. Resets the state. */
+  useClock(now?: () => number): void {
+    this.cancel();
+    this.now = now ?? Date.now;
+  }
+
+  /** A clean bare tap was released and the next press within the window would fire. */
+  get isArmed(): boolean { return this.lastBareReleaseAt !== undefined; }
+
+  /** Feed a keydown / keyup. Returns true when this keydown completes a double-tap. */
+  handle(event: NavDoubleTapKeyEvent, mac: boolean): boolean {
+    const modName = navModifierKey(mac);
+    if (event.key === modName) {
+      if (event.type === "keydown") {
+        if (event.repeat) return false;
+        const otherMod = mac ? event.ctrlKey : event.metaKey;
+        if (event.altKey || event.shiftKey || otherMod) {
+          this.markChorded();
+          return false;
+        }
+        const last = this.lastBareReleaseAt;
+        this.lastBareReleaseAt = undefined;
+        if (last !== undefined && this.now() - last <= NAV_DOUBLE_TAP_MS) {
+          // Fired: the rest of this hold is consumed, so its release can't arm a 3rd tap.
+          this.activeClean = false;
+          return true;
+        }
+        this.activeClean = true;
+        return false;
+      }
+      if (event.type === "keyup") {
+        this.lastBareReleaseAt = this.activeClean ? this.now() : undefined;
+        this.activeClean = false;
+      }
+      return false;
+    }
+    if (event.type === "keydown") this.markChorded();
+    return false;
+  }
+
+  /** The current modifier hold was used with another key or a click: it is no longer a bare tap. */
+  markChorded(): void {
+    this.activeClean = false;
+    this.lastBareReleaseAt = undefined;
+  }
+
+  /** Drop any partial double-tap (window blur / hidden, pointer down, ⌘Esc). */
+  cancel(): void {
+    this.activeClean = false;
+    this.lastBareReleaseAt = undefined;
+  }
+}
