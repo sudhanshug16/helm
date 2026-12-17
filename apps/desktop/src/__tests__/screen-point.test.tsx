@@ -349,7 +349,7 @@ describe("<helm_point_context>", () => {
       content: formatPointMessage({ question: "Refund this order", target: adminRow }),
       attachments: [], toolCalls: [], createdAt: new Date(0).toISOString(),
     } as unknown as ThreadMessage;
-    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} chat />);
+    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} />);
     expect(html).toContain("Refund this order");
     expect(html).toContain("data-point-context");
     expect(html).toContain("Pointed at");

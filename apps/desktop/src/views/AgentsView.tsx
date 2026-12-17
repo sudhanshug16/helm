@@ -2,18 +2,15 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNo
 import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import { isPRReadyToShip, isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { ActiveRunBar } from "../components/ActiveRunBar";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
-import { BackgroundWork } from "../components/BackgroundWork";
+import { ChatPane } from "../components/ChatPane";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { StatusIcon } from "../components/TaskGlyphs";
-import { ChatWelcome, ThreadMessages, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
-import { Composer, cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
+import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
+import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
-import { resolveTabContext, TabContextChip, type TabContextChoice } from "../components/AgentDrawer";
 import { isWaiting, threadWaiting } from "../lib/attention";
-import { formatMessageWithTabContext } from "../lib/browser";
 import {
   bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
@@ -139,31 +136,22 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   /** Send the draft's first message (`content` as typed, `message` with any attached tab context). */
   onStartDraft?: (content: string, message: string) => Promise<unknown>;
 }) {
-  const { call, callSystem, messageId, hasTabs } = useHelmStore(useShallow((state) => ({
-    call: state.call, callSystem: state.callSystem, messageId: state.messageId, defaultRoleId: state.defaultRoleId, hasTabs: state.browserTabs.length > 0,
+  const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({
+    call: state.call, callSystem: state.callSystem, messageId: state.messageId,
   })));
-  // Full-page chats reference a tab only when the owner attaches one.
-  const [tabChoice, setTabChoice] = useState<TabContextChoice>(null);
-  // An attached tab belongs to one conversation; drop it when switching agent or thread.
-  useEffect(() => { setTabChoice(null); }, [thread?.id, role?.id, draft]);
   const forking = useAction();
   const [seed, setSeed] = useState<ComposerSeed>();
-  const withTab = (content: string) => {
-    const { browserTabs, webApps } = useHelmStore.getState();
-    const { tab, app } = resolveTabContext(tabChoice, undefined, browserTabs, webApps);
-    return formatMessageWithTabContext(content, tab, app);
-  };
-  const tabHint = hasTabs ? <TabContextChip choice={tabChoice} onChange={setTabChoice} /> : undefined;
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   useThreadRead(thread?.id);
   const taskId = draft ? undefined : thread?.taskId;
+  const archived = thread?.status === "archived";
   const title = draft ? "New chat" : isMain || !thread ? "Chat"
     : thread.kind === "task_thread" && linkedTask ? linkedTask.title : chatLabel(thread, firstMessage).title;
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
   const startChat = async (content: string) => {
     if (!role) return;
-    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content: withTab(content) });
+    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content });
     const { items } = await call("threads.list", { limit: 100, includeQuestions: true });
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
@@ -200,25 +188,17 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
     </header>
     {taskId && onToggleTask && taskExpanded && <TaskTopPanel key={taskId} id={taskId} initial={linkedTask}
       onCollapse={onToggleTask} onOpenSheet={onOpenTaskSheet} onOpenBoard={onOpenTaskBoard} />}
-    {thread ? <>
-      <ThreadMessages key={thread.id} threadId={thread.id} onFork={onFork} focusMessageId={messageId} emptyState={welcome}
-        docked={Boolean(taskId && onToggleTask && taskExpanded)} />
-      <div className="shrink-0 px-6 pb-5"><div className="mx-auto flex max-w-[740px] flex-col">
-        <BackgroundWork parent={thread.id} />
-        <ActiveRunBar threadId={thread.id} taskId={thread.taskId} />
-        <Composer key={thread.id} autoFocus seed={seed} placeholder={thread.status === "archived" ? "This thread is archived" : "Message Helm…"}
-          disabled={thread.status === "archived"} hint={tabHint} running={running}
-          send={(content, opts) => sendChatMessage(call, thread.id, withTab(content), opts)} />
-      </div></div>
-    </> : <>
-      <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
-        {welcome || <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>}
-      </div>
-      {role && <div data-start-chat={draft ? undefined : ""} data-draft-chat={draft ? "" : undefined} className="shrink-0 px-6 pb-5"><div className="mx-auto max-w-[740px]">
-        <Composer key={draft ? "draft" : role.id} autoFocus seed={seed} placeholder="Message Helm…" hint={tabHint}
-          send={draft && onStartDraft ? (content) => onStartDraft(content, withTab(content)) : startChat} />
-      </div></div>}
-    </>}
+    {role ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
+      autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
+      docked={Boolean(taskId && onToggleTask && taskExpanded)}
+      placeholder={archived ? "This thread is archived" : "Message Helm…"}
+      composerKey={thread?.id ?? (draft ? "draft" : role.id)}
+      composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
+      send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts.delivery ? { delivery: opts.delivery } : undefined)
+        : draft && onStartDraft ? onStartDraft(opts.raw, content) : startChat(content)} />
+      : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
+        <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
+      </div>}
   </section>;
 }
 

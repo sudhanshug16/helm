@@ -24,7 +24,7 @@ test("large chat histories start with 60 recent chats and hide archived and auto
   const main = chat("Main", { kind: "role_main" });
   const threads = Array.from({ length: 323 }, (_, i) => chat("Point & Ask · Slack", { firstQuestion: `Question number ${i}?` }));
   try {
-    Object.assign(state, { roles: [{ id: roleId, name: "Builder", slug: "builder", kind: "permanent" } as AgentRole], defaultRoleId: roleId,
+    Object.assign(state, { roles: [{ id: roleId, name: "Builder", slug: "builder", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole], defaultRoleId: roleId,
       threads: [main, chat("Archived work", { status: "archived" }), chat("Hidden work", { handoff: { originRunId: newId("run"), skill: "general", effort: "high" } }), ...threads] });
     const html = renderToStaticMarkup(<AgentsView />);
     for (const text of ["Search chats and messages", "Main thread", "Unread", "Archived", "Question number 0?", "Show more chats"]) expect(html).toContain(text);
@@ -42,7 +42,7 @@ test("opening a task thread without a matching roleId selects that thread instea
   try {
     for (const target of [unownedTask, legacyRoleTask]) {
       Object.assign(state, {
-        roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent" } as AgentRole],
+        roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole],
         defaultRoleId: roleId,
         threadId: target.id,
         threads: [main, unownedTask, legacyRoleTask],
@@ -60,7 +60,7 @@ test("+ New chat opens a blank draft with the composer ready, never a title moda
   const main = chat("Main", { kind: "role_main" });
   const existing = chat("Payroll");
   try {
-    Object.assign(state, { roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent" } as AgentRole], defaultRoleId: roleId,
+    Object.assign(state, { roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole], defaultRoleId: roleId,
       threads: [main, existing], threadId: existing.id, chatDraft: false });
     const before = renderToStaticMarkup(<AgentsView />);
     expect(before).toContain("data-new-chat");

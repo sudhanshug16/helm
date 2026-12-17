@@ -24,7 +24,7 @@ function renderState(patch: Partial<HelmState>) {
 }
 
 const roleId = newId("agent") as AgentId;
-const role = { id: roleId, name: "Helm", slug: "orchestrator", kind: "permanent" } as AgentRole;
+const role = { id: roleId, name: "Helm", slug: "orchestrator", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole;
 let minute = 0;
 /** Each new chat is a minute newer than the last. */
 const chat = (title: string, overrides: Partial<Thread> = {}): Thread => {

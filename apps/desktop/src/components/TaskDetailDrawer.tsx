@@ -8,14 +8,13 @@ import {
   canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput,
 } from "@helm/protocol";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
-import { useHelmStore } from "../store/useHelmStore";
-import { ActiveRunBar } from "./ActiveRunBar";
+import { defaultRoleOf, useHelmStore } from "../store/useHelmStore";
+import { ChatPane } from "./ChatPane";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
-import { BackgroundWork } from "./BackgroundWork";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
-import { ThreadMessages, useThreadRead } from "./ThreadMessages";
-import { Composer, cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, type Tone } from "./ui";
+import { ChatWelcome, useThreadRead } from "./ThreadMessages";
+import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
@@ -315,8 +314,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
 }) {
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, editing, setEditing, crumbs } = editor;
-  const { sendTaskMessage, openThread, thread } = useHelmStore(useShallow((state) => ({
-    sendTaskMessage: state.sendTaskMessage, openThread: state.openThread,
+  const { sendTaskMessage, openThread, thread, role } = useHelmStore(useShallow((state) => ({
+    sendTaskMessage: state.sendTaskMessage, openThread: state.openThread, role: defaultRoleOf(state),
     thread: state.threads.find((item) => item.taskId === id && item.kind === "task_thread"),
   })));
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
@@ -330,6 +329,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   useThreadRead(threadId);
   const messageCount = useHelmStore((state) => threadId ? state.messages[threadId]?.length ?? 0 : 0);
   const running = useHelmStore((state) => !!threadId && state.runs.some((run) => run.threadId === threadId && !isTerminalRunStatus(run.status)));
+  const archived = thread?.status === "archived";
 
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
@@ -377,7 +377,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Elevated header tray: title, collapsible brief, pane switcher. Never scrolls with the chat. */}
           <div data-task-sheet-header className="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock">
-            <div className="mx-auto flex max-w-[788px] flex-col gap-3 px-6 pt-4 pb-3">
+            <div className="mx-auto flex max-w-[740px] flex-col gap-3 px-4 pt-4 pb-3">
               <TaskTitle editor={editor} compact />
               {(showDescription || editing === "description") && <div data-task-description
                 className={cx("overflow-y-auto overscroll-contain", editing !== "description" && "fade-bottom max-h-[24vh]")}>
@@ -396,28 +396,23 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
             </div>
           </div>
 
-          {/* Independent scroll area: the transcript opens at the latest reply and follows new ones. */}
-          {pane === "thread"
-            ? <div data-task-sheet-pane="thread" className="flex min-h-0 flex-1 flex-col">
-              <ThreadMessages key={`${threadId ?? "none"}:${followNonce}`} threadId={threadId} variant="chat" docked />
-            </div>
-            : <div data-task-sheet-pane="activity" className="min-h-0 flex-1 overflow-y-auto">
-              <div className="mx-auto max-w-[788px] px-6 py-6"><TaskActivity crumbs={crumbs} roles={roles} /></div>
-            </div>}
-
-          <div className="shrink-0 px-6 pb-5">
-            <div className="mx-auto max-w-[740px]">
-              <BackgroundWork parent={threadId} />
-              <ActiveRunBar threadId={threadId} taskId={id} />
-              <Composer placeholder={thread?.status === "archived" ? "Thread archived" : "Reply to Helm…"}
-                disabled={thread?.status === "archived"} running={running}
-                send={async (text, opts) => {
-                  // Replies land in the thread: show it, pinned to the bottom, following the streaming answer.
-                  setPane("thread");
-                  setFollowNonce((value) => value + 1);
-                  await sendTaskMessage(task, text, opts);
-                }} />
-            </div>
+          {/* Helm's shared chat body: the transcript opens at the latest reply and follows new ones; Activity
+              swaps in above the same composer so a reply can be typed from either pane. */}
+          <div data-task-sheet-pane={pane} className="flex min-h-0 flex-1 flex-col">
+            <ChatPane threadId={threadId} taskId={id} role={role} running={running} archived={archived} docked
+              placeholder={archived ? "Thread archived" : "Reply to Helm…"}
+              transcriptKey={`${threadId ?? "none"}:${followNonce}`} composerKey={id}
+              emptyState={<ChatWelcome compact slug={role?.slug} title="Brief Helm on this task">
+                Your first reply opens the task’s thread and wakes Helm.</ChatWelcome>}
+              body={pane === "activity" ? <div className="min-h-0 flex-1 overflow-y-auto">
+                <div className="mx-auto max-w-[740px] px-4 py-6"><TaskActivity crumbs={crumbs} roles={roles} /></div>
+              </div> : undefined}
+              send={async (content, opts) => {
+                // Replies land in the thread: show it, pinned to the bottom, following the streaming answer.
+                setPane("thread");
+                setFollowNonce((value) => value + 1);
+                await sendTaskMessage(task, content, opts.delivery ? { delivery: opts.delivery } : undefined);
+              }} />
           </div>
         </div>
 

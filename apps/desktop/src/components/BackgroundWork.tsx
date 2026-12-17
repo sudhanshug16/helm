@@ -32,7 +32,7 @@ export function BackgroundWork({ parent }: { parent?: ThreadId }) {
           <button className="icon-btn" title="Open background chat" aria-label="Open background chat" onClick={() => openThread(t.id)}><ArrowUpRight size={14} /></button>
         </div>
         {expanded === t.id && <div className="flex h-[26vh] min-h-32 flex-col">
-          <ThreadMessages threadId={t.id} variant="drawer" />
+          <ThreadMessages threadId={t.id} />
           <ActiveRunBar threadId={t.id} />
         </div>}
       </div>;

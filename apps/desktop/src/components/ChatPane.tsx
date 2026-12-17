@@ -1,0 +1,147 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Globe, Link2, X } from "lucide-react";
+import type { AgentRole, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
+import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
+import { useHelmStore } from "../store/useHelmStore";
+import { ActiveRunBar } from "./ActiveRunBar";
+import { BackgroundWork } from "./BackgroundWork";
+import { ModelSwitcher } from "./ModelSwitcher";
+import { ThreadMessages } from "./ThreadMessages";
+import { Composer, cx, type ComposerSeed } from "./ui";
+
+/**
+ * Which tab a message references: `undefined` follows the pane's auto-attached tab (if any), `null` is
+ * detached, a number pins a picked tab.
+ */
+export type TabContextChoice = number | null | undefined;
+
+/** Resolve the attached tab (and its Web App) from a chip choice. */
+export function resolveTabContext(choice: TabContextChoice, fallbackTabId: number | undefined, tabs: readonly PodBrowserTab[], apps: readonly WebApp[]) {
+  const id = choice === null ? undefined : choice ?? fallbackTabId;
+  const tab = id === undefined ? undefined : tabs.find((item) => item.tabId === id);
+  const app = tab?.appId ? apps.find((item) => item.id === tab.appId) : undefined;
+  return { tab, app };
+}
+
+/** Composer chip: shows the attached tab, `×` detaches, clicking picks any open Web App / Browser tab. */
+export function TabContextChip({ choice, onChange, fallbackTabId }: {
+  choice: TabContextChoice; onChange: (choice: TabContextChoice) => void; fallbackTabId?: number;
+}) {
+  const { browserTabs, webApps } = useHelmStore(useShallow((state) => ({ browserTabs: state.browserTabs, webApps: state.webApps })));
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
+  const { tab, app } = resolveTabContext(choice, fallbackTabId, browserTabs, webApps);
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } };
+    document.addEventListener("mousedown", away);
+    window.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
+  }, [open]);
+  if (!browserTabs.length) return null;
+  const appFor = (item: PodBrowserTab) => item.appId ? webApps.find((candidate) => candidate.id === item.appId) : undefined;
+  return <span ref={root} className="relative inline-flex min-w-0" data-tab-context-chip>
+    <span className={cx("inline-flex h-6 min-w-0 items-center rounded-md border text-2xs", tab ? "border-line-2 bg-surface text-fg-2" : "border-dashed border-line text-fg-3")}>
+      <button type="button" aria-haspopup="menu" aria-expanded={open} title={tab ? `${tab.title || tab.url}\n${tab.url}` : "Reference an open tab"}
+        onClick={() => setOpen((value) => !value)} className="inline-flex min-w-0 items-center gap-1.5 px-1.5 hover:text-fg">
+        <Link2 size={11} className="shrink-0" />
+        <span className="max-w-[200px] truncate">{tab ? tabContextLabel(tab, app) : "Attach tab"}</span>
+      </button>
+      {tab && <button type="button" aria-label="Detach tab" title="Detach tab" onClick={() => onChange(null)} className="grid h-full place-items-center pr-1 pl-0.5 hover:text-fg">
+        <X size={11} /></button>}
+    </span>
+    {open && <span role="menu" aria-label="Open tabs"
+      className="absolute bottom-[calc(100%+6px)] left-0 z-50 flex w-[260px] flex-col rounded-xl border border-line-2 bg-raised p-1.5 shadow-pop animate-pop-in">
+      {sortTabs(browserTabs).map((item) => {
+        const owner = appFor(item);
+        return <button key={item.tabId} role="menuitemradio" aria-checked={tab?.tabId === item.tabId} type="button"
+          onClick={() => { onChange(item.tabId); setOpen(false); }}
+          className={cx("flex h-8 items-center gap-2 rounded-md px-2 text-left text-xs", tab?.tabId === item.tabId ? "bg-active text-fg" : "text-fg-2 hover:bg-hover")}>
+          <Globe size={12} className="shrink-0 text-fg-3" />
+          <span className="min-w-0 flex-1 truncate">{owner?.name ?? (item.title || item.url)}</span>
+          <span className="max-w-[90px] shrink-0 truncate text-2xs text-fg-3">{urlHost(item.url)}</span>
+        </button>;
+      })}
+      {tab && <button type="button" onClick={() => { onChange(null); setOpen(false); }}
+        className="mt-1 flex h-8 items-center gap-2 rounded-md border-t border-line px-2 pt-1 text-left text-xs text-fg-3 hover:text-fg-2">
+        <X size={12} /> Don’t reference a tab</button>}
+    </span>}
+  </span>;
+}
+
+export type ChatPaneSendOptions = {
+  delivery?: MessageDelivery;
+  /** The text exactly as typed, before any attached tab context was folded in (e.g. to title a new chat). */
+  raw: string;
+};
+
+/**
+ * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task
+ * sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
+ * background work, the active run bar and the Composer with the same toolbar everywhere — tab context
+ * chip, model switcher, Follow-up, dictation and Send / Steer. Callers own only their header and chrome.
+ */
+export function ChatPane({
+  threadId, taskId, role, running = false, archived = false, placeholder = "Message Helm…", autoFocus = false, seed, emptyState,
+  onFork, focusMessageId, docked = false, autoAttachTabId, transcriptKey, body, send, composerKey, composerDataAttrs,
+}: {
+  threadId?: ThreadId;
+  taskId?: TaskId;
+  /** Helm's role: drives the model switcher (omitted → no switcher). */
+  role?: AgentRole;
+  /** The thread has a non-terminal run: sends steer it (or queue with Follow-up). */
+  running?: boolean;
+  archived?: boolean;
+  placeholder?: string;
+  autoFocus?: boolean;
+  seed?: ComposerSeed;
+  /** Shown when there's no thread yet, or the thread has no messages. A function gets whether a tab is attached. */
+  emptyState?: ReactNode | ((context: { attached: boolean }) => ReactNode);
+  onFork?: (message: ThreadMessage) => Promise<unknown>;
+  focusMessageId?: ThreadMessage["id"];
+  /** A pinned header sits right above the transcript: extra top room + a soft top fade. */
+  docked?: boolean;
+  /** Follow this tab by default (⌘J: the tab on screen); without it the pane starts detached ("Attach tab"). */
+  autoAttachTabId?: number;
+  /** Changing it remounts the transcript (pinned to the bottom, following the reply). */
+  transcriptKey?: string;
+  /** Replaces the transcript region (e.g. the task sheet's Activity pane) while keeping the composer. */
+  body?: ReactNode;
+  /** Deliver a message; `content` already carries any attached tab context. */
+  send: (content: string, opts: ChatPaneSendOptions) => Promise<unknown>;
+  /** Remounts the composer — and resets the attached tab — when the conversation changes. */
+  composerKey?: string;
+  composerDataAttrs?: Record<string, string | undefined>;
+}) {
+  const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
+  const [choice, setChoice] = useState<TabContextChoice>(undefined);
+  // An attached tab belongs to one conversation and one on-screen tab: a new one starts over.
+  useEffect(() => { setChoice(undefined); }, [autoAttachTabId, composerKey]);
+  const attached = useHelmStore((state) => !!resolveTabContext(choice, autoAttachTabId, state.browserTabs, state.webApps).tab);
+  const empty = typeof emptyState === "function" ? emptyState({ attached }) : emptyState;
+
+  const deliver = async (text: string, opts?: { delivery?: MessageDelivery }) => {
+    const { browserTabs, webApps } = useHelmStore.getState();
+    const { tab, app } = resolveTabContext(choice, autoAttachTabId, browserTabs, webApps);
+    await send(formatMessageWithTabContext(text, tab, app), { ...(opts?.delivery ? { delivery: opts.delivery } : {}), raw: text });
+  };
+
+  return <div data-chat-pane className="flex min-h-0 min-w-0 flex-1 flex-col">
+    {body ?? (threadId
+      ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked} />
+      : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
+    <div {...composerDataAttrs} data-chat-pane-footer className="shrink-0 px-3 pb-3 sm:px-4">
+      <div className="mx-auto flex w-full max-w-[740px] flex-col">
+        {threadId && <BackgroundWork parent={threadId} />}
+        {threadId && <ActiveRunBar threadId={threadId} taskId={taskId} />}
+        <Composer key={composerKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
+          placeholder={placeholder}
+          hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
+          actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
+          send={deliver} />
+      </div>
+    </div>
+  </div>;
+}

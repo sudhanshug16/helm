@@ -75,7 +75,7 @@ test("AgentsView: the open chat's composer shows Steer + Follow-up only while it
   const original = { ...state };
   const thread = chat();
   try {
-    Object.assign(state, { roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent" } as AgentRole], defaultRoleId: roleId,
+    Object.assign(state, { roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole], defaultRoleId: roleId,
       threads: [thread], threadId: thread.id, runs: [] });
     const idle = renderToStaticMarkup(<AgentsView />);
     expect(idle).toContain('aria-label="Send"');

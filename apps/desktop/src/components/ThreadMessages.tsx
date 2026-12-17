@@ -8,7 +8,7 @@ import { dateTime, formatTokenCount, latestRun, runTokenUsage, shortTime } from 
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { errorText, markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
-import { cx, Initial, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
+import { cx, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
   const unreadCount = useHelmStore((state) => id ? state.threads.find((item) => item.id === id)?.unreadCount ?? 0 : 0);
@@ -263,8 +263,6 @@ export function TabRefChip({ tabRef, className = "mb-1.5" }: { tabRef: MessageTa
   </button>;
 }
 
-export type TranscriptVariant = "chat" | "drawer" | "document";
-
 const actionButton = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
 
 /** A T3 Code run notification posted by the daemon's `t3-mcp-watcher` (an internal system note, not a chat turn). */
@@ -371,19 +369,19 @@ function AuthorLine({ slug, name, system = false, live = false }: { slug?: strin
   </header>;
 }
 
-export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, chat, variant, onFork, hideToolCalls = false, continued = false, runToolCount }: {
+/**
+ * One transcript message in Helm's single chat layout (the same everywhere: ⌘J, Chat, Board task sheet,
+ * background work): owner turns as right-aligned soft bubbles, agent / system turns as editorial prose.
+ */
+export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, onFork, hideToolCalls = false, continued = false, runToolCount }: {
   message: ThreadMessage; fallbackSlug?: string; focused: boolean;
   /** Set on a run's last message: show that run's token readout (with this many tool calls in its tooltip). */
   runToolCount?: number;
-  /** Legacy switch: `true` = chat transcript, `false` = document. `variant` wins when given. */
-  chat?: boolean;
-  variant?: TranscriptVariant;
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   hideToolCalls?: boolean;
   /** Same author as the previous message: skip the identity line. */
   continued?: boolean;
 }) {
-  const layout: TranscriptVariant = variant ?? (chat ? "chat" : "document");
   const isAgent = message.authorType === "agent";
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const run = useHelmStore((state) => runToolCount !== undefined && message.runId ? state.runs.find((item) => item.id === message.runId) : undefined);
@@ -403,48 +401,22 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   }, [owner, message.content]);
   const authorName = isAgent ? "Helm" : message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
   const fork = onFork ? () => void action.run(() => onFork(message)) : undefined;
-  const attachments = message.attachments.length > 0 && <div className={cx("mt-2 flex flex-wrap gap-1", owner && layout !== "document" && "justify-end")}>
+  const attachments = message.attachments.length > 0 && <div className={cx("mt-2 flex flex-wrap gap-1", owner && "justify-end")}>
     {message.attachments.map((item) => <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>;
-  const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} />;
+  const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} compact />;
 
-  // T3 Code run notifications: a compact event row in every layout, never a full chat turn.
+  // T3 Code run notifications: a compact event row, never a full chat turn.
   if (isT3CodeEvent(message)) return <T3CodeEventRow message={message} focused={focused} />;
-
-  if (layout === "document") {
-    // Task Inspector: compact, left-aligned, no bubbles.
-    return <article id={message.id} data-message-role={message.authorType}
-      className={cx("group/msg relative flex gap-3", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
-      {isAgent ? <RoleAvatar slug={slug} /> : <Initial name={message.authorName || "System"} />}
-      <div className="min-w-0 flex-1">
-        <header className="flex h-6 items-center gap-2">
-          <strong className="truncate text-sm font-semibold text-fg">{authorName}</strong>
-          {message.authorType === "system" && <Pill>system</Pill>}
-          <time className="text-2xs text-fg-3 tnum" title={dateTime(message.createdAt)}>{shortTime(message.createdAt)}</time>
-          {usage}
-          {fork && <button className="icon-btn ml-auto size-6 opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100" type="button" title="Branch a side chat from here"
-            aria-label="Branch from this message" disabled={action.busy} onClick={fork}><GitBranch size={12} /></button>}
-        </header>
-        <div className="min-w-0">
-          {tabRef && <TabRefChip tabRef={tabRef} />}
-          <Markdown content={body} />
-          {pointContext && <PointContextChip context={pointContext} />}
-          {viewContext && <ViewContextChip context={viewContext} />}
-        </div>
-        {toolCalls}
-        {attachments}
-      </div>
-    </article>;
-  }
 
   if (owner) {
     // Owner turns: a soft right-aligned bubble; context rides along as small pills.
     return <article id={message.id} data-message-role="owner"
       className={cx("group/msg flex min-w-0 flex-col items-end", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
-      <div className={cx("flex min-w-0 flex-col items-end gap-1.5", layout === "drawer" ? "max-w-[88%]" : "max-w-[82%]")}>
+      <div className={cx("flex min-w-0 flex-col items-end gap-1.5", "max-w-[85%]")}>
         {message.authorType === "team_member" && <span className="px-1 text-2xs font-medium text-fg-3">{authorName}</span>}
         {tabRef && <TabRefChip tabRef={tabRef} className="" />}
         {body.trim() && <div data-owner-bubble
-          className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-4 py-2.5 text-fg">
+          className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-3.5 py-2 text-fg">
           <Markdown content={body} className="markdown-chat" />
         </div>}
         {pointContext && <PointContextChip context={pointContext} className="flex flex-col items-end" />}
@@ -623,17 +595,15 @@ export function selectStreamSignal(threadId?: ThreadId) {
 }
 
 /**
- * Thread transcript. `chat` is the roomy agent canvas (owner bubbles on the right, agent prose
- * full-width); `drawer` is the same at narrow width; `document` is the compact inline form used
- * inside the task inspector. Agent replies never sit in bubbles.
+ * Thread transcript: Helm's one chat layout (modeled on the ⌘J drawer), used by every chat surface
+ * through {@link ChatPane}. Owner bubbles on the right, agent prose full-width (never in bubbles),
+ * compact tool groups, a tight centered column that reads the same at drawer and full-page widths.
  */
-export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "chat", emptyState, docked = false }: {
+export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, docked = false }: {
   threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
-  /** `drawer` is the chat transcript with compact padding, for the narrow Agent Drawer. */
-  variant?: TranscriptVariant;
-  /** Replaces the default welcome when the thread has no messages yet (chat/drawer only). */
+  /** Replaces the default welcome when the thread has no messages yet. */
   emptyState?: ReactNode;
-  /** A pinned panel (Chat's linked task) sits right above: extra top room + a soft top fade (chat only). */
+  /** A pinned panel (a task header) sits right above: extra top room + a soft top fade. */
   docked?: boolean;
 }) {
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
@@ -644,11 +614,9 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
   const nearBottom = useRef(true);
   const older = useAction();
   const [atBottom, setAtBottom] = useState(true);
-  const chat = variant !== "document";
-  const compact = variant === "drawer";
   useEffect(() => {
-    if (chat && nearBottom.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
-  }, [chat, threadId, messagesForThread, streamed, failedRun]);
+    if (nearBottom.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+  }, [threadId, messagesForThread, streamed, failedRun]);
   useEffect(() => {
     if (focusMessageId && messagesForThread?.some((message) => message.id === focusMessageId)) {
       document.getElementById(focusMessageId)?.scrollIntoView({ block: "center" });
@@ -696,9 +664,9 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
   const AGENT_TURN = "agent:*";
   const rows = timelineItems.map((entry) => {
     if (entry.kind === "tools") {
-      const opensTurn = chat && !lastAuthor?.startsWith("agent:");
+      const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
-      const group = <ToolCallsGroup key={entry.key} calls={entry.calls} between={!opensTurn} flush={opensTurn} compact={compact || !chat} anchorIds={entry.anchorIds} />;
+      const group = <ToolCallsGroup key={entry.key} calls={entry.calls} between={!opensTurn} flush={opensTurn} compact anchorIds={entry.anchorIds} />;
       return opensTurn
         ? <div key={entry.key} className="flex min-w-0 flex-col"><AuthorLine slug={agentSlug} name={agentName ?? "Agent"} />{group}</div>
         : group;
@@ -708,25 +676,22 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, variant = "ch
     const continued = message.authorType !== "owner" && (lastAuthor === key || (lastAuthor === AGENT_TURN && message.authorType === "agent"));
     lastAuthor = key;
     return <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
-      variant={variant} onFork={onFork} hideToolCalls continued={continued} runToolCount={runUsage.get(message.id)} />;
+      onFork={onFork} hideToolCalls continued={continued} runToolCount={runUsage.get(message.id)} />;
   });
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
 
-  const list = <div className={cx("flex flex-col", compact ? "w-full gap-3 px-4 py-4" : chat ? cx("mx-auto w-full max-w-[788px] gap-4 px-6 pb-6", docked ? "pt-10" : "pt-8") : "gap-5")}>
+  const list = <div data-transcript-list className={cx("mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4", docked ? "pt-6" : "pt-4")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
-    {!items.length && !pending.length && !showFailure && (chat
-      ? emptyState ?? <ChatWelcome compact={compact} slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
-        Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>
-      : <p className="text-sm text-fg-3">{threadId ? "No messages yet. Reply below to brief the agent." : "No thread yet. Your first reply creates one and dispatches the owner role."}</p>)}
+    {!items.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
+      Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
     {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;
 
-  if (!chat) return list;
-  return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript={variant}>
+  return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">
     <div ref={timeline} className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
       onScroll={(event) => {
         const node = event.currentTarget;

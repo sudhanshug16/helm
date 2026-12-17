@@ -70,40 +70,32 @@ describe("Markdown code blocks", () => {
 describe("transcript messages", () => {
   test("owner turns are right-aligned bubbles with hover Copy / Branch actions and no author header", () => {
     const owner = message(1, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Ship the **refund** fix" });
-    const html = renderToStaticMarkup(<MessageRow message={owner} focused={false} chat onFork={async () => {}} />);
+    const html = renderToStaticMarkup(<MessageRow message={owner} focused={false} onFork={async () => {}} />);
     expect(html).toContain('data-message-role="owner"');
     expect(html).toContain("data-owner-bubble");
     expect(html).toContain("items-end");
-    expect(html).toContain("max-w-[82%]");
+    expect(html).toContain("max-w-[85%]");
     expect(html).toContain("rounded-2xl rounded-br-[5px]");
     expect(html).toContain('aria-label="Copy message"');
     expect(html).toContain('aria-label="Branch from this message"');
     expect(html).toContain("group-hover/msg:opacity-100");
     expect(html).not.toContain(">Owner<");
 
-    const drawer = renderToStaticMarkup(<MessageRow message={owner} focused={false} variant="drawer" />);
-    expect(drawer).toContain("max-w-[88%]");
-    expect(drawer).not.toContain('aria-label="Branch from this message"');
+    const plain = renderToStaticMarkup(<MessageRow message={owner} focused={false} />);
+    expect(plain).toContain("max-w-[85%]");
+    expect(plain).not.toContain('aria-label="Branch from this message"');
   });
 
   test("agent turns are editorial prose (no bubble) with a quiet identity line and Copy action", () => {
-    const html = renderToStaticMarkup(<MessageRow message={message(2, { content: "## Plan\n\n- one" })} focused={false} chat />);
+    const html = renderToStaticMarkup(<MessageRow message={message(2, { content: "## Plan\n\n- one" })} focused={false} />);
     expect(html).toContain('data-message-role="agent"');
     expect(html).not.toContain("data-owner-bubble");
     expect(html).toContain("markdown-chat");
     expect(html).toContain(`>Helm</span>`);
     expect(html).toContain('aria-label="Copy message"');
 
-    const continued = renderToStaticMarkup(<MessageRow message={message(3)} focused={false} chat continued />);
+    const continued = renderToStaticMarkup(<MessageRow message={message(3)} focused={false} continued />);
     expect(continued).not.toContain(`>Helm</span>`);
-  });
-
-  test("document variant (Task Inspector) stays compact and left-aligned", () => {
-    const owner = message(4, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Brief" });
-    const html = renderToStaticMarkup(<MessageRow message={owner} focused={false} chat={false} />);
-    expect(html).not.toContain("data-owner-bubble");
-    expect(html).toContain(">Owner</strong>");
-    expect(html).not.toContain("data-message-actions");
   });
 
   test("ThreadMessages: identity once per run of turns, Thinking… before tokens, caret while streaming", () => {
@@ -116,7 +108,7 @@ describe("transcript messages", () => {
     expect(html.split(`>Helm</span>`)).toHaveLength(2); // one identity line for two consecutive agent turns (+ continuing stream)
     expect(html).toContain("data-thinking");
     expect(html).toContain("Thinking…");
-    expect(html).toContain("max-w-[788px]");
+    expect(html).toContain("mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4");
 
     renderState({ streaming: { pending_a: { threadId, runId: "run_1", text: "Partial **answer**" } as never } });
     const live = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);

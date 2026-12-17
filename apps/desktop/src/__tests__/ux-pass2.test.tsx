@@ -195,6 +195,8 @@ describe("SidebarNav + AgentsView keyboard affordances", () => {
     const agents = src("views/AgentsView.tsx");
     expect(agents).toContain("group-hover:opacity-100 group-focus-within:opacity-100");
     expect(agents).toContain("Fork to new chat");
-    expect(agents).toContain("useEffect(() => { setTabChoice(null); }, [thread?.id, role?.id, draft]);");
+    // The attached tab resets per conversation: ChatPane keys it on the composer key (thread / draft / role).
+    expect(agents).toContain('composerKey={thread?.id ?? (draft ? "draft" : role.id)}');
+    expect(src("components/ChatPane.tsx")).toContain("useEffect(() => { setChoice(undefined); }, [autoAttachTabId, composerKey]);");
   });
 });

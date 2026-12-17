@@ -64,7 +64,7 @@ describe("message tab context", () => {
       id: newId("message") as ThreadMessage["id"], threadId: newId("thread") as ThreadId, authorType: "owner", authorId: "owner", authorName: "Sam",
       content, attachments: [], toolCalls: [], createdAt: nowIso(),
     };
-    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} chat />);
+    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} />);
     expect(html).not.toContain("[Browser Tab #");
     expect(html).toContain('data-tab-ref="7"');
     expect(html).toContain(">Slack</span>");
@@ -160,8 +160,8 @@ describe("agent drawer", () => {
     expect(html).toContain('aria-label="Resize agent drawer"');
     expect(html).toContain("cursor-col-resize");
     expect(html).toContain(`width:${DRAWER_DEFAULT_WIDTH}px`);
-    expect(html).toContain('data-transcript="drawer"');
-    expect(html).toContain("gap-3 px-4 py-4");
+    expect(html).toContain("data-chat-pane");
+    expect(html).toContain("gap-3 px-4 pb-4");
     expect(html).not.toContain("max-w-[788px]");
     expect(clampDrawerWidth(100)).toBe(320);
     expect(clampDrawerWidth(5000)).toBe(720);

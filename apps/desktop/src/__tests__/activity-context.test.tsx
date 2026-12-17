@@ -312,7 +312,7 @@ describe("formatTalkToAgentMessage", () => {
       id: "msg_1", threadId: "thr_main", authorType: "owner", authorId: "owner", authorName: "Owner", content,
       attachments: [], toolCalls: [], createdAt: iso(0),
     } as unknown as ThreadMessage;
-    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} chat />);
+    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} />);
     expect(html).toContain("Refund this order");
     expect(html).toContain("data-view-context");
     expect(html).toContain("Order #4821");

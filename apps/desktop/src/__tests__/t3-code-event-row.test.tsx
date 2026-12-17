@@ -33,11 +33,11 @@ function message(index: number, overrides: Partial<ThreadMessage> = {}): ThreadM
   };
 }
 
-function renderThread(messages: ThreadMessage[], variant: "chat" | "drawer" | "document") {
+function renderThread(messages: ThreadMessage[]) {
   const patch = { messages: { [threadId]: messages } } as Partial<HelmState>;
   Object.assign(serverState, patch);
   useHelmStore.setState(patch);
-  return renderToStaticMarkup(<ThreadMessages threadId={threadId} variant={variant} />);
+  return renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
 }
 
 describe("T3 Code event row", () => {
@@ -76,13 +76,12 @@ describe("T3 Code event row", () => {
     expect(html).toContain('aria-label="Copy details"');
   });
 
-  for (const variant of ["chat", "drawer", "document"] as const) {
-    test(`renders compactly in the ${variant} transcript`, () => {
+  test("renders compactly in the unified transcript", () => {
       const html = renderThread([
         message(1, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Ship it via T3" }),
         message(2),
         message(3, { authorType: "agent", authorId: "agt_orch", authorName: "Helm", content: "T3 finished; PR is merged." }),
-      ], variant);
+      ]);
       expect(html).toContain('data-t3-code-event="collapsed"');
       expect(html).toContain("T3 Code completed");
       expect(html).not.toContain("Merged PR #42");
@@ -90,6 +89,5 @@ describe("T3 Code event row", () => {
       expect(html).not.toMatch(/<article[^>]*data-message-role="system"/);
       expect(html).not.toContain(">system<");
       expect(html).toContain("T3 finished; PR is merged.");
-    });
-  }
+  });
 });
