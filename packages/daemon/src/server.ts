@@ -572,6 +572,7 @@ export class HelmDaemon {
       core: this.core,
       complete: (input) => this.runtime.complete(input),
       logger: this.logger,
+      resolveSlackUsers: (ids, teamId) => this.slackWorkspace.lookupUserNames(ids, teamId),
       settleMs: opts.memoryWriterSettleMs,
     });
     this.memoryWriter.start();

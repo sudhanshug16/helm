@@ -250,6 +250,16 @@ export class SlackWorkspaceClient {
     return undefined;
   }
 
+  /** Best-effort id → display name resolution for Slack user IDs (uses cached `users.info`; never throws). */
+  async lookupUserNames(ids: Iterable<string>, workspace?: string): Promise<Map<string, string>> {
+    try {
+      const creds = this.opts.session.resolve(workspace);
+      return await this.userNames(creds, ids);
+    } catch {
+      return new Map();
+    }
+  }
+
   /** id → readable name for every id (cache, then up to 40 `users.info` lookups). */
   private async userNames(creds: SlackCredentials, ids: Iterable<string>): Promise<Map<string, string>> {
     const out = new Map<string, string>();

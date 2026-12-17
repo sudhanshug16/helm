@@ -197,8 +197,13 @@ const evidenceBody = (items: WriterItem[]): string =>
     .join("\n\n")
     .slice(0, EVIDENCE_CHARS);
 
-/**
- * Step 4b: apply a validated plan atomically (one transaction, one `memoryRev` bump). Every append
+const isOwnerAuthor = (i: Pick<WriterItem, "authorType">): boolean =>
+  i.authorType === "owner" || Boolean(i.authorType?.startsWith("owner,"));
+
+const SLACK_USER_ID_RE = /^[UW][A-Z0-9]{6,}$/;
+const SLACK_MENTION_RE = /<@([UW][A-Z0-9]{6,})(?:\|[^>]*)?>/g;
+
+/** Step 4b: apply a validated plan atomically (one transaction, one `memoryRev` bump). Every append
  * re-checks the candidate's frozen `lockVersion`; any mismatch rolls everything back (`StalePlanError`).
  */
 export function applyMemoryPlan(core: HelmCore, plan: MemoryWriterPlan, readSet: FrozenReadSet, batch: WriterBatch): { created: string[]; appended: string[] } {
@@ -219,9 +224,13 @@ export function applyMemoryPlan(core: HelmCore, plan: MemoryWriterPlan, readSet:
           justification: op.justification,
           metadata: { ids: items.map((i) => i.id), ...(batch.thread ? { threadId: batch.thread.id } : {}) },
         };
+        // Never let an LLM mis-tag `person:owner` on a memory built solely from non-owner events.
+        const hasOwnerSource = items.some(isOwnerAuthor);
         const associations: MatterAssociationSpec[] = [
           ...batch.sourceFacts.map((a) => ({ ...a, state: "confirmed" as const, origin: "source_fact" as const })),
-          ...op.associations.map((a) => ({ entityType: a.entityType, entityId: a.entityId.trim(), state: a.state, origin: "model_inference" as const })),
+          ...op.associations
+            .filter((a) => !(a.entityType === "person" && a.entityId.trim().toLowerCase() === "owner" && !hasOwnerSource && items.every((i) => i.kind === "event")))
+            .map((a) => ({ entityType: a.entityType, entityId: a.entityId.trim(), state: a.state, origin: "model_inference" as const })),
         ];
         let id: string;
         if (op.action === "create") {
@@ -258,7 +267,8 @@ export function applyMemoryPlan(core: HelmCore, plan: MemoryWriterPlan, readSet:
 export const MEMORY_WRITER_SYSTEM = [
   "You are Helm's background memory writer. You read a short batch of conversation messages or inbound events and decide whether anything in it is worth remembering long-term, then file it into Matters.",
   "A Matter is one remembered thing: a decision, a preference, a person or relationship, a commitment / deadline, an ongoing situation or project fact. Each has a concise title (<= 80 chars) and a one-line summary (<= 200 chars) that will be shown to every agent.",
-  "Remember only durable, reusable information: explicit preferences and rules, decisions and their reasons, facts about people / customers / systems, commitments with dates, recurring problems. Ignore small talk, acknowledgements, transient status, tool chatter, and anything already fully captured by a candidate.",
+  "Remember only durable, reusable information: explicit preferences and rules, decisions and their reasons, facts about people / customers / systems, commitments with dates, recurring problems. Ignore small talk, acknowledgements, transient single-day status or one-off meeting absences, tool chatter, and anything already fully captured by a candidate.",
+  "Attribution: ONLY items labeled (owner) or (owner, …) are written by the owner. Items labeled (team_member) or (teammate, NOT owner, …) are written by someone else — NEVER attribute their words, actions, or first-person pronouns ('I', 'my', 'I'm', 'we') to the owner or tag them with person:owner. Attribute them to that item's author (or 'a teammate' / their ID if unresolved).",
   "Prefer `append` to an existing candidate Matter when the batch is about the same thing (update its title / summary only if the new evidence changes them); `create` only for genuinely new Matters. Never invent matter ids: use only candidate ids given to you.",
   "Associations: add `project`, `task`, `thread`, `role` associations only with ids given to you; use `person`, `customer`, `system`, `topic` etc. with a short lowercase id (e.g. person:alice-chen). Use state `confirmed` only when the batch states the link explicitly, else `tentative`.",
   "Links: `same_matter` when a candidate is clearly a duplicate of the Matter you write, `related` for a meaningful connection.",
@@ -293,6 +303,8 @@ export interface MemoryWriterOptions {
   /** `AgentRuntime.complete`: the only way the writer talks to a model. */
   complete: <T>(input: CompleteInput<T>) => Promise<CompleteResult<T>>;
   logger: Logger;
+  /** Best-effort Slack user ID → display name lookup so inbound Slack events attribute real names. */
+  resolveSlackUsers?: (ids: readonly string[], teamId?: string) => Promise<Map<string, string>>;
   /** Per-thread debounce after the last finished run / event (default 30s). */
   settleMs?: number;
   /** Maximum wait before flushing an active chat / queue even while messages keep arriving (default 5m). */
@@ -471,19 +483,57 @@ export class MemoryWriter {
     return outcome;
   }
 
+  private async resolveSlackEventNames(events: readonly InboundEvent[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (!this.opts.resolveSlackUsers) return out;
+    const byTeam = new Map<string, Set<string>>();
+    for (const e of events) {
+      if (e.source !== "slack") continue;
+      const team = typeof e.payload?.team === "string" && e.payload.team.trim() ? e.payload.team.trim() : "";
+      const bucket = byTeam.get(team) ?? new Set<string>();
+      if (e.actorId && SLACK_USER_ID_RE.test(e.actorId) && (!e.actorName || e.actorName === e.actorId || SLACK_USER_ID_RE.test(e.actorName))) {
+        bucket.add(e.actorId);
+      }
+      for (const m of e.summary.matchAll(SLACK_MENTION_RE)) if (m[1]) bucket.add(m[1]);
+      if (bucket.size) byTeam.set(team, bucket);
+    }
+    for (const [team, ids] of byTeam) {
+      try {
+        const resolved = await this.opts.resolveSlackUsers([...ids], team || undefined);
+        for (const [id, name] of resolved) out.set(id, name);
+      } catch {
+        // Best-effort only: fall back to raw IDs with explicit non-owner attribution.
+      }
+    }
+    return out;
+  }
+
   private async processEvents(): Promise<WriterOutcome> {
     const { core } = this.opts;
     const events = [...this.pendingEvents.values()].filter((e) => !core.matters.hasEvidence("event", e.id)).slice(-MEMORY_WRITER_MAX_ITEMS);
     this.pendingEvents.clear();
     if (!events.length) return { status: "empty" };
-    const items: WriterItem[] = events.map((e) => ({
-      kind: "event",
-      id: e.id,
-      author: e.actorName || e.actorId || e.source,
-      authorType: `${e.source}${e.channelOrRepo ? ` ${e.channelOrRepo}` : ""}`,
-      text: e.summary,
-      occurredAt: e.receivedAt,
-    }));
+    const slackNames = await this.resolveSlackEventNames(events);
+    const items: WriterItem[] = events.map((e) => {
+      const resolvedAuthor = e.source === "slack" && e.actorId ? slackNames.get(e.actorId) : undefined;
+      const author = resolvedAuthor || e.actorName || e.actorId || e.source;
+      const text = e.source === "slack" && slackNames.size
+        ? e.summary.replace(SLACK_MENTION_RE, (full, id: string) => {
+            const name = slackNames.get(id);
+            return name ? `@${name}` : full;
+          })
+        : e.summary;
+      const roleTag = e.isOwner ? "owner" : "teammate, NOT owner";
+      const where = `${e.source}${e.channelOrRepo ? ` ${e.channelOrRepo}` : ""}`;
+      return {
+        kind: "event",
+        id: e.id,
+        author,
+        authorType: `${roleTag}, ${where}`,
+        text,
+        occurredAt: e.receivedAt,
+      };
+    });
     const outcome = await this.plan({ items, sourceFacts: [] }, "events");
     if (outcome.status === "stale" || outcome.status === "unavailable") for (const e of events) this.pendingEvents.set(e.id, e);
     return outcome;

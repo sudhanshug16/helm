@@ -31,7 +31,12 @@ afterAll(() => {
 
 type Planner = (input: CompleteInput<unknown>, call: number) => MemoryWriterPlan | Promise<MemoryWriterPlan> | Error;
 
-function harness(planner: Planner, settleMs = 20, maxWaitMs?: number) {
+function harness(
+  planner: Planner,
+  settleMs = 20,
+  maxWaitMs?: number,
+  resolveSlackUsers?: (ids: readonly string[], teamId?: string) => Promise<Map<string, string>>,
+) {
   const core = new HelmCore({ seedDefaults: true });
   const calls: CompleteInput<unknown>[] = [];
   const complete = async <T,>(input: CompleteInput<T>): Promise<CompleteResult<T>> => {
@@ -41,7 +46,7 @@ function harness(planner: Planner, settleMs = 20, maxWaitMs?: number) {
     const json = MemoryWriterPlanSchema.parse(out) as T;
     return { text: JSON.stringify(out), json, runId: "run_x" as never, threadId: "thr_x", backend: "cloud", harness: "test", model: "fast" };
   };
-  const writer = new MemoryWriter({ core, complete, logger: silentLogger, settleMs, maxWaitMs });
+  const writer = new MemoryWriter({ core, complete, logger: silentLogger, settleMs, maxWaitMs, resolveSlackUsers });
   const role = core.roles.list()[0]!;
   const thread = (title = "Chat", extra: Partial<Parameters<HelmCore["createThread"]>[0]> = {}): Thread =>
     core.createThread({ roleId: role.id, title, kind: "side_chat", ...extra });
@@ -341,6 +346,44 @@ describe("debounce, cursor, events", () => {
       expect(out2.status).toBe("applied");
       expect(h.calls[1]!.user).toContain(`Important detail number ${MEMORY_WRITER_MAX_ITEMS + 5} `);
       expect(await h.writer.flushThread(th.id)).toEqual({ status: "empty" });
+    } finally {
+      h.done();
+    }
+  });
+
+  test("inbound Slack events label teammate vs owner, resolve Slack user IDs, and strip hallucinated person:owner on non-owner events", async () => {
+    const h = harness(
+      () => create("Teammate knee injections", "Daniel will miss morning meeting", [1], {
+        associations: [
+          { entityType: "person", entityId: "owner", state: "confirmed" },
+          { entityType: "person", entityId: "daniel", state: "confirmed" },
+        ],
+      }),
+      20,
+      undefined,
+      async (ids) => new Map(ids.map((id) => [id, id === "U09E7BBFRRD" ? "Daniel" : id === "U07MYV0TB0V" ? "Sudhanshu" : id])),
+    );
+    try {
+      h.writer.start();
+      const { connector: conn } = h.core.events.upsertConnector({ connector: { kind: "slack", name: "Slack", enabled: true, config: {} } });
+      h.core.ingestEvent({
+        source: "slack",
+        connectorId: conn.id,
+        dedupeKey: "C07URNKP9GW:1797519000.1",
+        actorId: "U09E7BBFRRD",
+        actorName: "U09E7BBFRRD",
+        isOwner: false,
+        channelOrRepo: "C07URNKP9GW",
+        summary: "<@U07MYV0TB0V> I'm getting 2/3 round of knee injections right now will likely miss morning meeting today.",
+        payload: { team: "T01DZ9UR2KW" },
+      });
+      const out = await h.writer.flushEvents();
+      expect(out.status).toBe("applied");
+      expect(h.calls[0]!.system).toContain("NEVER attribute their words");
+      expect(h.calls[0]!.user).toContain("Daniel (teammate, NOT owner, slack C07URNKP9GW): @Sudhanshu I'm getting 2/3 round of knee injections");
+      const [matter] = h.core.matters.list().items;
+      expect(matter!.associations.some((a) => a.entityType === "person" && a.entityId === "owner")).toBe(false);
+      expect(matter!.associations.some((a) => a.entityType === "person" && a.entityId === "daniel")).toBe(true);
     } finally {
       h.done();
     }
