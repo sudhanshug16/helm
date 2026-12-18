@@ -560,9 +560,19 @@ export class ThreadRepository {
       taskId,
     );
     if (!task) throw notFound("task", taskId);
-    if (task.thread_id) {
-      const t = this.get(task.thread_id);
-      if (t && (!opts.dispatch || t.status === "active")) return t;
+    const usable = (t: Thread | undefined) => t && t.kind === "task_thread" && (!opts.dispatch || t.status === "active");
+    const primary = task.thread_id ? this.get(task.thread_id) : undefined;
+    if (usable(primary)) return primary as Thread;
+    // The task's primary thread may be a linked side chat (whose history lives in `thread_messages`):
+    // task messages still need a dedicated task thread, which then must not steal the primary link.
+    const keepPrimary = primary?.kind === "side_chat" && primary.taskId === taskId;
+    if (keepPrimary) {
+      const existing = this.ctx.db.get<ThreadRow>(
+        "SELECT * FROM threads WHERE task_id = ? AND kind = 'task_thread' ORDER BY (status = 'active') DESC, created_at DESC, id DESC LIMIT 1",
+        taskId,
+      );
+      const found = existing ? threadFromRow(existing) : undefined;
+      if (usable(found)) return found as Thread;
     }
     const helm = this.roles.get(DEFAULT_MAIN_AGENT_ID);
     return this.ctx.db.tx(() => {
@@ -572,8 +582,39 @@ export class ThreadRepository {
         taskId,
         title: `T-${task.key_num}: ${task.title}`,
       });
-      this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
+      if (!keepPrimary) this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
       return thread;
+    });
+  }
+
+  /**
+   * Link, relink (`taskId` = another task) or unlink (`taskId: null`) a side chat and a task.
+   * The thread keeps `kind: "side_chat"`, so its history stays in `thread_messages`. The role's
+   * main chat is never bound to one task, and a dedicated `task_thread` stays bound to its task.
+   * The task's primary `thread_id` points at the chat when it had none, and is cleared on the
+   * previous task when it pointed at this chat.
+   */
+  linkTask(threadId: string, taskId: string | null): { thread: Thread; taskId: TaskId | null; previousTaskId?: TaskId } {
+    const thread = this.require(threadId);
+    if (thread.kind === "role_main") throw badRequest("the main chat cannot be linked to a task");
+    if (thread.kind === "task_thread") throw badRequest("a task's dedicated thread stays linked to its task");
+    if (thread.kind !== "side_chat") throw badRequest(`a ${thread.kind} thread cannot be linked to a task`);
+    const taskRow = (id: string) => this.ctx.db.get<{ id: string; thread_id: string | null }>("SELECT id, thread_id FROM tasks WHERE id = ?", id);
+    if (taskId !== null && !taskRow(taskId)) throw notFound("task", taskId);
+    return this.ctx.db.tx(() => {
+      const prevTaskId = thread.taskId;
+      if (prevTaskId === (taskId ?? undefined)) {
+        if (taskId !== null && !taskRow(taskId)?.thread_id) this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
+        return { thread: this.require(threadId), taskId: (taskId ?? null) as TaskId | null };
+      }
+      this.ctx.oplog.commit("threads", threadId, "patch", { task_id: taskId, updated_at: nowOf(this.ctx) });
+      if (prevTaskId && taskRow(prevTaskId)?.thread_id === threadId) {
+        this.ctx.oplog.commit("tasks", prevTaskId, "patch", { thread_id: null });
+      }
+      if (taskId !== null && !taskRow(taskId)?.thread_id) {
+        this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: threadId });
+      }
+      return compact({ thread: this.require(threadId), taskId: taskId as TaskId | null, previousTaskId: prevTaskId });
     });
   }
 

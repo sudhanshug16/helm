@@ -315,6 +315,8 @@ interface HelmStore extends Snapshot {
   bulkUpdateThreads(threadIds: readonly ThreadId[], action: ThreadBulkAction): Promise<{ updated: number; threadIds: ThreadId[] }>;
   /** Restore one archived chat. */
   unarchiveThread(threadId: ThreadId): Promise<Thread>;
+  /** Link, relink (another task) or unlink (`null`) a side chat and a task through `threads.linkTask`. */
+  linkThreadToTask(threadId: ThreadId, taskId: TaskId | null): Promise<{ thread: Thread; task?: Task }>;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
   /** Active part of the Apps section; survives leaving and returning to the section. */
@@ -1558,6 +1560,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         throw error;
       }
     },
+    linkThreadToTask: async (threadId, taskId) => {
+      const result = await get().call("threads.linkTask", { threadId, taskId });
+      const { thread, task } = result;
+      set((current) => {
+        const threads = upsert(current.threads, { ...thread, ...keepFirstQuestion(current.threads, thread.id) });
+        // A task that pointed at this chat and is no longer its link loses the pointer (the pod cleared it too).
+        let tasks = current.tasks.map((item) => item.id !== task?.id && item.threadId === threadId
+          ? (({ threadId: _dropped, ...rest }) => rest as Task)(item) : item);
+        if (task && task.status !== "shipped" && task.status !== "archived") tasks = upsert(tasks, task);
+        return { threads, tasks };
+      });
+      return task ? { thread, task } : { thread };
+    },
     openStudioApp: (appId, pageId) => set({
       section: "apps", appsMode: "apps", ...settleNavScope("global"),
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
@@ -2002,7 +2017,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     sendTaskMessage: async (task, content, opts) => {
       const state = get();
-      let threadId = task.threadId ?? state.threads.find((item) => item.taskId === task.id && item.kind === "task_thread" && item.status === "active")?.id;
+      let threadId = task.threadId ?? taskPrimaryThread(task, state.threads.filter((item) => item.status === "active"))?.id;
       if (!threadId) {
         const { thread } = await state.call("threads.create", { taskId: task.id, kind: "task_thread", title: task.title });
         threadId = thread.id;
@@ -2014,6 +2029,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
   };
 });
+
+/**
+ * The task's primary chat: the thread its `threadId` points at (a dedicated `task_thread`, or a side chat
+ * linked to it), else its dedicated task thread, else any active chat linked to it.
+ */
+export function taskPrimaryThread(task: Pick<Task, "id" | "threadId"> | undefined, threads: readonly Thread[], taskId = task?.id): Thread | undefined {
+  if (!taskId) return undefined;
+  return (task?.threadId ? threads.find((t) => t.id === task.threadId) : undefined)
+    ?? threads.find((t) => t.taskId === taskId && t.kind === "task_thread")
+    ?? threads.find((t) => t.taskId === taskId && t.status === "active");
+}
 
 /** Helm, the one agent (`DEFAULT_MAIN_AGENT_ID`); an older pod may still report another id as its only agent. */
 export function defaultRoleOf(state: Pick<Snapshot, "roles" | "defaultRoleId">): AgentRole | undefined {

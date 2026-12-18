@@ -1055,6 +1055,11 @@ export const RpcMethods = {
     z.object({ thread: Thread }),
     "Restore an archived thread to active, keeping its last-activity time.",
   ),
+  "threads.linkTask": method(
+    z.object({ threadId: ThreadId, taskId: TaskId.nullable() }),
+    z.object({ thread: Thread, task: Task.optional() }),
+    "Link, relink or unlink a side chat and a task (`taskId: null` unlinks). The chat keeps its history; the main chat and a task's dedicated thread cannot be relinked.",
+  ),
   "threads.bulk": method(
     z.object({ threadIds: z.array(ThreadId).min(1).max(500), action: ThreadBulkAction }),
     z.object({ updated: z.number().int().min(0), threadIds: z.array(ThreadId) }),

@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest,
-  Copy, Maximize2, MessageSquare, Pencil, Plus, Rocket, ShieldCheck, X,
+  Copy, Maximize2, MessageSquare, Pencil, Plus, Replace, Rocket, ShieldCheck, Unlink, X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput,
+  canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput, type Thread,
 } from "@helm/protocol";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
-import { defaultRoleOf, useHelmStore } from "../store/useHelmStore";
+import { defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
 import { ChatPane } from "./ChatPane";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ProjectSelect } from "./ProjectPicker";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
+import { TaskLinkPicker } from "./TaskLinkPicker";
 import { ChatWelcome, useThreadRead } from "./ThreadMessages";
 import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, type Tone } from "./ui";
 
@@ -316,7 +317,9 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const { task, error, roles, editing, setEditing, crumbs } = editor;
   const { sendTaskMessage, openThread, thread, role } = useHelmStore(useShallow((state) => ({
     sendTaskMessage: state.sendTaskMessage, openThread: state.openThread, role: defaultRoleOf(state),
-    thread: state.threads.find((item) => item.taskId === id && item.kind === "task_thread"),
+    thread: taskPrimaryThread(
+      state.tasks.find((item) => item.id === id) ?? state.history.shipped?.find((item) => item.id === id) ?? state.history.archived?.find((item) => item.id === id) ?? initial,
+      state.threads, id),
   })));
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
   const [pane, setPane] = useState<"thread" | "activity">("thread");
@@ -444,8 +447,10 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
  * {@link TaskDetailDrawer}, plus Activity behind a toggle — never the task's transcript, since the
  * chat below already shows it. Height-capped so the transcript always keeps room and scrolls on its own.
  */
-export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard }: {
+export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard, linkedThread }: {
   id: Task["id"]; initial?: Task;
+  /** The chat this panel sits on: a linked side chat gets Change task / Unlink (never a dedicated task thread). */
+  linkedThread?: Thread;
   /** Fold the panel back into the chat's title bar. */
   onCollapse: () => void;
   /** Open the full {@link TaskDetailDrawer} sheet. */
@@ -456,6 +461,8 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, crumbs } = editor;
   const [showActivity, setShowActivity] = useState(false);
+  const unlinking = useAction();
+  const sideChat = linkedThread?.kind === "side_chat" ? linkedThread : undefined;
   // A pinned header surface over the chat: opaque, crisp bottom edge and a soft shadow cast onto the
   // transcript. Only the inner area scrolls, fading out at its bottom so a clipped description / PR
   // card dissolves instead of slicing against the chat below.
@@ -471,6 +478,11 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
             <span aria-hidden className="mx-1 h-4 w-px bg-line" />
             {onOpenSheet && <button type="button" className="icon-btn size-7" aria-label="Open full sheet" title="Open full sheet" onClick={onOpenSheet}><Maximize2 size={13} /></button>}
             {onOpenBoard && <button type="button" className="icon-btn size-7" aria-label="Open in Board" title="Open in Board" onClick={onOpenBoard}><ArrowUpRight size={14} /></button>}
+            {sideChat && <>
+              <TaskLinkPicker threadId={sideChat.id} currentTaskId={id} label="Change task" className="icon-btn size-7"><Replace size={13} /></TaskLinkPicker>
+              <button type="button" className="icon-btn size-7" aria-label="Unlink task" title="Unlink task" data-unlink-task disabled={unlinking.busy}
+                onClick={() => void unlinking.run(() => useHelmStore.getState().linkThreadToTask(sideChat.id, null))}><Unlink size={13} /></button>
+            </>}
             <button type="button" className="icon-btn size-7" aria-label="Collapse task details" title="Collapse" onClick={onCollapse}><ChevronUp size={15} /></button>
           </div>
         </div>

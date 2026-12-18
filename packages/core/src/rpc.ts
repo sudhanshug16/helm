@@ -89,6 +89,10 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ok: true as const };
     },
     "threads.unarchive": async (p) => ({ thread: core.unarchiveThread(p.threadId) }),
+    "threads.linkTask": async (p) => {
+      const { thread, task } = core.linkThreadToTask(p.threadId, p.taskId);
+      return task ? { thread, task } : { thread };
+    },
     "threads.bulk": async (p) => {
       const changed = core.bulkUpdateThreads(p.threadIds, p.action);
       return { updated: changed.length, threadIds: changed.map((thread) => thread.id) };

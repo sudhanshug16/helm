@@ -1,0 +1,128 @@
+import { describe, expect, test } from "bun:test";
+import { type HelmStreamEvent, type Task, type Thread } from "@helm/protocol";
+import { HelmCore } from "../core";
+import { createRpcHandlers, dispatchRpc } from "../rpc";
+import { testClock } from "./helpers";
+
+function setup() {
+  const clock = testClock();
+  const core = new HelmCore({ seedDefaults: true, clock: clock.clock });
+  const helm = core.getRole("helm")!.id;
+  const events: HelmStreamEvent[] = [];
+  core.subscribe((event) => events.push(event));
+  const threadEvents = () => events.filter((e): e is Extract<HelmStreamEvent, { type: "thread.updated" }> => e.type === "thread.updated").map((e) => e.thread);
+  const taskEvents = () => events.filter((e): e is Extract<HelmStreamEvent, { type: "task.updated" }> => e.type === "task.updated");
+  const chat = (title: string): Thread => {
+    const thread = core.createThread({ roleId: helm, title, kind: "side_chat" });
+    core.replyToThread(thread.id, { content: "can you plan the launch?", authorType: "owner", authorId: "owner" });
+    core.replyToThread(thread.id, { content: "here is a plan", authorType: "agent", authorId: helm, authorName: "Helm" });
+    return core.getThread(thread.id)!;
+  };
+  const task = (title: string): Task => core.createTask({ title }, { actor: "owner" });
+  return { core, clock, helm, events, threadEvents, taskEvents, chat, task, handlers: createRpcHandlers(core) };
+}
+
+const storedIn = (core: HelmCore, threadId: string) => ({
+  thread: core.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM thread_messages WHERE thread_id = ?", threadId)!.n,
+  task: core.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM task_messages WHERE thread_id = ?", threadId)!.n,
+});
+
+describe("linkThreadToTask", () => {
+  test("links an unlinked side chat: thread.taskId + task.threadId set, side_chat kind and thread_messages kept", () => {
+    const { core, chat, task, threadEvents, taskEvents } = setup();
+    const thread = chat("Launch");
+    const t = task("Plan launch");
+    const res = core.linkThreadToTask(thread.id, t.key);
+    expect(res.thread).toMatchObject({ id: thread.id, kind: "side_chat", taskId: t.id });
+    expect(res.task).toMatchObject({ id: t.id, threadId: thread.id });
+    expect(core.tasks.get(t.id)!.threadId).toBe(thread.id);
+    expect(storedIn(core, thread.id)).toEqual({ thread: 2, task: 0 });
+    expect(core.listThreadMessages(thread.id).items.map((m) => m.content).sort()).toEqual(["can you plan the launch?", "here is a plan"]);
+    expect(threadEvents().at(-1)).toMatchObject({ id: thread.id, taskId: t.id });
+    expect(taskEvents().at(-1)).toMatchObject({ task: { id: t.id, threadId: thread.id }, changed: ["threadId"] });
+
+    // Idempotent: relinking to the same task emits nothing and changes nothing.
+    const before = { threads: threadEvents().length, tasks: taskEvents().length };
+    core.linkThreadToTask(thread.id, t.id);
+    expect({ threads: threadEvents().length, tasks: taskEvents().length }).toEqual(before);
+    core.close();
+  });
+
+  test("does not steal the primary thread from a task that already has one", () => {
+    const { core, chat, task } = setup();
+    const t = task("Has a thread");
+    const dedicated = core.threads.ensureTaskThread(t.id);
+    const thread = chat("Side");
+    const res = core.linkThreadToTask(thread.id, t.id);
+    expect(res.thread.taskId).toBe(t.id);
+    expect(core.tasks.get(t.id)!.threadId).toBe(dedicated.id);
+    core.close();
+  });
+
+  test("relinks to another task (clearing the previous task's threadId) and unlinks with null", () => {
+    const { core, chat, task, taskEvents } = setup();
+    const thread = chat("Launch");
+    const a = task("A");
+    const b = task("B");
+    core.linkThreadToTask(thread.id, a.id);
+    const relinked = core.linkThreadToTask(thread.id, b.id);
+    expect(relinked.thread).toMatchObject({ kind: "side_chat", taskId: b.id });
+    expect(relinked.previousTask).toMatchObject({ id: a.id });
+    expect(core.tasks.get(a.id)!.threadId).toBeUndefined();
+    expect(core.tasks.get(b.id)!.threadId).toBe(thread.id);
+    expect(taskEvents().filter((e) => e.task.id === a.id).at(-1)!.task.threadId).toBeUndefined();
+
+    const unlinked = core.linkThreadToTask(thread.id, null);
+    expect(unlinked.thread.taskId).toBeUndefined();
+    expect(unlinked.thread.kind).toBe("side_chat");
+    expect(unlinked.task).toBeUndefined();
+    expect(core.tasks.get(b.id)!.threadId).toBeUndefined();
+    expect(storedIn(core, thread.id)).toEqual({ thread: 2, task: 0 });
+    core.close();
+  });
+
+  test("rejects the main chat and a task's dedicated thread; unknown tasks are not found", () => {
+    const { core, task, chat } = setup();
+    const t = task("A");
+    const main = core.ensureRoleMainThread();
+    expect(() => core.linkThreadToTask(main.id, t.id)).toThrow(/main chat/);
+    const dedicated = core.threads.ensureTaskThread(t.id);
+    expect(() => core.linkThreadToTask(dedicated.id, null)).toThrow(/dedicated/);
+    expect(() => core.linkThreadToTask(dedicated.id, task("B").id)).toThrow(/dedicated/);
+    expect(() => core.linkThreadToTask(chat("x").id, "T-9999")).toThrow();
+    core.close();
+  });
+
+  test("task messages posted to a task whose primary is a linked side chat go to a dedicated task thread", () => {
+    const { core, chat, task } = setup();
+    const thread = chat("Launch");
+    const t = task("A");
+    core.linkThreadToTask(thread.id, t.id);
+    const m = core.tasks.postMessage(t.id, { content: "result", authorType: "agent", authorId: "helm" });
+    expect(m.threadId).not.toBe(thread.id);
+    expect(core.getThread(m.threadId)!.kind).toBe("task_thread");
+    expect(core.tasks.get(t.id)!.threadId).toBe(thread.id);
+    expect(storedIn(core, thread.id)).toEqual({ thread: 2, task: 0 });
+    // A second post reuses the same dedicated thread.
+    const again = core.tasks.postMessage(t.id, { content: "more", authorType: "agent", authorId: "helm" });
+    expect(again.threadId).toBe(m.threadId);
+    core.close();
+  });
+
+  test("threads.linkTask RPC links, relinks and unlinks", async () => {
+    const { core, chat, task, handlers } = setup();
+    const thread = chat("Launch");
+    const a = task("A");
+    const res = await dispatchRpc(handlers, { id: "1", method: "threads.linkTask", params: { threadId: thread.id, taskId: a.id } });
+    expect(res).toMatchObject({ ok: true, result: { thread: { id: thread.id, taskId: a.id, kind: "side_chat" }, task: { id: a.id, threadId: thread.id } } });
+    const off = await dispatchRpc(handlers, { id: "2", method: "threads.linkTask", params: { threadId: thread.id, taskId: null } });
+    expect(off.ok).toBe(true);
+    const offResult = (off as { result: { thread: Thread; task?: Task } }).result;
+    expect(offResult.thread.taskId).toBeUndefined();
+    expect(offResult.task).toBeUndefined();
+    const main = core.ensureRoleMainThread();
+    const bad = await dispatchRpc(handlers, { id: "3", method: "threads.linkTask", params: { threadId: main.id, taskId: a.id } });
+    expect(bad).toMatchObject({ ok: false, error: { code: "bad_request" } });
+    core.close();
+  });
+});

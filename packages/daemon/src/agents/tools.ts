@@ -406,14 +406,24 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       ownerRoleId: AgentId.optional(),
       labels: z.array(z.string()).optional(),
       parentTaskId: z.string().optional(),
+      linkCurrentThread: z.boolean().optional().describe(
+        "Called from an unlinked side chat, the new task is linked to it automatically; pass false to leave the chat unlinked, or true to relink an already-linked side chat.",
+      ),
     }),
     policyName: "helm.task.create",
     riskClass: "low_write",
     target: (i) => i.title,
     run: async (i, ctx) => {
-      const { project, ...rest } = i;
+      const { project, linkCurrentThread, ...rest } = i;
       const projectId = projectIdOf(core, project) ?? undefined;
-      return { task: compactTask(core.createTask({ ...rest, projectId } as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) })) };
+      const created = core.createTask({ ...rest, projectId } as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) });
+      const caller = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
+      if (caller?.kind === "side_chat" && (linkCurrentThread === true || (linkCurrentThread !== false && !caller.taskId))) {
+        const { task } = core.linkThreadToTask(caller.id, created.id);
+        const linked = task ?? created;
+        return { task: { ...compactTask(linked), threadId: linked.threadId }, linkedThreadId: caller.id };
+      }
+      return { task: compactTask(created) };
     },
   });
 
@@ -634,6 +644,25 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     riskClass: "low_write",
     target: (i) => i.threadId,
     run: async (i) => ({ thread: core.archiveThread(i.threadId) }),
+  });
+
+  t({
+    name: "helm_thread_link_task",
+    title: "Link thread to task",
+    description: "Link, relink, or unlink a side chat thread and a task. Defaults `thread` to the current thread; pass `task: null` to unlink.",
+    input: z.object({
+      thread: z.string().optional().describe("Side chat thread id (defaults to the current thread)"),
+      task: TaskRef.nullable(),
+    }),
+    policyName: "helm.thread.link_task",
+    riskClass: "low_write",
+    target: (i) => `${i.thread ?? "current thread"} -> ${i.task ?? "unlinked"}`,
+    run: async (i, ctx) => {
+      const threadId = i.thread ?? ctx.threadId;
+      if (!threadId) throw new Error("No current thread: pass `thread` with the side chat id to link.");
+      const { thread, task } = core.linkThreadToTask(threadId, i.task);
+      return { thread, ...(task ? { task: { ...compactTask(task), threadId: task.threadId } } : {}) };
+    },
   });
 
   /* ------------------------------- memory -------------------------------- */

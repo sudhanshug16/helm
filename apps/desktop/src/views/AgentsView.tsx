@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, Link2, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import { isPRReadyToShip, isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
@@ -7,6 +7,7 @@ import { AgentForm } from "../components/AgentForm";
 import { ChatPane } from "../components/ChatPane";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { StatusIcon } from "../components/TaskGlyphs";
+import { TaskLinkPicker } from "../components/TaskLinkPicker";
 import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
 import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { WaitingPill } from "../components/WaitingPill";
@@ -179,6 +180,8 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
       {thread?.status === "archived" && <button type="button" data-unarchive-thread className="btn h-7 px-2 text-xs" disabled={forking.busy}
         title="Restore this chat to your recent chats" onClick={() => void forking.run(() => onUnarchive(thread))}><ArchiveRestore size={12} /> Unarchive</button>}
       <div className="ml-1 flex shrink-0 items-center gap-0.5">
+        {thread?.kind === "side_chat" && !thread.taskId && !archived && <TaskLinkPicker threadId={thread.id} label="Link task"
+          className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /> Link task</TaskLinkPicker>}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
         <span aria-hidden className="mx-1 h-4 w-px bg-line" />
         <button className={cx("icon-btn", showSide && "text-fg-2")} onClick={toggleSide} title={showSide ? "Hide side chats" : "Show side chats"} aria-label="Toggle side chats" aria-expanded={showSide}>
@@ -187,7 +190,7 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
       </div>
     </header>
     {taskId && onToggleTask && taskExpanded && <TaskTopPanel key={taskId} id={taskId} initial={linkedTask}
-      onCollapse={onToggleTask} onOpenSheet={onOpenTaskSheet} onOpenBoard={onOpenTaskBoard} />}
+      onCollapse={onToggleTask} onOpenSheet={onOpenTaskSheet} onOpenBoard={onOpenTaskBoard} linkedThread={thread} />}
     {role ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
       autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
       docked={Boolean(taskId && onToggleTask && taskExpanded)}

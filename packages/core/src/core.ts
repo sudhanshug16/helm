@@ -530,10 +530,30 @@ export class HelmCore {
 
   /** The task's live thread (created on first dispatch) that a routed event wakes Helm in. */
   ensureTaskDispatchThread(taskId: string): Thread {
-    const previousId = this.tasks.require(taskId).threadId;
+    const known = new Set(this.threads.list({ taskId: this.tasks.require(taskId).id, kind: "task_thread", limit: 1000 }).items.map((t) => t.id));
     const thread = this.threads.ensureTaskThread(taskId, { dispatch: true });
-    if (thread.id !== previousId) this.emit({ type: "thread.created", thread });
+    if (!known.has(thread.id)) this.emit({ type: "thread.created", thread });
     return thread;
+  }
+
+  /**
+   * Link, relink or unlink a side chat and a task (`taskRef`: task id or key like `T-522`, or `null`).
+   * Emits `thread.updated` and `task.updated` for each task whose primary `threadId` changed.
+   */
+  linkThreadToTask(threadId: string, taskRef: string | null): { thread: Thread; task?: Task; previousTask?: Task } {
+    const taskId = taskRef === null ? null : this.tasks.require(taskRef).id;
+    const before = this.threads.require(threadId);
+    const prevTaskBefore = before.taskId ? this.tasks.get(before.taskId) : undefined;
+    const targetBefore = taskId ? this.tasks.require(taskId) : undefined;
+    const { thread, previousTaskId } = this.threads.linkTask(threadId, taskId);
+    if (thread.taskId !== before.taskId || thread.updatedAt !== before.updatedAt) this.emit({ type: "thread.updated", thread });
+    const task = taskId ? this.tasks.require(taskId) : undefined;
+    if (task && task.threadId !== targetBefore?.threadId) this.emit({ type: "task.updated", task, changed: ["threadId"] });
+    const previousTask = previousTaskId && previousTaskId !== taskId ? this.tasks.get(previousTaskId) : undefined;
+    if (previousTask && previousTask.threadId !== prevTaskBefore?.threadId) {
+      this.emit({ type: "task.updated", task: previousTask, changed: ["threadId"] });
+    }
+    return { thread, ...(task && { task }), ...(previousTask && { previousTask }) };
   }
 
   /** Helm's main chat, created on first use. */

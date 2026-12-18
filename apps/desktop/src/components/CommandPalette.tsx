@@ -25,7 +25,7 @@ import { readPointAskConfig } from "../lib/point-context";
 import { formatAcceleratorLabel } from "../lib/shortcut-recorder";
 import { resolveTheme, useThemePref, type ThemePref } from "../lib/theme";
 import { ProjectDot } from "./ProjectPicker";
-import { navWorld, useHelmStore, type HelmState, type Section, type SettingsTab } from "../store/useHelmStore";
+import { navWorld, taskPrimaryThread, useHelmStore, type HelmState, type Section, type SettingsTab } from "../store/useHelmStore";
 
 import { WebAppIcon } from "./WebAppIcon";
 import { StatusIcon } from "./TaskGlyphs";
@@ -127,7 +127,7 @@ async function openUrl(url: string) {
 export function currentChatTarget(source: Pick<PaletteSource, "section" | "threadId" | "taskId" | "threads" | "tasks" | "appsMode" | "viewDetail">): ChatDebugTarget | undefined {
   if (source.section === "board" && source.taskId) {
     const task = source.tasks.find((item) => item.id === source.taskId);
-    const threadId = task?.threadId ?? source.threads.find((item) => item.taskId === source.taskId && item.kind === "task_thread")?.id;
+    const threadId = task?.threadId ?? taskPrimaryThread(task, source.threads, source.taskId)?.id;
     if (threadId) return { kind: "thread", threadId };
   }
   if (source.section === "agents") {
