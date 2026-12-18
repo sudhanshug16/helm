@@ -113,6 +113,12 @@ export const T3CodeStatus = z.object({
   projects: z.array(T3CodeProject).default([]),
   environments: z.array(T3CodeEnvironment).default([]),
   error: z.string().optional(),
+  /** Mesh peer pod name when MCP traffic is being relayed over the Helm mesh to that pod's 127.0.0.1. */
+  viaPeer: z.string().optional(),
+  /** Reachable alternate HTTPS URL on the same host (e.g. Tailscale Serve), found when the configured HTTP URL was refused. */
+  suggestedUrl: z.string().optional(),
+  /** Copyable command that exposes a loopback-only T3 Code over Tailscale HTTPS. */
+  fixCommand: z.string().optional(),
 });
 export type T3CodeStatus = z.infer<typeof T3CodeStatus>;
 

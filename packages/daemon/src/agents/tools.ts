@@ -62,7 +62,11 @@ export interface ToolServices {
   /** Watches T3 Code MCP runs started via `mcp_call` and wakes the calling thread when they settle. */
   t3McpWatcher?: T3McpWatcher;
   /** Learns T3 Code projects from an agent's own `t3_project_list` calls (prompt context). */
-  t3Code?: { noteProjectList(serverId: string, args: Record<string, unknown> | undefined, raw: McpCallResult): void };
+  t3Code?: {
+    noteProjectList(serverId: string, args: Record<string, unknown> | undefined, raw: McpCallResult): void;
+    /** Actionable recovery hint when a T3 Code MCP server refuses the connection. */
+    diagnoseConnectionError?(serverId: string, error: unknown): string | undefined;
+  };
 }
 
 const T3_WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
@@ -1020,7 +1024,19 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         const role = core.getRole(ctx.roleId);
         if (!(role && roleAllowsMcpServer(role, i.server))) throw new Error(mcpAccessDeniedMessage(role?.slug ?? String(ctx.roleId), [i.server]));
       }
-      const raw = await s.mcp.callTool(i.server, i.tool, i.arguments);
+      let raw: McpCallResult;
+      try {
+        raw = await s.mcp.callTool(i.server, i.tool, i.arguments);
+      } catch (error) {
+        let hint: string | undefined;
+        try {
+          hint = s.t3Code?.diagnoseConnectionError?.(i.server, error);
+        } catch {
+          // Diagnosis is best-effort; surface the original failure.
+        }
+        if (hint) throw new Error(hint, { cause: error });
+        throw error;
+      }
       const out = compactMcpCallResult(raw);
       try {
         const helmAutoWatch = autoWatchT3(s, i.server, i.tool, raw, ctx);

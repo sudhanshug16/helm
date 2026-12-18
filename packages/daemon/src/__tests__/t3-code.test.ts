@@ -202,3 +202,64 @@ describe("T3 MCP payload parsing", () => {
       .toEqual([{ id: "e1", name: "here", current: true }, { id: "e2", name: "e2" }]);
   });
 });
+
+describe("refused remote HTTP T3 Code URL: actionable recovery", () => {
+  const probes: string[] = [];
+  let httpsUp = true;
+  let t: TestDaemon;
+
+  beforeEach(async () => {
+    probes.length = 0;
+    httpsUp = true;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const u = new URL(url);
+      if (u.hostname !== "jalebi.example.ts.net") return fetch(input, init);
+      if (u.protocol === "http:") throw Object.assign(new Error("connect ECONNREFUSED 100.75.158.99:3773"), { code: "ECONNREFUSED" });
+      probes.push(url);
+      // Tailscale Serve on :443 answers like an OAuth-protected MCP server; :3773 over HTTPS is closed.
+      if (httpsUp && !u.port) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "www-authenticate": 'Bearer realm="t3"', "content-type": "application/json" } });
+      throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    }) as typeof fetch;
+    t = await startDaemon({ fetch: fetchImpl });
+    await t.rpc("mcp.servers.register", { id: "t3code", name: "T3 Code", transport: "http", url: "http://jalebi.example.ts.net:3773/mcp" });
+    t.daemon.t3Code.setConfig({ enabled: true, mcpServerName: "t3code" });
+  });
+
+  afterEach(async () => {
+    await t.stop();
+    cleanupDirs();
+  });
+
+  test("ECONNREFUSED populates fixCommand, an actionable error and a reachable same-host suggestedUrl", async () => {
+    const { status } = await t.rpc("integrations.t3_code.get", { refresh: true });
+    expect(status).toMatchObject({
+      connected: false, serverName: "t3code",
+      fixCommand: "tailscale serve --bg --https=3773 http://127.0.0.1:3773",
+      suggestedUrl: "https://jalebi.example.ts.net/mcp",
+    });
+    expect(status.viaPeer).toBeUndefined();
+    expect(status.error).toContain("ECONNREFUSED");
+    expect(status.error).toContain("binds 127.0.0.1:3773 by default");
+    expect(status.error).toContain("switch the T3 Code MCP URL to https://jalebi.example.ts.net/mcp");
+    expect(status.error).toContain("pair a Helm pod running on jalebi.example.ts.net");
+    expect(status.error).toContain("t3 mcp url");
+    expect(probes).toEqual(expect.arrayContaining(["https://jalebi.example.ts.net/mcp", "https://jalebi.example.ts.net:3773/mcp"]));
+
+    // Agents' mcp_call failures get the same hint instead of a bare ECONNREFUSED.
+    const hint = t.daemon.t3Code.diagnoseConnectionError("t3code", new Error("connect ECONNREFUSED 100.75.158.99:3773"));
+    expect(hint).toContain("tailscale serve --bg --https=3773 http://127.0.0.1:3773");
+    expect(hint).toContain("https://jalebi.example.ts.net/mcp");
+    expect(t.daemon.t3Code.diagnoseConnectionError("t3code", new Error("MCP HTTP 401 for initialize"))).toBeUndefined();
+    expect(t.daemon.t3Code.diagnoseConnectionError("other", new Error("connect ECONNREFUSED"))).toBeUndefined();
+  });
+
+  test("no reachable HTTPS alternative: still a fixCommand, no suggestedUrl", async () => {
+    httpsUp = false;
+    const { status } = await t.rpc("integrations.t3_code.get", { refresh: true });
+    expect(status.connected).toBe(false);
+    expect(status.suggestedUrl).toBeUndefined();
+    expect(status.fixCommand).toBe("tailscale serve --bg --https=3773 http://127.0.0.1:3773");
+    expect(status.error).not.toContain("switch the T3 Code MCP URL");
+  });
+});

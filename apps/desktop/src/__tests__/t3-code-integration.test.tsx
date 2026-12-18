@@ -102,6 +102,36 @@ describe("T3 Code (MCP) integration card", () => {
     expect(html).not.toContain("Default project");
   });
 
+  test("connected over a mesh relay: subtle `via jalebi` pill with an explanatory tooltip", () => {
+    const html = render({ config: inUse, status: { ...connected, viaPeer: "jalebi" } });
+    expect(html).toContain("via jalebi</span>");
+    expect(html).toContain("Direct port refused; relayed automatically over the Helm mesh to jalebi&#x27;s 127.0.0.1");
+    expect(render({ config: inUse, status: connected })).not.toContain("relayed automatically");
+  });
+
+  test("refused remote HTTP URL: one-click Switch to suggestedUrl and a copyable fixCommand", () => {
+    const refused = T3CodeStatus.parse({
+      ...detectedOnly,
+      error: "Could not connect to T3 Code at 100.75.158.99:3773 (connect ECONNREFUSED). T3 Code binds 127.0.0.1:3773 by default after updates.",
+      suggestedUrl: "https://jalebi.skate-liberty.ts.net/mcp",
+      fixCommand: "tailscale serve --bg --https=3773 http://127.0.0.1:3773",
+    });
+    const html = render({ config: inUse, status: refused });
+    expect(html).toContain('aria-label="T3 Code recovery"');
+    expect(html).toMatch(/Switch to <span class="font-mono">https:\/\/jalebi\.skate-liberty\.ts\.net\/mcp<\/span><\/button>/);
+    expect(html).toContain('aria-label="T3 Code fix command"');
+    expect(html).toContain("tailscale serve --bg --https=3773 http://127.0.0.1:3773</code>");
+    expect(html).toContain('aria-label="Copy fix command"');
+
+    const onlyFix = render({ config: inUse, status: { ...refused, suggestedUrl: undefined } });
+    expect(onlyFix).not.toContain("Switch to");
+    expect(onlyFix).toContain("tailscale serve --bg --https=3773");
+    const plain = render({ config: inUse, status: detectedOnly });
+    expect(plain).not.toContain("T3 Code recovery");
+    // Never shown while connected, even if stale hints linger.
+    expect(render({ config: inUse, status: { ...connected, fixCommand: refused.fixCommand, suggestedUrl: refused.suggestedUrl } })).not.toContain("Switch to");
+  });
+
   test("badge and summary follow the MCP status", () => {
     expect(t3StatusBadge(notConfigured)).toEqual({ label: "Not configured", tone: "quiet" });
     expect(t3StatusBadge(detectedOnly)).toEqual({ label: "Offline", tone: "warn" });

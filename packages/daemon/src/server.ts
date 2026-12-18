@@ -67,6 +67,7 @@ import { SlackWorkspaceClient, slackFilesDir } from "./slack/client";
 import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
+import { createMeshAwareMcpFetch, handleMeshMcpProxy, MESH_MCP_PROXY_PATH, MeshMcpProxyRejected } from "./mesh/mcp-proxy";
 import { MeshPeerStore } from "./mesh/peer-store";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
@@ -275,16 +276,28 @@ export class HelmDaemon {
       secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
       getHubProxyOverride: (provider) => this.hubClient?.getLlmProxyOverride(provider),
     });
+    // MCP + MCP OAuth traffic to a remote `http://host:port` that refuses the connection (T3 Code binds
+    // 127.0.0.1 by default) is relayed transparently via a paired Helm pod's loopback on that host.
+    const mcpFetch = createMeshAwareMcpFetch({
+      baseFetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
+      getPeers: () => this.mesh ? {
+        selfPodId: this.core.podId,
+        pods: this.core.listPods().pods,
+        peers: this.mesh.peerStates(),
+        postToPeer: (url, path, body, timeoutMs) => this.mesh.postToPeer(url, path, body, timeoutMs),
+      } : undefined,
+      logger: this.logger,
+    });
     this.mcpOAuth = new McpOAuthManager({
       // Ephemeral pods that still own a data dir (tests) keep tokens there too; it is 0600 either way.
       file: persistent || !opts.core ? join(this.config.dataDir, "mcp-oauth-tokens.json") : undefined,
-      fetch: opts.fetch,
+      fetch: mcpFetch.fetch,
       // Resolved per flow, so an ephemeral port (0) is the bound one. The browser redirects here.
       redirectBaseUrl: () => httpUrl(localConnectHost(this.config.host), this.port),
       now: () => this.core.clock().getTime(),
       logger: this.logger,
     });
-    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, opts.fetch, this.mcpOAuth, this.logger);
+    this.mcpClients = new McpClientManager(this.secrets, persistent ? join(this.config.dataDir, "mcp-servers.json") : undefined, mcpFetch.fetch, this.mcpOAuth, this.logger);
     this.automationStore = new AutomationStore({
       dataDir: this.config.dataDir,
       logger: this.logger,
@@ -491,7 +504,10 @@ export class HelmDaemon {
       reloadSlack: () => this.slack.reload(true),
     });
     this.tools = new ToolRegistry(this.core);
-    this.t3Code = new T3CodeIntegration({ core: this.core, mcp: this.mcpClients, secrets: this.secrets, logger: this.logger });
+    this.t3Code = new T3CodeIntegration({
+      core: this.core, mcp: this.mcpClients, secrets: this.secrets, logger: this.logger,
+      relayPeerFor: mcpFetch.relayPeerFor, fetchImpl: mcpFetch.fetch,
+    });
     this.t3McpWatcher = new T3McpWatcher({ core: this.core, mcp: this.mcpClients, logger: this.logger });
     this.dictation = new DictationService({
       core: this.core,
@@ -1827,6 +1843,17 @@ export class HelmDaemon {
         return signedJson(c, result);
       } catch (e) {
         return c.json({ error: errorMessage(e) }, 503);
+      }
+    });
+
+    app.post(MESH_MCP_PROXY_PATH, async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      try {
+        const result = await handleMeshMcpProxy(r.body, { ownPorts: this.listeners.map((l) => l.port), fetchImpl: this.opts.fetch, logger: this.logger });
+        return signedJson(c, result);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, e instanceof MeshMcpProxyRejected ? 400 : 502);
       }
     });
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, KeyRound, Link2, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
+import { ArrowRightLeft, Check, ChevronDown, Copy, KeyRound, Link2, Network, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { Project, T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus } from "@helm/protocol";
 import { mcpOAuthApi } from "../lib/helm-client";
@@ -141,6 +141,17 @@ export const connectT3Server = (callSystem: CallSystem, input: T3CodeConnectInpu
 
 /* ----------------------------------- view ---------------------------------- */
 
+/** Copyable one-line fix command (e.g. `tailscale serve …`) shown under a refused-connection error. */
+function T3FixCommand({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  return <div className="flex min-w-0 items-center gap-2 rounded-md border border-line bg-raised px-2 py-1.5" aria-label="T3 Code fix command">
+    <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-2" title={command}>{command}</code>
+    <button type="button" className="btn h-6 shrink-0 px-2 text-xs" aria-label="Copy fix command"
+      onClick={() => void navigator.clipboard.writeText(command).then(() => setCopied(true), () => useHelmStore.getState().notify("Couldn’t copy to the clipboard"))}>
+      {copied ? <Check size={11} /> : <Copy size={11} />} {copied ? "Copied" : "Copy"}</button>
+  </div>;
+}
+
 const CUSTOM = "__custom__";
 const DATALIST_ID = "t3-mcp-projects";
 const inputClass = "field font-mono text-sm";
@@ -243,6 +254,14 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
     });
   };
 
+  const onSwitchUrl = (serverName: string, url: string) => void connect.run(async () => {
+    const result = await connectT3Server(callSystem, { serverName, url, oauth: true });
+    apply(result);
+    if (result.status.connected) notify(`T3 Code switched to ${url}`);
+    else if (t3NeedsAuth(result.status)) onSignIn(serverName);
+    else notify(`Switched to ${url}, but it isn’t answering yet`);
+  });
+
   const badge = snapshot ? t3StatusBadge(snapshot.status) : undefined;
   const actions = <>
     {badge && <Pill tone={badge.tone}>{badge.label}</Pill>}
@@ -275,9 +294,21 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
           <span className={cx(i === 0 && status.connected && "font-mono text-fg-2")}>{part}</span></span>)}
         {status.serverUrl && <><span aria-hidden className="opacity-50">·</span>
           <span className="max-w-[320px] truncate font-mono" title={status.serverUrl}>{status.serverUrl}</span></>}
+        {status.connected && status.viaPeer && <><span aria-hidden className="opacity-50">·</span>
+          <Pill className="gap-1" title={`Direct port refused; relayed automatically over the Helm mesh to ${status.viaPeer}'s 127.0.0.1`}>
+            <Network size={10} aria-hidden /> via {status.viaPeer}</Pill></>}
         {!status.connected && status.error && <><span aria-hidden className="opacity-50">·</span>
           <span className="max-w-[420px] truncate" title={status.error}>{status.error}</span></>}
       </p>
+      {!status.connected && (status.suggestedUrl || status.fixCommand) && <div className="flex flex-col gap-2 pl-[42px]" aria-label="T3 Code recovery">
+        {status.suggestedUrl && <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={busy}
+            onClick={() => onSwitchUrl(status.serverName ?? "t3code", status.suggestedUrl!)}>
+            {connect.busy ? <Spinner size={11} className="text-primary-ink" /> : <ArrowRightLeft size={11} />} Switch to <span className="font-mono">{status.suggestedUrl}</span></button>
+          <span className="text-2xs text-fg-3">Answers on the same host over HTTPS.</span>
+        </div>}
+        {status.fixCommand && <T3FixCommand command={status.fixCommand} />}
+      </div>}
     </div>
 
     <div className="flex flex-col gap-2.5 border-t border-line px-4 py-3" aria-label="T3 Code MCP server">

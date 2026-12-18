@@ -5,6 +5,7 @@ import {
   type T3CodeProject, type T3CodeStatus, type Thread,
 } from "@helm/protocol";
 import { roleAllowsMcpServer } from "../agents/mcp-access";
+import { isMcpConnectionError } from "../mesh/mcp-proxy";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { errorMessage, type Logger } from "../util/log";
 import { t3McpPayload } from "./t3-mcp-watcher";
@@ -95,6 +96,42 @@ function displayUrl(url: string | undefined): string | undefined {
   }
 }
 
+const SUGGEST_PROBE_TIMEOUT_MS = 2_500;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
+
+/** A remote plain-HTTP MCP URL with an explicit port (`http://jalebi:3773/mcp`) — the shape T3 Code's loopback bind breaks. */
+export function remoteHttpMcpTarget(url: string | undefined): { hostname: string; port: number; pathname: string } | undefined {
+  if (!url) return undefined;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (u.protocol !== "http:" || !u.port) return undefined;
+  const hostname = u.hostname.toLowerCase();
+  if (LOOPBACK_HOSTS.has(hostname) || hostname.startsWith("127.")) return undefined;
+  return { hostname, port: Number(u.port), pathname: u.pathname || "/" };
+}
+
+/** `tailscale serve` command that exposes a loopback-only T3 Code on its port over Tailscale HTTPS. */
+export const t3FixCommand = (port: number) => `tailscale serve --bg --https=${port} http://127.0.0.1:${port}`;
+
+/** Actionable explanation for a refused remote T3 Code MCP URL. */
+export function t3ConnectionHint(target: { hostname: string; port: number }, opts: { original?: string; suggestedUrl?: string } = {}): string {
+  const steps = [
+    opts.suggestedUrl && `switch the T3 Code MCP URL to ${opts.suggestedUrl} (it answers on the same host)`,
+    `pair a Helm pod running on ${target.hostname} so Helm relays MCP over the mesh automatically`,
+    `on ${target.hostname}, run \`${t3FixCommand(target.port)}\` and use https://${target.hostname}:${target.port}/mcp`,
+    "or run `t3 mcp url` on that machine for its current MCP URL",
+  ].filter(Boolean) as string[];
+  return [
+    `Could not connect to T3 Code at ${target.hostname}:${target.port}${opts.original ? ` (${opts.original})` : ""}.`,
+    `T3 Code binds 127.0.0.1:${target.port} by default after updates, so it is not reachable from other machines.`,
+    `Fix: ${steps.map((step, i) => `(${i + 1}) ${step}`).join("; ")}.`,
+  ].join(" ");
+}
+
 /**
  * First-party T3 Code integration: T3 Code is reached only through a
  * registered MCP server (never a local CLI). Holds the delegation defaults,
@@ -104,6 +141,8 @@ function displayUrl(url: string | undefined): string | undefined {
 export class T3CodeIntegration {
   private cache?: { key: string; expiresAt: number; status: Promise<T3CodeStatus> };
   private knownProjects: T3CodeProject[] = [];
+  /** Same-host HTTPS URL the last status probe found for a refused server (reused in agent hints). */
+  private lastSuggestion?: { serverId: string; url?: string };
 
   constructor(private readonly deps: {
     core: HelmCore;
@@ -113,6 +152,10 @@ export class T3CodeIntegration {
     logger?: Logger;
     cacheTtlMs?: number;
     timeoutMs?: number;
+    /** Mesh peer pod name the MCP fetch is currently relaying `url` through, if any. */
+    relayPeerFor?: (url: string) => string | undefined;
+    /** fetch used to probe same-host HTTPS alternatives after a refused HTTP URL. */
+    fetchImpl?: typeof fetch;
   }) {}
 
   getConfig(): T3CodeConfig {
@@ -190,14 +233,74 @@ export class T3CodeIntegration {
     if (projects.status === "rejected") {
       const error = errorMessage(projects.reason);
       this.deps.logger?.warn("T3 Code MCP status check failed", { area: "t3", serverId: server.id, error });
-      return { connected: false, ...ident, ...base, error };
+      const target = isMcpConnectionError(projects.reason) ? remoteHttpMcpTarget(server.url) : undefined;
+      if (!target) return { connected: false, ...ident, ...base, error };
+      const suggestedUrl = await this.findSameHostHttpsUrl(target);
+      this.lastSuggestion = { serverId: server.id, url: suggestedUrl };
+      return {
+        connected: false, ...ident, ...base,
+        error: t3ConnectionHint(target, { original: error, suggestedUrl }),
+        ...(suggestedUrl ? { suggestedUrl } : {}),
+        fixCommand: t3FixCommand(target.port),
+      };
     }
     const parsed = parseT3Projects(projects.value);
     this.knownProjects = parsed;
+    const viaPeer = server.url ? this.deps.relayPeerFor?.(server.url) : undefined;
     return {
       connected: true, ...ident, ...base, projects: parsed,
       environments: environments.status === "fulfilled" ? parseT3Environments(environments.value) : [],
+      ...(viaPeer ? { viaPeer } : {}),
     };
+  }
+
+  /** Probe `https://host/path` and `https://host:port/path`; the first that answers like an MCP server wins. */
+  private async findSameHostHttpsUrl(target: { hostname: string; port: number; pathname: string }): Promise<string | undefined> {
+    const fetchImpl = this.deps.fetchImpl;
+    if (!fetchImpl) return undefined;
+    const host = target.hostname.includes(":") ? `[${target.hostname}]` : target.hostname;
+    const candidates = [`https://${host}${target.pathname}`, `https://${host}:${target.port}${target.pathname}`];
+    const alive = async (url: string): Promise<boolean> => {
+      try {
+        const res = await fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+          body: JSON.stringify({
+            jsonrpc: "2.0", id: 0, method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "helm-probe", version: "1" } },
+          }),
+          redirect: "manual",
+          signal: AbortSignal.timeout(SUGGEST_PROBE_TIMEOUT_MS),
+        });
+        const type = res.headers.get("content-type") ?? "";
+        const ok = res.status === 200 || (res.status === 401 && (!!res.headers.get("www-authenticate") || type.includes("json")));
+        await res.body?.cancel().catch(() => undefined);
+        if (ok) return true;
+        const u = new URL(url);
+        const prm = await fetchImpl(`${u.origin}/.well-known/oauth-protected-resource${u.pathname}`, {
+          redirect: "manual", signal: AbortSignal.timeout(SUGGEST_PROBE_TIMEOUT_MS),
+        });
+        await prm.body?.cancel().catch(() => undefined);
+        return prm.status === 200;
+      } catch {
+        return false;
+      }
+    };
+    const results = await Promise.all(candidates.map(alive));
+    return candidates.find((_, i) => results[i]);
+  }
+
+  /**
+   * Actionable hint for a connection failure on a T3 Code MCP server reached over remote plain HTTP
+   * (agents get this instead of a bare `ECONNREFUSED`). Undefined for other servers / errors.
+   */
+  diagnoseConnectionError(serverId: string, error: unknown): string | undefined {
+    if (!isMcpConnectionError(error)) return undefined;
+    const server = this.detectedServers().find((s) => s.id === serverId);
+    const target = remoteHttpMcpTarget(server?.url);
+    if (!target) return undefined;
+    const suggestedUrl = this.lastSuggestion?.serverId === serverId ? this.lastSuggestion.url : undefined;
+    return t3ConnectionHint(target, { original: errorMessage(error), suggestedUrl });
   }
 
   /**
