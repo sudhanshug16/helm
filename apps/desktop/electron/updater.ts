@@ -166,7 +166,7 @@ async function withLock<T>(target: string, fn: (dir: string) => Promise<T> | T):
   }
 }
 
-/** Detached relaunch shortly after this process exits; strips AppImage runtime variables. */
+/** Detached relaunch once this process exits (up to ~10s); strips AppImage runtime variables. */
 function relaunch(program: string, args: string[]): void {
   const env = { ...process.env };
   const appDir = env.APPDIR;
@@ -177,7 +177,11 @@ function relaunch(program: string, args: string[]): void {
     }
   }
   for (const key of ["APPIMAGE", "APPDIR", "ARGV0", "OWD"]) delete env[key];
-  spawn("/bin/sh", ["-c", "sleep 0.4; exec \"$@\"", "helm-update", program, ...args], { env, detached: true, stdio: "ignore" }).unref();
+  // Wait for this process (and its helmd sidecar shutdown) instead of a blind sleep.
+  const script = 'i=0; while kill -0 "$HELM_UPDATE_PID" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done; exec "$@"';
+  spawn("/bin/sh", ["-c", script, "helm-update", program, ...args], {
+    env: { ...env, HELM_UPDATE_PID: String(process.pid) }, detached: true, stdio: "ignore",
+  }).unref();
 }
 
 async function installLinux(target: string, asset: string, version: string, installedAtLeast: (v: string) => boolean): Promise<void> {
@@ -201,6 +205,19 @@ async function installLinux(target: string, asset: string, version: string, inst
   relaunch(target, []);
 }
 
+/** Refuse to publish a bundle whose signature is invalid or was modified (ad-hoc signatures pass). */
+export function verifyMacSignature(app: string, spawn: typeof spawnSync = spawnSync): void {
+  const signed = spawn("/usr/bin/codesign", ["-dv", app], { encoding: "utf8" });
+  if (signed.error) throw new Error(`codesign: ${signed.error.message}`);
+  // Unsigned local builds have nothing to verify; anything signed must verify strictly.
+  if (signed.status !== 0 && /not signed at all/i.test(`${signed.stderr ?? ""}`)) return;
+  const result = spawn("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { encoding: "utf8" });
+  if (result.error || result.status !== 0) {
+    const detail = `${result.stderr ?? ""}`.trim() || result.error?.message || `exit ${result.status}`;
+    throw new Error(`The downloaded Helm.app failed code signature verification: ${detail}`);
+  }
+}
+
 async function installMac(target: string, asset: string, stage: string, installedAtLeast: (v: string) => boolean): Promise<void> {
   const mount = join(stage, "mount");
   mkdirSync(mount);
@@ -212,7 +229,9 @@ async function installMac(target: string, asset: string, stage: string, installe
       if (installedAtLeast(current)) return;
       const staged = join(lock, "Helm.app");
       run("/usr/bin/ditto", [join(mount, "Helm.app"), staged]);
-      run("/usr/bin/xattr", ["-cr", staged]);
+      // Only drop quarantine; non-zero just means there was none. Other xattrs stay intact.
+      spawnSync("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged], { stdio: "ignore" });
+      verifyMacSignature(staged);
       const previous = join(lock, "Helm.previous.app");
       renameSync(target, previous);
       try {

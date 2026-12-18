@@ -29,7 +29,8 @@ interface UpdateManagerOptions {
   sendPeer: (baseUrl: string, request: PeerUpdateRequest) => Promise<unknown>;
   settings: { get<T>(key: string, fallback: T): T; set<T>(key: string, value: T): T };
   releases: Pick<ReleaseClient, "release" | "checksums">;
-  installer: Pick<UpdateInstaller, "platform" | "desktop" | "desktopAsset" | "installDesktop" | "installDaemon">;
+  installer: Pick<UpdateInstaller, "platform" | "desktop" | "desktopAsset" | "installDesktop" | "installDaemon"> &
+    Partial<Pick<UpdateInstaller, "bundledDesktopApp">>;
   publish: (event: HelmStreamEvent) => void;
   repo?: string;
   now?: () => number;
@@ -362,6 +363,8 @@ export class UpdateManager {
   ): UpdateComponent[] {
     const result: UpdateComponent[] = [];
     const { pod, platform, desktopKind } = state;
+    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app.
+    if (local && daemon && this.opts.installer.bundledDesktopApp?.()) desktop = true;
     const supportedDaemon = platform ? !!daemonAsset(release, platform) : pod.availableComponents?.includes("daemon");
     if (daemon && supportedDaemon && isNewerVersion(release.version, pod.daemonVersion) &&
         (!local || this.canRetry(release, "daemon", reason))) result.push("daemon");
@@ -441,6 +444,9 @@ export class UpdateManager {
         } catch (error) {
           desktopError = message(error);
         }
+      }
+      if (components.includes("daemon") && desktopError && this.opts.installer.bundledDesktopApp?.()) {
+        throw new Error(desktopError);
       }
       if (components.includes("daemon")) {
         const asset = daemonAsset(release, this.opts.installer.platform);

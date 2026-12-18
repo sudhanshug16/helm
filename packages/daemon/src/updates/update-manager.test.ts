@@ -275,3 +275,36 @@ test("a client can find and update a thin Desktop through a mesh relay", async (
     await leaf.stop();
   }
 });
+
+test("a daemon-only update of a helmd bundled in Helm.app updates the app first and never installs past a Desktop failure", async () => {
+  const bundledInstaller = (installDesktop: () => Promise<void>) => {
+    const ops: string[] = [];
+    let version = "0.1.0";
+    return {
+      ops,
+      installer: {
+        platform: "linux-x64",
+        bundledDesktopApp: () => "/Applications/Helm.app",
+        desktop: async () => ({ path: "/opt/Helm.AppImage", version, kind: "appimage" as const }),
+        desktopAsset: () => release.assets.get(ASSETS[2]!),
+        installDesktop: async () => { ops.push("desktop"); await installDesktop(); version = VERSION; },
+        installDaemon: async () => { ops.push("daemon"); return async () => { ops.push("restart"); }; },
+      },
+    };
+  };
+  const ok = bundledInstaller(async () => {});
+  const { manager } = fixture({ installer: ok.installer });
+  await manager.check();
+  const result = await manager.apply({ scope: "daemon" });
+  expect(result.targets[0]?.components).toEqual(["daemon", "desktop"]);
+  await until(() => ok.ops.includes("restart"));
+  expect(ok.ops).toEqual(["desktop", "daemon", "restart"]);
+
+  const failing = bundledInstaller(async () => { throw new Error("disk full"); });
+  const second = fixture({ installer: failing.installer });
+  await second.manager.check();
+  await second.manager.apply({ scope: "daemon" });
+  await until(() => second.events.some((event) => event.type === "system.update.status" && "phase" in event.status &&
+    event.status.phase === "error" && event.status.error === "disk full"));
+  expect(failing.ops).toEqual(["desktop"]);
+});

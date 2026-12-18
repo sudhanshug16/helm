@@ -1,0 +1,113 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bundledMacAppPath, UpdateInstaller } from "./installer";
+import { daemonAsset, type Release, type ReleaseClient } from "./release-client";
+
+const VERSION = "0.2.0";
+const TAG = `v${VERSION}`;
+const DAEMON = `helmd-${VERSION}-darwin-arm64.tar.gz`;
+const release: Release = {
+  repo: "sudhanshug16/helm", version: VERSION, tag: TAG, url: `https://github.com/sudhanshug16/helm/releases/tag/${TAG}`, stable: true,
+  assets: new Map([[DAEMON, { name: DAEMON, url: `https://github.com/sudhanshug16/helm/releases/download/${TAG}/${DAEMON}` }]]),
+};
+const temp: string[] = [];
+afterEach(async () => { await Promise.all(temp.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
+
+test("bundledMacAppPath only reports the enclosing .app bundle on macOS", () => {
+  expect(bundledMacAppPath("/Applications/Helm.app/Contents/Resources/bin/helmd", "darwin")).toBe("/Applications/Helm.app");
+  expect(bundledMacAppPath("/Users/me/Applications/Helm.APP/Contents/MacOS/Helm", "darwin")).toBe("/Users/me/Applications/Helm.APP");
+  expect(bundledMacAppPath("/Applications/Helm.app/Contents/Frameworks/Helm Helper.app/Contents/MacOS/x", "darwin")).toBe("/Applications/Helm.app");
+  expect(bundledMacAppPath("/Users/me/.local/bin/helmd", "darwin")).toBeUndefined();
+  expect(bundledMacAppPath("/Applications/Helm.app", "darwin")).toBeUndefined();
+  expect(bundledMacAppPath("/Applications/Helm.app/Contents/Resources/bin/helmd", "linux")).toBeUndefined();
+  expect(bundledMacAppPath("/Applications/Helm.app/Contents/Resources/bin/helmd", "win32")).toBeUndefined();
+});
+
+async function bundled(plistVersion: string) {
+  const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
+  temp.push(root);
+  const app = join(root, "Helm.app");
+  const bin = join(app, "Contents/Resources/bin");
+  await mkdir(bin, { recursive: true });
+  const helmd = join(bin, "helmd");
+  await writeFile(helmd, "signed helmd");
+  const calls: string[][] = [];
+  let downloads = 0;
+  const releases = { downloadVerified: async () => { downloads++; } } as unknown as ReleaseClient;
+  const installer = new UpdateInstaller(releases, {
+    platform: "darwin", arch: "arm64", home: root, execPath: helmd,
+    run: async (command, args) => {
+      calls.push([command, ...args]);
+      if (command.endsWith("PlistBuddy")) {
+        expect(args.at(-1)).toBe(join(app, "Contents/Info.plist"));
+        return plistVersion;
+      }
+      return "";
+    },
+    detached: async (command, args) => { calls.push(["detached", command, ...args]); },
+  });
+  return { app, bin, helmd, installer, calls, downloads: () => downloads };
+}
+
+test("a helmd inside Helm.app restarts into the bundled binary once the app is current", async () => {
+  const { app, bin, helmd, installer, calls, downloads } = await bundled(VERSION);
+  expect(installer.bundledDesktopApp()).toBe(app);
+  const progress: string[] = [];
+  const restart = await installer.installDaemon(release, daemonAsset(release, installer.platform)!, new Map(), (_phase, detail) => progress.push(detail));
+  expect(restart).toBeFunction();
+  expect(downloads()).toBe(0);
+  expect(progress).toEqual([`Using helmd bundled with Helm ${TAG}`]);
+  expect(await readFile(helmd, "utf8")).toBe("signed helmd");
+  expect(await readdir(bin)).toEqual(["helmd"]);
+  let exited = false;
+  const restarting = new UpdateInstaller({} as ReleaseClient, {
+    platform: "darwin", arch: "arm64", home: join(app, ".."), execPath: helmd, env: {},
+    run: async (command) => command.endsWith("PlistBuddy") ? "0.3.0" : "",
+    detached: async (command, args) => { calls.push(["detached", command, ...args]); },
+    exit: () => { exited = true; },
+  });
+  await (await restarting.installDaemon(release, daemonAsset(release, "darwin-arm64")!, new Map(), () => {}))();
+  expect(calls.at(-1)?.slice(0, 2)).toEqual(["detached", helmd]);
+  expect(exited).toBe(true);
+});
+
+test("a helmd inside an outdated Helm.app refuses to update and leaves the bundle untouched", async () => {
+  const { bin, helmd, installer, downloads } = await bundled("0.1.9");
+  await expect(installer.installDaemon(release, daemonAsset(release, installer.platform)!, new Map(), () => {}))
+    .rejects.toThrow("helmd is bundled inside Helm.app; update Helm Desktop so macOS code signing stays intact.");
+  expect(downloads()).toBe(0);
+  expect(await readFile(helmd, "utf8")).toBe("signed helmd");
+  expect(await readdir(bin)).toEqual(["helmd"]);
+});
+
+test("an unreadable Helm.app version is treated as outdated", async () => {
+  const { helmd, installer } = await bundled("");
+  await expect(installer.installDaemon(release, daemonAsset(release, installer.platform)!, new Map(), () => {})).rejects.toThrow("helmd is bundled inside Helm.app");
+  expect(await readFile(helmd, "utf8")).toBe("signed helmd");
+});
+
+test("the Mac app installer only removes the quarantine attribute", async () => {
+  const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
+  temp.push(root);
+  const target = join(root, "Helm.app");
+  const calls: string[][] = [];
+  const releases = { downloadVerified: async () => {} } as unknown as ReleaseClient;
+  const installer = new UpdateInstaller(releases, {
+    platform: "darwin", arch: "arm64", home: root,
+    run: async (command, args) => {
+      calls.push([command, ...args]);
+      if (command === "/usr/bin/xattr") throw new Error("No such xattr: com.apple.quarantine");
+      // Stop before the macOS-only atomic swap; everything up to it ran through the hooks.
+      if (command === "/usr/bin/pgrep") throw new Error("stop here");
+      return "";
+    },
+  });
+  const asset = { name: `Helm_${VERSION}_aarch64.dmg`, url: "https://example.invalid/Helm.dmg" };
+  // On Linux the swap itself (libSystem renamex_np) is unavailable, so the install fails after the xattr step.
+  await installer.installDesktop(release, asset, new Map(), { path: target, version: "0.1.0", kind: "app" }, () => {}).catch(() => {});
+  const xattr = calls.filter(([command]) => command === "/usr/bin/xattr");
+  expect(xattr).toEqual([["/usr/bin/xattr", "-dr", "com.apple.quarantine", join(root, ".Helm.app.helm-update", "Helm.app")]]);
+  expect(calls.some(([command]) => command === "/usr/bin/pgrep")).toBe(true);
+});

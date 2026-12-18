@@ -7,7 +7,8 @@ import { finished } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { UpdatePhase } from "@helm/protocol";
 import { desktopAssets, platformKey, type Release, type ReleaseAsset, type ReleaseClient } from "./release-client";
-import { isNewerVersion } from "./semver";
+import { compareSemver, isNewerVersion } from "./semver";
+import { parseSemver } from "@helm/protocol";
 
 type Progress = (phase: UpdatePhase, detail: string, progressPercent?: number) => void;
 type Run = (command: string, args: string[]) => Promise<string>;
@@ -33,6 +34,15 @@ export interface InstallerHooks {
 }
 
 const MAC_APP = "/Applications/Helm.app";
+
+/**
+ * The enclosing macOS `.app` bundle when `execPath` lives inside one. Files under a signed
+ * bundle's `Contents/` are sealed: rewriting any of them makes Gatekeeper reject the whole app.
+ */
+export function bundledMacAppPath(execPath: string, os: string = process.platform): string | undefined {
+  if (os !== "darwin") return undefined;
+  return /^(.+?\.app)\/Contents\//i.exec(execPath)?.[1];
+}
 const exec = promisify(execFile);
 const run: Run = async (command, args) => (await exec(command, args, { timeout: 30_000 })).stdout.trim();
 const detached: Detached = (command, args, options) => new Promise((resolve, reject) => {
@@ -95,6 +105,14 @@ export class UpdateInstaller {
     return desktopAssets(release, this.platform).find(({ name }) => suffixes.some((suffix) => name.endsWith(suffix)));
   }
 
+  /** The macOS `.app` bundle that ships this helmd, if any; its files must only change via a Desktop update. */
+  bundledDesktopApp(): string | undefined {
+    const execPath = this.hooks.execPath ?? process.execPath;
+    let real: string | undefined;
+    try { real = existsSync(execPath) ? realpathSync(execPath) : undefined; } catch { real = undefined; }
+    return bundledMacAppPath(execPath, this.os) ?? (real ? bundledMacAppPath(real, this.os) : undefined);
+  }
+
   daemonTarget(): string {
     const execPath = this.hooks.execPath ?? process.execPath;
     const isBun = (path: string) => /^bun(?:\.exe)?$/i.test(basename(path));
@@ -109,6 +127,18 @@ export class UpdateInstaller {
     release: Release, asset: ReleaseAsset, sums: ReadonlyMap<string, string>, progress: Progress,
   ): Promise<() => Promise<void>> {
     const target = this.daemonTarget();
+    const appBundle = bundledMacAppPath(target, this.os);
+    if (appBundle) {
+      // Never write inside a signed bundle; the signed helmd arrives with the Desktop update.
+      const installed = await this.run("/usr/libexec/PlistBuddy", [
+        "-c", "Print :CFBundleShortVersionString", join(appBundle, "Contents/Info.plist"),
+      ]).catch(() => "");
+      if (parseSemver(installed) && compareSemver(installed, release.version) >= 0) {
+        progress("installing", `Using helmd bundled with Helm ${release.tag}`);
+        return () => this.restartDaemon(target);
+      }
+      throw new Error(`helmd is bundled inside ${basename(appBundle)}; update Helm Desktop so macOS code signing stays intact.`);
+    }
     const stage = await mkdtemp(join(dirname(target), ".helmd-update-"));
     let deferred = false;
     try {
@@ -178,7 +208,8 @@ export class UpdateInstaller {
         if (installed?.version && !isNewerVersion(release.version, installed.version)) return;
         const app = join(lock, "Helm.app");
         await this.run("/usr/bin/ditto", [join(mount, "Helm.app"), app]);
-        await this.run("/usr/bin/xattr", ["-cr", app]);
+        // Only drop quarantine: clearing every xattr can strip data a signed bundle depends on.
+        await this.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app]).catch(() => "");
         pids = (await this.run("/usr/bin/pgrep", ["-f", "^/Applications/Helm\\.app/Contents/MacOS/"]).catch(() => ""))
           .split(/\s+/).map(Number).filter((pid) => pid > 0);
         // Darwin's RENAME_SWAP publishes the entire bundle in a single filesystem operation.
