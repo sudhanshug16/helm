@@ -73,6 +73,8 @@ const bridge: HelmDesktopBridge = {
     reopenClosedTab: () => invoke(IPC.browserReopenTab),
     closeOtherTabs: (tabId) => invoke(IPC.browserCloseOthers, tabId),
     closeTabsToRight: (tabId) => invoke(IPC.browserCloseRight, tabId),
+    sleepTab: (tabId) => invoke(IPC.browserSleepTab, tabId),
+    sleepIdleTabs: () => invoke(IPC.browserSleepIdleTabs),
     printTab: (tabId) => invoke(IPC.browserPrint, tabId),
     getTabMeta: () => invoke(IPC.browserTabMeta),
     listBookmarks: () => invoke(IPC.browserBookmarksList),
@@ -158,6 +160,7 @@ const bridge: HelmDesktopBridge = {
   diagnostics: {
     bundle: () => invoke(IPC.diagnosticsBundle),
     openLogs: () => invoke(IPC.diagnosticsOpenLogs),
+    memory: () => invoke(IPC.diagnosticsMemory),
   },
   telemetry: {
     get: () => invoke(IPC.telemetryGet),

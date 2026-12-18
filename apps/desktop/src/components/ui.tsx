@@ -517,12 +517,12 @@ export function Panel({ title, icon: Icon, actions, children, className, bodyCla
   </section>;
 }
 
-export function Toggle({ checked, onChange, label, description, name }: {
-  checked: boolean; onChange: (value: boolean) => void; label: ReactNode; description?: ReactNode; name?: string;
+export function Toggle({ checked, onChange, label, description, name, disabled }: {
+  checked: boolean; onChange: (value: boolean) => void; label: ReactNode; description?: ReactNode; name?: string; disabled?: boolean;
 }) {
-  return <label className="flex cursor-default items-start gap-3">
+  return <label className={cx("flex cursor-default items-start gap-3", disabled && "opacity-60")}>
     <span className="relative mt-0.5 inline-flex shrink-0">
-      <input type="checkbox" name={name} className="peer sr-only" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <input type="checkbox" name={name} disabled={disabled} className="peer sr-only" checked={checked} onChange={(event) => onChange(event.target.checked)} />
       <span className="h-[18px] w-[30px] rounded-full border border-line-2 bg-active transition-colors peer-checked:border-transparent peer-checked:bg-primary peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-line-2" />
       <span className="absolute top-[3px] left-[3px] size-3 rounded-full bg-fg-3 transition-all peer-checked:left-[15px] peer-checked:bg-primary-ink" />
     </span>

@@ -195,6 +195,8 @@ export function toViewport(clientX: number, clientY: number, rect: { left: numbe
 export interface WebAppPreset {
   name: string;
   url: string;
+  /** Template default for "Load on startup" (true for messaging/mail apps that need live background alerts). */
+  preloadOnStart?: boolean;
   /** Template default for "Silence Helm notification sound" (false when omitted). */
   silentNotifications?: boolean;
   /** Short setup guidance shown in the Add Web App modal when this template is picked. */
@@ -205,10 +207,11 @@ export const WEB_APP_PRESETS: readonly WebAppPreset[] = [
   {
     name: "Slack",
     url: "https://app.slack.com",
+    preloadOnStart: true,
     silentNotifications: true,
     hint: "Sign in at app.slack.com — Helm keeps your workspace signed in and routes slack:// links here. Helm's notification sound is silenced by default since Slack plays its own sound.",
   },
-  { name: "Gmail", url: "https://mail.google.com", silentNotifications: false },
-  { name: "GitHub", url: "https://github.com", silentNotifications: false },
-  { name: "Linear", url: "https://linear.app", silentNotifications: false },
+  { name: "Gmail", url: "https://mail.google.com", preloadOnStart: true, silentNotifications: false },
+  { name: "GitHub", url: "https://github.com", preloadOnStart: false, silentNotifications: false },
+  { name: "Linear", url: "https://linear.app", preloadOnStart: false, silentNotifications: false },
 ];

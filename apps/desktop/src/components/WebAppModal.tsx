@@ -42,7 +42,8 @@ function WebAppForm({ appId, initial, close }: {
   const [patternsText, setPatternsText] = useState((initial?.urlPatterns ?? []).join("\n"));
   const [showPatterns, setShowPatterns] = useState(!!initial?.urlPatterns?.length);
   const [showInTray, setShowInTray] = useState(!!initial?.showInTray);
-  const [preloadOnStart, setPreloadOnStart] = useState(initial?.preloadOnStart !== false);
+  const [preloadOnStart, setPreloadOnStart] = useState(initial ? (initial.preloadOnStart === true || !!initial.showInTray) : false);
+  const [preloadTouched, setPreloadTouched] = useState(!!appId);
   const [silentNotifications, setSilentNotifications] = useState(!!initial?.silentNotifications);
   // New apps follow smart defaults (template / Slack URL) until the user flips the toggle themselves.
   const [silentTouched, setSilentTouched] = useState(!!appId);
@@ -56,12 +57,16 @@ function WebAppForm({ appId, initial, close }: {
   const applyPreset = (preset: WebAppPreset) => {
     setName(preset.name);
     setUrl(preset.url);
+    setPreloadOnStart(!!preset.preloadOnStart);
+    setPreloadTouched(false);
     setSilentNotifications(!!preset.silentNotifications);
     setSilentTouched(false);
   };
   const changeUrl = (next: string) => {
     setUrl(next);
-    if (!appId && !silentTouched) setSilentNotifications(isSlackUrl(normalizeWebAppUrl(next) ?? next));
+    const slack = isSlackUrl(normalizeWebAppUrl(next) ?? next);
+    if (!appId && !silentTouched) setSilentNotifications(slack);
+    if (!appId && !preloadTouched) setPreloadOnStart(slack);
   };
 
   const submit = (event: FormEvent) => {
@@ -92,7 +97,7 @@ function WebAppForm({ appId, initial, close }: {
           className={cx("pill h-7 px-2.5 text-xs transition-colors hover:border-line-2 hover:text-fg", name === preset.name && url === preset.url && "border-line-2 bg-active text-fg")}
           onClick={() => applyPreset(preset)}>{preset.name}</button>)}
         <button type="button" className="pill h-7 px-2.5 text-xs transition-colors hover:border-line-2 hover:text-fg"
-          onClick={() => { setName(""); setUrl(""); setSilentNotifications(false); setSilentTouched(false); document.querySelector<HTMLInputElement>("[data-webapp-name]")?.focus(); }}>Custom / Admin</button>
+          onClick={() => { setName(""); setUrl(""); setPreloadOnStart(false); setPreloadTouched(false); setSilentNotifications(false); setSilentTouched(false); document.querySelector<HTMLInputElement>("[data-webapp-name]")?.focus(); }}>Custom / Admin</button>
       </div>}
       {activePreset?.hint && <p data-webapp-preset-hint={activePreset.name} role="note"
         className="flex items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-xs text-fg-2">
@@ -142,9 +147,9 @@ function WebAppForm({ appId, initial, close }: {
         />
         <Toggle
           checked={preloadOnStart}
-          onChange={setPreloadOnStart}
+          onChange={(next) => { setPreloadOnStart(next); setPreloadTouched(true); }}
           label="Load on startup (keep live in background)"
-          description="Starts automatically when Helm opens so notifications and unread counts stay live right away."
+          description="Starts automatically when Helm opens so notifications and unread counts stay live right away. Turn off for non-messaging sites to save RAM."
         />
         <Toggle
           name="silentNotifications"

@@ -332,6 +332,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
             className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
             {browserTabsOrdered.map((tab, tabIndex) => <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
               badgeIndex={itemBadges && locked ? tabIndex : undefined} audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
+              sleeping={!!browserTabMeta[tab.tabId]?.sleeping}
               onSelect={() => selectBrowserTab(tab.tabId)}
               onClose={() => void closeBrowserTab(tab.tabId).catch(fail)}
               onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
@@ -521,13 +522,15 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
  * as a Web App sub-tab: favicon / spinner, title, pin / agent / audio indicators, hover close, middle-click
  * close, and a right-click menu (native OS menu in Helm Desktop, fixed popover otherwise — zero layout shift).
  */
-export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelect, onClose, onToggleMute, onContext }: {
+export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, sleeping, onSelect, onClose, onToggleMute, onContext }: {
   tab: PodBrowserTab;
   active: boolean;
   /** ⌘1–9 index while the Browser is the locked scope and ⌘ / Ctrl is held (shows the keycap, hides the hover close). */
   badgeIndex?: number;
   audible?: boolean;
   muted?: boolean;
+  /** True when the tab's renderer is discarded / lazily restored (Memory Saver). */
+  sleeping?: boolean;
   onSelect: () => void;
   onClose: () => void;
   onToggleMute: () => void;
@@ -536,7 +539,7 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelec
 }) {
   const label = tab.title || urlHost(tab.url) || "New tab";
   const showAudio = audible || muted;
-  return <div data-browser-tab={tab.tabId} data-pinned={tab.pinned || undefined}
+  return <div data-browser-tab={tab.tabId} data-pinned={tab.pinned || undefined} data-sleeping={sleeping || undefined}
     onContextMenu={(event) => {
       event.preventDefault();
       const rect = event.currentTarget.getBoundingClientRect();
@@ -548,11 +551,11 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, onSelec
     className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
     <button type="button" aria-current={active ? "page" : undefined}
       onClick={(event) => { event.currentTarget.blur(); onSelect(); }}
-      title={`${label}\n${tab.url}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
+      title={`${label}\n${tab.url}${sleeping ? "\nSleeping to save memory · Click to reload" : ""}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
       className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pl-1.5 text-left text-xs transition-colors",
         badgeIndex !== undefined ? "pr-2" : showAudio ? "pr-11" : "pr-2 group-hover/sub:pr-6", active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
-      <SubTabFavicon tab={tab} />
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <span className={cx("inline-flex shrink-0", sleeping && !active && "opacity-50")}><SubTabFavicon tab={tab} /></span>
+      <span className={cx("min-w-0 flex-1 truncate", sleeping && !active && "opacity-75")}>{label}</span>
       {tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
       {tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
       {badgeIndex !== undefined && <ScopeBadge index={badgeIndex} />}

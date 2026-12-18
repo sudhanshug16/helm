@@ -1,21 +1,23 @@
 import { useState } from "react";
-import { Clock, Download, Globe, Plus, Puzzle, ShieldCheck } from "lucide-react";
+import { Clock, Cpu, Download, Globe, Moon, Plus, Puzzle, ShieldCheck } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ExtensionCard } from "../components/BrowserChrome";
 import { Panel, Toggle, useAction } from "../components/ui";
-import { SEARCH_ENGINES, type SearchEngineId } from "../lib/browser-features";
+import { SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
 import { modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
-/** Settings → Browser & Extensions: pre-installed uBlock Origin, partial Chrome extensions, search engine, bookmarks & session restore. */
+/** Settings → Browser & Extensions: pre-installed uBlock Origin, partial Chrome extensions, search engine, bookmarks, session restore & Memory Saver. */
 export function BrowserSettings() {
-  const { prefs, extensions, bookmarks, downloads, native, setBrowserPrefs, notify } = useHelmStore(useShallow((state) => ({
+  const { prefs, extensions, bookmarks, downloads, webApps, native, setBrowserPrefs, upsertWebApp, notify } = useHelmStore(useShallow((state) => ({
     prefs: state.browserPrefs,
     extensions: state.browserExtensions,
     bookmarks: state.browserBookmarks,
     downloads: state.browserDownloads,
+    webApps: state.webApps,
     native: state.nativeBrowser,
     setBrowserPrefs: state.setBrowserPrefs,
+    upsertWebApp: state.upsertWebApp,
     notify: state.notify,
   })));
   const [customUrl, setCustomUrl] = useState(prefs.customSearchUrl ?? "");
@@ -87,10 +89,68 @@ export function BrowserSettings() {
             checked={prefs.restoreSession}
             onChange={(restoreSession) => void setBrowserPrefs({ restoreSession })}
             label="Restore open browser tabs on startup"
-            description="Reopens your Browser tabs automatically next time Helm starts."
+            description="Restores your Browser tabs lazily on launch — background tabs stay unloaded until you click them."
           />
         </div>
       </div>
+    </Panel>
+
+    <Panel
+      title="Memory Saver"
+      icon={Cpu}
+      actions={native?.sleepIdleTabs && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs"
+        disabled={action.busy}
+        onClick={() => void action.run(async () => {
+          const res = await native.sleepIdleTabs?.();
+          const count = res?.slept ?? 0;
+          notify(count > 0 ? `Put ${count} background tab${count === 1 ? "" : "s"} to sleep` : "No eligible background tabs to sleep");
+        }).catch((err) => notify(errorText(err)))}>
+        <Moon size={12} /> Sleep idle tabs now
+      </button>}
+    >
+      <p className="mb-3 text-xs text-fg-3">
+        Automatically discards inactive background tabs to free Chromium renderer and GPU memory. Pinned tabs, playing audio, and startup Web Apps (like Slack or Gmail) stay awake.
+      </p>
+      <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-3.5 py-3">
+        <Toggle
+          checked={prefs.memorySaver}
+          onChange={(memorySaver) => void setBrowserPrefs({ memorySaver })}
+          label="Sleep inactive background tabs"
+          description="Discards hidden tabs after they sit idle and reloads them when you switch back."
+        />
+        {prefs.memorySaver && <label className="label">Sleep after inactivity
+          <select aria-label="Sleep after inactivity" className="field h-8 text-xs"
+            value={prefs.sleepAfterMinutes}
+            onChange={(event) => void setBrowserPrefs({ sleepAfterMinutes: Number(event.target.value) })}>
+            {SLEEP_AFTER_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes} minutes</option>)}
+          </select>
+        </label>}
+      </div>
+      {webApps.length > 0 && <div className="mt-3 flex flex-col gap-2">
+        <p className="text-2xs font-medium text-fg-3">Sites kept live in background (preload on startup)</p>
+        <div className="flex flex-col gap-2 rounded-lg border border-line bg-surface px-3.5 py-2.5">
+          {webApps.map((app) => {
+            const pinnedToTray = !!app.showInTray;
+            const live = app.preloadOnStart === true || pinnedToTray;
+            return <Toggle
+              key={app.id}
+              checked={live}
+              disabled={pinnedToTray || action.busy}
+              onChange={(preloadOnStart) => void action.run(async () => {
+                await upsertWebApp({
+                  id: app.id, name: app.name, url: app.url, icon: app.icon ?? null,
+                  urlPatterns: app.urlPatterns ?? null, showInTray: app.showInTray,
+                  preloadOnStart, silentNotifications: app.silentNotifications, order: app.order,
+                });
+              }).catch((err) => notify(errorText(err)))}
+              label={app.name}
+              description={pinnedToTray
+                ? "Kept live because this site is pinned to the status bar."
+                : live ? "Loads on startup and stays awake for live notifications." : "Loads on first click and can sleep when idle."}
+            />;
+          })}
+        </div>
+      </div>}
     </Panel>
 
     {native && <Panel title="Browsing Data" icon={Clock}>

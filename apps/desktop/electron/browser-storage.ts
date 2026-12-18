@@ -16,6 +16,8 @@ import {
 
 export interface SavedSessionTab {
   url: string;
+  title?: string;
+  favIconUrl?: string;
   pinned: boolean;
   active: boolean;
 }
@@ -239,11 +241,27 @@ export class BrowserStorage {
     if (!Array.isArray(raw)) return [];
     return raw
       .filter((t): t is SavedSessionTab => !!t && typeof t === "object" && typeof (t as SavedSessionTab).url === "string" && isTrackableUrl((t as SavedSessionTab).url))
-      .slice(0, MAX_SESSION_TABS);
+      .slice(0, MAX_SESSION_TABS)
+      .map((t) => ({
+        url: t.url,
+        ...(typeof t.title === "string" && t.title ? { title: t.title } : {}),
+        ...(typeof t.favIconUrl === "string" && t.favIconUrl ? { favIconUrl: t.favIconUrl } : {}),
+        pinned: !!t.pinned,
+        active: !!t.active,
+      }));
   }
 
   saveSession(tabs: readonly SavedSessionTab[]): void {
-    const clean = tabs.filter((t) => isTrackableUrl(t.url)).slice(0, MAX_SESSION_TABS);
+    const clean = tabs
+      .filter((t) => isTrackableUrl(t.url))
+      .slice(0, MAX_SESSION_TABS)
+      .map((t) => ({
+        url: t.url,
+        ...(t.title ? { title: t.title } : {}),
+        ...(t.favIconUrl ? { favIconUrl: t.favIconUrl } : {}),
+        pinned: !!t.pinned,
+        active: !!t.active,
+      }));
     writeJson(this.sessionPath, clean);
   }
 
@@ -254,7 +272,11 @@ export class BrowserStorage {
   }
 
   setPrefs(patch: Partial<BrowserPrefs>): BrowserPrefs {
-    this.prefs = { ...this.prefs, ...patch };
+    const next = { ...this.prefs, ...patch };
+    if (typeof next.sleepAfterMinutes !== "number" || !Number.isFinite(next.sleepAfterMinutes) || next.sleepAfterMinutes < 1) {
+      next.sleepAfterMinutes = DEFAULT_BROWSER_PREFS.sleepAfterMinutes;
+    }
+    this.prefs = next;
     writeJson(this.prefsPath, this.prefs);
     return this.getPrefs();
   }

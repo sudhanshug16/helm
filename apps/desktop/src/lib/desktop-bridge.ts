@@ -231,6 +231,10 @@ export interface DesktopBrowserApi {
   reopenClosedTab?(): Promise<{ tab?: PodBrowserTab; tabs: PodBrowserTab[] }>;
   closeOtherTabs?(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
   closeTabsToRight?(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
+  /** Discard a single background tab's renderer & GPU memory (reloads on click). */
+  sleepTab?(tabId: number): Promise<{ slept: boolean }>;
+  /** Sleep all eligible background tabs immediately to reclaim RAM. */
+  sleepIdleTabs?(): Promise<{ slept: number }>;
   printTab?(tabId: number): Promise<void>;
   getTabMeta?(): Promise<Record<number, BrowserTabMeta>>;
   listBookmarks?(): Promise<BrowserBookmark[]>;
@@ -381,6 +385,38 @@ export interface DesktopClipsApi {
   onHudCommand(listener: (cmd: { action: string }) => void): () => void;
 }
 
+export type DesktopProcessKind = "main" | "gpu" | "network" | "shell" | "tab" | "extension" | "overlay" | "hud" | "renderer" | "utility";
+
+export interface DesktopProcessMemoryEntry {
+  pid: number;
+  kind: DesktopProcessKind;
+  /** Chromium process type (`Browser`, `GPU`, `Tab`, `Utility`, …). */
+  type: string;
+  /** Human-readable label (Web App name, host, shell window, overlay, extension, …). */
+  label: string;
+  /** Redacted hostname(s) only, safe for exported diagnostics bundles. */
+  redactedLabel: string;
+  /** Working set memory in MB (rounded to 1 decimal place). */
+  memoryMB: number;
+  /** Recent CPU usage percent, if reported. */
+  cpuPercent?: number;
+  /** Number of live WebContents sharing this OS process. */
+  webContentsCount?: number;
+}
+
+export interface DesktopMemorySnapshot {
+  capturedAt: string;
+  totalMB: number;
+  mainMB: number;
+  gpuMB: number;
+  rendererMB: number;
+  processCount: number;
+  rendererCount: number;
+  liveTabCount: number;
+  sleepingTabCount: number;
+  processes: DesktopProcessMemoryEntry[];
+}
+
 /** `helm:diagnostics:bundle`: the Electron main half of the 1-click Diagnostics bundle (already redacted). */
 export interface DesktopDiagnosticsBundle {
   generatedAt: string;
@@ -391,6 +427,8 @@ export interface DesktopDiagnosticsBundle {
   arch: string;
   osRelease?: string;
   osPermissions: OsPermissionsSnapshot | null;
+  /** Redacted process memory breakdown at bundle capture time. */
+  memory?: DesktopMemorySnapshot | null;
   /** `<userData>/logs` with the user name stripped. */
   logDir: string | null;
   /** Newest lines of `main.jsonl` (+ `.prev`), oldest first. */
@@ -401,6 +439,8 @@ export interface DesktopDiagnosticsApi {
   bundle(): Promise<DesktopDiagnosticsBundle>;
   /** Reveal `<userData>/logs` in Finder / Explorer / the file manager. */
   openLogs(): Promise<{ ok: boolean; error?: string }>;
+  /** Live process & memory breakdown for Helm Desktop. */
+  memory?(): Promise<DesktopMemorySnapshot>;
 }
 
 /** Crash & error reporting state (`electron/telemetry.ts`). */

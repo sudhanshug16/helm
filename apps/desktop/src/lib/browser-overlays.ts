@@ -135,9 +135,9 @@ export function clampOverlayBounds(rect: OverlayRect, window?: { width: number; 
 /* ---------------------------- tab context menu ---------------------------- */
 
 export type TabMenuAction =
-  | "reload" | "duplicate" | "pin" | "mute" | "copy" | "close" | "close-others" | "close-right" | "reopen";
+  | "reload" | "duplicate" | "pin" | "mute" | "sleep" | "copy" | "close" | "close-others" | "close-right" | "reopen";
 export const TAB_MENU_ACTIONS: readonly TabMenuAction[] = [
-  "reload", "duplicate", "pin", "mute", "copy", "close", "close-others", "close-right", "reopen",
+  "reload", "duplicate", "pin", "mute", "sleep", "copy", "close", "close-others", "close-right", "reopen",
 ];
 export const isTabMenuAction = (value: unknown): value is TabMenuAction =>
   typeof value === "string" && (TAB_MENU_ACTIONS as readonly string[]).includes(value);
@@ -147,6 +147,8 @@ export type TabMenuEntry = { type: "item"; action: TabMenuAction; label: string;
 /** One model for the tab right-click menu: rendered as a native OS menu in Helm Desktop, a DOM popover otherwise. */
 export function tabContextMenuItems(input: {
   pinned: boolean; muted: boolean; url: string; hasOthers: boolean; hasRight: boolean; canReopen: boolean;
+  /** When provided, adds a "Put tab to sleep" action (enabled when true, disabled when already sleeping or visible). */
+  canSleep?: boolean;
 }): TabMenuEntry[] {
   const item = (action: TabMenuAction, label: string, enabled = true): TabMenuEntry => ({ type: "item", action, label, enabled });
   const copyable = !!input.url && input.url !== "about:blank";
@@ -155,6 +157,7 @@ export function tabContextMenuItems(input: {
     item("duplicate", "Duplicate"),
     item("pin", input.pinned ? "Unpin tab" : "Pin tab"),
     item("mute", input.muted ? "Unmute site" : "Mute site"),
+    ...(input.canSleep !== undefined ? [item("sleep", "Put tab to sleep", input.canSleep)] : []),
     item("copy", "Copy URL", copyable),
     { type: "separator" },
     item("close", "Close tab"),

@@ -12,7 +12,7 @@
 import { RotatingDiagLog, redactDiagText, type DiagArea, type DiagLevel, type DiagLogEntry } from "@helm/protocol";
 import { openDiagLog } from "@helm/protocol/diag-log-node";
 import { join } from "node:path";
-import type { DesktopDiagnosticsBundle } from "../src/lib/desktop-bridge";
+import type { DesktopDiagnosticsBundle, DesktopMemorySnapshot } from "../src/lib/desktop-bridge";
 import type { OsPermissionsSnapshot } from "../src/lib/permissions";
 
 let log = new RotatingDiagLog({ memory: 300 });
@@ -69,6 +69,7 @@ export interface DesktopDiagnosticsInput {
   arch: string;
   osRelease?: string;
   osPermissions?: OsPermissionsSnapshot | null;
+  memory?: DesktopMemorySnapshot | null;
   limit?: number;
 }
 
@@ -83,6 +84,7 @@ export function buildDesktopDiagnostics(input: DesktopDiagnosticsInput): Desktop
     arch: input.arch,
     ...(input.osRelease ? { osRelease: input.osRelease } : {}),
     osPermissions: input.osPermissions ?? null,
+    ...(input.memory !== undefined ? { memory: input.memory } : {}),
     logDir: logDir ? redactDiagText(logDir) : null,
     mainEntries: diagTail(input.limit ?? 300),
   };

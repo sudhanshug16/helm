@@ -28,7 +28,7 @@ import {
   getDesktopBridge, type DesktopBrowserApi, type DesktopOpenSectionTarget, type DesktopTabNavigateInput, type DesktopTabOpenInput,
 } from "../lib/desktop-bridge";
 import {
-  isTargetPoppedOut, parsePopoutKey, popoutKeyForApp, poppedOutAppIds, popoutTargetFromSearch, type PopoutKey, type PopoutTarget,
+  isBrowserPopoutTarget, isTargetPoppedOut, parsePopoutKey, popoutKeyForApp, poppedOutAppIds, popoutTargetFromSearch, type PopoutKey, type PopoutTarget,
 } from "../lib/popout";
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
@@ -561,11 +561,58 @@ async function allPages<T>(
   return items;
 }
 
+/** Keep at most this many threads' message histories resident in renderer memory (never evicts the active thread). */
+const MAX_CACHED_MESSAGE_THREADS = 40;
+
+function withCachedMessages(
+  current: Record<string, ThreadMessage[]>,
+  threadId: string,
+  nextMessages: ThreadMessage[],
+  keepThreadId?: string,
+): Record<string, ThreadMessage[]> {
+  const next: Record<string, ThreadMessage[]> = {};
+  for (const [id, list] of Object.entries(current)) {
+    if (id !== threadId) next[id] = list;
+  }
+  next[threadId] = nextMessages;
+  const keys = Object.keys(next);
+  if (keys.length <= MAX_CACHED_MESSAGE_THREADS) return next;
+  let excess = keys.length - MAX_CACHED_MESSAGE_THREADS;
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (key === threadId || key === keepThreadId) continue;
+    delete next[key];
+    excess--;
+  }
+  return next;
+}
+
 /** Hydrate everything a live view needs from one pod (exported for tests). */
 export async function snapshot(
-  rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: { syncWebApps?: boolean } = {},
+  rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: { syncWebApps?: boolean; lightweight?: boolean } = {},
 ): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
+  if (opts.lightweight) {
+    // Browser / Web App pop-out windows only need Web Apps, agent roles, and tab metadata — skip hydrating tasks/threads/runs/memory.
+    const [{ roles, defaultRoleId }, webApps, browser] = await Promise.all([
+      call("agents.list", {}),
+      rpc.callSystem
+        ? rpc.callSystem("browser.apps.list", {}, signal).then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const }))
+        : Promise.resolve({ status: "rejected" as const }),
+      (native ? nativeTabsList(native)
+        : rpc.callSystem
+        ? rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false }))
+        : Promise.reject(new Error("no system transport")))
+        .then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const })),
+    ]);
+    return {
+      tasks: [],
+      roles,
+      defaultRoleId,
+      ...(webApps.status === "fulfilled" && { webApps: webApps.value.apps }),
+      ...(browser.status === "fulfilled" && browserFields(browser.value)),
+    };
+  }
   const [tasks, { roles, defaultRoleId }, projectsResult, ...extras] = await Promise.all([
     allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
     call("agents.list", {}),
@@ -651,6 +698,8 @@ function completionNotice(state: HelmState, thread: Thread, run: AgentRun) {
 }
 
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
+  // Browser / Web App pop-out shells stay lightweight and skip daemon event accumulation while the Agent Drawer is closed.
+  if (isBrowserPopoutTarget(state.popoutTarget) && !state.agentDrawerOpen) return {};
   switch (event.type) {
     case "task.created":
     case "task.updated": {
@@ -682,7 +731,11 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const origin = source && source.handoff && state.runs.find(r => r.id === source.handoff?.originRunId);
       const notice = run && parent && origin && !origin.triggerEventId && !state.messages[threadId]?.some(m => m.id === id)
         ? run.status === "failed" ? "Background work needs attention in Chat" : completionNotice(state, parent, origin) : undefined;
-      return { ...(notice && { notices: [...state.notices.slice(-2), notice] }), streaming: withoutPersistedTools(streaming, event.message), messages: { ...state.messages, [threadId]: upsert(state.messages[threadId] ?? [], event.message) } };
+      return {
+        ...(notice && { notices: [...state.notices.slice(-2), notice] }),
+        streaming: withoutPersistedTools(streaming, event.message),
+        messages: withCachedMessages(state.messages, threadId, upsert(state.messages[threadId] ?? [], event.message), state.threadId),
+      };
     }
     case "message.delta": {
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
@@ -1417,7 +1470,15 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }),
     dropBrowserTab: (tabId) => set((state) => state.browserTabs.some((item) => item.tabId === tabId)
       ? { browserTabs: state.browserTabs.filter((item) => item.tabId !== tabId) } : {}),
-    toggleAgentDrawer: (open) => set((state) => ({ agentDrawerOpen: open ?? !state.agentDrawerOpen })),
+    toggleAgentDrawer: (open) => {
+      const prev = get().agentDrawerOpen;
+      const next = open ?? !prev;
+      set({ agentDrawerOpen: next });
+      // A browser / Web App pop-out hydrates lightweight by default; fetch full threads/runs on demand when the drawer opens.
+      if (next && !prev && isBrowserPopoutTarget(get().popoutTarget) && get().mode === "live" && get().threads.length === 0) {
+        void get().refreshLive().catch(() => {});
+      }
+    },
     setActiveProject: (activeProjectId) => {
       saveActiveProject(activeProjectId);
       set({ activeProjectId });
@@ -1709,10 +1770,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           checking = false;
         }
       };
+      const isLightweightPopout = () => isBrowserPopoutTarget(get().popoutTarget) && !get().agentDrawerOpen;
       const refresh = async () => {
         pendingEvents = [];
         try {
-          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow() });
+          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
           if (epoch !== current) return;
           set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
@@ -1763,7 +1825,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             },
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
-          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow() });
+          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
           if (epoch !== current) return;
           refreshLive = async () => {
             await refreshing;
@@ -1818,7 +1880,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { items, nextCursor } = await get().call("threads.messages", { threadId, limit: MESSAGE_PAGE });
       if (session !== get().session) return;
       set((state) => ({
-        messages: { ...state.messages, [threadId]: (state.messages[threadId] ?? []).reduce(upsert, items) },
+        messages: withCachedMessages(state.messages, threadId, (state.messages[threadId] ?? []).reduce(upsert, items), state.threadId),
         // Only the first load sets the cursor: a refresh of the newest page must not rewind paging already done.
         ...(!Object.hasOwn(state.messageCursors, threadId) && { messageCursors: { ...state.messageCursors, [threadId]: nextCursor } }),
       }));

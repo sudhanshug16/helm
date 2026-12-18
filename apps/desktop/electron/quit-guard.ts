@@ -380,14 +380,19 @@ export interface QuitGuardHudOptions<W> {
   anchor(target: W | undefined): Rect | undefined;
   /** Window factory (tests); defaults to {@link createQuitHudWindow}. */
   createWindow?(bounds: Rect): QuitHudWindowHandle;
+  /** Destroy the hidden HUD window after this many idle ms (0 disables; default 15s). */
+  idleDestroyMs?: number;
 }
 
+const DEFAULT_QUIT_HUD_IDLE_DESTROY_MS = 15_000;
+
 /**
- * The floating "Press ⌘Q again to quit" pill. One window, created on first use and reused (hidden) afterwards; every
- * show replays the progress bar before the window appears. Never takes focus, ignores the mouse.
+ * The floating "Press ⌘Q again to quit" pill. One window, created on first use and reused briefly while hidden,
+ * then destroyed once idle so its unthrottled renderer doesn't sit in RAM between rare ⌘Q presses.
  */
 export class QuitGuardHud<W = unknown> {
   private handle: QuitHudWindowHandle | undefined;
+  private idleTimer?: ReturnType<typeof setTimeout>;
   /** Bumped by every show / hide / dispose so a late page load never shows a stale request. */
   private seq = 0;
   private disposed = false;
@@ -396,6 +401,10 @@ export class QuitGuardHud<W = unknown> {
 
   show(target: W | undefined, durationMs: number): void {
     if (this.disposed) return;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     const token = ++this.seq;
     const anchor = this.opts.anchor(target);
     const bounds = anchor ? quitHudBounds(anchor) : undefined;
@@ -417,12 +426,31 @@ export class QuitGuardHud<W = unknown> {
     const win = this.handle?.win;
     if (!win || win.isDestroyed()) return;
     try { if (win.isVisible()) win.hide(); } catch { /* ignore */ }
+    const delay = this.opts.idleDestroyMs ?? DEFAULT_QUIT_HUD_IDLE_DESTROY_MS;
+    if (delay > 0 && !this.disposed) {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      const token = this.seq;
+      this.idleTimer = setTimeout(() => {
+        this.idleTimer = undefined;
+        if (this.disposed || this.seq !== token) return;
+        const target = this.handle?.win;
+        this.handle = undefined;
+        if (target && !target.isDestroyed()) {
+          try { target.destroy(); } catch { /* ignore */ }
+        }
+      }, delay);
+      this.idleTimer.unref?.();
+    }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.seq++;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     const win = this.handle?.win;
     this.handle = undefined;
     if (win && !win.isDestroyed()) {

@@ -83,7 +83,11 @@ export interface CameraBubbleDeps {
   getMainWindow(): MainWindowLike | undefined;
   platform: string;
   appRoot?: string;
+  /** Destroy the hidden bubble window after this many idle ms (0 disables; default 15s). */
+  idleDestroyMs?: number;
 }
+
+const DEFAULT_BUBBLE_IDLE_DESTROY_MS = 15_000;
 
 /** Largest frame accepted from the renderer (240×240 JPEGs are ~10–20 KB). */
 const MAX_FRAME_BYTES = 512 * 1024;
@@ -120,6 +124,7 @@ export const CAMERA_BUBBLE_HTML = `<!doctype html>
 
 export class ClipCameraBubble {
   private win?: BubbleWindowLike;
+  private idleTimer?: ReturnType<typeof setTimeout>;
   private ready = false;
   private active?: CameraBubbleShowInput;
   private frameInFlight = false;
@@ -137,6 +142,10 @@ export class ClipCameraBubble {
   }
 
   private ensureWindow(): BubbleWindowLike {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     if (this.win && !this.win.isDestroyed()) return this.win;
     this.ready = false;
     const win = this.deps.createWindow();
@@ -242,7 +251,7 @@ export class ClipCameraBubble {
     return true;
   }
 
-  /** End of session (stop / cancel / error): hide and forget the session; the window is reused next time. */
+  /** End of session (stop / cancel / error): hide and forget the session; destroys the window once idle. */
   hide(): void {
     this.active = undefined;
     this.detachMainWindow();
@@ -251,10 +260,33 @@ export class ClipCameraBubble {
     if (!win || win.isDestroyed()) return;
     if (win.isVisible()) win.hide();
     if (this.ready) void win.webContents.executeJavaScript("window.__helmBubbleReset && window.__helmBubbleReset()").catch(() => {});
+    const delay = this.deps.idleDestroyMs ?? DEFAULT_BUBBLE_IDLE_DESTROY_MS;
+    if (delay > 0) {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      this.idleTimer = setTimeout(() => {
+        this.idleTimer = undefined;
+        if (this.active) return;
+        const target = this.win;
+        this.win = undefined;
+        this.ready = false;
+        if (target && !target.isDestroyed()) {
+          try { target.destroy(); } catch { /* ignore */ }
+        }
+      }, delay);
+      this.idleTimer.unref?.();
+    }
   }
 
   dispose(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     this.hide();
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     if (this.win && !this.win.isDestroyed()) this.win.destroy();
     this.win = undefined;
     this.ready = false;

@@ -59,7 +59,7 @@ import type { RelayDebugger } from "./cdp-relay";
 import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
 import { interceptQuitShortcut, type QuitAcceleratorEvent } from "./quit-guard";
-import { diag, urlSummary } from "./diagnostics";
+import { diag, hostSummary, urlSummary } from "./diagnostics";
 import { FocusController } from "./focus-controller";
 import { TabFocusTracker, type TabFocusInputs } from "./tab-focus-state";
 import { ChromeOverlays, type OverlayView } from "./chrome-overlay";
@@ -174,7 +174,10 @@ interface ClosedTabRecord {
 
 interface Tab {
   info: PodBrowserTab;
-  view: WebContentsView;
+  /** Live Chromium view; `undefined` while the tab is sleeping or lazily restored (zero renderer/GPU RAM). */
+  view?: WebContentsView;
+  /** Last timestamp this tab was visible, activated, interacted with, or driven by an agent. */
+  lastActiveAt: number;
   /** Configured home URL for Web App tabs, so Revert can return here anytime. */
   homeUrl?: string;
   /** Bumped on takeover / stop-all so an in-flight agent action aborts. */
@@ -185,6 +188,11 @@ interface Tab {
   /** Work of a timed-out / aborted action that has not settled yet; the next action waits for it. */
   orphan?: Promise<void>;
 }
+
+/** Default interval between automatic Memory Saver idle-tab sweeps (1 minute). */
+const DEFAULT_SLEEP_SWEEP_MS = 60_000;
+/** Default idle time after hiding a floating chrome overlay before its renderer is destroyed. */
+const DEFAULT_OVERLAY_IDLE_DESTROY_MS = 45_000;
 
 export interface BrowserManagerOptions {
   version: string;
@@ -215,6 +223,12 @@ export interface BrowserManagerOptions {
    * is a bare window whose visible tab fills it.
    */
   createPopoutWindow?: (request: PopoutWindowRequest) => BrowserWindow;
+  /** Override periodic idle-tab sweep interval in ms (`0` disables automatic sweeps; default 60s). */
+  sleepSweepIntervalMs?: number;
+  /** Override idle delay before destroying hidden overlay renderers (`0` keeps them warm; default 45s). */
+  overlayIdleDestroyMs?: number;
+  /** Clock source for Memory Saver idle checks (default `Date.now`). */
+  now?: () => number;
 }
 
 function uniqueDownloadPath(dir: string, rawName: string): string {
@@ -300,7 +314,12 @@ export class BrowserManager {
   private emitTimer?: ReturnType<typeof setTimeout>;
   private metaTimer?: ReturnType<typeof setTimeout>;
   private sessionTimer?: ReturnType<typeof setTimeout>;
+  private sleepTimer?: ReturnType<typeof setInterval>;
   private disposed = false;
+
+  private now(): number {
+    return this.opts?.now ? this.opts.now() : Date.now();
+  }
   /** Signed-in Slack session change detection (fingerprint only; values are never kept or logged here). */
   private readonly slackSession = new SlackSessionChangeDetector();
   private slackTimer?: ReturnType<typeof setTimeout>;
@@ -511,7 +530,7 @@ export class BrowserManager {
 
   /** Window hosting the given tab `WebContents` (pop-out or main), for permission sheets and OS dialogs. */
   hostWindowForWebContents(contents: WebContents): BrowserWindow | undefined {
-    const tab = [...this.tabs.values()].find((item) => item.view.webContents === contents);
+    const tab = [...this.tabs.values()].find((item) => item.view?.webContents === contents);
     if (!tab) return undefined;
     const win = this.hostForTab(tab).window;
     return !win.isDestroyed() ? win : undefined;
@@ -535,7 +554,7 @@ export class BrowserManager {
       isShellFocused: () => !this.win.isDestroyed() && !this.win.webContents.isDestroyed() && this.win.webContents.isFocused(),
       visibleTab: () => {
         const tab = this.visibleId !== undefined ? this.tabs.get(this.visibleId) : undefined;
-        return tab && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
+        return tab?.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
       },
       focusShell: () => this.focusShellContents(),
       log: (message) => {
@@ -545,9 +564,7 @@ export class BrowserManager {
     });
     this.overlays = this.createOverlays(() => this.mainHost);
     this.banners = new NotificationBannerManager(opts.appRoot);
-    // Suggestions must appear while typing with no load delay: load the Omnibox overlay (detached) up front.
-    // Find / status load on first use (each overlay view costs a renderer process).
-    this.overlays.prewarm(["omnibox"]);
+    // Overlays load lazily on first use and destroy themselves after idling hidden (saving a permanent ~24 MB renderer).
     this.ses = session.fromPartition(BROWSER_PARTITION);
     this.tabPreloadPath = opts.tabPreloadPath && existsSync(opts.tabPreloadPath) ? opts.tabPreloadPath : undefined;
     // Remove any leftover per-app Dock shim bundles from older Helm builds.
@@ -557,11 +574,12 @@ export class BrowserManager {
       openExtensionTab: (url, activate) => {
         const opened = this.openTab({ url, activate });
         const tab = this.tabs.get(opened.tab.tabId)!;
+        const view = this.wakeTab(tab);
         if (activate) this.revealBrowserTab(opened.tab.tabId);
-        return { webContents: tab.view.webContents, window: this.hostForTab(tab).window };
+        return { webContents: view.webContents, window: this.hostForTab(tab).window };
       },
       selectTabByWebContents: (wc) => {
-        const tab = [...this.tabs.values()].find((item) => item.view.webContents === wc);
+        const tab = [...this.tabs.values()].find((item) => item.view?.webContents === wc);
         if (!tab || tab.info.active) return;
         this.activate(tab.info.tabId);
         const host = this.hostForTab(tab);
@@ -571,7 +589,7 @@ export class BrowserManager {
         }
       },
       closeTabByWebContents: (wc) => {
-        const tab = [...this.tabs.values()].find((item) => item.view.webContents === wc);
+        const tab = [...this.tabs.values()].find((item) => item.view?.webContents === wc);
         if (tab) this.closeTab(tab.info.tabId);
       },
       openExtensionsSettings: () => {
@@ -643,6 +661,11 @@ export class BrowserManager {
       },
       createSocket: (url) => new WebSocket(url) as unknown as BridgeSocket,
     });
+    const sweepMs = opts.sleepSweepIntervalMs ?? DEFAULT_SLEEP_SWEEP_MS;
+    if (sweepMs > 0) {
+      this.sleepTimer = setInterval(() => { this.sleepIdleTabs(); }, sweepMs);
+      this.sleepTimer.unref?.();
+    }
   }
 
   /* ------------------------------- queries -------------------------------- */
@@ -666,10 +689,11 @@ export class BrowserManager {
       this.icons.prewarmApp(app, liveTab?.info.favIconUrl);
     }
 
-    // Preload configured Web Apps silently in the background (staggered) so Slack / Gmail notifications & badges stay live right from launch.
+    // Preload opted-in Web Apps silently in the background (staggered) so Slack / Gmail notifications & badges stay live right from launch.
+    // Non-messaging apps stay unloaded until first click so startup doesn't spin up unnecessary renderer processes.
     let delay = 250;
     for (const app of this.webApps) {
-      if (app.preloadOnStart === false && !app.showInTray) continue;
+      if (app.preloadOnStart !== true && !app.showInTray) continue;
       if (this.preloadedApps.has(app.id)) continue;
       this.preloadedApps.add(app.id);
       const hasTab = [...this.tabs.values()].some((tab) => tab.info.appId === app.id);
@@ -817,7 +841,7 @@ export class BrowserManager {
       isShellFocused: () => !popWin.isDestroyed() && !popWin.webContents.isDestroyed() && popWin.webContents.isFocused(),
       visibleTab: () => {
         const tab = host.visibleId !== undefined ? this.tabs.get(host.visibleId) : undefined;
-        return tab && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
+        return tab?.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents : undefined;
       },
       focusShell: () => host.focusShellContents(),
       log: (message) => {
@@ -827,7 +851,6 @@ export class BrowserManager {
     // A bare pop-out has no UI of its own: its blank webContents must never keep focus after activation.
     }, bare ? { tabOwnsFocus: true } : {});
     const overlays = this.createOverlays(() => host);
-    if (!bare && target.kind === "section" && target.section === "browser") overlays.prewarm(["omnibox"]);
 
     // The pop-out's own focus / visibility decides what its pages observe, independently of the main window.
     const syncPopTabFocus = () => this.syncTabFocus();
@@ -921,7 +944,7 @@ export class BrowserManager {
     const dock = !this.disposed && !this.win.isDestroyed();
     for (const tab of tabs) {
       if (dock) this.moveTabView(tab, host, this.mainHost);
-      else try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* window gone */ }
+      else if (tab.view) try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* window gone */ }
     }
     if (dock && tabs.length) this.overlays.raise();
     host.visibleId = undefined;
@@ -935,6 +958,7 @@ export class BrowserManager {
 
   /** Re-parent a tab's view into another host window (hidden; that host's shell shows it). */
   private moveTabView(tab: Tab, from: WindowHost, to: WindowHost): void {
+    if (!tab.view) return;
     try { if (!from.window.isDestroyed()) from.window.contentView.removeChildView(tab.view); } catch { /* not attached */ }
     if (to.window.isDestroyed()) return;
     tab.view.setVisible(false);
@@ -949,18 +973,26 @@ export class BrowserManager {
     const tabs = this.tabsForTarget(host.target);
     const tab = tabs.find((item) => item.info.tabId === host.visibleId) ?? tabs.find((item) => item.info.active) ?? tabs[0];
     const { width, height } = host.window.getContentBounds();
+    if (tab && !tab.view) this.wakeTab(tab);
     for (const item of tabs) {
+      if (!item.view) continue;
       const visible = item === tab;
       if (visible) item.view.setBounds({ x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) });
       if (item.view.getVisible() !== visible) item.view.setVisible(visible);
     }
     host.visibleId = tab?.info.tabId;
-    if (focusPage && tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
+    if (tab) tab.lastActiveAt = this.now();
+    if (focusPage && tab?.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
   }
 
   private reloadApp(appId: string): void {
     const tab = [...this.tabs.values()].find((item) => item.info.appId === appId);
-    if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
+    if (!tab) return;
+    if (!tab.view) {
+      this.wakeTab(tab);
+      return;
+    }
+    if (!tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
   }
 
   private disableAppTray(appId: string): void {
@@ -1000,7 +1032,7 @@ export class BrowserManager {
     // A key / click can only come from the page on screen; anything else (a tab hidden since) is not a page step.
     const page = tab ? (tab.info.tabId === host.visibleId ? tab : undefined)
       : host.visibleId !== undefined ? this.tabs.get(host.visibleId) : undefined;
-    const contents = page && !page.view.webContents.isDestroyed() ? page.view.webContents : undefined;
+    const contents = page?.view && !page.view.webContents.isDestroyed() ? page.view.webContents : undefined;
     const scope = resolveNavScope(opts.scope ?? "auto", !!contents);
     if (scope === "tab") {
       const history = contents?.navigationHistory;
@@ -1019,7 +1051,7 @@ export class BrowserManager {
    * that page's own history only (no-op at its end).
    */
   handleTabNavHistory(sender: WebContents, raw: { direction?: unknown; source?: unknown }): void {
-    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const tab = [...this.tabs.values()].find((item) => item.view?.webContents === sender);
     const direction = raw.direction === "back" || raw.direction === "forward" ? raw.direction : undefined;
     const source = raw.source === "keyboard" || raw.source === "mouse" ? raw.source : undefined;
     if (tab && direction && source) this.handleHistoryCommand(direction, source, { scope: "auto", tab });
@@ -1027,7 +1059,7 @@ export class BrowserManager {
 
   /** Handle `navigator.setAppBadge` / `clearAppBadge` forwarded from an embedded tab. */
   handleTabBadge(sender: WebContents, raw: { count?: unknown; hasDot?: unknown }): void {
-    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const tab = [...this.tabs.values()].find((item) => item.view?.webContents === sender);
     const appId = tab?.info.appId;
     if (!appId) return;
     const count = Math.max(0, Math.floor(Number(raw.count) || 0));
@@ -1060,7 +1092,7 @@ export class BrowserManager {
 
   /* ------------------------------ lifecycle ------------------------------- */
 
-  openTab(input: DesktopTabOpenInput = {}): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
+  openTab(input: DesktopTabOpenInput & { lazy?: boolean; title?: string; favIconUrl?: string } = {}): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
     if (input.appId && !input.newTab) {
       const existing = [...this.tabs.values()].find((tab) => tab.info.appId === input.appId);
       if (existing) {
@@ -1074,6 +1106,33 @@ export class BrowserManager {
     if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
     // A popped-out Web App / Browser opens its new tabs in its own window.
     const host = this.hostForGroup(input.appId);
+    const lazy = input.lazy === true && input.activate === false;
+    const tabId = this.nextId++;
+    const tab: Tab = {
+      generation: 0,
+      lastActiveAt: this.now(),
+      homeUrl: input.homeUrl ?? app?.url ?? (input.appId && url !== "about:blank" ? url : undefined),
+      meta: { zoomFactor: 1, audible: false, muted: false, sleeping: lazy },
+      info: {
+        tabId, url, title: input.title ?? "", ...(input.favIconUrl && { favIconUrl: input.favIconUrl }),
+        pinned: !!input.pinned, active: false, loading: !lazy, canGoBack: false, canGoForward: false,
+        paused: false, agentActive: false, ...(input.appId && { appId: input.appId }),
+      },
+    };
+    this.tabs.set(tabId, tab);
+    if (!lazy) {
+      this.materializeTab(tab, false, host);
+      if (input.activate !== false) this.activate(tabId);
+    }
+    this.changed();
+    this.emitTabMeta();
+    return { tab: { ...tab.info }, tabs: this.list() };
+  }
+
+  /** Create and attach a Chromium `WebContentsView` for a new or sleeping tab and start loading its URL. */
+  private materializeTab(tab: Tab, emit = true, hostOverride?: WindowHost): WebContentsView {
+    if (tab.view && !tab.view.webContents.isDestroyed()) return tab.view;
+    const host = hostOverride ?? this.hostForTab(tab);
     const view = new WebContentsView({
       webPreferences: {
         session: this.ses,
@@ -1088,35 +1147,116 @@ export class BrowserManager {
     view.setVisible(false);
     // Preloaded / background tabs never get stage bounds until shown; give them a desktop viewport now.
     view.setBounds(this.initialTabBounds(host));
-    const tabId = this.nextId++;
-    const tab: Tab = {
-      view,
-      generation: 0,
-      homeUrl: input.homeUrl ?? app?.url ?? (input.appId && url !== "about:blank" ? url : undefined),
-      meta: { zoomFactor: 1, audible: false, muted: false },
-      info: {
-        tabId, url, title: "", pinned: !!input.pinned, active: false, loading: true, canGoBack: false, canGoForward: false,
-        paused: false, agentActive: false, ...(input.appId && { appId: input.appId }),
-      },
-    };
-    this.tabs.set(tabId, tab);
+    tab.view = view;
+    tab.meta.sleeping = false;
+    tab.info.loading = true;
+    tab.lastActiveAt = this.now();
     const contents = view.webContents;
+    if (tab.meta.muted) contents.setAudioMuted(true);
+    if (tab.meta.zoomFactor !== 1) contents.setZoomFactor(tab.meta.zoomFactor);
     this.driver.addTab({
-      tabId,
+      tabId: tab.info.tabId,
       debugger: contents.debugger as unknown as RelayDebugger,
       url: () => (contents.isDestroyed() ? "" : contents.getURL()),
       title: () => (contents.isDestroyed() ? "" : contents.getTitle()),
     });
-    host.window.contentView.addChildView(view);
-    // A new child view stacks on top: keep the floating chrome overlays above it.
-    host.overlays.raise();
-    this.extensions.addTab(view.webContents, host.window);
+    if (!host.window.isDestroyed()) {
+      host.window.contentView.addChildView(view);
+      // A new child view stacks on top: keep the floating chrome overlays above it.
+      host.overlays.raise();
+      this.extensions.addTab(contents, host.window);
+    }
     this.wire(tab);
-    if (input.activate !== false) this.activate(tabId);
+    const url = tab.info.url || "about:blank";
     void view.webContents.loadURL(url, { userAgent: userAgentForUrl(url, this.identity) }).catch(() => { /* reported via did-fail-load / title */ });
+    if (emit) {
+      this.changed();
+      this.emitTabMeta();
+    }
+    return view;
+  }
+
+  /** Ensure a sleeping / lazily-restored tab has a live `WebContentsView`. */
+  private wakeTab(tab: Tab): WebContentsView {
+    return this.materializeTab(tab, true);
+  }
+
+  /** Whether a tab is currently visible on screen in its host window (main or pop-out). */
+  private isTabVisible(tab: Tab): boolean {
+    const host = this.hostForTab(tab);
+    return host.visibleId === tab.info.tabId && !host.window.isDestroyed();
+  }
+
+  /** Whether a Web App's main tab is configured to stay live in the background (notifications / tray badge). */
+  private isKeepAliveWebAppTab(tab: Tab): boolean {
+    if (!tab.info.appId) return false;
+    const app = this.webApps.find((item) => item.id === tab.info.appId);
+    if (!app || (app.preloadOnStart !== true && !app.showInTray)) return false;
+    // Only the app's primary (first) tab must stay awake for background notifications; extra sub-tabs can sleep.
+    const first = [...this.tabs.values()].find((item) => item.info.appId === tab.info.appId);
+    return first?.info.tabId === tab.info.tabId;
+  }
+
+  /** Whether a live tab is eligible for automatic Memory Saver sleeping. */
+  private canAutoSleepTab(tab: Tab): boolean {
+    if (!tab.view || tab.meta.sleeping) return false;
+    if (this.isTabVisible(tab)) return false;
+    if (tab.info.agentActive || tab.orphan) return false;
+    if (tab.info.pinned || tab.meta.audible) return false;
+    if (this.extensions.isLoadedExtensionUrl(tab.info.url)) return false;
+    if (this.isKeepAliveWebAppTab(tab)) return false;
+    return true;
+  }
+
+  /**
+   * Discard a tab's Chromium renderer and GPU surfaces while preserving its tab entry (URL, title, favicon,
+   * pinned state, zoom, mute). Re-selecting or navigating the tab wakes it transparently.
+   */
+  sleepTab(tabId: number, opts: { force?: boolean } = {}): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab || !tab.view) return false;
+    if (this.isTabVisible(tab) || tab.info.agentActive || tab.orphan) return false;
+    if (!opts.force && !this.canAutoSleepTab(tab)) return false;
+    const host = this.hostForTab(tab);
+    const view = tab.view;
+    const contents = view.webContents;
+    if (!contents.isDestroyed()) {
+      const liveUrl = contents.getURL();
+      if (liveUrl) tab.info.url = liveUrl;
+      const liveTitle = contents.getTitle();
+      if (liveTitle && liveTitle !== liveUrl) tab.info.title = liveTitle;
+    }
+    tab.view = undefined;
+    this.tabFocus.forget(tabId);
+    try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(view); } catch { /* ignore */ }
+    this.extensions.removeTab(contents);
+    this.driver.removeTab(tabId);
+    try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
+    if (!contents.isDestroyed()) contents.close();
+    tab.info.loading = false;
+    tab.info.canGoBack = false;
+    tab.info.canGoForward = false;
+    tab.meta.sleeping = true;
+    tab.meta.audible = false;
+    diag.info("browser", "tab slept", { tabId, appId: tab.info.appId, host: hostSummary(tab.info.url) });
     this.changed();
     this.emitTabMeta();
-    return { tab: { ...tab.info }, tabs: this.list() };
+    return true;
+  }
+
+  /** Sleep eligible idle background tabs (or all eligible background tabs when `forceAllEligible` is set). */
+  sleepIdleTabs(opts: { forceAllEligible?: boolean } = {}): { slept: number } {
+    if (this.disposed) return { slept: 0 };
+    const prefs = this.storage.getPrefs();
+    if (!opts.forceAllEligible && !prefs.memorySaver) return { slept: 0 };
+    const cutoff = this.now() - Math.max(1, prefs.sleepAfterMinutes) * 60_000;
+    let slept = 0;
+    for (const tab of [...this.tabs.values()]) {
+      if (!this.canAutoSleepTab(tab)) continue;
+      if (!opts.forceAllEligible && tab.lastActiveAt > cutoff) continue;
+      if (this.sleepTab(tab.info.tabId)) slept++;
+    }
+    return { slept };
   }
 
   /**
@@ -1148,12 +1288,14 @@ export class BrowserManager {
     tab.generation++;
     tab.abortAction?.(new Error("Tab was closed"));
     const host = this.hostForTab(tab);
-    try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* ignore */ }
-    const contents = tab.view.webContents;
-    this.extensions.removeTab(contents);
-    this.driver.removeTab(tabId);
-    try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
-    if (!contents.isDestroyed()) contents.close();
+    if (tab.view) {
+      try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* ignore */ }
+      const contents = tab.view.webContents;
+      this.extensions.removeTab(contents);
+      this.driver.removeTab(tabId);
+      try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
+      if (!contents.isDestroyed()) contents.close();
+    }
     if (host.visibleId === tabId) host.visibleId = undefined;
     if (tab.info.active) {
       const next = tab.info.appId
@@ -1196,6 +1338,21 @@ export class BrowserManager {
 
   async navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }> {
     const tab = this.require(input.tabId);
+    tab.lastActiveAt = this.now();
+    if (!tab.view) {
+      if (input.action === "stop" || input.action === "back" || input.action === "forward") {
+        return { tab: { ...tab.info } };
+      }
+      if (input.url !== undefined) {
+        const url = this.resolveNavigableUrl(input.url);
+        if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
+        tab.info.url = url;
+      } else if (input.action !== "reload" && input.action !== "hard-reload") {
+        throw new Error("A URL or navigation action is required");
+      }
+      this.wakeTab(tab);
+      return { tab: { ...tab.info } };
+    }
     const contents = tab.view.webContents;
     const history = contents.navigationHistory;
     if (input.action === "back") { if (history.canGoBack()) history.goBack(); }
@@ -1219,7 +1376,7 @@ export class BrowserManager {
 
   findInPage(input: { tabId: number; text: string; forward?: boolean; findNext?: boolean; matchCase?: boolean }): void {
     const tab = this.tabs.get(input.tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) return;
+    if (!tab?.view || tab.view.webContents.isDestroyed()) return;
     const text = input.text ?? "";
     if (!text) {
       tab.view.webContents.stopFindInPage("clearSelection");
@@ -1238,19 +1395,19 @@ export class BrowserManager {
 
   stopFindInPage(tabId: number): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) return;
+    if (!tab?.view || tab.view.webContents.isDestroyed()) return;
     tab.view.webContents.stopFindInPage("clearSelection");
   }
 
   setZoom(input: { tabId: number; action: "in" | "out" | "reset" | number }): { zoomFactor: number } {
     const tab = this.require(input.tabId);
-    const contents = tab.view.webContents;
-    let next = contents.getZoomFactor();
+    const contents = tab.view?.webContents;
+    let next = contents && !contents.isDestroyed() ? contents.getZoomFactor() : tab.meta.zoomFactor;
     if (input.action === "reset") next = 1;
     else if (input.action === "in") next = Math.min(ZOOM_MAX, Math.round((next + ZOOM_STEP) * 100) / 100);
     else if (input.action === "out") next = Math.max(ZOOM_MIN, Math.round((next - ZOOM_STEP) * 100) / 100);
     else if (typeof input.action === "number" && Number.isFinite(input.action)) next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, input.action));
-    contents.setZoomFactor(next);
+    if (contents && !contents.isDestroyed()) contents.setZoomFactor(next);
     tab.meta.zoomFactor = next;
     this.emitTabMeta();
     return { zoomFactor: next };
@@ -1258,9 +1415,9 @@ export class BrowserManager {
 
   toggleMute(tabId: number): { muted: boolean } {
     const tab = this.require(tabId);
-    const contents = tab.view.webContents;
-    const muted = !contents.isAudioMuted();
-    contents.setAudioMuted(muted);
+    const contents = tab.view?.webContents;
+    const muted = contents && !contents.isDestroyed() ? !contents.isAudioMuted() : !tab.meta.muted;
+    if (contents && !contents.isDestroyed()) contents.setAudioMuted(muted);
     tab.meta.muted = muted;
     this.emitTabMeta();
     return { muted };
@@ -1311,7 +1468,7 @@ export class BrowserManager {
 
   printTab(tabId: number): void {
     const tab = this.tabs.get(tabId);
-    if (tab && !tab.view.webContents.isDestroyed()) tab.view.webContents.print();
+    if (tab?.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.print();
   }
 
   getTabMeta(): Record<number, BrowserTabMeta> {
@@ -1380,7 +1537,7 @@ export class BrowserManager {
   }
 
   listExtensions(tabId?: number): BrowserExtensionInfo[] {
-    const wcId = tabId !== undefined ? this.tabs.get(tabId)?.view.webContents.id : undefined;
+    const wcId = tabId !== undefined ? this.tabs.get(tabId)?.view?.webContents.id : undefined;
     return this.extensions.list(wcId);
   }
 
@@ -1402,7 +1559,7 @@ export class BrowserManager {
     const tab = (input.tabId !== undefined ? this.tabs.get(input.tabId) : undefined)
       ?? (host.visibleId !== undefined ? this.tabs.get(host.visibleId) : undefined)
       ?? [...this.tabs.values()].find((t) => t.info.active);
-    if (!tab) {
+    if (!tab?.view) {
       this.extensions.openOptions(input.id);
       return;
     }
@@ -1440,7 +1597,13 @@ export class BrowserManager {
       if (this.disposed) return;
       const browserTabs = [...this.tabs.values()]
         .filter((t) => !t.info.appId)
-        .map((t) => ({ url: t.info.url, pinned: t.info.pinned, active: t.info.active }));
+        .map((t) => ({
+          url: t.info.url,
+          ...(t.info.title && { title: t.info.title }),
+          ...(t.info.favIconUrl && { favIconUrl: t.info.favIconUrl }),
+          pinned: t.info.pinned,
+          active: t.info.active,
+        }));
       this.storage.saveSession(browserTabs);
     }, 500);
   }
@@ -1454,11 +1617,26 @@ export class BrowserManager {
     let activeTabId: number | undefined;
     for (const item of saved) {
       try {
-        const opened = this.openTab({ url: item.url, pinned: item.pinned, activate: false });
+        // Restore lazily (zero renderer / GPU RAM until the user opens the Browser and views the tab).
+        const opened = this.openTab({
+          url: item.url,
+          pinned: item.pinned,
+          activate: false,
+          lazy: true,
+          ...(item.title && { title: item.title }),
+          ...(item.favIconUrl && { favIconUrl: item.favIconUrl }),
+        });
         if (item.active) activeTabId = opened.tab.tabId;
       } catch { /* ignore invalid saved url */ }
     }
-    if (activeTabId !== undefined) this.activate(activeTabId);
+    // Mark the previously active tab as active without waking its renderer until shown.
+    const chosenId = activeTabId ?? [...this.tabs.values()].find((t) => !t.info.appId)?.info.tabId;
+    if (chosenId !== undefined) {
+      for (const tab of this.tabs.values()) {
+        if (!tab.info.appId) tab.info.active = tab.info.tabId === chosenId;
+      }
+      this.changed();
+    }
   }
 
   private wireDownloads(): void {
@@ -1509,8 +1687,11 @@ export class BrowserManager {
     const owned = (tab: Tab) => this.hostForTab(tab) === host;
     const target = bounds.tabId !== undefined ? this.tabs.get(bounds.tabId) : undefined;
     const show = bounds.visible && !!target && owned(target) && bounds.width > 0 && bounds.height > 0;
+    if (show && target && !target.view) {
+      this.wakeTab(target);
+    }
     for (const [tabId, tab] of this.tabs) {
-      if (!owned(tab)) continue;
+      if (!owned(tab) || !tab.view) continue;
       const visible = show && tabId === bounds.tabId;
       if (visible) {
         const rect = {
@@ -1518,6 +1699,7 @@ export class BrowserManager {
         };
         tab.view.setBounds(rect);
         host.lastStageBounds = rect;
+        tab.lastActiveAt = this.now();
       }
       if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
     }
@@ -1525,7 +1707,10 @@ export class BrowserManager {
     const win = host.window;
     if (next !== host.visibleId) {
       const prev = host.visibleId !== undefined ? this.tabs.get(host.visibleId) : undefined;
-      if (prev) this.sendTabOverlay(prev, EVENTS.tabTargetUrl, "");
+      if (prev) {
+        prev.lastActiveAt = this.now();
+        this.sendTabOverlay(prev, EVENTS.tabTargetUrl, "");
+      }
       if (!this.disposed && !win.isDestroyed()) {
         win.webContents.send(EVENTS.browserTargetUrl, { tabId: next ?? host.visibleId ?? 0, url: "" });
       }
@@ -1540,7 +1725,7 @@ export class BrowserManager {
           // Web Apps take keyboard focus when shown (no address bar to type into), and so does a
           // page the user just opened from a link (blank ⌘T tabs keep the address bar focused).
           host.focus.focusTab();
-        } else if (!shown || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
+        } else if (!shown?.view || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
           // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
           // Hand focus back to the shell explicitly when we just hid another focused tab so macOS
           // doesn't strand keyboard focus on the hidden WebContentsView.
@@ -1568,7 +1753,8 @@ export class BrowserManager {
   }
 
   openDevTools(tabId: number): void {
-    this.require(tabId).view.webContents.openDevTools({ mode: "detach" });
+    const tab = this.require(tabId);
+    this.wakeTab(tab).webContents.openDevTools({ mode: "detach" });
   }
 
   /* ------------------------ floating chrome overlays ----------------------- */
@@ -1630,6 +1816,11 @@ export class BrowserManager {
         },
         { label: tab.meta.muted ? "Unmute Tab" : "Mute Tab", click: () => { this.toggleMute(input.tabId); } },
         {
+          label: "Put Tab to Sleep",
+          enabled: !!tab.view && !this.isTabVisible(tab) && !tab.info.agentActive,
+          click: () => { this.sleepTab(input.tabId, { force: true }); },
+        },
+        {
           label: "Copy URL",
           enabled: !!copyUrl,
           click: () => {
@@ -1652,6 +1843,7 @@ export class BrowserManager {
       hasOthers: group.some((item) => item !== tab && !item.info.pinned),
       hasRight: group.slice(index + 1).some((item) => !item.info.pinned),
       canReopen: this.closedTabs.length > 0,
+      canSleep: !!tab.view && !this.isTabVisible(tab) && !tab.info.agentActive,
     });
     const send = (action: TabMenuAction) => {
       if (!this.disposed && !win.isDestroyed()) {
@@ -1717,6 +1909,7 @@ export class BrowserManager {
         host.focus.overlayClosed(view.webContents);
         this.returnFocusFromOverlay(host);
       },
+      idleDestroyMs: this.opts.overlayIdleDestroyMs ?? DEFAULT_OVERLAY_IDLE_DESTROY_MS,
     });
   }
 
@@ -1808,13 +2001,23 @@ export class BrowserManager {
     clearTimeout(this.metaTimer);
     clearTimeout(this.sessionTimer);
     clearTimeout(this.slackTimer);
+    if (this.sleepTimer) {
+      clearInterval(this.sleepTimer);
+      this.sleepTimer = undefined;
+    }
     this.focus.dispose();
     this.overlays.dispose();
     this.banners.dispose();
     // Persist the current Browser tabs synchronously before tearing them down.
     const browserTabs = [...this.tabs.values()]
       .filter((t) => !t.info.appId)
-      .map((t) => ({ url: t.info.url, pinned: t.info.pinned, active: t.info.active }));
+      .map((t) => ({
+        url: t.info.url,
+        ...(t.info.title && { title: t.info.title }),
+        ...(t.info.favIconUrl && { favIconUrl: t.info.favIconUrl }),
+        pinned: t.info.pinned,
+        active: t.info.active,
+      }));
     this.storage.saveSession(browserTabs);
     this.extensions.dispose();
     if (!this.win.isDestroyed()) {
@@ -1843,7 +2046,7 @@ export class BrowserManager {
       if (host.window.isDestroyed()) continue;
       // Detach the tabs first: they close below like every other tab.
       for (const tab of this.tabsForTarget(host.target)) {
-        try { host.window.contentView.removeChildView(tab.view); } catch { /* not attached */ }
+        if (tab.view) try { host.window.contentView.removeChildView(tab.view); } catch { /* not attached */ }
       }
       try { host.window.destroy(); } catch { /* ignore */ }
     }
@@ -1887,7 +2090,8 @@ export class BrowserManager {
   }
 
   private detachDebugger(tab: Tab): void {
-    const contents = tab.view.webContents;
+    const contents = tab.view?.webContents;
+    if (!contents) return;
     try { if (!contents.isDestroyed() && contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
   }
 
@@ -1897,8 +2101,8 @@ export class BrowserManager {
    * detaching the tab, so nothing orphaned keeps wedging it for the next action.
    */
   private recoverTab(tab: Tab, action: BrowserAction): void {
-    const contents = tab.view.webContents;
-    if (NAVIGATION_ACTIONS.has(action.kind)) {
+    const contents = tab.view?.webContents;
+    if (contents && NAVIGATION_ACTIONS.has(action.kind)) {
       try { if (!contents.isDestroyed() && contents.isLoading()) contents.stop(); } catch { /* destroyed meanwhile */ }
     }
     this.releaseAutomation(tab);
@@ -1939,8 +2143,11 @@ export class BrowserManager {
     if (tab.info.agentActive) return { ...base, ok: false, error: "Another agent action is active on this tab" };
     // One action per tab: claim the tab before anything awaits.
     tab.info.agentActive = true;
+    tab.lastActiveAt = this.now();
+    const wasSleeping = !tab.view;
+    const view = this.wakeTab(tab);
     this.changed();
-    const contents = tab.view.webContents;
+    const contents = view.webContents;
     const throttleToggle = typeof contents.setBackgroundThrottling === "function";
     let throttled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1975,8 +2182,10 @@ export class BrowserManager {
         while (contents.isLoading() && Date.now() < deadline) { check(); await sleep(100); }
       };
       const isVisible = () => {
-        try { return tab.view.getVisible(); } catch { return true; }
+        try { return tab.view ? tab.view.getVisible() : false; } catch { return true; }
       };
+      // If we just woke a sleeping tab for an agent action, wait for its page to finish loading first.
+      if (wasSleeping && request.action.kind !== "navigate") await waitForLoad();
       // Hidden / background tabs are throttled (timers, rAF); keep them live while the agent drives them.
       if (throttleToggle) { contents.setBackgroundThrottling(false); throttled = true; }
       const remaining = () => Math.max(1, request.timeoutMs - (Date.now() - started));
@@ -2018,6 +2227,7 @@ export class BrowserManager {
         tab.orphan = orphan;
       }
       if (throttled && throttleToggle && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
+      tab.lastActiveAt = this.now();
       tab.info.agentActive = false;
       if (this.tabs.has(request.tabId)) this.changed();
     }
@@ -2028,20 +2238,22 @@ export class BrowserManager {
   private activate(tabId: number): void {
     const target = this.tabs.get(tabId);
     if (!target) return;
+    target.lastActiveAt = this.now();
+    if (!target.view) this.wakeTab(target);
     if (!target.info.active) {
       for (const tab of this.tabs.values()) {
         if (tab.info.appId === target.info.appId) tab.info.active = tab.info.tabId === tabId;
       }
       this.changed();
     }
-    if (!target.view.webContents.isDestroyed()) {
+    if (target.view && !target.view.webContents.isDestroyed()) {
       this.extensions.selectTab(target.view.webContents);
     }
   }
 
   private refresh(tab: Tab): void {
-    const contents = tab.view.webContents;
-    if (contents.isDestroyed()) return;
+    const contents = tab.view?.webContents;
+    if (!contents || contents.isDestroyed()) return;
     const url = contents.getURL();
     if (url) tab.info.url = url;
     tab.info.title = contents.getTitle() === url ? "" : contents.getTitle();
@@ -2087,8 +2299,8 @@ export class BrowserManager {
     if (!cookieD) return null;
     const lists = [];
     for (const tab of this.tabs.values()) {
-      const contents = tab.view.webContents;
-      if (contents.isDestroyed() || !isSlackUrl(contents.getURL())) continue;
+      const contents = tab.view?.webContents;
+      if (!contents || contents.isDestroyed() || !isSlackUrl(contents.getURL())) continue;
       try {
         const raw: unknown = await contents.executeJavaScript(SLACK_EXTRACT_SCRIPT, false);
         // The page may have navigated away while the script ran.
@@ -2103,11 +2315,12 @@ export class BrowserManager {
 
   /** Push lightweight overlay state (hover link preview, page loading bar) directly into the tab's isolated preload so overlays float above the page with zero layout shift. */
   private sendTabOverlay(tab: Tab, channel: string, payload: unknown): void {
-    if (this.disposed || tab.view.webContents.isDestroyed()) return;
+    if (this.disposed || !tab.view || tab.view.webContents.isDestroyed()) return;
     try { tab.view.webContents.send(channel, payload); } catch { /* ignore closing webContents */ }
   }
 
   private wire(tab: Tab): void {
+    if (!tab.view) return;
     const contents = tab.view.webContents;
     const refresh = () => this.refresh(tab);
     // Web Apps and Browser tabs both draw the shell header's `LoadingStrip` now, so the page's own fixed top loading bar
@@ -2117,6 +2330,7 @@ export class BrowserManager {
     contents.on("blur", () => this.syncTabFocus(tab));
     // Clicks / key presses in the page prove it holds focus (covers a focus move no event reported).
     contents.on("input-event", (_event, input) => {
+      tab.lastActiveAt = this.now();
       if (input.type === "mouseDown" || input.type === "rawKeyDown") this.syncTabFocus(tab);
       // ⌘-click in the page: that ⌘ hold is not a bare tap toward double-tap ⌘.
       if (input.type === "mouseDown") this.navModChorded = true;
@@ -2245,14 +2459,14 @@ export class BrowserManager {
   private tabFocusInputs(tab: Tab): TabFocusInputs {
     const host = this.hostForTab(tab);
     const win = host.window;
-    const contents = tab.view.webContents;
-    if (this.disposed || win.isDestroyed() || contents.isDestroyed()) {
+    const contents = tab.view?.webContents;
+    if (this.disposed || win.isDestroyed() || !contents || contents.isDestroyed()) {
       return { hostFocused: false, hostShown: false, tabShown: false, tabHasFocus: false };
     }
     return {
       hostFocused: win.isFocused(),
       hostShown: win.isVisible() && !win.isMinimized(),
-      tabShown: host.visibleId === tab.info.tabId && tab.view.getVisible(),
+      tabShown: host.visibleId === tab.info.tabId && tab.view!.getVisible(),
       tabHasFocus: contents.isFocused(),
     };
   }
@@ -2285,7 +2499,7 @@ export class BrowserManager {
    * get `true`, which leaves the page on Chromium's native focus state.
    */
   tabFocusForPage(sender: WebContents): boolean {
-    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const tab = [...this.tabs.values()].find((item) => item.view?.webContents === sender);
     if (!tab) return true;
     return this.tabFocus.initial(tab.info.tabId, this.tabFocusInputs(tab));
   }
@@ -2467,7 +2681,7 @@ export class BrowserManager {
 
   /** Parse and resurface a Web Notification captured from an embedded tab (e.g. Slack). */
   handleTabNotification(sender: WebContents, raw: RawWebNotification): void {
-    const tab = [...this.tabs.values()].find((item) => item.view.webContents === sender);
+    const tab = [...this.tabs.values()].find((item) => item.view?.webContents === sender);
     if (!tab || !raw || typeof raw.title !== "string") return;
     const app = tab.info.appId ? this.webApps.find((item) => item.id === tab.info.appId) : undefined;
     const parsed = parseWebNotification(raw, {
@@ -2617,7 +2831,8 @@ export class BrowserManager {
     // ⌘Q: the quit guard's double-tap HUD, same as the Quit menu item (`quit-guard.ts`).
     if (interceptQuitShortcut(event, input, host.window, this.opts?.onQuitShortcut)) return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
-    const contents = tab.view.webContents;
+    const contents = tab.view?.webContents;
+    if (!contents || contents.isDestroyed()) return;
     // ⌘[ / ⌘] (Ctrl+[ / Ctrl+] elsewhere): always the app stack, even with the page focused — intercepted here, before
     // the page sees it. BrowserBack / BrowserForward: the page's own history. ⌘← / ⌘→ / Alt+← / Alt+→ are left to the
     // page: its preload takes them only outside text fields (and reports them as tab-scoped).
@@ -2686,8 +2901,8 @@ export class BrowserManager {
 
   /** Copy an on-screen tab's live URL to the OS clipboard; the shell window showing it shows the "Copied URL" toast. */
   private copyTabUrl(tab: Tab): void {
-    const contents = tab.view.webContents;
-    const url = copyableTabUrl((!contents.isDestroyed() && contents.getURL()) || tab.info.url);
+    const contents = tab.view?.webContents;
+    const url = copyableTabUrl((contents && !contents.isDestroyed() && contents.getURL()) || tab.info.url);
     const host = this.hostForTab(tab);
     // A hidden tab never overwrites the clipboard (it should not hold focus anyway).
     if (!url || host.visibleId !== tab.info.tabId) return;
@@ -2696,7 +2911,8 @@ export class BrowserManager {
   }
 
   private contextMenu(tab: Tab, params: Electron.ContextMenuParams): void {
-    const contents = tab.view.webContents;
+    const contents = tab.view?.webContents;
+    if (!contents || contents.isDestroyed()) return;
     const items: Electron.MenuItemConstructorOptions[] = [];
     const link = normalizeTabUrl(params.linkURL) ?? convertSlackDeepLink(params.linkURL);
     const extLink = !link ? externalAppUrl(params.linkURL) : undefined;
@@ -2835,7 +3051,7 @@ export class BrowserManager {
     const out: ReturnType<BrowserManager["pointSurfaces"]> = [];
     const add = (window: BrowserWindow, tabId: number, poppedOut: boolean) => {
       const tab = this.tabs.get(tabId);
-      if (!tab || window.isDestroyed() || tab.view.webContents.isDestroyed()) return;
+      if (!tab?.view || window.isDestroyed() || tab.view.webContents.isDestroyed()) return;
       if (!tab.view.getVisible()) return;
       const app = tab.info.appId ? this.webApps.find((item) => item.id === tab.info.appId) : undefined;
       out.push({
@@ -2859,11 +3075,47 @@ export class BrowserManager {
   visibleContents(): WebContents | undefined {
     const focused = [...this.popouts.values()].find((host) => !host.window.isDestroyed() && host.window.isFocused());
     const host = focused ?? this.mainHost;
-    return host.visibleId !== undefined ? this.tabs.get(host.visibleId)?.view.webContents : undefined;
+    return host.visibleId !== undefined ? this.tabs.get(host.visibleId)?.view?.webContents : undefined;
   }
 
-  /** For tests / diagnostics. */
+  /** Counts of live vs sleeping tabs for Diagnostics / Memory Saver reporting. */
+  tabCounts(): { total: number; live: number; sleeping: number } {
+    let live = 0;
+    let sleeping = 0;
+    for (const tab of this.tabs.values()) {
+      if (tab.view && !tab.view.webContents.isDestroyed()) live++;
+      else sleeping++;
+    }
+    return { total: this.tabs.size, live, sleeping };
+  }
+
+  /** Identify a live `WebContents` owned by BrowserManager (tab or floating overlay) for memory diagnostics. */
+  describeWebContents(wc: WebContents): { kind: "tab" | "overlay"; label: string; host?: string; appId?: string; visible: boolean } | undefined {
+    for (const tab of this.tabs.values()) {
+      if (tab.view?.webContents !== wc) continue;
+      const app = tab.info.appId ? this.webApps.find((item) => item.id === tab.info.appId) : undefined;
+      const host = hostSummary(tab.info.url);
+      const label = app?.name || tab.info.title || host;
+      return { kind: "tab", label, host, ...(tab.info.appId && { appId: tab.info.appId }), visible: this.isTabVisible(tab) };
+    }
+    const overlay = this.overlayOwner(wc);
+    if (overlay) {
+      return { kind: "overlay", label: `Overlay (${overlay.slot})`, visible: overlay.host.overlays.isVisible(overlay.slot) };
+    }
+    return undefined;
+  }
+
+  /** Loaded Chrome extension runtime IDs → human-readable names (for memory diagnostics). */
+  loadedExtensionsById(): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const ext of this.extensions.list()) {
+      if (ext.loaded && ext.id) map.set(ext.id, ext.name);
+    }
+    return map;
+  }
+
+  /** For tests / diagnostics (live tabs only). */
   get contents(): WebContents[] {
-    return [...this.tabs.values()].map((tab) => tab.view.webContents);
+    return [...this.tabs.values()].flatMap((tab) => (tab.view ? [tab.view.webContents] : []));
   }
 }

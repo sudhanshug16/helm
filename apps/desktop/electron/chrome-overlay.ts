@@ -46,6 +46,8 @@ export interface ChromeOverlayPorts {
   onFocusRequested?(slot: OverlaySlot, view: OverlayView): void;
   /** An overlay holding keyboard focus is being hidden: move focus somewhere sensible. */
   onFocusedHide?(slot: OverlaySlot, view: OverlayView): void;
+  /** Destroy a hidden overlay view after this many idle ms (0 / omitted = keep warm). */
+  idleDestroyMs?: number;
 }
 
 interface SlotEntry {
@@ -59,6 +61,7 @@ interface SlotEntry {
   target?: { bounds: OverlayRect; payload: unknown; focusToken?: number };
   focusToken?: number;
   bounds?: OverlayRect;
+  idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 export class ChromeOverlays {
@@ -77,6 +80,10 @@ export class ChromeOverlays {
     if (!input.bounds || !input.state || input.state.kind !== input.slot) return;
     const entry = this.ensure(input.slot);
     if (!entry || entry.view.webContents.isDestroyed()) return;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
     entry.wanted = true;
     entry.target = {
       bounds: clampOverlayBounds(input.bounds, this.ports.windowSize()),
@@ -96,13 +103,29 @@ export class ChromeOverlays {
     const entry = this.slots.get(slot);
     if (!entry) return;
     entry.wanted = false;
-    if (!entry.visible) return;
-    entry.visible = false;
-    const focused = !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused();
-    entry.view.setVisible(false);
-    // A later show with the same token (e.g. re-opening Find) must focus again.
-    entry.focusToken = undefined;
-    if (focused) this.ports.onFocusedHide?.(slot, entry.view);
+    if (entry.visible) {
+      entry.visible = false;
+      const focused = !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused();
+      entry.view.setVisible(false);
+      // A later show with the same token (e.g. re-opening Find) must focus again.
+      entry.focusToken = undefined;
+      if (focused) this.ports.onFocusedHide?.(slot, entry.view);
+    }
+    this.scheduleIdleDestroy(slot, entry);
+  }
+
+  private scheduleIdleDestroy(slot: OverlaySlot, entry: SlotEntry): void {
+    const delay = this.ports.idleDestroyMs;
+    if (!delay || delay <= 0 || this.disposed) return;
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (this.disposed || this.slots.get(slot) !== entry || entry.wanted || entry.visible) return;
+      this.slots.delete(slot);
+      try { this.ports.detach(entry.view); } catch { /* window closing */ }
+      try { if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close?.(); } catch { /* already gone */ }
+    }, delay);
+    entry.idleTimer.unref?.();
   }
 
   hideAll(): void {
@@ -137,6 +160,7 @@ export class ChromeOverlays {
     if (this.disposed) return;
     this.disposed = true;
     for (const entry of this.slots.values()) {
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
       try { this.ports.detach(entry.view); } catch { /* window closing */ }
       try { if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close?.(); } catch { /* already gone */ }
     }

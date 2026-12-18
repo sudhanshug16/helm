@@ -23,12 +23,20 @@ export interface BrowserPrefs {
   customSearchUrl?: string;
   showBookmarksBar: boolean;
   restoreSession: boolean;
+  /** Put inactive background tabs to sleep to free renderer & GPU memory (default true). */
+  memorySaver: boolean;
+  /** Idle minutes before a background tab is put to sleep (default 15). */
+  sleepAfterMinutes: number;
 }
+
+export const SLEEP_AFTER_OPTIONS = [5, 15, 30, 60] as const;
 
 export const DEFAULT_BROWSER_PREFS: BrowserPrefs = {
   searchEngine: "google",
   showBookmarksBar: true,
   restoreSession: true,
+  memorySaver: true,
+  sleepAfterMinutes: 15,
 };
 
 export interface BrowserBookmark {
@@ -65,6 +73,8 @@ export interface BrowserTabMeta {
   zoomFactor: number;
   audible: boolean;
   muted: boolean;
+  /** True when the tab's Chromium renderer has been discarded (or not yet loaded on lazy session restore). */
+  sleeping?: boolean;
 }
 
 export interface BrowserFindResult {

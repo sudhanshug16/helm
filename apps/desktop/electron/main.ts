@@ -5,7 +5,7 @@
  * self-updater.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
-import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
@@ -16,7 +16,8 @@ import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { ClipsManager } from "./clips";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
-import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlSummary } from "./diagnostics";
+import { buildDesktopDiagnostics, diag, diagnosticsLogDir, hostSummary, initDiagnostics, urlSummary } from "./diagnostics";
+import { collectProcessMemory, redactMemorySnapshot, type WebContentsProcessInfo } from "./process-memory";
 import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
 import { createQuitGuard, interceptQuitShortcut, type QuitGuardController } from "./quit-guard";
@@ -459,6 +460,62 @@ const pointAsk = () => {
   return screenPointManager;
 };
 
+/** Snapshot current Chromium/Electron process RAM mapped to Helm tabs, shells, overlays, extensions & HUDs. */
+function captureMemorySnapshot() {
+  const extNames = browserManager?.loadedExtensionsById() ?? new Map<string, string>();
+  const descriptors: WebContentsProcessInfo[] = [];
+  for (const wc of webContents.getAllWebContents()) {
+    if (wc.isDestroyed()) continue;
+    let pid = 0;
+    try { pid = wc.getOSProcessId(); } catch { continue; }
+    if (!pid) continue;
+    if (mainWindow && !mainWindow.isDestroyed() && wc === mainWindow.webContents) {
+      descriptors.push({ pid, kind: "shell", label: "Helm shell (main)", redactedLabel: "Helm shell (main)" });
+      continue;
+    }
+    if (shellWebContentsIds.has(wc.id)) {
+      const pop = BrowserWindow.fromWebContents(wc);
+      const title = pop && !pop.isDestroyed() ? pop.getTitle().trim() : "";
+      descriptors.push({
+        pid,
+        kind: "shell",
+        label: title ? `Helm shell (${title})` : "Helm shell (pop-out)",
+        redactedLabel: "Helm shell (pop-out)",
+      });
+      continue;
+    }
+    const owned = browserManager?.describeWebContents(wc);
+    if (owned) {
+      if (owned.kind === "tab") {
+        const suffix = owned.visible ? "" : " (background)";
+        const redacted = owned.appId ? `Web App (${owned.host ?? "site"})${suffix}` : `${owned.host ?? "tab"}${suffix}`;
+        descriptors.push({ pid, kind: "tab", label: `${owned.label}${suffix}`, redactedLabel: redacted });
+      } else {
+        descriptors.push({ pid, kind: "overlay", label: owned.label, redactedLabel: owned.label });
+      }
+      continue;
+    }
+    let url = "";
+    try { url = wc.getURL(); } catch { /* ignore */ }
+    if (url.startsWith("chrome-extension://")) {
+      const extId = hostSummary(url);
+      const extName = extNames.get(extId);
+      const label = extName ? `Extension (${extName})` : "Extension";
+      descriptors.push({ pid, kind: "extension", label, redactedLabel: label });
+    } else if (url.startsWith("data:text/html")) {
+      descriptors.push({ pid, kind: "hud", label: "Floating HUD / panel", redactedLabel: "Floating HUD / panel" });
+    } else {
+      const host = url ? hostSummary(url) : "renderer";
+      descriptors.push({ pid, kind: "renderer", label: host, redactedLabel: host });
+    }
+  }
+  return collectProcessMemory({
+    metrics: app.getAppMetrics(),
+    webContents: descriptors,
+    tabCounts: browserManager?.tabCounts() ?? { live: 0, sleeping: 0 },
+  });
+}
+
 function registerIpc(): void {
   // A pop-out never takes the main window's buffered deep links.
   handleMain(IPC.deepLinkTake, () => deepLinks.take(), () => []);
@@ -585,6 +642,8 @@ function registerIpc(): void {
   handle(IPC.browserReopenTab, () => browser().reopenClosedTab());
   handle(IPC.browserCloseOthers, (tabId: number) => browser().closeOtherTabs(Number(tabId)));
   handle(IPC.browserCloseRight, (tabId: number) => browser().closeTabsToRight(Number(tabId)));
+  handle(IPC.browserSleepTab, (tabId: number) => ({ slept: browser().sleepTab(Number(tabId), { force: true }) }));
+  handle(IPC.browserSleepIdleTabs, () => browser().sleepIdleTabs({ forceAllEligible: true }));
   handle(IPC.browserPrint, (tabId: number) => browser().printTab(Number(tabId)));
   handle(IPC.browserTabMeta, () => browser().getTabMeta());
   handle(IPC.browserSlackSession, () => browser().extractSlackSession());
@@ -667,7 +726,9 @@ function registerIpc(): void {
     arch: process.arch,
     osRelease: release(),
     osPermissions: (() => { try { return permissionsManager?.getOsPermissions() ?? null; } catch { return null; } })(),
+    memory: (() => { try { return redactMemorySnapshot(captureMemorySnapshot()); } catch { return null; } })(),
   }));
+  handle(IPC.diagnosticsMemory, () => captureMemorySnapshot());
   handle(IPC.diagnosticsOpenLogs, async () => {
     const dir = diagnosticsLogDir();
     if (!dir) return { ok: false, error: "Diagnostic logs are not ready yet." };

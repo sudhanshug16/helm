@@ -142,6 +142,7 @@ const CLIP_HUD_HTML = `<!doctype html>
 export class ClipsManager {
   readonly spoolsDir: string;
   private hudWin?: BrowserWindow;
+  private hudIdleTimer?: ReturnType<typeof setTimeout>;
   private hudReady = false;
   private pendingHud?: DesktopClipHudState;
   private shortcutRegistered = false;
@@ -629,11 +630,29 @@ export class ClipsManager {
     if (this.disposed) return;
     if (state.phase === "idle") {
       this.pendingHud = undefined;
-      if (this.hudWin && !this.hudWin.isDestroyed()) this.hudWin.hide();
+      if (this.hudWin && !this.hudWin.isDestroyed()) {
+        this.hudWin.hide();
+        if (this.hudIdleTimer) clearTimeout(this.hudIdleTimer);
+        this.hudIdleTimer = setTimeout(() => {
+          this.hudIdleTimer = undefined;
+          if (this.disposed || this.pendingHud) return;
+          const win = this.hudWin;
+          this.hudWin = undefined;
+          this.hudReady = false;
+          if (win && !win.isDestroyed()) {
+            try { win.destroy(); } catch { /* ignore */ }
+          }
+        }, 15_000);
+        this.hudIdleTimer.unref?.();
+      }
       // Session over (stop / cancel / error): the face bubble goes with the HUD.
       this.cameraBubble.hide();
       this.setRecordingThrottling(false);
       return;
+    }
+    if (this.hudIdleTimer) {
+      clearTimeout(this.hudIdleTimer);
+      this.hudIdleTimer = undefined;
     }
     this.setRecordingThrottling(true);
     const win = this.ensureHudWindow();
@@ -647,6 +666,10 @@ export class ClipsManager {
 
   dispose(): void {
     this.disposed = true;
+    if (this.hudIdleTimer) {
+      clearTimeout(this.hudIdleTimer);
+      this.hudIdleTimer = undefined;
+    }
     this.cameraBubble.dispose();
     this.setRecordingThrottling(false);
     if (this.shortcutRegistered) {

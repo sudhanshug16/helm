@@ -154,7 +154,11 @@ export interface DictationManagerOptions {
   getFocusedWindow?: () => BrowserWindow | null;
   /** Override for tests: Electron `powerSaveBlocker` (prevents display sleep / screen lock while dictating). */
   powerSaveBlocker?: Pick<Electron.PowerSaveBlocker, "start" | "stop" | "isStarted">;
+  /** Destroy the hidden Dictation HUD window after this many idle ms (0 disables; default 60s). */
+  hudIdleDestroyMs?: number;
 }
+
+const DEFAULT_HUD_IDLE_DESTROY_MS = 60_000;
 
 /** What the pill page renders (renderer state + main-owned mic list / drag state). */
 type HudRenderState = DesktopDictationHudState & { picker?: { open: boolean; direction: "down" | "up" }; dragging?: boolean };
@@ -230,6 +234,7 @@ export class DictationManager {
   private agentName?: string;
   private cancelRegistered = false;
   private hud?: BrowserWindow;
+  private hudIdleTimer?: ReturnType<typeof setTimeout>;
   /** Pill anchor when the HUD was shown (a moved pill is saved on hide). */
   private hudStart?: Electron.Point;
   private hudPosition?: HudPosition;
@@ -618,6 +623,24 @@ export class DictationManager {
       this.picker = undefined;
       this.setHudBounds(hud, { ...anchor, width: HUD_WIDTH, height: HUD_PILL_HEIGHT });
     }
+    this.scheduleHudIdleDestroy();
+  }
+
+  private scheduleHudIdleDestroy(): void {
+    const delay = this.opts.hudIdleDestroyMs ?? DEFAULT_HUD_IDLE_DESTROY_MS;
+    if (delay <= 0 || this.disposed) return;
+    if (this.hudIdleTimer) clearTimeout(this.hudIdleTimer);
+    this.hudIdleTimer = setTimeout(() => {
+      this.hudIdleTimer = undefined;
+      const hud = this.hud;
+      if (this.disposed || !hud || hud.isDestroyed() || hud.isVisible()) return;
+      this.hud = undefined;
+      this.hudLoaded = false;
+      this.hudLayout = undefined;
+      this.picker = undefined;
+      try { hud.destroy(); } catch { /* ignore */ }
+    }, delay);
+    this.hudIdleTimer.unref?.();
   }
 
   /** Grow the HUD for the mic list (down, or up near the screen bottom) / shrink it back; the pill stays put. */
@@ -745,6 +768,11 @@ export class DictationManager {
       this.hudState = state;
       this.hideHud();
       return;
+    }
+
+    if (this.hudIdleTimer) {
+      clearTimeout(this.hudIdleTimer);
+      this.hudIdleTimer = undefined;
     }
 
     const previousPhase = this.hudState?.phase;
@@ -1004,6 +1032,10 @@ export class DictationManager {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.hideTimer);
+    if (this.hudIdleTimer) {
+      clearTimeout(this.hudIdleTimer);
+      this.hudIdleTimer = undefined;
+    }
     this.shortcutGeneration++;
     this.unregisterShortcut();
     this.modifierMonitors.dictate.dispose();

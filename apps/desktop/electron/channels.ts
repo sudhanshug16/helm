@@ -42,6 +42,8 @@ export const IPC = {
   browserReopenTab: "helm:browser:reopen-tab",
   browserCloseOthers: "helm:browser:close-others",
   browserCloseRight: "helm:browser:close-right",
+  browserSleepTab: "helm:browser:sleep-tab",
+  browserSleepIdleTabs: "helm:browser:sleep-idle-tabs",
   browserPrint: "helm:browser:print",
   browserTabMeta: "helm:browser:tab-meta",
   browserBookmarksList: "helm:browser:bookmarks:list",
@@ -117,6 +119,7 @@ export const IPC = {
   clipsHideBubble: "helm:clips:hide-bubble",
   diagnosticsBundle: "helm:diagnostics:bundle",
   diagnosticsOpenLogs: "helm:diagnostics:open-logs",
+  diagnosticsMemory: "helm:diagnostics:memory",
   telemetryGet: "helm:telemetry:get",
   telemetrySet: "helm:telemetry:set",
   /** Shell → main: register / update the Point & Ask hotkey, agents and theme. */

@@ -58,6 +58,7 @@ export function runBrowserTabMenuAction(kind: TabMenuAction, target: PodBrowserT
   else if (kind === "duplicate") void state.duplicateBrowserTab(target.tabId).catch(fail);
   else if (kind === "pin") void state.updateBrowserTab({ tabId: target.tabId, pinned: !target.pinned }).catch(fail);
   else if (kind === "mute") void state.toggleTabMute(target.tabId).catch(fail);
+  else if (kind === "sleep") void native?.sleepTab?.(target.tabId).catch(fail);
   else if (kind === "copy") void navigator.clipboard?.writeText(target.url).then(() => state.notify("Copied tab URL"), () => {});
   else if (kind === "close") void state.closeBrowserTab(target.tabId).catch(fail);
   else if (kind === "close-others") void native?.closeOtherTabs?.(target.tabId);

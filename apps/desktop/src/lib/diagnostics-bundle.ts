@@ -115,6 +115,12 @@ export function formatDiagnosticsBundle(parts: DiagnosticsBundleParts): string {
       const p = d.osPermissions;
       out.push(`os permissions: microphone=${p.microphone} camera=${p.camera} screen=${p.screen} accessibility=${String(p.accessibility)} notifications=${p.notifications}`);
     }
+    if (d.memory) {
+      const m = d.memory;
+      out.push(`memory: ${m.totalMB} MB across ${m.processCount} processes (main ${m.mainMB} MB · GPU ${m.gpuMB} MB · ${m.rendererCount} renderers ${m.rendererMB} MB · ${m.liveTabCount} live / ${m.sleepingTabCount} sleeping tabs)`);
+      const top = m.processes.slice(0, 8).map((p) => `${p.redactedLabel} (${p.memoryMB} MB)`).join(", ");
+      if (top) out.push(`top processes: ${top}`);
+    }
   } else {
     out.push(parts.client?.desktop ? `(desktop diagnostics unavailable${parts.desktopError ? `: ${parts.desktopError}` : ""})` : "(not running in Helm Desktop)");
   }

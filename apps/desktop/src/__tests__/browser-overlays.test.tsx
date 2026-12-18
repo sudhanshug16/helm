@@ -581,7 +581,7 @@ describe("overlay IPC (main process)", () => {
     expect(options).toEqual({ window: self.win, x: 412, y: 30 });
     const labels = template.filter((item) => item.type !== "separator").map((item) => `${item.label}${item.enabled === false ? " (off)" : ""}`);
     expect(labels).toEqual([
-      "Reload", "Duplicate", "Pin tab", "Unmute site", "Copy URL", "Close tab", "Close other tabs", "Close tabs to the right", "Reopen closed tab (off)",
+      "Reload", "Duplicate", "Pin tab", "Unmute site", "Put tab to sleep (off)", "Copy URL", "Close tab", "Close other tabs", "Close tabs to the right", "Reopen closed tab (off)",
     ]);
     (template.find((item) => item.label === "Close tabs to the right")!.click as () => void)();
     expect(sent).toEqual([{ channel: "helm-browser-tab-context-action", payload: { tabId: 2, action: "close-right" } }]);
