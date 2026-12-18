@@ -6,7 +6,7 @@ import { HelmCore } from "@helm/core";
 import { ToolRegistry } from "../agents/tool-registry";
 import { SecretStore } from "../secrets";
 import {
-  applyDictationSnippets, buildPolishPrompt, DictationService, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools, resamplePcm16,
+  applyDictationSnippets, buildPolishPrompt, DictationService, geminiThinkingConfig, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools, resamplePcm16,
 } from "../dictation/service";
 import { DictationStreamSession, type UpstreamSocket } from "../dictation/stream";
 
@@ -561,6 +561,217 @@ describe("Helm Dictation service", () => {
       await streamSession.handleMessage(JSON.stringify({ type: "stop", durationMs: 2100 }));
       const done = clientFrames.find((f) => f.type === "done") as { result?: { text: string } } | undefined;
       expect(done?.result?.text).toBe("aaj hum Helm ship kar rahe hain with Vaani setup");
+    } finally {
+      core.close();
+    }
+  });
+});
+
+describe("Dictation speedups: Gemini thinking, prewarm, chunked transcribe + finalize", () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const geminiText = (text: string) => json({ candidates: [{ content: { parts: [{ text }] } }] });
+
+  test("geminiThinkingConfig: 2.5 flash budget 0, 2.5 pro 128, 3.x minimal, none for transcribe / 2.0 / 1.5", () => {
+    expect(geminiThinkingConfig("gemini-2.5-flash")).toEqual({ thinkingBudget: 0 });
+    expect(geminiThinkingConfig("gemini-2.5-flash-lite")).toEqual({ thinkingBudget: 0 });
+    expect(geminiThinkingConfig("gemini-2.5-pro")).toEqual({ thinkingBudget: 128 });
+    expect(geminiThinkingConfig("gemini-3.5-flash")).toEqual({ thinkingLevel: "minimal" });
+    expect(geminiThinkingConfig("gemini-3-pro")).toEqual({ thinkingLevel: "minimal" });
+    expect(geminiThinkingConfig("gemini-transcribe-1")).toBeUndefined();
+    expect(geminiThinkingConfig("gemini-2.0-flash")).toBeUndefined();
+    expect(geminiThinkingConfig("gemini-1.5-pro")).toBeUndefined();
+  });
+
+  test("transcribeWithGemini sends thinkingConfig on general models, never on gemini-transcribe-1 or gemini-2.0-flash", async () => {
+    const cases: Array<[string, unknown]> = [
+      ["gemini-2.5-flash", { thinkingBudget: 0 }],
+      ["gemini-2.5-pro", { thinkingBudget: 128 }],
+      ["gemini-3.5-flash", { thinkingLevel: "minimal" }],
+      ["gemini-transcribe-1", undefined],
+      ["gemini-2.0-flash", undefined],
+    ];
+    for (const [model, expected] of cases) {
+      const core = new HelmCore({ path: ":memory:" });
+      try {
+        const bodies: Array<{ generationConfig?: { thinkingConfig?: unknown } }> = [];
+        const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          return geminiText("hello world");
+        }) as typeof fetch;
+        const svc = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GEMINI_API_KEY: "gem" }, fetch: mockFetch });
+        svc.setConfig({ provider: "gemini", model });
+        const res = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 });
+        expect(res.text).toBe("hello world");
+        expect(bodies).toHaveLength(1);
+        expect(bodies[0]!.generationConfig?.thinkingConfig).toEqual(expected as never);
+      } finally {
+        core.close();
+      }
+    }
+  });
+
+  test("polishText on Gemini sends thinkingConfig; a 400 with thinkingConfig retries once without it", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      const calls: Array<{ url: string; body: { generationConfig?: { thinkingConfig?: unknown } } }> = [];
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/audio/transcriptions")) return json({ text: "raw words here" });
+        const body = JSON.parse(String(init?.body));
+        calls.push({ url, body });
+        if (body.generationConfig?.thinkingConfig) return new Response("Unknown name thinkingConfig", { status: 400 });
+        return geminiText("Raw words here.");
+      }) as typeof fetch;
+      const svc = new DictationService({
+        core, secrets: new SecretStore(undefined, {}), env: { GROQ_API_KEY: "gsk", GEMINI_API_KEY: "gem" }, fetch: mockFetch,
+      });
+      svc.setConfig({ provider: "groq", polishProvider: "gemini", polishModel: "gemini-2.5-flash" });
+      const res = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 });
+      expect(res.polished).toBe(true);
+      expect(res.text).toBe("Raw words here.");
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.url).toContain("/models/gemini-2.5-flash:generateContent");
+      expect(calls[0]!.body.generationConfig?.thinkingConfig).toEqual({ thinkingBudget: 0 });
+      expect(calls[1]!.body.generationConfig?.thinkingConfig).toBeUndefined();
+      expect(calls[1]!.body.generationConfig).toMatchObject({ temperature: 0.1 });
+
+      // Gemini 3 polish model: minimal thinking level, single call when accepted.
+      calls.length = 0;
+      const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/audio/transcriptions")) return json({ text: "raw words" });
+        calls.push({ url, body: JSON.parse(String(init?.body)) });
+        return geminiText("Raw words.");
+      }) as typeof fetch;
+      const svc2 = new DictationService({
+        core, secrets: new SecretStore(undefined, {}), env: { GROQ_API_KEY: "gsk", GEMINI_API_KEY: "gem" }, fetch: okFetch,
+      });
+      svc2.setConfig({ polishModel: "gemini-3.5-flash" });
+      await svc2.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.body.generationConfig?.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
+    } finally {
+      core.close();
+    }
+  });
+
+  test("transcribeWithGemini retries without thinkingConfig on HTTP 400 (custom model ids never break)", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      const bodies: Array<{ generationConfig?: { thinkingConfig?: unknown } }> = [];
+      const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        return body.generationConfig?.thinkingConfig ? new Response("bad", { status: 400 }) : geminiText("ok then");
+      }) as typeof fetch;
+      const svc = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GEMINI_API_KEY: "gem" }, fetch: mockFetch });
+      svc.setConfig({ provider: "gemini", model: "gemini-3-custom-preview" });
+      const res = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 });
+      expect(res.text).toBe("ok then");
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]!.generationConfig?.thinkingConfig).toBeUndefined();
+
+      // A 400 without thinkingConfig (dedicated transcribe model) is not retried.
+      bodies.length = 0;
+      const failFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Response("bad audio", { status: 400 });
+      }) as typeof fetch;
+      const svc2 = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GEMINI_API_KEY: "gem" }, fetch: failFetch });
+      svc2.setConfig({ provider: "gemini", model: "gemini-transcribe-1" });
+      await expect(svc2.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 })).rejects.toThrow("(400)");
+      expect(bodies).toHaveLength(1);
+    } finally {
+      core.close();
+    }
+  });
+
+  test("skipHistory transcribes a chunk without spooling audio or recording history", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    const dataDir = mkdtempSync(join(tmpdir(), "helm-dict-chunk-"));
+    try {
+      const mockFetch = (async () => json({ text: "chunk words" })) as unknown as typeof fetch;
+      const svc = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GROQ_API_KEY: "gsk" }, dataDir, fetch: mockFetch });
+      svc.setConfig({ polish: false });
+      const res = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/wav", durationMs: 3000, skipHistory: true });
+      expect(res.text).toBe("chunk words");
+      expect(res.provider).toBe("groq");
+      expect(res.entry.audioPath).toBeUndefined();
+      expect(svc.getHistory()).toEqual([]);
+      expect(existsSync(join(dataDir, "dictation"))).toBe(false);
+
+      // Failed chunks are not recorded either.
+      const failing = new DictationService({
+        core, secrets: new SecretStore(undefined, {}), env: { GROQ_API_KEY: "gsk" }, dataDir, retryDelayMs: 1,
+        fetch: (async () => new Response("nope", { status: 401 })) as unknown as typeof fetch,
+      });
+      await expect(failing.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/wav", durationMs: 3000, skipHistory: true })).rejects.toThrow();
+      expect(svc.getHistory()).toEqual([]);
+    } finally {
+      core.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("finalize with alreadyPolished applies snippets and records history without any polish LLM call", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      let fetches = 0;
+      const mockFetch = (async () => { fetches++; return geminiText("should not be used"); }) as unknown as typeof fetch;
+      const svc = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GEMINI_API_KEY: "gem" }, fetch: mockFetch });
+      svc.setConfig({ provider: "gemini", snippets: [{ trigger: "my cal link", replacement: "https://cal.com/x" }] });
+      const res = await svc.finalizeStreamedTranscript({
+        entryId: "dct_chunked", rawText: "First part. Send my cal link please.", provider: "gemini", durationMs: 9000,
+        appName: "Slack", audioPath: "/tmp/dct_chunked.webm", mimeType: "audio/webm;codecs=opus", alreadyPolished: true,
+      });
+      expect(fetches).toBe(0);
+      expect(res.polished).toBe(true);
+      expect(res.text).toBe("First part. Send https://cal.com/x please.");
+      const history = svc.getHistory();
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({ id: "dct_chunked", polished: true, provider: "gemini", appName: "Slack", mimeType: "audio/webm", durationMs: 9000 });
+
+      // Without alreadyPolished the joined text gets one polish pass.
+      const polishedFetch = (async () => { fetches++; return geminiText("Polished once."); }) as unknown as typeof fetch;
+      const svc2 = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GEMINI_API_KEY: "gem" }, fetch: polishedFetch });
+      const res2 = await svc2.finalizeStreamedTranscript({ rawText: "polished once", provider: "gemini", durationMs: 100 });
+      expect(fetches).toBe(1);
+      expect(res2).toMatchObject({ text: "Polished once.", polished: true });
+    } finally {
+      core.close();
+    }
+  });
+
+  test("prewarm HEADs the active provider base, throttles within 30s, skips local engines and never throws", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      const calls: Array<{ url: string; method?: string; signal?: unknown }> = [];
+      let fail = false;
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(input), method: init?.method, signal: init?.signal });
+        if (fail) throw new Error("fetch failed: ENOTFOUND");
+        return new Response(null, { status: 404 });
+      }) as typeof fetch;
+      const svc = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GEMINI_API_KEY: "gem" }, fetch: mockFetch });
+      await svc.prewarm();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ url: "https://generativelanguage.googleapis.com", method: "HEAD" });
+      expect(calls[0]!.signal).toBeInstanceOf(AbortSignal);
+      await svc.prewarm();
+      expect(calls).toHaveLength(1);
+
+      // A different service (fresh throttle) whose network fails: resolves quietly.
+      fail = true;
+      const svc2 = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: { GROQ_API_KEY: "gsk" }, fetch: mockFetch });
+      await expect(svc2.prewarm()).resolves.toBeUndefined();
+      expect(calls.at(-1)).toMatchObject({ url: "https://api.groq.com/openai/v1", method: "HEAD" });
+
+      // Nothing configured / local engines: no request.
+      const before = calls.length;
+      const none = new DictationService({ core, secrets: new SecretStore(undefined, {}), env: {}, fetch: mockFetch });
+      none.setConfig({ provider: "local-http", baseUrl: "http://127.0.0.1:8080/v1" });
+      await none.prewarm();
+      expect(calls.length).toBe(before);
     } finally {
       core.close();
     }

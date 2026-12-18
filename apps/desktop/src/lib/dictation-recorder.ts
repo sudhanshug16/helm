@@ -1,4 +1,4 @@
-import type { AgentRole, DictationConfig, Thread, ThreadId } from "@helm/protocol";
+import type { AgentRole, DictationConfig, DictationEngine, Thread, ThreadId } from "@helm/protocol";
 import {
   getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMicState, type DesktopDictationMode, type DesktopShortcutRegistration,
 } from "./desktop-bridge";
@@ -9,8 +9,11 @@ import {
   type ActiveDictationMic, type AudioInputDevice, type TemporaryMicOverride,
 } from "./mic-profiles";
 import { noteDiagnostic } from "./renderer-diagnostics";
+import {
+  compactSpeechForUpload, concatPcm16, downsampleTo16k, encodeWavBase64, pcm16Rms, PCM_SAMPLE_RATE, wavByteLength,
+} from "./dictation-audio";
 import { formatTalkToAgentMessage } from "./talk-context";
-import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
+import { applyEvent, defaultRoleOf, errorText, isMethodMissing, upsert, useHelmStore } from "../store/useHelmStore";
 
 /** `dictate` = Dictate & Paste at the cursor; `agent` = Talk to Agent (voice handoff to an agent thread). */
 export type DictationMode = DesktopDictationMode;
@@ -127,6 +130,33 @@ export function downsampleToPcm16(input: Float32Array, inputRate: number, target
 
 /** Tail window kept open after pressing Stop so trailing words & OS mic buffers are never clipped. */
 export const STOP_TAIL_DRAIN_MS = 380;
+/** Shorter tail drain when the meter shows the speaker already went quiet (nothing left in flight). */
+export const ADAPTIVE_TAIL_DRAIN_MS = 80;
+/** Meter RMS (0..1) counted as speech for the adaptive tail drain and pause-chunking VAD. */
+export const SPEECH_RMS_THRESHOLD = 0.015;
+/** Quiet this long before Stop = use the adaptive (short) tail drain. */
+const ADAPTIVE_DRAIN_QUIET_MS = 180;
+/** PCM capture cap (120s at 16kHz); beyond it the WebM/Opus recording is used as-is. */
+export const MAX_PCM_SAMPLES = 120 * PCM_SAMPLE_RATE;
+/** VAD pause-chunking: speech accumulated before a pause may close a chunk. */
+export const CHUNK_MIN_SPEECH_MS = 3500;
+/** VAD pause-chunking: continuous silence that counts as a sentence / clause pause. */
+export const CHUNK_PAUSE_MS = 650;
+const MAX_CHUNK_JOBS = 20;
+const MIN_CHUNK_SPEECH_MS = 400;
+const MIN_TAIL_SPEECH_MS = 150;
+const MAX_COMPACT_WAV_BYTES = 700 * 1024;
+
+/** Tail drain for Stop: explicit value wins; else short when the meter saw the speaker already quiet. */
+export function resolveTailDrainMs(
+  session: { meterSawSample?: boolean; lastSpeechAt?: number },
+  explicit?: number,
+  now = Date.now(),
+): number {
+  if (explicit !== undefined) return Math.max(0, explicit);
+  if (session.meterSawSample && now - (session.lastSpeechAt ?? 0) >= ADAPTIVE_DRAIN_QUIET_MS) return ADAPTIVE_TAIL_DRAIN_MS;
+  return STOP_TAIL_DRAIN_MS;
+}
 
 interface StreamTranscriptResult {
   text: string;
@@ -134,6 +164,11 @@ interface StreamTranscriptResult {
   provider?: string;
   polished?: boolean;
   latencyMs?: number;
+}
+
+interface ChunkOutcome {
+  ok: boolean;
+  result?: StreamTranscriptResult;
 }
 
 interface ActiveSession {
@@ -168,10 +203,35 @@ interface ActiveSession {
   spooled: boolean;
   stopping: boolean;
   cancelled: boolean;
+  /** Meter loop saw at least one sample (adaptive tail drain is trustworthy). */
+  meterSawSample?: boolean;
+  /** Last meter tick at or above `SPEECH_RMS_THRESHOLD`. */
+  lastSpeechAt?: number;
+  /** Mono 16kHz PCM tap (absent when Web Audio lacks ScriptProcessorNode). */
+  pcmTap?: { disconnect(): void };
+  /** All captured 16kHz PCM (until `pcmOverflow`). */
+  pcmChunks: Int16Array[];
+  pcmSamples: number;
+  /** Exceeded `MAX_PCM_SAMPLES`: PCM + chunk results are ignored; the WebM recording is transcribed. */
+  pcmOverflow: boolean;
+  /** PCM since the last background chunk flush. */
+  pendingPcm: Int16Array[];
+  pendingSpeechMs: number;
+  silenceStreakMs: number;
+  /** VAD pause-chunked background pre-transcription is on for this session. */
+  chunking: boolean;
+  /** Chunks were transcribed without polish; `dictation.finalize` polishes the joined text once. */
+  chunkRawOnly: boolean;
+  chunkJobs: Array<Promise<ChunkOutcome>>;
+  chunkTexts: Array<string | undefined>;
+  /** Background `finishSpool` started on Stop; spool status updates queue behind it. */
+  spoolFinish?: Promise<{ audioBase64: string; audioPath?: string } | undefined>;
 }
 
 let active: ActiveSession | undefined;
 let cachedConfig: DictationConfig | undefined;
+/** Engine the pod resolved last time `dictation.get` was read here (`auto` → concrete provider). */
+let cachedActiveProvider: DictationEngine | undefined;
 let lastShortcutRegistration: DesktopShortcutRegistration | undefined;
 
 /** Result of the most recent global hotkey sync (e.g. a missing Input Monitoring permission for Right Option). */
@@ -188,6 +248,7 @@ export async function syncDictationShortcut(config?: DictationConfig): Promise<D
     try {
       const res = await useHelmStore.getState().callSystem("dictation.get", {});
       cfg = res.config;
+      cachedActiveProvider = res.status.activeProvider;
     } catch {
       return undefined;
     }
@@ -267,6 +328,8 @@ function stopTracks(stream: MediaStream): void {
 
 function cleanupAudio(session: ActiveSession) {
   if (session.meterTimer) clearInterval(session.meterTimer);
+  try { session.pcmTap?.disconnect(); } catch { /* ignore */ }
+  session.pcmTap = undefined;
   session.removeDeviceListener?.();
   session.removeDeviceListener = undefined;
   stopTracks(session.stream);
@@ -333,11 +396,138 @@ async function createAudioGraph(stream: MediaStream): Promise<AudioGraph | undef
   }
 }
 
+/**
+ * Mono PCM tap off the analyser (a pass-through node, so mid-recording mic swaps keep feeding it):
+ * analyser → ScriptProcessor → zero-gain → ctx.destination (Chromium only clocks connected processors).
+ * Returns `undefined` when Web Audio lacks the nodes; recording then stays MediaRecorder-only.
+ */
+function attachPcmTap(graph: AudioGraph, onFrame: (pcm: Int16Array) => void): { disconnect(): void } | undefined {
+  const ctx = graph.ctx as AudioContext & { createScriptProcessor?: AudioContext["createScriptProcessor"] };
+  if (typeof ctx.createScriptProcessor !== "function" || typeof ctx.createGain !== "function") return undefined;
+  try {
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    const rate = ctx.sampleRate || 48_000;
+    processor.onaudioprocess = (event) => {
+      try {
+        const pcm = downsampleTo16k(event.inputBuffer.getChannelData(0), rate);
+        if (pcm.length > 0) onFrame(pcm);
+      } catch { /* ignore a bad frame */ }
+    };
+    graph.analyser.connect(processor);
+    processor.connect(mute);
+    mute.connect(ctx.destination);
+    return {
+      disconnect() {
+        processor.onaudioprocess = null;
+        try { graph.analyser.disconnect(processor); } catch { /* ignore */ }
+        try { processor.disconnect(); } catch { /* ignore */ }
+        try { mute.disconnect(); } catch { /* ignore */ }
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Background pre-transcription only for cloud engines (local ones gain nothing and may be single-threaded). */
+function chunkingEnabled(config: DictationConfig | undefined): boolean {
+  const provider = config?.provider;
+  if (provider === "local-cli" || provider === "local-http") return false;
+  if (provider === "auto" && (cachedActiveProvider === "local-cli" || cachedActiveProvider === "local-http")) return false;
+  return true;
+}
+
+/** Chunks go out raw when a final polish pass will run (everything but single-pass Gemini). */
+function chunksNeedFinalPolish(config: DictationConfig | undefined): boolean {
+  if (config?.polish === false) return false;
+  const engine = config?.provider && config.provider !== "auto" ? config.provider : cachedActiveProvider;
+  return engine !== "gemini";
+}
+
+const DICTATION_ENGINES: readonly DictationEngine[] = ["sarvam", "groq", "openai", "gemini", "local-http", "local-cli"];
+
+/** Incoming 16kHz PCM frame: keep it, and close a chunk at a natural pause during recording. */
+function onPcmFrame(session: ActiveSession, pcm: Int16Array): void {
+  if (active !== session || session.cancelled || session.pcmOverflow) return;
+  if (session.pcmSamples + pcm.length > MAX_PCM_SAMPLES) {
+    session.pcmOverflow = true;
+    session.pcmChunks = [];
+    session.pendingPcm = [];
+    return;
+  }
+  session.pcmChunks.push(pcm);
+  session.pcmSamples += pcm.length;
+  session.pendingPcm.push(pcm);
+  const frameMs = (pcm.length / PCM_SAMPLE_RATE) * 1000;
+  if (pcm16Rms(pcm) >= SPEECH_RMS_THRESHOLD) {
+    session.pendingSpeechMs += frameMs;
+    session.silenceStreakMs = 0;
+  } else {
+    session.silenceStreakMs += frameMs;
+  }
+  if (
+    session.chunking && !session.stopping
+    && session.pendingSpeechMs >= CHUNK_MIN_SPEECH_MS
+    && session.silenceStreakMs >= CHUNK_PAUSE_MS
+    && session.chunkJobs.length < MAX_CHUNK_JOBS
+  ) {
+    flushChunk(session, MIN_CHUNK_SPEECH_MS);
+  }
+}
+
+/** Compact the pending PCM and pre-transcribe it in the background (no history; finalized on Stop). */
+function flushChunk(session: ActiveSession, minSpeechMs: number): boolean {
+  const segment = concatPcm16(session.pendingPcm);
+  session.pendingPcm = [];
+  session.pendingSpeechMs = 0;
+  session.silenceStreakMs = 0;
+  if (segment.length === 0) return false;
+  const compacted = compactSpeechForUpload(segment);
+  if (compacted.speechMs < minSpeechMs || compacted.pcm.length === 0) return false;
+  const index = session.chunkJobs.length;
+  session.chunkTexts.push(undefined);
+  let call: Promise<StreamTranscriptResult>;
+  try {
+    call = useHelmStore.getState().callSystem("dictation.transcribe", {
+      audioBase64: encodeWavBase64(compacted.pcm),
+      mimeType: "audio/wav",
+      durationMs: Math.max(0, Math.round(compacted.compactedMs)),
+      skipHistory: true,
+      ...(session.chunkRawOnly ? { rawOnly: true } : {}),
+      ...(session.appName && { appName: session.appName }),
+    });
+  } catch (error) {
+    call = Promise.reject(error);
+  }
+  const job = call.then(
+    (result): ChunkOutcome => {
+      if (!session.cancelled) {
+        session.chunkTexts[index] = result.text;
+        // Live progress while still recording: the in-order prefix of finished chunks.
+        if (active === session && !session.stopping) {
+          const done: string[] = [];
+          for (const text of session.chunkTexts) {
+            if (text === undefined) break;
+            if (text.trim()) done.push(text.trim());
+          }
+          if (done.length > 0) emit({ partialText: done.join(" ") });
+        }
+      }
+      return { ok: true, result };
+    },
+    (): ChunkOutcome => ({ ok: false }),
+  );
+  session.chunkJobs.push(job);
+  return true;
+}
+
 function micConstraints(deviceId?: string): MediaTrackConstraints {
   const rawCapture = cachedConfig?.rawCapture !== false;
   return {
     ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-    channelCount: 1,
+    channelCount: { ideal: 1 },
     echoCancellation: !rawCapture,
     noiseSuppression: !rawCapture,
     autoGainControl: !rawCapture,
@@ -588,6 +778,16 @@ export async function handleDictationHotkey(
 
 export async function startDictation(options: DictationStartOptions = {}): Promise<void> {
   if (active) return;
+  // Open the TLS connection to the STT provider while the user speaks (fire-and-forget).
+  try { void useHelmStore.getState().callSystem("dictation.prewarm", {}).catch(() => {}); } catch { /* optional */ }
+  if (!cachedConfig) {
+    try {
+      void useHelmStore.getState().callSystem("dictation.get", {}).then((res) => {
+        cachedConfig ??= res.config;
+        cachedActiveProvider = res.status.activeProvider;
+      }, () => {});
+    } catch { /* defaults */ }
+  }
   const mode: DictationMode = options.mode === "agent" ? "agent" : "dictate";
   const target = mode === "agent" ? (resolveVoiceAgent(useHelmStore.getState())?.name ?? "agent") : undefined;
   const tag = { mode, target };
@@ -689,8 +889,8 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
   const recordStream = graph?.destination?.stream ?? stream;
   let recorder: MediaRecorder;
   try {
-    // 32kbps Opus keeps 10 minutes of speech around ~2.4 MB while remaining crystal clear.
-    recorder = new MediaRecorder(recordStream, { mimeType, audioBitsPerSecond: 32_000 });
+    // 20kbps mono Opus: speech stays clear for STT and uploads ~40% smaller than 32kbps.
+    recorder = new MediaRecorder(recordStream, { mimeType, audioBitsPerSecond: 20_000 });
   } catch {
     recorder = new MediaRecorder(recordStream);
   }
@@ -716,8 +916,19 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
     spooled,
     stopping: false,
     cancelled: false,
+    pcmChunks: [],
+    pcmSamples: 0,
+    pcmOverflow: false,
+    pendingPcm: [],
+    pendingSpeechMs: 0,
+    silenceStreakMs: 0,
+    chunking: chunkingEnabled(cachedConfig),
+    chunkRawOnly: chunksNeedFinalPolish(cachedConfig),
+    chunkJobs: [],
+    chunkTexts: [],
   };
   active = session;
+  if (graph) session.pcmTap = attachPcmTap(graph, (pcm) => onPcmFrame(session, pcm));
   emitMic();
 
   // Vaani safety rule: if the microphone disconnects mid-recording, switch back to the setup default when
@@ -746,6 +957,8 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
           sum += norm * norm;
         }
         const rms = Math.sqrt(sum / samples.length);
+        session.meterSawSample = true;
+        if (rms >= SPEECH_RMS_THRESHOLD) session.lastSpeechAt = Date.now();
         const level = Math.min(1, rms * 4.5);
         const note = session.note && (session.noteUntil ?? 0) > Date.now() ? session.note : undefined;
         emit({ phase: "listening", level, durationMs: Date.now() - startedAt, appName: options.appName, detail: note ?? listeningDetail });
@@ -795,8 +1008,9 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
   emit({ phase: "transcribing", level: 0, durationMs: initialDurationMs, detail: "Finishing…" });
 
   // Keep mic + MediaRecorder capturing briefly after the Stop hotkey so trailing words in the OS
-  // audio buffer are never clipped when the user hits Stop immediately after finishing a sentence.
-  const drainMs = Math.max(0, options.tailDrainMs ?? STOP_TAIL_DRAIN_MS);
+  // audio buffer are never clipped when the user hits Stop immediately after finishing a sentence
+  // (shortened when the meter shows they already went quiet).
+  const drainMs = resolveTailDrainMs(session, options.tailDrainMs);
   if (drainMs > 0 && session.recorder.state === "recording") {
     await new Promise<void>((resolve) => setTimeout(resolve, drainMs));
   }
@@ -815,26 +1029,26 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
   cleanupAudio(session);
   if (session.cancelled) return;
 
-  // Finalize the crash-safe local disk spool before transcribing.
-  await session.spoolQueue;
+  // Transcribe from RAM; the crash-safe disk spool is finalized in the background, never in the way.
   const desktop = getDesktopBridge()?.dictation;
-  let audioBase64 = "";
-  let audioPath = session.audioPath;
-
+  const audioPath = session.audioPath;
   if (session.spooled && desktop) {
-    try {
-      const finished = await desktop.finishSpool({ id: session.id, durationMs });
-      audioBase64 = finished.audioBase64;
-      audioPath = finished.spool.audioPath;
-    } catch { /* fall back to in-memory chunks */ }
+    session.spoolFinish = session.spoolQueue
+      .then(() => desktop.finishSpool({ id: session.id, durationMs }))
+      .then((finished) => ({ audioBase64: finished.audioBase64, audioPath: finished.spool.audioPath }), () => undefined);
   }
-  if (!audioBase64 && session.chunks.length > 0) {
-    audioBase64 = await blobToBase64(new Blob(session.chunks, { type: session.mimeType }));
-  }
+  const markSpool = (input: Parameters<NonNullable<typeof desktop>["markSpool"]>[0]) => {
+    if (!session.spooled || !desktop) return;
+    void (session.spoolFinish ?? Promise.resolve()).then(() => desktop.markSpool(input)).catch(() => {});
+  };
 
   try {
     if (!cachedConfig) {
-      try { cachedConfig = (await useHelmStore.getState().callSystem("dictation.get", {})).config; } catch { /* defaults */ }
+      try {
+        const res = await useHelmStore.getState().callSystem("dictation.get", {});
+        cachedConfig = res.config;
+        cachedActiveProvider = res.status.activeProvider;
+      } catch { /* defaults */ }
     }
     if (cachedConfig?.polish !== false) {
       emit({ phase: "polishing", durationMs, level: 0, detail: "Transcribing & polishing…" });
@@ -842,22 +1056,17 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
       emit({ phase: "transcribing", durationMs, level: 0, detail: "Transcribing…" });
     }
 
-    if (!audioBase64) {
+    const transcribeStartedAt = Date.now();
+    const transcribed = await transcribeSession(session, durationMs, audioPath);
+    if (!transcribed) {
       emit({ phase: "idle", durationMs: 0, level: 0, partialText: undefined, streaming: false });
       return;
     }
-    const transcribeStartedAt = Date.now();
-    const result: StreamTranscriptResult = await useHelmStore.getState().callSystem("dictation.transcribe", {
-      entryId: session.id,
-      audioBase64,
-      mimeType: session.mimeType,
-      durationMs,
-      ...(session.appName && { appName: session.appName }),
-      ...(audioPath && { audioPath }),
-    });
+    const { result } = transcribed;
     // Metadata only: transcript text never reaches diagnostics.
     noteDiagnostic("dictation", "transcribed", {
-      mode: session.mode, durationMs, audioBytes: Math.floor(audioBase64.length * 0.75), roundTripMs: Date.now() - transcribeStartedAt,
+      mode: session.mode, durationMs, audioBytes: transcribed.audioBytes, roundTripMs: Date.now() - transcribeStartedAt,
+      route: transcribed.route, ...(transcribed.chunks !== undefined && { chunks: transcribed.chunks }),
       provider: result.provider, model: cachedConfig?.model, polished: result.polished, latencyMs: result.latencyMs, textChars: result.text.length,
     });
 
@@ -866,9 +1075,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
       return;
     }
 
-    if (session.spooled && desktop) {
-      void desktop.markSpool({ id: session.id, status: "completed", text: result.text, rawText: result.rawText }).catch(() => {});
-    }
+    markSpool({ id: session.id, status: "completed", text: result.text, rawText: result.rawText });
     if (!result.text.trim()) {
       emit({ phase: "done", durationMs, level: 0, detail: "No speech detected", partialText: undefined, streaming: false, lastError: undefined });
       return;
@@ -902,9 +1109,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
   } catch (error) {
     const message = errorText(error);
     noteDiagnostic("dictation", "transcription failed", { mode: session.mode, durationMs, error: message }, "warn");
-    if (session.spooled && desktop) {
-      void desktop.markSpool({ id: session.id, status: "failed", error: message }).catch(() => {});
-    }
+    markSpool({ id: session.id, status: "failed", error: message });
     emit({
       phase: "error",
       durationMs,
@@ -922,6 +1127,97 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
   }
 }
 
+interface SessionTranscript {
+  result: StreamTranscriptResult;
+  /** `chunks` = pause-chunked pre-transcription; `wav` = compacted PCM; `recording` = the WebM/Opus recording. */
+  route: "chunks" | "wav" | "recording";
+  audioBytes: number;
+  chunks?: number;
+}
+
+/** The full WebM/Opus recording from RAM (disk spool readback only when RAM has nothing). */
+async function fullRecordingBase64(session: ActiveSession): Promise<{ audioBase64: string; audioPath?: string }> {
+  if (session.chunks.length > 0) {
+    return { audioBase64: await blobToBase64(new Blob(session.chunks, { type: session.mimeType })) };
+  }
+  const finished = await session.spoolFinish;
+  return { audioBase64: finished?.audioBase64 ?? "", ...(finished?.audioPath && { audioPath: finished.audioPath }) };
+}
+
+/**
+ * Pick the fastest route: finalize pause-chunked pre-transcriptions; else send compacted 16kHz WAV;
+ * else (or when any chunk failed) the full recording. `undefined` = no audio at all.
+ */
+async function transcribeSession(session: ActiveSession, durationMs: number, audioPath: string | undefined): Promise<SessionTranscript | undefined> {
+  const callSystem = useHelmStore.getState().callSystem;
+  const common = { entryId: session.id, ...(session.appName && { appName: session.appName }) };
+  const usablePcm = !session.pcmOverflow && session.pcmSamples > 0;
+
+  const transcribeRecording = async (): Promise<SessionTranscript | undefined> => {
+    const full = await fullRecordingBase64(session);
+    if (!full.audioBase64) return undefined;
+    const path = full.audioPath ?? audioPath;
+    const result = await callSystem("dictation.transcribe", {
+      ...common,
+      audioBase64: full.audioBase64,
+      mimeType: session.mimeType,
+      durationMs,
+      ...(path && { audioPath: path }),
+    });
+    return { result, route: "recording", audioBytes: Math.floor(full.audioBase64.length * 0.75) };
+  };
+
+  if (session.chunkJobs.length > 0 && usablePcm) {
+    // The tail since the last pause, then every chunk in order.
+    flushChunk(session, MIN_TAIL_SPEECH_MS);
+    const outcomes = await Promise.all(session.chunkJobs);
+    const results = outcomes.map((outcome) => (outcome.ok ? outcome.result : undefined));
+    const provider = results.find((r) => r && DICTATION_ENGINES.includes(r.provider as DictationEngine))?.provider as DictationEngine | undefined;
+    if (provider && results.every(Boolean)) {
+      const done = results as StreamTranscriptResult[];
+      const alreadyPolished = done.every((r) => r.polished === true);
+      const rawText = done.map((r) => (alreadyPolished ? r.text : r.rawText).trim()).filter(Boolean).join(" ");
+      try {
+        const result = await callSystem("dictation.finalize", {
+          ...common,
+          rawText,
+          provider,
+          durationMs,
+          alreadyPolished,
+          ...(audioPath && { audioPath }),
+          mimeType: session.mimeType,
+        });
+        return { result, route: "chunks", audioBytes: 0, chunks: done.length };
+      } catch (error) {
+        noteDiagnostic("dictation", "chunk finalize failed; transcribing full recording", { methodMissing: isMethodMissing(error) }, "warn");
+      }
+    } else {
+      noteDiagnostic("dictation", "chunk pre-transcription failed; transcribing full recording", { chunks: results.length }, "warn");
+    }
+    return transcribeRecording();
+  }
+
+  if (usablePcm) {
+    const compacted = compactSpeechForUpload(concatPcm16(session.pcmChunks));
+    const wavBytes = wavByteLength(compacted.pcm.length);
+    if (
+      compacted.speechMs >= MIN_TAIL_SPEECH_MS && compacted.pcm.length > 0
+      && (compacted.compactedMs < compacted.originalMs * 0.9 || wavBytes < MAX_COMPACT_WAV_BYTES)
+    ) {
+      const result = await callSystem("dictation.transcribe", {
+        ...common,
+        audioBase64: encodeWavBase64(compacted.pcm),
+        mimeType: "audio/wav",
+        // Duration of the audio actually sent (Sarvam routes >28s clips to its slower batch API).
+        durationMs: Math.max(0, Math.round(compacted.compactedMs)),
+        ...(audioPath && { audioPath }),
+      });
+      return { result, route: "wav", audioBytes: wavBytes };
+    }
+  }
+  return transcribeRecording();
+}
+
 /**
  * Talk to Agent: deliver the polished transcript to the agent thread instead of pasting. The spool is
  * only marked completed once the message is posted; a failed send keeps the audio + transcript recoverable.
@@ -930,7 +1226,9 @@ async function handoffToAgent(session: ActiveSession, result: StreamTranscriptRe
   const desktop = getDesktopBridge()?.dictation;
   const markSpool = (status: "completed" | "failed", error?: string) => {
     if (session.spooled && desktop) {
-      void desktop.markSpool({ id: session.id, status, text: result.text, rawText: result.rawText, ...(error && { error }) }).catch(() => {});
+      void (session.spoolFinish ?? Promise.resolve())
+        .then(() => desktop.markSpool({ id: session.id, status, text: result.text, rawText: result.rawText, ...(error && { error }) }))
+        .catch(() => {});
     }
   };
   const idle = { partialText: undefined, streaming: false } as const;

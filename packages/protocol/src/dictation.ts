@@ -163,8 +163,28 @@ export const DictationTranscribeInput = z.object({
   audioPath: z.string().max(500).optional(),
   provider: DictationProvider.optional(),
   rawOnly: z.boolean().optional(),
+  /**
+   * Partial chunk of a longer recording (VAD pause-chunked pre-transcription): transcribe only —
+   * don't spool the audio to disk and don't record a history entry (`dictation.finalize` does that).
+   */
+  skipHistory: z.boolean().optional(),
 });
 export type DictationTranscribeInput = z.infer<typeof DictationTranscribeInput>;
+
+/** Finalize a transcript produced outside a single `dictation.transcribe` (streamed or pre-transcribed chunks). */
+export const DictationFinalizeInput = z.object({
+  entryId: z.string().min(1).max(64).optional(),
+  rawText: z.string().max(200_000),
+  provider: DictationEngine,
+  durationMs: z.number().int().nonnegative(),
+  appName: z.string().trim().min(1).max(120).optional(),
+  audioPath: z.string().max(500).optional(),
+  mimeType: z.string().trim().min(1).max(100).optional(),
+  rawOnly: z.boolean().optional(),
+  /** The text is already polished (e.g. single-pass Gemini chunks): apply snippets only, no second polish pass. */
+  alreadyPolished: z.boolean().optional(),
+});
+export type DictationFinalizeInput = z.infer<typeof DictationFinalizeInput>;
 
 export const DictationTranscribeResult = z.object({
   entry: DictationHistoryEntry,

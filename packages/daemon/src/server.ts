@@ -1514,6 +1514,7 @@ export class HelmDaemon {
         (call?.method === "tools.call" && call.params?.name === "helm_request_secret")
         || call?.method === "dictation.transcribe"
         || call?.method === "dictation.retry"
+        || call?.method === "dictation.finalize"
         || call?.method === "clips.transcribe"
         || call?.method === "clips.summarize"
         || call?.method === "clips.publishToHub"

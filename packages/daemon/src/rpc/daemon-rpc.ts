@@ -261,6 +261,11 @@ export const DaemonMethods = {
   })),
   "dictation.set": system(DaemonSystemMethods["dictation.set"], (p, d) => d.dictation.setConfig(p.config)),
   "dictation.transcribe": system(DaemonSystemMethods["dictation.transcribe"], (p, d) => d.dictation.transcribe(p)),
+  "dictation.finalize": system(DaemonSystemMethods["dictation.finalize"], (p, d) => d.dictation.finalizeStreamedTranscript(p)),
+  "dictation.prewarm": system(DaemonSystemMethods["dictation.prewarm"], async (_p, d) => {
+    await d.dictation.prewarm();
+    return { ok: true as const };
+  }),
   "dictation.retry": system(DaemonSystemMethods["dictation.retry"], (p, d) => d.dictation.retry(p.id, { rawOnly: p.rawOnly, provider: p.provider })),
   "dictation.history.clear": system(DaemonSystemMethods["dictation.history.clear"], (_p, d) => d.dictation.clearHistory()),
   "clips.list": system(DaemonSystemMethods["clips.list"], (_p, d) => ({ clips: d.clips.list() })),

@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   DictationConfig,
   DictationConfigPatch,
+  DictationFinalizeInput,
   DictationHistoryEntry,
   DictationProvider,
   DictationStatus,
@@ -608,6 +609,16 @@ export const DaemonSystemMethods = {
     DictationTranscribeInput,
     DictationTranscribeResult,
     "Transcribe recorded audio and optionally apply Wispr-Flow-style cleanup, dictionary terms, and snippets.",
+  ),
+  "dictation.finalize": method(
+    DictationFinalizeInput,
+    DictationTranscribeResult,
+    "Finalize a transcript assembled from pre-transcribed chunks: apply snippets, polish unless already polished, and record history.",
+  ),
+  "dictation.prewarm": method(
+    Empty,
+    Ok,
+    "Pre-warm the TLS/HTTP connection to the active cloud dictation provider (throttled, best-effort).",
   ),
   "dictation.retry": method(
     z.object({

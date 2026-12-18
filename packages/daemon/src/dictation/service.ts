@@ -185,6 +185,21 @@ function isRetryableError(error: unknown): boolean {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Minimum gap between two connection pre-warms of the same provider base URL. */
+const PREWARM_THROTTLE_MS = 30_000;
+const PREWARM_TIMEOUT_MS = 2000;
+
+/**
+ * Minimal-thinking config for general Gemini models used as transcribers / polishers (thinking adds
+ * seconds of latency for no gain on dictation). `undefined` = don't send one (dedicated
+ * `gemini-transcribe-*` models and pre-2.5 models reject or ignore it).
+ */
+export function geminiThinkingConfig(model: string): Record<string, unknown> | undefined {
+  if (/^gemini-2\.5-/i.test(model)) return { thinkingBudget: /pro/i.test(model) ? 128 : 0 };
+  if (/^gemini-3/i.test(model)) return { thinkingLevel: "minimal" };
+  return undefined;
+}
+
 /** Dictation providers the Helm Hub dictation proxy can stand in for. */
 export type HubProxiedDictationProvider = "sarvam" | "gemini" | "groq" | "openai";
 
@@ -212,6 +227,8 @@ export class DictationService {
   private readonly spoolDir?: string;
   private readonly retryDelayMs: number;
   private readonly batchPollIntervalMs: number;
+  /** Last pre-warm time per provider base URL. */
+  private readonly prewarmedAt = new Map<string, number>();
 
   constructor(private readonly deps: {
     core: Pick<HelmCore, "settings" | "clock">;
@@ -468,6 +485,27 @@ export class DictationService {
     return this.resolvePolishCandidates(config, sttProvider, keys)[0];
   }
 
+  /**
+   * Open (and keep alive) the TLS connection to the active cloud provider while the user is still
+   * speaking, so the real upload on Stop skips DNS + TCP + TLS setup. Best-effort: never throws.
+   */
+  async prewarm(): Promise<void> {
+    try {
+      const provider = this.getStatus().activeProvider;
+      if (provider !== "gemini" && provider !== "groq" && provider !== "openai" && provider !== "sarvam") return;
+      const base = this.providerBase(provider);
+      const now = Date.now();
+      const last = this.prewarmedAt.get(base);
+      if (last !== undefined && now - last < PREWARM_THROTTLE_MS) return;
+      this.prewarmedAt.set(base, now);
+      const res = await this.fetchImpl(base, { method: "HEAD", signal: AbortSignal.timeout(PREWARM_TIMEOUT_MS) });
+      // Drain so the socket returns to the keep-alive pool.
+      await res.arrayBuffer().catch(() => {});
+    } catch {
+      /* best-effort */
+    }
+  }
+
   /** Re-transcribe a saved or failed dictation from its spooled audio file on disk. */
   async retry(id: string, opts: { rawOnly?: boolean; provider?: DictationProvider } = {}): Promise<DictationTranscribeResult> {
     const existing = this.getEntry(id);
@@ -494,11 +532,14 @@ export class DictationService {
     const savedConfig = this.getConfig();
     const config = input.provider ? { ...savedConfig, provider: input.provider } : savedConfig;
     const id = input.entryId ?? `dct_${ulid()}`;
-    const spooledPath = this.spoolAudio(id, input.audioBase64, input.mimeType) ?? input.audioPath;
+    // Chunks of a longer recording: the client keeps the full audio and `dictation.finalize` records history.
+    const skipHistory = input.skipHistory === true;
+    const spooledPath = skipHistory ? undefined : (this.spoolAudio(id, input.audioBase64, input.mimeType) ?? input.audioPath);
     const status = this.getStatus(config);
     const engine = status.activeProvider;
 
     const recordFailure = (error: unknown, providerLabel: string) => {
+      if (skipHistory) return;
       const message = error instanceof Error ? error.message : String(error);
       this.recordHistory({
         id,
@@ -616,7 +657,7 @@ export class DictationService {
       mimeType: cleanMime(input.mimeType),
       createdAt: this.deps.core.clock().toISOString(),
     };
-    if (finalText || spooledPath) this.recordHistory(entry);
+    if (!skipHistory && (finalText || spooledPath)) this.recordHistory(entry);
 
     return {
       entry,
@@ -698,6 +739,8 @@ export class DictationService {
     audioPath?: string;
     mimeType?: string;
     rawOnly?: boolean;
+    /** Text is already polished (single-pass Gemini chunks): snippets only, no second polish pass. */
+    alreadyPolished?: boolean;
   }): Promise<DictationTranscribeResult> {
     const started = Date.now();
     const config = this.getConfig();
@@ -707,7 +750,9 @@ export class DictationService {
     let finalText = withSnippets;
     let polished = false;
 
-    if (config.polish && !input.rawOnly && withSnippets) {
+    if (input.alreadyPolished) {
+      polished = true;
+    } else if (config.polish && !input.rawOnly && withSnippets) {
       const keys = {
         groq: this.providerKey("groq"),
         openai: this.providerKey("openai"),
@@ -1076,17 +1121,40 @@ export class DictationService {
       };
     }
 
-    const res = await this.fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify(requestBody),
-    });
+    const thinkingConfig = isDedicatedTranscribe ? undefined : geminiThinkingConfig(model);
+    const res = await this.postGemini(url, apiKey, requestBody, thinkingConfig);
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 400);
       throw new Error(`Gemini transcription failed (${res.status}): ${detail || res.statusText}`);
     }
     const payload = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
     return (payload.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+  }
+
+  /**
+   * POST a Gemini `generateContent` body, adding `thinkingConfig` to its `generationConfig` when given.
+   * A 400 with `thinkingConfig` (custom / unknown model that rejects it) is retried once without it.
+   */
+  private async postGemini(
+    url: string,
+    apiKey: string,
+    body: Record<string, unknown>,
+    thinkingConfig: Record<string, unknown> | undefined,
+  ): Promise<Response> {
+    const send = (withThinking: boolean) => {
+      const generationConfig = { ...(body.generationConfig as Record<string, unknown> | undefined) };
+      if (withThinking && thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
+      return this.fetchImpl(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({ ...body, generationConfig }),
+      });
+    };
+    const res = await send(true);
+    if (res.status !== 400 || !thinkingConfig) return res;
+    const detail = await res.text().catch(() => "");
+    this.deps.logger?.warn("gemini rejected thinkingConfig; retrying without it", { url: url.replace(/\?.*$/, ""), detail: detail.slice(0, 200) });
+    return send(false);
   }
 
   private async transcribeLocalCli(input: DictationTranscribeInput, config: DictationConfig, binary: string): Promise<string> {
@@ -1178,15 +1246,11 @@ export class DictationService {
       return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("").trim();
     }
     const url = `${this.providerBase("gemini")}/v1beta/models/${encodeURIComponent(engine.model)}:generateContent`;
-    const res = await this.fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": engine.apiKey },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: "user", parts: [{ text: userPayload }] }],
-        generationConfig: { temperature: 0.1 },
-      }),
-    });
+    const res = await this.postGemini(url, engine.apiKey, {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [{ role: "user", parts: [{ text: userPayload }] }],
+      generationConfig: { temperature: 0.1 },
+    }, geminiThinkingConfig(engine.model));
     if (!res.ok) throw new Error(`Polish failed (${res.status})`);
     const data = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
     return (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();

@@ -269,7 +269,7 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
     const recorder = readFileSync(join(import.meta.dir, "..", "lib/dictation-recorder.ts"), "utf8");
     expect(recorder).toContain("recorder.start(2000)");
-    expect(recorder).toContain("audioBitsPerSecond: 32_000");
+    expect(recorder).toContain("audioBitsPerSecond: 20_000");
     expect(recorder).toContain("appendSpoolChunk");
   });
 
