@@ -97,6 +97,18 @@ export interface HttpConnectionAuth {
   unauthorizedHint?: () => string | undefined;
 }
 
+/**
+ * MCP Streamable HTTP (2025-06-18): HTTP 404 for a request carrying `Mcp-Session-Id`
+ * means the server dropped the session (e.g. after a restart) and the client must
+ * re-initialize a fresh session without the stale header.
+ */
+class McpSessionExpiredError extends Error {
+  constructor(method: string) {
+    super(`MCP HTTP 404 for ${method}`);
+    this.name = "McpSessionExpiredError";
+  }
+}
+
 class HttpConnection implements Connection {
   private sessionId?: string;
   private nextId = 1;
@@ -152,13 +164,22 @@ class HttpConnection implements Connection {
 
   private async send(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown> {
     const id = this.nextId++;
+    const sentSessionId = this.sessionId;
     const res = await this.postAuthed({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }, signal);
     if (res.status === 401) {
       await res.body?.cancel().catch(() => undefined);
       const hint = this.auth.unauthorizedHint?.();
       throw new Error(`MCP HTTP 401${hint ? ` (${hint})` : ""} for ${method}`);
     }
-    if (!res.ok) throw new Error(`MCP HTTP ${res.status} for ${method}`);
+    if (res.status === 404 && sentSessionId && method !== "initialize") {
+      await res.body?.cancel().catch(() => undefined);
+      if (this.sessionId === sentSessionId) this.sessionId = undefined;
+      throw new McpSessionExpiredError(method);
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`MCP HTTP ${res.status} for ${method}`);
+    }
     const type = res.headers.get("content-type") ?? "";
     let msg: JsonRpcResponse | undefined;
     if (type.includes("text/event-stream")) {
@@ -197,7 +218,7 @@ class StdioConnection implements Connection {
   private nextId = 1;
   private closed = false;
 
-  constructor(cfg: McpServerConfig, env: Record<string, string>) {
+  constructor(cfg: McpServerConfig, env: Record<string, string>, private readonly onClosed?: () => void) {
     this.proc = Bun.spawn([cfg.command as string, ...cfg.args], {
       cwd: cfg.cwd,
       env: childEnv({ ...process.env, ...env }, cfg.command as string),
@@ -210,9 +231,11 @@ class StdioConnection implements Connection {
   }
 
   private fail(err: Error): void {
+    const wasClosed = this.closed;
     this.closed = true;
     for (const p of this.pending.values()) p.reject(err);
     this.pending.clear();
+    if (!wasClosed) this.onClosed?.();
   }
 
   private async readLoop(): Promise<void> {
@@ -404,17 +427,26 @@ export class McpClientManager {
     void conn?.then((c) => c.close()).catch(() => undefined);
   }
 
+  private invalidateIfSame(id: string, connPromise: Promise<Connection>): void {
+    if (this.connections.get(id) !== connPromise) return;
+    this.connections.delete(id);
+    this.toolCache.delete(id);
+    this.warmAttempts.delete(id);
+    void connPromise.then((c) => c.close()).catch(() => undefined);
+  }
+
   private connect(id: string): Promise<Connection> {
     const existing = this.connections.get(id);
     if (existing) return existing;
     const cfg = this.servers.get(id);
     if (!cfg) return Promise.reject(new Error(`unknown MCP server ${id}`));
     if (!cfg.enabled) return Promise.reject(new Error(`MCP server ${id} is disabled`));
-    const p = (async () => {
+    let p!: Promise<Connection>;
+    p = (async () => {
       const conn: Connection =
         cfg.transport === "http"
           ? new HttpConnection(cfg.url as string, this.secrets.resolveRecord(cfg.headers), this.fetchImpl, this.httpAuth(cfg))
-          : new StdioConnection(cfg, this.secrets.resolveRecord(cfg.env));
+          : new StdioConnection(cfg, this.secrets.resolveRecord(cfg.env), () => this.invalidateIfSame(id, p));
       await conn.request("initialize", {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
@@ -428,23 +460,49 @@ export class McpClientManager {
     p.then(
       () => this.logger?.info("mcp server connected", { area: "mcp", serverId: id, transport: cfg.transport, latencyMs: Date.now() - startedAt }),
       (e) => {
-        this.connections.delete(id);
+        if (this.connections.get(id) === p) this.connections.delete(id);
         this.logger?.warn("mcp server connect failed", { area: "mcp", serverId: id, transport: cfg.transport, error: errorMessage(e) });
       },
     );
     return p;
   }
 
+  /**
+   * Run one operation against server `id`; if the Streamable HTTP server answers
+   * 404 for a stale `Mcp-Session-Id` (e.g. after the server restarted), drop the
+   * cached connection, re-initialize a fresh session, and retry once.
+   */
+  private async withSessionRetry<T>(
+    id: string,
+    op: (conn: Connection) => Promise<T>,
+    opts: { signal?: AbortSignal; deadline?: number } = {},
+  ): Promise<T> {
+    const connPromise = this.connect(id);
+    const conn = await connPromise;
+    try {
+      return await op(conn);
+    } catch (e) {
+      if (!(e instanceof McpSessionExpiredError)) throw e;
+      this.invalidateIfSame(id, connPromise);
+      if (opts.signal?.aborted || (opts.deadline !== undefined && Date.now() >= opts.deadline)) throw e;
+      this.logger?.info("mcp session expired; re-initializing", { area: "mcp", serverId: id });
+      const fresh = await this.connect(id);
+      return op(fresh);
+    }
+  }
+
   async discoverTools(id: string, opts: { refresh?: boolean } = {}): Promise<McpToolInfo[]> {
     if (!opts.refresh && this.toolCache.has(id)) return this.toolCache.get(id)!;
-    const conn = await this.connect(id);
-    const tools: McpToolInfo[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = (await conn.request("tools/list", cursor ? { cursor } : {})) as { tools?: McpToolInfo[]; nextCursor?: string };
-      tools.push(...(page.tools ?? []));
-      cursor = page.nextCursor;
-    } while (cursor);
+    const tools = await this.withSessionRetry(id, async (conn) => {
+      const list: McpToolInfo[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = (await conn.request("tools/list", cursor ? { cursor } : {})) as { tools?: McpToolInfo[]; nextCursor?: string };
+        list.push(...(page.tools ?? []));
+        cursor = page.nextCursor;
+      } while (cursor);
+      return list;
+    });
     this.toolCache.set(id, tools);
     return tools;
   }
@@ -472,13 +530,20 @@ export class McpClientManager {
    * `_meta` and `meta`.
    */
   async callTool(id: string, tool: string, args: Record<string, unknown> = {}, opts: McpCallOptions = {}): Promise<McpCallResult> {
-    const conn = await this.connect(id);
     const params: Record<string, unknown> = { name: tool, arguments: args };
     if (opts.meta) params._meta = opts.meta;
     const startedAt = Date.now();
+    const deadline = opts.timeoutMs ? startedAt + opts.timeoutMs : undefined;
     let raw: McpCallResult | undefined;
     try {
-      raw = (await conn.request("tools/call", params, { timeoutMs: opts.timeoutMs, signal: opts.signal })) as McpCallResult | undefined;
+      raw = (await this.withSessionRetry(
+        id,
+        (conn) => {
+          const remaining = deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
+          return conn.request("tools/call", params, { timeoutMs: remaining, signal: opts.signal });
+        },
+        { signal: opts.signal, deadline },
+      )) as McpCallResult | undefined;
     } catch (e) {
       if (!opts.signal?.aborted) this.logger?.warn("mcp tool call failed", { area: "mcp", serverId: id, tool, durationMs: Date.now() - startedAt, error: errorMessage(e) });
       throw e;
