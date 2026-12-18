@@ -131,7 +131,7 @@ export function targetFromDomHit(raw: unknown, surface: PointSurfaceInfo, zoom =
     ...(text(value.role, 60) && { role: text(value.role, 60) }),
     ...(text(value.title) && { title: text(value.title) }),
     ...(text(value.snippet, 120) && { snippet: text(value.snippet, 120) }),
-    ...(text(value.contextText, 4000) && { contextText: text(value.contextText, 4000) }),
+    ...(text(value.contextText, 6000) && { contextText: text(value.contextText, 6000) }),
     ...(!shellUi && surface.tabId !== undefined && { tabId: surface.tabId }),
     ...(!shellUi && surface.appId && { appId: surface.appId }),
     ...(url && { url }),

@@ -27,7 +27,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-let maxContextChars = 4000
+let maxContextChars = 6000
 let maxFieldChars = 600
 
 func emit(_ fields: [String: Any]) {

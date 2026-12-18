@@ -140,10 +140,53 @@ describe("first-party T3 Code (MCP-only) integration", () => {
       "t3code_jalebi", "mcp_call", "t3_project_list", "t3_environment_links", "t3_thread_launch", "t3_thread_send", "t3_thread_read",
       "T3McpWatcher", "do not poll t3_thread_wait", "T3 Code project for this thread: /repos/app", "eng → /repos/web",
       "Default worktree base for t3_thread_launch: origin/main", "Default provider: claudeAgent", "Default model: claude-opus-5-5",
-      "Keep customer replies in Helm.", "app (/repos/app)",
+      "Keep customer replies in Helm.", "app (projectId: p-app, root: /repos/app)", "web (projectId: p-web, root: /repos/web)",
+      "no need for mcp_list_tools",
+      't3_thread_launch { title, projectId, message?, workspaceStrategy?: { type: "worktree" | "root" | "existing_worktree", baseRef?, startFromOrigin? }, environmentId? }',
+      't3_thread_send { threadId, message, mode?: "auto" | "queue" | "steer" | "restart", environmentId? }',
+      't3_thread_read { threadId, view?: "messages" | "activity", limit?, environmentId? }',
+      "t3_thread_interrupt { threadId, environmentId? }", "t3_project_list { environmentId? }", "t3_environment_links {}",
     ]) expect(prompt).toContain(expected);
     expect(prompt).not.toContain("helm_t3_");
     expect(prompt).not.toMatch(/\bt3 CLI\b|local t3/i);
+  });
+});
+
+describe("T3 Code project list freshness", () => {
+  afterEach(() => cleanupDirs());
+
+  test("a warmed status (what daemon start() fires in the background) makes the first prompt name projects with ids", async () => {
+    const t = await startDaemon();
+    try {
+      (t.daemon.mcpClients as unknown as { callTool: (s: string, tool: string) => Promise<McpCallResult> }).callTool = async (_s, tool) =>
+        tool === "t3_project_list" ? text(PROJECTS) : text(LINKS);
+      await t.rpc("mcp.servers.register", { id: "t3code", transport: "http", url: "https://t3.test/mcp" });
+      // The server registers after startup here, so run the same warm-up start() fires.
+      await t.daemon.t3Code.status();
+      const { core } = t.daemon;
+      const role = core.getRole(core.getDefaultRoleId()!)!;
+      const prompt = t.daemon.t3Code.promptSection(role, core.createThread({ roleId: role.id }))!;
+      expect(prompt).toContain("Known T3 Code projects: app (projectId: p-app, root: /repos/app)");
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("an agent's own mcp_call t3_project_list refreshes the known projects", async () => {
+    const t = await startDaemon();
+    try {
+      (t.daemon.mcpClients as unknown as { callTool: (s: string, tool: string) => Promise<McpCallResult> }).callTool = async (_s, tool) =>
+        tool === "t3_project_list" ? text({ projects: [{ id: "p-new", title: "fresh", workspaceRoot: "/repos/fresh" }] }) : text(LINKS);
+      await t.rpc("mcp.servers.register", { id: "t3code", transport: "http", url: "https://t3.test/mcp" });
+      const { core, t3Code, tools } = t.daemon;
+      const role = core.getRole(core.getDefaultRoleId()!)!;
+      const thread = core.createThread({ roleId: role.id });
+      expect(t3Code.promptSection(role, thread)).not.toContain("p-new");
+      await tools.invoke("mcp_call", { server: "t3code", tool: "t3_project_list", arguments: {} }, { threadId: thread.id } as never);
+      expect(t3Code.promptSection(role, thread)).toContain("fresh (projectId: p-new, root: /repos/fresh)");
+    } finally {
+      await t.stop();
+    }
   });
 });
 

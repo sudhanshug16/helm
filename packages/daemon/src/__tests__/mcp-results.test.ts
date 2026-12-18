@@ -44,6 +44,39 @@ describe("MCP tools/call results", () => {
     expect((await call("fine")).isError).toBe(false);
   });
 
+  test("a large ariaSnapshot comes back as compact metadata plus a raw multi-line text block", async () => {
+    const aria = Array.from({ length: 400 }, (_, i) => `- listitem "Row ${i}":\n  - link "Open ${i}"`).join("\n");
+    const call = server({ snap: { requestId: "r3", ok: true, tabId: 7, url: "https://example.com/", ariaSnapshot: aria } });
+    const result = await call("snap");
+    expect(result.isError).toBe(false);
+    expect(result.content).toHaveLength(2);
+    const meta = JSON.parse(String(result.content[0]!.text));
+    expect(meta).toEqual({ requestId: "r3", ok: true, tabId: 7, url: "https://example.com/", ariaSnapshotChars: aria.length });
+    expect(String(result.content[0]!.text)).not.toContain("listitem");
+    expect(result.content[1]).toEqual({ type: "text", text: aria });
+    expect(String(result.content[1]!.text).split("\n").length).toBe(800);
+    expect(result.structuredContent).toBeUndefined();
+  });
+
+  test("a small ariaSnapshot keeps real newlines and full structuredContent", () => {
+    const aria = "- heading \"Hi\"\n- button \"Go\"";
+    const result = okResult({ requestId: "r4", ok: true, ariaSnapshot: aria });
+    expect(result.isError).toBe(false);
+    expect(result.content[1]).toEqual({ type: "text", text: aria });
+    expect(String(result.content[1]!.text)).toContain("\n");
+    expect(JSON.parse(String(result.content[0]!.text))).toEqual({ requestId: "r4", ok: true, ariaSnapshotChars: aria.length });
+    expect(result.structuredContent).toEqual({ requestId: "r4", ok: true, ariaSnapshot: aria });
+  });
+
+  test("an output with both a screenshot and an ariaSnapshot gets both extra blocks", () => {
+    const result = okResult({ ok: true, ariaSnapshot: "- a\n- b", screenshot: { mimeType: "image/png", base64: PNG } });
+    expect(result.content).toHaveLength(3);
+    expect(result.content[1]).toEqual({ type: "image", data: PNG, mimeType: "image/png" });
+    expect(result.content[2]).toEqual({ type: "text", text: "- a\n- b" });
+    expect(String(result.content[0]!.text)).not.toContain(PNG);
+    expect(JSON.stringify(result.structuredContent)).not.toContain(PNG);
+  });
+
   test("plain outputs are unchanged", () => {
     expect(okResult("hi")).toEqual({ content: [{ type: "text", text: "hi" }], structuredContent: { result: "hi" }, isError: false });
     expect(okResult([1, 2])).toMatchObject({ structuredContent: { result: [1, 2] }, isError: false });

@@ -39,7 +39,7 @@ import type { SlackConnector } from "../events/connectors/slack";
 import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
-import type { McpClientManager } from "../tools/mcp-client";
+import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3LaunchInfo, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
 import { compactMcpCallResult, compactToolSummary, promptToolNames } from "./mcp-compact";
@@ -61,6 +61,8 @@ export interface ToolServices {
   cancelRun?: (runId: string) => unknown;
   /** Watches T3 Code MCP runs started via `mcp_call` and wakes the calling thread when they settle. */
   t3McpWatcher?: T3McpWatcher;
+  /** Learns T3 Code projects from an agent's own `t3_project_list` calls (prompt context). */
+  t3Code?: { noteProjectList(serverId: string, args: Record<string, unknown> | undefined, raw: McpCallResult): void };
 }
 
 const T3_WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
@@ -994,8 +996,9 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       try {
         const helmAutoWatch = autoWatchT3(s, i.server, i.tool, raw, ctx);
         if (helmAutoWatch) out.helmAutoWatch = helmAutoWatch;
+        if (i.tool === "t3_project_list") s.t3Code?.noteProjectList(i.server, i.arguments, raw);
       } catch {
-        // Watching is best-effort; the call itself succeeded.
+        // Watching / project caching is best-effort; the call itself succeeded.
       }
       return out;
     },

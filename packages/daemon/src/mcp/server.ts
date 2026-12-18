@@ -181,23 +181,46 @@ type ToolCallResult = { content: Record<string, unknown>[]; structuredContent?: 
 /**
  * `tools/call` result for a tool that ran. Outputs reporting `ok: false` (e.g.
  * a failed browser action) are tool errors; a `screenshot` becomes a real MCP
- * image block next to the metadata instead of base64 inside JSON text.
- * `structuredContent` mirrors the text only for small outputs (see
- * `STRUCTURED_CONTENT_MAX_CHARS`).
+ * image block next to the metadata instead of base64 inside JSON text, and an
+ * `ariaSnapshot` becomes its own plain multi-line text block (instead of one
+ * giant JSON-escaped line, which defeats line-based grep/head over results a
+ * client spilled to disk). `structuredContent` mirrors the text only for small
+ * outputs (see `STRUCTURED_CONTENT_MAX_CHARS`).
  */
 export function okResult(output: unknown): ToolCallResult {
   const isError = isRecord(output) && output.ok === false;
-  const withStructured = (text: string, structured: Record<string, unknown>, extra: Record<string, unknown>[] = []): ToolCallResult => ({
-    content: [{ type: "text", text }, ...extra],
-    ...(text.length <= STRUCTURED_CONTENT_MAX_CHARS ? { structuredContent: structured } : {}),
-    isError,
-  });
-  if (isRecord(output) && isScreenshot(output.screenshot)) {
-    const { mimeType, base64 } = output.screenshot;
-    const meta = { ...output, screenshot: { mimeType, bytes: Math.floor((base64.length * 3) / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0) } };
-    return withStructured(JSON.stringify(meta), meta, [{ type: "image", data: base64, mimeType }]);
+  if (isRecord(output) && (isScreenshot(output.screenshot) || typeof output.ariaSnapshot === "string")) {
+    let meta: Record<string, unknown> = { ...output };
+    let full: Record<string, unknown> = { ...output };
+    const extra: Record<string, unknown>[] = [];
+    let extraChars = 0;
+    if (isScreenshot(output.screenshot)) {
+      const { mimeType, base64 } = output.screenshot;
+      const screenshot = { mimeType, bytes: Math.floor((base64.length * 3) / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0) };
+      meta = { ...meta, screenshot };
+      full = { ...full, screenshot };
+      extra.push({ type: "image", data: base64, mimeType });
+    }
+    if (typeof output.ariaSnapshot === "string") {
+      const aria = output.ariaSnapshot;
+      const { ariaSnapshot: _omit, ...rest } = meta;
+      meta = { ...rest, ariaSnapshotChars: aria.length };
+      extra.push({ type: "text", text: aria });
+      extraChars += aria.length;
+    }
+    const text = JSON.stringify(meta);
+    return {
+      content: [{ type: "text", text }, ...extra],
+      ...(text.length + extraChars <= STRUCTURED_CONTENT_MAX_CHARS ? { structuredContent: full } : {}),
+      isError,
+    };
   }
-  return withStructured(typeof output === "string" ? output : JSON.stringify(output), wrap(output));
+  const text = typeof output === "string" ? output : JSON.stringify(output);
+  return {
+    content: [{ type: "text", text }],
+    ...(text.length <= STRUCTURED_CONTENT_MAX_CHARS ? { structuredContent: wrap(output) } : {}),
+    isError,
+  };
 }
 
 const wrap = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : { result: v });

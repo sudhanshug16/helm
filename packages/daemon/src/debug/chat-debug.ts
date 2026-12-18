@@ -89,6 +89,7 @@ function runOf(r: AgentRun): ChatDebugRun {
     ...(r.error ? { error: r.error } : {}),
     inputTokens: r.inputTokens,
     outputTokens: r.outputTokens,
+    cachedTokens: r.cachedTokens,
     costUsd: r.estimatedCostUsd,
   };
 }

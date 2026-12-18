@@ -524,6 +524,7 @@ export class HelmDaemon {
       slackWorkspace: this.slackWorkspace,
       cancelRun: (runId) => this.runtime.cancelRun(runId),
       t3McpWatcher: this.t3McpWatcher,
+      t3Code: this.t3Code,
     });
     registerSelfConfigTools(this.tools, {
       core: this.core,
@@ -1120,6 +1121,8 @@ export class HelmDaemon {
     this.syncSharedPods();
     this.startTailscaleWatch();
     if (this.opts.background !== false) {
+      // Warm the T3 Code project list so the first chat turn's prompt already names projects (fire-and-forget).
+      if (this.t3Code.activeServer()) void this.t3Code.status().catch(() => undefined);
       this.mesh.start();
       this.autoCorrector.start();
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);

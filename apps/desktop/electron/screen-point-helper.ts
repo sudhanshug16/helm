@@ -15,7 +15,7 @@ import { bundledCandidates, firstExecutable } from "./sidecar";
 export const SCREEN_POINT_BINARY = "helm-screen-point";
 const DEFAULT_TIMEOUT_MS = 900;
 const MAX_TEXT = 600;
-const MAX_CONTEXT = 4000;
+const MAX_CONTEXT = 6000;
 
 /** An OS element under the cursor (macOS logical points). */
 export interface ScreenPointElementHit {

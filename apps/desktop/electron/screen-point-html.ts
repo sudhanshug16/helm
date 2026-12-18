@@ -985,13 +985,20 @@ ${POINT_MARKDOWN_JS}
 </html>`;
 
 /** Upper bound for text the DOM hit-test returns (matches the AX helper's context cap). */
-export const DOM_CONTEXT_MAX = 4000;
+export const DOM_CONTEXT_MAX = 6000;
 
 /**
  * DOM hit-test for Helm tabs / the shell, run via `executeJavaScript(InIsolatedWorld)`. `x` / `y`
  * are CSS px inside the page viewport. Resolves to `null` or
  * `{ rect, role, title, snippet, contextText, docTitle, url }` (rect in viewport CSS px).
  * Password fields never contribute their value.
+ *
+ * Context is generic (no site-specific selectors): besides the element's own text it
+ * reports the enclosing list entry / card ("Surrounding item": a semantic item, or a
+ * wrapper repeated among its siblings) and the nearest text-bearing neighbours
+ * ("Before" / "After"), found by walking up through wrapper `<div>`s until a level
+ * with siblings: modern apps nest each feed / list entry several levels deep, so the
+ * pointed node itself rarely has siblings.
  */
 export function buildDomHitScript(x: number, y: number): string {
   const px = Number.isFinite(x) ? Math.round(x) : -1;
@@ -1047,10 +1054,50 @@ export function buildDomHitScript(x: number, y: number): string {
     const heads = Array.from(table.querySelectorAll("thead th, tr:first-child th")).slice(0, 20).map(textOf).filter(Boolean);
     if (heads.length) add("Table columns: " + heads.join(" | "));
   }
-  const near = (start, dir) => { const out = []; let s = start; for (let k = 0; s && k < 3; k++) { s = dir < 0 ? s.previousElementSibling : s.nextElementSibling; const t = s && textOf(s); if (t) out.push(clip(t, 240)); } return out; };
-  const before = near(pick, -1), after = near(pick, 1);
-  if (before.length) add("Before: " + before.reverse().join(" · "));
-  if (after.length) add("After: " + after.join(" · "));
+  const ownFlat = flat(own);
+  const areaOf = (n) => { const b = n.getBoundingClientRect(); return b.width * b.height; };
+  const isItem = (n) => SEMANTIC.test(n.tagName) || /^(row|listitem|article|treeitem|option)$/.test(roleOf(n));
+  const sig = (n) => n.tagName + "|" + (typeof n.className === "string" ? n.className : "") + "|" + roleOf(n);
+  const repeated = (n) => {
+    const p = n.parentElement; if (!p) return false;
+    const strict = sig(n) + "|" + n.childElementCount, loose = typeof n.className === "string" && n.className.trim() ? sig(n) : "";
+    let seen = 0;
+    for (const c of p.children) {
+      if (c === n || seen > 24) continue; seen++;
+      if ((sig(c) + "|" + c.childElementCount === strict || loose && sig(c) === loose) && textOf(c)) return true;
+    }
+    return false;
+  };
+  // Enclosing list entry / card: a semantic item, or a wrapper repeated among its siblings.
+  let item = null;
+  for (let a = pick, k = 0; a && a !== doc.body && k < 8; k++, a = a.parentElement) {
+    if (areaOf(a) > VA * 0.35) break;
+    if (isItem(a) || repeated(a)) { item = a; break; }
+    if (textOf(a).length > 2400) break;
+  }
+  const itemText = item && item !== pick ? String(item.innerText !== undefined ? item.innerText : item.textContent || "").trim().replace(/\\n{3,}/g, "\\n\\n") : "";
+  const itemFlat = flat(itemText);
+  if (itemFlat && itemFlat !== ownFlat && itemFlat.length > ownFlat.length) add("Surrounding item:\\n" + clip(itemText, 1200));
+  const seenText = new Set([ownFlat, itemFlat].filter(Boolean));
+  const fresh = (t) => t && !seenText.has(t) && !(ownFlat && ownFlat.includes(t)) && !(itemFlat && itemFlat.includes(t));
+  const collect = (start, dir, max, len) => {
+    const out = []; let s = start;
+    for (let k = 0; s && k < 8 && out.length < max; k++) {
+      s = dir < 0 ? s.previousElementSibling : s.nextElementSibling;
+      if (!s || isSecret(s)) continue;
+      const t = textOf(s);
+      if (fresh(t)) { seenText.add(t); out.push(clip(t, len)); }
+    }
+    return out;
+  };
+  let before = [], after = [];
+  for (let a = item || pick, k = 0; a && a !== doc.body && k < 7; k++, a = a.parentElement) {
+    if (a !== pick && areaOf(a) > VA * 0.65) break;
+    before = collect(a, -1, 4, 400); after = collect(a, 1, 3, 300);
+    if (before.length || after.length) break;
+  }
+  if (before.length) add("Before:\\n" + before.reverse().map((t) => "- " + t).join("\\n"));
+  if (after.length) add("After:\\n" + after.map((t) => "- " + t).join("\\n"));
   let anc = pick.parentElement;
   for (let k = 0; anc && anc !== doc.body && k < 6; k++, anc = anc.parentElement) {
     const label = anc.getAttribute("aria-label") || anc.getAttribute("title");

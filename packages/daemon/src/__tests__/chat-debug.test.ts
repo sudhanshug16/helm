@@ -105,6 +105,14 @@ describe("chat debug: Agent threads", () => {
     expect(final?.toolCalls[0]).toMatchObject({ id: "toolu_hang", status: "succeeded", output: { rows: 3 } });
     expect(final?.toolCalls[0]?.durationMs).toBeGreaterThanOrEqual(0);
     expect(done.markdown).toContain(`Idle. Last run \`${runId}\` completed`);
+
+    // Prompt-cache hits are reported per run, in the snapshot and the runs table.
+    t.daemon.core.updateRunTokens(runId, { inputTokens: 1000, outputTokens: 50, cachedTokens: 800 });
+    const cached = await t.rpc<ChatDebugInspectResult>("debug.inspectChat", { ref: threadId });
+    const run = ChatDebugSnapshotSchema.parse(cached.snapshot).runs.find((r) => r.id === runId);
+    expect(run?.cachedTokens).toBe(800);
+    expect(run?.inputTokens).toBeGreaterThanOrEqual(1000);
+    expect(cached.markdown).toContain("(800 cached)");
   });
 
   test("bad and unknown refs fail cleanly", async () => {

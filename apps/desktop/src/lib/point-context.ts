@@ -56,7 +56,7 @@ export interface PointScreenshot {
 export const POINT_CONTEXT_OPEN = "<helm_point_context>";
 export const POINT_CONTEXT_CLOSE = "</helm_point_context>";
 /** Cap for the element / surrounding context text inside the block. */
-export const POINT_CONTEXT_MAX = 4000;
+export const POINT_CONTEXT_MAX = 6000;
 
 const one = (text: string | undefined, max = 160): string => {
   const flat = (text ?? "").replace(/\s+/g, " ").trim();

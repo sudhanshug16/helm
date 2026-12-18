@@ -75,7 +75,7 @@ describe("helm-screen-point Swift helper", () => {
     expect(swift).toContain("kAXTrustedCheckOptionPrompt");
     for (const cmd of ['case "perm":', 'case "prompt":', 'case "hit":']) expect(swift).toContain(cmd);
     for (const field of ['"appName"', '"bundleId"', '"windowTitle"', '"snippet"', '"contextText"', '"bounds"', '"role"']) expect(swift).toContain(field);
-    expect(swift).toContain("let maxContextChars = 4000");
+    expect(swift).toContain("let maxContextChars = 6000");
     // Responses flushed per line; never outlives Helm.
     expect(swift).toContain("fflush(stdout)");
     expect(swift).toContain("makeProcessSource");
@@ -135,7 +135,7 @@ describe("ScreenPointHelper protocol", () => {
     expect(normalizeHit({ role: "AXButton", bounds: { x: 1, y: 2, width: 0, height: 5 } })).toEqual({ role: "AXButton" });
     expect(normalizeHit({ bounds: { x: "1", y: 2, width: 3, height: 4 } })).toEqual({ role: "AXUnknown" });
     const capped = normalizeHit({ role: "AXTextArea", contextText: "x".repeat(10_000), title: "t".repeat(2000) }) as { contextText: string; title: string };
-    expect(capped.contextText.length).toBe(4000);
+    expect(capped.contextText.length).toBe(6000);
     expect(capped.title.length).toBe(600);
     expect(normalizeHit("nope")).toBeNull();
   });
@@ -403,6 +403,74 @@ describe("Point targets + mini-chat state", () => {
     expect(POINT_POPOVER_HTML).toContain("Open in Helm");
     expect(POINT_POPOVER_HTML).toContain("border-radius: 18px");
     expect(POINT_POPOVER_HTML).not.toContain("<select");
+  });
+
+  test("DOM hit-test captures surrounding item and Before/After through nested wrapper divs", () => {
+    type Rect = { left: number; top: number; width: number; height: number };
+    class FakeEl {
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      value = "";
+      type = "";
+      constructor(public tagName: string, public className = "", public ownText = "", public attrs: Record<string, string> = {}, public rect: Rect = { left: 0, top: 0, width: 600, height: 40 }) {}
+      add(...kids: FakeEl[]) { for (const k of kids) { k.parentElement = this; this.children.push(k); } return this; }
+      get childElementCount() { return this.children.length; }
+      get innerText(): string { return this.children.length ? this.children.map((c) => c.innerText).filter(Boolean).join("\n") : this.ownText; }
+      get textContent() { return this.innerText; }
+      get previousElementSibling(): FakeEl | null { const sib = this.parentElement?.children; return sib ? sib[sib.indexOf(this) - 1] ?? null : null; }
+      get nextElementSibling(): FakeEl | null { const sib = this.parentElement?.children; return sib ? sib[sib.indexOf(this) + 1] ?? null : null; }
+      getBoundingClientRect() { return this.rect; }
+      getAttribute(k: string) { return this.attrs[k] ?? null; }
+      hasAttribute(k: string) { return k in this.attrs; }
+      closest(sel: string) { let n: FakeEl | null = this; while (n) { if (n.tagName.toLowerCase() === sel) return n; n = n.parentElement; } return null; }
+    }
+    const el = (tag: string, cls = "", text = "", attrs: Record<string, string> = {}) => new FakeEl(tag, cls, text, attrs);
+    const run = (body: FakeEl, target: FakeEl) => {
+      const doc = { body, documentElement: new FakeEl("HTML"), title: "Feed", elementFromPoint: () => target, getSelection: () => ({ toString: () => "" }) };
+      const fn = new Function("document", "innerWidth", "innerHeight", "location", `return ${buildDomHitScript(100, 100)};`);
+      return fn(doc, 1000, 800, { href: "https://app.example/feed" }) as { contextText: string; role: string };
+    };
+
+    // A virtualized feed: each entry is row > inner > content > [author, body > p]; the pointed <p> has no siblings.
+    const bodyEl = el("BODY");
+    const feed = el("DIV", "feed", "", { "aria-label": "Team feed" });
+    feed.rect = { left: 0, top: 0, width: 1000, height: 3000 };
+    bodyEl.add(feed);
+    const msgs = [["Ana", "Kickoff notes are up"], ["Ben", "Reviewed the draft"], ["Cy", "Can we ship Friday?"], ["Dee", "Friday works for me"], ["Eli", "I will update the plan"], ["Fay", "Thanks all"]];
+    let target!: FakeEl;
+    for (const [who, what] of msgs) {
+      const p = el("P", "", what);
+      feed.add(el("DIV", "row").add(el("DIV", "inner").add(el("DIV", "content").add(el("SPAN", "author", who!), el("DIV", "body").add(p)))));
+      if (who === "Cy") target = p;
+    }
+    const pw = el("INPUT"); pw.type = "password"; pw.value = "hunter2";
+    feed.add(pw);
+    const hit = run(bodyEl, target);
+    const ctx = hit.contextText;
+    expect(ctx).toContain("Element text:\nCan we ship Friday?");
+    expect(ctx).toContain("Surrounding item:\nCy\nCan we ship Friday?");
+    expect(ctx).toContain("Before:\n- Ana Kickoff notes are up\n- Ben Reviewed the draft");
+    expect(ctx).toContain("After:\n- Dee Friday works for me\n- Eli I will update the plan\n- Fay Thanks all");
+    expect(ctx).toContain("Inside: Team feed");
+    expect(ctx).not.toContain("hunter2");
+    expect(ctx.indexOf("Before:")).toBeLessThan(ctx.indexOf("After:"));
+
+    // Semantic list items nested inside a classless wrapper: neighbours come from the <li> level.
+    const body2 = el("BODY");
+    const list = el("UL");
+    list.rect = { left: 0, top: 0, width: 1000, height: 3000 };
+    body2.add(el("DIV").add(list));
+    let button!: FakeEl;
+    for (const name of ["Fix login bug", "Add dark mode", "Bump deps"]) {
+      const b = el("BUTTON", "", "Open", { "aria-label": `Open ${name}` });
+      list.add(el("LI").add(el("DIV").add(el("DIV").add(el("SPAN", "", name), b))));
+      if (name === "Add dark mode") button = b;
+    }
+    const hit2 = run(body2, button);
+    expect(hit2.role).toBe("button");
+    expect(hit2.contextText).toContain("Surrounding item:\nAdd dark mode\nOpen");
+    expect(hit2.contextText).toContain("Before:\n- Fix login bug Open");
+    expect(hit2.contextText).toContain("After:\n- Bump deps Open");
   });
 
   test("mini-chat snapshot: question without its block, live stream, tool status, waiting and failures", () => {

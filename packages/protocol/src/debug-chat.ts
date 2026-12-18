@@ -149,6 +149,8 @@ export const ChatDebugRunSchema = z.object({
   error: z.string().optional(),
   inputTokens: z.number().nonnegative().optional(),
   outputTokens: z.number().nonnegative().optional(),
+  /** Prompt tokens served from the provider's prompt cache (subset of `inputTokens` where the harness reports it). */
+  cachedTokens: z.number().int().nonnegative().optional(),
   costUsd: z.number().nonnegative().optional(),
 });
 export type ChatDebugRun = z.infer<typeof ChatDebugRunSchema>;
@@ -480,7 +482,7 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
     out.push("| --- | --- | --- | --- | --- | --- | --- |");
     for (const r of s.runs) {
       const note = oneLine(r.error ? `⚠ ${r.error}` : r.summary, 160).replace(/\|/g, "\\|");
-      out.push(`| \`${r.id}\` | ${r.status} | ${r.startedAt ?? ""} | ${fmtDuration(r.durationMs)} | ${r.inputTokens ?? 0}/${r.outputTokens ?? 0} | ${r.costUsd !== undefined ? `$${r.costUsd.toFixed(4)}` : ""} | ${note} |`);
+      out.push(`| \`${r.id}\` | ${r.status} | ${r.startedAt ?? ""} | ${fmtDuration(r.durationMs)} | ${r.inputTokens ?? 0}/${r.outputTokens ?? 0}${r.cachedTokens ? ` (${r.cachedTokens} cached)` : ""} | ${r.costUsd !== undefined ? `$${r.costUsd.toFixed(4)}` : ""} | ${note} |`);
     }
     out.push("");
   }

@@ -239,6 +239,17 @@ export class T3CodeIntegration {
     return { config, status: await this.status(true), server };
   }
 
+  /**
+   * Learn the project list from an agent's own `mcp_call t3_project_list` on the
+   * active T3 server (same machine: no `environmentId`), so later prompts list them.
+   */
+  noteProjectList(serverId: string, args: Record<string, unknown> | undefined, raw: McpCallResult): void {
+    if (raw.isError || (args && args.environmentId)) return;
+    if (this.activeServer()?.id !== serverId) return;
+    const parsed = parseT3Projects(t3McpPayload(raw));
+    if (parsed.length) this.knownProjects = parsed;
+  }
+
   private matchProject(key: string, projects: readonly T3CodeProject[]): T3CodeProject | undefined {
     const trimmed = key.trim();
     if (!trimmed) return undefined;
@@ -284,11 +295,12 @@ export class T3CodeIntegration {
       "## T3 Code delegation",
       `T3 Code is connected through the MCP server${many ? "s" : ""} ${named}${many ? `; use ${primary} unless the project lives elsewhere` : ""}.`,
       `For coding, PR, merge, debugging, and repository tasks, delegate to T3 Code with mcp_call on ${primary}: t3_project_list to find the project, t3_environment_links to see linked machines (pass a link's environmentId to act on that machine), t3_thread_launch to start work, t3_thread_send for follow-ups, and t3_thread_read to read results.`,
+      `Call these directly with mcp_call (no need for mcp_list_tools). Arguments: t3_thread_launch { title, projectId, message?, workspaceStrategy?: { type: "worktree" | "root" | "existing_worktree", baseRef?, startFromOrigin? }, environmentId? }; t3_thread_send { threadId, message, mode?: "auto" | "queue" | "steer" | "restart", environmentId? }; t3_thread_read { threadId, view?: "messages" | "activity", limit?, environmentId? }; t3_thread_interrupt { threadId, environmentId? }; t3_project_list { environmentId? }; t3_environment_links {}.`,
       "Helm's T3McpWatcher automatically watches every t3_thread_launch and t3_thread_send run, links any opened PR onto the Helm task, and wakes this thread once all work finishes. Share the T3 thread link and end your turn; do not poll t3_thread_wait.",
       "PR & CI tools on T3 Code MCP: do NOT call pull_request_read, pull_request_list, pull_request_create, pull_request_update, pull_request_respond, pull_request_review, pull_request_merge, ci_logs, or ci_rerun directly from Helm — T3 Code rejects external MCP clients without a T3 thread context. Use list_thread_pull_requests (with threadId) to list a thread's PRs, or ask the T3 thread via t3_thread_send to check CI, read/address reviews, or merge. Use helm_task_update (patch.pr) whenever you need to link or update a task's PR.",
       project && `T3 Code project for this thread: ${project}`,
       mappings.length > 0 && `Project map (Helm project or repo → T3 project): ${mappings.map(([k, v]) => `${k} → ${v}`).join("; ")}`,
-      this.knownProjects.length > 0 && `Known T3 Code projects: ${this.knownProjects.slice(0, 12).map((p) => p.workspaceRoot ? `${p.title} (${p.workspaceRoot})` : p.title).join(", ")}`,
+      this.knownProjects.length > 0 && `Known T3 Code projects: ${this.knownProjects.slice(0, 12).map((p) => `${p.title} (projectId: ${p.id}${p.workspaceRoot ? `, root: ${p.workspaceRoot}` : ""})`).join(", ")}`,
       config.defaultWorktree && `Default worktree base for t3_thread_launch: ${config.defaultWorktree}`,
       config.defaultProvider && `Default provider: ${config.defaultProvider}`,
       config.defaultModel && `Default model: ${config.defaultModel}`,
