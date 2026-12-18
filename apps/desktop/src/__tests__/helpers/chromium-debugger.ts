@@ -104,25 +104,45 @@ export class ChromiumPageDebugger implements RelayDebugger {
 export class TestChromium {
   private constructor(private readonly proc: ChildProcess, private readonly httpBase: string, private readonly dataDir: string) {}
 
-  static async launch(executable: string): Promise<TestChromium> {
+  private static async launchOnce(executable: string, timeoutMs: number): Promise<TestChromium> {
     const dataDir = mkdtempSync(join(tmpdir(), "helm-relay-test-"));
+    const env = { ...process.env };
+    // Strip broken container D-Bus addresses so Chromium doesn't spin in dbus/bus.cc reconnect retries.
+    delete env.DBUS_SESSION_BUS_ADDRESS;
+    delete env.DBUS_SYSTEM_BUS_ADDRESS;
     const proc = spawn(executable, [
       "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${dataDir}`, "--no-first-run",
       "--no-default-browser-check", "--disable-gpu", "--disable-dev-shm-usage", "--window-size=1280,720",
-      "--no-sandbox", "about:blank",
-    ], { stdio: ["ignore", "ignore", "pipe"] });
-    const wsUrl = await new Promise<string>((resolve, reject) => {
-      let buffer = "";
-      const timer = setTimeout(() => reject(new Error(`Chromium did not start: ${buffer}`)), 15_000);
-      proc.stderr!.on("data", (chunk: Buffer) => {
-        buffer += chunk.toString();
-        const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer);
-        if (match) { clearTimeout(timer); resolve(match[1]!); }
+      "--no-sandbox", "--password-store=basic", "--use-mock-keychain", "--disable-background-networking",
+      "--disable-extensions", "--disable-sync", "--disable-default-apps", "--metrics-recording-only",
+      "--mute-audio", "about:blank",
+    ], { stdio: ["ignore", "ignore", "pipe"], env });
+    try {
+      const wsUrl = await new Promise<string>((resolve, reject) => {
+        let buffer = "";
+        const timer = setTimeout(() => reject(new Error(`Chromium did not start: ${buffer}`)), timeoutMs);
+        proc.stderr!.on("data", (chunk: Buffer) => {
+          buffer += chunk.toString();
+          const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer);
+          if (match) { clearTimeout(timer); resolve(match[1]!); }
+        });
+        proc.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Chromium exited (${code}): ${buffer}`)); });
       });
-      proc.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Chromium exited (${code}): ${buffer}`)); });
-    });
-    const url = new URL(wsUrl);
-    return new TestChromium(proc, `http://${url.host}`, dataDir);
+      const url = new URL(wsUrl);
+      return new TestChromium(proc, `http://${url.host}`, dataDir);
+    } catch (error) {
+      try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+      try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  static async launch(executable: string): Promise<TestChromium> {
+    try {
+      return await TestChromium.launchOnce(executable, 20_000);
+    } catch {
+      return await TestChromium.launchOnce(executable, 25_000);
+    }
   }
 
   async newPage(url = "about:blank"): Promise<ChromiumPageDebugger> {
