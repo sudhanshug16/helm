@@ -311,9 +311,9 @@ export const DaemonMethods = {
   "automations.renderUi": system(DaemonSystemMethods["automations.renderUi"], (p, d) => d.automationRunner.renderUi(p.id, p.params)),
   "automations.runUiAction": system(DaemonSystemMethods["automations.runUiAction"], (p, d) => d.automationRunner.runUiAction(p.id, p.action, p.payload, p.params)),
   "automations.runs": system(DaemonSystemMethods["automations.runs"], (p, d) => ({ items: d.core.automationRuns.list(p) })),
-  "automations.publish": system(DaemonSystemMethods["automations.publish"], (p, d) => {
+  "automations.publish": system(DaemonSystemMethods["automations.publish"], async (p, d) => {
     // A failed push is retried by the next hub git sync; the local publish commit stands.
-    const res = d.automationStore.publishToShared(p.id, d.hubClient.gitSync(), p.message);
+    const res = await d.automationStore.publishToShared(p.id, d.hubClient.gitSync(), p.message);
     if (res.error) d.logger.warn("automation publish push failed; will retry on next hub sync", { automationId: p.id, error: res.error });
     return { manifest: res.manifest, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
   }),

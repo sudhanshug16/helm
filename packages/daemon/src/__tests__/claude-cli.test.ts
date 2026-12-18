@@ -497,8 +497,8 @@ describe("ClaudeCliRunner", () => {
 });
 
 describe("probeClaudeCliModels", () => {
-  test("lists aliases + Anthropic models with efforts from --help", () => {
-    const res = probeClaudeCliModels({ env: { PATH: BIN, HOME: work }, command: CLAUDE });
+  test("lists aliases + Anthropic models with efforts from --help", async () => {
+    const res = await probeClaudeCliModels({ env: { PATH: BIN, HOME: work }, command: CLAUDE });
     expect(res.version).toBe("2.1.341");
     expect(res.efforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
     const ids = res.models.map((m) => m.id);
@@ -509,9 +509,9 @@ describe("probeClaudeCliModels", () => {
     for (const m of res.models) expect(m.efforts).toEqual(res.efforts);
   });
 
-  test("finds `claude` on PATH and throws when absent", () => {
-    expect(probeClaudeCliModels({ env: { PATH: BIN, HOME: work } }).models.length).toBeGreaterThan(4);
-    expect(() => probeClaudeCliModels({ env: { PATH: join(work, "empty"), HOME: join(work, "nohome") } })).toThrow(/not found/);
+  test("finds `claude` on PATH and throws when absent", async () => {
+    expect((await probeClaudeCliModels({ env: { PATH: BIN, HOME: work } })).models.length).toBeGreaterThan(4);
+    await expect(probeClaudeCliModels({ env: { PATH: join(work, "empty"), HOME: join(work, "nohome") } })).rejects.toThrow(/not found/);
   });
 
   test("parseClaudeHelpEfforts reads wrapped help text", () => {

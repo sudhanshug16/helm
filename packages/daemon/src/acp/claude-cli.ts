@@ -31,7 +31,7 @@ import {
   type MessageId,
   type ToolCall,
 } from "@helm/protocol";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -821,18 +821,24 @@ export function parseClaudeHelpEfforts(help: string): ReasoningEffort[] | undefi
  * the binary's `--help` (falls back to the verified 2.1.x set). Throws if the
  * binary is missing.
  */
-export function probeClaudeCliModels(opts: { env?: Env; command?: string; timeoutMs?: number } = {}): ClaudeCliModels {
+export async function probeClaudeCliModels(opts: { env?: Env; command?: string; timeoutMs?: number } = {}): Promise<ClaudeCliModels> {
   const env = { ...(opts.env ?? process.env) };
   for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
   const want = opts.command ?? CLAUDE_CLI_COMMAND;
   const found = findExecutable(want, env);
   if (!found) throw new Error(`Claude Code: \`${want}\` was not found on PATH`);
-  const run = (args: string[]) => {
-    const r = spawnSync(found.path, args, { env: childEnv(env, found.path), encoding: "utf8", timeout: opts.timeoutMs ?? 10_000 });
-    return r.status === 0 ? `${r.stdout ?? ""}` : undefined;
-  };
-  const version = run(["--version"])?.trim().split(/\s+/)[0];
-  const help = run(["--help"]);
+  // Non-blocking: a wedged CLI must never freeze helmd's event loop.
+  const run = (args: string[]) =>
+    new Promise<string | undefined>((resolve) => {
+      execFile(
+        found.path,
+        args,
+        { env: childEnv(env, found.path), encoding: "utf8", timeout: opts.timeoutMs ?? 10_000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => resolve(err ? undefined : `${stdout ?? ""}`),
+      );
+    });
+  const [versionOut, help] = await Promise.all([run(["--version"]), run(["--help"])]);
+  const version = versionOut?.trim().split(/\s+/)[0];
   const efforts = (help && parseClaudeHelpEfforts(help)) || [...CLAUDE_CLI_EFFORTS];
   const seen = new Set<string>();
   const models: AcpModelOption[] = [];

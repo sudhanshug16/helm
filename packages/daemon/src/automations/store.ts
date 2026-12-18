@@ -57,28 +57,80 @@ export interface GitResult {
 /** Runs `git` with args in `cwd` and extra env (credentials travel only through env, never argv). */
 export type GitRunner = (args: string[], cwd: string, env?: Record<string, string>) => GitResult;
 
+/**
+ * Async variant used for remote (network) git commands, so a slow or stalled hub never blocks
+ * helmd's event loop. Implementations must resolve (never hang) within `timeoutMs`.
+ */
+export type GitAsyncRunner = (args: string[], cwd: string, env?: Record<string, string>, timeoutMs?: number) => Promise<GitResult>;
+
+/** Hard cap for one local (synchronous) git command. */
+const LOCAL_GIT_TIMEOUT_MS = 10_000;
+/** Hard cap for one remote (async) git command. */
+export const REMOTE_GIT_TIMEOUT_MS = 30_000;
+
+function gitEnv(env: Record<string, string>): Record<string, string | undefined> {
+  return childEnv({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", ...env });
+}
+
 export const defaultGitRunner: GitRunner = (args, cwd, env = {}) => {
   try {
     const proc = Bun.spawnSync(["git", ...args], {
       cwd,
-      env: childEnv({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", ...env }),
+      env: gitEnv(env),
       stdout: "pipe",
       stderr: "pipe",
+      timeout: LOCAL_GIT_TIMEOUT_MS,
     });
+    const timedOut = proc.exitedDueToTimeout === true;
     return {
-      ok: proc.exitCode === 0,
-      code: proc.exitCode ?? -1,
+      ok: proc.exitCode === 0 && !timedOut,
+      code: timedOut ? -1 : proc.exitCode ?? -1,
       stdout: proc.stdout?.toString() ?? "",
-      stderr: proc.stderr?.toString() ?? "",
+      stderr: timedOut ? "git timed out" : proc.stderr?.toString() ?? "",
     };
   } catch (e) {
     return { ok: false, code: -1, stdout: "", stderr: (e as Error).message };
   }
 };
 
+/** Non-blocking `git` via `Bun.spawn`; kills the child and reports `git timed out` past `timeoutMs`. */
+export const defaultGitAsyncRunner: GitAsyncRunner = async (args, cwd, env = {}, timeoutMs = REMOTE_GIT_TIMEOUT_MS) => {
+  let proc: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
+  try {
+    proc = Bun.spawn(["git", ...args], { cwd, env: gitEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  } catch (e) {
+    return { ok: false, code: -1, stdout: "", stderr: (e as Error).message };
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+  try {
+    const done = Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    const outcome = await Promise.race([done, timedOut]);
+    if (outcome === "timeout") {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      done.catch(() => undefined);
+      return { ok: false, code: -1, stdout: "", stderr: "git timed out" };
+    }
+    const [code, stdout, stderr] = outcome;
+    return { ok: code === 0, code, stdout, stderr };
+  } catch (e) {
+    return { ok: false, code: -1, stdout: "", stderr: (e as Error).message };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 /** Flags applied to every git command so user hooks / signing / pagers never interfere. */
 const GIT_BASE = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.pager=cat"];
 const GIT_AUTHOR = ["-c", "user.name=Helm", "-c", "user.email=helm@localhost"];
+/** Remote commands abort when a (half-open, post sleep/wake) connection moves <1 B/s for 20 s. */
+const GIT_REMOTE = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=20"];
 const BRANCH = "main";
 const MANIFEST_FILE = "automation.json";
 /** Workspace directory holding `personal/` and `shared/` automations. */
@@ -92,6 +144,11 @@ export interface AutomationStoreOptions {
   dataDir: string;
   logger?: Logger;
   git?: GitRunner;
+  /**
+   * Runner for remote git commands (`ls-remote` / `fetch` / `push`). Defaults to wrapping an
+   * injected `git` (tests), else `defaultGitAsyncRunner`.
+   */
+  gitAsync?: GitAsyncRunner;
   clock?: () => Date;
   /** Non-secret Helm config exported to `config/` before each sync. */
   configSnapshot?: () => Record<string, unknown>;
@@ -130,6 +187,9 @@ export class AutomationStore {
   readonly sharedDir: string;
   readonly configDir: string;
   private readonly git: GitRunner;
+  private readonly gitAsync: GitAsyncRunner;
+  /** Serializes Hub sync / publish so concurrent calls never race on `.git/index.lock`. */
+  private gitQueue: Promise<unknown> = Promise.resolve();
   private gitOk?: boolean;
   private adoptedLayout = false;
 
@@ -139,6 +199,8 @@ export class AutomationStore {
     this.sharedDir = join(this.root, WORKSPACE_DIR, "shared");
     this.configDir = join(this.root, "config");
     this.git = opts.git ?? defaultGitRunner;
+    const injected = opts.git;
+    this.gitAsync = opts.gitAsync ?? (injected ? async (args, cwd, env) => injected(args, cwd, env) : defaultGitAsyncRunner);
     this.adoptPreviousLayout();
     for (const dir of [this.personalDir, this.sharedDir, this.configDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.ensureRepo(this.root, [`${WORKSPACE_DIR}/shared/`]);
@@ -196,6 +258,18 @@ export class AutomationStore {
 
   private run(args: string[], cwd: string, env?: Record<string, string>): GitResult {
     return this.git([...GIT_BASE, ...args], cwd, env);
+  }
+
+  /** Remote git command (network): async + timeout-bounded so it never blocks the event loop. */
+  private runRemote(args: string[], cwd: string, env?: Record<string, string>): Promise<GitResult> {
+    return this.gitAsync([...GIT_BASE, ...GIT_REMOTE, ...args], cwd, env, REMOTE_GIT_TIMEOUT_MS);
+  }
+
+  /** Run `fn` after every previously queued Hub git operation settles. */
+  private enqueueGit<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.gitQueue.then(fn, fn);
+    this.gitQueue = next.catch(() => undefined);
+    return next;
   }
 
   /** `git init` a directory (idempotent); returns false when git is unusable. */
@@ -426,7 +500,11 @@ export class AutomationStore {
    * Move a personal automation into the shared org directory (scope `shared`) and commit it there.
    * With `hubSync`, the shared repo is pushed to the org remote right away.
    */
-  publishToShared(id: string, hubSync?: AutomationHubSync, message?: string): { manifest: AutomationManifest; commitSha?: string; pushed: boolean; error?: string } {
+  publishToShared(id: string, hubSync?: AutomationHubSync, message?: string): Promise<{ manifest: AutomationManifest; commitSha?: string; pushed: boolean; error?: string }> {
+    return this.enqueueGit(() => this.publishToSharedNow(id, hubSync, message));
+  }
+
+  private async publishToSharedNow(id: string, hubSync?: AutomationHubSync, message?: string): Promise<{ manifest: AutomationManifest; commitSha?: string; pushed: boolean; error?: string }> {
     const source = this.readFrom("personal", id);
     if (!source) {
       const shared = this.readFrom("shared", id);
@@ -436,7 +514,9 @@ export class AutomationStore {
     const from = join(this.personalDir, id);
     const to = join(this.sharedDir, id);
     this.ensureRepo(this.sharedDir);
-    if (hubSync) this.pullRepo(this.sharedDir, hubSync.identity.gitOrgRepoUrl, hubSync);
+    if (hubSync) await this.pullRepo(this.sharedDir, hubSync.identity.gitOrgRepoUrl, hubSync);
+    // The personal copy may have moved while the pull was in flight.
+    if (!existsSync(join(from, MANIFEST_FILE))) throw new HelmError("not_found", `personal automation not found: ${id}`);
     rmSync(to, { recursive: true, force: true });
     cpSync(from, to, { recursive: true });
     const manifest = AutomationManifestSchema.parse({ ...source.manifest, scope: "shared", updatedAt: this.now() });
@@ -449,7 +529,7 @@ export class AutomationStore {
     let pushed = false;
     let error: string | undefined;
     if (hubSync?.identity.gitOrgRepoUrl) {
-      const push = this.pushRepo(this.sharedDir, hubSync.identity.gitOrgRepoUrl, hubSync);
+      const push = await this.pushRepo(this.sharedDir, hubSync.identity.gitOrgRepoUrl, hubSync);
       pushed = push.ok;
       if (!push.ok) error = push.error;
     }
@@ -564,7 +644,11 @@ export class AutomationStore {
    * against the org repo. Credentials go through `GIT_CONFIG_*` env vars as a one-off
    * `http.extraHeader`, so they never land in `.git/config`, argv, or logs.
    */
-  syncWithHub(config: HubConfig, apiKey: string, identity: HubIdentity): AutomationSyncResult {
+  syncWithHub(config: HubConfig, apiKey: string, identity: HubIdentity): Promise<AutomationSyncResult> {
+    return this.enqueueGit(() => this.syncWithHubNow(config, apiKey, identity));
+  }
+
+  private async syncWithHubNow(config: HubConfig, apiKey: string, identity: HubIdentity): Promise<AutomationSyncResult> {
     const sync: AutomationHubSync = { config, apiKey, identity };
     const result: AutomationSyncResult = { ok: true, personal: { pulled: false, pushed: false }, shared: { pulled: false, pushed: false } };
     if (!this.ensureRepo(this.root)) {
@@ -572,17 +656,17 @@ export class AutomationStore {
     }
     this.exportConfig();
     if (identity.gitUserRepoUrl) {
-      const pull = this.pullRepo(this.root, identity.gitUserRepoUrl, sync);
+      const pull = await this.pullRepo(this.root, identity.gitUserRepoUrl, sync);
       result.personal.pulled = pull.ok;
-      const push = pull.ok ? this.pushRepo(this.root, identity.gitUserRepoUrl, sync) : { ok: false, error: pull.error };
+      const push = pull.ok ? await this.pushRepo(this.root, identity.gitUserRepoUrl, sync) : { ok: false, error: pull.error };
       result.personal.pushed = push.ok;
       if (!push.ok) result.personal.error = push.error;
     }
     if (identity.gitOrgRepoUrl) {
       this.ensureRepo(this.sharedDir);
-      const pull = this.pullRepo(this.sharedDir, identity.gitOrgRepoUrl, sync);
+      const pull = await this.pullRepo(this.sharedDir, identity.gitOrgRepoUrl, sync);
       result.shared.pulled = pull.ok;
-      const push = pull.ok ? this.pushRepo(this.sharedDir, identity.gitOrgRepoUrl, sync) : { ok: false, error: pull.error };
+      const push = pull.ok ? await this.pushRepo(this.sharedDir, identity.gitOrgRepoUrl, sync) : { ok: false, error: pull.error };
       result.shared.pushed = push.ok;
       if (!push.ok) result.shared.error = push.error;
     }
@@ -599,13 +683,13 @@ export class AutomationStore {
   }
 
   /** Fetch `main` from `url` and merge it (local changes win conflicts). An empty remote is fine. */
-  private pullRepo(repo: string, url: string, sync: AutomationHubSync): { ok: boolean; error?: string } {
+  private async pullRepo(repo: string, url: string, sync: AutomationHubSync): Promise<{ ok: boolean; error?: string }> {
     if (!url) return { ok: true };
     const env = this.authEnv(sync);
-    const ls = this.run(["ls-remote", "--heads", url, BRANCH], repo, env);
+    const ls = await this.runRemote(["ls-remote", "--heads", url, BRANCH], repo, env);
     if (!ls.ok) return { ok: false, error: scrubGitOutput(ls.stderr || "git ls-remote failed") };
     if (!ls.stdout.trim()) return { ok: true };
-    const fetch = this.run(["fetch", "-q", url, `${BRANCH}:refs/remotes/hub/${BRANCH}`], repo, env);
+    const fetch = await this.runRemote(["fetch", "-q", url, `${BRANCH}:refs/remotes/hub/${BRANCH}`], repo, env);
     if (!fetch.ok) return { ok: false, error: scrubGitOutput(fetch.stderr || "git fetch failed") };
     if (!this.head(repo)) {
       const reset = this.run(["reset", "-q", "--hard", `refs/remotes/hub/${BRANCH}`], repo);
@@ -622,9 +706,9 @@ export class AutomationStore {
     return { ok: true };
   }
 
-  private pushRepo(repo: string, url: string, sync: AutomationHubSync): { ok: boolean; error?: string } {
+  private async pushRepo(repo: string, url: string, sync: AutomationHubSync): Promise<{ ok: boolean; error?: string }> {
     if (!url || !this.head(repo)) return { ok: true };
-    const push = this.run(["push", "-q", url, `HEAD:refs/heads/${BRANCH}`], repo, this.authEnv(sync));
+    const push = await this.runRemote(["push", "-q", url, `HEAD:refs/heads/${BRANCH}`], repo, this.authEnv(sync));
     return push.ok ? { ok: true } : { ok: false, error: scrubGitOutput(push.stderr || "git push failed") };
   }
 }

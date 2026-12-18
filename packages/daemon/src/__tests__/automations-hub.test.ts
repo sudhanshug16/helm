@@ -12,7 +12,7 @@ import { LlmRouter, MockLlmProvider, type LlmRequest, type ProviderContext } fro
 import { AutomationCronRunner } from "../automations/cron";
 import { findNPlusOneCalls, lintAutomationCode } from "../automations/lint";
 import { AutomationRunner } from "../automations/runner";
-import { AutomationStore } from "../automations/store";
+import { AutomationStore, defaultGitAsyncRunner, type GitResult } from "../automations/store";
 import { SecretStore } from "../secrets";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { cleanupDirs, startDaemon } from "./helpers";
@@ -277,7 +277,7 @@ describe("AutomationStore", () => {
     expect(store.get("demo")?.manifest.id).toBe("demo");
   });
 
-  test.skipIf(!hasGit)("syncWithHub pushes to remotes without persisting credentials", () => {
+  test.skipIf(!hasGit)("syncWithHub pushes to remotes without persisting credentials", async () => {
     const remotes = tmp();
     const userRepo = join(remotes, "user.git");
     const orgRepo = join(remotes, "org.git");
@@ -294,13 +294,13 @@ describe("AutomationStore", () => {
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
-    const res = store.syncWithHub(config, "hk_supersecretkey123", identity);
+    const res = await store.syncWithHub(config, "hk_supersecretkey123", identity);
     expect(res).toMatchObject({ ok: true, personal: { pushed: true }, shared: { pushed: true } });
     expect(existsSync(join(dir, "workspace/config/helm-config.json"))).toBe(true);
     const remoteLog = Bun.spawnSync(["git", "log", "--format=%s", "main"], { cwd: userRepo }).stdout.toString();
     expect(remoteLog).toContain("feat(automation): save demo");
 
-    const pub = store.publishToShared("demo", { config, apiKey: "hk_supersecretkey123", identity });
+    const pub = await store.publishToShared("demo", { config, apiKey: "hk_supersecretkey123", identity });
     expect(pub).toMatchObject({ pushed: true, manifest: { scope: "shared" } });
     expect(store.get("demo")?.manifest.scope).toBe("shared");
     const orgLog = Bun.spawnSync(["git", "log", "--format=%s", "main"], { cwd: orgRepo }).stdout.toString();
@@ -311,6 +311,74 @@ describe("AutomationStore", () => {
       expect(readFileSync(cfg, "utf8")).not.toContain("extraHeader");
     }
   });
+
+  test.skipIf(!hasGit)("syncWithHub runs remote git off the event loop, bounded, and serialized", async () => {
+    const remoteCalls: string[][] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const slowRemote = async (args: string[]): Promise<GitResult> => {
+      remoteCalls.push(args);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 150));
+      inFlight--;
+      // Empty remote: ls-remote prints nothing; push "fails" so nothing touches a real network.
+      return args.includes("ls-remote") ? { ok: true, code: 0, stdout: "", stderr: "" } : { ok: false, code: 1, stdout: "", stderr: "offline" };
+    };
+    const store = new AutomationStore({ dataDir: tmp(), gitAsync: slowRemote });
+    store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
+    const identity = {
+      userId: "usr_1", email: "a@b.c", name: "A", role: "member", webhookToken: "tok", webhookBaseUrl: "https://hub/hooks/tok",
+      gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
+    } satisfies HubIdentity;
+    const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
+      syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
+
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 10);
+    const first = store.syncWithHub(config, "hk_supersecretkey123", identity);
+    const second = store.syncWithHub(config, "hk_supersecretkey123", identity);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ticks).toBeGreaterThan(0); // the event loop kept running while git was in flight
+    const [a, b] = await Promise.all([first, second]);
+    clearInterval(timer);
+    expect(a.ok).toBe(false);
+    expect(a.personal).toMatchObject({ pulled: true, pushed: false, error: "offline" });
+    // The shared clone has no commits yet, so there is nothing to push.
+    expect(b.shared).toMatchObject({ pulled: true, pushed: true });
+    expect(maxInFlight).toBe(1); // concurrent syncs never overlap on the same repos
+    // Per sync: personal ls-remote + push, shared ls-remote.
+    expect(remoteCalls.length).toBe(6);
+    for (const args of remoteCalls) {
+      expect(args.join(" ")).toContain("http.lowSpeedLimit=1");
+      expect(args.join(" ")).toContain("http.lowSpeedTime=20");
+      expect(args.join(" ")).not.toContain("hk_supersecretkey123");
+    }
+  });
+
+  test("defaultGitAsyncRunner kills a hung git and reports a timeout", async () => {
+    const dir = tmp();
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const marker = join(dir, "still-alive");
+    writeFileSync(join(bin, "git"), `#!/bin/sh\nsleep 3\ntouch "${marker}"\n`, { mode: 0o755 });
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}:${prevPath ?? ""}`;
+    try {
+      let ticks = 0;
+      const timer = setInterval(() => ticks++, 10);
+      const started = Date.now();
+      const res = await defaultGitAsyncRunner(["ls-remote", "https://hub/git/x.git"], dir, {}, 200);
+      clearInterval(timer);
+      expect(res).toEqual({ ok: false, code: -1, stdout: "", stderr: "git timed out" });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(ticks).toBeGreaterThan(5);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    await new Promise((r) => setTimeout(r, 3_300));
+    expect(existsSync(marker)).toBe(false); // the child was killed, not left running
+  }, 10_000);
 });
 
 /* -------------------------------------------------------------------------- */

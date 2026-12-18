@@ -144,8 +144,8 @@ export function isHelmHealthResponse(status: number, body: string): boolean {
  */
 export type LocalHealthState = "healthy" | "stopped" | "unresponsive" | "other_service";
 
-/** `GET /health` on loopback with tight timeouts, classified (see `LocalHealthState`). */
-export function probeLocalHealthState(port = LOCAL_PORT, timeoutMs = 750): Promise<LocalHealthState> {
+/** `GET /health` on loopback, classified (see `LocalHealthState`). 2 s tolerates a briefly busy helmd event loop. */
+export function probeLocalHealthState(port = LOCAL_PORT, timeoutMs = 2000): Promise<LocalHealthState> {
   return new Promise((resolve) => {
     let settled = false;
     let connected = false;
@@ -188,7 +188,7 @@ export function probeLocalHealthState(port = LOCAL_PORT, timeoutMs = 750): Promi
 }
 
 /** `GET /health` on loopback with tight timeouts: true only for a healthy helmd. */
-export async function probeLocalHealth(port = LOCAL_PORT, timeoutMs = 750): Promise<boolean> {
+export async function probeLocalHealth(port = LOCAL_PORT, timeoutMs = 2000): Promise<boolean> {
   return (await probeLocalHealthState(port, timeoutMs)) === "healthy";
 }
 

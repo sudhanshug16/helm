@@ -147,8 +147,8 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
     } else if (query.preset === "claude-acp") {
       const claude = findExecutable("claude", env);
       if (claude) {
-        // Synchronous (`--version` + `--help`): cap each call so a wedged CLI can't stall the daemon for long.
-        const { version: _version, ...parsed } = probeClaudeCliModels({ command: claude.path, env, timeoutMs: Math.min(timeoutMs, 10_000) });
+        // Async `--version` + `--help`, each capped so a wedged CLI can't hold the probe for long.
+        const { version: _version, ...parsed } = await probeClaudeCliModels({ command: claude.path, env, timeoutMs: Math.min(timeoutMs, 10_000) });
         return parsed;
       }
     }

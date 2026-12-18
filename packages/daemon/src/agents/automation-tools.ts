@@ -216,7 +216,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     riskClass: "external_comms",
     target: (i) => i.id,
     run: async (i) => {
-      const res = store.publishToShared(i.id, hub.gitSync(), i.message);
+      const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
       return { manifest: res.manifest, commitSha: res.commitSha, pushed: res.pushed, ...(res.error ? { error: res.error } : {}) };
     },
   });

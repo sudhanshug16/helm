@@ -582,8 +582,9 @@ export async function snapshot(
       call("memory.matters.list", { limit: 200, includeArchived: false }),
       // Older pods lack this method: the rejection just leaves the list empty.
       rpc.callSystem ? rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal) : Promise.reject(new Error("no system transport")),
-      // Older pods lack the browser workspace: fall back to empty lists so they still connect cleanly.
-      rpc.callSystem ? rpc.callSystem("browser.apps.list", {}, signal).catch(() => ({ apps: [] as WebApp[] })) : Promise.reject(new Error("no system transport")),
+      // A failure (older pod without the browser workspace, or a transient timeout) stays `rejected`:
+      // a fresh connect keeps `emptySnapshot()`'s `[]`, a refresh keeps the loaded Web Apps.
+      rpc.callSystem ? rpc.callSystem("browser.apps.list", {}, signal) : Promise.reject(new Error("no system transport")),
       // Helm Desktop: tabs are native WebContentsViews; Web Apps still sync through the pod.
       native ? nativeTabsList(native)
         : rpc.callSystem
@@ -1306,12 +1307,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const session = get().session;
       const native = get().nativeBrowser;
       const [apps, tabs] = await Promise.all([
-        get().callSystem("browser.apps.list", {}).catch(() => ({ apps: [] as WebApp[] })),
+        // A transient failure must not wipe the sidebar's Web Apps: keep the loaded list.
+        get().callSystem("browser.apps.list", {}).catch(() => undefined),
         native ? nativeTabsList(native) : get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
       ]);
       if (session === get().session) {
-        syncNativeWebApps(native, apps.apps);
-        set({ webApps: apps.apps, ...browserFields(tabs) });
+        if (apps) syncNativeWebApps(native, apps.apps);
+        set({ ...(apps && { webApps: apps.apps }), ...browserFields(tabs) });
       }
     },
     upsertWebApp: async (input) => {

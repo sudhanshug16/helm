@@ -140,8 +140,67 @@ describe("store actions", () => {
 
     const legacy = { ...base, callSystem: async (method: string) => { throw new Error(`method_not_found: ${method}`); } };
     const old = await snapshot(legacy as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
-    expect(old.webApps).toEqual([]);
+    // No Web Apps key: a fresh connect spreads this over `emptySnapshot()`, so the list is `[]`.
+    expect("webApps" in old).toBe(false);
+    expect({ ...initial, ...old }.webApps).toEqual([]);
     expect(old).toMatchObject({ browserTabs: [], browserAvailable: false });
+  });
+
+  test("snapshot (refreshLive): a transient browser.apps.list failure keeps loaded Web Apps and never wipes native ones", async () => {
+    const slack = app({ id: "app_slack" });
+    const admin = app({ id: "app_admin", name: "Admin", url: "https://admin.example.com/" });
+    const nativeSets: (readonly WebApp[])[] = [];
+    const native = { listTabs: async () => [], setWebApps: (apps: readonly WebApp[]) => { nativeSets.push(apps); } } as unknown as NonNullable<HelmState["nativeBrowser"]>;
+    let appsList: () => Promise<{ apps: WebApp[] }> = async () => ({ apps: [slack, admin] });
+    const rpc = {
+      call: async (method: string) => {
+        if (method === "tasks.list") return { items: [] };
+        if (method === "agents.list") return { roles: [] };
+        throw new Error(`unavailable: ${method}`);
+      },
+      callSystem: async (method: string) => {
+        if (method === "browser.apps.list") return appsList();
+        throw new Error(`unavailable: ${method}`);
+      },
+    } as unknown as Parameters<typeof snapshot>[0];
+
+    const first = await snapshot(rpc, new AbortController().signal, native, { syncWebApps: true });
+    expect(first.webApps).toEqual([slack, admin]);
+    expect(nativeSets).toEqual([[slack, admin]]);
+    useHelmStore.setState({ webApps: [slack, admin] });
+
+    appsList = async () => { throw new Error("rpc timeout: browser.apps.list"); };
+    const refreshed = await snapshot(rpc, new AbortController().signal, native, { syncWebApps: true });
+    expect("webApps" in refreshed).toBe(false);
+    expect(nativeSets).toEqual([[slack, admin]]); // no `setWebApps([])`
+    // refreshLive merges the snapshot into state: the loaded Web Apps survive.
+    useHelmStore.setState(refreshed);
+    expect(useHelmStore.getState().webApps).toEqual([slack, admin]);
+  });
+
+  test("refreshBrowserState keeps Web Apps (store and native) when browser.apps.list fails transiently", async () => {
+    const slack = app({ id: "app_slack" });
+    const nativeSets: (readonly WebApp[])[] = [];
+    const native = { listTabs: async () => [tab({ tabId: 4 })], setWebApps: (apps: readonly WebApp[]) => { nativeSets.push(apps); } } as unknown as NonNullable<HelmState["nativeBrowser"]>;
+    useHelmStore.setState({ webApps: [slack], nativeBrowser: native });
+    let fail = true;
+    fakeTransport({
+      "browser.apps.list": () => {
+        if (fail) throw new Error("rpc timeout: browser.apps.list");
+        return { apps: [] };
+      },
+    });
+
+    await useHelmStore.getState().refreshBrowserState();
+    expect(useHelmStore.getState().webApps).toEqual([slack]);
+    expect(useHelmStore.getState().browserTabs.map((item) => item.tabId)).toEqual([4]);
+    expect(nativeSets).toEqual([]);
+
+    // A successful (even empty) answer is authoritative.
+    fail = false;
+    await useHelmStore.getState().refreshBrowserState();
+    expect(useHelmStore.getState().webApps).toEqual([]);
+    expect(nativeSets).toEqual([[]]);
   });
 
   test("upsertWebApp / deleteWebApp call browser.apps.* and replace the list", async () => {
