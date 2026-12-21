@@ -197,11 +197,14 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     else openThread(thread.id as ThreadId, messageId as MessageId | undefined);
   };
   const kindLabel = (kind: string) => (kind === "role_main" ? "Main thread" : kind === "task_thread" ? "Task chat" : "Side chat");
+  const taskById = new Map(source.tasks.map((task) => [task.id, task]));
   const knownThreads = new Set(source.threads.map((thread) => thread.id));
   push(...source.threads.filter(t => !t.handoff).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread): PaletteItem => {
     const agent = roleName(thread.roleId);
+    const linkedTask = thread.kind === "task_thread" && thread.taskId ? taskById.get(thread.taskId) : undefined;
+    const title = linkedTask ? `${linkedTask.key}: ${linkedTask.title}` : (thread.title || kindLabel(thread.kind));
     return {
-      key: `thread:${thread.id}`, category: "chats", group: "Chats", title: thread.title || kindLabel(thread.kind),
+      key: `thread:${thread.id}`, category: "chats", group: "Chats", title,
       subtitle: [kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
       // A task's chat opens the task: the task row itself wins ties.
       keywords: [kindLabel(thread.kind), ...(agent ? [agent] : [])], recencyMs: ms(thread.updatedAt),

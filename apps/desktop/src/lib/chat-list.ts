@@ -1,4 +1,4 @@
-import { redactChatDebugText, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { redactChatDebugText, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
 
 /** The Chats rail filter (`Recent` | `Unread` | `Archived`). */
 export type ChatListFilter = "active" | "unread" | "archived";
@@ -22,8 +22,11 @@ export function stripHelmContext(content: string): string {
   return content.replace(/<helm_(point|view)_context>[\s\S]*?(?:<\/helm_\1_context>|$)/g, "");
 }
 
-/** A chat's list title: its own title, else the (redacted) first question for auto-titled Ask / main chats. */
-export function chatLabel(thread: Thread, firstMessage?: string) {
+/** A chat's list title: the live task title for task threads, else its own title or first question. */
+export function chatLabel(thread: Thread, firstMessage?: string, task?: Pick<Task, "key" | "title">) {
+  if (thread.kind === "task_thread" && task?.title) {
+    return { title: `${task.key}: ${task.title}`, source: undefined };
+  }
   const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
   const generic = source || !thread.title || thread.title === "Main";
   const question = generic && (thread.firstQuestion || (firstMessage &&

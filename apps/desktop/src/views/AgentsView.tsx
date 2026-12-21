@@ -372,7 +372,7 @@ export function AgentsView() {
   const toggleTask = () => { if (current) setTaskExpanded(current, !taskExpanded); };
   const taskById = new Map(tasks.map(task => [task.id, task]));
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
-  const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]));
+  const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]), t.taskId ? taskById.get(t.taskId) : undefined);
   const terms = query.split(/\s+/);
   const listed = threads.filter(t => !t.handoff && t.id !== main?.id);
   const unreadTotal = listed.filter(t => t.status !== "archived" && t.unreadCount > 0).length;

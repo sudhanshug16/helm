@@ -328,6 +328,12 @@ export class HelmCore {
     const before = this.tasks.require(idOrKey);
     const task = this.tasks.update(before.id, patch, actor);
     this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status) });
+    if (task.title !== before.title) {
+      const nextTitle = `${task.key}: ${task.title}`;
+      for (const thread of this.threads.list({ taskId: task.id, kind: "task_thread", limit: 20 }).items) {
+        this.retitleThread(thread.id, nextTitle);
+      }
+    }
     return task;
   }
 

@@ -172,3 +172,17 @@ test("store: thread.updated with a summarized title shows it immediately (firstQ
   expect(threads?.[0]?.firstQuestion).toBe("What changed?");
   expect(chatLabel(threads![0]!).title).toBe("Build failure triage");
 });
+
+test("chatLabel: task_thread uses the live task title even when thread.title is stale", () => {
+  const thread = chat("T-527: https://noscrubsgroup.slack.com/archives/C123/p999", { kind: "task_thread" });
+  expect(chatLabel(thread, undefined, { key: "T-527", title: "Fold L4: fix L4 ticket assignment" })).toEqual({
+    title: "T-527: Fold L4: fix L4 ticket assignment",
+    source: undefined,
+  });
+  // Side chats linked to a task keep their own chat title.
+  const side = chat("Link the user's PostHog profile", { kind: "side_chat" });
+  expect(chatLabel(side, undefined, { key: "T-522", title: "Add market & PostHog link" })).toEqual({
+    title: "Link the user's PostHog profile",
+    source: undefined,
+  });
+});

@@ -125,4 +125,18 @@ describe("linkThreadToTask", () => {
     expect(bad).toMatchObject({ ok: false, error: { code: "bad_request" } });
     core.close();
   });
+
+  test("updating a task's title retitles its task_thread and emits thread.updated", () => {
+    const { core, task, events } = setup();
+    const t = task("https://noscrubsgroup.slack.com/archives/C123/p999");
+    const taskThread = core.threads.ensureTaskThread(t.id);
+    expect(taskThread.title).toBe(`${t.key}: https://noscrubsgroup.slack.com/archives/C123/p999`);
+    events.length = 0;
+
+    core.updateTask(t.id, { title: "Fold L4: fix ticket assignment" });
+
+    expect(core.getThread(taskThread.id)!.title).toBe(`${t.key}: Fold L4: fix ticket assignment`);
+    expect(events.some((e) => e.type === "thread.updated" && e.thread.id === taskThread.id && e.thread.title === `${t.key}: Fold L4: fix ticket assignment`)).toBe(true);
+    core.close();
+  });
 });

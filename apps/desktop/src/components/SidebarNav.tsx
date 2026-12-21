@@ -746,7 +746,8 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
         className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
         {recent.items.map((thread, chatIndex) => {
           const blocked = threadWaiting(pending, thread);
-          const { title } = chatLabel(thread, earliestOwnerMessage(messages[thread.id]));
+          const linkedTask = thread.taskId ? tasks.find((task) => task.id === thread.taskId) : undefined;
+          const { title } = chatLabel(thread, earliestOwnerMessage(messages[thread.id]), linkedTask);
           return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id)}
             active={section === "agents" && threadId === thread.id} waiting={isWaiting(blocked) ? waitingLabel(blocked) : undefined}
             badgeIndex={itemBadges ? chatIndex + 1 : undefined} modHeld={modHeld}
