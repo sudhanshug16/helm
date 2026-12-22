@@ -6,7 +6,7 @@ import { newId, nowIso, type ProjectId, type RpcInput, type RpcMethod, type Task
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
-import { tasksNeedingYou } from "../lib/attention";
+import { dockBadgeCount, tasksNeedingYou } from "../lib/attention";
 import { SettingsLayout } from "../views/SettingsView";
 
 const serverState = useHelmStore.getInitialState();
@@ -165,10 +165,31 @@ describe("tasks that need you (OS Dock badge)", () => {
     expect(tasksNeedingYou([plainPr, working], null)).toEqual([]);
   });
 
-  test("the Dock badge counts pending secret requests plus tasks needing you across every project", () => {
+  test("the Dock badge counts unread chats, Web App unreads, and pending secret requests — never Board needs_decision tasks", () => {
     const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(source).toContain("tasksNeedingYou(state.tasks, null).length");
+    expect(source).toContain("count: dockBadgeCount(state)");
     expect(source).toContain("setAppBadge?.(mode === \"live\" ? count : 0)");
+
+    const now = "2026-12-08T10:00:00.000Z";
+    const activeUnread = { id: "thr_1", kind: "side_chat", status: "active", title: "Chat", unreadCount: 2, autoArchiveOnTaskLand: false, createdAt: now, updatedAt: now } as unknown as import("@helm/protocol").Thread;
+    const archivedUnread = { id: "thr_2", kind: "side_chat", status: "archived", title: "Old", unreadCount: 5, autoArchiveOnTaskLand: false, createdAt: now, updatedAt: now } as unknown as import("@helm/protocol").Thread;
+    expect(dockBadgeCount({
+      threads: [activeUnread, archivedUnread],
+      webApps: [{ id: "app_slack" }, { id: "app_admin" }],
+      appUnread: { app_slack: 2, app_admin: 0 },
+      appBadges: { app_slack: { count: 4, hasDot: true } },
+      secretRequests: [
+        { status: "pending" } as unknown as import("@helm/protocol").SecretRequest,
+        { status: "submitted" } as unknown as import("@helm/protocol").SecretRequest,
+      ],
+    })).toBe(1 + 4 + 1);
+    expect(dockBadgeCount({
+      threads: [],
+      webApps: [{ id: "app_slack" }],
+      appUnread: {},
+      appBadges: { app_slack: { count: 0, hasDot: true } },
+      secretRequests: [],
+    })).toBe(0);
   });
 
   test("the Inbox view is gone", () => {

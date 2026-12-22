@@ -1,4 +1,5 @@
-import type { ProjectId, SecretRequest, Task, Thread } from "@helm/protocol";
+import type { ProjectId, SecretRequest, Task, Thread, WebApp } from "@helm/protocol";
+import { sidebarRecentChats } from "./chat-list";
 import { matchesProject } from "./presentation";
 
 /**
@@ -73,4 +74,25 @@ export function tasksNeedingYou(tasks: readonly Task[], activeProjectId: Project
     .filter((task) => matchesProject(task.projectId, activeProjectId)
       && (task.status === "needs_decision" || (task.status === "ready" && !!task.pr?.hasUxChanges)))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/**
+ * OS Dock badge count: matches the numeric unread counts shown in Helm's sidebar
+ * (unread active chats + Web App unread counts like Slack) plus pending secret requests.
+ * Board "Needs decision" tasks have no sidebar badge and never inflate the Dock count.
+ */
+export function dockBadgeCount(state: {
+  threads: readonly Thread[];
+  webApps: readonly Pick<WebApp, "id">[];
+  appUnread: Readonly<Record<string, number>>;
+  appBadges: Readonly<Record<string, { count: number; hasDot: boolean }>>;
+  secretRequests: readonly SecretRequest[];
+}): number {
+  const unreadChats = sidebarRecentChats(state.threads).totalUnread;
+  const webAppUnread = state.webApps.reduce(
+    (sum, app) => sum + Math.max(state.appBadges[app.id]?.count ?? 0, state.appUnread[app.id] ?? 0),
+    0,
+  );
+  const pendingSecrets = state.secretRequests.filter((request) => request.status === "pending").length;
+  return unreadChats + webAppUnread + pendingSecrets;
 }

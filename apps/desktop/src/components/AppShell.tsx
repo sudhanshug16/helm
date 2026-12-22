@@ -18,7 +18,7 @@ import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
 import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
-import { anyAgentWaiting, anyTaskWaiting, tasksNeedingYou } from "../lib/attention";
+import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount } from "../lib/attention";
 import { copyableTabUrl, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import {
@@ -504,8 +504,8 @@ export function AppShell() {
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
 
-    // OS Dock badge: secure-input requests and tasks awaiting your answer (across every project).
-    count: state.secretRequests.filter((request) => request.status === "pending").length + tasksNeedingYou(state.tasks, null).length,
+    // OS Dock badge: unread active chats, Web App unread counts (e.g. Slack), and pending secret requests.
+    count: dockBadgeCount(state),
     // Static amber dots on Agents / Board when something there waits on secure input.
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),
@@ -739,7 +739,7 @@ export function AppShell() {
     return startSlackSessionSync();
   }, [mode, session]);
   useEffect(() => {
-    // Show Helm's attention count (secret requests + tasks awaiting you) on Helm's single OS Dock badge.
+    // Mirror Helm's visible sidebar unread badges + pending secret requests on the OS Dock badge.
     getDesktopBridge()?.setAppBadge?.(mode === "live" ? count : 0);
   }, [mode, count]);
   useEffect(() => {
