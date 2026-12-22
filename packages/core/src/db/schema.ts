@@ -988,6 +988,16 @@ CREATE TABLE t3_mcp_watches (
 CREATE INDEX idx_t3_mcp_watches_status ON t3_mcp_watches(status);
 `;
 
+/**
+ * v16 — live T3 Code status on watches: the raw T3 status / workState and the T3 thread title,
+ * plus a per-Helm-thread index so Desktop can show "T3 running" on chats and tasks.
+ */
+const M016_T3_WATCH_STATUS = `
+ALTER TABLE t3_mcp_watches ADD COLUMN t3_status TEXT;
+ALTER TABLE t3_mcp_watches ADD COLUMN title TEXT;
+CREATE INDEX IF NOT EXISTS idx_t3_mcp_watches_helm_thread ON t3_mcp_watches(helm_thread_id, updated_at DESC);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -1042,6 +1052,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 13, name: "apps and automations naming", sql: M013_AUTOMATIONS },
   { version: 14, name: "single canonical Helm agent", sql: M014_SINGLE_AGENT },
   { version: 15, name: "pod-local T3 Code MCP run watches", sql: M015_T3_MCP_WATCHES },
+  { version: 16, name: "T3 Code watch status and title", sql: M016_T3_WATCH_STATUS },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { DaemonSystemMethods, mergeT3CodeConfig, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput } from "../index";
+import {
+  DaemonSystemMethods, HelmStreamEvent, mergeT3CodeConfig, newId, streamTopicOf, T3_CODE_SETTING_KEY, T3CodeConfig, T3CodeConfigPatch,
+  T3CodeConnectInput, T3CodeWatch, T3WatchUpdatedEvent,
+} from "../index";
 
 describe("T3CodeConfig protocol contract", () => {
   test("defaults to disabled, MCP-backed, with empty mappings", () => {
@@ -43,5 +46,51 @@ describe("T3CodeConfig protocol contract", () => {
     const out = DaemonSystemMethods["integrations.t3_code.get"].output.parse({ config: {}, status: { connected: false, error: "No T3 Code MCP server" } });
     expect(out.config.enabled).toBe(false);
     expect(out.status).toEqual({ connected: false, detectedServers: [], projects: [], environments: [], error: "No T3 Code MCP server" });
+  });
+
+  const watchFixture = () => ({
+    id: "t3w_01",
+    serverName: "t3code",
+    t3ThreadId: "t3-thread-1",
+    t3RunId: "run-1",
+    link: "https://t3.example/threads/t3-thread-1",
+    title: "Fix login",
+    helmThreadId: newId("thread"),
+    taskId: newId("task"),
+    status: "watching" as const,
+    t3Status: "waiting_for_children",
+    createdAt: "2026-12-22T10:00:00.000Z",
+    updatedAt: "2026-12-22T10:01:00.000Z",
+  });
+
+  test("T3CodeWatch validates linked T3 threads and rejects bad ids / statuses", () => {
+    const watch = watchFixture();
+    expect(T3CodeWatch.parse(watch)).toEqual(watch);
+    const { taskId: _t, t3RunId: _r, link: _l, title: _ti, t3Status: _s, ...minimal } = watch;
+    expect(T3CodeWatch.parse({ ...minimal, status: "completed" }).status).toBe("completed");
+    expect(T3CodeWatch.safeParse({ ...watch, status: "running" }).success).toBe(false);
+    expect(T3CodeWatch.safeParse({ ...watch, helmThreadId: "task_nope" }).success).toBe(false);
+    expect(T3CodeWatch.safeParse({ ...watch, taskId: "thr_nope" }).success).toBe(false);
+    expect(T3CodeWatch.safeParse({ ...watch, t3ThreadId: "" }).success).toBe(false);
+    expect(T3CodeWatch.safeParse({ ...watch, createdAt: "yesterday" }).success).toBe(false);
+  });
+
+  test("integrations.t3_code.watches.list defaults, filters, and caps the limit", () => {
+    const m = DaemonSystemMethods["integrations.t3_code.watches.list"];
+    expect(m.input.parse(undefined)).toEqual({ activeOnly: false, limit: 100 });
+    const helmThreadId = newId("thread");
+    expect(m.input.parse({ helmThreadId, activeOnly: true })).toEqual({ helmThreadId, activeOnly: true, limit: 100 });
+    expect(m.input.safeParse({ limit: 500 }).success).toBe(false);
+    expect(m.input.safeParse({ taskId: "nope" }).success).toBe(false);
+    expect(m.output.parse({ items: [watchFixture()] }).items).toHaveLength(1);
+  });
+
+  test("t3.watch.updated is a HelmStreamEvent on the `t3` topic", () => {
+    const event = { type: "t3.watch.updated", watch: watchFixture() };
+    expect(T3WatchUpdatedEvent.parse(event)).toEqual(event as never);
+    const parsed = HelmStreamEvent.parse(event);
+    expect(parsed.type).toBe("t3.watch.updated");
+    expect(streamTopicOf(parsed)).toBe("t3");
+    expect(HelmStreamEvent.safeParse({ type: "t3.watch.updated", watch: { ...watchFixture(), status: "bogus" } }).success).toBe(false);
   });
 });

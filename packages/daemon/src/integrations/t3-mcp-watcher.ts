@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import { TaskPRInfo, ulid } from "@helm/protocol";
+import { TaskId, TaskPRInfo, T3CodeWatch, ulid, type HelmStreamEvent } from "@helm/protocol";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { errorMessage, type Logger } from "../util/log";
 
@@ -19,6 +19,10 @@ export interface T3McpWatchInput {
   t3RunId?: string;
   environmentId?: string;
   link?: string;
+  /** T3 thread title, when the launch / read reported one. */
+  title?: string;
+  /** Raw T3 status / workState (e.g. `running`, `working`, `waiting_for_children`, `waiting_input`, `completed`). */
+  t3Status?: string;
   helmThreadId: string;
 }
 
@@ -47,18 +51,20 @@ export interface T3McpWatcherOptions {
   /** Pause between two non-terminal waits (guards against a server that returns at once). */
   pollDelayMs?: number;
   now?: () => number;
+  /** Live stream sink for `t3.watch.updated` (the daemon hub). */
+  publish?: (event: HelmStreamEvent) => void;
 }
 
 interface Row {
   id: string; server_name: string; t3_thread_id: string; t3_run_id: string | null; environment_id: string | null;
   link: string | null; helm_thread_id: string; status: T3McpWatchStatus; attempts: number;
-  created_at: string; updated_at: string; expires_at: string;
+  created_at: string; updated_at: string; expires_at: string; t3_status: string | null; title: string | null;
 }
 
 const toWatch = (r: Row): T3McpWatch => ({
   id: r.id, serverName: r.server_name, t3ThreadId: r.t3_thread_id, t3RunId: r.t3_run_id ?? undefined,
   environmentId: r.environment_id ?? undefined, link: r.link ?? undefined, helmThreadId: r.helm_thread_id,
-  status: r.status, attempts: r.attempts, createdAt: r.created_at, updatedAt: r.updated_at, expiresAt: r.expires_at,
+  title: r.title ?? undefined, t3Status: r.t3_status ?? undefined, status: r.status, attempts: r.attempts, createdAt: r.created_at, updatedAt: r.updated_at, expiresAt: r.expires_at,
 });
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -87,7 +93,9 @@ export function t3McpPayload(raw: unknown): Record<string, unknown> | undefined 
 }
 
 /** Thread / run identifiers in a `t3_thread_launch` / `t3_thread_send` result. */
-export function t3LaunchInfo(raw: unknown): { threadId?: string; runId?: string; environmentId?: string; link?: string; status?: string } | undefined {
+export function t3LaunchInfo(raw: unknown): {
+  threadId?: string; runId?: string; environmentId?: string; link?: string; status?: string; title?: string; workState?: string;
+} | undefined {
   const p = t3McpPayload(raw);
   if (!p) return undefined;
   const thread = isRecord(p.thread) ? p.thread : undefined;
@@ -98,6 +106,8 @@ export function t3LaunchInfo(raw: unknown): { threadId?: string; runId?: string;
     environmentId: str(p.environmentId) ?? str(thread?.environmentId),
     link: str(p.link) ?? str(thread?.link),
     status: str(p.status) ?? str(run?.status),
+    title: str(p.title) ?? str(thread?.title),
+    workState: str(p.workState) ?? str(thread?.workState),
   };
 }
 
@@ -191,6 +201,56 @@ export function t3HasSettledRun(readPayload: Record<string, unknown> | undefined
     const s = lower(r.status) ?? lower(r.state) ?? "";
     return COMPLETED.has(s) || FAILED.has(s) || CANCELLED.has(s) || WAITING.has(s);
   });
+}
+
+/**
+ * Display metadata from a `t3_thread_wait` / `t3_thread_read` payload: the thread title, link, and
+ * the most telling raw status — an active `workState` (`working`, `waiting_for_children`) beats a
+ * plain `status`, and a pending question / approval reads as `waiting_input`.
+ */
+export function t3ThreadMetadata(payload: Record<string, unknown> | undefined): { title?: string; link?: string; t3Status?: string } {
+  if (!payload) return {};
+  const thread = isRecord(payload.thread) ? payload.thread : undefined;
+  const nested = [payload.resultRun, payload.run, thread].filter(isRecord);
+  const nodes = [payload, ...nested];
+  let t3Status: string | undefined;
+  if (nodes.some(needsInput)) t3Status = "waiting_input";
+  else {
+    const work = nodes.map((n) => lower(n.workState)).find((w) => !!w && ACTIVE_WORK.has(w));
+    t3Status = work ?? nodes.map((n) => lower(n.status) ?? lower(n.state)).find((v): v is string => !!v);
+  }
+  return {
+    ...(str(thread?.title) ?? str(payload.title) ? { title: str(thread?.title) ?? str(payload.title) } : {}),
+    ...(str(thread?.link) ?? str(payload.link) ? { link: str(thread?.link) ?? str(payload.link) } : {}),
+    ...(t3Status ? { t3Status } : {}),
+  };
+}
+
+/** A raw status that still reads as "working" while Helm keeps watching (terminal words become `running`). */
+const liveT3Status = (s: string | undefined): string | undefined => {
+  if (!s) return undefined;
+  const l = s.toLowerCase();
+  return COMPLETED.has(l) || FAILED.has(l) || CANCELLED.has(l) ? "running" : s;
+};
+
+/** How a settled `t3_thread_read` payload should be recorded (no poll loop, no wake). */
+export function t3ObservedOutcome(payload: Record<string, unknown> | undefined): T3RunOutcome {
+  if (!payload) return { watch: "completed", t3Status: "idle" };
+  const thread = isRecord(payload.thread) ? payload.thread : payload;
+  if (needsInput(thread) || needsInput(payload)) return { watch: "completed", t3Status: "waiting_input" };
+  const runs = runsOf(payload, thread);
+  const latestRunId = str(thread.latestRunId) ?? str(payload.latestRunId);
+  const latest = (latestRunId && runs.find((r) => runIdOf(r) === latestRunId)) || runs[0];
+  const runStatus = latest ? lower(latest.status) ?? lower(latest.state) : undefined;
+  if (runStatus) {
+    if (WAITING.has(runStatus)) return { watch: "completed", t3Status: "waiting_input" };
+    if (FAILED.has(runStatus)) return { watch: "failed", t3Status: "failed" };
+    if (CANCELLED.has(runStatus)) return { watch: "cancelled", t3Status: "cancelled" };
+  }
+  const outcome = t3RunOutcome(payload);
+  if (outcome) return outcome;
+  if (runStatus && COMPLETED.has(runStatus)) return { watch: "completed", t3Status: "completed" };
+  return { watch: "completed", t3Status: "idle" };
 }
 
 const textOf = (v: unknown): string | undefined => {
@@ -300,6 +360,7 @@ export class T3McpWatcher {
     );
     if (existing) {
       const watch = toWatch(existing);
+      this.updateMeta(watch, { title: input.title, link: input.link });
       if (this.running && !this.loops.has(key)) this.spawn(watch);
       return { watch, deduped: true };
     }
@@ -307,15 +368,157 @@ export class T3McpWatcher {
     const expires = new Date(this.now() + this.ttlMs).toISOString();
     const id = `t3w_${ulid()}`;
     this.deps.core.db.run(
-      `INSERT INTO t3_mcp_watches (id, server_name, t3_thread_id, t3_run_id, environment_id, link, helm_thread_id, status, attempts, created_at, updated_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'watching', 0, ?, ?, ?)`,
+      `INSERT INTO t3_mcp_watches (id, server_name, t3_thread_id, t3_run_id, environment_id, link, helm_thread_id, status, attempts, created_at, updated_at, expires_at, t3_status, title)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'watching', 0, ?, ?, ?, ?, ?)`,
       id, input.serverName, input.t3ThreadId, input.t3RunId ?? null, input.environmentId ?? null, input.link ?? null,
-      input.helmThreadId, now, now, expires,
+      input.helmThreadId, now, now, expires, liveT3Status(input.t3Status) ?? "running", input.title ?? null,
     );
     const watch = this.get(id)!;
+    this.emit(watch);
     if (this.running) this.spawn(watch);
     this.deps.logger?.info("watching T3 Code MCP run", { area: "t3", watchId: id, server: input.serverName, t3ThreadId: input.t3ThreadId, t3RunId: input.t3RunId, helmThreadId: input.helmThreadId });
     return { watch, deduped: false };
+  }
+
+  /** The active watch on a T3 thread for one Helm thread (any run), if any. */
+  findWatching(serverName: string, t3ThreadId: string, helmThreadId: string): T3McpWatch | undefined {
+    const row = this.deps.core.db.get<Row>(
+      "SELECT * FROM t3_mcp_watches WHERE status = 'watching' AND server_name = ? AND t3_thread_id = ? AND helm_thread_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+      serverName, t3ThreadId, helmThreadId,
+    );
+    return row && toWatch(row);
+  }
+
+  /**
+   * Record a settled T3 thread a Helm thread looked at (`t3_thread_read`) so the chat / task shows
+   * the link and its status. Never starts a poll loop and never wakes Helm. An active watch on the
+   * same (server, T3 thread, Helm thread) is left to its loop.
+   */
+  recordObserved(input: T3McpWatchInput & { status: Exclude<T3McpWatchStatus, "watching">; t3Status: string }): T3McpWatch {
+    const active = this.findWatching(input.serverName, input.t3ThreadId, input.helmThreadId);
+    if (active) return active;
+    const now = new Date(this.now()).toISOString();
+    const existing = this.deps.core.db.get<Row>(
+      "SELECT * FROM t3_mcp_watches WHERE server_name = ? AND t3_thread_id = ? AND helm_thread_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+      input.serverName, input.t3ThreadId, input.helmThreadId,
+    );
+    if (existing) {
+      const current = toWatch(existing);
+      const next = {
+        status: input.status,
+        t3Status: input.t3Status,
+        title: input.title ?? current.title,
+        link: input.link ?? current.link,
+        environmentId: input.environmentId ?? current.environmentId,
+      };
+      const changed = next.status !== current.status || next.t3Status !== current.t3Status || next.title !== current.title
+        || next.link !== current.link || next.environmentId !== current.environmentId;
+      if (!changed) return current;
+      this.deps.core.db.run(
+        "UPDATE t3_mcp_watches SET status = ?, t3_status = ?, title = ?, link = ?, environment_id = ?, updated_at = ? WHERE id = ? AND status != 'watching'",
+        next.status, next.t3Status, next.title ?? null, next.link ?? null, next.environmentId ?? null, now, current.id,
+      );
+      const updated = this.get(current.id)!;
+      this.emit(updated);
+      return updated;
+    }
+    const id = `t3w_${ulid()}`;
+    this.deps.core.db.run(
+      `INSERT INTO t3_mcp_watches (id, server_name, t3_thread_id, t3_run_id, environment_id, link, helm_thread_id, status, attempts, created_at, updated_at, expires_at, t3_status, title)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      id, input.serverName, input.t3ThreadId, input.t3RunId ?? null, input.environmentId ?? null, input.link ?? null,
+      input.helmThreadId, input.status, now, now, now, input.t3Status, input.title ?? null,
+    );
+    const watch = this.get(id)!;
+    this.emit(watch);
+    return watch;
+  }
+
+  /**
+   * Linked T3 threads for Desktop: every active watch plus recent settled ones, collapsed to the
+   * latest row per (Helm thread, T3 thread) — an active row always wins.
+   */
+  listProtocol(opts: { helmThreadId?: string; taskId?: string; activeOnly?: boolean; limit?: number } = {}): T3CodeWatch[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
+    const where: string[] = [];
+    const params: string[] = [];
+    if (opts.helmThreadId) { where.push("helm_thread_id = ?"); params.push(opts.helmThreadId); }
+    if (opts.activeOnly) where.push("status = 'watching'");
+    const rows = this.deps.core.db.all<Row>(
+      `SELECT * FROM t3_mcp_watches ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY (status = 'watching') DESC, updated_at DESC, id DESC LIMIT 2000`,
+      ...params,
+    );
+    const seen = new Set<string>();
+    const taskOf = new Map<string, string | undefined>();
+    const out: T3CodeWatch[] = [];
+    for (const row of rows) {
+      const key = JSON.stringify([row.helm_thread_id, row.t3_thread_id]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const watch = this.toProtocolWatch(toWatch(row), taskOf);
+      if (!watch) continue;
+      if (opts.taskId && watch.taskId !== opts.taskId) continue;
+      out.push(watch);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** Wire shape of a watch, with the Helm thread's task resolved. `undefined` when the row does not validate. */
+  toProtocolWatch(watch: T3McpWatch, taskCache?: Map<string, string | undefined>): T3CodeWatch | undefined {
+    let taskId: string | undefined;
+    if (taskCache?.has(watch.helmThreadId)) taskId = taskCache.get(watch.helmThreadId);
+    else {
+      try { taskId = this.deps.core.getThread(watch.helmThreadId)?.taskId ?? undefined; } catch { taskId = undefined; }
+      taskCache?.set(watch.helmThreadId, taskId);
+    }
+    const parsed = T3CodeWatch.safeParse({
+      id: watch.id,
+      serverName: watch.serverName,
+      t3ThreadId: watch.t3ThreadId,
+      ...(watch.t3RunId ? { t3RunId: watch.t3RunId } : {}),
+      ...(watch.environmentId ? { environmentId: watch.environmentId } : {}),
+      ...(watch.link ? { link: watch.link } : {}),
+      ...(watch.title ? { title: watch.title } : {}),
+      helmThreadId: watch.helmThreadId,
+      ...(taskId && TaskId.safeParse(taskId).success ? { taskId } : {}),
+      status: watch.status,
+      ...(watch.t3Status ? { t3Status: watch.t3Status } : {}),
+      createdAt: watch.createdAt,
+      updatedAt: watch.updatedAt,
+    });
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  private emit(watch: T3McpWatch): void {
+    if (!this.deps.publish) return;
+    const wire = this.toProtocolWatch(watch);
+    if (!wire) return;
+    try {
+      this.deps.publish({ type: "t3.watch.updated", watch: wire });
+    } catch (error) {
+      this.deps.logger?.warn("could not publish T3 Code watch update", { area: "t3", watchId: watch.id, error: errorMessage(error) });
+    }
+  }
+
+  /** Persist live metadata on an active watch; writes and emits only when something actually changed. */
+  private updateMeta(watch: T3McpWatch, patch: { title?: string; link?: string; t3Status?: string; t3RunId?: string }): void {
+    const next = {
+      title: patch.title ?? watch.title,
+      link: patch.link ?? watch.link,
+      t3Status: liveT3Status(patch.t3Status) ?? watch.t3Status,
+      t3RunId: patch.t3RunId ?? watch.t3RunId,
+    };
+    if (next.title === watch.title && next.link === watch.link && next.t3Status === watch.t3Status && next.t3RunId === watch.t3RunId) return;
+    const updatedAt = new Date(this.now()).toISOString();
+    const changed = this.deps.core.db.run(
+      "UPDATE t3_mcp_watches SET title = ?, link = ?, t3_status = ?, t3_run_id = ?, updated_at = ? WHERE id = ? AND status = 'watching'",
+      next.title ?? null, next.link ?? null, next.t3Status ?? null, next.t3RunId ?? null, updatedAt, watch.id,
+    ).changes;
+    if (!changed) return;
+    Object.assign(watch, next, { updatedAt });
+    this.emit(watch);
   }
 
   /** Resolves once the loop for `id` (if any) has exited. Test helper. */
@@ -360,7 +563,9 @@ export class T3McpWatcher {
         this.bumpAttempts(watch.id);
         if (result.isError) throw new Error(result.content.map((b) => b.text ?? "").join("\n").trim().slice(0, 500) || "t3_thread_wait returned an error");
         failures = 0;
-        outcome = t3RunOutcome(t3McpPayload(result));
+        const payload = t3McpPayload(result);
+        outcome = t3RunOutcome(payload);
+        if (!outcome) this.updateMeta(watch, t3ThreadMetadata(payload));
       } catch (error) {
         if (signal.aborted) return;
         failures++;
@@ -382,6 +587,8 @@ export class T3McpWatcher {
         if (active.active) {
           // A follow-up run, delegated child, or background task is still going: follow it.
           if (active.runId && active.runId !== watch.t3RunId) this.followRun(watch, active.runId);
+          const meta = t3ThreadMetadata(read);
+          this.updateMeta(watch, { ...meta, t3Status: meta.t3Status ?? "running" });
           await sleep(this.pollDelayMs, signal);
           continue;
         }
@@ -411,8 +618,7 @@ export class T3McpWatcher {
 
   private followRun(watch: T3McpWatch, runId: string) {
     this.deps.logger?.info("T3 Code thread started a follow-up run; still watching", { area: "t3", watchId: watch.id, from: watch.t3RunId, to: runId });
-    watch.t3RunId = runId;
-    this.deps.core.db.run("UPDATE t3_mcp_watches SET t3_run_id = ?, updated_at = ? WHERE id = ? AND status = 'watching'", runId, new Date(this.now()).toISOString(), watch.id);
+    this.updateMeta(watch, { t3RunId: runId });
   }
 
   private bumpAttempts(id: string) {
@@ -427,11 +633,15 @@ export class T3McpWatcher {
   ): Promise<void> {
     const reply = status !== "timed_out" && !info.note ? t3LatestReply(readPayload) : undefined;
     // Claim the terminal state first: only the caller that flips `watching` wakes Helm.
+    const meta = t3ThreadMetadata(readPayload);
+    const updatedAt = new Date(this.now()).toISOString();
     const claimed = this.deps.core.db.run(
-      "UPDATE t3_mcp_watches SET status = ?, updated_at = ? WHERE id = ? AND status = 'watching'",
-      status, new Date(this.now()).toISOString(), watch.id,
+      "UPDATE t3_mcp_watches SET status = ?, t3_status = ?, title = COALESCE(?, title), link = COALESCE(?, link), updated_at = ? WHERE id = ? AND status = 'watching'",
+      status, info.t3Status, meta.title ?? null, meta.link ?? null, updatedAt, watch.id,
     ).changes;
     if (!claimed) return;
+    const settled = this.get(watch.id);
+    if (settled) this.emit(settled);
     const thread = this.deps.core.getThread(watch.helmThreadId);
     if (!thread || thread.status === "archived") {
       this.deps.logger?.info("T3 Code MCP run settled; Helm thread gone or archived", { area: "t3", watchId: watch.id, helmThreadId: watch.helmThreadId });

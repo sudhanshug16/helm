@@ -4,7 +4,7 @@ import {
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type UserHabit, type WorkingMemoryBlock,
-  type DaemonSystemInput, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
+  type DaemonSystemInput, type T3CodeWatch, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
@@ -106,6 +106,8 @@ interface Snapshot {
   mcpServers: McpServerConfig[];
   /** Pending secure-input cards (`secrets.requests.list` + `secret_request.*`). Metadata only — never values. */
   secretRequests: SecretRequest[];
+  /** T3 Code threads linked to Helm chats / tasks (`integrations.t3_code.watches.list` + `t3.watch.updated`). */
+  t3Watches: T3CodeWatch[];
   /** Sidebar Web Apps (`browser.apps.list`); empty on pods that predate the browser workspace. */
   webApps: WebApp[];
   /** Live tabs: Helm Desktop's native tabs, else the pod-hosted Chromium (`browser.tabs.list`). */
@@ -118,7 +120,7 @@ interface Snapshot {
 const emptySnapshot = (): Snapshot => ({
   projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], habits: [], blocks: [], matters: [],
   pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
-  syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [],
+  syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [], browserAvailable: false, browserEngine: undefined, browserError: undefined,
 });
 
@@ -634,6 +636,8 @@ export async function snapshot(
       // A failure (older pod without the browser workspace, or a transient timeout) stays `rejected`:
       // a fresh connect keeps `emptySnapshot()`'s `[]`, a refresh keeps the loaded Web Apps.
       rpc.callSystem ? rpc.callSystem("browser.apps.list", {}, signal) : Promise.reject(new Error("no system transport")),
+      // Older pods lack this method: the rejection keeps the empty list.
+      rpc.callSystem ? rpc.callSystem("integrations.t3_code.watches.list", { limit: 100 }, signal) : Promise.reject(new Error("no system transport")),
       // Helm Desktop: tabs are native WebContentsViews; Web Apps still sync through the pod.
       native ? nativeTabsList(native)
         : rpc.callSystem
@@ -641,7 +645,7 @@ export async function snapshot(
         : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, runs, pods, quiet, blocks, rules, connectors, events, sync, updates, mcp, matters, secretRequests, webApps, browser] = extras[0];
+  const [threads, runs, pods, quiet, blocks, rules, connectors, events, sync, updates, mcp, matters, secretRequests, webApps, t3Watches, browser] = extras[0];
   // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
   if (webApps.status === "fulfilled" && opts.syncWebApps !== false) native?.setWebApps?.(webApps.value.apps);
   return {
@@ -661,6 +665,7 @@ export async function snapshot(
     ...(matters.status === "fulfilled" && { matters: matters.value.items }),
     ...(secretRequests.status === "fulfilled" && { secretRequests: secretRequests.value.items.filter((item) => item.status === "pending") }),
     ...(webApps.status === "fulfilled" && { webApps: webApps.value.apps }),
+    ...(t3Watches.status === "fulfilled" && { t3Watches: t3Watches.value.items }),
     ...(browser.status === "fulfilled" && browserFields(browser.value)),
   };
 }
@@ -824,6 +829,12 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         ? upsert(state.secretRequests, event.request) : withoutSecretRequest(state.secretRequests, event.request.id) };
     case "secret_request.resolved":
       return { secretRequests: withoutSecretRequest(state.secretRequests, event.request.id) };
+    case "t3.watch.updated": {
+      const current = state.t3Watches.find((w) => w.id === event.watch.id);
+      // Ignore a stale frame (replayed after a fresher hydrate).
+      if (current && current.updatedAt > event.watch.updatedAt) return {};
+      return { t3Watches: upsert(state.t3Watches, event.watch) };
+    }
     case "system.update.client_command":
     case "heartbeat":
       return {};

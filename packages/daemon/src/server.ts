@@ -508,7 +508,7 @@ export class HelmDaemon {
       core: this.core, mcp: this.mcpClients, secrets: this.secrets, logger: this.logger,
       relayPeerFor: mcpFetch.relayPeerFor, fetchImpl: mcpFetch.fetch,
     });
-    this.t3McpWatcher = new T3McpWatcher({ core: this.core, mcp: this.mcpClients, logger: this.logger });
+    this.t3McpWatcher = new T3McpWatcher({ core: this.core, mcp: this.mcpClients, logger: this.logger, publish: (event) => this.hub.publish(event) });
     this.dictation = new DictationService({
       core: this.core,
       secrets: this.secrets,

@@ -86,7 +86,7 @@ describe("migration v1 → v11", () => {
 
     const migrated = core({ path });
     expect(migrated.db.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION).toBe(15);
+    expect(LATEST_SCHEMA_VERSION).toBe(16);
     expect(columns(migrated.db.raw, "v_tasks")).toContain("origin_json");
     expect(migrated.podId).toBe(podId);
     // Legacy memory → Matters: the fact entity and the non-guide block (matter + event + link each).

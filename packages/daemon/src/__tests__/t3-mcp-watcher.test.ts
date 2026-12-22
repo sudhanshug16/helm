@@ -2,7 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import type { ToolContext } from "../agents/tool-registry";
 import { detectT3McpServers } from "../integrations/t3-code";
-import { T3McpWatcher, t3HasSettledRun, t3LatestReply, t3RunOutcome, t3ThreadPullRequest, t3ThreadStillActive } from "../integrations/t3-mcp-watcher";
+import type { HelmStreamEvent, T3CodeWatch } from "@helm/protocol";
+import {
+  T3McpWatcher, t3HasSettledRun, t3LatestReply, t3ObservedOutcome, t3RunOutcome, t3ThreadMetadata, t3ThreadPullRequest, t3ThreadStillActive,
+} from "../integrations/t3-mcp-watcher";
 import type { McpCallResult } from "../tools/mcp-client";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -42,12 +45,16 @@ describe("T3McpWatcher", () => {
     const roleId = core.getDefaultRoleId()!;
     const thread = core.createThread({ roleId, kind: "side_chat", title: "Ship it" });
     const mcp = fakeMcp(handler);
+    const events: HelmStreamEvent[] = [];
     const make = () => {
-      const watcher = new T3McpWatcher({ core, mcp, waitTimeoutMs: 5, backoffMs: 1, maxBackoffMs: 2, pollDelayMs: 0, ...opts });
+      const watcher = new T3McpWatcher({
+        core, mcp, waitTimeoutMs: 5, backoffMs: 1, maxBackoffMs: 2, pollDelayMs: 0, publish: (e) => events.push(e), ...opts,
+      });
       watchers.push(watcher);
       return watcher;
     };
-    return { core, thread, mcp, make };
+    const watchEvents = () => events.filter((e): e is Extract<HelmStreamEvent, { type: "t3.watch.updated" }> => e.type === "t3.watch.updated").map((e) => e.watch);
+    return { core, thread, mcp, make, events, watchEvents };
   }
 
   const systemMessages = (core: HelmCore, threadId: string) =>
@@ -280,7 +287,126 @@ describe("T3McpWatcher", () => {
     expect(core.getThread(thread.id)?.unreadCount ?? 0).toBe(0);
   });
 
+  test("publishes t3.watch.updated on start, on live workState / title changes (deduped), and on completion", async () => {
+    let waits = 0;
+    const { core, thread, make, watchEvents } = setup(({ tool }) => {
+      if (tool === "t3_thread_wait") {
+        waits++;
+        if (waits <= 2) return text({ status: "running", timedOut: true });
+        if (waits <= 4) return text({ status: "running", timedOut: true, thread: { title: "Fix login", workState: "waiting_for_children" } });
+        return text({ status: "completed" });
+      }
+      return text({ thread: { status: "idle", title: "Fix login", link: "https://t3.test/t/fix", recentRuns: [{ id: "run-1", status: "completed" }] }, messages: [{ role: "assistant", text: "done" }] });
+    });
+    const watcher = make();
+    watcher.start();
+    const { watch } = watcher.watch({ serverName: "t3code", t3ThreadId: "t3-thr", t3RunId: "run-1", helmThreadId: thread.id });
+    await watcher.settled(watch.id);
+    const seen = watchEvents();
+    // start → waiting_for_children + title (once, despite two identical polls) → completed with link.
+    expect(seen.map((w) => [w.status, w.t3Status, w.title ?? null])).toEqual([
+      ["watching", "running", null],
+      ["watching", "waiting_for_children", "Fix login"],
+      ["completed", "completed", "Fix login"],
+    ]);
+    expect(seen.every((w) => w.id === watch.id && w.helmThreadId === thread.id && w.taskId === undefined)).toBe(true);
+    expect(seen.at(-1)!.link).toBe("https://t3.test/t/fix");
+    expect(watcher.get(watch.id)).toMatchObject({ status: "completed", t3Status: "completed", title: "Fix login", link: "https://t3.test/t/fix" });
+    expect(systemMessages(core, thread.id)).toHaveLength(1);
+  });
+
+  test("finish publishes waiting_input and failed terminal statuses with the task id resolved", async () => {
+    const { core, make, watchEvents } = setup(({ tool, args }) => {
+      if (tool === "t3_thread_wait") return text(args.threadId === "t3-input" ? { status: "running", pendingQuestion: { text: "Which branch?" } } : { run: { status: "failed" } });
+      return READ;
+    });
+    const task = core.createTask({ title: "Ship T3 status" });
+    const taskThread = core.threads.ensureTaskThread(task.id);
+    const watcher = make();
+    watcher.start();
+    const a = watcher.watch({ serverName: "t3code", t3ThreadId: "t3-input", helmThreadId: taskThread.id }).watch;
+    const b = watcher.watch({ serverName: "t3code", t3ThreadId: "t3-fail", helmThreadId: taskThread.id }).watch;
+    await watcher.settled(a.id);
+    await watcher.settled(b.id);
+    const last = (id: string) => watchEvents().filter((w) => w.id === id).at(-1)!;
+    expect(last(a.id)).toMatchObject({ status: "completed", t3Status: "waiting_input", taskId: task.id });
+    expect(last(b.id)).toMatchObject({ status: "failed", t3Status: "failed", taskId: task.id });
+  });
+
+  test("a follow-up run discovered on t3_thread_read is persisted and published", async () => {
+    let reads = 0;
+    const { thread, make, watchEvents } = setup(({ tool }) => {
+      if (tool === "t3_thread_wait") return text({ status: "completed" });
+      return ++reads === 1
+        ? text({ thread: { activeRunId: "run-2", status: "running", workState: "working", recentRuns: [{ id: "run-2", status: "running" }] } })
+        : text({ thread: { status: "idle", recentRuns: [{ id: "run-2", status: "completed" }] }, messages: [{ role: "assistant", text: "ok" }] });
+    });
+    const watcher = make();
+    watcher.start();
+    const { watch } = watcher.watch({ serverName: "t3code", t3ThreadId: "t3-thr", t3RunId: "run-1", helmThreadId: thread.id });
+    await watcher.settled(watch.id);
+    const seen = watchEvents();
+    expect(seen.some((w) => w.status === "watching" && w.t3RunId === "run-2" && w.t3Status === "working")).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ status: "completed", t3RunId: "run-2" });
+  });
+
+  test("listProtocol keeps the latest row per (Helm thread, T3 thread), active first, filtered by thread / task / activeOnly", async () => {
+    let now = Date.parse("2026-12-22T10:00:00.000Z");
+    const core = new HelmCore({ seedDefaults: true });
+    cores.push(core);
+    const roleId = core.getDefaultRoleId()!;
+    const chat = core.createThread({ roleId, kind: "side_chat", title: "Chat" });
+    const task = core.createTask({ title: "Task" });
+    const taskThread = core.threads.ensureTaskThread(task.id);
+    const watcher = new T3McpWatcher({ core, mcp: fakeMcp(() => text({})), now: () => (now += 1000) });
+    watchers.push(watcher);
+    // Not started: rows stay put, no loops.
+    watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-a", helmThreadId: chat.id, status: "completed", t3Status: "completed" });
+    const active = watcher.watch({ serverName: "t3code", t3ThreadId: "t3-a", t3RunId: "run-2", helmThreadId: chat.id }).watch;
+    watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-b", helmThreadId: chat.id, status: "failed", t3Status: "failed", title: "Broken" });
+    watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-c", helmThreadId: taskThread.id, status: "completed", t3Status: "waiting_input" });
+    watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-a", helmThreadId: taskThread.id, status: "completed", t3Status: "completed" });
+
+    const all = watcher.listProtocol();
+    expect(all.map((w) => [w.helmThreadId === chat.id ? "chat" : "task", w.t3ThreadId, w.status])).toEqual([
+      ["chat", "t3-a", "watching"],
+      ["task", "t3-a", "completed"],
+      ["task", "t3-c", "completed"],
+      ["chat", "t3-b", "failed"],
+    ]);
+    expect(all[0]!.id).toBe(active.id);
+    expect(watcher.listProtocol({ helmThreadId: chat.id }).map((w) => w.t3ThreadId)).toEqual(["t3-a", "t3-b"]);
+    expect(watcher.listProtocol({ taskId: task.id }).map((w) => [w.t3ThreadId, w.taskId])).toEqual([["t3-a", task.id], ["t3-c", task.id]]);
+    expect(watcher.listProtocol({ activeOnly: true }).map((w) => w.id)).toEqual([active.id]);
+    expect(watcher.listProtocol({ limit: 2 })).toHaveLength(2);
+  });
+
+  test("recordObserved updates a settled row in place, leaves active watches alone, and only emits on change", () => {
+    const { thread, make, watchEvents } = setup(() => text({}));
+    const watcher = make();
+    const first = watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-x", helmThreadId: thread.id, status: "completed", t3Status: "waiting_input", title: "Needs answer" });
+    const same = watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-x", helmThreadId: thread.id, status: "completed", t3Status: "waiting_input" });
+    expect(same.id).toBe(first.id);
+    expect(watchEvents()).toHaveLength(1);
+    const done = watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-x", helmThreadId: thread.id, status: "completed", t3Status: "completed", link: "https://t3.test/t/x" });
+    expect(done).toMatchObject({ id: first.id, t3Status: "completed", title: "Needs answer", link: "https://t3.test/t/x" });
+    expect(watchEvents()).toHaveLength(2);
+    expect(watcher.list()).toHaveLength(1);
+    const live = watcher.watch({ serverName: "t3code", t3ThreadId: "t3-y", helmThreadId: thread.id }).watch;
+    expect(watcher.recordObserved({ serverName: "t3code", t3ThreadId: "t3-y", helmThreadId: thread.id, status: "completed", t3Status: "completed" }).id).toBe(live.id);
+    expect(watcher.get(live.id)!.status).toBe("watching");
+  });
+
   test("payload helpers", () => {
+    expect(t3ThreadMetadata({ status: "running", thread: { title: "Fix", link: "https://t3/x", workState: "waiting_for_children" } }))
+      .toEqual({ title: "Fix", link: "https://t3/x", t3Status: "waiting_for_children" });
+    expect(t3ThreadMetadata({ status: "running", pendingQuestion: { text: "?" } })).toEqual({ t3Status: "waiting_input" });
+    expect(t3ThreadMetadata({ title: "Top", thread: { status: "idle" } })).toEqual({ title: "Top", t3Status: "idle" });
+    expect(t3ThreadMetadata(undefined)).toEqual({});
+    expect(t3ObservedOutcome({ thread: { status: "idle", waitingForInput: true } })).toEqual({ watch: "completed", t3Status: "waiting_input" });
+    expect(t3ObservedOutcome({ thread: { status: "idle", recentRuns: [{ id: "r", status: "failed" }] } })).toEqual({ watch: "failed", t3Status: "failed" });
+    expect(t3ObservedOutcome({ thread: { status: "idle", recentRuns: [{ id: "r", status: "completed" }] } })).toEqual({ watch: "completed", t3Status: "idle" });
+    expect(t3ObservedOutcome({ thread: {} })).toEqual({ watch: "completed", t3Status: "idle" });
     expect(t3RunOutcome({ status: "running", timedOut: true })).toBeUndefined();
     expect(t3RunOutcome({ resultRun: { status: "cancelled" } })).toEqual({ watch: "cancelled", t3Status: "cancelled" });
     expect(t3RunOutcome({ status: "waiting_input" })).toEqual({ watch: "completed", t3Status: "waiting_input" });
@@ -455,5 +581,53 @@ describe("T3 Code MCP delegation", () => {
     const unlinked = await tools.invoke("helm_task_update", { task: task.id, patch: { pr: null } }, ctx);
     expect(unlinked.status).toBe("ok");
     expect(core.tasks.get(task.id)?.pr).toBeUndefined();
+  });
+
+  test("mcp_call t3_thread_read auto-watches an active T3 thread and records a settled one", async () => {
+    t = await startDaemon();
+    const { core, tools, t3McpWatcher, mcpClients } = t.daemon;
+    await t.rpc("mcp.servers.register", { id: "t3code_jalebi", name: "T3 Code", transport: "http", url: "https://t3.test/mcp" });
+    let release = false;
+    (mcpClients as unknown as { callTool: (s: string, tool: string, args: Record<string, unknown>) => Promise<McpCallResult> }).callTool = async (_s, tool, args) => {
+      if (tool === "t3_thread_wait") {
+        await new Promise((r) => setTimeout(r, 5));
+        return text(release ? { status: "completed" } : { status: "running", timedOut: true });
+      }
+      if (args.threadId === "t3-busy") {
+        return text(release
+          ? { thread: { id: "t3-busy", status: "idle", title: "Busy work", recentRuns: [{ id: "run-5", status: "completed" }] }, messages: [{ role: "assistant", text: "busy done" }] }
+          : { thread: { id: "t3-busy", status: "running", title: "Busy work", link: "https://t3.test/t/busy", activeRunId: "run-5", workState: "working" } });
+      }
+      return text({ thread: { id: "t3-idle", status: "idle", title: "Asked a question", link: "https://t3.test/t/idle", waitingForInput: true } });
+    };
+    const role = core.getRole(core.getDefaultRoleId()!)!;
+    const task = core.createTask({ title: "Watch reads" });
+    const chat = core.createThread({ roleId: role.id, kind: "side_chat", title: "Reader" });
+    core.linkThreadToTask(chat.id, task.id);
+    const ctx: ToolContext = { requester: { type: "agent", id: role.id, name: "Helm" }, roleId: role.id, threadId: chat.id };
+
+    const busy = await tools.invoke("mcp_call", { server: "t3code_jalebi", tool: "t3_thread_read", arguments: { threadId: "t3-busy" } }, ctx);
+    expect(busy).toMatchObject({ status: "ok", output: { helmAutoWatch: { watching: true } } });
+    const again = await tools.invoke("mcp_call", { server: "t3code_jalebi", tool: "t3_thread_read", arguments: { threadId: "t3-busy" } }, ctx);
+    expect(again).toMatchObject({ status: "ok", output: { helmAutoWatch: { alreadyWatching: true } } });
+    const active = t3McpWatcher.listProtocol({ helmThreadId: chat.id, activeOnly: true });
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({ t3ThreadId: "t3-busy", t3RunId: "run-5", title: "Busy work", link: "https://t3.test/t/busy", t3Status: "working", taskId: task.id });
+
+    const idle = await tools.invoke("mcp_call", { server: "t3code_jalebi", tool: "t3_thread_read", arguments: { threadId: "t3-idle" } }, ctx);
+    expect(idle.status).toBe("ok");
+    expect((idle as { output: Record<string, unknown> }).output.helmAutoWatch).toBeUndefined();
+    const listed = await t.rpc("integrations.t3_code.watches.list", { taskId: task.id }) as { items: T3CodeWatch[] };
+    expect(listed.items.map((w) => [w.t3ThreadId, w.status, w.t3Status])).toEqual([
+      ["t3-busy", "watching", "working"],
+      ["t3-idle", "completed", "waiting_input"],
+    ]);
+    // Settled reads never wake Helm.
+    expect(core.threads.listMessages(chat.id, { limit: 200 }).items.some((m) => m.authorId === "t3-mcp-watcher")).toBe(false);
+
+    release = true;
+    const id = active[0]!.id;
+    await until(() => t3McpWatcher.get(id)!.status === "completed");
+    await until(() => core.threads.listMessages(chat.id, { limit: 200 }).items.some((m) => m.authorId === "t3-mcp-watcher"));
   });
 });

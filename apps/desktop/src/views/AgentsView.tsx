@@ -10,12 +10,14 @@ import { StatusIcon } from "../components/TaskGlyphs";
 import { TaskLinkPicker } from "../components/TaskLinkPicker";
 import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
 import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
+import { T3StatusPill } from "../components/T3Status";
 import { WaitingPill } from "../components/WaitingPill";
 import { isWaiting, threadWaiting } from "../lib/attention";
 import {
   bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
+import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel } from "../lib/t3-watches";
 import { applyEvent, defaultRoleOf, markThreadRead, upsert, useHelmStore } from "../store/useHelmStore";
 
 export { chatLabel };
@@ -143,7 +145,10 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   const forking = useAction();
   const [seed, setSeed] = useState<ComposerSeed>();
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
+  // Helm's own run only: the Composer steers it. T3 Code work keeps going on its own.
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
+  const t3Watch = useHelmStore((state) => draft ? undefined : primaryT3Watch(t3WatchesForThread(state, thread?.id)));
+  const t3Live = !!t3Watch && isT3WatchLive(t3Watch);
   useThreadRead(thread?.id);
   const taskId = draft ? undefined : thread?.taskId;
   const archived = thread?.status === "archived";
@@ -164,7 +169,7 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   </ChatWelcome>;
   return <section className="flex min-w-0 flex-1 flex-col">
     <header data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2 pl-5", !(taskId && taskExpanded) && "border-b border-line", showSide ? "pr-3" : "pr-[calc(0.75rem+var(--wc-pad,0px))]")}>
-      <RoleAvatar slug={role?.slug} live={running} />
+      <RoleAvatar slug={role?.slug} live={running || t3Live} />
       <div data-drag-region className="flex min-w-0 flex-1 items-center gap-2">
         {taskId && onToggleTask
           ? <h2 className="flex min-w-0 shrink"><LinkedTaskHeader task={linkedTask} title={title} expanded={taskExpanded} onToggle={onToggleTask} /></h2>
@@ -174,6 +179,8 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
         {thread?.handoff && thread.parentThreadId && <button className="btn btn-ghost text-xs" onClick={() => useHelmStore.getState().openThread(thread.parentThreadId!)}>Back to conversation</button>}
       </div>
       {running && <Pill tone="info" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
+      {t3Watch && <T3StatusPill watch={t3Watch} attrs={{ "data-chat-t3-status": t3WatchPhase(t3Watch) }}
+        label={t3WatchPhase(t3Watch) === "running" ? "T3 running" : undefined} />}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
       {thread?.status === "archived" && <button type="button" className="btn h-7 px-2 text-xs" disabled={forking.busy}
         title="Continue in a new side chat branched from this one" onClick={() => void forking.run(() => onForkThread(thread))}><GitBranch size={12} /> Fork to new chat</button>}
@@ -289,12 +296,12 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 }
 
 export function AgentsView() {
-  const { role, threads, threadId, openThread, openTask, openChat, call, tasks, session, secretRequests,
+  const { role, threads, threadId, openThread, openTask, openChat, call, tasks, session, secretRequests, runs, t3Watches,
     filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, session: state.session,
-    secretRequests: state.secretRequests,
+    secretRequests: state.secretRequests, runs: state.runs, t3Watches: state.t3Watches,
     filter: state.chatListFilter, setFilter: state.setChatListFilter, chatListNonce: state.chatListNonce,
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
@@ -371,6 +378,8 @@ export function AgentsView() {
   const setTaskExpanded = (thread: Thread, expanded: boolean) => setTaskOverride({ threadId: thread.id, expanded });
   const toggleTask = () => { if (current) setTaskExpanded(current, !taskExpanded); };
   const taskById = new Map(tasks.map(task => [task.id, task]));
+  const liveThreads = new Set<string>(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
+  for (const id of liveT3ThreadIds({ t3Watches })) liveThreads.add(id);
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
   const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]), t.taskId ? taskById.get(t.taskId) : undefined);
   const terms = query.split(/\s+/);
@@ -466,18 +475,33 @@ export function AgentsView() {
     const secondary = excerpt || [source, task?.key, thread.autoArchiveOnTaskLand && thread.status === "active" && "Archives on ship"].filter(Boolean).join(" · ");
     const Icon = thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
     const archived = thread.status === "archived";
+    const live = liveThreads.has(thread.id);
+    const t3 = primaryT3Watch(t3WatchesForThread({ t3Watches }, thread.id));
+    const t3Phase = t3 && t3WatchPhase(t3);
     // Shift+click extends a range; keep the browser from also selecting text.
     const noTextSelect = (event: MouseEvent) => { if (event.shiftKey) event.preventDefault(); };
     return <div key={thread.id} data-chat-row={thread.id} data-selected={checked || undefined} data-waiting={blocked || undefined} className={cx("group relative rounded-lg",
       checked ? "bg-info-soft" : active && !selecting ? "bg-active" : "hover:bg-hover focus-within:bg-hover", blocked && !checked && "bg-warn/5")}>
       <button type="button" aria-current={active ? "page" : undefined} title={title} className="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left"
         onMouseDown={selecting ? noTextSelect : undefined} onClick={(event) => selecting ? toggle(thread.id, event.shiftKey) : select(thread)}>
-        <Icon size={14} className={cx("mt-0.5 shrink-0 transition-opacity", active ? "text-info" : "text-fg-3",
-          selecting || checked ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")} />
+        {live
+          ? <span data-chat-row-live className={cx("mt-0.5 grid size-[14px] shrink-0 place-items-center transition-opacity",
+            selecting || checked ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")}><Spinner size={13} /></span>
+          : <Icon size={14} className={cx("mt-0.5 shrink-0 transition-opacity", active ? "text-info" : "text-fg-3",
+            selecting || checked ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")} />}
         <span className="min-w-0 flex-1">
           <span className={cx("block truncate text-[13px] leading-[18px]", active || thread.unreadCount ? "font-semibold text-fg" : "text-fg-2")}>{title}</span>
-          {(blocked || secondary) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
+          {(blocked || secondary || t3) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
             <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
+            {t3 && t3Phase && <span data-t3-status={t3Phase} title={`T3 Code · ${t3.title ?? t3.t3ThreadId}\n${t3WatchShortLabel(t3)}`}
+              className={cx("inline-flex h-4 shrink-0 items-center gap-1 rounded-full px-1.5 text-2xs font-medium",
+                t3Phase === "running" ? "bg-info-soft text-info" : t3Phase === "waiting_input" ? "bg-warn-soft text-warn"
+                  : t3Phase === "failed" ? "bg-bad-soft text-bad" : "bg-hover text-fg-3")}>
+              {(t3Phase === "running" || t3Phase === "waiting_input") && <span aria-hidden
+                className={cx("size-1.5 rounded-full", t3Phase === "running" ? "animate-pulse bg-info" : "bg-warn")} />}
+              {t3Phase === "running" ? "T3 running" : t3Phase === "waiting_input" ? "T3 needs input" : t3Phase === "failed" ? "T3 failed"
+                : t3Phase === "completed" ? "T3 done" : "T3"}
+            </span>}
             <span className="truncate">{secondary}</span>
           </span>}
         </span>

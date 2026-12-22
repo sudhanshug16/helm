@@ -114,7 +114,7 @@ import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
 import { AuthzVerdictRecord, HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
-import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus } from "./t3-code";
+import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
 import { DeviceTabSnapshot, PodBrowserTab, PodTabsSnapshot, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
@@ -568,6 +568,16 @@ export const DaemonSystemMethods = {
     T3CodeConnectInput,
     z.object({ config: T3CodeConfig, status: T3CodeStatus, server: McpServerConfig }),
     "Adopt a registered T3 Code MCP server, or register/update an HTTP one (optional bearer token or OAuth), and enable T3 Code on it.",
+  ),
+  "integrations.t3_code.watches.list": method(
+    z.object({
+      helmThreadId: ThreadId.optional(),
+      taskId: TaskId.optional(),
+      activeOnly: z.boolean().default(false),
+      limit: z.number().int().min(1).max(200).default(100),
+    }).optional().default({ activeOnly: false, limit: 100 }),
+    z.object({ items: z.array(T3CodeWatch) }),
+    "List T3 Code threads linked to Helm threads / tasks: every actively watched run plus the latest settled status per T3 thread.",
   ),
   "slack.session.sync": method(
     SlackSessionSyncInput,
@@ -1312,6 +1322,10 @@ export function parseRpcParams<M extends RpcMethod>(m: M, params: unknown): RpcP
 /* Live stream (WebSocket frames / SSE `data:` payloads)                    */
 /* ------------------------------------------------------------------------ */
 
+/** A watched / observed T3 Code thread changed status, title, link, or run. Topic `t3`. */
+export const T3WatchUpdatedEvent = z.object({ type: z.literal("t3.watch.updated"), watch: T3CodeWatch });
+export type T3WatchUpdatedEvent = z.infer<typeof T3WatchUpdatedEvent>;
+
 export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task.created"), task: Task }),
   z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
@@ -1366,6 +1380,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   SecretRequestCreatedEvent,
   SecretRequestResolvedEvent,
   UpdateClientCommandEvent,
+  T3WatchUpdatedEvent,
   z.object({ type: z.literal("heartbeat") }),
 ]);
 export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;

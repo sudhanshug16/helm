@@ -7,6 +7,7 @@ import { chatLabel, earliestOwnerMessage, sidebarRecentChats } from "../lib/chat
 import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
+import { liveT3ThreadIds, waitingT3ThreadIds } from "../lib/t3-watches";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
 import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
 import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
@@ -655,8 +656,10 @@ export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: Agent
  * One recent / unread chat nested under the sidebar's `Chat` entry (Arc-style, like a Browser tab row): live
  * spinner or kind icon, title, waiting / unread dot, and a hover quick action (Mark read when unread, else Archive).
  */
-export function SidebarChatRow({ thread, title, active, live, waiting, badgeIndex, modHeld = false, onOpen, onMarkRead, onArchive }: {
+export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = false, badgeIndex, modHeld = false, onOpen, onMarkRead, onArchive }: {
   thread: Thread; title: string; active: boolean; live: boolean; waiting?: string;
+  /** A linked T3 Code thread is still working (Helm's own run may already be done). */
+  t3Live?: boolean;
   /** Locked onto Chat with ⌘ / Ctrl held: this row's ⌘N keycap (0-based), shown in place of the dots. */
   badgeIndex?: number;
   /** ⌘ / Ctrl held: the hover quick action steps aside so it never covers a keycap. */
@@ -676,7 +679,9 @@ export function SidebarChatRow({ thread, title, active, live, waiting, badgeInde
       {live ? <Spinner size={12} className="shrink-0" /> : <Icon size={12} strokeWidth={1.75} className={cx("shrink-0", active ? "text-info" : "text-fg-3")} />}
       <span className="min-w-0 flex-1 truncate">{title}</span>
       {badged ? <ScopeBadge index={badgeIndex} />
-        : (waiting || unread) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
+        : (waiting || unread || t3Live) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
+          {t3Live && <span data-sidebar-t3="running" title="Running in T3 Code" aria-label="Running in T3 Code"
+            className="rounded-[4px] bg-info-soft px-1 text-2xs leading-[14px] font-medium text-info">T3</span>}
           {waiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label={waiting} title={waiting} />}
           {unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
         </span>}
@@ -692,13 +697,13 @@ export function SidebarChatRow({ thread, title, active, live, waiting, badgeInde
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const { primaryCount, modHeld, scopeDisplay, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
-    openChat, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative } = useHelmStore(useShallow((s) => ({
+    openChat, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
     primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
     modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), section: s.section, threadId: s.threadId,
     threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
     openChat: s.openChat, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
     navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
-    secretRequests: s.secretRequests, hasNative: canPopOut(s),
+    secretRequests: s.secretRequests, hasNative: canPopOut(s), t3Watches: s.t3Watches,
   })));
   const [chatMenu, setChatMenu] = useState<MenuAnchor>();
   const chatMenuRef = useRef<HTMLDivElement>(null);
@@ -711,6 +716,8 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const recent = sidebarRecentChats(threads);
   const count = recent.totalUnread;
   const live = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
+  const t3Live = liveT3ThreadIds({ t3Watches });
+  const t3Waiting = waitingT3ThreadIds({ t3Watches });
   const fail = (error: unknown) => notify(errorText(error));
   // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread) the `Chat` row does.
   const chatOpen = section === "agents" && recent.items.some((thread) => thread.id === threadId);
@@ -748,8 +755,12 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
           const blocked = threadWaiting(pending, thread);
           const linkedTask = thread.taskId ? tasks.find((task) => task.id === thread.taskId) : undefined;
           const { title } = chatLabel(thread, earliestOwnerMessage(messages[thread.id]), linkedTask);
-          return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id)}
-            active={section === "agents" && threadId === thread.id} waiting={isWaiting(blocked) ? waitingLabel(blocked) : undefined}
+          const hasT3Live = t3Live.has(thread.id);
+          const helmWaitingLabel = isWaiting(blocked) ? waitingLabel(blocked) : undefined;
+          const t3WaitingLabel = !hasT3Live && t3Waiting.has(thread.id) ? "T3 waiting for input" : undefined;
+          return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id) || hasT3Live} t3Live={hasT3Live}
+            active={section === "agents" && threadId === thread.id}
+            waiting={helmWaitingLabel && t3WaitingLabel ? `${helmWaitingLabel}, ${t3WaitingLabel}` : helmWaitingLabel ?? t3WaitingLabel}
             badgeIndex={itemBadges ? chatIndex + 1 : undefined} modHeld={modHeld}
             onOpen={() => openThread(thread.id)}
             onMarkRead={() => void markThreadRead(thread.id).catch(fail)}

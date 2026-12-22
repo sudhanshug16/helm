@@ -8,10 +8,12 @@ import {
   canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput, type Thread,
 } from "@helm/protocol";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
+import { primaryT3Watch, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
 import { defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
 import { ChatPane } from "./ChatPane";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ProjectSelect } from "./ProjectPicker";
+import { T3StatusPill, T3ThreadList } from "./T3Status";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
 import { ChatWelcome, useThreadRead } from "./ThreadMessages";
@@ -281,6 +283,30 @@ function TaskPullRequest({ editor, compact = false }: {
   </section>;
 }
 
+/** T3 Code threads linked to this task (its thread and linked side chats), live first. */
+function useTaskT3Watches(taskId: Task["id"]) {
+  return useHelmStore(useShallow((state) => t3WatchesForTask(state, taskId)));
+}
+
+/** Linked T3 Code threads with live status (task sheet sidebar; a slim strip in Chat's task panel). */
+function TaskT3Threads({ taskId, compact = false }: { taskId: Task["id"]; compact?: boolean }) {
+  const watches = useTaskT3Watches(taskId);
+  if (!watches.length) return null;
+  return <section data-task-t3-section className="flex flex-col">
+    <h2 className="section-title mb-2">T3 Code</h2>
+    <T3ThreadList watches={watches} compact={compact} />
+  </section>;
+}
+
+/** Header chip when the task's T3 Code work is running or needs input. */
+function TaskT3HeaderPill({ taskId }: { taskId: Task["id"] }) {
+  const watch = primaryT3Watch(useTaskT3Watches(taskId));
+  if (!watch) return null;
+  const phase = t3WatchPhase(watch);
+  if (phase !== "running" && phase !== "waiting_input") return null;
+  return <T3StatusPill watch={watch} attrs={{ "data-task-drawer-t3": phase }} label={phase === "running" ? "T3 running" : "T3 needs input"} />;
+}
+
 /** Breadcrumb timeline, newest first. */
 function TaskActivity({ crumbs, roles }: { crumbs: Breadcrumb[]; roles: AgentRole[] }) {
   return crumbs.length ? <ol className="relative flex flex-col">
@@ -367,6 +393,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
       {task && <StatusIcon status={task.status} size={13} />}
       <CopyKey taskKey={task?.key} />
+      <TaskT3HeaderPill taskId={id} />
       <div className="ml-auto flex items-center gap-0.5">
         {threadId && <><CopyDebugLinkButton target={{ kind: "thread", threadId }} /><span className="mx-1 h-4 w-px bg-line" /></>}
         <button className="icon-btn" aria-label="Previous task" title="Previous task  [" disabled={!canPrev} onClick={() => onNavigate(-1)}><ChevronUp size={15} /></button>
@@ -434,6 +461,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
             </button>)}
           </section>}
 
+          <TaskT3Threads taskId={id} />
           <TaskPullRequest editor={editor} />
         </aside>
       </div>}
@@ -488,6 +516,7 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
         </div>
         <TaskProperties editor={editor} strip />
         <TaskDescription editor={editor} />
+        <TaskT3Threads taskId={id} compact />
         <TaskPullRequest editor={editor} compact />
         <section className="flex flex-col">
           <button type="button" data-task-activity-toggle aria-expanded={showActivity} onClick={() => setShowActivity(!showActivity)}

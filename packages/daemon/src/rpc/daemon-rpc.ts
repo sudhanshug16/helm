@@ -254,6 +254,9 @@ export const DaemonMethods = {
     return { config, status: await d.t3Code.status(true) };
   }),
   "integrations.t3_code.connect": system(DaemonSystemMethods["integrations.t3_code.connect"], (p, d) => d.t3Code.connect(p)),
+  "integrations.t3_code.watches.list": system(DaemonSystemMethods["integrations.t3_code.watches.list"], async (p, d) => ({
+    items: d.t3McpWatcher.listProtocol(p),
+  })),
   "dictation.get": system(DaemonSystemMethods["dictation.get"], (_p, d) => ({
     config: d.dictation.getConfig(),
     status: d.dictation.getStatus(),

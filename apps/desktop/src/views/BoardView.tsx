@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowRight, Columns3, CornerDownLeft, FolderPlus, LayoutGrid, Pencil, Plus, Rows3, Search, Timer, X } from "lucide-react";
+import { Archive, ArrowRight, Columns3, CornerDownLeft, FolderPlus, LayoutGrid, Pencil, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
 import { type ProjectId, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
@@ -8,6 +8,7 @@ import { ProjectBadge, ProjectPicker, ProjectSelect } from "../components/Projec
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
+import { primaryT3Watch, t3WatchesForTask, t3WatchPhase, type T3WatchPhase } from "../lib/t3-watches";
 import { age, isEditing, matchesProject, projectById, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
 import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
@@ -30,6 +31,27 @@ function RunningBadge() {
   return <span className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Running</span>;
 }
 
+/**
+ * T3 Code status next to the Running marker: T3 work can keep going (or need input) after Helm's own
+ * run has finished. Completed / stopped T3 work is shown quietly in the chips instead.
+ */
+function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
+  if (phase === "running") return <span data-task-t3="running" title="Running in T3 Code"
+    className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />T3 running</span>;
+  if (phase === "waiting_input") return <span data-task-t3="waiting_input" title="T3 Code is waiting for input"
+    className="flex shrink-0 items-center gap-1 text-2xs text-warn"><span className="size-1.5 rounded-full bg-warn" />T3 input</span>;
+  if (phase === "failed") return <span data-task-t3="failed" title="T3 Code run failed"
+    className="flex shrink-0 items-center gap-1 text-2xs text-bad">T3 failed</span>;
+  return null;
+}
+
+/** The task's primary T3 Code phase (a primitive, so the shallow selector stays cheap). */
+function taskT3Phase(state: HelmState, taskId: Task["id"]): T3WatchPhase | undefined {
+  if (!state.t3Watches.length) return undefined;
+  const watch = primaryT3Watch(t3WatchesForTask(state, taskId));
+  return watch && t3WatchPhase(watch);
+}
+
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => ({
     allProjects: state.activeProjectId === null,
@@ -38,15 +60,19 @@ function useTaskMeta(task: Task) {
     unread: state.threads.some((thread) => thread.taskId === task.id && thread.unreadCount > 0),
     // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
     ...waitingCounts(taskWaiting(state, task)),
+    t3Phase: taskT3Phase(state, task.id),
   })));
 }
 
 
 function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
-  const { allProjects } = useTaskMeta(task);
+  const { allProjects, t3Phase } = useTaskMeta(task);
   const pr = task.pr;
   const chips = [
     allProjects && task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
+    (t3Phase === "completed" || t3Phase === "cancelled" || t3Phase === "timed_out") &&
+      <span key="t3" data-task-t3-chip={t3Phase} title={t3Phase === "completed" ? "Linked T3 Code thread is done" : t3Phase === "cancelled" ? "Linked T3 Code thread stopped" : "Helm stopped watching the T3 Code thread"}>
+        <Pill tone="quiet"><Terminal size={10} />T3</Pill></span>,
     pr && <PRPills key="pr" pr={pr} compact={compact} />,
     task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
     ...(!pr ? task.labels.slice(0, compact ? 1 : 2).map((label) => <Pill key={label}>{label}</Pill>) : []),
@@ -55,7 +81,7 @@ function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
 }
 
 function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running, waitingSecrets } = useTaskMeta(task);
+  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
@@ -66,6 +92,7 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
       {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
       <span className="ml-auto flex items-center gap-1.5">
         {running && <RunningBadge />}
+        <T3StatusBadge phase={t3Phase} />
         <PriorityIcon priority={task.priority} size={13} />
       </span>
     </span>
@@ -80,7 +107,7 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
 }
 
 function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running, waitingSecrets } = useTaskMeta(task);
+  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
@@ -92,6 +119,7 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
     {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
     {running && <RunningBadge />}
+    <T3StatusBadge phase={t3Phase} />
     {/* Always visible — never folded into the lg-only chip cluster. */}
     <WaitingPill waiting={waiting} />
     <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} compact /></span>

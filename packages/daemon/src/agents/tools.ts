@@ -40,7 +40,7 @@ import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
 import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
-import { T3_IDLE_STATUSES, t3LaunchInfo, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
+import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
 import { compactMcpCallResult, compactToolSummary, promptToolNames } from "./mcp-compact";
 import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
@@ -70,25 +70,56 @@ export interface ToolServices {
 }
 
 const T3_WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
+const T3_AUTO_WATCH_NOTE = "Helm is watching this T3 Code run in the background and will wake this thread with the final result. Share the thread link and end your turn; do not poll t3_thread_wait.";
+const optStr = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
 /**
  * After a successful `t3_thread_launch` / `t3_thread_send`, register a background watch so Helm is
- * woken with the result instead of polling `t3_thread_wait`. Returns the hint to attach, if any.
+ * woken with the result instead of polling `t3_thread_wait`. A `t3_thread_read` of a T3 thread that
+ * is still working gets the same watch; a settled one is recorded (no poll loop, no wake) so the chat
+ * and its task show the linked T3 thread and its status. Returns the hint to attach, if any.
  */
-function autoWatchT3(s: ToolServices, server: string, tool: string, raw: unknown, ctx: ToolContext): Record<string, unknown> | undefined {
-  if (!s.t3McpWatcher || !ctx.threadId || !T3_WATCHED_TOOLS.has(tool)) return undefined;
+function autoWatchT3(
+  s: ToolServices, server: string, tool: string, args: Record<string, unknown>, raw: unknown, ctx: ToolContext,
+): Record<string, unknown> | undefined {
+  if (!s.t3McpWatcher || !ctx.threadId) return undefined;
   if (raw && typeof raw === "object" && (raw as { isError?: unknown }).isError) return undefined;
+  if (tool === "t3_thread_read") return observeT3Read(s.t3McpWatcher, server, args, raw, ctx.threadId);
+  if (!T3_WATCHED_TOOLS.has(tool)) return undefined;
   const info = t3LaunchInfo(raw);
   if (!info?.threadId) return undefined;
   if (info.status && T3_IDLE_STATUSES.has(info.status.toLowerCase())) return undefined;
   const { watch, deduped } = s.t3McpWatcher.watch({
     serverName: server, t3ThreadId: info.threadId, t3RunId: info.runId, environmentId: info.environmentId,
-    link: info.link, helmThreadId: ctx.threadId,
+    link: info.link, title: info.title, t3Status: info.workState ?? info.status, helmThreadId: ctx.threadId,
   });
-  return {
-    watching: true, watchId: watch.id, ...(deduped ? { alreadyWatching: true } : {}),
-    note: "Helm is watching this T3 Code run in the background and will wake this thread with the final result. Share the thread link and end your turn; do not poll t3_thread_wait.",
+  return { watching: true, watchId: watch.id, ...(deduped ? { alreadyWatching: true } : {}), note: T3_AUTO_WATCH_NOTE };
+}
+
+function observeT3Read(
+  watcher: T3McpWatcher, server: string, args: Record<string, unknown>, raw: unknown, helmThreadId: string,
+): Record<string, unknown> | undefined {
+  const payload = t3McpPayload(raw);
+  if (!payload) return undefined;
+  const info = t3LaunchInfo(raw);
+  const t3ThreadId = info?.threadId ?? optStr(args.threadId);
+  if (!t3ThreadId) return undefined;
+  const meta = t3ThreadMetadata(payload);
+  const base = {
+    serverName: server, t3ThreadId, helmThreadId,
+    environmentId: info?.environmentId ?? optStr(args.environmentId),
+    link: meta.link ?? info?.link, title: meta.title ?? info?.title,
   };
+  const active = t3ActiveRun(payload);
+  if (active.active) {
+    const existing = watcher.findWatching(server, t3ThreadId, helmThreadId);
+    if (existing) return { watching: true, watchId: existing.id, alreadyWatching: true, note: T3_AUTO_WATCH_NOTE };
+    const { watch, deduped } = watcher.watch({ ...base, t3RunId: active.runId, t3Status: meta.t3Status ?? "running" });
+    return { watching: true, watchId: watch.id, ...(deduped ? { alreadyWatching: true } : {}), note: T3_AUTO_WATCH_NOTE };
+  }
+  const outcome = t3ObservedOutcome(payload);
+  watcher.recordObserved({ ...base, status: outcome.watch, t3Status: outcome.t3Status });
+  return undefined;
 }
 
 const TaskRef = z.string().min(1).describe("Task id (task_...) or key (T-12)");
@@ -1039,7 +1070,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       }
       const out = compactMcpCallResult(raw);
       try {
-        const helmAutoWatch = autoWatchT3(s, i.server, i.tool, raw, ctx);
+        const helmAutoWatch = autoWatchT3(s, i.server, i.tool, i.arguments, raw, ctx);
         if (helmAutoWatch) out.helmAutoWatch = helmAutoWatch;
         if (i.tool === "t3_project_list") s.t3Code?.noteProjectList(i.server, i.arguments, raw);
       } catch {

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { Timestamp } from "./common";
+import { TaskId, ThreadId } from "./ids";
 
 /**
  * First-party T3 Code integration settings (synced setting `integration.t3_code`).
@@ -136,3 +138,30 @@ export const T3CodeConnectInput = z.object({
   oauth: z.boolean().optional(),
 });
 export type T3CodeConnectInput = z.infer<typeof T3CodeConnectInput>;
+
+/** Helm-side lifecycle of a watched / observed T3 Code thread. */
+export const T3CodeWatchStatus = z.enum(["watching", "completed", "failed", "cancelled", "timed_out"]);
+export type T3CodeWatchStatus = z.infer<typeof T3CodeWatchStatus>;
+
+/**
+ * A T3 Code thread linked to a Helm thread (and, through it, a task): either a
+ * run Helm is actively watching (`watching`) or one it saw settle. Powers the
+ * "T3 running" / "T3 needs input" indicators across Desktop.
+ */
+export const T3CodeWatch = z.object({
+  id: z.string().min(1),
+  serverName: z.string().min(1),
+  t3ThreadId: z.string().min(1),
+  t3RunId: z.string().min(1).optional(),
+  environmentId: z.string().min(1).optional(),
+  link: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  helmThreadId: ThreadId,
+  taskId: TaskId.optional(),
+  status: T3CodeWatchStatus,
+  /** Raw T3 status / workState (e.g. "running", "working", "waiting_for_children", "waiting_input", "completed", "failed", "cancelled", "idle", "still running"). */
+  t3Status: z.string().min(1).optional(),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+});
+export type T3CodeWatch = z.infer<typeof T3CodeWatch>;
