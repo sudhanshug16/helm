@@ -14,7 +14,7 @@ import { askAgentToFix, diagnosticsPrompt, DiagnosticsView, HEALTHY_DIAGNOSTICS_
 import { AgentsView } from "../views/AgentsView";
 import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
-import { anyAgentWaiting, anyTaskWaiting, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
+import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
 import type { Task, TaskId } from "@helm/protocol";
 import { textLabel } from "../lib/presentation";
 
@@ -123,7 +123,11 @@ describe("secret request store wiring", () => {
 
   test("the OS Dock badge counts pending secret requests", () => {
     const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(source).toContain("state.secretRequests.filter((request) => request.status === \"pending\").length");
+    expect(source).toContain("count: dockBadgeCount(state)");
+    expect(dockBadgeCount({
+      threads: [], webApps: [], appUnread: {}, appBadges: {},
+      secretRequests: [secretRequest(), secretRequest({ status: "submitted" })],
+    })).toBe(1);
   });
 });
 
@@ -354,7 +358,7 @@ describe("waiting-on-you visibility", () => {
     renderState({ roles: [builder], threads: [main, side], tasks: [linked], secretRequests: [secretRequest({ taskId: linked.id })] });
     const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
     expect(html).toContain("Needs input");
-    expect(html).toMatch(/T-1 thread.*?>Secret</);
+    expect(html).toMatch(/T-1: Ship the login fix.*?>Secret</);
   });
 
   test("BoardView shows Needs input on cards and always-visible list rows (no approval pills)", () => {

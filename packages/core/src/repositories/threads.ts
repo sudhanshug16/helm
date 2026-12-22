@@ -641,6 +641,27 @@ export class ThreadRepository {
     });
   }
 
+  /**
+   * Reconcile any stale `task_thread` titles in SQLite with their live `T-<n>: <task.title>`
+   * (e.g. tasks renamed before task-title sync existed, including shipped/archived tasks).
+   * No-op with zero oplog writes when everything already matches.
+   */
+  syncTaskThreadTitles(): number {
+    const stale = this.ctx.db.all<{ id: string; expected: string }>(
+      `SELECT t.id, ('T-' || k.key_num || ': ' || k.title) AS expected
+       FROM threads t
+       JOIN tasks k ON k.id = t.task_id
+       WHERE t.kind = 'task_thread' AND t.title != ('T-' || k.key_num || ': ' || k.title)`,
+    );
+    if (stale.length === 0) return 0;
+    this.ctx.db.tx(() => {
+      for (const row of stale) {
+        this.ctx.oplog.commit("threads", row.id, "patch", { title: row.expected });
+      }
+    });
+    return stale.length;
+  }
+
   /** How many messages in a (non-task) thread were written by `authorType`. */
   countMessages(threadId: string, authorType: AuthorType): number {
     return this.ctx.db.get<{ n: number }>(

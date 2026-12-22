@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type HelmStreamEvent, type Task, type Thread } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
@@ -138,5 +141,32 @@ describe("linkThreadToTask", () => {
     expect(core.getThread(taskThread.id)!.title).toBe(`${t.key}: Fold L4: fix ticket assignment`);
     expect(events.some((e) => e.type === "thread.updated" && e.thread.id === taskThread.id && e.thread.title === `${t.key}: Fold L4: fix ticket assignment`)).toBe(true);
     core.close();
+  });
+
+  test("reopening a database repairs stale task_thread titles (including shipped tasks) and is a no-op once synced", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-task-thread-sync-"));
+    const dbPath = join(dir, "core.db");
+    try {
+      const first = new HelmCore({ path: dbPath, seedDefaults: true });
+      const t = first.createTask({ title: "Fix scrubber pay bug", status: "working" }, { actor: "owner" });
+      const taskThread = first.threads.ensureTaskThread(t.id);
+      // Simulate a pre-fix DB where the task was renamed without retitling its task_thread, then shipped.
+      first.db.run("UPDATE threads SET title = ? WHERE id = ?", `${t.key}: check this out https://slack.example/p1`, taskThread.id);
+      first.moveTaskStatus(t.id, "in_review", "owner");
+      first.moveTaskStatus(t.id, "shipped", "owner");
+      first.close();
+
+      const second = new HelmCore({ path: dbPath });
+      expect(second.getThread(taskThread.id)!.title).toBe(`${t.key}: Fix scrubber pay bug`);
+      const opsAfterRepair = second.oplog.count();
+      second.close();
+
+      const third = new HelmCore({ path: dbPath });
+      expect(third.getThread(taskThread.id)!.title).toBe(`${t.key}: Fix scrubber pay bug`);
+      expect(third.oplog.count()).toBe(opsAfterRepair);
+      third.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

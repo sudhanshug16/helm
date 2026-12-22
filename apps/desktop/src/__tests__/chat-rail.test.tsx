@@ -179,10 +179,15 @@ test("chatLabel: task_thread uses the live task title even when thread.title is 
     title: "T-527: Fold L4: fix L4 ticket assignment",
     source: undefined,
   });
-  // Side chats linked to a task keep their own chat title.
+  // Side chats linked to a task keep their own deliberate title, but generic placeholders adopt the task title.
   const side = chat("Link the user's PostHog profile", { kind: "side_chat" });
   expect(chatLabel(side, undefined, { key: "T-522", title: "Add market & PostHog link" })).toEqual({
     title: "Link the user's PostHog profile",
+    source: undefined,
+  });
+  const genericSide = chat("Point & Ask · Slack", { kind: "side_chat" });
+  expect(chatLabel(genericSide, "check this out https://slack.example/p1", { key: "T-531", title: "Fix scrubber pay bug" })).toEqual({
+    title: "T-531: Fix scrubber pay bug",
     source: undefined,
   });
 });

@@ -211,6 +211,9 @@ export class HelmCore {
     // Legacy guide:* blocks → skills (no-op on a fresh pod). Built-in skills are seeded at daemon boot
     // (`HelmDaemon`) or with `seedDefaults`, so a bare core still starts with an empty op log.
     this.skills.migrateLegacyGuides();
+    // Repair any historical `task_thread` rows whose title drifted from their task's current title
+    // (no-op with zero oplog writes when every task thread is already in sync).
+    this.threads.syncTaskThreadTitles();
 
     if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
       if (this.roles.list({ includeDeleted: true }).length === 0 && fresh) {

@@ -29,6 +29,9 @@ export function chatLabel(thread: Thread, firstMessage?: string, task?: Pick<Tas
   }
   const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
   const generic = source || !thread.title || thread.title === "Main";
+  if ((generic || thread.title === "New chat") && task?.title) {
+    return { title: `${task.key}: ${task.title}`, source: undefined };
+  }
   const question = generic && (thread.firstQuestion || (firstMessage &&
     redactChatDebugText(stripHelmContext(firstMessage)).replace(/\s+/g, " ").trim().slice(0, 120)));
   return { title: question || source || thread.title || "Untitled chat", source: question ? source : undefined };
