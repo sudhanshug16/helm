@@ -274,6 +274,14 @@
   .markdown pre code { @apply border-0 bg-transparent p-0 text-fg; font-size: inherit; }
   .markdown blockquote { @apply rounded-r-md border-l-2 border-line-2 bg-field py-1.5 pr-3 pl-3.5 text-fg-2; }
   .markdown blockquote > * + * { margin-top: 0.5em; }
+  /* Quotes in the owner's bubble: the bubble's own tint would swallow the default surface. */
+  [data-owner-bubble] .markdown blockquote {
+    border-left-color: color-mix(in srgb, var(--c-info) 70%, transparent);
+    background: color-mix(in srgb, var(--c-fg) 6%, transparent);
+    color: color-mix(in srgb, var(--c-fg) 78%, transparent);
+  }
+  /* A quoted list or code keeps its lines instead of flowing together. */
+  :is([data-owner-bubble], [data-composer-preview]) .markdown blockquote p { white-space: pre-line; }
   .markdown hr { @apply my-5 border-0 border-t border-line; }
   .markdown table { @apply w-full border-collapse text-sm; }
   .markdown th, .markdown td { @apply border-b border-line px-3 py-1.5 text-left align-top; }
@@ -290,7 +298,7 @@
 
   /* Fenced code: a card with a language + Copy bar. */
   .code-card { @apply min-w-0 max-w-full overflow-hidden rounded-xl border border-line bg-code; }
-  .code-card-bar { @apply flex h-8 items-center gap-2 border-b border-line bg-[var(--c-code-bar)] pr-1.5 pl-3.5; }
+  .code-card-bar { @apply flex h-8 items-center gap-2 border-b border-line bg-[var(--c-code-bar)] pr-1.5 pl-3.5; user-select: none; -webkit-user-select: none; }
   .code-card-lang { @apply min-w-0 truncate font-mono text-2xs font-medium tracking-[0.02em] text-fg-3 lowercase; }
   .code-card-copy {
     @apply ml-auto inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg;

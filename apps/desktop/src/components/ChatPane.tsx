@@ -3,6 +3,7 @@ import { Globe, Link2, X } from "lucide-react";
 import type { AgentRole, Attachment, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
+import { addQuoteDraft, moveQuoteDrafts } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { moveDraft } from "../lib/drafts";
@@ -150,10 +151,11 @@ export function ChatPane({
         ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text,
       });
     } catch (error) {
-      // The thread was created but its first message wasn't sent: the unsent text and files belong to that thread now.
+      // The thread was created but its first message wasn't sent: the unsent text, quotes and files belong to that thread now.
       const now = latest.current;
       if (!threadId && draftKey && now.draftKey && now.composerKey === composerKey) {
         moveDraft(draftKey, now.draftKey);
+        moveQuoteDrafts(draftKey, now.draftKey);
         movePendingAttachments(draftKey, now.draftKey);
       }
       throw error;
@@ -185,7 +187,8 @@ export function ChatPane({
   return <div ref={pane} data-chat-pane data-chat-readonly={archived || undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col" {...drop.handlers}
     onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}>
     {body ?? (threadId
-      ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked} />
+      ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked}
+        onQuote={archived || !draftKey ? undefined : (quote) => { addQuoteDraft(draftKey, quote); focusComposer(); }} />
       : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
     <div {...composerDataAttrs} data-chat-pane-footer className="shrink-0 px-3 pb-3 sm:px-4">
       <div className="mx-auto flex w-full max-w-[740px] flex-col">

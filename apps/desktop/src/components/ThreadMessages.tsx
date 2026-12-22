@@ -1,6 +1,6 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Quote, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
@@ -410,7 +410,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
 
   if (owner) {
     // Owner turns: a soft right-aligned bubble; context rides along as small pills.
-    return <article id={message.id} data-message-role="owner"
+    return <article id={message.id} data-message-role="owner" data-message-author={message.authorType === "team_member" ? authorName : undefined}
       className={cx("group/msg flex min-w-0 flex-col items-end", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
       <div className={cx("flex min-w-0 flex-col items-end gap-1.5", "max-w-[85%]")}>
         {message.authorType === "team_member" && <span className="px-1 text-2xs font-medium text-fg-3">{authorName}</span>}
@@ -429,7 +429,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   }
 
   // Agent / system turns: editorial full-width prose, no bubble.
-  return <article id={message.id} data-message-role={message.authorType}
+  return <article id={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
     className={cx("group/msg flex min-w-0 flex-col", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
     {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
     {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" />}
@@ -594,17 +594,134 @@ export function selectStreamSignal(threadId?: ThreadId) {
   };
 }
 
+export interface TranscriptSelection { text: string; rect: DOMRect; author?: string; messageId?: string }
+
+const ROLE_AUTHORS: Record<string, string> = { owner: "You", agent: "Helm" };
+
+/** Whether any of the text in `range` is inside `node`. */
+function rangeHasTextIn(range: Range, node: Element): boolean {
+  if (!range.intersectsNode(node)) return false;
+  const part = document.createRange();
+  part.selectNodeContents(node);
+  // `START_TO_START` (0) / `END_TO_END` (2): narrow the message down to the selected part.
+  if (range.compareBoundaryPoints(0, part) > 0) part.setStart(range.startContainer, range.startOffset);
+  if (range.compareBoundaryPoints(2, part) < 0) part.setEnd(range.endContainer, range.endOffset);
+  return !!part.toString().trim();
+}
+
+/** The message text selected inside the transcript `container`, with where it is on screen and who wrote it. */
+export function extractTranscriptSelection(container: HTMLElement): TranscriptSelection | undefined {
+  const selection = window.getSelection();
+  const text = selection?.toString().trim();
+  if (!selection || selection.isCollapsed || !selection.rangeCount || !text) return undefined;
+  const range = selection.getRangeAt(0);
+  if (!container.contains(range.commonAncestorContainer)) return undefined;
+  for (const node of [range.startContainer, range.endContainer]) {
+    const element = node instanceof Element ? node : node.parentElement;
+    if (element?.closest("input, textarea, [contenteditable], [data-composer]")) return undefined;
+  }
+  const messages = [...container.querySelectorAll<HTMLElement>("article[data-message-role]")].filter((article) => rangeHasTextIn(range, article));
+  const first = messages[0];
+  if (!first) return undefined;
+  const authorOf = (article: HTMLElement) => article.dataset.messageAuthor ?? ROLE_AUTHORS[article.dataset.messageRole ?? ""];
+  const author = authorOf(first);
+  const bounds = range.getBoundingClientRect();
+  return {
+    text,
+    rect: bounds.width || bounds.height ? bounds : range.getClientRects()[0] ?? bounds,
+    // A selection across several authors belongs to none of them.
+    ...(author && messages.every((article) => authorOf(article) === author) && { author }),
+    ...(first.id && { messageId: first.id }),
+  };
+}
+
+export type QuoteHandler = (quote: { text: string; author?: string; messageId?: string }) => void;
+
+const QUOTE_BUTTON = { width: 78, height: 30, gap: 8, margin: 6 };
+
+/** Floats a "Quote" button over text selected in the transcript (`scroller`), positioned within its parent. */
+function QuotePopover({ scroller, onQuote }: { scroller: RefObject<HTMLDivElement | null>; onQuote: QuoteHandler }) {
+  const [shown, setShown] = useState<TranscriptSelection & { left: number; top: number }>();
+  useEffect(() => {
+    const node = scroller.current;
+    if (!node) return;
+    let selecting = false;
+    const hide = () => setShown(undefined);
+    const update = () => {
+      const selection = extractTranscriptSelection(node);
+      if (!selection) return hide();
+      const { rect } = selection;
+      const { width, height, gap, margin } = QUOTE_BUTTON;
+      const area = node.getBoundingClientRect();
+      const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
+      const above = rect.top - area.top - height - gap;
+      setShown({
+        ...selection,
+        left: clamp(rect.left + rect.width / 2 - area.left, width / 2 + margin, area.width - width / 2 - margin),
+        top: clamp(above >= margin ? above : rect.bottom - area.top + gap, margin, area.height - height - margin),
+      });
+    };
+    // While the mouse is still selecting, wait for it to be released.
+    const mousedown = (event: MouseEvent) => { if (event.button === 0) { selecting = true; hide(); } };
+    const mouseup = () => { selecting = false; update(); };
+    const selectionchange = () => { if (!selecting) update(); };
+    const keyup = (event: KeyboardEvent) => { if (event.key !== "Escape") update(); };
+    node.addEventListener("mousedown", mousedown);
+    node.addEventListener("keyup", keyup);
+    node.addEventListener("scroll", hide, true);
+    // The mouse is often released outside the transcript.
+    document.addEventListener("mouseup", mouseup);
+    document.addEventListener("selectionchange", selectionchange);
+    window.addEventListener("resize", hide);
+    return () => {
+      node.removeEventListener("mousedown", mousedown);
+      node.removeEventListener("keyup", keyup);
+      node.removeEventListener("scroll", hide, true);
+      document.removeEventListener("mouseup", mouseup);
+      document.removeEventListener("selectionchange", selectionchange);
+      window.removeEventListener("resize", hide);
+    };
+  }, [scroller]);
+  const open = !!shown;
+  useEffect(() => {
+    if (!open) return;
+    // Escape closes only this, not the task sheet around it.
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setShown(undefined);
+    };
+    window.addEventListener("keydown", escape, true);
+    return () => window.removeEventListener("keydown", escape, true);
+  }, [open]);
+  if (!shown) return null;
+  return <div data-quote-popover className="absolute z-20 -translate-x-1/2 animate-pop-in" style={{ left: shown.left, top: shown.top }}>
+    <button type="button" title="Quote in your message" onMouseDown={(e) => e.preventDefault()}
+      onClick={() => {
+        setShown(undefined);
+        // Before `onQuote` focuses the composer: clearing the selection afterwards would take its caret away.
+        window.getSelection()?.removeAllRanges();
+        onQuote({ text: shown.text, ...(shown.author && { author: shown.author }), ...(shown.messageId && { messageId: shown.messageId }) });
+      }}
+      className="flex h-[30px] items-center gap-1.5 rounded-full border border-line-2 bg-raised px-3 text-xs font-medium text-fg-2 shadow-pop transition-colors hover:bg-hover hover:text-fg">
+      <Quote size={12} className="text-info" /> Quote</button>
+  </div>;
+}
+
 /**
  * Thread transcript: Helm's one chat layout (modeled on the ⌘J drawer), used by every chat surface
  * through {@link ChatPane}. Owner bubbles on the right, agent prose full-width (never in bubbles),
  * compact tool groups, a tight centered column that reads the same at drawer and full-page widths.
  */
-export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, docked = false }: {
+export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, docked = false, onQuote }: {
   threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
   /** Replaces the default welcome when the thread has no messages yet. */
   emptyState?: ReactNode;
   /** A pinned panel (a task header) sits right above: extra top room + a soft top fade. */
   docked?: boolean;
+  /** Quote selected message text in a reply; without it, selecting text offers nothing. */
+  onQuote?: QuoteHandler;
 }) {
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
@@ -692,12 +809,13 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
   </div>;
 
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">
-    <div ref={timeline} className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
+    <div ref={timeline} data-thread-transcript className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
       onScroll={(event) => {
         const node = event.currentTarget;
         nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
         if (nearBottom.current !== atBottom) setAtBottom(nearBottom.current);
       }}>{list}</div>
+    {onQuote && <QuotePopover scroller={timeline} onQuote={onQuote} />}
     {!atBottom && <button type="button" onClick={jumpToLatest} aria-label="Jump to latest message"
       className="absolute bottom-3 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised/80 pr-3.5 pl-3 text-xs font-medium text-fg-2 shadow-pop backdrop-blur-md transition-colors animate-rise-in hover:text-fg">
       <ArrowDown size={13} /> Jump to latest</button>}

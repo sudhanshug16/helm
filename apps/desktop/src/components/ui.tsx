@@ -1,14 +1,22 @@
-import { memo, useEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type FormEvent, type ReactNode, type RefObject } from "react";
-import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, ListPlus, LoaderCircle, Mic, Orbit, Paperclip, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import {
+  ArrowUp, Bold, CaseSensitive, Check, Code, Code2, Copy, Eye, Headphones, ImageIcon, Italic, Layers3, Link2, List, ListOrdered, ListPlus, LoaderCircle, Mic, Orbit, Paperclip, Pencil,
+  PictureInPicture2, Quote, Square, SquareCode, Strikethrough, TrendingUp, X, type LucideIcon,
+} from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Attachment } from "@helm/protocol";
 import {
   addPendingAttachments, filesFromClipboard, removePendingAttachments, retryPendingAttachment, useFileDrop, usePendingAttachments, type UploadFile,
 } from "../lib/attachments";
+import {
+  applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
+} from "../lib/composer-format";
+import { clearQuoteDrafts, formatQuotesForMessage, removeQuoteDraft, useQuoteDrafts, type ComposerQuote } from "../lib/composer-quotes";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
+import { navDoubleTap } from "../lib/nav-scope";
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { roleIcons } from "../lib/presentation";
@@ -380,11 +388,93 @@ export function composerDelivery(running: boolean, followupOn: boolean, forceFol
   return forceFollowup || followupOn ? "followup" : "steer";
 }
 
+const COMBO = IS_MAC ? { mod: "⌘", modShift: "⇧⌘" } : { mod: "Ctrl+", modShift: "Ctrl+Shift+" };
+const FORMATS: readonly { action: FormatAction; label: string; icon: LucideIcon; shift?: boolean; key: string }[] = [
+  { action: "bold", label: "Bold", icon: Bold, key: "b" },
+  { action: "italic", label: "Italic", icon: Italic, key: "i" },
+  { action: "strike", label: "Strikethrough", icon: Strikethrough, shift: true, key: "x" },
+  { action: "code", label: "Inline code", icon: Code, key: "e" },
+  { action: "codeblock", label: "Code block", icon: SquareCode, shift: true, key: "e" },
+  { action: "bullet", label: "Bulleted list", icon: List, shift: true, key: "8" },
+  { action: "ordered", label: "Numbered list", icon: ListOrdered, shift: true, key: "7" },
+  { action: "quote", label: "Block quote", icon: Quote, shift: true, key: "9" },
+  { action: "link", label: "Link", icon: Link2, key: "k" },
+];
+
+/** The format a composer shortcut toggles. Exactly the platform's modifier: on macOS, Ctrl+B / Ctrl+E… move the caret. */
+export function composerFormatShortcut(
+  e: { key: string; code?: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean }, mac = IS_MAC,
+): FormatAction | undefined {
+  if (e.altKey || !(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return undefined;
+  // Shift turns the digits into symbols that depend on the keyboard layout.
+  const key = e.shiftKey && /^Digit\d$/.test(e.code ?? "") ? e.code!.slice(5) : e.key.toLowerCase();
+  return FORMATS.find((format) => format.key === key && !!format.shift === e.shiftKey)?.action;
+}
+
+const FORMAT_BAR_KEY = "helm.composer.formatBar";
+function savedFormatBar(): boolean {
+  try { return localStorage.getItem(FORMAT_BAR_KEY) === "true"; } catch { return false; }
+}
+
+/** Passages quoted from the chat, above the composer's text. */
+function PendingQuotes({ items, disabled, onRemove }: { items: readonly ComposerQuote[]; disabled: boolean; onRemove: (id: string) => void }) {
+  if (!items.length) return null;
+  return <ul aria-label="Quotes" className="flex max-h-[150px] flex-col gap-1.5 overflow-y-auto px-3 pt-3 pb-1">
+    {items.map((item) => <li key={item.id} data-composer-quote={item.id}
+      className="flex min-w-0 shrink-0 items-start gap-2 rounded-r-md border-l-2 border-info/70 bg-field/70 py-1.5 pr-1.5 pl-2.5 animate-fade-in">
+      <Quote size={11} aria-hidden className="mt-[2.5px] shrink-0 text-fg-3" />
+      <div className="min-w-0 flex-1">
+        {item.author && <div className="truncate text-2xs font-medium text-fg-3">{item.author}</div>}
+        <p className="line-clamp-2 text-xs break-words whitespace-pre-line text-fg-2" title={item.text}>{item.text.replace(/\s*\n\s*/g, "\n")}</p>
+      </div>
+      <button type="button" aria-label="Remove quote" title="Remove quote" disabled={disabled} onClick={() => onRemove(item.id)}
+        className="grid size-[18px] shrink-0 place-items-center rounded-full text-fg-3 transition-colors hover:bg-hover hover:text-fg"><X size={11} /></button>
+    </li>)}
+  </ul>;
+}
+
+/** Formatting buttons and the Preview toggle. Pressing one never takes the focus (or the selection) from the text. */
+function FormatBar({ preview, disabled, onFormat, onPreview }: {
+  preview: boolean; disabled: boolean; onFormat: (action: FormatAction) => void; onPreview: () => void;
+}) {
+  return <div role="toolbar" aria-label="Formatting" data-composer-format-bar onMouseDown={(e) => e.preventDefault()}
+    className="flex min-w-0 items-center gap-0.5 border-b border-line/60 px-2.5 py-1">
+    <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+      {FORMATS.map(({ action, label, icon: Icon, shift, key }) => <button key={action} type="button" data-format={action} aria-label={label}
+        title={`${label}  ${shift ? COMBO.modShift : COMBO.mod}${key.toUpperCase()}`} disabled={disabled || preview}
+        onMouseDown={(e) => e.preventDefault()} onClick={() => onFormat(action)} className="icon-btn"><Icon size={14} /></button>)}
+    </div>
+    <button type="button" data-composer-preview-toggle aria-pressed={preview} disabled={disabled} title={preview ? "Back to editing" : "Preview the formatted message"}
+      onMouseDown={(e) => e.preventDefault()} onClick={onPreview}
+      className={cx("ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-2xs font-medium transition-colors hover:bg-hover hover:text-fg disabled:opacity-35",
+        preview ? "bg-active text-fg" : "text-fg-3")}>
+      {preview ? <Pencil size={12} /> : <Eye size={13} />}{preview ? "Edit" : "Preview"}</button>
+  </div>;
+}
+
+/** Replace what differs through the browser's own editing, so ⌘Z undoes it. False where that isn't available. */
+function editNatively(node: HTMLTextAreaElement, value: string): boolean {
+  if (typeof document.execCommand !== "function") return false;
+  const old = node.value;
+  let from = 0;
+  while (from < old.length && from < value.length && old[from] === value[from]) from++;
+  let tail = 0;
+  while (tail < old.length - from && tail < value.length - from && old[old.length - 1 - tail] === value[value.length - 1 - tail]) tail++;
+  const text = value.slice(from, value.length - tail);
+  node.focus({ preventScroll: true });
+  node.setSelectionRange(from, old.length - tail);
+  if (text) document.execCommand("insertText", false, text);
+  else document.execCommand("delete");
+  return node.value === value;
+}
+
 /**
  * Chat composer. While `running` (the thread has an active run), Enter / Send steers that run right
  * away (`delivery: "steer"`); the compact Follow-up toggle or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
  * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
  * With `uploadFile`, files can be picked, pasted or dropped; they upload right away and are sent with the message.
+ * Passages quoted from the chat (`lib/composer-quotes`) go out as blockquotes above the text. Markdown shortcuts
+ * always work; `Aa` shows them as a toolbar, with a preview.
  */
 export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
@@ -414,12 +504,58 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     setDictationPhase(next.phase);
     if (next.phase === "idle" || next.phase === "done" || next.phase === "error") setDictatingHere(false);
   }), []);
+  const [showFormat, setShowFormat] = useState(savedFormatBar);
+  const [preview, setPreview] = useState(false);
+  const toggleFormatBar = () => {
+    const next = !showFormat;
+    setShowFormat(next);
+    if (!next) setPreview(false);
+    try { localStorage.setItem(FORMAT_BAR_KEY, String(next)); } catch { /* storage may be disabled */ }
+  };
   useEffect(() => {
     const node = area.current;
     if (!node) return;
+    if (preview) { node.style.height = ""; return; }
     node.style.height = "auto";
     node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
-  }, [value]);
+  }, [value, preview]);
+  // A selection to restore once the edited text is in the field.
+  const nextSelection = useRef<[number, number]>(undefined);
+  useLayoutEffect(() => {
+    if (!nextSelection.current) return;
+    area.current?.setSelectionRange(...nextSelection.current);
+    nextSelection.current = undefined;
+  });
+  /** Apply an edit made from the field's text and selection; false when `edit` has nothing to change. */
+  const editText = (edit: (state: ComposerTextState) => ComposerTextState | undefined): boolean => {
+    const node = area.current;
+    if (!node || node.disabled) return false;
+    const next = edit({ value: node.value, start: node.selectionStart, end: node.selectionEnd });
+    if (!next) return false;
+    if (next.value !== node.value && !editNatively(node, next.value)) {
+      nextSelection.current = [next.start, next.end];
+      setValue(next.value);
+      node.focus({ preventScroll: true });
+    } else {
+      node.focus({ preventScroll: true });
+      node.setSelectionRange(next.start, next.end);
+    }
+    return true;
+  };
+  const onShortcut = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const format = composerFormatShortcut(e);
+    if (format) {
+      // The shell won't see this key: ⌘B ⌘I in quick succession must not look like a double-tapped ⌘.
+      e.stopPropagation();
+      navDoubleTap.markChorded();
+      if (!e.repeat) editText((state) => applyComposerFormat(state, format));
+      return true;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return false;
+    if (e.key === "Enter" && e.shiftKey) return editText(continueMarkdownOnNewline);
+    if (e.key === "Tab") return editText((state) => indentComposerLines(state, e.shiftKey));
+    return false;
+  };
   // Coming back to a half-written message: continue at its end.
   useEffect(() => {
     const node = area.current;
@@ -440,6 +576,7 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   }, [seed]);
   const pending = usePendingAttachments(draftKey);
   const uploaded = pending.items.filter((item) => item.status === "ready");
+  const quotes = useQuoteDrafts(draftKey);
   const uploading = pending.items.some((item) => item.status === "uploading");
   const picker = useRef<HTMLInputElement>(null);
   const canAttach = !!uploadFile && !disabled && !action.busy;
@@ -455,18 +592,22 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   });
   const drop = useFileDrop(canAttach && !attachRef ? attach : undefined);
   const onPaste = (e: ClipboardEvent) => {
-    if (!canAttach) return;
     const files = filesFromClipboard(e.clipboardData);
-    if (!files.length) return;
+    if (!files.length) {
+      if (e.target === area.current && editText((state) => pasteUrlAsLink(state, e.clipboardData.getData("text/plain")))) e.preventDefault();
+      return;
+    }
+    if (!canAttach) return;
     // Text copied along with an image (e.g. from a document) still pastes.
     if (!e.clipboardData.getData("text/plain")) e.preventDefault();
     attach(files);
   };
-  const ready = (!!value.trim() || uploaded.length > 0) && !uploading && !disabled && !action.busy;
+  const ready = (!!value.trim() || uploaded.length > 0 || quotes.items.length > 0) && !uploading && !disabled && !action.busy;
   const submit = (e?: FormEvent, queue = false) => {
     e?.preventDefault();
-    const text = value.trim();
     if (!ready) return;
+    const text = formatQuotesForMessage(quotes.items, value);
+    setPreview(false);
     const delivery = composerDelivery(running, followup, queue);
     // One message at a time: the next message starts unchecked (steer) again.
     setFollowup(false);
@@ -478,10 +619,12 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     void action.run(async () => {
       await (delivery || attachments.length ? send(text, opts) : send(text));
       removePendingAttachments(pending.key, uploaded.map((item) => item.id));
+      clearQuoteDrafts(quotes.key, quotes.items.map((item) => item.id));
       if (submitKey === undefined) setValue("");
       else clearSentDraft(submitKey, value);
     });
   };
+  const previewMarkdown = preview ? formatQuotesForMessage(quotes.items, value) : "";
   const onMicClick = () => {
     if (disabled) return;
     const starting = dictationPhase !== "listening";
@@ -501,23 +644,37 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
       "focus-within:border-[color-mix(in_srgb,var(--c-fg)_24%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-composer)]",
       disabled && "opacity-60")}>
     {drop.dragging && <DropOverlay className="rounded-2xl" />}
+    <PendingQuotes items={quotes.items} disabled={disabled || action.busy} onRemove={(id) => {
+      removeQuoteDraft(quotes.key, id);
+      area.current?.focus({ preventScroll: true });
+    }} />
     {uploadFile && <PendingAttachments items={pending.items} disabled={action.busy} onRemove={(id) => removePendingAttachments(pending.key, [id])}
       onRetry={(id) => retryPendingAttachment(pending.key, id, uploadFile)} />}
-    <textarea ref={area} aria-label={placeholder} rows={1} value={value} autoFocus={autoFocus}
+    {showFormat && <FormatBar preview={preview} disabled={disabled || action.busy} onPreview={() => {
+      setPreview(!preview);
+      if (preview) area.current?.focus({ preventScroll: true });
+    }}
+      onFormat={(format) => { editText((state) => applyComposerFormat(state, format)); }} />}
+    {preview && <div data-composer-preview className="max-h-[200px] min-h-[40px] overflow-y-auto px-4 pt-3 pb-1">
+      {previewMarkdown ? <Markdown content={previewMarkdown} className="markdown-chat" /> : <p className="text-[14px] leading-[21px] text-fg-3">Nothing to preview yet</p>}
+    </div>}
+    {/* Under a preview the field is only visually hidden: focusing it or typing goes back to editing. */}
+    <textarea ref={area} aria-label={placeholder} tabIndex={preview ? -1 : undefined} onFocus={() => setPreview(false)} rows={1} value={value} autoFocus={autoFocus}
       placeholder={running && !disabled ? (followup ? "Queue a follow-up for after this run…" : `Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)`) : placeholder}
-      onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
+      onChange={(e) => { setValue(e.target.value); setPreview(false); }} disabled={disabled || action.busy}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
+        if (onShortcut(e)) { e.preventDefault(); return; }
         const act = composerKeyAction(e);
         if (act === "followup") submit(e, true);
         else if (act === "send") submit(e);
         else if (act === "blur") e.currentTarget.blur();
       }}
-      className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
+      className={preview ? "sr-only" : "block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3"} />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
-      <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? (running && !disabled
+      <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">{running && !disabled
         ? <><Kbd>↵</Kbd> {followup ? "queue" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
-        : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>)}</span>
+        : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>}</span>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {actions}
         {running && !disabled && <label data-followup-toggle
@@ -528,6 +685,9 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
             className="size-3.5 cursor-pointer accent-[var(--c-primary)]" />
           Follow-up
         </label>}
+        <button type="button" aria-label="Formatting" aria-pressed={showFormat} title="Formatting toolbar" data-format-toggle
+          onMouseDown={(e) => e.preventDefault()} onClick={toggleFormatBar}
+          className={cx("icon-btn size-8 rounded-full", showFormat && "bg-active text-fg")}><CaseSensitive size={17} /></button>
         {uploadFile && <>
           <input ref={picker} type="file" multiple hidden tabIndex={-1} aria-hidden data-attach-input
             onChange={(e) => { attach([...(e.target.files ?? [])]); e.target.value = ""; }} />

@@ -335,3 +335,10 @@ export class NavModifierDoubleTap {
     this.lastBareReleaseAt = undefined;
   }
 }
+
+/**
+ * Double-tap ⌘ (macOS) / Ctrl (elsewhere): the primary way to step ⌘1–9 up to the global sidebar (⌘Esc / Ctrl+Esc
+ * is an alias that macOS Tahoe's Game Overlay / the Windows Start Menu can steal). Fed by the shell's `trackNavModifier`;
+ * shell blur / hidden / pointer down, chorded releases forwarded from native tabs and shortcuts the composer keeps to itself cancel it.
+ */
+export const navDoubleTap = new NavModifierDoubleTap();

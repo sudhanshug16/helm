@@ -22,7 +22,7 @@ import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount } from "../lib/attentio
 import { copyableTabUrl, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import {
-  isScopeStepUpShortcut, NavModifierDoubleTap, navModifierHeldAfter, navModifierKey, resolveScopedNumber, type NavDoubleTapKeyEvent,
+  isScopeStepUpShortcut, navDoubleTap, navModifierHeldAfter, navModifierKey, resolveScopedNumber, type NavDoubleTapKeyEvent,
 } from "../lib/nav-scope";
 import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
@@ -282,12 +282,7 @@ export function handleScopeStepUpShortcut(event: { key: string; metaKey: boolean
   return true;
 }
 
-/**
- * Double-tap ⌘ (macOS) / Ctrl (elsewhere): the primary way to step ⌘1–9 up to the global sidebar (⌘Esc / Ctrl+Esc
- * is an alias that macOS Tahoe's Game Overlay / the Windows Start Menu can steal). Fed by `trackNavModifier`;
- * shell blur / hidden / pointer down and chorded releases forwarded from native tabs cancel it.
- */
-export const navDoubleTap = new NavModifierDoubleTap();
+export { navDoubleTap };
 
 const modalOpen = () => typeof document !== "undefined" && !!document.querySelector("dialog[open]");
 
