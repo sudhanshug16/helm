@@ -186,7 +186,7 @@ function boundsHarness(proto: object, defs: { tabId: number; appId?: string; url
     sendTabOverlay: () => {},
     // Page focus-state sync (tab-focus-state.ts) is covered by tab-focus-state.test.ts.
     syncTabFocus: () => {},
-    win: { isDestroyed: () => false, isFocused: () => true, webContents: { send: () => {} } },
+    win: { isDestroyed: () => false, isFocused: () => true, webContents: { send: () => {}, isFocused: () => true } },
     ...extra,
   });
   return { self, focus, activated };

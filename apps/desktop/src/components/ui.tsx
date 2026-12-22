@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode, type RefObject } from "react";
 import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, ListPlus, LoaderCircle, Mic, Orbit, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -380,7 +380,7 @@ export function composerDelivery(running: boolean, followupOn: boolean, forceFol
  * away (`delivery: "steer"`); the compact Follow-up toggle or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
  * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
  */
-export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey }: {
+export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
   seed?: ComposerSeed;
@@ -388,6 +388,8 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   running?: boolean;
   /** Keeps the unsent text under this key (see `lib/drafts`) across navigation; without it the text is local. */
   draftKey?: string;
+  /** The message field, for callers that move focus into it. */
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
@@ -396,7 +398,8 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   const [dictatingHere, setDictatingHere] = useState(false);
   const [dictationPhase, setDictationPhase] = useState(() => getDictationState().phase);
   const action = useAction();
-  const area = useRef<HTMLTextAreaElement>(null);
+  const ownArea = useRef<HTMLTextAreaElement>(null);
+  const area = inputRef ?? ownArea;
   useEffect(() => subscribeDictationState((next) => {
     setDictationPhase(next.phase);
     if (next.phase === "idle" || next.phase === "done" || next.phase === "error") setDictatingHere(false);

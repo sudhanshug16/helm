@@ -296,6 +296,8 @@ describe("T3 status in Desktop UI", () => {
     expect(panel).toContain("Refactor auth");
     expect(panel).toContain("T3 running");
 
+    expect(panel).not.toContain("data-t3-threads-toggle");
+
     renderState({ t3Watches: [] });
     const quiet = renderToStaticMarkup(<TaskTopPanel id={linked.id} initial={withThread} onCollapse={() => {}} />);
     expect(quiet).not.toContain("data-task-t3-section");

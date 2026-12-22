@@ -390,8 +390,9 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
         if (options.editing) options.cancelEdit(); else options.onClose();
         return;
       }
-      if ((event.key === "[" || event.key === "k") && options.canPrev) { event.preventDefault(); options.onNavigate(-1); }
-      if ((event.key === "]" || event.key === "j") && options.canNext) { event.preventDefault(); options.onNavigate(1); }
+      // Every other printable key starts a message in the composer below (see ChatPane).
+      if (event.key === "[" && options.canPrev) { event.preventDefault(); options.onNavigate(-1); }
+      if (event.key === "]" && options.canNext) { event.preventDefault(); options.onNavigate(1); }
     };
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);

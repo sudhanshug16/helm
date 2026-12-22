@@ -38,6 +38,7 @@ import { AgentsNav, NavScopeFrame, PoppedOutMark, PrimaryNav, SidebarPopoutButto
 import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
+import { chatPaneForTyping } from "../lib/chat-focus";
 import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerName, syncPillText } from "../lib/presentation";
 import { cx, Dot, Kbd, ProgressBar, Spinner, useAction } from "./ui";
 
@@ -557,10 +558,11 @@ export function AppShell() {
     return () => window.clearInterval(timer);
   }, []);
   useEffect(() => {
-    // Global `C`: new task from anywhere (Board's quick add), unless typing or a dialog is open.
+    // Global `C`: new task from anywhere (Board's quick add), unless typing (or about to, in a chat) or a dialog is open.
     const keydown = (event: KeyboardEvent) => {
       if (event.key.toLowerCase() !== "c" || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.repeat) return;
       if (isEditing(event.target) || document.querySelector("dialog[open]") || useHelmStore.getState().mode !== "live") return;
+      if (chatPaneForTyping(event)) return;
       event.preventDefault();
       useHelmStore.getState().navigate("board");
       setFocus((value) => value + 1);

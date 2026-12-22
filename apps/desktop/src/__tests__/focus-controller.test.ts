@@ -447,6 +447,6 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
     // Explicitly calling focusShell() (only while win.isFocused()) ensures ⌘1–9 keep working immediately.
     // `win` / `host` are the window whose shell called `setBounds` (main or pop-out).
     expect(manager).toContain("const win = host.window;");
-    expect(manager).toMatch(/if \(prev && !this\.disposed && !win\.isDestroyed\(\) && win\.isFocused\(\)\) this\.focusShell\(host\);\s*else host\.focus\.releaseToShell\(\);/);
+    expect(manager).toMatch(/if \(!this\.disposed && !win\.isDestroyed\(\) && win\.isFocused\(\) && \(prev \|\| !win\.webContents\.isFocused\(\)\)\) this\.focusShell\(host\);\s*else host\.focus\.releaseToShell\(\);/);
   });
 });

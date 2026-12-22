@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
 import type { AgentRole, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { moveDraft } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
@@ -148,7 +149,26 @@ export function ChatPane({
     }
   };
 
-  return <div data-chat-pane className="flex min-h-0 min-w-0 flex-1 flex-col">
+  const pane = useRef<HTMLDivElement>(null);
+  const composerInput = useRef<HTMLTextAreaElement>(null);
+  const focusComposer = () => {
+    const input = composerInput.current;
+    if (archived || !input || input.disabled || document.activeElement === input) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+  };
+  // Typing anywhere in the chat writes a message. Focus moves during `keydown` and the event goes on, so the
+  // browser inserts that first character into the composer itself.
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (pane.current && chatPaneForTyping(event) === pane.current) focusComposer();
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [archived]);
+
+  return <div ref={pane} data-chat-pane data-chat-readonly={archived || undefined} className="flex min-h-0 min-w-0 flex-1 flex-col"
+    onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}>
     {body ?? (threadId
       ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked} />
       : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
@@ -160,7 +180,7 @@ export function ChatPane({
           placeholder={placeholder}
           hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
           actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
-          send={deliver} />
+          inputRef={composerInput} send={deliver} />
       </div>
     </div>
   </div>;

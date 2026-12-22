@@ -322,7 +322,20 @@ export class T3McpWatcher {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.pruneReadOnlyObserved();
     for (const watch of this.list("watching")) this.spawn(watch);
+  }
+
+  /**
+   * Drop rows v0.1.97 inserted when a Helm chat merely read an unrelated T3 thread. Those were born
+   * settled (`created_at = expires_at`, never polled); every real watch expires `ttlMs` after it was created.
+   */
+  pruneReadOnlyObserved(): number {
+    const removed = this.deps.core.db.run(
+      "DELETE FROM t3_mcp_watches WHERE status != 'watching' AND attempts = 0 AND created_at = expires_at",
+    ).changes;
+    if (removed) this.deps.logger?.info("removed T3 Code threads that were only read, never started from Helm", { area: "t3", removed });
+    return removed;
   }
 
   /** Abort every loop; rows stay `watching` so the next `start()` resumes them. */
@@ -360,7 +373,7 @@ export class T3McpWatcher {
     );
     if (existing) {
       const watch = toWatch(existing);
-      this.updateMeta(watch, { title: input.title, link: input.link });
+      this.updateMetadata(watch, { title: input.title, link: input.link });
       if (this.running && !this.loops.has(key)) this.spawn(watch);
       return { watch, deduped: true };
     }
@@ -389,21 +402,27 @@ export class T3McpWatcher {
     return row && toWatch(row);
   }
 
+  /** The most recent row linking a T3 thread to one Helm thread, whatever its status. */
+  findLatest(serverName: string, t3ThreadId: string, helmThreadId: string): T3McpWatch | undefined {
+    const row = this.deps.core.db.get<Row>(
+      "SELECT * FROM t3_mcp_watches WHERE server_name = ? AND t3_thread_id = ? AND helm_thread_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+      serverName, t3ThreadId, helmThreadId,
+    );
+    return row && toWatch(row);
+  }
+
   /**
-   * Record a settled T3 thread a Helm thread looked at (`t3_thread_read`) so the chat / task shows
-   * the link and its status. Never starts a poll loop and never wakes Helm. An active watch on the
-   * same (server, T3 thread, Helm thread) is left to its loop.
+   * Record the settled state of a T3 thread a Helm thread is linked to (seen on `t3_thread_read`) so the
+   * chat / task shows its link and status. Never starts a poll loop and never wakes Helm. An active watch
+   * on the same (server, T3 thread, Helm thread) is left to its loop. Callers check {@link findLatest}
+   * first: only `t3_thread_launch` / `t3_thread_send` may link a new T3 thread.
    */
   recordObserved(input: T3McpWatchInput & { status: Exclude<T3McpWatchStatus, "watching">; t3Status: string }): T3McpWatch {
     const active = this.findWatching(input.serverName, input.t3ThreadId, input.helmThreadId);
     if (active) return active;
     const now = new Date(this.now()).toISOString();
-    const existing = this.deps.core.db.get<Row>(
-      "SELECT * FROM t3_mcp_watches WHERE server_name = ? AND t3_thread_id = ? AND helm_thread_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
-      input.serverName, input.t3ThreadId, input.helmThreadId,
-    );
-    if (existing) {
-      const current = toWatch(existing);
+    const current = this.findLatest(input.serverName, input.t3ThreadId, input.helmThreadId);
+    if (current) {
       const next = {
         status: input.status,
         t3Status: input.t3Status,
@@ -503,7 +522,10 @@ export class T3McpWatcher {
   }
 
   /** Persist live metadata on an active watch; writes and emits only when something actually changed. */
-  private updateMeta(watch: T3McpWatch, patch: { title?: string; link?: string; t3Status?: string; t3RunId?: string }): void {
+  updateMetadata(watch: T3McpWatch, patch: { title?: string; link?: string; t3Status?: string; t3RunId?: string }): void {
+    // A loop holds its own copy of the row: pick up what a `t3_thread_read` stored since, so it is never overwritten.
+    const stored = this.get(watch.id);
+    if (stored) Object.assign(watch, { title: stored.title, link: stored.link, t3Status: stored.t3Status, t3RunId: stored.t3RunId });
     const next = {
       title: patch.title ?? watch.title,
       link: patch.link ?? watch.link,
@@ -547,6 +569,7 @@ export class T3McpWatcher {
     let failures = 0;
     let lastError: string | undefined;
     let idleRechecks = 0;
+    let titleLookedUp = false;
     const expiresAt = Date.parse(watch.expiresAt);
     while (!signal.aborted) {
       if (this.now() >= expiresAt) return this.finish(watch, "timed_out", { t3Status: "still running", note: "Helm stopped watching after its 2-hour limit." });
@@ -565,7 +588,7 @@ export class T3McpWatcher {
         failures = 0;
         const payload = t3McpPayload(result);
         outcome = t3RunOutcome(payload);
-        if (!outcome) this.updateMeta(watch, t3ThreadMetadata(payload));
+        if (!outcome) this.updateMetadata(watch, t3ThreadMetadata(payload));
       } catch (error) {
         if (signal.aborted) return;
         failures++;
@@ -576,6 +599,13 @@ export class T3McpWatcher {
         continue;
       }
       if (!outcome) {
+        // T3 names a thread after `t3_thread_launch` returned, and waits don't always carry the name: look it up once.
+        if (!watch.title && !titleLookedUp) {
+          titleLookedUp = true;
+          const { title, link } = t3ThreadMetadata(await this.readThread(watch, signal));
+          if (signal.aborted) return;
+          this.updateMetadata(watch, { title, link });
+        }
         await sleep(this.pollDelayMs, signal);
         continue;
       }
@@ -588,7 +618,7 @@ export class T3McpWatcher {
           // A follow-up run, delegated child, or background task is still going: follow it.
           if (active.runId && active.runId !== watch.t3RunId) this.followRun(watch, active.runId);
           const meta = t3ThreadMetadata(read);
-          this.updateMeta(watch, { ...meta, t3Status: meta.t3Status ?? "running" });
+          this.updateMetadata(watch, { ...meta, t3Status: meta.t3Status ?? "running" });
           await sleep(this.pollDelayMs, signal);
           continue;
         }
@@ -603,7 +633,7 @@ export class T3McpWatcher {
     }
   }
 
-  /** `t3_thread_read` payload, or `undefined` when the read failed (the caller wakes Helm without the reply). */
+  /** `t3_thread_read` payload, or `undefined` when the read failed (the caller goes on without it). */
   private async readThread(watch: T3McpWatch, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
     try {
       const read = await this.deps.mcp.callTool(watch.serverName, "t3_thread_read", {
@@ -611,14 +641,14 @@ export class T3McpWatcher {
       }, { timeoutMs: 30_000, ...(signal ? { signal } : {}) });
       return read.isError ? undefined : t3McpPayload(read);
     } catch (error) {
-      this.deps.logger?.warn("T3 Code MCP read failed; waking Helm without the reply", { area: "t3", watchId: watch.id, error: errorMessage(error) });
+      this.deps.logger?.warn("T3 Code MCP read failed; continuing without it", { area: "t3", watchId: watch.id, error: errorMessage(error) });
       return undefined;
     }
   }
 
   private followRun(watch: T3McpWatch, runId: string) {
     this.deps.logger?.info("T3 Code thread started a follow-up run; still watching", { area: "t3", watchId: watch.id, from: watch.t3RunId, to: runId });
-    this.updateMeta(watch, { t3RunId: runId });
+    this.updateMetadata(watch, { t3RunId: runId });
   }
 
   private bumpAttempts(id: string) {

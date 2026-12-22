@@ -1042,6 +1042,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     return true;
   };
 
+  /**
+   * Tabs closed on screen while the browser is still closing them. Snapshots taken before a close went through
+   * still list its tab, so ids stay here until every overlapping close has settled.
+   */
+  let tabCloses = { ids: new Set<number>(), pending: 0 };
+  const openTabs = (tabs: PodBrowserTab[]) => tabCloses.ids.size ? tabs.filter((tab) => !tabCloses.ids.has(tab.tabId)) : tabs;
+
   return {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
@@ -1083,8 +1090,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     bindNativeBrowser: (api) => {
       unbindNativeBrowser?.();
+      // Another browser: tab ids still closing on the previous one mean nothing here.
+      tabCloses = { ids: new Set(), pending: 0 };
       if (api) {
-        const unsubTabs = api.onTabsChanged((browserTabs) => set({ browserTabs, browserAvailable: true, browserEngine: "electron", browserError: undefined }));
+        const unsubTabs = api.onTabsChanged((tabs) => set({ browserTabs: openTabs(tabs), browserAvailable: true, browserEngine: "electron", browserError: undefined }));
         const unsubRoute = api.onAppRoute?.((route) => {
           const target = get().popoutTarget;
           if (!target) {
@@ -1197,7 +1206,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         unbindNativeBrowser = undefined;
       }
       set({ nativeBrowser: api });
-      if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set(browserFields(result)); });
+      if (api) void nativeTabsList(api).then((result) => { if (get().nativeBrowser === api) set({ ...browserFields(result), browserTabs: openTabs(result.tabs) }); });
     },
     setBrowserFindOpen: (browserFindOpen) => set((state) => (browserFindOpen
       ? { browserFindOpen, browserFindSeq: state.browserFindSeq + 1 }
@@ -1224,7 +1233,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const native = get().nativeBrowser;
       if (!native?.reopenClosedTab) return;
       const res = await native.reopenClosedTab();
-      set({ browserTabs: res.tabs });
+      set({ browserTabs: openTabs(res.tabs) });
       const popout = get().popoutTarget;
       const canShowBrowserHere = !popout || (popout.kind === "section" && popout.section === "browser");
       if (res.tab && !res.tab.appId && canShowBrowserHere) get().openBrowser(res.tab.tabId);
@@ -1234,7 +1243,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const native = get().nativeBrowser;
       if (!native?.duplicateTab) return;
       const res = await native.duplicateTab(tabId);
-      set({ browserTabs: res.tabs });
+      set({ browserTabs: openTabs(res.tabs) });
       if (res.tab.appId) get().openWebApp(res.tab.appId, res.tab.tabId);
       else get().openBrowser(res.tab.tabId);
     },
@@ -1380,7 +1389,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       ]);
       if (session === get().session) {
         if (apps) syncNativeWebApps(native, apps.apps);
-        set({ ...(apps && { webApps: apps.apps }), ...browserFields(tabs) });
+        set({ ...(apps && { webApps: apps.apps }), ...browserFields(tabs), browserTabs: openTabs(tabs.tabs) });
       }
     },
     upsertWebApp: async (input) => {
@@ -1395,7 +1404,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       syncNativeWebApps(native, apps);
       const appTabs = native ? get().browserTabs.filter((tab) => tab.appId === id) : [];
       for (const appTab of appTabs) {
-        void native!.closeTab(appTab.tabId).then(({ tabs }) => set({ browserTabs: tabs }), () => {});
+        void native!.closeTab(appTab.tabId).then(({ tabs }) => set({ browserTabs: openTabs(tabs) }), () => {});
       }
       set((state) => {
         const activeAppTabs = { ...state.activeAppTabs };
@@ -1423,7 +1432,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         ? await native.openTab({ ...input, ...(appUrl && { url: appUrl }), ...(app && !homeUrl && { homeUrl: app.url }) })
         : await get().callSystem("browser.tabs.open", rpcInput);
       set((state) => ({
-        browserTabs: tabs,
+        browserTabs: openTabs(tabs),
         browserAvailable: true,
         ...(!input.appId && { activeBrowserTabId: tab.tabId }),
         // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
@@ -1433,33 +1442,59 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return tab;
     },
     closeBrowserTab: async (tabId) => {
-      const native = get().nativeBrowser;
-      const closed = get().browserTabs.find((tab) => tab.tabId === tabId);
-      const { tabs } = native ? await native.closeTab(tabId) : await get().callSystem("browser.tabs.close", { tabId });
+      const closes = tabCloses;
+      if (closes.ids.has(tabId)) return;
+      closes.ids.add(tabId);
+      closes.pending++;
+      const before = get();
+      const index = before.browserTabs.findIndex((tab) => tab.tabId === tabId);
+      const closed = before.browserTabs[index];
+      // Take the tab off screen first: the next ⌘W has to see the next tab, not wait for this close.
       set((state) => {
-        const next: Partial<HelmState> = { browserTabs: tabs };
+        const browserTabs = state.browserTabs.filter((tab) => tab.tabId !== tabId);
+        const next: Partial<HelmState> = { browserTabs };
         if (closed?.appId && state.activeAppTabs[closed.appId] === tabId) {
-          const prevAppTabs = state.browserTabs.filter((tab) => tab.appId === closed.appId);
-          const remaining = tabs.filter((tab) => tab.appId === closed.appId);
-          const idx = prevAppTabs.findIndex((tab) => tab.tabId === tabId);
-          const fallback = remaining[Math.min(Math.max(idx - 1, 0), remaining.length - 1)] ?? remaining[0];
+          const at = state.browserTabs.filter((tab) => tab.appId === closed.appId).findIndex((tab) => tab.tabId === tabId);
+          const remaining = browserTabs.filter((tab) => tab.appId === closed.appId);
+          const fallback = remaining[Math.min(Math.max(at - 1, 0), remaining.length - 1)];
           const activeAppTabs = { ...state.activeAppTabs };
           if (fallback) activeAppTabs[closed.appId] = fallback.tabId;
           else delete activeAppTabs[closed.appId];
           next.activeAppTabs = activeAppTabs;
         }
         if (state.activeBrowserTabId === tabId) {
-          const browsing = tabs.filter((tab) => !tab.appId);
-          const index = state.browserTabs.filter((tab) => !tab.appId).findIndex((tab) => tab.tabId === tabId);
-          next.activeBrowserTabId = (browsing[Math.min(Math.max(index, 0), browsing.length - 1)] ?? browsing[0])?.tabId;
+          const at = state.browserTabs.filter((tab) => !tab.appId).findIndex((tab) => tab.tabId === tabId);
+          const browsing = browserTabs.filter((tab) => !tab.appId);
+          next.activeBrowserTabId = browsing[Math.min(Math.max(at, 0), browsing.length - 1)]?.tabId;
         }
         return next;
       });
+      const optimistic = get();
+      try {
+        const native = before.nativeBrowser;
+        const { tabs } = native ? await native.closeTab(tabId) : await before.callSystem("browser.tabs.close", { tabId });
+        if (closes === tabCloses) set({ browserTabs: openTabs(tabs) });
+      } catch (error) {
+        closes.ids.delete(tabId);
+        // Still open: put it back where it was, and on screen unless the user has moved on since.
+        if (closed && closes === tabCloses) set((state) => {
+          const { appId } = closed;
+          return {
+            ...(!state.browserTabs.some((tab) => tab.tabId === tabId) && { browserTabs: state.browserTabs.toSpliced(index, 0, closed) }),
+            ...(before.activeBrowserTabId === tabId && state.activeBrowserTabId === optimistic.activeBrowserTabId && { activeBrowserTabId: tabId }),
+            ...(appId && before.activeAppTabs[appId] === tabId && state.activeAppTabs[appId] === optimistic.activeAppTabs[appId]
+              && { activeAppTabs: { ...state.activeAppTabs, [appId]: tabId } }),
+          };
+        });
+        throw error;
+      } finally {
+        if (--closes.pending === 0) closes.ids.clear();
+      }
     },
     updateBrowserTab: async (input) => {
       const native = get().nativeBrowser;
       const { tab, tabs } = native ? await native.updateTab(input) : await get().callSystem("browser.tabs.update", input);
-      set({ browserTabs: tabs });
+      set({ browserTabs: openTabs(tabs) });
       return tab;
     },
     navigateBrowserTab: async (input) => {
@@ -1479,6 +1514,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return tab;
     },
     receiveBrowserTab: (tab) => set((state) => {
+      if (tabCloses.ids.has(tab.tabId)) return {};
       const known = state.browserTabs.some((item) => item.tabId === tab.tabId);
       return { browserTabs: known ? state.browserTabs.map((item) => item.tabId === tab.tabId ? tab : item) : [...state.browserTabs, tab] };
     }),

@@ -1288,6 +1288,9 @@ export class BrowserManager {
     tab.generation++;
     tab.abortAction?.(new Error("Tab was closed"));
     const host = this.hostForTab(tab);
+    // Read before the view goes away: removing the focused view leaves the window without a first responder.
+    const wasVisible = host.visibleId === tabId;
+    const hostFocused = !this.disposed && !host.window.isDestroyed() && host.window.isFocused();
     if (tab.view) {
       try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* ignore */ }
       const contents = tab.view.webContents;
@@ -1296,7 +1299,7 @@ export class BrowserManager {
       try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
       if (!contents.isDestroyed()) contents.close();
     }
-    if (host.visibleId === tabId) host.visibleId = undefined;
+    if (wasVisible) host.visibleId = undefined;
     if (tab.info.active) {
       const next = tab.info.appId
         ? [...this.tabs.values()].filter((item) => item.info.appId === tab.info.appId).at(-1)
@@ -1304,14 +1307,16 @@ export class BrowserManager {
       if (next) next.info.active = true;
     }
     const popped = isPopoutHost(host) && this.popouts.get(host.key) === host ? host : undefined;
-    if (popped && !this.disposed) {
+    if (popped && !this.disposed && popped.target.kind === "app" && this.tabsForTarget(popped.target).length === 0) {
       // A popped-out Web App closes with its last tab; a popped-out Browser keeps its window (Start Page).
-      if (popped.target.kind === "app" && this.tabsForTarget(popped.target).length === 0) {
-        if (!popped.window.isDestroyed()) popped.window.close();
-        this.releasePopout(popped);
-      } else if (popped.bare) {
-        this.layoutBarePopout(popped);
-      }
+      if (!popped.window.isDestroyed()) popped.window.close();
+      this.releasePopout(popped);
+    } else if (popped?.bare && !this.disposed) {
+      // No shell UI to hold focus: the next page takes it.
+      this.layoutBarePopout(popped, hostFocused);
+    } else if (wasVisible && hostFocused) {
+      // The shell holds the keyboard until it shows the next tab, so another ⌘W works without a click.
+      this.focusShell(host);
     }
     this.changed();
     this.emitTabMeta();
@@ -1715,6 +1720,12 @@ export class BrowserManager {
         win.webContents.send(EVENTS.browserTargetUrl, { tabId: next ?? host.visibleId ?? 0, url: "" });
       }
       host.visibleId = next;
+      // Hiding a focused tab (`prev`), or one `closeTab` already removed, leaves nothing focused: the shell must take
+      // the keyboard explicitly, or macOS strands it on the hidden / gone WebContentsView.
+      const handToShell = () => {
+        if (!this.disposed && !win.isDestroyed() && win.isFocused() && (prev || !win.webContents.isFocused())) this.focusShell(host);
+        else host.focus.releaseToShell();
+      };
       if (next !== undefined) {
         this.activate(next);
         const shown = this.tabs.get(next);
@@ -1727,17 +1738,13 @@ export class BrowserManager {
           host.focus.focusTab();
         } else if (!shown?.view || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
           // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
-          // Hand focus back to the shell explicitly when we just hid another focused tab so macOS
-          // doesn't strand keyboard focus on the hidden WebContentsView.
-          if (prev && !this.disposed && !win.isDestroyed() && win.isFocused()) this.focusShell(host);
-          else host.focus.releaseToShell();
+          handToShell();
         }
       } else {
         // Switching from a Web App / Browser tab to a shell view (Board, Automations, Agents, Settings…)
         // hides the focused WebContentsView; hand keyboard focus explicitly back to the shell so
         // ⌘1–9, ⌘P, C, / etc. keep working immediately without requiring a click.
-        if (prev && !this.disposed && !win.isDestroyed() && win.isFocused()) this.focusShell(host);
-        else host.focus.releaseToShell();
+        handToShell();
       }
     }
     // A tab hidden here (another app / tab / shell view on screen) must stop observing focus.

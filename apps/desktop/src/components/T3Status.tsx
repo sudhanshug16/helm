@@ -79,11 +79,21 @@ export function T3RunBar({ watch }: { watch: T3CodeWatch }) {
   </div>;
 }
 
-/** Linked T3 Code threads (task drawer sidebar / task panel strip). */
+/** Settled T3 threads the compact list shows before `Show N more`. */
+const COMPACT_SETTLED_LIMIT = 2;
+
+/**
+ * Linked T3 Code threads (task drawer sidebar / task panel strip). `compact` sits above a chat, so it always
+ * shows what is running or needs input but only the latest few settled threads until expanded.
+ */
 export function T3ThreadList({ watches, compact = false }: { watches: readonly T3CodeWatch[]; compact?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
   if (!watches.length) return null;
+  const isSettled = (watch: T3CodeWatch) => !showsBar(t3WatchPhase(watch));
+  const extra = compact ? watches.filter(isSettled).slice(COMPACT_SETTLED_LIMIT) : [];
+  const shown = expanded ? watches : watches.filter((watch) => !extra.includes(watch));
   return <ul data-task-t3-threads className={cx("flex min-w-0 flex-col", compact ? "gap-1" : "gap-1.5")}>
-    {watches.map((watch) => {
+    {shown.map((watch) => {
       const phase = t3WatchPhase(watch);
       const tone = t3WatchTone(phase);
       return <li key={watch.id} data-task-t3-thread={phase} title={t3WatchTitle(watch)}
@@ -98,5 +108,7 @@ export function T3ThreadList({ watches, compact = false }: { watches: readonly T
           title="Open in T3 Code" onClick={() => openT3Link(watch.link!)}>Open <ExternalLink size={10} /></button>}
       </li>;
     })}
+    {extra.length > 0 && <li><button type="button" data-t3-threads-toggle aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+      className="h-6 text-2xs text-fg-3 transition-colors hover:text-fg-2">{expanded ? "Show fewer" : `Show ${extra.length} more`}</button></li>}
   </ul>;
 }

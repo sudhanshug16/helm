@@ -75,9 +75,8 @@ const optStr = (v: unknown): string | undefined => typeof v === "string" && v.tr
 
 /**
  * After a successful `t3_thread_launch` / `t3_thread_send`, register a background watch so Helm is
- * woken with the result instead of polling `t3_thread_wait`. A `t3_thread_read` of a T3 thread that
- * is still working gets the same watch; a settled one is recorded (no poll loop, no wake) so the chat
- * and its task show the linked T3 thread and its status. Returns the hint to attach, if any.
+ * woken with the result instead of polling `t3_thread_wait`. Only those two link a T3 thread to a Helm
+ * chat / task; a `t3_thread_read` just refreshes a link that already exists. Returns the hint to attach, if any.
  */
 function autoWatchT3(
   s: ToolServices, server: string, tool: string, args: Record<string, unknown>, raw: unknown, ctx: ToolContext,
@@ -91,11 +90,16 @@ function autoWatchT3(
   if (info.status && T3_IDLE_STATUSES.has(info.status.toLowerCase())) return undefined;
   const { watch, deduped } = s.t3McpWatcher.watch({
     serverName: server, t3ThreadId: info.threadId, t3RunId: info.runId, environmentId: info.environmentId,
-    link: info.link, title: info.title, t3Status: info.workState ?? info.status, helmThreadId: ctx.threadId,
+    link: info.link, title: info.title ?? (tool === "t3_thread_launch" ? optStr(args.title) : undefined), t3Status: info.workState ?? info.status, helmThreadId: ctx.threadId,
   });
   return { watching: true, watchId: watch.id, ...(deduped ? { alreadyWatching: true } : {}), note: T3_AUTO_WATCH_NOTE };
 }
 
+/**
+ * Refresh this Helm thread's link to a T3 thread from a `t3_thread_read`: follow it again when it is back at
+ * work, else store its title / link / status. Reading a T3 thread this chat never launched or sent to
+ * (peeking at another task's work) links nothing.
+ */
 function observeT3Read(
   watcher: T3McpWatcher, server: string, args: Record<string, unknown>, raw: unknown, helmThreadId: string,
 ): Record<string, unknown> | undefined {
@@ -103,7 +107,7 @@ function observeT3Read(
   if (!payload) return undefined;
   const info = t3LaunchInfo(raw);
   const t3ThreadId = info?.threadId ?? optStr(args.threadId);
-  if (!t3ThreadId) return undefined;
+  if (!t3ThreadId || !watcher.findLatest(server, t3ThreadId, helmThreadId)) return undefined;
   const meta = t3ThreadMetadata(payload);
   const base = {
     serverName: server, t3ThreadId, helmThreadId,
@@ -111,8 +115,10 @@ function observeT3Read(
     link: meta.link ?? info?.link, title: meta.title ?? info?.title,
   };
   const active = t3ActiveRun(payload);
+  const existing = watcher.findWatching(server, t3ThreadId, helmThreadId);
+  // A settled read leaves an active watch's status to its own loop.
+  if (existing) watcher.updateMetadata(existing, { title: base.title, link: base.link, ...(active.active && { t3Status: meta.t3Status }) });
   if (active.active) {
-    const existing = watcher.findWatching(server, t3ThreadId, helmThreadId);
     if (existing) return { watching: true, watchId: existing.id, alreadyWatching: true, note: T3_AUTO_WATCH_NOTE };
     const { watch, deduped } = watcher.watch({ ...base, t3RunId: active.runId, t3Status: meta.t3Status ?? "running" });
     return { watching: true, watchId: watch.id, ...(deduped ? { alreadyWatching: true } : {}), note: T3_AUTO_WATCH_NOTE };
