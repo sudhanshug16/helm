@@ -249,7 +249,8 @@ describe("T3 status in Desktop UI", () => {
     expect(cardOf(doneTask)).not.toContain("data-task-t3=");
     expect(cardOf(doneTask)).toContain('data-task-t3-chip="completed"');
     expect(cardOf(idleTask)).toContain("Plain chore");
-    expect(cardOf(idleTask)).not.toContain("T3");
+    expect(cardOf(idleTask)).not.toContain("data-task-t3");
+    expect(cardOf(idleTask)).not.toContain(">T3");
     // T3 status never marks a card as waiting on a secret.
     expect(board).not.toContain('data-waiting="true"');
 

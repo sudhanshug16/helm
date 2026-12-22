@@ -1,4 +1,5 @@
 import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
+import { hasPromptContent, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 
 /** What the prompt helpers need from core: which thread a run belongs to, and thread lineage. */
 export interface PromptCore {
@@ -65,8 +66,11 @@ export function messageOrigins(core: PromptCore, role: Pick<AgentRole, "id">, th
  * One steering message as the harness sees it: the same `[id] Author (type): content` line the
  * transcript prompts use, so a message injected into a live turn reads like any other.
  */
-export function steeringLine(m: Pick<ThreadMessage, "id" | "authorName" | "authorId" | "authorType" | "content">): string {
-  return `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${m.content}`;
+export function steeringLine(
+  m: Pick<ThreadMessage, "id" | "authorName" | "authorId" | "authorType" | "content"> & Partial<Pick<ThreadMessage, "attachments">>,
+  resolveAttachment?: AttachmentResolver,
+): string {
+  return `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${withAttachments(m, resolveAttachment)}`;
 }
 
 /**
@@ -75,7 +79,7 @@ export function steeringLine(m: Pick<ThreadMessage, "id" | "authorName" | "autho
  * message that was not delivered to the turn so it is still sent next.
  */
 export function steeredCursor(
-  history: readonly { id: string; runId?: string; content: string }[],
+  history: readonly { id: string; runId?: string; content: string; attachments?: readonly unknown[] }[],
   lastSeen: string | undefined,
   steered: ReadonlySet<string>,
   runId: string,
@@ -85,7 +89,7 @@ export function steeredCursor(
   let cursor = lastSeen;
   for (const m of history.slice(idx + 1)) {
     if (steered.has(m.id)) cursor = m.id;
-    else if (m.runId === runId || !m.content.trim()) continue;
+    else if (m.runId === runId || !hasPromptContent(m)) continue;
     else break;
   }
   return cursor;
@@ -106,11 +110,24 @@ export interface PromptCursor {
  * this thread's own prior replies (the harness already has those). Messages the same role sent
  * from another thread are always delivered and labelled so the model reads them as instructions.
  */
-export function promptLines(
-  input: { history: ThreadMessage[]; note?: string; role: Pick<AgentRole, "id">; thread: Pick<Thread, "id"> },
+export function promptLines(input: PromptInput, cursor: PromptCursor, core: PromptCore, resolveAttachment?: AttachmentResolver): string[] {
+  return promptTurn(input, cursor, core, resolveAttachment).lines;
+}
+
+export interface PromptInput {
+  history: ThreadMessage[];
+  note?: string;
+  role: Pick<AgentRole, "id">;
+  thread: Pick<Thread, "id">;
+}
+
+/** {@link promptLines} plus the messages they came from, so a harness can send their images natively too. */
+export function promptTurn(
+  input: PromptInput,
   cursor: PromptCursor,
   core: PromptCore,
-): string[] {
+  resolveAttachment?: AttachmentResolver,
+): { lines: string[]; messages: ThreadMessage[] } {
   const { origin, sourceThread } = messageOrigins(core, input.role, input.thread);
   const fmt = (m: ThreadMessage): string => {
     const o = origin(m);
@@ -120,16 +137,16 @@ export function promptLines(
       const from = sourceThread(m);
       tag = `${m.authorType}, from another thread${from && from !== input.thread.id ? ` ${from}` : ""}`;
     }
-    return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${m.content}`;
+    return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${withAttachments(m, resolveAttachment)}`;
   };
   let msgs: ThreadMessage[];
   if (cursor.fresh) {
-    msgs = input.history.filter((m) => m.content.trim());
+    msgs = input.history.filter(hasPromptContent);
   } else {
     const last = cursor.lastMessageId;
     const idx = last ? input.history.findIndex((m) => m.id === last) : -1;
     const after = idx >= 0 ? input.history.slice(idx + 1) : last ? input.history.filter((m) => m.id > last) : input.history;
-    msgs = after.filter((m) => m.content.trim() && origin(m) !== "own");
+    msgs = after.filter((m) => hasPromptContent(m) && origin(m) !== "own");
   }
   const lines: string[] = [];
   if (!cursor.fresh && cursor.interrupted) {
@@ -140,7 +157,7 @@ export function promptLines(
   if (!msgs.length && !input.note) {
     lines.push(cursor.fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
   }
-  return lines;
+  return { lines, messages: msgs };
 }
 
 /**

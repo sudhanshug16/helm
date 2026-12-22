@@ -1,13 +1,18 @@
-import { memo, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode, type RefObject } from "react";
-import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, ListPlus, LoaderCircle, Mic, Orbit, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
+import { memo, useEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type FormEvent, type ReactNode, type RefObject } from "react";
+import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, ListPlus, LoaderCircle, Mic, Orbit, Paperclip, PictureInPicture2, Square, TrendingUp, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import type { Attachment } from "@helm/protocol";
+import {
+  addPendingAttachments, filesFromClipboard, removePendingAttachments, retryPendingAttachment, useFileDrop, usePendingAttachments, type UploadFile,
+} from "../lib/attachments";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { roleIcons } from "../lib/presentation";
+import { DropOverlay, PendingAttachments } from "./Attachments";
 import { convertSlackDeepLink, externalAppUrl, matchWebAppForUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -379,9 +384,10 @@ export function composerDelivery(running: boolean, followupOn: boolean, forceFol
  * Chat composer. While `running` (the thread has an active run), Enter / Send steers that run right
  * away (`delivery: "steer"`); the compact Follow-up toggle or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
  * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
+ * With `uploadFile`, files can be picked, pasted or dropped; they upload right away and are sent with the message.
  */
-export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef }: {
-  placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
+export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef }: {
+  placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
   seed?: ComposerSeed;
   /** The thread has a non-terminal run: sends steer it by default (or queue with Follow-up). */
@@ -390,6 +396,10 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   draftKey?: string;
   /** The message field, for callers that move focus into it. */
   inputRef?: RefObject<HTMLTextAreaElement | null>;
+  /** Store a file on the pod. Without it the composer takes text only. */
+  uploadFile?: UploadFile;
+  /** Receives the function that attaches files, for a parent that is the drop zone instead of the composer. */
+  attachRef?: RefObject<((files: File[]) => void) | null>;
 }) {
   const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
@@ -428,18 +438,46 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
       node.setSelectionRange(node.value.length, node.value.length);
     });
   }, [seed]);
+  const pending = usePendingAttachments(draftKey);
+  const uploaded = pending.items.filter((item) => item.status === "ready");
+  const uploading = pending.items.some((item) => item.status === "uploading");
+  const picker = useRef<HTMLInputElement>(null);
+  const canAttach = !!uploadFile && !disabled && !action.busy;
+  const attach = (files: File[]) => {
+    if (!canAttach || !files.length) return;
+    addPendingAttachments(pending.key, files, uploadFile);
+    area.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (!attachRef) return;
+    attachRef.current = attach;
+    return () => { if (attachRef.current === attach) attachRef.current = null; };
+  });
+  const drop = useFileDrop(canAttach && !attachRef ? attach : undefined);
+  const onPaste = (e: ClipboardEvent) => {
+    if (!canAttach) return;
+    const files = filesFromClipboard(e.clipboardData);
+    if (!files.length) return;
+    // Text copied along with an image (e.g. from a document) still pastes.
+    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+    attach(files);
+  };
+  const ready = (!!value.trim() || uploaded.length > 0) && !uploading && !disabled && !action.busy;
   const submit = (e?: FormEvent, queue = false) => {
     e?.preventDefault();
     const text = value.trim();
-    if (!text || disabled) return;
+    if (!ready) return;
     const delivery = composerDelivery(running, followup, queue);
     // One message at a time: the next message starts unchecked (steer) again.
     setFollowup(false);
     // The first message of a chat creates its thread, which changes `draftKey` before `send` resolves (or
     // unmounts this composer): clear the draft that was sent, not the one on screen by then.
     const submitKey = draftKey;
+    const attachments = uploaded.flatMap((item) => item.attachment ?? []);
+    const opts = { ...(delivery && { delivery }), ...(attachments.length > 0 && { attachments }) };
     void action.run(async () => {
-      await (delivery ? send(text, { delivery }) : send(text));
+      await (delivery || attachments.length ? send(text, opts) : send(text));
+      removePendingAttachments(pending.key, uploaded.map((item) => item.id));
       if (submitKey === undefined) setValue("");
       else clearSentDraft(submitKey, value);
     });
@@ -458,11 +496,13 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   };
   const listeningHere = dictatingHere && dictationPhase === "listening";
   const transcribingHere = dictatingHere && (dictationPhase === "transcribing" || dictationPhase === "polishing");
-  const ready = !!value.trim() && !disabled && !action.busy;
-  return <form onSubmit={submit} data-composer
-    className={cx("rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
+  return <form onSubmit={submit} data-composer onPaste={onPaste} {...drop.handlers}
+    className={cx("relative rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
       "focus-within:border-[color-mix(in_srgb,var(--c-fg)_24%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-composer)]",
       disabled && "opacity-60")}>
+    {drop.dragging && <DropOverlay className="rounded-2xl" />}
+    {uploadFile && <PendingAttachments items={pending.items} disabled={action.busy} onRemove={(id) => removePendingAttachments(pending.key, [id])}
+      onRetry={(id) => retryPendingAttachment(pending.key, id, uploadFile)} />}
     <textarea ref={area} aria-label={placeholder} rows={1} value={value} autoFocus={autoFocus}
       placeholder={running && !disabled ? (followup ? "Queue a follow-up for after this run…" : `Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)`) : placeholder}
       onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
@@ -488,6 +528,12 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
             className="size-3.5 cursor-pointer accent-[var(--c-primary)]" />
           Follow-up
         </label>}
+        {uploadFile && <>
+          <input ref={picker} type="file" multiple hidden tabIndex={-1} aria-hidden data-attach-input
+            onChange={(e) => { attach([...(e.target.files ?? [])]); e.target.value = ""; }} />
+          <button type="button" aria-label="Attach files" title="Attach images or files" disabled={!canAttach}
+            onClick={() => picker.current?.click()} className="icon-btn size-8 rounded-full"><Paperclip size={15} /></button>
+        </>}
         <button type="button" aria-label={listeningHere ? "Stop dictation" : "Dictate message"}
           aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere}
           title={listeningHere ? "Stop dictating" : "Dictate with voice"}
@@ -497,7 +543,7 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
             : listeningHere ? <Square size={11} className="fill-current" /> : <Mic size={15} />}
         </button>
         <button type="submit" aria-label={running && !disabled ? (followup ? "Queue follow-up" : "Steer") : "Send"}
-          title={running && !disabled
+          title={uploading ? "Waiting for the upload to finish" : running && !disabled
             ? (followup ? "Queue follow-up: runs after Helm finishes (Enter)" : `Steer: send to Helm's current run now (Enter) · ${FOLLOWUP_SHORTCUT} queues a follow-up`)
             : "Send (Enter or ⌘↵)"}
           disabled={!ready} data-ready={ready || undefined} data-delivery={running && !disabled ? (followup ? "followup" : "steer") : undefined}

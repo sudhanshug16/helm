@@ -34,6 +34,8 @@ function toWire(messages: LlmMessage[]): Raw[] {
       switch (b.type) {
         case "text":
           return b.text ? [{ type: "text", text: b.text }] : [];
+        case "image":
+          return [{ type: "image", source: { type: "base64", media_type: b.mimeType, data: b.data } }];
         case "tool_use":
           return [{ type: "tool_use", id: b.id, name: b.name, input: b.input }];
         case "tool_result":

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Paperclip, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
@@ -8,6 +8,7 @@ import { dateTime, formatTokenCount, latestRun, runTokenUsage, shortTime } from 
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { errorText, markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
+import { MessageAttachments } from "./Attachments";
 import { cx, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
@@ -337,10 +338,10 @@ export function MessageActions({ copyText, createdAt, onFork, forking = false, a
     className={cx("flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
       align === "end" ? "justify-end" : "-ml-1.5", copied && "opacity-100", className)}>
     {align === "end" && time}
-    <button type="button" className={cx(actionButton, copied && "text-ok hover:text-ok")} aria-label={copied ? "Copied message" : "Copy message"}
+    {copyText.trim() && <button type="button" className={cx(actionButton, copied && "text-ok hover:text-ok")} aria-label={copied ? "Copied message" : "Copy message"}
       title="Copy message" onClick={() => copy(copyText)}>
       {copied ? <><Check size={12} strokeWidth={2.2} /><span>Copied</span></> : <Copy size={12} />}
-    </button>
+    </button>}
     {onFork && <button type="button" className={actionButton} title="Branch a side chat from here" aria-label="Branch from this message"
       disabled={forking} onClick={onFork}>{forking ? <Spinner size={11} /> : <GitBranch size={12} />}</button>}
     {align === "start" && time}
@@ -401,8 +402,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   }, [owner, message.content]);
   const authorName = isAgent ? "Helm" : message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
   const fork = onFork ? () => void action.run(() => onFork(message)) : undefined;
-  const attachments = message.attachments.length > 0 && <div className={cx("mt-2 flex flex-wrap gap-1", owner && "justify-end")}>
-    {message.attachments.map((item) => <Pill key={item.id}><Paperclip size={10} />{item.name}</Pill>)}</div>;
+  const attachments = message.attachments.length > 0 && <MessageAttachments attachments={message.attachments} align={owner ? "end" : "start"} />;
   const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} compact />;
 
   // T3 Code run notifications: a compact event row, never a full chat turn.
@@ -432,7 +432,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   return <article id={message.id} data-message-role={message.authorType}
     className={cx("group/msg flex min-w-0 flex-col", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
     {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
-    <Markdown content={body} className="markdown-chat" />
+    {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" />}
     {toolCalls}
     {attachments}
     <div className="mt-1 flex h-6 items-center">
@@ -680,7 +680,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
   });
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
 
-  const list = <div data-transcript-list className={cx("mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4", docked ? "pt-6" : "pt-4")}>
+  const list = <div data-transcript-list className={cx("@container mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4", docked ? "pt-6" : "pt-4")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}

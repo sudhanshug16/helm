@@ -40,12 +40,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
+import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptKey, promptLines, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
+import { nextCursor, promptKey, promptTurn, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
 import { riskFor, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
@@ -648,6 +649,12 @@ export function codexApprovalFor(_mode: ApprovalMode = "open"): { approvalPolicy
   return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
 }
 
+/** `turn/start` / `turn/steer` input: the text, then each attached image by path (`UserInput` of codex-cli 0.178.0). */
+const codexInput = (text: string, imagePaths: readonly string[] = []): Record<string, unknown>[] => [
+  { type: "text", text, text_elements: [] },
+  ...imagePaths.map((path) => ({ type: "localImage", path })),
+];
+
 /**
  * Runs Helm agent turns on Codex through `codex app-server`: one shared
  * process, one Codex thread per Helm thread (reused across turns, resumed
@@ -898,13 +905,13 @@ export class CodexAppServerRunner {
    * ending, not steerable such as review / compact, or the expected turn id no longer matches).
    * `undefined` when the run has no started turn here.
    */
-  steer(runId: string, message: { id: string; text: string }): Promise<boolean> | undefined {
+  steer(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
     const turn = this.turnsByRun.get(runId);
     const conn = this.conn;
     if (!turn || turn.cancelled || !turn.turnId || !conn?.proc.alive) return undefined;
     const params = {
       threadId: turn.codexThreadId,
-      input: [{ type: "text", text: message.text, text_elements: [] }],
+      input: codexInput(message.text, message.imagePaths),
       expectedTurnId: turn.turnId,
     };
     return conn.proc.request<{ turnId?: string }>("turn/steer", params, { timeoutMs: 30_000 }).then(
@@ -1065,10 +1072,10 @@ export class CodexAppServerRunner {
   }
 
   private turnStartParams(session: Session, input: AcpTurnInput): Record<string, unknown> {
-    const text = this.buildPrompt(session, input);
+    const prompt = this.buildPrompt(session, input);
     const params: Record<string, unknown> = {
       threadId: session.codexThreadId,
-      input: [{ type: "text", text, text_elements: [] }],
+      input: codexInput(prompt.text, prompt.imagePaths),
     };
     if (input.role.modelConfig.fast) params.serviceTier = "priority";
     const model = input.role.modelConfig.model;
@@ -1087,13 +1094,14 @@ export class CodexAppServerRunner {
     return params;
   }
 
-  private buildPrompt(session: Session, input: AcpTurnInput): string {
+  private buildPrompt(session: Session, input: AcpTurnInput): { text: string; imagePaths: string[] } {
     const fresh = !session.lastMessageId;
-    const lines = promptLines(input, { fresh, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core);
+    const { resolveAttachment } = this.opts;
+    const { lines, messages } = promptTurn(input, { fresh, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core, resolveAttachment);
     // The stable prompt is the thread's developer instructions; memory / context ride on the turn when they change.
     const memory = volatileBlock(input, session, session.lastMemoryRev === undefined && !session.lastVolatileHash);
     const body = fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
-    return memory ? `${memory}\n\n${body}` : body;
+    return { text: memory ? `${memory}\n\n${body}` : body, imagePaths: promptImagePaths(messages, resolveAttachment) };
   }
 
   private turnText(turn: Turn): string {

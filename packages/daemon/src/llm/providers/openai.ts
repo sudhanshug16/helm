@@ -15,6 +15,9 @@ import {
 
 type Raw = Record<string, unknown>;
 
+const imagesOf = (m: LlmMessage) => m.content.filter((b): b is Extract<LlmBlock, { type: "image" }> => b.type === "image");
+const dataUrl = (b: { mimeType: string; data: string }): string => `data:${b.mimeType};base64,${b.data}`;
+
 /** Helm effort → OpenAI `reasoning.effort` (`max` maps to the highest tier OpenAI exposes; `none` disables reasoning). */
 const effortOf = (e: string | undefined): string | undefined => (e === "max" ? "xhigh" : e);
 
@@ -29,12 +32,14 @@ function toResponsesInput(messages: LlmMessage[]): Raw[] {
     for (const b of m.content) {
       if (b.type === "opaque" && b.provider === "openai") items.push(b.raw as Raw);
     }
-    if (text) {
-      items.push(
-        m.role === "user"
-          ? { role: "user", content: [{ type: "input_text", text }] }
-          : { role: "assistant", content: [{ type: "output_text", text }] },
-      );
+    if (m.role === "user") {
+      const content: Raw[] = [
+        ...(text ? [{ type: "input_text", text }] : []),
+        ...imagesOf(m).map((b) => ({ type: "input_image", image_url: dataUrl(b) })),
+      ];
+      if (content.length) items.push({ role: "user", content });
+    } else if (text) {
+      items.push({ role: "assistant", content: [{ type: "output_text", text }] });
     }
     for (const b of m.content) {
       if (b.type === "tool_use") items.push({ type: "function_call", call_id: b.id, name: b.name, arguments: JSON.stringify(b.input) });
@@ -150,7 +155,10 @@ function toChatMessages(system: string, messages: LlmMessage[]): Raw[] {
       for (const b of m.content) {
         if (b.type === "tool_result") out.push({ role: "tool", tool_call_id: b.toolUseId, content: b.content });
       }
-      if (text) out.push({ role: "user", content: text });
+      const images = imagesOf(m);
+      if (images.length) {
+        out.push({ role: "user", content: [...(text ? [{ type: "text", text }] : []), ...images.map((b) => ({ type: "image_url", image_url: { url: dataUrl(b) } }))] });
+      } else if (text) out.push({ role: "user", content: text });
     }
   }
   return out;

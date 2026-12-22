@@ -16,6 +16,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
+import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import {
@@ -38,7 +39,7 @@ import { BareAcpPool, InternalBackendUnavailableError, type BareAcpLaunchConfig,
 import { ClaudeCliRunner } from "./claude-cli";
 import { CodexAppServerRunner, type CodexInternalRequest } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
-import { nextCursor, promptKey, promptLines, volatileBlock, type VolatileCursor } from "./prompt";
+import { nextCursor, promptKey, promptTurn, volatileBlock, type VolatileCursor } from "./prompt";
 import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
@@ -54,6 +55,8 @@ export interface AcpRunnerOptions {
   idleMs?: number;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
+  /** Local file behind a message attachment, so agents can open it. */
+  resolveAttachment?: AttachmentResolver;
 }
 
 export interface AcpTurnInput {
@@ -333,7 +336,7 @@ export class AcpRunner {
    * `undefined` when the run has no live turn that can take input (Claude CLI, generic ACP, or a
    * Codex turn not started yet): the caller interrupts and continues instead.
    */
-  steerNative(runId: string, message: { id: string; text: string }): Promise<boolean> | undefined {
+  steerNative(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
     return this.codex.steer(runId, message);
   }
 
@@ -468,7 +471,8 @@ export class AcpRunner {
 
   private buildPrompt(session: Session, input: AcpTurnInput): AcpContentBlock[] {
     const fresh = !session.primed;
-    const lines = promptLines(input, { fresh: !session.lastMessageId, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core);
+    const { resolveAttachment } = this.opts;
+    const { lines, messages } = promptTurn(input, { fresh: !session.lastMessageId, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core, resolveAttachment);
     const blocks: AcpContentBlock[] = [];
     const memory = volatileBlock(input, session, fresh);
     if (fresh) {
@@ -489,6 +493,10 @@ export class AcpRunner {
     } else {
       if (memory) blocks.push({ type: "text", text: memory });
       blocks.push({ type: "text", text: lines.join("\n\n") });
+    }
+    // The text names each file's path as well, for agents that cannot take images.
+    if (session.conn.init.agentCapabilities?.promptCapabilities?.image !== false) {
+      for (const image of promptImages(messages, resolveAttachment)) blocks.push({ type: "image", ...image });
     }
     return blocks;
   }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowUpRight, Bell, FileText, Lightbulb, ListChecks, ListTodo, X } from "lucide-react";
-import { isTerminalRunStatus, type AgentId, type MessageDelivery, type AgentRole, type ThreadId } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentId, type Attachment, type MessageDelivery, type AgentRole, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { defaultRoleOf, upsert, applyEvent, useHelmStore } from "../store/useHelmStore";
 import { ChatPane } from "./ChatPane";
@@ -79,14 +79,15 @@ function useDrawerWidth() {
 export { resolveTabContext, TabContextChip, type TabContextChoice } from "./ChatPane";
 
 /** Send to an agent's thread, or wake it with a first message when it has none yet. */
-export async function sendToAgent(roleId: AgentId, threadId: ThreadId | undefined, content: string, opts?: { delivery?: MessageDelivery }): Promise<ThreadId> {
+export async function sendToAgent(roleId: AgentId, threadId: ThreadId | undefined, content: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }): Promise<ThreadId> {
+  const attachments = opts?.attachments?.length ? { attachments: opts.attachments } : {};
   const { call, callSystem } = useHelmStore.getState();
   if (threadId) {
-    const { message } = await call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}) });
+    const { message } = await call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...attachments });
     useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
     return threadId;
   }
-  const started = await callSystem("run.dispatch", { agent: roleId, content });
+  const started = await callSystem("run.dispatch", { agent: roleId, content, ...attachments });
   const { items } = await call("threads.list", { limit: 100 });
   useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
   return started.threadId as ThreadId;
@@ -153,7 +154,7 @@ export function AgentDrawer({ contextTabId }: { contextTabId?: number }) {
         prompts={drawerStarterPrompts(attached)} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}>
         {attached ? "Ask about this page, or hand off work that needs it." : "Check in, or hand off work. Your first message opens Helm’s main thread."}
       </ChatWelcome>}
-      send={(content, opts) => sendToAgent(role.id, thread?.id, content, opts.delivery ? { delivery: opts.delivery } : undefined)} />
+      send={(content, opts) => sendToAgent(role.id, thread?.id, content, { delivery: opts.delivery, attachments: opts.attachments })} />
       : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
         <EmptyState compact title="Helm is not set up">Connect a model in Chat to start.</EmptyState>
       </div>}

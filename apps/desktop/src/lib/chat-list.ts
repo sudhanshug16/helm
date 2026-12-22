@@ -1,4 +1,4 @@
-import { redactChatDebugText, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { redactChatDebugText, type Attachment, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
 
 /** The Chats rail filter (`Recent` | `Unread` | `Archived`). */
 export type ChatListFilter = "active" | "unread" | "archived";
@@ -37,11 +37,11 @@ export function chatLabel(thread: Thread, firstMessage?: string, task?: Pick<Tas
   return { title: question || source || thread.title || "Untitled chat", source: question ? source : undefined };
 }
 
-/** Title for a chat started from a blank draft: its first non-empty line (no attached context), ~60 chars. */
-export function draftChatTitle(content: string, max = 60): string {
+/** Title for a chat started from a blank draft: its first non-empty line (no attached context), ~60 chars; without text, its first file's name. */
+export function draftChatTitle(content: string, max = 60, attachments: readonly Pick<Attachment, "name">[] = []): string {
   const visible = stripHelmContext(content);
   const line = visible.split(/\r?\n/).map((item) => item.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
-  if (!line) return "New chat";
+  if (!line) return attachments[0]?.name.trim() ? draftChatTitle(attachments[0].name, max) : "New chat";
   if (line.length <= max) return line;
   const cut = line.slice(0, max - 1);
   const word = cut.lastIndexOf(" ");

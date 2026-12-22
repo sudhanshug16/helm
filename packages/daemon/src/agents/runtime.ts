@@ -16,6 +16,7 @@ import {
   type InternalPurpose,
   type ModelConfig,
   type AgentRole,
+  type Attachment,
   type AgentRun,
   type AgentRunStatus,
   type ConnectorConfig,
@@ -38,6 +39,7 @@ import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
+import { hasPromptContent, inlineAttachments, promptImagePaths, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
@@ -94,6 +96,7 @@ export interface DispatchInput {
   threadId?: string;
   taskId?: string;
   content?: string;
+  attachments?: Attachment[];
   title?: string;
   targetPodId?: PodId;
   author?: { type: "owner" | "team_member" | "system"; id: string; name: string };
@@ -320,10 +323,12 @@ export class AgentRuntime {
       mcpInventory?: (role: AgentRole) => McpServerAccessInfo[];
       /** One compact line of connector status (`Connectors: slack (connected), github (not configured)`), saving a discovery round-trip. */
       connectorSummary?: () => string | undefined;
-      acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger">;
+      /** Local file behind a message attachment (`AttachmentStore.resolve`), for every harness. */
+      resolveAttachment?: AttachmentResolver;
+      acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
     },
   ) {
-    if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger });
+    if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger, resolveAttachment: deps.resolveAttachment });
   }
 
   start(): void {
@@ -481,7 +486,7 @@ export class AgentRuntime {
   }
 
   /**
-   * Start a run: post `content` (if any) to the thread and wake Helm. Without a thread it goes to Helm's
+   * Start a run: post `content` / `attachments` (if any) to the thread and wake Helm. Without a thread it goes to Helm's
    * main chat (or a new side chat on `taskId`); a legacy `agent` value is accepted and ignored.
    */
   dispatch(input: DispatchInput): { runId: RunId; threadId: string; messageId?: string } {
@@ -496,8 +501,8 @@ export class AgentRuntime {
         : core.ensureRoleMainThread(helm);
     }
     const author = input.author ?? { type: "owner", id: "owner", name: "Owner" };
-    if (input.content) {
-      const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content, wake: true, targetPodId: input.targetPodId });
+    if (input.content || input.attachments?.length) {
+      const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content ?? "", ...(input.attachments?.length ? { attachments: input.attachments } : {}), wake: true, targetPodId: input.targetPodId });
       return { runId: r.runId as RunId, threadId: thread.id, messageId: r.message.id };
     }
     const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
@@ -573,7 +578,11 @@ export class AgentRuntime {
       this.deps.logger.info("steering message injected into direct-API run", { area: "steer", runId: running.id, messageId: message.id });
       return { runId: running.id };
     }
-    const native = this.acp?.steerNative(running.id, { id: message.id, text: steeringLine(message) });
+    const native = this.acp?.steerNative(running.id, {
+      id: message.id,
+      text: steeringLine(message, this.deps.resolveAttachment),
+      imagePaths: promptImagePaths([message], this.deps.resolveAttachment),
+    });
     if (native) {
       void native.then(
         (ok) => { if (!ok) this.interruptForSteer(threadId, running.id); },
@@ -948,7 +957,7 @@ export class AgentRuntime {
           requester: requesterOf(latest),
           system: joinSystemPrompt(this.systemPrompt(role, thread)),
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
-          messages: toLlmHistory(latest, role, thread, core, note),
+          messages: toLlmHistory(latest, role, thread, core, note, this.deps.resolveAttachment),
           toolCalls: [],
           partialText: "",
           turns: 0,
@@ -1217,7 +1226,10 @@ export class AgentRuntime {
   /** Append queued steering messages to the conversation as the owner's next words. */
   private drainSteer(state: RunState): void {
     if (!state.steer.length) return;
-    const blocks = state.steer.splice(0).map((m) => ({ type: "text" as const, text: steeringLine(m) }));
+    const { resolveAttachment } = this.deps;
+    const messages = state.steer.splice(0);
+    const inline = inlineAttachments(messages, resolveAttachment);
+    const blocks = messages.flatMap((m): LlmBlock[] => [{ type: "text", text: steeringLine(m, resolveAttachment) }, ...inlineBlocks(m, inline)]);
     const last = state.messages.at(-1);
     if (last?.role === "user") last.content.push(...blocks);
     else state.messages.push({ role: "user", content: blocks });
@@ -1399,23 +1411,29 @@ function requesterOf(history: ThreadMessage[]): { type: RequesterType; id: strin
   return { type: last.authorType as RequesterType, id: last.authorId, name: last.authorName || last.authorId };
 }
 
-export function toLlmHistory(history: ThreadMessage[], role: AgentRole, thread: Thread, core: PromptCore, note?: string): LlmMessage[] {
+/** The message's attachments that go to a direct-API model inline. */
+const inlineBlocks = (m: ThreadMessage, inline: ReturnType<typeof inlineAttachments>): LlmBlock[] => m.attachments.flatMap((a) => inline.get(a) ?? []);
+
+export function toLlmHistory(history: ThreadMessage[], role: AgentRole, thread: Thread, core: PromptCore, note?: string, resolveAttachment?: AttachmentResolver): LlmMessage[] {
   const { origin, sourceThread } = messageOrigins(core, role, thread);
   const out: LlmMessage[] = [];
-  const push = (r: "user" | "assistant", text: string) => {
+  const push = (r: "user" | "assistant", text: string, extra: LlmBlock[] = []) => {
+    const blocks: LlmBlock[] = [{ type: "text", text }, ...extra];
     const last = out.at(-1);
-    if (last && last.role === r) last.content.push({ type: "text", text });
-    else out.push({ role: r, content: [{ type: "text", text }] });
+    if (last && last.role === r) last.content.push(...blocks);
+    else out.push({ role: r, content: blocks });
   };
+  const inline = inlineAttachments(history, resolveAttachment);
   for (const m of history) {
-    if (!m.content.trim()) continue;
+    if (!hasPromptContent(m)) continue;
     const o = origin(m);
-    if (o === "own") push("assistant", m.content);
+    const text = withAttachments(m, resolveAttachment);
+    if (o === "own") push("assistant", text);
     else if (o === "same_role_elsewhere") {
       // The same role writing from another thread (parent / sibling chat): an incoming instruction, not this thread's reply.
       const from = sourceThread(m);
-      push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}, from another thread${from && from !== thread.id ? ` ${from}` : ""}): ${m.content}`);
-    } else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${m.content}`);
+      push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}, from another thread${from && from !== thread.id ? ` ${from}` : ""}): ${text}`, inlineBlocks(m, inline));
+    } else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${text}`, inlineBlocks(m, inline));
   }
   while (out[0]?.role === "assistant") out.shift();
   if (note) push("user", `[system] ${note}`);

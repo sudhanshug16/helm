@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import type { AgentRole, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import type { AgentRole, Attachment, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { moveDraft } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
+import { DropOverlay } from "./Attachments";
 import { BackgroundWork } from "./BackgroundWork";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { ThreadMessages } from "./ThreadMessages";
@@ -83,15 +85,19 @@ export function TabContextChip({ choice, onChange, fallbackTabId }: {
 
 export type ChatPaneSendOptions = {
   delivery?: MessageDelivery;
+  /** Files uploaded with the message; it may have no text then. */
+  attachments?: Attachment[];
   /** The text exactly as typed, before any attached tab context was folded in (e.g. to title a new chat). */
   raw: string;
 };
+
+const uploadFile: UploadFile = (file) => useHelmStore.getState().uploadAttachment(file);
 
 /**
  * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task
  * sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
  * background work, the active run bar and the Composer with the same toolbar everywhere — tab context
- * chip, model switcher, Follow-up, dictation and Send / Steer. Callers own only their header and chrome.
+ * chip, model switcher, Follow-up, attachments (also pasted, or dropped anywhere on the pane), dictation and Send / Steer. Callers own only their header and chrome.
  */
 export function ChatPane({
   threadId, taskId, role, running = false, archived = false, placeholder = "Message Helm…", autoFocus = false, seed, emptyState,
@@ -136,18 +142,27 @@ export function ChatPane({
   const latest = useRef({ composerKey, draftKey });
   latest.current = { composerKey, draftKey };
 
-  const deliver = async (text: string, opts?: { delivery?: MessageDelivery }) => {
+  const deliver = async (text: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }) => {
     const { browserTabs, webApps } = useHelmStore.getState();
     const { tab, app } = resolveTabContext(choice, autoAttachTabId, browserTabs, webApps);
     try {
-      await send(formatMessageWithTabContext(text, tab, app), { ...(opts?.delivery ? { delivery: opts.delivery } : {}), raw: text });
+      await send(formatMessageWithTabContext(text, tab, app), {
+        ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text,
+      });
     } catch (error) {
-      // The thread was created but its first message wasn't sent: the unsent text belongs to that thread now.
+      // The thread was created but its first message wasn't sent: the unsent text and files belong to that thread now.
       const now = latest.current;
-      if (!threadId && draftKey && now.draftKey && now.composerKey === composerKey) moveDraft(draftKey, now.draftKey);
+      if (!threadId && draftKey && now.draftKey && now.composerKey === composerKey) {
+        moveDraft(draftKey, now.draftKey);
+        movePendingAttachments(draftKey, now.draftKey);
+      }
       throw error;
     }
   };
+
+  const attachFiles = useRef<((files: File[]) => void) | null>(null);
+  const drop = useFileDrop(archived ? undefined : (files) => attachFiles.current?.(files));
+  useBlockStrayFileDrops();
 
   const pane = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -167,7 +182,7 @@ export function ChatPane({
     return () => window.removeEventListener("keydown", keydown);
   }, [archived]);
 
-  return <div ref={pane} data-chat-pane data-chat-readonly={archived || undefined} className="flex min-h-0 min-w-0 flex-1 flex-col"
+  return <div ref={pane} data-chat-pane data-chat-readonly={archived || undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col" {...drop.handlers}
     onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}>
     {body ?? (threadId
       ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked} />
@@ -180,8 +195,9 @@ export function ChatPane({
           placeholder={placeholder}
           hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
           actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
-          inputRef={composerInput} send={deliver} />
+          inputRef={composerInput} uploadFile={uploadFile} attachRef={attachFiles} send={deliver} />
       </div>
     </div>
+    {drop.dragging && <DropOverlay />}
   </div>;
 }

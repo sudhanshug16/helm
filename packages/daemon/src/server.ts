@@ -40,6 +40,7 @@ import {
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
 import { AcpModelRegistry } from "./acp/models";
@@ -98,6 +99,7 @@ import { T3CodeIntegration } from "./integrations/t3-code";
 import { T3McpWatcher } from "./integrations/t3-mcp-watcher";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
+import { AttachmentStore, attachmentHeaders, AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from "./attachments/store";
 import { ClipsService, registerClipsTools, type ClipUploadMeta } from "./clips/service";
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
 import { sseFrame } from "./util/sse";
@@ -188,6 +190,8 @@ export class HelmDaemon {
   readonly t3McpWatcher: T3McpWatcher;
   readonly dictation: DictationService;
   readonly clips: ClipsService;
+  /** Files attached to chat messages (`<dataDir>/attachments`; a temp dir for in-memory pods). */
+  readonly attachments: AttachmentStore;
   readonly runtime: AgentRuntime;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
@@ -526,6 +530,7 @@ export class HelmDaemon {
       hub: this.hubClient,
     });
     registerClipsTools(this.tools, this.clips);
+    this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
     registerDebugTools(this.tools, this);
     registerCoreTools(this.tools, {
       core: this.core,
@@ -564,6 +569,7 @@ export class HelmDaemon {
       tools: this.tools,
       logger: this.logger,
       maxTurns: this.config.maxAgentTurns,
+      resolveAttachment: (attachment) => this.attachments.resolve(attachment),
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
       connectorSummary: () => {
@@ -1197,6 +1203,7 @@ export class HelmDaemon {
     await Promise.all([this.cdpBrowser.stop(), this.playwright.close()]);
     for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
+    if (this.config.dbPath === ":memory:") this.attachments.destroy();
     if (this.ownsCore) this.core.close();
   }
 
@@ -1469,6 +1476,40 @@ export class HelmDaemon {
       } catch (e) {
         return c.json({ error: errorMessage(e) }, 400);
       }
+    });
+
+    /* ------------------------------ Attachments ----------------------------- */
+    app.post("/api/attachments/upload", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      // Refuse an oversized body before buffering it (the multipart framing adds a little to the file).
+      if (Number(c.req.header("content-length") ?? 0) > MAX_ATTACHMENT_BYTES + 64 * 1024) return c.json({ error: new AttachmentTooLargeError().message }, 413);
+      c.env?.allowSecretWait?.();
+      try {
+        const form = await c.req.formData();
+        const file = form.get("file");
+        if (!(file instanceof Blob)) return c.json({ error: "missing file" }, 400);
+        if (file.size > MAX_ATTACHMENT_BYTES) throw new AttachmentTooLargeError();
+        const text = (field: string) => {
+          const value = form.get(field);
+          return typeof value === "string" && value.trim() ? value : undefined;
+        };
+        const attachment = this.attachments.save({
+          bytes: new Uint8Array(await file.arrayBuffer()),
+          name: text("name") ?? (file as File).name ?? "",
+          mimeType: text("mimeType") ?? file.type,
+        });
+        return c.json({ attachment }, 201);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, e instanceof AttachmentTooLargeError ? 413 : 400);
+      }
+    });
+
+    // `<img>` tags cannot send headers, so remote pods accept `?token=` here.
+    app.get("/api/attachments/:id", (c) => {
+      if (!authenticateOwner(c.req.raw, c.env?.ip, cfg, { allowQueryToken: true })) return unauthorized(c);
+      const file = this.attachments.get(c.req.param("id"));
+      if (!file) return c.json({ error: "attachment not found" }, 404);
+      return new Response(Bun.file(file.path), { headers: attachmentHeaders(file) });
     });
 
     app.get("/clips/:id", (c) => {

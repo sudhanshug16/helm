@@ -457,7 +457,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
                 // Replies land in the thread: show it, pinned to the bottom, following the streaming answer.
                 setPane("thread");
                 setFollowNonce((value) => value + 1);
-                await sendTaskMessage(task, content, opts.delivery ? { delivery: opts.delivery } : undefined);
+                await sendTaskMessage(task, content, { delivery: opts.delivery, attachments: opts.attachments });
               }} />
           </div>
         </div>

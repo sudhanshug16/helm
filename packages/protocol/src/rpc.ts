@@ -466,11 +466,12 @@ export const DaemonSystemMethods = {
       threadId: z.string().optional(),
       taskId: z.string().optional(),
       content: z.string().optional(),
+      attachments: z.array(Attachment).optional(),
       title: z.string().optional(),
       targetPodId: PodId.optional(),
     }),
     z.object({ runId: RunId, threadId: z.string(), messageId: z.string().optional() }),
-    "Start a Helm run: post `content` to a thread (or Helm's main chat / a new task side chat) and wake it. Without content it re-wakes the thread. `agent` is legacy and ignored.",
+    "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread. `agent` is legacy and ignored.",
   ),
   "cli.list": method(Empty, z.object({
     clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
@@ -1034,7 +1035,8 @@ export const RpcMethods = {
   "threads.send": method(
     z.object({
       threadId: ThreadId,
-      content: z.string().min(1),
+      /** May be empty when the message carries attachments. */
+      content: z.string(),
       attachments: z.array(Attachment).default([]),
       /** Wake the thread's agent after posting (default true). */
       wake: z.boolean().default(true),
@@ -1045,7 +1047,7 @@ export const RpcMethods = {
        * with it); `followup` queues a run that starts after the active one finishes.
        */
       delivery: MessageDelivery.optional(),
-    }),
+    }).refine((p) => p.content.length > 0 || p.attachments.length > 0, { path: ["content"], message: "Write a message or attach a file" }),
     z.object({ message: ThreadMessage, runId: RunId.optional(), /** True when the message went to the already-active run (steered) instead of waking a new one. */
       steered: z.boolean().optional() }),
     "Post a message to a thread and optionally wake its agent. While a run is active the owner's message steers it by default (`delivery: \"followup\"` queues it after the run instead).",

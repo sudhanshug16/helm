@@ -3,6 +3,8 @@ import type { ModelConfig } from "@helm/protocol";
 /** Provider-neutral content blocks used by the agent loop. */
 export type LlmBlock =
   | { type: "text"; text: string }
+  /** Raster image in a user message; `data` is base64. */
+  | { type: "image"; mimeType: string; data: string }
   | {
       type: "tool_use";
       id: string;

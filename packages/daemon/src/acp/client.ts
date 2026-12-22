@@ -9,6 +9,7 @@ export const ACP_PROTOCOL_VERSION = 1;
 
 export type AcpContentBlock =
   | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
   | { type: "resource_link"; uri: string; name: string; mimeType?: string }
   | { type: string; [k: string]: unknown };
 

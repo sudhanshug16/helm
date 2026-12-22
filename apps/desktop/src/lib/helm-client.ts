@@ -1,5 +1,5 @@
 import {
-  DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  Attachment, DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
@@ -285,6 +285,30 @@ export class HelmClient implements HelmTransport {
       throw new HelmRpcError(code, message, data);
     }
     return envelope.data.result;
+  }
+
+  /** Store a file on the pod for a message's `attachments`. */
+  async uploadAttachment(file: File, signal?: AbortSignal): Promise<Attachment> {
+    const form = new FormData();
+    form.append("file", file, file.name || "file");
+    const timeout = AbortSignal.timeout(120_000);
+    const response = await this.request(`${this.origin}/api/attachments/upload`, {
+      method: "POST",
+      ...(this.token && { headers: { authorization: `Bearer ${this.token}` } }),
+      body: form,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      redirect: "error",
+    }).catch((error: unknown) => {
+      if (signal?.aborted) throw error;
+      throw new Error(timeout.aborted ? "The upload timed out." : `No Helm pod is answering at ${this.origin}.`);
+    });
+    const body = await response.json().catch(() => undefined) as { attachment?: unknown; error?: unknown } | undefined;
+    if (response.status === 401) throw new HelmRpcError("unauthorized", this.token ? "The pairing token was rejected by this pod." : "This pod requires a pairing token.");
+    // An older pod has no upload route.
+    if (response.status === 404) throw new Error("This pod can’t store attachments yet. Update Helm on it first.");
+    const attachment = Attachment.safeParse(body?.attachment);
+    if (!response.ok || !attachment.success) throw new Error(typeof body?.error === "string" ? body.error : `Upload failed (HTTP ${response.status}).`);
+    return attachment.data;
   }
 
   async health(signal?: AbortSignal) {

@@ -213,6 +213,20 @@ describe("threads & side chats", () => {
     core.close();
   });
 
+  test("a message with only attachments is stored in chats and task threads and wakes the agent", () => {
+    const attachments = [{ id: "att_1", kind: "image" as const, name: "shot.png", mimeType: "image/png", url: "/api/attachments/att_1" }];
+    const core = new HelmCore({ seedDefaults: true });
+    const task = core.createTask({ title: "Broken page" });
+    for (const thread of [core.createThread({ kind: "side_chat", title: "shot.png" }), core.createThread({ kind: "task_thread", taskId: task.id })]) {
+      const { message, runId } = core.sendToThread(thread.id, { content: "", attachments, authorType: "owner", authorId: "owner" });
+      expect(message).toMatchObject({ content: "", attachments });
+      expect(runId).toBeDefined();
+      expect(core.listThreadMessages(thread.id).items[0]).toMatchObject({ content: "", attachments });
+      expect(core.listThreads({ includeQuestions: true }).items.find((t) => t.id === thread.id)?.firstQuestion).toBeUndefined();
+    }
+    core.close();
+  });
+
   test("threads.send queues a run of the thread's role", () => {
     const core = new HelmCore({ seedDefaults: true });
     const support = roleId(core, "helm");

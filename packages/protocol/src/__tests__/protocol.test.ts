@@ -332,6 +332,16 @@ describe("rpc & stream", () => {
     expect(() => parseRpcParams("threads.send", { threadId: newId("thread"), content: "hi", delivery: "later" })).toThrow();
   });
 
+  test("threads.send takes a message with only attachments, never an empty one", () => {
+    const attachment = { id: "att_1", kind: "image", name: "shot.png", mimeType: "image/png", url: "/api/attachments/att_1", sizeBytes: 12 } as const;
+    const threadId = newId("thread");
+    expect(parseRpcParams("threads.send", { threadId, content: "", attachments: [attachment] })).toMatchObject({ content: "", attachments: [attachment], wake: true });
+    expect(parseRpcParams("threads.send", { threadId, content: "look", attachments: [attachment] }).attachments).toHaveLength(1);
+    expect(() => parseRpcParams("threads.send", { threadId, content: "" })).toThrow(/attach a file/);
+    expect(() => parseRpcParams("threads.send", { threadId, content: "", attachments: [] })).toThrow(/attach a file/);
+    expect(() => parseRpcParams("threads.send", { threadId, attachments: [attachment] } as never)).toThrow();
+  });
+
   test("responses and stream frames", () => {
     expect(RpcResponse.parse({ id: "1", ok: false, error: { code: "needs_approval", message: "gated" } }).ok).toBe(false);
     const ev = HelmStreamEvent.parse({

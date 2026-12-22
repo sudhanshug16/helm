@@ -23,6 +23,8 @@ function toContents(messages: LlmMessage[]): Raw[] {
         switch (b.type) {
           case "text":
             return b.text ? [{ text: b.text }] : [];
+          case "image":
+            return [{ inlineData: { mimeType: b.mimeType, data: b.data } }];
           case "tool_use":
             return [
               {

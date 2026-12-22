@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, Link2, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
-import { isPRReadyToShip, isTerminalRunStatus, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
+import { isPRReadyToShip, isTerminalRunStatus, type Attachment, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
@@ -91,12 +91,12 @@ export function LinkedTaskHeader({ task, title, expanded, onToggle }: { task?: T
 
 /**
  * Create a side chat from a blank draft's first message and send that message (waking Helm):
- * titled from the typed text, the thread and message land in the store right away.
+ * titled from the typed text (or its first file), the thread and message land in the store right away.
  */
-export async function startDraftChat(call: HelmCall, content: string, message = content): Promise<Thread> {
-  const { thread } = await call("threads.create", { kind: "side_chat", title: draftChatTitle(content) });
+export async function startDraftChat(call: HelmCall, content: string, message = content, attachments: Attachment[] = []): Promise<Thread> {
+  const { thread } = await call("threads.create", { kind: "side_chat", title: draftChatTitle(content, undefined, attachments) });
   useHelmStore.setState((state) => ({ threads: upsert(state.threads, thread) }));
-  const { message: sent } = await call("threads.send", { threadId: thread.id, content: message, wake: true });
+  const { message: sent } = await call("threads.send", { threadId: thread.id, content: message, wake: true, ...(attachments.length ? { attachments } : {}) });
   useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message: sent }));
   return thread;
 }
@@ -105,8 +105,10 @@ export async function startDraftChat(call: HelmCall, content: string, message = 
  * Send the owner's message in an open chat. While Helm is running, `delivery` says whether it steers
  * the active run (`steer`) or queues after it (`followup`); omitted when idle.
  */
-export async function sendChatMessage(call: HelmCall, threadId: ThreadId, content: string, opts?: { delivery?: MessageDelivery }): Promise<ThreadMessage> {
-  const { message } = await call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}) });
+export async function sendChatMessage(call: HelmCall, threadId: ThreadId, content: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }): Promise<ThreadMessage> {
+  const { message } = await call("threads.send", {
+    threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+  });
   useHelmStore.setState((state) => applyEvent(state, { type: "message.created", message }));
   return message;
 }
@@ -138,7 +140,7 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   /** A blank `+ New chat` draft: no thread yet; the first message creates and opens the side chat. */
   draft?: boolean;
   /** Send the draft's first message (`content` as typed, `message` with any attached tab context). */
-  onStartDraft?: (content: string, message: string) => Promise<unknown>;
+  onStartDraft?: (content: string, message: string, attachments?: Attachment[]) => Promise<unknown>;
 }) {
   const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({
     call: state.call, callSystem: state.callSystem, messageId: state.messageId,
@@ -156,9 +158,9 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   const title = draft ? "New chat" : isMain || !thread ? "Chat"
     : thread.kind === "task_thread" && linkedTask ? linkedTask.title : chatLabel(thread, firstMessage).title;
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
-  const startChat = async (content: string) => {
+  const startChat = async (content: string, attachments?: Attachment[]) => {
     if (!role) return;
-    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content });
+    const { threadId } = await callSystem("run.dispatch", { agent: role.id, content, ...(attachments?.length ? { attachments } : {}) });
     const { items } = await call("threads.list", { limit: 100, includeQuestions: true });
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
@@ -205,8 +207,8 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
       placeholder={archived ? "This thread is archived" : "Message Helm…"}
       composerKey={thread?.id ?? (draft ? "draft" : role.id)}
       composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
-      send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts.delivery ? { delivery: opts.delivery } : undefined)
-        : draft && onStartDraft ? onStartDraft(opts.raw, content) : startChat(content)} />
+      send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, { delivery: opts.delivery, attachments: opts.attachments })
+        : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments) : startChat(content, opts.attachments)} />
       : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
         <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
       </div>}
@@ -450,8 +452,8 @@ export function AgentsView() {
     showCreated(thread);
   };
   /** First message from a blank `+ New chat` draft: create the side chat titled from it, send it, open it. */
-  const startDraft = async (content: string, message: string) => {
-    const thread = await startDraftChat(call, content, message);
+  const startDraft = async (content: string, message: string, attachments?: Attachment[]) => {
+    const thread = await startDraftChat(call, content, message, attachments);
     showCreated(thread);
   };
   const unarchive = async (thread: Thread) => {

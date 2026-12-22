@@ -1,5 +1,5 @@
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type AgentRole, type AgentRun, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
@@ -366,6 +366,8 @@ interface HelmStore extends Snapshot {
   counts: Partial<Record<HistoryStatus, number>>;
   call: HelmTransport["call"];
   callSystem: HelmClient["callSystem"];
+  /** Upload a file to the connected pod, to send in a message's `attachments`. */
+  uploadAttachment(file: File): Promise<Attachment>;
   refreshLive(): Promise<void>;
   /** Connect to one pod. Without a token, a non-loopback pod gets its saved token or the shared mesh token. */
   connect(url: string, token?: string, opts?: DesktopUpdateRuntime | { notice?: string; updateRuntime?: DesktopUpdateRuntime }): void;
@@ -416,7 +418,7 @@ interface HelmStore extends Snapshot {
   /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to the active project; pass `null` for Global. */
   /** Board Quick Add: an unlimited prompt becomes a task (provisional title + full prompt as description) and, when dispatching, the agent's brief. */
   quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
-  sendTaskMessage(task: Task, text: string, opts?: { delivery?: MessageDelivery }): Promise<ThreadMessage>;
+  sendTaskMessage(task: Task, text: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }): Promise<ThreadMessage>;
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
@@ -1930,6 +1932,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     call: (method, params, signal) => withLiveClient((source) => source.call(method, params, signal)),
     callSystem: (method, params, signal) => withLiveClient((source) => source.callSystem(method, params, signal)),
+    uploadAttachment: (file) => withLiveClient((source) => source.uploadAttachment(file)),
     refreshLive: async () => { await refreshLive?.(); },
     loadTask: async (id) => {
       const { task, breadcrumbs } = await get().call("tasks.get", { id });
@@ -2072,7 +2075,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         threadId = thread.id;
         accept({ type: "thread.created", thread });
       }
-      const { message } = await state.call("threads.send", { threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}) });
+      const { message } = await state.call("threads.send", {
+        threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+      });
       accept({ type: "message.created", message });
       return message;
     },

@@ -39,11 +39,12 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
+import type { AttachmentResolver } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptKey, promptLines, volatileBlock, type PromptCore, type VolatileCursor } from "./prompt";
+import { nextCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type VolatileCursor } from "./prompt";
 import type { AcpRunnerOptions, AcpTurnInput, AcpTurnResult } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
@@ -58,6 +59,8 @@ export const CLAUDE_CLI_MODEL_ALIASES: readonly AcpModelOption[] = [
   { id: "haiku", name: "Haiku (latest)", description: "Alias for the latest Claude Haiku" },
   { id: "fable", name: "Fable (latest)", description: "Alias for the latest Claude Fable" },
 ];
+
+export const CLAUDE_ATTACHMENT_NOTE = "[system] Use your Read tool on these local paths to inspect attached images/files.";
 
 const MAX_PREVIEW = 4000;
 const STDERR_TAIL = 4000;
@@ -595,7 +598,7 @@ export class ClaudeCliRunner {
       effort: l.config.effort,
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
     });
-    const base = buildClaudePrompt(input, fresh ? {} : { lastMessageId: existing.lastMessageId, interrupted: existing.interrupted }, this.opts.core);
+    const base = buildClaudePrompt(input, fresh ? {} : { lastMessageId: existing.lastMessageId, interrupted: existing.interrupted }, this.opts.core, this.opts.resolveAttachment);
     // Memory / context changes ride on the next prompt of the same Claude session (never a reset).
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const memory = volatileBlock(input, volatile, fresh);
@@ -790,9 +793,12 @@ export function buildClaudePrompt(
   input: Pick<AcpTurnInput, "history" | "note" | "role" | "thread">,
   cursor: { lastMessageId?: string; interrupted?: boolean },
   core: PromptCore,
+  resolveAttachment?: AttachmentResolver,
 ): string {
   const fresh = !cursor.lastMessageId;
-  const lines = promptLines(input, { fresh, ...cursor }, core);
+  const { lines, messages } = promptTurn(input, { fresh, ...cursor }, core, resolveAttachment);
+  // Text input works on every CLI version: Claude Code opens images, PDFs and text files itself.
+  if (resolveAttachment && messages.some((m) => m.attachments?.some((a) => resolveAttachment(a)))) lines.push(CLAUDE_ATTACHMENT_NOTE);
   return fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
 }
 
