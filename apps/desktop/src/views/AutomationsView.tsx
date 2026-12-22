@@ -11,6 +11,7 @@ import { IssueReportModal } from "../components/IssueReportModal";
 import { AppSandboxFrame } from "../components/AppSandboxFrame";
 import { AlertBlock, AppUiRenderer, TelemetryStrip } from "../components/AppUiRenderer";
 import { cx, Dot, EmptyState, Modal, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
+import { useDraft, useFormDraft } from "../lib/drafts";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import {
   callsByToolRows, filterAutomations, formatDate, formatDuration, formatInt, formatLogs, lintAutomationCode, AUTOMATION_TEMPLATES, nPlusOneIssueDraft, nPlusOneTone,
@@ -187,7 +188,7 @@ function OverviewTab({ source, api, onRun, onFlag }: {
   source: AutomationSource; api: HubAutomationsApi; onRun: (run: AutomationRunRecord) => void; onFlag: (context: IssueContext) => void;
 }) {
   const { manifest } = source;
-  const [payload, setPayload] = useState("{\n  \n}");
+  const [payload, setPayload] = useDraft(`apps.payload.${manifest.id}`, "{\n  \n}");
   const [error, setError] = useState("");
   const [result, setResult] = useState<AutomationRunRecord>();
   const action = useAction();
@@ -388,10 +389,11 @@ export function LintList({ warnings }: { warnings: LintWarning[] }) {
 }
 
 function CodeTab({ source, api, onSaved }: { source: AutomationSource; api: HubAutomationsApi; onSaved: (source: AutomationSource) => void }) {
-  const [draft, setDraft] = useState(() => draftFrom(source));
+  // Unsaved code and manifest edits, dropped once the source changes underneath (saved here, by an agent, by sync).
+  const [draft, setDraft, clearDraft] = useFormDraft(`apps.code.${source.manifest.id}`, draftFrom(source));
   const [error, setError] = useState("");
   const action = useAction();
-  useEffect(() => { setDraft(draftFrom(source)); setError(""); }, [source]);
+  useEffect(() => { setError(""); }, [source]);
   const update = (patch: Partial<ManifestDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
   const readOnly = source.manifest.scope === "shared";
   const sandbox = draft.kind === "ui" && draft.uiMode === "sandbox";
@@ -401,6 +403,7 @@ function CodeTab({ source, api, onSaved }: { source: AutomationSource; api: HubA
     let input: Omit<AutomationSource, "repoPath">;
     try { input = sourceFromDraft(source, draft); } catch (reason) { setError(errorText(reason)); return; }
     const { source: saved } = await api.automationsSave(input);
+    clearDraft();
     onSaved(saved);
     const warnCount = lint.length;
     useHelmStore.getState().notify(warnCount ? `Saved ${saved.manifest.name} · ${warnCount} lint ${warnCount === 1 ? "warning" : "warnings"}` : `Saved ${saved.manifest.name}`);
@@ -451,8 +454,11 @@ export function NewAutomationModal({ api, kind, onClose, onCreated, existingIds 
 }) {
   const noun = automationNoun(kind);
   const templates = useMemo(() => kind ? AUTOMATION_TEMPLATES.filter((item) => templateKind(item.id) === kind) : AUTOMATION_TEMPLATES, [kind]);
-  const [name, setName] = useState("");
-  const [id, setId] = useState("");
+  // Scripted apps and Automations keep separate drafts. Cancel discards one, closing the dialog another way doesn't.
+  const scope = kind ? `apps.new.${kind}` : "apps.new";
+  const [name, setName, clearName] = useDraft(`${scope}.name`);
+  const [id, setId, clearId] = useDraft(`${scope}.id`);
+  const discard = () => { clearName(); clearId(); };
   const [template, setTemplate] = useState(templates[0]!.id);
   const [error, setError] = useState("");
   const action = useAction();
@@ -466,6 +472,7 @@ export function NewAutomationModal({ api, kind, onClose, onCreated, existingIds 
     const parsed = AutomationManifestSchema.safeParse(source.manifest);
     if (!parsed.success) { setError(parsed.error.issues[0]?.message ?? "Invalid manifest."); return; }
     const { source: saved } = await api.automationsSave({ ...source, manifest: parsed.data });
+    discard();
     onCreated(saved);
   }
   return <Modal title={kind ? noun.create : "New scripted app or Automation"} description="Start from a template. Everything stays editable under Code." width={640} onClose={onClose}>
@@ -492,7 +499,7 @@ export function NewAutomationModal({ api, kind, onClose, onCreated, existingIds 
       </fieldset>
       {error && <p role="alert" className="text-xs text-bad">{error}</p>}
       <div className="flex justify-end gap-2">
-        <button type="button" className="btn" onClick={onClose}>Cancel</button>
+        <button type="button" className="btn" onClick={() => { discard(); onClose(); }}>Cancel</button>
         <button type="submit" className="btn btn-primary" disabled={action.busy}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Plus size={12} />} Create</button>
       </div>
     </form>
@@ -544,7 +551,7 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
   const inScope = useCallback((item: AutomationSummary) => !kind || item.manifest.kind === kind, [kind]);
   const [automations, setAutomations] = useState<AutomationSummary[] | undefined>(initial?.automations);
   const [filter, setFilter] = useState<AutomationFilter>("all");
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useDraft(kind ? `apps.search.${kind}` : "apps.search");
   const [selectedId, setSelectedId] = useState<string | undefined>(initial?.selectedId ?? initial?.detail?.source.manifest.id ?? initial?.automations?.find(inScope)?.manifest.id);
   const [detail, setDetail] = useState(initial?.detail);
   const [tab, setTab] = useState<AutomationTab | undefined>(initial?.tab);

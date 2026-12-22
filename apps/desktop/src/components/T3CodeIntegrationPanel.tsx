@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowRightLeft, Check, ChevronDown, Copy, KeyRound, Link2, Network, Plus, RefreshCw, RotateCcw, SquareTerminal, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { Project, T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus } from "@helm/protocol";
+import { useFormDraft } from "../lib/drafts";
 import { mcpOAuthApi } from "../lib/helm-client";
 import { activeProjects } from "../lib/presentation";
 import { errorText, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -22,6 +23,9 @@ export type T3CodeDraft = Record<OptionalKey, string> & {
   /** `custom` marks rows typed as a free-form key (e.g. `owner/repo`) instead of picked from Helm projects. */
   mappings: { key: string; value: string; custom?: boolean }[];
 };
+
+type T3CodeEdits = Omit<T3CodeDraft, "enabled">;
+const NO_EDITS: T3CodeEdits = { defaultProject: "", defaultProvider: "", defaultModel: "", defaultWorktree: "", delegationGuidance: "", mappings: [] };
 
 export function t3Draft(config: T3CodeConfig): T3CodeDraft {
   const strings = Object.fromEntries(OPTIONAL_KEYS.map((key) => [key, config[key] ?? ""])) as Record<OptionalKey, string>;
@@ -97,6 +101,11 @@ export function t3StatusSummary(status: T3CodeStatus): string[] {
 export type T3ConnectForm = { serverName: string; url: string; auth: "none" | "bearer" | "oauth"; token: string };
 export const emptyConnectForm = (): T3ConnectForm => ({ serverName: "t3code", url: "", auth: "oauth", token: "" });
 
+const emptyConnectFields = (): Omit<T3ConnectForm, "token"> => {
+  const { token: _token, ...fields } = emptyConnectForm();
+  return fields;
+};
+
 /** True when the T3 Code MCP server answered 401 / OAuth sign-in required. */
 export const t3NeedsAuth = (status: Pick<T3CodeStatus, "connected" | "serverName" | "error">): boolean =>
   !status.connected && !!status.serverName && /\b401\b|oauth|credential|unauthorized/i.test(status.error ?? "");
@@ -167,8 +176,20 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   const { callSystem, notify, projects } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify, projects: state.projects })));
   const [snapshot, setSnapshot] = useState<T3CodeSnapshot | undefined>(initial);
   const [loadError, setLoadError] = useState<string | undefined>(initialError);
-  const [draft, setDraft] = useState<T3CodeDraft | undefined>(initial && t3Draft(initial.config));
-  const [form, setForm] = useState<T3ConnectForm>(emptyConnectForm);
+  // Unsaved delegation defaults survive leaving Settings; `enabled` saves on its own, so it is never part of them.
+  const saved = useMemo((): T3CodeEdits => {
+    if (!snapshot) return NO_EDITS;
+    const { enabled: _enabled, ...edits } = t3Draft(snapshot.config);
+    return edits;
+  }, [snapshot]);
+  const [edits, setEdits, clearEdits] = useFormDraft("settings.t3code", saved);
+  /** The toggle's optimistic value while it saves. */
+  const [toggling, setToggling] = useState<boolean>();
+  const draft: T3CodeDraft = { ...edits, enabled: toggling ?? snapshot?.config.enabled ?? false };
+  // The bearer token is a secret: it stays in this component and out of the draft store.
+  const [connectForm, setConnectForm, clearConnectForm] = useFormDraft<Omit<T3ConnectForm, "token">>("settings.t3code.connect", emptyConnectFields());
+  const [token, setToken] = useState("");
+  const form: T3ConnectForm = { ...connectForm, token };
   const [formError, setFormError] = useState<string>();
   const [showConnect, setShowConnect] = useState(() => !!initial && !initial.status.detectedServers.length);
   const [customize, setCustomize] = useState(() => !!initial && hasCustomT3Overrides(initial.config));
@@ -178,17 +199,13 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   const connect = useAction();
   const signIn = useAction();
 
-  const apply = (result: T3CodeSnapshot) => {
-    setSnapshot(result);
-    setDraft((d) => d ? { ...d, enabled: result.config.enabled } : t3Draft(result.config));
-  };
+  const apply = (result: T3CodeSnapshot) => setSnapshot(result);
 
   useEffect(() => {
     const controller = new AbortController();
     loadT3Code(callSystem, false, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       setSnapshot(result);
-      setDraft(t3Draft(result.config));
       setCustomize((open) => open || hasCustomT3Overrides(result.config));
       setShowConnect((open) => open || !result.status.detectedServers.length);
       setLoadError(undefined);
@@ -197,24 +214,23 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
   }, [callSystem]);
 
   const config = snapshot?.config;
-  const patch = config && draft ? t3SavePatch(config, draft) : {};
+  const patch = config ? t3SavePatch(config, draft) : {};
   const dirty = Object.keys(patch).length > 0;
-  const issue = draft ? mappingIssue(draft.mappings) : undefined;
+  const issue = mappingIssue(draft.mappings);
   const busy = save.busy || toggle.busy || connect.busy || signIn.busy;
-  const update = (next: Partial<T3CodeDraft>) => setDraft((d) => d && { ...d, ...next });
+  const update = (next: Partial<T3CodeEdits>) => setEdits((d) => ({ ...d, ...next }));
   const setRow = (index: number, row: Partial<T3CodeDraft["mappings"][number]>) =>
-    setDraft((d) => d && { ...d, mappings: d.mappings.map((item, i) => (i === index ? { ...item, ...row } : item)) });
+    setEdits((d) => ({ ...d, mappings: d.mappings.map((item, i) => (i === index ? { ...item, ...row } : item)) }));
   const projectList = activeProjects(projects);
   const projectKeys = new Set(projectList.map(projectMappingKey));
 
   const onToggle = (enabled: boolean) => void toggle.run(async () => {
-    update({ enabled });
+    setToggling(enabled);
     try {
       apply(await setT3Enabled(callSystem, enabled));
       notify(enabled ? "T3 Code delegation enabled" : "T3 Code delegation turned off");
-    } catch (error) {
-      update({ enabled: !enabled });
-      throw error;
+    } finally {
+      setToggling(undefined);
     }
   });
 
@@ -242,7 +258,8 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
     void connect.run(async () => {
       const result = await connectT3Server(callSystem, input);
       apply(result);
-      setForm(emptyConnectForm());
+      clearConnectForm();
+      setToken("");
       setShowConnect(false);
       if (result.status.connected) {
         notify("T3 Code MCP server connected");
@@ -272,7 +289,7 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
       })}>{refresh.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Refresh</button>}
   </>;
 
-  if (!snapshot || !draft || !config) {
+  if (!snapshot || !config) {
     return <Panel title="T3 Code" icon={SquareTerminal} actions={<Pill>Optional</Pill>}>
       {loadError
         ? <div className="flex flex-col gap-1 p-4">
@@ -337,19 +354,19 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
       {showConnect && <div className="grid gap-3 md:grid-cols-2" aria-label="Connect T3 Code MCP server">
         <label className="label">Server name
           <input className={inputClass} spellCheck={false} autoComplete="off" value={form.serverName} placeholder="t3code"
-            onChange={(e) => setForm({ ...form, serverName: e.target.value })} /></label>
+            onChange={(e) => setConnectForm((f) => ({ ...f, serverName: e.target.value }))} /></label>
         <label className="label">MCP URL
           <input className={inputClass} spellCheck={false} autoComplete="off" value={form.url} placeholder="http://100.75.158.99:3773/mcp"
-            onChange={(e) => setForm({ ...form, url: e.target.value })} /></label>
+            onChange={(e) => setConnectForm((f) => ({ ...f, url: e.target.value }))} /></label>
         <label className="label">Authentication
-          <select className="field" value={form.auth} onChange={(e) => setForm({ ...form, auth: e.target.value as T3ConnectForm["auth"] })}>
+          <select className="field" value={form.auth} onChange={(e) => setConnectForm((f) => ({ ...f, auth: e.target.value as T3ConnectForm["auth"] }))}>
             <option value="oauth">OAuth sign-in (recommended)</option>
             <option value="bearer">Bearer token</option>
             <option value="none">None</option>
           </select></label>
         {form.auth === "bearer" && <label className="label">Bearer token
           <input className={inputClass} type="password" autoComplete="off" value={form.token} placeholder="Stored in this pod’s secret store"
-            onChange={(e) => setForm({ ...form, token: e.target.value })} />
+            onChange={(e) => setToken(e.target.value)} />
         </label>}
         <div className="flex flex-wrap items-center gap-2 md:col-span-2">
           <button type="button" className="btn btn-primary" disabled={busy} onClick={onConnect}>
@@ -445,12 +462,12 @@ export function T3CodeIntegrationPanel({ initial, initialError }: { initial?: T3
 
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
           {dirty && <span className="text-xs text-warn">Unsaved changes</span>}
-          {dirty && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setDraft(t3Draft({ ...config, enabled: draft.enabled }))}>
+          {dirty && <button type="button" className="btn btn-ghost" disabled={busy} onClick={clearEdits}>
             <RotateCcw size={12} /> Reset</button>}
           <button type="button" className="btn btn-primary" disabled={!dirty || busy || !!issue} onClick={() => void save.run(async () => {
             const result = await saveT3Code(callSystem, patch);
             setSnapshot(result);
-            setDraft(t3Draft(result.config));
+            clearEdits();
             notify("T3 Code settings saved");
           })}>{save.busy && <Spinner size={12} className="text-primary-ink" />} Save changes</button>
         </div>

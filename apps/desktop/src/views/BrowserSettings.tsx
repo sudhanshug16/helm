@@ -1,9 +1,9 @@
-import { useState } from "react";
 import { Clock, Cpu, Download, Globe, Moon, Plus, Puzzle, ShieldCheck } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ExtensionCard } from "../components/BrowserChrome";
 import { Panel, Toggle, useAction } from "../components/ui";
 import { SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
+import { useDraft } from "../lib/drafts";
 import { modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -20,7 +20,7 @@ export function BrowserSettings() {
     upsertWebApp: state.upsertWebApp,
     notify: state.notify,
   })));
-  const [customUrl, setCustomUrl] = useState(prefs.customSearchUrl ?? "");
+  const [customUrl, setCustomUrl, clearCustomUrl] = useDraft("settings.browser.searchUrl", prefs.customSearchUrl ?? "");
   const action = useAction();
 
   return <div className="flex flex-col gap-5">
@@ -69,7 +69,7 @@ export function BrowserSettings() {
 
         {prefs.searchEngine === "custom" && <form className="flex items-end gap-2" onSubmit={(event) => {
           event.preventDefault();
-          void setBrowserPrefs({ customSearchUrl: customUrl.trim() }).then(() => notify("Saved custom search engine"));
+          void setBrowserPrefs({ customSearchUrl: customUrl.trim() }).then(() => { clearCustomUrl(); notify("Saved custom search engine"); });
         }}>
           <label className="label flex-1">Custom search URL template <span className="font-normal text-fg-3">· use %s for the query</span>
             <input className="field h-8 font-mono text-xs" placeholder="https://example.com/search?q=%s"

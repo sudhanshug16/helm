@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Archive, ArchiveRestore, Check, ChevronDown, FolderKanban, Globe2, Pencil, Plus } from "lucide-react";
 import { defaultProjectColor, PROJECT_COLORS, slugifyProjectName, type Project, type ProjectId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { useFormDraft } from "../lib/drafts";
 import { activeProjects, projectById } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { cx, Modal, useAction } from "./ui";
@@ -145,16 +146,17 @@ export function ProjectModal() {
 
 interface Draft { name: string; description: string; color: string; slug: string }
 
-function ProjectForm({ project, close, save, archive }: {
+function ProjectForm({ project, close: onClose, save, archive }: {
   project?: Project; close: () => void; save: (draft: Draft) => Promise<void>; archive?: () => Promise<void>;
 }) {
-  const [draft, setDraft] = useState<Draft>({ name: project?.name ?? "", description: project?.description ?? "", color: project?.color ?? "", slug: project?.slug ?? "" });
+  const [draft, setDraft, clearFormDraft] = useFormDraft<Draft>(`project.${project?.id ?? "new"}`, { name: project?.name ?? "", description: project?.description ?? "", color: project?.color ?? "", slug: project?.slug ?? "" });
+  const close = () => { clearFormDraft(); onClose(); };
   const action = useAction();
   const color = draft.color || defaultProjectColor(draft.name || "project");
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!draft.name.trim()) return;
-    void action.run(() => save({ ...draft, name: draft.name.trim(), color, slug: draft.slug.trim() }));
+    void action.run(async () => { await save({ ...draft, name: draft.name.trim(), color, slug: draft.slug.trim() }); clearFormDraft(); });
   };
   return <Modal title={project ? "Edit project" : "New project"} width={460} onClose={close}
     description={project ? "Changes sync to every pod in the mesh." : "Group tasks, decisions and memory. Anything without a project stays Global."}>
@@ -184,7 +186,7 @@ function ProjectForm({ project, close, save, archive }: {
           onChange={(event) => setDraft({ ...draft, slug: event.target.value.toLowerCase() })} />
       </label>
       <div className="flex items-center gap-2 border-t border-line pt-4">
-        {archive && <button type="button" className="btn btn-ghost" disabled={action.busy} onClick={() => void action.run(archive)}>
+        {archive && <button type="button" className="btn btn-ghost" disabled={action.busy} onClick={() => void action.run(async () => { await archive(); clearFormDraft(); })}>
           {project?.archivedAt ? <><ArchiveRestore size={13} /> Restore</> : <><Archive size={13} /> Archive</>}</button>}
         <span className="flex-1" />
         <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>

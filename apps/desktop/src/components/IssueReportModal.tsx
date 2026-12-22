@@ -5,6 +5,7 @@ import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import {
   attachmentCandidates, buildIssueInput, ISSUE_KINDS, ISSUE_SEVERITIES, issueKindLabel, type AttachmentCandidate, type IssueContext,
 } from "../lib/automations";
+import { useDraft } from "../lib/drafts";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { cx, Modal, Pill, Spinner } from "./ui";
 
@@ -37,8 +38,11 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
   const draft = context?.draft ?? {};
   const [kind, setKind] = useState<IssueKind>(draft.kind ?? "automation_bug");
   const [severity, setSeverity] = useState<IssueSeverity>(draft.severity ?? "medium");
-  const [title, setTitle] = useState(draft.title ?? "");
-  const [description, setDescription] = useState(draft.description ?? "");
+  // Kept per reported thing, so text about one run never shows up in a report about another. Cancel discards it.
+  const scope = ["issue", draft.automationId, draft.runId, draft.mcpServerId, draft.mcpTool].filter(Boolean).join(".");
+  const [title, setTitle, clearTitle] = useDraft(`${scope}.title`, draft.title);
+  const [description, setDescription, clearDescription] = useDraft(`${scope}.description`, draft.description);
+  const discard = () => { clearTitle(); clearDescription(); };
   const [automationId, setAutomationId] = useState(draft.automationId ?? "");
   const [runId, setRunId] = useState(draft.runId ?? "");
   const [mcpServerId, setMcpServerId] = useState(draft.mcpServerId ?? "");
@@ -61,6 +65,7 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
     try {
       const input = buildIssueInput({ kind, severity, title, description, automationId, runId, mcpServerId, mcpTool }, candidates, selected, edits);
       const { issue } = await api.issuesCreate(input);
+      discard();
       setFiled(issue);
       onFiled?.(issue);
     } catch (reason) {
@@ -130,7 +135,7 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
       </fieldset>}
       {error && <p role="alert" className="text-xs text-bad">{error}</p>}
       <div className="flex items-center justify-end gap-2">
-        <button type="button" className="btn" onClick={onClose}>Cancel</button>
+        <button type="button" className="btn" onClick={() => { discard(); onClose(); }}>Cancel</button>
         <button type="submit" className="btn btn-primary" disabled={busy || !title.trim()}>
           {busy ? <Spinner size={12} className="text-primary-ink" /> : <Flag size={12} />} File issue</button>
       </div>

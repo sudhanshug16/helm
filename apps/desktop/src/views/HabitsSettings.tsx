@@ -3,6 +3,7 @@ import { Pencil, Plus, Repeat, Trash2 } from "lucide-react";
 import { habitDisplayText, HabitUpsertInput, type HabitId, type UserHabit } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Panel, Spinner, useAction } from "../components/ui";
+import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 export const HABIT_PLACEHOLDER = "e.g. Always open PRs without merging and include test output, or check with me before posting in #general";
@@ -30,11 +31,14 @@ const submitOnModEnter = (e: KeyboardEvent<HTMLTextAreaElement>) => {
   }
 };
 
+const habitDraftKey = (id?: HabitId) => id ? `settings.habits.edit.${id}` : "settings.habits.new";
+
 /** One textarea + Cancel / submit: shared by "New habit" and inline edit. */
 function HabitForm({ id, initial = "", submitLabel, onDone }: { id?: HabitId; initial?: string; submitLabel: string; onDone: () => void }) {
   const call = useHelmStore((state) => state.call);
   const action = useAction();
-  const [text, setText] = useState(initial);
+  const draftKey = habitDraftKey(id);
+  const [text, setText, clearText] = useDraft(draftKey, initial);
   const [error, setError] = useState<string>();
   return <form aria-label={id ? "Edit habit" : "New habit"} className={cx("flex flex-col gap-2", !id && "border-b border-line bg-field/40 px-4 py-4")} onSubmit={(e) => {
     e.preventDefault();
@@ -44,6 +48,7 @@ function HabitForm({ id, initial = "", submitLabel, onDone }: { id?: HabitId; in
     void action.run(async () => {
       const { habit } = await call("habits.upsert", input);
       useHelmStore.setState((state) => ({ habits: upsert(state.habits, habit) }));
+      clearSentDraft(draftKey, text);
       onDone();
     });
   }}>
@@ -52,7 +57,7 @@ function HabitForm({ id, initial = "", submitLabel, onDone }: { id?: HabitId; in
     <div className="flex items-center gap-3">
       {error ? <span role="alert" className="text-xs text-bad">{error}</span> : <span className="text-2xs text-fg-3">⌘↵ to save</span>}
       <span className="ml-auto flex gap-2">
-        <button type="button" className="btn btn-ghost" onClick={onDone}>Cancel</button>
+        <button type="button" className="btn btn-ghost" onClick={() => { clearText(); onDone(); }}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy}>{action.busy && <Spinner size={12} className="text-primary-ink" />}{submitLabel}</button>
       </span>
     </div>
@@ -90,8 +95,9 @@ export function HabitRow({ habit, busy, editing, onEdit, onDoneEditing, onDelete
 export function HabitsSettings() {
   const { habits, call, notify } = useHelmStore(useShallow((state) => ({ habits: state.habits, call: state.call, notify: state.notify })));
   const [loading, setLoading] = useState(true);
-  const [adding, setAdding] = useState(false);
-  const [editing, setEditing] = useState<string>();
+  // A habit left half-written reopens its form.
+  const [adding, setAdding] = useState(() => getDraft(habitDraftKey()) !== undefined);
+  const [editing, setEditing] = useState<string | undefined>(() => habits.find((h) => getDraft(habitDraftKey(h.id)) !== undefined)?.id);
   const action = useAction();
   useEffect(() => {
     let live = true;

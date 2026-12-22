@@ -58,6 +58,7 @@ import {
   type ClipHubUploadPref,
 } from "../lib/clip-hub";
 import { getDesktopBridge, type DesktopClipSource, type DesktopClipSpool } from "../lib/desktop-bridge";
+import { clearSentDraft, useDraft } from "../lib/drafts";
 import { formatBytes } from "../lib/browser-features";
 import type { OsPermissionsSnapshot } from "../lib/permissions";
 import { tokenForPod } from "../lib/pod-config";
@@ -109,7 +110,7 @@ export function ClipsView() {
   const [bubbleCorner, setBubbleCorner] = useState<CameraBubbleCorner>("bottom-left");
   const [countdownSec, setCountdownSec] = useState(3);
   const [autoTranscribe, setAutoTranscribe] = useState(true);
-  const [titleDraft, setTitleDraft] = useState("");
+  const [titleDraft, setTitleDraft, clearTitleDraft] = useDraft("clips.record.title");
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [cams, setCams] = useState<MediaDeviceInfo[]>([]);
   const [micDeviceId, setMicDeviceId] = useState<string>("");
@@ -258,7 +259,7 @@ export function ClipsView() {
         uploadToHub,
         title: titleDraft.trim() || undefined,
       },
-      handleClipReady,
+      (clip) => { clearTitleDraft(); handleClipReady(clip); },
     );
   };
 
@@ -778,10 +779,11 @@ function ClipDetailView({
   const action = useAction();
 
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [title, setTitle] = useState(clip.title);
+  const titleKey = `clips.title.${clip.id}`;
+  const [title, setTitle, clearTitle] = useDraft(titleKey, clip.title);
   const [speed, setSpeed] = useState<number>(1);
   const [rightTab, setRightTab] = useState<"transcript" | "summary">("transcript");
-  const [searchTerm, setSearchTerm] = useState("");
+  const [searchTerm, setSearchTerm] = useDraft(`clips.search.${clip.id}`);
   const [trimOpen, setTrimOpen] = useState(false);
   const [trimStartMs, setTrimStartMs] = useState(clip.trimStartMs ?? 0);
   const [trimEndMs, setTrimEndMs] = useState(clip.trimEndMs ?? clip.durationMs);
@@ -789,7 +791,6 @@ function ClipDetailView({
   const [mediaDurationMs, setMediaDurationMs] = useState(clip.durationMs);
 
   useEffect(() => {
-    setTitle(clip.title);
     setTrimStartMs(clip.trimStartMs ?? 0);
     setTrimEndMs(clip.trimEndMs ?? (clip.durationMs || mediaDurationMs));
   }, [clip, mediaDurationMs]);
@@ -813,10 +814,11 @@ function ClipDetailView({
 
   const saveTitle = () => {
     const trimmed = title.trim();
-    if (!trimmed || trimmed === clip.title) return;
+    if (!trimmed || trimmed === clip.title) { clearTitle(); return; }
     void action.run(async () => {
       const res = await callSystem("clips.update", { id: clip.id, title: trimmed });
       onUpdated(res.clip);
+      clearSentDraft(titleKey, title);
       notify("Updated title");
     });
   };
@@ -902,7 +904,7 @@ function ClipDetailView({
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             onBlur={saveTitle}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.currentTarget.blur(); } }}
+            onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); else if (e.key === "Escape") clearTitle(); }}
             aria-label="Clip title"
           />
         </div>

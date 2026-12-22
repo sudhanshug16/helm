@@ -7,6 +7,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput, type Thread,
 } from "@helm/protocol";
+import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { primaryT3Watch, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
 import { defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
@@ -67,8 +68,8 @@ function CopyKey({ taskKey }: { taskKey?: string }) {
 }
 
 /** Editable label chips: × removes, Enter in the field adds. */
-function LabelEditor({ labels, disabled, onChange }: { labels: string[]; disabled: boolean; onChange: (labels: string[]) => void }) {
-  const [draft, setDraft] = useState("");
+function LabelEditor({ taskId, labels, disabled, onChange }: { taskId: Task["id"]; labels: string[]; disabled: boolean; onChange: (labels: string[]) => void }) {
+  const [draft, setDraft] = useDraft(`task.label.${taskId}`);
   const add = () => {
     const label = draft.trim();
     if (label && !labels.includes(label)) onChange([...labels, label]);
@@ -85,9 +86,16 @@ function LabelEditor({ labels, disabled, onChange }: { labels: string[]; disable
   </span>;
 }
 
+type TaskField = "title" | "description";
+const taskDraftKey = (id: Task["id"], field: TaskField) => field === "title" ? `task.title.${id}` : `task.desc.${id}`;
+/** The editor to reopen for a task left with an unsaved edit. */
+const unsavedField = (id: Task["id"]): TaskField | undefined =>
+  (["description", "title"] as const).find((field) => getDraft(taskDraftKey(id, field)) !== undefined);
+
 /**
  * Live task + every edit the task surfaces share (Board drawer, Chat's inline task pane): fetches a
- * fresh copy and its activity on mount / `id` change, and patches through `tasks.update`.
+ * fresh copy and its activity on mount / `id` change, and patches through `tasks.update`. An unsaved title or
+ * description edit is kept per task until it is saved or cancelled, and its editor reopens with it.
  */
 function useTaskEditor(id: Task["id"], initial?: Task) {
   const { call, roles, loadTask, getCounts, current, storedCrumbs } = useHelmStore(useShallow((state) => ({
@@ -99,8 +107,10 @@ function useTaskEditor(id: Task["id"], initial?: Task) {
   // A copy fetched for another task (the pane switched) never stands in for this one.
   const task = current ?? (detail?.id === id ? detail : undefined);
   const [error, setError] = useState("");
-  const [editing, setEditing] = useState<"title" | "description">();
-  const [draft, setDraft] = useState("");
+  const [editing, setEditing] = useState<TaskField | undefined>(() => unsavedField(id));
+  const [title, setTitle, clearTitle] = useDraft(taskDraftKey(id, "title"), task?.title);
+  const [description, setDescription, clearDescription] = useDraft(taskDraftKey(id, "description"), task?.description);
+  const [draft, setDraft] = editing === "title" ? [title, setTitle] : [description, setDescription];
   const action = useAction();
   /** Set when Escape cancels the title edit, so the textarea's blur doesn't save it. */
   const skipBlurSave = useRef(false);
@@ -133,28 +143,33 @@ function useTaskEditor(id: Task["id"], initial?: Task) {
     void loadTask(id).catch(() => {});
     if (patch.status) void getCounts().catch(() => {});
   };
-  const startEdit = (field: "title" | "description") => {
+  const startEdit = (field: TaskField) => {
     if (!task) return;
     skipBlurSave.current = false;
-    setDraft(field === "title" ? task.title : task.description);
     setEditing(field);
+  };
+  const cancelEdit = () => {
+    if (editing === "title") clearTitle();
+    else if (editing === "description") clearDescription();
+    setEditing(undefined);
   };
   const saveEdit = () => void action.run(async () => {
     if (!editing) return;
     const value = editing === "title" ? draft.trim() : draft;
     if (editing === "title" && !value) return;
     await update(editing === "title" ? { title: value } : { description: value });
+    clearSentDraft(taskDraftKey(id, editing), draft);
     setEditing(undefined);
   });
   const crumbs = [...(storedCrumbs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-  return { task, error, roles, editing, setEditing, draft, setDraft, action, skipBlurSave, update, startEdit, saveEdit, crumbs };
+  return { task, error, roles, editing, setEditing, clearTitle, cancelEdit, draft, setDraft, action, skipBlurSave, update, startEdit, saveEdit, crumbs };
 }
 
 type TaskEditor = ReturnType<typeof useTaskEditor>;
 
 /** Click-to-edit title (Enter / F2 from the focused button; Escape cancels without saving). */
 function TaskTitle({ editor, compact = false }: { editor: TaskEditor; compact?: boolean }) {
-  const { task, editing, draft, setDraft, setEditing, skipBlurSave, startEdit, saveEdit } = editor;
+  const { task, editing, setEditing, clearTitle, draft, setDraft, skipBlurSave, startEdit, saveEdit } = editor;
   if (!task) return null;
   const type = compact ? "text-[16px] leading-[22px]" : "text-[22px] leading-[30px]";
   return <div>
@@ -163,7 +178,7 @@ function TaskTitle({ editor, compact = false }: { editor: TaskEditor; compact?: 
         onBlur={() => { if (skipBlurSave.current) { skipBlurSave.current = false; return; } saveEdit(); }}
         onKeyDown={(e) => {
           if (e.key === "Enter") { e.preventDefault(); saveEdit(); }
-          else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); skipBlurSave.current = true; setEditing(undefined); }
+          else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); skipBlurSave.current = true; setEditing(undefined); clearTitle(); }
         }}
         className={cx("block w-full resize-none rounded-md bg-field px-1.5 py-0.5 -mx-1.5 font-semibold tracking-[-0.02em] text-fg outline-none", type)} />
       : <h1 className={cx("-mx-1.5 font-semibold tracking-[-0.02em] text-fg", type)}>
@@ -179,7 +194,7 @@ function TaskTitle({ editor, compact = false }: { editor: TaskEditor; compact?: 
 
 /** Rendered Markdown description with an Edit toggle (⌘↵ saves). */
 function TaskDescription({ editor }: { editor: TaskEditor }) {
-  const { task, editing, draft, setDraft, setEditing, action, startEdit, saveEdit } = editor;
+  const { task, editing, draft, setDraft, cancelEdit, action, startEdit, saveEdit } = editor;
   if (!task) return null;
   return <section className="group/desc">
     {editing === "description" ? <div className="flex flex-col gap-2">
@@ -187,7 +202,7 @@ function TaskDescription({ editor }: { editor: TaskEditor }) {
         aria-label="Markdown description" placeholder="Add context in Markdown…"
         onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit(); }} />
       <div className="flex items-center gap-2"><span className="text-2xs text-fg-3"><Kbd>{modKey}↵</Kbd> save · <Kbd>Esc</Kbd> cancel</span>
-        <button className="btn btn-ghost ml-auto" onClick={() => setEditing(undefined)}>Cancel</button>
+        <button className="btn btn-ghost ml-auto" onClick={cancelEdit}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy} onClick={saveEdit}>Save</button></div>
     </div> : task.description
       ? <div className="relative"><Markdown content={task.description} />
@@ -233,7 +248,7 @@ function TaskProperties({ editor, strip = false }: {
       {task.dueAt && <button type="button" className="icon-btn size-6" aria-label="Clear due date" title="Clear due date" disabled={action.busy}
         onClick={() => void action.run(() => update({ dueAt: null }))}><X size={12} /></button>}
     </div></Row>
-    <Row label="Labels"><LabelEditor labels={task.labels} disabled={action.busy} onChange={(labels) => void action.run(() => update({ labels }))} /></Row>
+    <Row label="Labels"><LabelEditor taskId={task.id} labels={task.labels} disabled={action.busy} onChange={(labels) => void action.run(() => update({ labels }))} /></Row>
     <Row label="Updated"><span className="px-0.5 text-fg-2 tnum">{dateTime(task.updatedAt)}</span></Row>
   </section>;
 }
@@ -340,7 +355,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   id: Task["id"]; initial?: Task; onClose: () => void; onNavigate: (direction: number) => void; canPrev: boolean; canNext: boolean;
 }) {
   const editor = useTaskEditor(id, initial);
-  const { task, error, roles, editing, setEditing, crumbs } = editor;
+  const { task, error, roles, editing, cancelEdit, crumbs } = editor;
   const { sendTaskMessage, openThread, thread, role } = useHelmStore(useShallow((state) => ({
     sendTaskMessage: state.sendTaskMessage, openThread: state.openThread, role: defaultRoleOf(state),
     thread: taskPrimaryThread(
@@ -352,8 +367,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const [showDescription, setShowDescription] = useState(true);
   /** Bumped when the owner sends, so the transcript remounts pinned to the bottom and follows the reply. */
   const [followNonce, setFollowNonce] = useState(0);
-  const actions = useRef({ onNavigate, canPrev, canNext, onClose, editing, setEditing });
-  actions.current = { onNavigate, canPrev, canNext, onClose, editing, setEditing };
+  const actions = useRef({ onNavigate, canPrev, canNext, onClose, editing, cancelEdit });
+  actions.current = { onNavigate, canPrev, canNext, onClose, editing, cancelEdit };
   const threadId = task?.threadId ?? thread?.id;
   useThreadRead(threadId);
   const messageCount = useHelmStore((state) => threadId ? state.messages[threadId]?.length ?? 0 : 0);
@@ -367,12 +382,12 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       if (useHelmStore.getState().overlayModalCount > 0 || document.querySelector("dialog[open]")) return;
       const options = actions.current;
       if (fromField(event.target)) {
-        if (event.key === "Escape" && options.editing === "description") { event.preventDefault(); options.setEditing(undefined); }
+        if (event.key === "Escape" && options.editing === "description") { event.preventDefault(); options.cancelEdit(); }
         return;
       }
       if (event.key === "Escape") {
         event.preventDefault();
-        if (options.editing) options.setEditing(undefined); else options.onClose();
+        if (options.editing) options.cancelEdit(); else options.onClose();
         return;
       }
       if ((event.key === "[" || event.key === "k") && options.canPrev) { event.preventDefault(); options.onNavigate(-1); }

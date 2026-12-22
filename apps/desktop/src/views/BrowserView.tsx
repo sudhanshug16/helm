@@ -23,6 +23,7 @@ import {
   formatZoomPercent, normalizeAddressWithPrefs, rankOmniboxSuggestions, searchEngineOf,
   type BrowserHistoryEntry, type OmniboxSuggestion,
 } from "../lib/browser-features";
+import { clearSentDraft, useDraft } from "../lib/drafts";
 import { activePodName } from "../lib/pod-config";
 import { isMac, modKey } from "../lib/presentation";
 import { navShortcutLabel } from "../lib/nav-history";
@@ -454,6 +455,8 @@ export function OmniboxSuggestions({ anchorRef, items, selected, onPick, onHover
   </div>;
 }
 
+const START_PAGE_DRAFT = "browser.start";
+
 function StartPage({ podName, apps, isPopout = false, onOpen }: { podName: string; apps: readonly WebApp[]; isPopout?: boolean; onOpen: (url: string) => Promise<unknown> }) {
   const { openWebApp, openWebAppModal, popOutTarget, browserError, native, bookmarks, prefs } = useHelmStore(useShallow((state) => ({
     openWebApp: state.openWebApp,
@@ -464,7 +467,7 @@ function StartPage({ podName, apps, isPopout = false, onOpen }: { podName: strin
     bookmarks: state.browserBookmarks,
     prefs: state.browserPrefs,
   })));
-  const [value, setValue] = useState("");
+  const [value, setValue] = useDraft(START_PAGE_DRAFT);
   const action = useAction();
   const engine = searchEngineOf(prefs);
   return <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto px-6">
@@ -480,7 +483,7 @@ function StartPage({ podName, apps, isPopout = false, onOpen }: { podName: strin
       <form className="flex w-full gap-2" onSubmit={(event) => {
         event.preventDefault();
         const url = normalizeAddressWithPrefs(value, prefs);
-        if (url) void action.run(async () => { await onOpen(url); setValue(""); });
+        if (url) void action.run(async () => { await onOpen(url); clearSentDraft(START_PAGE_DRAFT, value); });
       }}>
         <input aria-label="Open URL" autoFocus spellCheck={false} value={value} onChange={(event) => setValue(event.target.value)}
           placeholder={engine.placeholder} className="field h-9 min-w-0 flex-1 text-sm" />

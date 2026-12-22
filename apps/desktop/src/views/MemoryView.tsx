@@ -3,6 +3,7 @@ import { Archive, ArchiveRestore, Brain, ChevronDown, ChevronRight, Pencil, Plus
 import type { Matter, MatterAssociation, MatterDetail, MatterEvent } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Modal, Pill, Spinner, useAction, ViewHeader } from "../components/ui";
+import { useDraft } from "../lib/drafts";
 import { dateTime, projectById, shortTime, textLabel } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 
@@ -102,9 +103,12 @@ function MatterCard({ matter, open, toggle, edit }: { matter: Matter; open: bool
 /** Create (no `matter`) or edit (title / summary, optional appended note) a Matter. */
 function MatterModal({ matter, close, onSaved }: { matter?: MatterDetail; close: () => void; onSaved: (m: MatterDetail) => void }) {
   const call = useHelmStore((state) => state.call);
-  const [title, setTitle] = useState(matter?.title ?? "");
-  const [summary, setSummary] = useState(matter?.summary ?? "");
-  const [note, setNote] = useState("");
+  // Unsaved text is kept per Matter (and once for a new one): Cancel discards it, closing the dialog another way doesn't.
+  const scope = matter ? `memory.edit.${matter.id}` : "memory";
+  const [title, setTitle, clearTitle] = useDraft(`${scope}.title`, matter?.title);
+  const [summary, setSummary, clearSummary] = useDraft(`${scope}.summary`, matter?.summary);
+  const [note, setNote, clearNote] = useDraft(`${scope}.note`);
+  const discard = () => { clearTitle(); clearSummary(); clearNote(); };
   const action = useAction();
   return <Modal title={matter ? "Edit memory" : "New memory"} width={480} onClose={close}
     description={matter ? "Evidence is never rewritten: a note is added to the timeline." : "Agents see the title and one-line summary in every conversation."}>
@@ -121,6 +125,7 @@ function MatterModal({ matter, close, onSaved }: { matter?: MatterDetail; close:
           })
           : await call("memory.matters.create", { title: title.trim(), summary: summary.trim(), ...(note.trim() ? { body: note.trim() } : {}) });
         useHelmStore.setState((state) => ({ matters: upsert(state.matters, result.matter) }));
+        discard();
         onSaved(result.matter);
         close();
       });
@@ -135,7 +140,7 @@ function MatterModal({ matter, close, onSaved }: { matter?: MatterDetail; close:
         <textarea aria-label="Note" className="field min-h-24 py-2" value={note} onChange={(e) => setNote(e.target.value)} />
       </label>
       <div className="flex justify-end gap-2 border-t border-line pt-4">
-        <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
+        <button type="button" className="btn btn-ghost" onClick={() => { discard(); close(); }}>Cancel</button>
         <button type="submit" className="btn btn-primary" disabled={!title.trim() || action.busy}>{action.busy && <Spinner size={12} />}{matter ? "Save" : "Create"}</button>
       </div>
     </form>
@@ -148,7 +153,7 @@ export function MemoryView() {
     matters: state.matters, call: state.call, loadMatters: state.loadMatters, notify: state.notify,
   })));
   const entityLink = useHelmStore((state) => state.entityLink);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useDraft("memory.query");
   const [showArchived, setShowArchived] = useState(false);
   const [results, setResults] = useState<MatterDetail[]>();
   const [searching, setSearching] = useState(false);

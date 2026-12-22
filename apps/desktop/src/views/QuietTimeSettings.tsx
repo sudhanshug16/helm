@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { MoonStar } from "lucide-react";
 import { QuietTimeConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { Toggle, useAction } from "../components/ui";
+import { useFormDraft } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 
 export function hourLabel(hour: number) {
@@ -33,10 +34,11 @@ export function QuietBar({ config }: { config: QuietTimeConfig }) {
 
 export function QuietTimeSettings() {
   const { quiet, call, notify } = useHelmStore(useShallow((state) => ({ quiet: state.quiet, call: state.call, notify: state.notify })));
-  const [draft, setDraft] = useState(quiet);
-  const [mutedKinds, setMutedKinds] = useState(quiet.mutedEventKinds.join(", "));
+  // `mutedKinds` is edited as plain text and only parsed on save.
+  const [{ config: draft, mutedKinds }, setForm, clearForm] = useFormDraft("settings.quietTime", { config: quiet, mutedKinds: quiet.mutedEventKinds.join(", ") });
+  const setDraft = (config: QuietTimeConfig) => setForm((form) => ({ ...form, config }));
+  const setMutedKinds = (mutedKinds: string) => setForm((form) => ({ ...form, mutedKinds }));
   const action = useAction();
-  useEffect(() => { setDraft(quiet); setMutedKinds(quiet.mutedEventKinds.join(", ")); }, [quiet]);
   const hours = Array.from({ length: 24 }, (_, hour) => hour);
   return <form className="card flex flex-col gap-5 p-6" onSubmit={(event) => {
     event.preventDefault();
@@ -44,6 +46,7 @@ export function QuietTimeSettings() {
       new Intl.DateTimeFormat("en", { timeZone: draft.timezone });
       const { config } = await call("quietTime.set", { config: QuietTimeConfig.parse({ ...draft, mutedEventKinds: mutedKinds.split(",").map((item) => item.trim()).filter(Boolean) }) });
       useHelmStore.setState({ quiet: config });
+      clearForm();
       notify("Quiet Time schedule saved");
     });
   }}>

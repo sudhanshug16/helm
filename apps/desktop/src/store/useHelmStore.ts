@@ -32,6 +32,7 @@ import {
 } from "../lib/popout";
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
+import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
@@ -1532,7 +1533,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
       const state = get();
-      if (state.section !== "agents") state.openChat();
+      // Coming from elsewhere, an old search must not hide the chats being asked for.
+      if (state.section !== "agents") { clearDraft(CHAT_SEARCH_DRAFT); state.openChat(); }
       set((current) => ({ ...(filter && { chatListFilter: filter }), chatListNonce: current.chatListNonce + 1 }));
     },
     bulkUpdateThreads: async (threadIds, action) => {

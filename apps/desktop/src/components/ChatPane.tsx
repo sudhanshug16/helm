@@ -3,6 +3,7 @@ import { Globe, Link2, X } from "lucide-react";
 import type { AgentRole, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
+import { moveDraft } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
@@ -15,6 +16,14 @@ import { Composer, cx, type ComposerSeed } from "./ui";
  * detached, a number pins a picked tab.
  */
 export type TabContextChoice = number | null | undefined;
+
+/**
+ * Where a chat's unsent text is kept. By thread whenever there is one, so every surface showing that thread
+ * (Board task sheet, Chat, ⌘J) shares the draft; before that, by the surface's own `composerKey`.
+ */
+export function composerDraftKey(threadId?: ThreadId, composerKey?: string): string | undefined {
+  return threadId ? `composer:thread:${threadId}` : composerKey ? `composer:${composerKey}` : undefined;
+}
 
 /** Resolve the attached tab (and its Web App) from a chip choice. */
 export function resolveTabContext(choice: TabContextChoice, fallbackTabId: number | undefined, tabs: readonly PodBrowserTab[], apps: readonly WebApp[]) {
@@ -111,7 +120,7 @@ export function ChatPane({
   body?: ReactNode;
   /** Deliver a message; `content` already carries any attached tab context. */
   send: (content: string, opts: ChatPaneSendOptions) => Promise<unknown>;
-  /** Remounts the composer — and resets the attached tab — when the conversation changes. */
+  /** Remounts the composer — and resets the attached tab — when the conversation changes. Also keys its draft until there is a thread. */
   composerKey?: string;
   composerDataAttrs?: Record<string, string | undefined>;
 }) {
@@ -122,10 +131,21 @@ export function ChatPane({
   const attached = useHelmStore((state) => !!resolveTabContext(choice, autoAttachTabId, state.browserTabs, state.webApps).tab);
   const empty = typeof emptyState === "function" ? emptyState({ attached }) : emptyState;
 
+  const draftKey = composerDraftKey(threadId, composerKey);
+  const latest = useRef({ composerKey, draftKey });
+  latest.current = { composerKey, draftKey };
+
   const deliver = async (text: string, opts?: { delivery?: MessageDelivery }) => {
     const { browserTabs, webApps } = useHelmStore.getState();
     const { tab, app } = resolveTabContext(choice, autoAttachTabId, browserTabs, webApps);
-    await send(formatMessageWithTabContext(text, tab, app), { ...(opts?.delivery ? { delivery: opts.delivery } : {}), raw: text });
+    try {
+      await send(formatMessageWithTabContext(text, tab, app), { ...(opts?.delivery ? { delivery: opts.delivery } : {}), raw: text });
+    } catch (error) {
+      // The thread was created but its first message wasn't sent: the unsent text belongs to that thread now.
+      const now = latest.current;
+      if (!threadId && draftKey && now.draftKey && now.composerKey === composerKey) moveDraft(draftKey, now.draftKey);
+      throw error;
+    }
   };
 
   return <div data-chat-pane className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -136,7 +156,7 @@ export function ChatPane({
       <div className="mx-auto flex w-full max-w-[740px] flex-col">
         {threadId && <BackgroundWork parent={threadId} />}
         {threadId && <ActiveRunBar threadId={threadId} taskId={taskId} />}
-        <Composer key={composerKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
+        <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
           placeholder={placeholder}
           hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
           actions={role && <ModelSwitcher role={role} compact disabled={archived} />}

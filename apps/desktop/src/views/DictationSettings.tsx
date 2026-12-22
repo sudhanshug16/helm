@@ -42,6 +42,7 @@ import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "
 import { clearActivityHistory, setActivitySharingEnabled, useActivitySharing } from "../lib/activity-sharing";
 import { getDesktopBridge, type DesktopDictationSpool } from "../lib/desktop-bridge";
 import { classifyDictationIssue } from "../lib/dictation-issues";
+import { getDraft, useDraft } from "../lib/drafts";
 import {
   clearDictationError,
   getDictationState,
@@ -352,7 +353,7 @@ export function DictationSettings() {
   const [mics, setMics] = useState<AudioInputDevice[]>([]);
   const [micProfiles, setMicProfiles] = useState<MicProfilesState>(() => readMicProfiles());
   const [pickedMicId, setPickedMicId] = useState<string>("");
-  const [profileNameDraft, setProfileNameDraft] = useState("");
+  const [profileNameDraft, setProfileNameDraft, clearProfileName] = useDraft("settings.dictation.profileName");
   const [micTesting, setMicTesting] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const micTestCleanupRef = useRef<(() => void) | null>(null);
@@ -362,15 +363,15 @@ export function DictationSettings() {
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
   // Polish prompt, model, Dictionary & Snippets drafts
-  const [promptEditorOpen, setPromptEditorOpen] = useState(false);
-  const [promptDraft, setPromptDraft] = useState("");
-  const [polishModelDraft, setPolishModelDraft] = useState("");
-  const [polishUrlDraft, setPolishUrlDraft] = useState("");
-  const [dictInput, setDictInput] = useState("");
-  const [snippetTrigger, setSnippetTrigger] = useState("");
-  const [snippetReplacement, setSnippetReplacement] = useState("");
-  const [customModelDraft, setCustomModelDraft] = useState("");
-  const [baseUrlDraft, setBaseUrlDraft] = useState("");
+  const [promptEditorOpen, setPromptEditorOpen] = useState(() => getDraft("settings.dictation.prompt") !== undefined);
+  const [promptDraft, setPromptDraft, clearPrompt] = useDraft("settings.dictation.prompt", config.polishPrompt ?? DEFAULT_DICTATION_POLISH_PROMPT);
+  const [polishModelDraft, setPolishModelDraft, clearPolishModel] = useDraft("settings.dictation.polishModel", config.polishModel ?? "");
+  const [polishUrlDraft, setPolishUrlDraft, clearPolishUrl] = useDraft("settings.dictation.polishUrl", config.polishBaseUrl ?? "");
+  const [dictInput, setDictInput, clearDictInput] = useDraft("settings.dictation.dictionary");
+  const [snippetTrigger, setSnippetTrigger, clearSnippetTrigger] = useDraft("settings.dictation.snippetTrigger");
+  const [snippetReplacement, setSnippetReplacement, clearSnippetReplacement] = useDraft("settings.dictation.snippetReplacement");
+  const [customModelDraft, setCustomModelDraft, clearCustomModel] = useDraft("settings.dictation.model", config.model ?? "");
+  const [baseUrlDraft, setBaseUrlDraft, clearBaseUrl] = useDraft("settings.dictation.baseUrl", config.baseUrl ?? "");
 
   const desktopDict = getDesktopBridge()?.dictation;
 
@@ -381,11 +382,6 @@ export function DictationSettings() {
       setStatus(res.status);
       setHistory(res.history);
       setCachedDictationConfig(res.config);
-      setCustomModelDraft(res.config.model ?? "");
-      setBaseUrlDraft(res.config.baseUrl ?? "");
-      setPolishModelDraft(res.config.polishModel ?? "");
-      setPolishUrlDraft(res.config.polishBaseUrl ?? "");
-      setPromptDraft(res.config.polishPrompt ?? DEFAULT_DICTATION_POLISH_PROMPT);
     } catch {
       /* pod may not be live in tests */
     } finally {
@@ -532,7 +528,7 @@ export function DictationSettings() {
     }
     const { state } = saveManualMicProfile(name, mic, true);
     setMicProfiles(state);
-    setProfileNameDraft("");
+    clearProfileName();
     notify(`Saved & activated profile "${name}" (${mic.label})`);
   };
 
@@ -540,8 +536,10 @@ export function DictationSettings() {
     const terms = dictInput.split(/[,\n]+/).map((t) => t.trim()).filter(Boolean);
     if (!terms.length) return;
     const merged = [...new Set([...config.dictionary, ...terms])].slice(0, 200);
-    setDictInput("");
-    void action.run(() => savePatch({ dictionary: merged }, `Added ${terms.length} dictionary term${terms.length > 1 ? "s" : ""}`));
+    void action.run(async () => {
+      await savePatch({ dictionary: merged }, `Added ${terms.length} dictionary term${terms.length > 1 ? "s" : ""}`);
+      clearDictInput();
+    });
   };
 
   const addSnippet = () => {
@@ -549,9 +547,11 @@ export function DictationSettings() {
     const replacement = snippetReplacement.trim();
     if (!trigger || !replacement) return;
     const next = [...config.snippets.filter((s) => s.trigger.toLowerCase() !== trigger.toLowerCase()), { trigger, replacement }];
-    setSnippetTrigger("");
-    setSnippetReplacement("");
-    void action.run(() => savePatch({ snippets: next }, `Saved snippet "${trigger}"`));
+    void action.run(async () => {
+      await savePatch({ snippets: next }, `Saved snippet "${trigger}"`);
+      clearSnippetTrigger();
+      clearSnippetReplacement();
+    });
   };
 
   const classifiedError = !live.lastError ? null : live.lastError.agentText
@@ -867,7 +867,7 @@ export function DictationSettings() {
                       <button
                         type="button"
                         className="btn btn-sm h-7"
-                        onClick={() => void action.run(() => savePatch({ baseUrl: baseUrlDraft.trim() || null, provider: "local-http" }, "Saved local server URL"))}
+                        onClick={() => void action.run(() => savePatch({ baseUrl: baseUrlDraft.trim() || null, provider: "local-http" }, "Saved local server URL").then(clearBaseUrl))}
                       >
                         <Save size={11} />
                       </button>
@@ -945,7 +945,7 @@ export function DictationSettings() {
               <button
                 type="button"
                 className="btn btn-sm h-7"
-                onClick={() => void action.run(() => savePatch({ model: customModelDraft.trim() || null }, "Updated model override"))}
+                onClick={() => void action.run(() => savePatch({ model: customModelDraft.trim() || null }, "Updated model override").then(clearCustomModel))}
               >
                 Save
               </button>
@@ -1003,7 +1003,7 @@ export function DictationSettings() {
                     <button
                       type="button"
                       className="btn btn-sm h-7"
-                      onClick={() => void action.run(() => savePatch({ polishModel: polishModelDraft.trim() || null }, "Saved polish model"))}
+                      onClick={() => void action.run(() => savePatch({ polishModel: polishModelDraft.trim() || null }, "Saved polish model").then(clearPolishModel))}
                     >
                       Save
                     </button>
@@ -1022,7 +1022,7 @@ export function DictationSettings() {
                     <button
                       type="button"
                       className="btn btn-sm h-7"
-                      onClick={() => void action.run(() => savePatch({ polishBaseUrl: polishUrlDraft.trim() || null }, "Saved polish endpoint"))}
+                      onClick={() => void action.run(() => savePatch({ polishBaseUrl: polishUrlDraft.trim() || null }, "Saved polish endpoint").then(clearPolishUrl))}
                     >
                       Save
                     </button>
@@ -1039,8 +1039,7 @@ export function DictationSettings() {
                     type="button"
                     className="btn btn-sm"
                     onClick={() => {
-                      setPromptDraft(DEFAULT_DICTATION_POLISH_PROMPT);
-                      void action.run(() => savePatch({ polishPrompt: null }, "Reset polish prompt to Vaani default"));
+                      void action.run(() => savePatch({ polishPrompt: null }, "Reset polish prompt to Vaani default").then(clearPrompt));
                     }}
                   >
                     <RotateCcw size={11} /> Reset default
@@ -1059,7 +1058,7 @@ export function DictationSettings() {
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={() => void action.run(() => savePatch({ polishPrompt: promptDraft.trim() || null }, "Saved polish prompt"))}
+                      onClick={() => void action.run(() => savePatch({ polishPrompt: promptDraft.trim() || null }, "Saved polish prompt").then(clearPrompt))}
                     >
                       <Save size={11} /> Save prompt
                     </button>

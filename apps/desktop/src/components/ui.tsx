@@ -3,6 +3,7 @@ import { ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, ListPlus, 
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
+import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
@@ -379,14 +380,16 @@ export function composerDelivery(running: boolean, followupOn: boolean, forceFol
  * away (`delivery: "steer"`); the compact Follow-up toggle or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
  * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
  */
-export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false }: {
+export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
   seed?: ComposerSeed;
   /** The thread has a non-terminal run: sends steer it by default (or queue with Follow-up). */
   running?: boolean;
+  /** Keeps the unsent text under this key (see `lib/drafts`) across navigation; without it the text is local. */
+  draftKey?: string;
 }) {
-  const [value, setValue] = useState("");
+  const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
   // Follow-up is a per-run choice: back to Steer once the run ends.
   useEffect(() => { if (!running) setFollowup(false); }, [running]);
@@ -404,6 +407,11 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     node.style.height = "auto";
     node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
   }, [value]);
+  // Coming back to a half-written message: continue at its end.
+  useEffect(() => {
+    const node = area.current;
+    if (node && node === document.activeElement) node.setSelectionRange(node.value.length, node.value.length);
+  }, [draftKey]);
   // Only seeds that arrive after mount apply, so a remount (new thread, new agent) never re-applies a stale one.
   const seenSeed = useRef(seed?.nonce);
   useEffect(() => {
@@ -424,9 +432,13 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     const delivery = composerDelivery(running, followup, queue);
     // One message at a time: the next message starts unchecked (steer) again.
     setFollowup(false);
+    // The first message of a chat creates its thread, which changes `draftKey` before `send` resolves (or
+    // unmounts this composer): clear the draft that was sent, not the one on screen by then.
+    const submitKey = draftKey;
     void action.run(async () => {
       await (delivery ? send(text, { delivery }) : send(text));
-      setValue("");
+      if (submitKey === undefined) setValue("");
+      else clearSentDraft(submitKey, value);
     });
   };
   const onMicClick = () => {

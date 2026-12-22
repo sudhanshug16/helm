@@ -6,6 +6,7 @@ import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, V
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { ProjectBadge, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
+import { clearSentDraft, useDraft } from "../lib/drafts";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
 import { primaryT3Watch, t3WatchesForTask, t3WatchPhase, type T3WatchPhase } from "../lib/t3-watches";
@@ -128,11 +129,7 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
   </button>;
 }
 
-/** Auto-grow the Quick Add prompt with its content; `max-h-40` caps it and scrolls beyond that. */
-function growQuick(field: HTMLTextAreaElement) {
-  field.style.height = "auto";
-  field.style.height = `${field.scrollHeight}px`;
-}
+const QUICK_ADD_DRAFT = "board.quickAdd";
 
 export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
@@ -145,14 +142,14 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
   });
   const [collection, setCollection] = useState<Collection>("active");
-  const [title, setTitle] = useState("");
+  const [title, setTitle] = useDraft(QUICK_ADD_DRAFT);
   // Quick Add files into the active project by default; the dropdown can retarget it (Global or another project).
   const [quickProject, setQuickProject] = useState<ProjectId | null>(activeProjectId);
   useEffect(() => { setQuickProject(activeProjectId); }, [activeProjectId]);
   const activeProject = projectById(projects, activeProjectId ?? undefined);
   /** Quick add either dispatches to an agent right away or files the task in Backlog without waking anyone. */
   const [addMode, setAddMode] = useState<"dispatch" | "backlog">("dispatch");
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useDraft("board.filter");
   /** Quick filter: only active tasks waiting on a secret request. */
   const [waitingOnly, setWaitingOnly] = useState(false);
   const waitingIdList = useHelmStore(selectWaitingTaskIds);
@@ -168,6 +165,13 @@ export function BoardView({ addFocus }: { addFocus: number }) {
 
   useEffect(() => { try { localStorage.setItem("helm.board.view", view); } catch { /* storage may be disabled */ } }, [view]);
   useEffect(() => { if (addFocus) { setAddMode("dispatch"); quick.current?.focus(); } }, [addFocus]);
+  // Auto-grow Quick Add with its content (a restored draft too); `max-h-40` caps it and scrolls beyond that.
+  useLayoutEffect(() => {
+    const field = quick.current;
+    if (!field) return;
+    field.style.height = title ? "auto" : "";
+    if (title) field.style.height = `${field.scrollHeight}px`;
+  }, [title]);
   const startAdd = (mode: "dispatch" | "backlog") => { setAddMode(mode); quick.current?.focus(); };
   useEffect(() => { void getCounts().catch(() => {}); }, [session, getCounts]);
   useEffect(() => {
@@ -261,11 +265,11 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
-            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch" }); setTitle(""); if (quick.current) quick.current.style.height = ""; switchCollection("active"); });
+            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch" }); clearSentDraft(QUICK_ADD_DRAFT, title); switchCollection("active"); });
           }}>
           <span className="grid h-6 shrink-0 place-items-center">{action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}</span>
           <textarea ref={quick} rows={1} value={title} aria-label="New task"
-            onChange={(e) => { setTitle(e.target.value); growQuick(e.currentTarget); }}
+            onChange={(e) => setTitle(e.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape") { event.currentTarget.blur(); return; }
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); quickForm.current?.requestSubmit(); }

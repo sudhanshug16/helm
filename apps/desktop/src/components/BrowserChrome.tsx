@@ -7,6 +7,7 @@ import { useShallow } from "zustand/react/shallow";
 import { urlHost } from "../lib/browser";
 import { findOverlayBounds } from "../lib/browser-overlays";
 import { formatBytes, type BrowserBookmark, type BrowserExtensionInfo, type BrowserHistoryEntry } from "../lib/browser-features";
+import { useDraft } from "../lib/drafts";
 import { age, modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { useElementRect, useNativeOverlay, useNativeOverlaySupport } from "./NativeOverlay";
@@ -125,7 +126,7 @@ export function FindBar({ tabId, stageRef }: { tabId?: number; stageRef: RefObje
     native: state.nativeBrowser,
     setOpen: state.setBrowserFindOpen,
   })));
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useDraft("browser.find");
   const [matchCase, setMatchCase] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const overlay = useNativeOverlaySupport();
@@ -218,7 +219,7 @@ export function BrowserSidePanel({ onOpenUrl }: { onOpenUrl: (url: string, backg
     openSettings: state.openSettings,
     notify: state.notify,
   })));
-  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyQuery, setHistoryQuery] = useDraft("browser.history.search");
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>([]);
   const action = useAction();
 

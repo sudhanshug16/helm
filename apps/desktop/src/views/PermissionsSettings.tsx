@@ -24,6 +24,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, useAction, type Tone } from "../components/ui";
 import { getDesktopBridge } from "../lib/desktop-bridge";
+import { useDraft } from "../lib/drafts";
 import {
   CAPABILITY_LABELS,
   SITE_CAPABILITIES,
@@ -84,8 +85,8 @@ export function PermissionsSettings() {
   const action = useAction();
 
   const [snapshot, setSnapshot] = useState<PermissionsSnapshot | null>(null);
-  const [newOriginInput, setNewOriginInput] = useState("");
-  const [filterOrigin, setFilterOrigin] = useState("");
+  const [newOriginInput, setNewOriginInput, clearNewOrigin] = useDraft("settings.permissions.newOrigin");
+  const [filterOrigin, setFilterOrigin] = useDraft("settings.permissions.filter");
 
   const refresh = useCallback(async () => {
     if (!api) return;
@@ -210,7 +211,7 @@ export function PermissionsSettings() {
     void action.run(async () => {
       const next = await api.setSiteRule({ origin: norm, capability: "microphone", decision: "allow" });
       setSnapshot(next);
-      setNewOriginInput("");
+      clearNewOrigin();
       notify(`Added ${hostLabelOfOrigin(norm)}`);
     });
   };

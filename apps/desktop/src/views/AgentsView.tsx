@@ -16,6 +16,7 @@ import { isWaiting, threadWaiting } from "../lib/attention";
 import {
   bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
+import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel } from "../lib/t3-watches";
 import { applyEvent, defaultRoleOf, markThreadRead, upsert, useHelmStore } from "../store/useHelmStore";
@@ -317,7 +318,7 @@ export function AgentsView() {
   const [sheetFor, setSheetFor] = useState<ThreadId>();
   const [container, containerHeight] = useElementHeight<HTMLDivElement>();
   const [modal, setModal] = useState(false);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useDraft(CHAT_SEARCH_DRAFT);
   const query = search.trim().toLowerCase();
   const [matches, setMatches] = useState<{ query: string; hits: ThreadSearchHit[]; failed?: boolean }>();
   const [limit, setLimit] = useState(60);
