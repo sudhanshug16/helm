@@ -10,8 +10,10 @@ function resolveReleaseVersion(raw: string | undefined): { version: string; vers
   const match = SEMVER.exec(version);
   if (!match) throw new Error(`HELM_RELEASE_VERSION '${raw}' is not a valid version (expected X.Y.Z[-pre])`);
   const [major, minor, patch] = match.slice(1, 4).map(Number) as [number, number, number];
-  if (minor > 99 || patch > 99) throw new Error(`HELM_RELEASE_VERSION '${version}': minor and patch must be < 100 to derive a monotonic versionCode`);
-  return { version, versionCode: Math.max(1, major * 10000 + minor * 100 + patch) };
+  if (major > 200 || minor > 999 || patch > 9999) {
+    throw new Error(`HELM_RELEASE_VERSION '${version}': major (<=200), minor (<1000), and patch (<10000) must fit monotonic Android versionCode`);
+  }
+  return { version, versionCode: Math.max(1, major * 10_000_000 + minor * 10_000 + patch) };
 }
 
 const iconBackground = "#0B0D10";

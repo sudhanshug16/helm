@@ -89,10 +89,11 @@ for (const flavor of ["sideload"] as const) {
   console.log(`${flavor}: ${permissions.length} permissions, services=[${services.join(", ")}], receivers=[${receivers.join(", ")}]`);
 }
 
-// HELM_RELEASE_VERSION drives `version` and a monotonic Android versionCode (default 0.1.0 → 100).
+// HELM_RELEASE_VERSION drives `version` and a monotonic Android versionCode (default 0.1.0 → 10000).
 for (const [releaseVersion, expectedVersion, expectedCode] of [
-  [undefined, "0.1.0", 100],
-  ["v1.2.3", "1.2.3", 10203],
+  [undefined, "0.1.0", 10_000],
+  ["0.1.100", "0.1.100", 10_100],
+  ["v1.2.3", "1.2.3", 10_020_003],
 ] as const) {
   const run = introspect("sideload", releaseVersion);
   if (run.code !== 0) throw new Error(`expo config failed for HELM_RELEASE_VERSION=${releaseVersion} (exit ${run.code}):\n${run.stderr}`);

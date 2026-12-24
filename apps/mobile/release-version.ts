@@ -3,7 +3,8 @@
  * X.Y.Z-pre, optional leading v); local builds fall back to DEFAULT_RELEASE_VERSION.
  *
  * Android `versionCode` must increase with every release for a sideloaded APK to install over the
- * previous one, so it is derived as major * 10000 + minor * 100 + patch (minor/patch < 100).
+ * previous one, so it is derived as major * 10_000_000 + minor * 10_000 + patch
+ * (major <= 200, minor < 1000, patch < 10000; strictly greater than legacy 0.1.0–0.1.99 codes 100–199).
  */
 export const DEFAULT_RELEASE_VERSION = "0.1.0";
 
@@ -14,6 +15,8 @@ export function resolveReleaseVersion(raw: string | undefined): { version: strin
   const match = SEMVER.exec(version);
   if (!match) throw new Error(`HELM_RELEASE_VERSION '${raw}' is not a valid version (expected X.Y.Z[-pre])`);
   const [major, minor, patch] = match.slice(1, 4).map(Number) as [number, number, number];
-  if (minor > 99 || patch > 99) throw new Error(`HELM_RELEASE_VERSION '${version}': minor and patch must be < 100 to derive a monotonic versionCode`);
-  return { version, versionCode: Math.max(1, major * 10000 + minor * 100 + patch) };
+  if (major > 200 || minor > 999 || patch > 9999) {
+    throw new Error(`HELM_RELEASE_VERSION '${version}': major (<=200), minor (<1000), and patch (<10000) must fit monotonic Android versionCode`);
+  }
+  return { version, versionCode: Math.max(1, major * 10_000_000 + minor * 10_000 + patch) };
 }
