@@ -9,17 +9,7 @@ export interface AutomationCronDeps {
   clock?: () => Date;
   /** Only the mesh anchor fires scheduled automations (default: always). */
   isAnchor?: () => boolean;
-  /** Pod-local zone used when a trigger has no `timezone`. */
-  defaultTimeZone?: string;
 }
-
-const localZone = (): string => {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
-};
 
 /**
  * Fires enabled automations with `cron` triggers on the daemon's minute timer. A per-minute
@@ -69,7 +59,7 @@ export class AutomationCronRunner {
       const matches = manifest.triggers.some((t) => {
         if (t.kind !== "cron") return false;
         try {
-          return cronMatches(parseCron(t.expression), minuteDate, t.timezone ?? this.deps.defaultTimeZone ?? localZone());
+          return cronMatches(parseCron(t.expression), minuteDate, t.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
         } catch (e) {
           this.deps.logger?.warn("invalid automation cron trigger", { automationId: manifest.id, expression: t.expression, error: (e as Error).message });
           return false;

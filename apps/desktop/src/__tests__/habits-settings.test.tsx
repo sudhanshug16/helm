@@ -1,25 +1,14 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentRun, type HelmStreamEvent, type SecretRequest, type ThreadId, type UserHabit } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { HABIT_PLACEHOLDER, HabitRow, HabitsSettings, habitFormInput, sortHabits } from "../views/HabitsSettings";
+import { HabitRow, HabitsSettings, habitFormInput, sortHabits } from "../views/HabitsSettings";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { SettingsLayout } from "../views/SettingsView";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const at = "2026-12-01T00:00:00.000Z";
 const later = "2026-12-02T00:00:00.000Z";
@@ -30,7 +19,6 @@ const habit = (over: Partial<UserHabit>): UserHabit => ({
 const prs = habit({ contextSummary: "Always open PRs without merging and include test output" });
 const slack = habit({ contextSummary: "Ask me in chat before posting to #general on Slack", createdAt: later });
 const legacy = habit({ actionKey: "git.force_push", targetPattern: "feat/*", stance: "allow", evidenceCount: 5, lastConfirmedAt: at, createdAt: "2026-11-01T00:00:00.000Z" });
-const src = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
 const pending = (async () => new Promise(() => {})) as unknown as HelmState["call"];
 
 describe("Settings → Habits", () => {
@@ -52,14 +40,6 @@ describe("Settings → Habits", () => {
     expect(html).not.toMatch(/git\.force_push/);
   });
 
-  test("empty state points to adding here or telling Helm in chat", () => {
-    renderState({ habits: [], call: pending });
-    const html = renderToStaticMarkup(<HabitsSettings />);
-    // Loading spinner first; the empty copy lives in the source.
-    expect(html).toContain("New habit");
-    expect(src("views/HabitsSettings.tsx")).toContain("just tell Helm in chat");
-  });
-
   test("HabitRow switches to an inline textarea editor", () => {
     const view = renderToStaticMarkup(<ul><HabitRow habit={prs} busy={false} onEdit={() => {}} onDoneEditing={() => {}} onDelete={() => {}} /></ul>);
     expect(view).not.toContain("<textarea");
@@ -68,8 +48,6 @@ describe("Settings → Habits", () => {
     expect(edit).toMatch(/<textarea[^>]*>Always open PRs without merging and include test output<\/textarea>/);
     expect(edit).toContain(">Save</button>");
     expect(edit).toContain(">Cancel</button>");
-    expect(HABIT_PLACEHOLDER).toContain("Always open PRs without merging");
-    expect(src("views/HabitsSettings.tsx")).toMatch(/e\.metaKey \|\| e\.ctrlKey/);
   });
 
   test("form input: trimmed plain-English text, id when editing; blank is rejected", () => {
@@ -119,10 +97,5 @@ describe("approval-card chrome is gone; secure input stays", () => {
     const html = renderToStaticMarkup(<ActiveRunBar threadId={threadId} />);
     expect(html).toContain('data-run-bar="running"');
     expect(html).toContain("Connect Linear");
-  });
-
-  test("ActiveRunBar uses SecretRequestCard", () => {
-    expect(existsSync(join(import.meta.dir, "..", "components/SecretRequestCard.tsx"))).toBe(true);
-    expect(src("components/ActiveRunBar.tsx")).toContain("SecretRequestCard");
   });
 });

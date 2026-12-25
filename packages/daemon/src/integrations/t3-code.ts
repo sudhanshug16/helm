@@ -8,7 +8,7 @@ import { roleAllowsMcpServer } from "../agents/mcp-access";
 import { isMcpConnectionError } from "../mesh/mcp-proxy";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { errorMessage, type Logger } from "../util/log";
-import { t3McpPayload } from "./t3-mcp-watcher";
+import { isRecord, str, t3McpPayload } from "./t3-mcp-watcher";
 
 const SETTINGS = "Settings → Integrations → T3 Code";
 const STATUS_TIMEOUT_MS = 8_000;
@@ -41,9 +41,6 @@ export function detectT3McpServers(
     return (cachedTools?.(server.id) ?? []).some((tool) => T3_TOOLS.has(tool));
   });
 }
-
-const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
 /** Projects from a `t3_project_list` payload (`{ projects: [{ id, title, workspaceRoot }] }`). */
 export function parseT3Projects(payload: Record<string, unknown> | undefined): T3CodeProject[] {
@@ -148,14 +145,12 @@ export class T3CodeIntegration {
     core: HelmCore;
     mcp: T3McpAccess;
     /** Stores a pasted bearer token for an inline-connected server. */
-    secrets?: { set(name: string, value: string): void };
+    secrets: { set(name: string, value: string): void };
     logger?: Logger;
-    cacheTtlMs?: number;
-    timeoutMs?: number;
     /** Mesh peer pod name the MCP fetch is currently relaying `url` through, if any. */
     relayPeerFor?: (url: string) => string | undefined;
     /** fetch used to probe same-host HTTPS alternatives after a refused HTTP URL. */
-    fetchImpl?: typeof fetch;
+    fetchImpl: typeof fetch;
   }) {}
 
   getConfig(): T3CodeConfig {
@@ -176,12 +171,7 @@ export class T3CodeIntegration {
 
   /** Every registered, enabled MCP server that looks like T3 Code (the configured one first). */
   detectedServers(config = this.getConfig()): T3McpServerCandidate[] {
-    let servers: McpServerConfig[] = [];
-    try {
-      servers = this.deps.mcp.list();
-    } catch {
-      return [];
-    }
+    const servers = this.deps.mcp.list();
     const tools = (id: string) => this.deps.mcp.cachedTools?.(id)?.map((t) => t.name);
     const detected = detectT3McpServers(servers, tools);
     const configured = config.mcpServerName ? servers.find((s) => s.id === config.mcpServerName && s.enabled) : undefined;
@@ -208,12 +198,12 @@ export class T3CodeIntegration {
     const entry = { key, expiresAt: Infinity, status: this.probe(config, server) };
     this.cache = entry;
     const status = await entry.status;
-    entry.expiresAt = Date.now() + (this.deps.cacheTtlMs ?? 30_000);
+    entry.expiresAt = Date.now() + 30_000;
     return status;
   }
 
   private async call(serverId: string, tool: string): Promise<Record<string, unknown> | undefined> {
-    const result = await this.deps.mcp.callTool(serverId, tool, {}, { timeoutMs: this.deps.timeoutMs ?? STATUS_TIMEOUT_MS });
+    const result = await this.deps.mcp.callTool(serverId, tool, {}, { timeoutMs: STATUS_TIMEOUT_MS });
     if (result.isError) throw new Error(result.content.map((b) => b.text ?? "").join("\n").trim().slice(0, 500) || `${tool} returned an error`);
     return t3McpPayload(result);
   }
@@ -257,7 +247,6 @@ export class T3CodeIntegration {
   /** Probe `https://host/path` and `https://host:port/path`; the first that answers like an MCP server wins. */
   private async findSameHostHttpsUrl(target: { hostname: string; port: number; pathname: string }): Promise<string | undefined> {
     const fetchImpl = this.deps.fetchImpl;
-    if (!fetchImpl) return undefined;
     const host = target.hostname.includes(":") ? `[${target.hostname}]` : target.hostname;
     const candidates = [`https://${host}${target.pathname}`, `https://${host}:${target.port}${target.pathname}`];
     const alive = async (url: string): Promise<boolean> => {
@@ -320,7 +309,6 @@ export class T3CodeIntegration {
       if (existing && existing.transport !== "http") throw new HelmError("bad_request", `MCP server '${input.serverName}' is a stdio server. Pick another name.`);
       const headers = { ...(existing?.headers ?? {}) };
       if (input.bearerToken) {
-        if (!this.deps.secrets) throw new HelmError("bad_request", "This pod cannot store MCP tokens.");
         const secretName = `mcp_${input.serverName.replaceAll("-", "_")}_token`;
         this.deps.secrets.set(secretName, input.bearerToken.replace(/^Bearer\s+/i, ""));
         headers.Authorization = `Bearer \${secret:${secretName}}`;

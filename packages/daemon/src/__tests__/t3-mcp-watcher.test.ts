@@ -4,7 +4,7 @@ import type { ToolContext } from "../agents/tool-registry";
 import { detectT3McpServers } from "../integrations/t3-code";
 import type { HelmStreamEvent, T3CodeWatch } from "@helm/protocol";
 import {
-  T3McpWatcher, t3HasSettledRun, t3LatestReply, t3ObservedOutcome, t3RunOutcome, t3ThreadMetadata, t3ThreadPullRequest, t3ThreadStillActive,
+  T3McpWatcher, t3ActiveRun, t3HasSettledRun, t3LatestReply, t3ObservedOutcome, t3RunOutcome, t3ThreadMetadata, t3ThreadPullRequest,
 } from "../integrations/t3-mcp-watcher";
 import type { McpCallResult } from "../tools/mcp-client";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -491,12 +491,12 @@ describe("T3McpWatcher", () => {
     expect(t3RunOutcome({ thread: { status: "waiting", waitingForInput: true } })).toEqual({ watch: "completed", t3Status: "waiting_input" });
     expect(t3RunOutcome({ thread: { status: "running", pendingApproval: { id: "a" } } })).toEqual({ watch: "completed", t3Status: "waiting_input" });
 
-    expect(t3ThreadStillActive({ thread: { activeRunId: "run-2" } }, "run-1")).toBe(true);
-    expect(t3ThreadStillActive({ thread: { status: "starting" } })).toBe(true);
-    expect(t3ThreadStillActive({ thread: { workState: "working" } })).toBe(true);
-    expect(t3ThreadStillActive({ thread: { latestRunId: "run-3", recentRuns: [{ id: "run-3", status: "queued" }] } }, "run-1")).toBe(true);
-    expect(t3ThreadStillActive({ thread: { status: "idle", recentRuns: [{ id: "run-1", status: "completed" }] } }, "run-1")).toBe(false);
-    expect(t3ThreadStillActive({ thread: { status: "running", waitingForInput: true } })).toBe(false);
+    expect(t3ActiveRun({ thread: { activeRunId: "run-2" } }, "run-1").active).toBe(true);
+    expect(t3ActiveRun({ thread: { status: "starting" } }).active).toBe(true);
+    expect(t3ActiveRun({ thread: { workState: "working" } }).active).toBe(true);
+    expect(t3ActiveRun({ thread: { latestRunId: "run-3", recentRuns: [{ id: "run-3", status: "queued" }] } }, "run-1").active).toBe(true);
+    expect(t3ActiveRun({ thread: { status: "idle", recentRuns: [{ id: "run-1", status: "completed" }] } }, "run-1").active).toBe(false);
+    expect(t3ActiveRun({ thread: { status: "running", waitingForInput: true } }).active).toBe(false);
     expect(t3HasSettledRun({ thread: { recentRuns: [{ id: "run-1", status: "completed" }] } }, "run-1")).toBe(true);
     expect(t3HasSettledRun({ thread: { recentRuns: [{ id: "run-1", status: "starting" }] } })).toBe(false);
   });
@@ -523,7 +523,7 @@ describe("T3 Code MCP delegation", () => {
       .toEqual(["t3code_jalebi", "remote", "other", "tooly"]);
   });
 
-  test("prompt names the registered T3 MCP server and says not to poll", async () => {
+  test("prompt names the registered T3 MCP server for roles that may call it", async () => {
     t = await startDaemon();
     const { core, t3Code } = t.daemon;
     const role = core.getRole(core.getDefaultRoleId()!)!;
@@ -534,10 +534,7 @@ describe("T3 Code MCP delegation", () => {
     expect(t3Code.promptSection(role, thread)).toBeUndefined();
     await t.rpc("mcp.servers.register", { id: "t3code_jalebi", name: "T3 Code", transport: "http", url: "https://t3.test/mcp" });
     const prompt = t3Code.promptSection(role, thread)!;
-    expect(prompt).toContain("## T3 Code delegation");
     expect(prompt).toContain("t3code_jalebi (T3 Code)");
-    expect(prompt).toContain("t3_thread_launch");
-    expect(prompt).toContain("do not poll t3_thread_wait");
     expect(prompt).toContain("do NOT call pull_request_read");
     expect(prompt).toContain("helm_task_update");
 

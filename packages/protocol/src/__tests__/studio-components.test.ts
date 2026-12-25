@@ -4,7 +4,7 @@ import {
   createBlankApp, createStudioComponent, createStudioDefinition, resolveLink, resolveStudioProps, sampleQueryResults,
   STUDIO_COMPONENT_CATALOG, STUDIO_LIMITS, type StudioComponent, StudioComponentSchema, StudioConnectionMetadataSchema,
   type StudioCustomComponent, type StudioListQuery, type StudioMapWidget, type StudioOp, StudioOpSchema, StudioPageStateSchema,
-  studioCatalogPrompt, studioCatalogType, studioComponentFields, studioImageSource, studioInputKeys, studioMapPins, studioWidgetOptions, validateApp,
+  studioCatalogPrompt, studioCatalogType, studioFieldBindings, studioImageSource, studioInputKeys, studioMapPins, studioWidgetOptions, validateApp,
 } from "../index";
 
 const HOME = "pg_home";
@@ -141,7 +141,7 @@ describe("Shared data, navigation and map pins", () => {
   test("one list can feed a chart and a map, including synthetic paths and values", () => {
     expect(validateApp(doc)).toMatchObject({ publishable: true, callsByPage: { [HOME]: 1 } });
     expect(componentQueryRefs(map)).toEqual([QUERY]);
-    expect(studioComponentFields(map)).toEqual(expect.arrayContaining(["point.lat", "point.lng", "name", "status"]));
+    expect(studioFieldBindings(map).map(([, field]) => field)).toEqual(expect.arrayContaining(["point.lat", "point.lng", "name", "status"]));
     const result = sampleQueryResults(doc, HOME, { rows: 4 })[QUERY];
     if (result?.status !== "ok") throw new Error("Expected sample rows");
     expect(typeof result.rows[0]?.cost).toBe("number");

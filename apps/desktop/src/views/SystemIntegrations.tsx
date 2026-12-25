@@ -80,10 +80,8 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
         });
         const { server: saved } = await callSystem("mcp.servers.register", config);
         onSaved(saved);
-        if (roles.length) {
           const updated = await grantMcpServerToHelm((input) => call("agents.upsert", input), defaultRoleOf({ roles, defaultRoleId: undefined }), saved.id);
           if (updated) useHelmStore.setState((state) => ({ roles: upsert(state.roles, updated) }));
-        }
         close();
       });
     }}>

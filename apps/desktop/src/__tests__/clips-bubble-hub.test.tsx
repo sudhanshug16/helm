@@ -22,7 +22,11 @@ import {
   resolveClipHubUpload,
   saveClipHubUploadPref,
 } from "../lib/clip-hub";
-import { cameraBubbleRequest } from "../lib/clip-recorder";
+import {
+  cameraBubbleRequest, cancelClipRecording, getClipRecorderState, recoverableSpools, startClipRecording, stopClipRecording,
+  type ClipRecordOptions,
+} from "../lib/clip-recorder";
+import type { DesktopClipSpool } from "../lib/desktop-bridge";
 import type { CallSystemFn } from "../lib/helm-client";
 import { ClipHubShareBar } from "../views/ClipsView";
 import { installMockElectron } from "./mock-electron";
@@ -255,7 +259,6 @@ describe("Clips: live floating webcam bubble", () => {
 
   test("bubble page is self-contained (no remote resources) and mirrors the feed", () => {
     expect(CAMERA_BUBBLE_HTML).not.toMatch(/https?:\/\//);
-    expect(CAMERA_BUBBLE_HTML).toContain("border-radius: 50%");
   });
 });
 
@@ -333,6 +336,88 @@ function clipRecord(patch: Partial<ClipRecord> = {}): ClipRecord {
     ...patch,
   };
 }
+
+describe("Clip export", () => {
+  test("a trimmed WebM without ffmpeg fails with a clear message instead of saving the untrimmed recording", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-clips-export-"));
+    const path = process.env.PATH;
+    const manager = new ClipsManager(dir, () => undefined);
+    try {
+      process.env.PATH = dir;
+      await expect(manager.exportClip({ title: "Demo", format: "webm", spoolId: "s1", trimStartMs: 1000 })).rejects.toThrow("trimmed clip requires ffmpeg");
+      await expect(manager.exportClip({ title: "Demo", format: "webm", spoolId: "s1", trimEndMs: 1000 })).rejects.toThrow("trimmed clip requires ffmpeg");
+    } finally {
+      process.env.PATH = path;
+      manager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Clip recorder: cancelling before capture starts", () => {
+  const OPTIONS: ClipRecordOptions = {
+    mode: "screen-cam", sourceId: "screen:1", includeMic: true, includeSystemAudio: false,
+    bubbleCorner: "bottom-left", countdownSec: 3, autoTranscribe: false,
+  };
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const g = globalThis as { window?: unknown; document?: unknown };
+  const realWindow = g.window;
+  const realDocument = g.document;
+  let live = 0;
+  let opened = 0;
+
+  function install() {
+    live = 0;
+    opened = 0;
+    g.window = { helmDesktop: { clips: { updateHud: () => {} } } };
+    g.document = { createElement: () => ({ play: async () => {} }) };
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaDevices: { getUserMedia: async () => {
+      live++;
+      opened++;
+      return { getTracks: () => [{ stop: () => { live--; } }] };
+    } } } });
+  }
+  afterEach(() => {
+    if (realNavigator) Object.defineProperty(globalThis, "navigator", realNavigator);
+    g.window = realWindow;
+    g.document = realDocument;
+  });
+  const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 1)); };
+
+  test("cancel or stop during the countdown releases every device and allows a new recording", async () => {
+    install();
+    for (const cancel of [cancelClipRecording, stopClipRecording]) {
+      opened = 0;
+      const run = startClipRecording(OPTIONS);
+      await until(() => getClipRecorderState().phase === "countdown");
+      expect(getClipRecorderState().phase).toBe("countdown");
+      expect(live).toBe(3);
+      cancel();
+      await run;
+      expect(live).toBe(0);
+      expect(opened).toBe(3);
+      expect(getClipRecorderState()).toMatchObject({ phase: "idle", countdown: 0 });
+      expect(getClipRecorderState().error).toBeUndefined();
+    }
+  });
+
+  test("cancel while devices are still opening stops what was opened and never starts the countdown", async () => {
+    install();
+    const run = startClipRecording(OPTIONS);
+    cancelClipRecording();
+    await run;
+    expect(live).toBe(0);
+    expect(opened).toBe(1);
+    expect(getClipRecorderState().phase).toBe("idle");
+  });
+
+  test("the recording in progress is not offered as a recoverable spool", () => {
+    const spool = (id: string, status: DesktopClipSpool["status"]) => ({ id, status }) as DesktopClipSpool;
+    const spools = [spool("now", "recording"), spool("crashed", "recording"), spool("failed", "error"), spool("done", "uploaded")];
+    expect(recoverableSpools(spools, "now").map((s) => s.id)).toEqual(["crashed", "failed"]);
+    expect(recoverableSpools(spools, undefined).map((s) => s.id)).toEqual(["now", "crashed", "failed"]);
+  });
+});
 
 describe("Clips: default upload to Helm Hub", () => {
   test("defaults ON when Hub is connected, respects explicit opt-out/in, and is OFF when Hub is disconnected", () => {

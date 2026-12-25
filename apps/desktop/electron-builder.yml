@@ -23,10 +23,7 @@ extraResources:
   - from: resources/extensions
     to: extensions
     filter: ["**/*"]
-asar: true
 npmRebuild: false
-nodeGypRebuild: false
-buildDependenciesFromSource: false
 electronLanguages: [en-US]
 # `helm://chat/...` chat debug links (macOS CFBundleURLTypes, Linux .desktop MimeType, Windows registry).
 protocols:
@@ -41,7 +38,6 @@ mac:
       arch: [arm64]
   artifactName: Helm_${version}_aarch64.${ext}
   hardenedRuntime: true
-  gatekeeperAssess: false
   entitlements: assets/entitlements.mac.plist
   entitlementsInherit: assets/entitlements.mac.plist
   notarize: false
@@ -88,6 +84,3 @@ win:
       arch: [x64]
 nsis:
   artifactName: Helm_${version}_x64-setup.${ext}
-  oneClick: true
-  perMachine: false
-  deleteAppDataOnUninstall: false

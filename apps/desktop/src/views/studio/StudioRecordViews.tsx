@@ -78,14 +78,6 @@ export function StudioRecordView({ component, rows, mode, onRow }: StudioRecordV
 const Note = ({ children }: { children: ReactNode }) =>
   <p role="status" className="rounded-[10px] border border-dashed border-line-2 px-3 py-3 text-sm text-fg-3">{children}</p>;
 
-const MISSING_VALUE: Record<StudioRecordWidget["kind"], string> = {
-  calendar: "Choose the event date field to place records on the calendar.",
-  timeline: "Choose the timestamp field to order the timeline.",
-  recordTabs: "", accordion: "", tagList: "",
-  jsonExplorer: "Choose the JSON field to explore.",
-  codeViewer: "Choose the text field to show.",
-};
-
 /** Short display text for a scalar; empty for missing or structured values. */
 export function recordText(value: unknown, max = 200): string {
   if (value === undefined || value === null) return "";
@@ -321,7 +313,7 @@ function CalendarView(ctx: Ctx) {
       <button type="button" className="btn h-7 px-2 text-xs" onClick={() => go("today")}>Today</button>
       <button type="button" className="icon-btn" aria-label="Next month" onClick={() => go(new Date(month.getFullYear(), month.getMonth() + 1, 1))}><ChevronRight size={14} /></button>
     </div>
-    {!ctx.fields.value && <Note>{MISSING_VALUE.calendar}</Note>}
+    {!ctx.fields.value && <Note>Choose the event date field to place records on the calendar.</Note>}
     <div role="grid" aria-labelledby={titleId} className="overflow-hidden rounded-[10px] border border-line">
       <div role="row" className="grid grid-cols-7 border-b border-line bg-field">
         {WEEKDAYS.map((w) => <div role="columnheader" key={w} aria-label={w} className="px-1.5 py-1 text-center text-[11px] font-medium text-fg-3">{w.slice(0, 1)}<span className="@max-[420px]/records:hidden">{w.slice(1)}</span></div>)}
@@ -399,7 +391,7 @@ function TimelineView(ctx: Ctx) {
     g.items.push(e);
   }
   return <div className="flex flex-col gap-3">
-    {!ctx.fields.value && <Note>{MISSING_VALUE.timeline}</Note>}
+    {!ctx.fields.value && <Note>Choose the timestamp field to order the timeline.</Note>}
     {groups.map((g) => <section key={g.key} aria-label={g.label} className="flex flex-col gap-1">
       <h4 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-fg-3">{g.label}</h4>
       <ol className="relative flex flex-col border-l border-line pl-4">
@@ -582,7 +574,6 @@ export type JsonValue = { kind: "parsed"; value: unknown } | { kind: "text"; tex
 /** Interprets a field as JSON: objects/arrays as is, JSON text parsed within a size bound, other scalars as text. */
 export function jsonFieldValue(value: unknown): JsonValue {
   if (value === undefined || value === null || value === "") return { kind: "missing" };
-  if (typeof value === "object") return { kind: "parsed", value };
   if (typeof value !== "string") return { kind: "parsed", value };
   const s = value.trim();
   if (!/^[[{]/.test(s)) return { kind: "text", text: value.slice(0, RECORD_VIEW_LIMITS.stringPreview) };
@@ -642,7 +633,7 @@ function JsonView(ctx: Ctx) {
   const parsed = useMemo(() => jsonFieldValue(read(row, ctx.fields.value)), [row, ctx.fields.value]);
   return <div className="flex flex-col gap-2">
     {picker}
-    {!ctx.fields.value ? <Note>{MISSING_VALUE.jsonExplorer}</Note>
+    {!ctx.fields.value ? <Note>Choose the JSON field to explore.</Note>
       : parsed.kind === "missing" ? <Note>This record has no value in “{ctx.fields.value}”.</Note>
         : parsed.kind === "tooLarge" ? <Note>This value is too large to explore ({parsed.size.toLocaleString("en-US")} characters).</Note>
           : parsed.kind === "text" ? <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-words rounded-[10px] bg-code p-3 font-mono text-[12px] text-fg selectable">{parsed.text}</pre>
@@ -748,7 +739,7 @@ function CodeView(ctx: Ctx) {
   };
   return <div className="flex flex-col gap-2">
     {picker}
-    {!ctx.fields.value ? <Note>{MISSING_VALUE.codeViewer}</Note>
+    {!ctx.fields.value ? <Note>Choose the text field to show.</Note>
       : !code ? <Note>This record has no value in “{ctx.fields.value}”.</Note>
         : <div className="overflow-hidden rounded-[10px] border border-line">
           <div className="flex items-center gap-2 border-b border-line bg-[var(--c-code-bar)] px-2.5 py-1">

@@ -61,7 +61,6 @@ describe("habit store events, replication and RPC", () => {
     syncPair(a, b);
     expect(b.habits.get(h.id)?.contextSummary).toBe("Email Acme from my work account");
     expect(b.memory.memoryRev).toBeGreaterThan(rev);
-    expect(b.authzAudit.list()).toEqual([]);
     expect(events.some((e) => e.type === "habit.updated" && e.habit.id === h.id)).toBe(true);
     a.habits.upsert({ id: h.id, contextSummary: "Email Acme from my personal account" });
     a.habits.setStance(h.id, "always_ask");

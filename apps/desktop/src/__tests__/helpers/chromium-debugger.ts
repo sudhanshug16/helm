@@ -13,7 +13,6 @@ export function findChromium(): string | undefined {
   const candidates: string[] = [];
   if (process.env.HELM_TEST_CHROMIUM) candidates.push(process.env.HELM_TEST_CHROMIUM);
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     candidates.push(require("playwright-core").chromium.executablePath());
   } catch { /* not installed */ }
   const cache = join(homedir(), ".cache", "ms-playwright");

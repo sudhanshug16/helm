@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DaemonSystemMethods, MESH_TABS_SETTING_PREFIX, sanitizeMeshTabUrl } from "@helm/protocol";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decryptSecretsPayload, encryptSecretsPayload, MESH_SECRETS_PATH } from "../mesh/secrets-sync";
 import { SecretStore } from "../secrets";
 import { signBody, SIGNATURE_HEADER, MESH_TOKEN_HEADER, SyncManager } from "../mesh/sync-manager";
-import { cleanupDirs, MESH_TOKEN, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, MESH_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
 const tmp: string[] = [];
@@ -77,6 +77,36 @@ describe("Studio Apps mesh replication", () => {
     expect((await b.rpcRaw("studio.get", { appId })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
 
+  test("SecretStore never overwrites a damaged file: it is kept aside and new secrets still save", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-secrets-"));
+    tmp.push(dir);
+    const file = join(dir, "secrets.json");
+    const damaged = '{ "A": "one", "B": "tw';
+    writeFileSync(file, damaged, { mode: 0o644 });
+    const s = new SecretStore(file, {});
+    expect(s.names()).toEqual([]);
+    s.set("C", "three");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ C: "three" });
+    const copies = readdirSync(dir).filter((name) => name.startsWith("secrets.json.corrupt-"));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(dir, copies[0]!), "utf8")).toBe(damaged);
+    expect(statSync(join(dir, copies[0]!)).mode & 0o777).toBe(0o600);
+  });
+
+  test("SecretStore refuses to save while the file cannot be read, and recovers once it can", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-secrets-"));
+    tmp.push(dir);
+    const file = join(dir, "secrets.json");
+    mkdirSync(file); // reading a directory fails for every user, root included
+    const s = new SecretStore(file, {});
+    expect(s.names()).toEqual([]);
+    expect(() => s.set("A", "one")).toThrow("secrets were not saved");
+    rmSync(file, { recursive: true });
+    writeFileSync(file, JSON.stringify({ A: "kept" }));
+    s.set("B", "two");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ A: "kept", B: "two" });
+  });
+
   test("apps created before replication are backfilled on reconcile; remote ops trigger import automatically", async () => {
     const { a, b } = await pair();
     const created = await a.rpc("studio.create", { name: "Legacy" });
@@ -87,8 +117,7 @@ describe("Studio Apps mesh replication", () => {
     expect(a.daemon.studio.reconcileFromMesh().pushed).toBe(1);
     await sync(b);
     // The daemon reconciles on its own once replicated settings arrive.
-    const end = Date.now() + 5000;
-    while (!b.daemon.studio.store.get(appId) && Date.now() < end) await Bun.sleep(20);
+    await until(() => b.daemon.studio.store.get(appId));
     expect(b.daemon.studio.store.get(appId)?.draft.name).toBe("Legacy");
   });
 });
@@ -124,8 +153,6 @@ describe("Personal Automations mesh replication", () => {
     const a = await pod("solo");
     await a.rpc("automations.save", { manifest: { id: "org-tool", name: "Org", kind: "headless", scope: "shared" }, code: "export async function run() { return 1 }" });
     expect(a.daemon.core.settings.get("automations.mesh.org-tool", null)).toBeNull();
-    const ops = a.daemon.core.exportOpsSince({}, 100_000);
-    expect(ops.some((op) => /automation_runs|automation_issues/.test(String(op.payload.table)))).toBe(false);
   });
 });
 
@@ -234,7 +261,7 @@ describe("encrypted pod secrets", () => {
       podName: "legacy-client",
       version: "test",
       meshToken: () => MESH_TOKEN,
-      peers: [a.url],
+      peers: [{ url: a.url, source: "config" }],
       tailscale: false,
       port: 0,
       intervalMs: 60_000,

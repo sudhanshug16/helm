@@ -1,38 +1,18 @@
 import {
-  isSyncActive, isTerminalRunStatus, type AgentRun, type DecisionRequest, type MemoryFact, type PeerSyncProgress, type Project, type ProjectId,
-  type TaskStatus, type TaskDomain, type Task, type WorkingMemoryBlock,
+  isSyncActive, isTerminalRunStatus, type AgentRun, type PeerSyncProgress, type Project, type ProjectId,
+  type TaskStatus, type Task,
 } from "@helm/protocol";
 
 export const taskStatuses: Record<TaskStatus, string> = {
   backlog: "Backlog", working: "Working", needs_decision: "Needs decision", blocked: "Blocked",
   in_review: "In review", parked: "Parked", ready: "Ready", shipped: "Shipped", archived: "Archived",
 };
-export const domains: Record<TaskDomain, string> = { hybrid: "All", engineering: "Engineering", ops: "Ops" };
-export const domainTags: Record<TaskDomain, string> = { hybrid: "Hybrid", engineering: "Eng", ops: "Ops" };
 
 export const textLabel = (value: string) => value.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
-export const matchesDomain = (task: Task, domain: TaskDomain) => domain === "hybrid" || task.domain === domain || task.domain === "hybrid";
 /* ------------------------------- projects ------------------------------- */
 
 /** `null` = All projects: everything matches. Otherwise only that project's items. */
 export const matchesProject = (projectId: ProjectId | undefined, active: ProjectId | null) => active === null || projectId === active;
-
-/** A decision belongs to its own project, else to its linked task's project. */
-export function decisionProjectId(decision: DecisionRequest, tasks: readonly Task[]): ProjectId | undefined {
-  return decision.projectId ?? (decision.taskId ? tasks.find((task) => task.id === decision.taskId)?.projectId : undefined);
-}
-
-/** Decisions for the project, plus decisions whose linked task is in it. */
-export const matchesDecisionProject = (decision: DecisionRequest, tasks: readonly Task[], active: ProjectId | null) =>
-  active === null || decision.projectId === active || (!!decision.taskId && tasks.some((task) => task.id === decision.taskId && task.projectId === active));
-
-/** Working blocks: with a project selected, that project's blocks plus every non-project (Global / role / task) block. */
-export const matchesBlockProject = (block: WorkingMemoryBlock, active: ProjectId | null) =>
-  active === null || block.scope !== "project" || block.scopeId === active;
-
-/** Facts: the project's plus Global, unless looking across all projects. */
-export const matchesFactProject = (fact: MemoryFact, active: ProjectId | null, allProjects = false) =>
-  active === null || allProjects || !fact.scopeProjectId || fact.scopeProjectId === active;
 
 export const activeProjects = (projects: readonly Project[]) =>
   projects.filter((project) => !project.archivedAt).sort((a, b) => a.name.localeCompare(b.name));
@@ -40,8 +20,13 @@ export const activeProjects = (projects: readonly Project[]) =>
 export const projectById = (projects: readonly Project[], id: string | undefined) => (id ? projects.find((project) => project.id === id) : undefined);
 
 export const sortTasks = (a: Task, b: Task) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
-export const priorityTone = { urgent: "bad", high: "warn", normal: "quiet", low: "quiet" } as const;
 export const roleIcons = { orchestrator: "Orbit", builder: "Code", support: "Headphones", bizops: "Layers", growth: "TrendingUp" } as const;
+
+/** A date-only string is that calendar day here: `new Date("2026-12-18")` is UTC midnight, the day before west of UTC. */
+export function parseDate(value: string | number): Date {
+  const day = typeof value === "string" ? /^\s*(\d{4})-(\d{2})-(\d{2})\s*$/.exec(value) : null;
+  return new Date(day ? `${day[1]}-${day[2]}-${day[3]}T00:00:00` : value);
+}
 
 /**
  * A `format` that reuses its Intl.DateTimeFormat: building one costs far more than formatting, and list rows format
@@ -118,9 +103,6 @@ export function latestRun(runs: readonly AgentRun[], threadId?: string): AgentRu
   }
   return latest;
 }
-
-/** Runs that still hold the agent: queued, running, or parked on a decision / input. */
-export const isLiveRun = (run: AgentRun) => !isTerminalRunStatus(run.status);
 
 /** Finished runs, most recently finished first. */
 export function recentRuns(runs: readonly AgentRun[], limit = 50): AgentRun[] {
@@ -226,57 +208,6 @@ export function syncedText(p: PeerSyncProgress, now = Date.now()) {
   return ["Synced", moved ? `${ops(moved)} ops` : "up to date", p.lastSyncedAt ? agoShort(p.lastSyncedAt, now) : undefined].filter(Boolean).join(" · ");
 }
 
-/* ------------------------------ memory ------------------------------ */
-
-const episodeKinds: Record<string, string> = {
-  core_doc: "Core doc", skill_guide: "Skill guide", daily_note: "Daily note", person_note: "Person note",
-  group_note: "Group note", note: "Note", message: "Message", run: "Run", event: "Event", decision: "Decision",
-};
-
-interface EpisodeLike { kind: string; content: string; metadata: Record<string, unknown>; actor?: string }
-const metaText = (episode: EpisodeLike, key: string) => {
-  const value = episode.metadata[key];
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-};
-
-/** The episode's importer doc kind (`metadata.docKind`) or its own kind. */
-export const episodeKind = (episode: EpisodeLike) => metaText(episode, "docKind") ?? episode.kind;
-export const episodeKindLabel = (episode: EpisodeLike) => episodeKinds[episodeKind(episode)] ?? textLabel(episodeKind(episode));
-
-/** `metadata.title`, else `metadata.path`, else the first Markdown heading / line. */
-export function episodeTitle(episode: EpisodeLike): string {
-  const fromMeta = metaText(episode, "title") ?? metaText(episode, "path");
-  if (fromMeta) return fromMeta;
-  const line = episode.content.split("\n").map((item) => item.replace(/^#+\s*/, "").trim()).find(Boolean);
-  return line ? (line.length > 90 ? `${line.slice(0, 89)}…` : line) : episodeKindLabel(episode);
-}
-
-/**
- * Plain-text preview for list cards: front matter, the leading title heading,
- * code fences and Markdown markers dropped; whitespace collapsed.
- */
-export function episodePreview(content: string, max = 220): string {
-  const body = content.slice(0, Math.max(max * 8, 2000))
-    .replace(/^\s*---\n[\s\S]*?\n---\s*\n/, "")
-    .replace(/^\s*#[^\n]*\n/, "")
-    .replace(/```[\s\S]*?(```|$)/g, " ");
-  const plain = body.split("\n")
-    .map((line) => line.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)?(?:\[[ xX]\]\s+)?/, ""))
-    .join(" ")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/(\*\*|__|`)/g, "")
-    // Markers inside already-flattened text (search snippets): "## Heading", " - [ ] item".
-    .replace(/(^|\s)#{1,6}(?=\s)/g, "$1").replace(/(^|\s)[-*+]\s+(?:\[[ xX]\]\s+)?/g, "$1").replace(/(^|\s)\[[ xX]\](?=\s)/g, "$1")
-    .replace(/\s+/g, " ").trim();
-  return plain.length > max ? `${plain.slice(0, max - 1)}…` : plain;
-}
-
-export function sizeLabel(chars?: number) {
-  if (chars === undefined) return "";
-  if (chars < 1000) return `${chars} chars`;
-  return chars < 1_000_000 ? `${Math.round(chars / 1000)} KB` : `${(chars / 1_000_000).toFixed(1)} MB`;
-}
-
 /* ---------------------------- prompt quick add ---------------------------- */
 
 const TITLE_MAX = 96;
@@ -300,6 +231,5 @@ export function draftTaskFromPrompt(rawPrompt: string): { title: string; descrip
     if (space >= 40) cut = cut.slice(0, space);
     title = `${cut.replace(/[\s,;:.\-–—]+$/, "")}…`;
   }
-  if (!title && prompt) title = prompt.slice(0, TITLE_MAX);
   return { title, description: prompt !== title ? prompt : "", prompt };
 }

@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import { TaskId, TaskPRInfo, T3CodeWatch, ulid, type HelmStreamEvent } from "@helm/protocol";
+import { TaskId, TaskPRInfo, T3CodeWatch, ulid, type HelmStreamEvent, type T3CodeWatchStatus } from "@helm/protocol";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { errorMessage, type Logger } from "../util/log";
 
@@ -10,8 +10,6 @@ import { errorMessage, type Logger } from "../util/log";
  * it costs zero LLM tokens. Watches live in the pod-local `t3_mcp_watches`
  * table (schema v15, never replicated) and resume after a daemon restart.
  */
-
-export type T3McpWatchStatus = "watching" | "completed" | "failed" | "cancelled" | "timed_out";
 
 export interface T3McpWatchInput {
   serverName: string;
@@ -28,7 +26,7 @@ export interface T3McpWatchInput {
 
 export interface T3McpWatch extends T3McpWatchInput {
   id: string;
-  status: T3McpWatchStatus;
+  status: T3CodeWatchStatus;
   attempts: number;
   createdAt: string;
   updatedAt: string;
@@ -57,7 +55,7 @@ export interface T3McpWatcherOptions {
 
 interface Row {
   id: string; server_name: string; t3_thread_id: string; t3_run_id: string | null; environment_id: string | null;
-  link: string | null; helm_thread_id: string; status: T3McpWatchStatus; attempts: number;
+  link: string | null; helm_thread_id: string; status: T3CodeWatchStatus; attempts: number;
   created_at: string; updated_at: string; expires_at: string; t3_status: string | null; title: string | null;
 }
 
@@ -67,8 +65,8 @@ const toWatch = (r: Row): T3McpWatch => ({
   title: r.title ?? undefined, t3Status: r.t3_status ?? undefined, status: r.status, attempts: r.attempts, createdAt: r.created_at, updatedAt: r.updated_at, expiresAt: r.expires_at,
 });
 
-const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
+export const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+export const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
 /** The JSON payload of an MCP tool result: `structuredContent`, a JSON text block, or the object itself. */
 export function t3McpPayload(raw: unknown): Record<string, unknown> | undefined {
@@ -114,7 +112,7 @@ export function t3LaunchInfo(raw: unknown): {
 /** Statuses a launch can return that mean nothing is running, so there is nothing to watch. */
 export const T3_IDLE_STATUSES = new Set(["idle", "completed", "failed", "cancelled", "canceled", "error"]);
 
-export type T3RunOutcome = { watch: Exclude<T3McpWatchStatus, "watching" | "timed_out">; t3Status: string };
+export type T3RunOutcome = { watch: Exclude<T3CodeWatchStatus, "watching" | "timed_out">; t3Status: string };
 
 const COMPLETED = new Set(["completed", "complete", "succeeded", "success", "done", "finished", "settled", "idle"]);
 const FAILED = new Set(["failed", "failure", "error", "errored"]);
@@ -164,13 +162,9 @@ const runIdOf = (r: Record<string, unknown>) => str(r.runId) ?? str(r.id);
  * Whether a `t3_thread_read` payload shows the T3 thread still doing work —
  * an active run (possibly a follow-up of `watchedRunId`), delegated children,
  * a thread wait, or background tasks. A thread that is waiting for the user is
- * not "active": that is a settled state Helm should hear about.
+ * not "active": that is a settled state Helm should hear about. `runId` is the
+ * run to follow next, when the read names one.
  */
-export function t3ThreadStillActive(readPayload: Record<string, unknown> | undefined, watchedRunId?: string): boolean {
-  return t3ActiveRun(readPayload, watchedRunId).active;
-}
-
-/** {@link t3ThreadStillActive} plus the run id to follow next, when the read names one. */
 export function t3ActiveRun(readPayload: Record<string, unknown> | undefined, watchedRunId?: string): { active: boolean; runId?: string } {
   if (!readPayload) return { active: false };
   const thread = isRecord(readPayload.thread) ? readPayload.thread : readPayload;
@@ -347,7 +341,7 @@ export class T3McpWatcher {
     await Promise.all(loops.map((loop) => loop.done.catch(() => undefined)));
   }
 
-  list(status?: T3McpWatchStatus): T3McpWatch[] {
+  list(status?: T3CodeWatchStatus): T3McpWatch[] {
     const rows = status
       ? this.deps.core.db.all<Row>("SELECT * FROM t3_mcp_watches WHERE status = ? ORDER BY created_at", status)
       : this.deps.core.db.all<Row>("SELECT * FROM t3_mcp_watches ORDER BY created_at");
@@ -417,7 +411,7 @@ export class T3McpWatcher {
    * on the same (server, T3 thread, Helm thread) is left to its loop. Callers check {@link findLatest}
    * first: only `t3_thread_launch` / `t3_thread_send` may link a new T3 thread.
    */
-  recordObserved(input: T3McpWatchInput & { status: Exclude<T3McpWatchStatus, "watching">; t3Status: string }): T3McpWatch {
+  recordObserved(input: T3McpWatchInput & { status: Exclude<T3CodeWatchStatus, "watching">; t3Status: string }): T3McpWatch {
     const active = this.findWatching(input.serverName, input.t3ThreadId, input.helmThreadId);
     if (active) return active;
     const now = new Date(this.now()).toISOString();
@@ -657,7 +651,7 @@ export class T3McpWatcher {
 
   private async finish(
     watch: T3McpWatch,
-    status: Exclude<T3McpWatchStatus, "watching">,
+    status: Exclude<T3CodeWatchStatus, "watching">,
     info: { t3Status: string; note?: string },
     readPayload?: Record<string, unknown>,
   ): Promise<void> {

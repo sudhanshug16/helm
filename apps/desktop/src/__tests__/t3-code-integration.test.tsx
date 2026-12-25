@@ -1,25 +1,15 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeStatus, type Project } from "@helm/protocol";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { type HelmState } from "../store/useHelmStore";
 import {
   adoptT3Server, connectInput, connectT3Server, emptyConnectForm, hasCustomT3Overrides, loadT3Code, mappingIssue, saveT3Code, setT3Enabled,
   t3Draft, t3NeedsAuth, t3SavePatch, t3StatusBadge, t3StatusSummary, T3CodeIntegrationPanel, type T3CodeDraft, type T3CodeSnapshot,
 } from "../components/T3CodeIntegrationPanel";
 import { IntegrationsSettings } from "../views/SystemIntegrations";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const jalebi = { id: "t3code_jalebi", name: "T3 Code", url: "http://100.75.158.99:3773/mcp", transport: "http" as const, enabled: true };
 const notConfigured: T3CodeStatus = T3CodeStatus.parse({ connected: false, error: "No T3 Code MCP server is connected." });
@@ -235,7 +225,6 @@ describe("Settings → Integrations", () => {
     const html = renderToStaticMarkup(<IntegrationsSettings />);
     expect(html).toContain("Event connectors");
     expect(html).toContain("Routing rules");
-    expect(html).toContain("<h2 class=\"text-sm font-semibold text-fg\">T3 Code</h2>");
     expect(html.indexOf("Routing rules")).toBeLessThan(html.indexOf(">T3 Code<"));
     expect(html.indexOf(">T3 Code<")).toBeLessThan(html.indexOf("Recent events"));
   });

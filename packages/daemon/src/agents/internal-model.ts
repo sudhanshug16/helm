@@ -1,6 +1,5 @@
 import {
   ACP_DEFAULT_MODEL,
-  INTERNAL_CLOUD_DEFAULT_MODELS,
   INTERNAL_MODEL_DEFAULT_CODEX_MODEL,
   InternalModelConfig,
   type InternalCloudProvider,
@@ -142,5 +141,3 @@ export function repairPrompt(user: string, reply: string, error: string): string
     "Reply again with only the corrected JSON, with no prose and no code fences.",
   ].join("\n");
 }
-
-export const cloudDefaultModel = (provider: InternalCloudProvider): string => INTERNAL_CLOUD_DEFAULT_MODELS[provider];

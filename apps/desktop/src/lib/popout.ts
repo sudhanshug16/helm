@@ -58,11 +58,7 @@ export function normalizePopoutKey(raw: string | null | undefined): PopoutKey | 
 
 /** The pop-out a shell window was opened for (`?popout=<key>`), if any. */
 export function popoutTargetFromSearch(search: string): PopoutTarget | undefined {
-  try {
     return parsePopoutKey(new URLSearchParams(search).get(POPOUT_QUERY_PARAM));
-  } catch {
-    return undefined;
-  }
 }
 
 /** Pop-outs that host native tab views (a Web App, or the Browser). */

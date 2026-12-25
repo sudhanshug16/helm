@@ -1,6 +1,5 @@
-import type { ProjectId, SecretRequest, Task, Thread, WebApp } from "@helm/protocol";
+import type { SecretRequest, Task, Thread, WebApp } from "@helm/protocol";
 import { sidebarRecentChats } from "./chat-list";
-import { matchesProject } from "./presentation";
 
 /**
  * What a role / thread / task is waiting on from the owner: secure-input requests. (High-impact actions no
@@ -63,17 +62,6 @@ export function anyTaskWaiting({ secretRequests }: Pending, tasks: readonly Pick
   const pending = secretRequests.filter((item) => item.status === "pending" && (item.taskId || item.threadId));
   if (!pending.length) return false;
   return tasks.some((task) => pending.some((item) => item.taskId === task.id || (!!task.threadId && item.threadId === task.threadId)));
-}
-
-/**
- * Board tasks waiting on a human: product questions (`needs_decision`) and UX PRs ready for
- * review. Scoped to the active project lens, newest activity first.
- */
-export function tasksNeedingYou(tasks: readonly Task[], activeProjectId: ProjectId | null): Task[] {
-  return tasks
-    .filter((task) => matchesProject(task.projectId, activeProjectId)
-      && (task.status === "needs_decision" || (task.status === "ready" && !!task.pr?.hasUxChanges)))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /**

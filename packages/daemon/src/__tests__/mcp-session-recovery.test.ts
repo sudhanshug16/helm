@@ -7,7 +7,6 @@ function statefulMcpServer() {
   let activeSession = "sess-1";
   let sessionSeq = 1;
   let initCount = 0;
-  let toolCallCount = 0;
   let failAllAfterInit = false;
   const requests: { method: string; sessionId: string | null }[] = [];
 
@@ -39,7 +38,6 @@ function statefulMcpServer() {
       );
     }
     if (body.method === "tools/call") {
-      toolCallCount++;
       return new Response(
         JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: `ok:${activeSession}:${String(body.params?.name)}` }] } }),
         { status: 200, headers: { "content-type": "application/json" } },
@@ -54,7 +52,6 @@ function statefulMcpServer() {
     restart: () => { activeSession = `restarted-${++sessionSeq}`; },
     setFailAllAfterInit: (v: boolean) => { failAllAfterInit = v; },
     get initCount() { return initCount; },
-    get toolCallCount() { return toolCallCount; },
   };
 }
 

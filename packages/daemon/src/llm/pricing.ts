@@ -14,7 +14,7 @@ export interface Price {
  * List prices (USD / MTok). Anthropic rows are first-party API rates as of
  * 2026-12; OpenAI / Gemini rows are published list prices at time of writing.
  * Override or extend at runtime with `HELM_MODEL_PRICING` (JSON object keyed
- * by model id) or `LlmRouter.setPricing`.
+ * by model id).
  */
 export const DEFAULT_PRICING: Record<string, Price> = {
   // Anthropic
@@ -50,12 +50,10 @@ export const DEFAULT_PRICING: Record<string, Price> = {
   "gemini-2.5-pro": { input: 1.25, output: 10, cacheRead: 0.31, cacheWrite: 1.25 },
   "gemini-2.5-flash": { input: 0.3, output: 2.5, cacheRead: 0.075, cacheWrite: 0.3 },
   "gemini-2.5-flash-lite": { input: 0.1, output: 0.4, cacheRead: 0.025, cacheWrite: 0.1 },
-  // Deterministic test provider
-  "mock-model": { input: 1, output: 2 },
 };
 
-/** Normalize vendor-prefixed / date-suffixed ids: `anthropic/claude-opus-5-5` → `claude-opus-5-5`. */
-const normalize = (model: string): string => model.toLowerCase().replace(/^.*\//, "").replace(/^models\//, "");
+/** Drop vendor / path prefixes: `anthropic/claude-opus-5-5` → `claude-opus-5-5`. */
+const normalize = (model: string): string => model.toLowerCase().replace(/^.*\//, "");
 
 /** Exact match first, then the longest table key that prefixes the model id. */
 export function lookupPrice(model: string, table: Record<string, Price> = DEFAULT_PRICING): Price | undefined {

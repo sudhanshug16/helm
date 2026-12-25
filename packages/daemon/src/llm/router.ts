@@ -1,7 +1,7 @@
 import type { ModelProvider } from "@helm/protocol";
 import type { SecretStore } from "../secrets";
 import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
-import { AnthropicProvider, type AnthropicOptions } from "./providers/anthropic";
+import { AnthropicProvider } from "./providers/anthropic";
 import { GeminiProvider } from "./providers/gemini";
 import { ChatCompletionsProvider, OpenAIResponsesProvider } from "./providers/openai";
 import { LlmError, type LlmProvider, type LlmRequest, type LlmResult } from "./types";
@@ -9,17 +9,12 @@ import { LlmError, type LlmProvider, type LlmRequest, type LlmResult } from "./t
 export * from "./types";
 export { estimateCostUsd, lookupPrice, DEFAULT_PRICING, type Price } from "./pricing";
 export { MockLlmProvider, type MockTurn, type MockScript } from "./providers/mock";
-export { AnthropicProvider } from "./providers/anthropic";
-export { OpenAIResponsesProvider, ChatCompletionsProvider } from "./providers/openai";
-export { GeminiProvider } from "./providers/gemini";
 
 export interface LlmRouterOptions {
   secrets: SecretStore;
   fetch?: typeof fetch;
   /** Replace or add providers by id (tests register a `MockLlmProvider` as `anthropic`). */
   providers?: Partial<Record<ModelProvider | string, LlmProvider>>;
-  pricing?: Record<string, Price>;
-  anthropic?: AnthropicOptions;
   /**
    * Helm Hub LLM proxy: when it returns an override for a provider, requests whose model
    * config has no explicit `baseUrl` go to the hub proxy with the hub API key.
@@ -38,13 +33,13 @@ const HUB_PROXIED: ReadonlySet<string> = new Set<HubProxiedLlmProvider>(["anthro
  */
 export class LlmRouter {
   private readonly providers = new Map<string, LlmProvider>();
-  private pricing: Record<string, Price>;
+  private readonly pricing: Record<string, Price>;
   private readonly fetchImpl: typeof fetch;
 
   constructor(private readonly opts: LlmRouterOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
-    this.pricing = { ...DEFAULT_PRICING, ...envPricing(), ...opts.pricing };
-    this.register(new AnthropicProvider(opts.anthropic));
+    this.pricing = { ...DEFAULT_PRICING, ...envPricing() };
+    this.register(new AnthropicProvider());
     this.register(new OpenAIResponsesProvider());
     this.register(new GeminiProvider());
     this.register(new ChatCompletionsProvider("openrouter"));
@@ -52,16 +47,8 @@ export class LlmRouter {
     for (const [id, p] of Object.entries(opts.providers ?? {})) if (p) this.providers.set(id, p);
   }
 
-  register(provider: LlmProvider, id = provider.id): void {
-    this.providers.set(id, provider);
-  }
-
-  provider(id: string): LlmProvider | undefined {
-    return this.providers.get(id);
-  }
-
-  setPricing(table: Record<string, Price>): void {
-    this.pricing = { ...this.pricing, ...table };
+  register(provider: LlmProvider): void {
+    this.providers.set(provider.id, provider);
   }
 
   async complete(req: LlmRequest): Promise<LlmResult> {

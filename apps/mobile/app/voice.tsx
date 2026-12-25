@@ -9,6 +9,7 @@ import type {
   DictationConfig, DictationConfigPatch, DictationHistoryEntry, DictationPolishProvider, DictationProvider,
   GeminiTranscribeMode, SarvamOutputMode,
 } from "@helm/protocol";
+import { formatElapsed } from "../src/components/ThreadPrimitives";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, Feedback, Panel, SectionHeader, SegmentedControl, StatusDot,
   VoiceWaveform, monoFont, useUi,
@@ -26,11 +27,6 @@ const MODES = [{ value: "dictate", label: "Dictate" }, { value: "agent", label: 
 
 
 const threadRoute = (id: string) => `/thread/${id}` as Href;
-
-function formatClock(ms: number) {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
-}
 
 function formatWhen(iso: string) {
   const date = new Date(iso);
@@ -131,28 +127,22 @@ export default function VoiceScreen() {
 
   useEffect(() => setLanguage(config?.language ?? ""), [config?.language]);
 
-  const loadRoles = useCallback(async () => {
-    if (pod.getSnapshot().state !== "online") return;
-  }, [pod]);
-
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
       await Promise.all([
         bridge.refreshCapabilities().catch(() => undefined),
         pod.getSnapshot().state === "online" ? controller.loadConfig() : Promise.resolve(null),
-        loadRoles(),
       ]);
     } finally {
       setRefreshing(false);
     }
-  }, [bridge, controller, loadRoles, pod]);
+  }, [bridge, controller, pod]);
 
   useEffect(() => {
     if (!online) return;
     if (!controller.getSnapshot().config) void controller.loadConfig();
-    void loadRoles();
-  }, [connection.revision, controller, loadRoles, online]);
+  }, [connection.revision, controller, online]);
 
   async function act(key: string, task: () => Promise<unknown>, message?: string) {
     if (busy) return;
@@ -325,7 +315,7 @@ export default function VoiceScreen() {
                           await bridge.requestPermission("overlay");
                           return;
                         }
-                        const result = await bridge.startVoiceOverlay(false);
+                        const result = await bridge.startVoiceOverlay();
                         if (!result.ok) throw new Error(result.error ?? "The bubble could not start");
                       }, capabilities?.overlayPermission ? "Floating bubble started" : undefined)} />
                   )}
@@ -377,7 +367,7 @@ export default function VoiceScreen() {
               </Pressable>
               <Text style={[s.label, { color: recording ? c.red : c.muted }]}>
                 {!connection.url ? "Pair a pod to transcribe"
-                  : recording ? `Recording · ${formatClock(dictation.durationMs)}`
+                  : recording ? `Recording · ${formatElapsed(dictation.durationMs)}`
                     : dictation.phase === "transcribing" ? "Transcribing…"
                       : dictation.phase === "sending" ? "Sending to your agent…"
                         : dictation.mode === "agent" ? "Tap to talk to your agent" : "Tap to dictate"}
@@ -385,7 +375,7 @@ export default function VoiceScreen() {
               {recording ? (
                 <>
                   <View style={{ flexDirection: "row", width: "100%" }}>
-                    <VoiceWaveform level={dictation.level} active color={dictation.mode === "agent" ? c.violet : c.accent} height={36} />
+                    <VoiceWaveform level={dictation.level} color={dictation.mode === "agent" ? c.violet : c.accent} height={36} />
                   </View>
                   <View style={s.actions}>
                     <Button label="Cancel" onPress={() => void controller.cancelRecording()} />
@@ -528,7 +518,7 @@ export default function VoiceScreen() {
                       <View key={entry.id} style={[s.panel, { gap: 8, padding: 14 }]}>
                         <View style={s.spread}>
                           <Text style={s.muted}>{formatWhen(entry.createdAt)}{entry.appName ? ` · ${entry.appName}` : ""}</Text>
-                          <Text style={s.muted}>{formatClock(entry.durationMs)}</Text>
+                          <Text style={s.muted}>{formatElapsed(entry.durationMs)}</Text>
                         </View>
                         <View style={s.actions}>
                           <Chip label={entry.provider || "unknown"} tone="accent" selected />

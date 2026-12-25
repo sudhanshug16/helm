@@ -12,7 +12,6 @@ export function parseJson<T>(text: string | null | undefined, fallback: T): T {
 export const toJson = (value: unknown): string => JSON.stringify(value ?? null);
 
 export const bool = (v: number | boolean | null | undefined): boolean => v === true || v === 1;
-export const int01 = (v: boolean | undefined | null): number => (v ? 1 : 0);
 
 /** `null` → `undefined`, so optional protocol fields are omitted rather than null. */
 export const opt = <T>(v: T | null | undefined): T | undefined => (v === null || v === undefined ? undefined : v);

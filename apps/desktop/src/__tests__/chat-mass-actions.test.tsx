@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentId, type AgentRole, type AgentRun, type Thread, type ThreadId } from "@helm/protocol";
 import { dockBadgeCount } from "../lib/attention";
@@ -10,20 +10,9 @@ import {
 import { AgentsNav } from "../components/SidebarNav";
 import { AgentsView, ChatListToolbar, ChatMassActionBar } from "../views/AgentsView";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot, so patch that too. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const roleId = newId("agent") as AgentId;
 const role = { id: roleId, name: "Helm", slug: "orchestrator", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole;
@@ -212,11 +201,9 @@ describe("sidebar: recent chats nested under Chat", () => {
     const run = { id: newId("run"), threadId: live.id, agentId: roleId, status: "running" } as unknown as AgentRun;
     renderState({ roles: [role], defaultRoleId: roleId, threads: [main, chat("Read"), ...unread], runs: [run], section: "agents", threadId: unread[5]!.id });
     const html = renderToStaticMarkup(<AgentsNav />);
-    expect(html).toContain('class="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2"');
     expect(html.match(/data-sidebar-chat="/g)).toHaveLength(5);
     expect(html).not.toContain(">Read<");
     expect(html).not.toContain(">Main<");
-    expect(html.match(/h-\[26px\]/g)?.length).toBe(5);
     expect(html).toMatch(new RegExp(`data-sidebar-chat="${unread[5]!.id}"[^>]*class="[^"]*bg-active`));
     // The open nested chat carries the highlight, not the Chat row (like Browser tabs).
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);

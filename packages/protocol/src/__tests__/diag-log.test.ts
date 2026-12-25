@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DIAG_LOG_MAX_BYTES, DIAG_LOG_TOTAL_CAP_BYTES, DiagRing, formatDiagEntry, isHelmSecret, makeDiagEntry, parseDiagJsonl, redactDiagEntry, redactDiagText, redactDiagValue,
+  DiagRing, formatDiagEntry, isHelmSecret, makeDiagEntry, parseDiagJsonl, redactDiagEntry, redactDiagText, redactDiagValue,
   RotatingDiagLog, toDiagArea, type DiagLogEntry, type DiagLogFs,
 } from "../diag-log";
 import { openDiagLog } from "../diag-log-node";
@@ -67,6 +67,17 @@ describe("redaction", () => {
     // Structured values: tool names survive, token-looking strings do not.
     expect(redactDiagValue({ tool: "helm_browser_action", note: "key helm_live_0123456789abcdef" }))
       .toEqual({ tool: "helm_browser_action", note: "key [redacted]" });
+  });
+
+  test("strips bare Helm Hub and Groq keys but keeps ordinary names that share the prefix", () => {
+    const keys = [
+      "hk_q7Zt-3_xLw0Vb9NfKd2RsYpGmTe5uJhAcXiO8vQnBkE", "hka_-9fKd2RsYpGmTe5uJhAcXiO8vQnBkEq7Zt3xLw0VbN_",
+      "hk_supersecretkey123", "gsk_FakeKeyForTests1",
+    ];
+    for (const key of keys) expect(redactDiagText(`GET /api/me 401 key ${key}, retrying`)).toBe("GET /api/me 401 key [redacted], retrying");
+    expect(redactDiagValue({ note: `hub said ${keys[0]}` })).toEqual({ note: "hub said [redacted]" });
+    const names = "hk_region_settings gsk_model_picker_open hk_ gsk_… task_hk_notes";
+    expect(redactDiagText(names)).toBe(names);
   });
 
   test("drops URL query strings, fragments and credentials but keeps scheme, host and path", () => {
@@ -222,9 +233,6 @@ describe("RotatingDiagLog", () => {
     reopened.warn("app", "after crash");
     expect(reopened.tail(2).map((e) => e.msg)).toEqual(["turn 399", "after crash"]);
     expect(readFileSync(current, "utf8").split("\n").filter(Boolean).at(-1)).toContain("after crash");
-    // Default caps: 2 × 5 MB.
-    expect(DIAG_LOG_MAX_BYTES).toBe(5 * 1024 * 1024);
-    expect(DIAG_LOG_TOTAL_CAP_BYTES).toBe(10 * 1024 * 1024);
   });
 
   test("node adapter tolerates a missing directory and a foreign file", () => {

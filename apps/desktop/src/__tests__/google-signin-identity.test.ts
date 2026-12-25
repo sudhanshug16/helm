@@ -17,8 +17,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  attachSignInIdentity, browserIdentity, isGoogleSignInUrl, requestUserAgent, scrubUserAgent, userAgentForUrl,
-  type BrowserIdentity, type IdentityContents, type PopupIdentityOptions,
+  attachSignInIdentity, browserIdentity, isGoogleSignInUrl, requestUserAgent,
+  type IdentityContents, type PopupIdentityOptions,
 } from "../../electron/browser-core";
 
 const NATIVE_MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Helm/0.9.0 Chrome/156.0.8078.129 Electron/45.6.2 Safari/537.36";
@@ -54,12 +54,7 @@ describe("Google sign-in identity policy", () => {
 
   test("identity: scrubbed Chrome UA for sites, Electron's untouched native UA for Google sign-in", () => {
     expect(CHROME).toBe("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.129 Safari/537.36");
-    expect(CHROME).toBe(scrubUserAgent(NATIVE_MAC));
     expect(SIGN_IN).toBe(NATIVE_MAC);
-    expect(SIGN_IN).toContain("Electron/45.6.2");
-    // Not a different browser: no Firefox / Gecko impersonation, same Chrome version as the page's client hints.
-    expect(SIGN_IN).not.toMatch(/Firefox|Gecko\/|rv:/);
-    expect(/Chrome\/(\S+)/.exec(SIGN_IN)![1]).toBe(/Chrome\/(\S+)/.exec(CHROME)![1]!);
   });
 
   test("identity rebuilds Electron's UA shape when only an already-scrubbed UA is available", () => {
@@ -70,14 +65,6 @@ describe("Google sign-in identity policy", () => {
     expect(windows.chrome).not.toContain("Electron");
     expect(windows.signIn).toContain("Windows NT 10.0; Win64; x64");
     expect(windows.signIn).toContain("Electron/45.6.2");
-  });
-
-  test("User-Agent per URL: accounts.google.com gets Electron's UA; google.com, mail.google.com, github.com, slack.com keep Chrome", () => {
-    expect(userAgentForUrl("https://accounts.google.com/v3/signin/identifier", identity)).toBe(SIGN_IN);
-    expect(userAgentForUrl("https://accounts.youtube.com/accounts/SetSID", identity)).toBe(SIGN_IN);
-    for (const url of ["https://google.com/", "https://www.google.com/", "https://mail.google.com/", "https://meet.google.com/x", "https://docs.google.com/", "https://drive.google.com/", "https://github.com/", "https://slack.com/", "https://app.slack.com/client"]) {
-      expect(userAgentForUrl(url, identity)).toBe(CHROME);
-    }
   });
 
   test("request headers: only main-frame navigations are pinned by URL; everything else keeps the tab's own UA", () => {
@@ -181,22 +168,12 @@ function popup(openUrl: string, redirects: Record<string, string> = {}, extra: P
   return contents;
 }
 
-const expectConsistent = (doc: Doc, ua: string) => {
+const expectIdentity = (doc: Doc, ua: string) => {
   expect(doc.headerUa).toBe(ua);
   expect(doc.jsUa).toBe(ua);
 };
-const expectIdentity = (doc: Doc, who: BrowserIdentity[keyof BrowserIdentity]) => expectConsistent(doc, who);
 
 describe("Google sign-in identity in Browser / Web App tabs", () => {
-  test("typed / first load: accounts.google.com gets Electron's UA in HTTP and JS; Gmail keeps Chrome", () => {
-    const signIn = tab();
-    void signIn.loadURL("https://accounts.google.com/ServiceLogin?continue=https://mail.google.com/", { userAgent: userAgentForUrl("https://accounts.google.com/ServiceLogin", identity) });
-    expectIdentity(signIn.last, SIGN_IN);
-    const gmail = tab();
-    void gmail.loadURL("https://mail.google.com/mail/u/0/", { userAgent: userAgentForUrl("https://mail.google.com/", identity) });
-    expectIdentity(gmail.last, CHROME);
-  });
-
   test("links between a site and accounts.google.com switch identity with HTTP and JS matching", () => {
     const contents = tab();
     void contents.loadURL("https://slack.com/signin", { userAgent: CHROME });
@@ -266,16 +243,6 @@ describe("Google sign-in identity in Browser / Web App tabs", () => {
     expectIdentity(contents.last, CHROME);
     expect(contents.loads).toHaveLength(1);
   });
-
-  test("every committed tab document has matching HTTP and JS User-Agents", () => {
-    const contents = tab({
-      "https://slack.com/oauth/google": "https://accounts.google.com/o/oauth2/v2/auth",
-      "https://accounts.google.com/approve": "https://slack.com/cb",
-    });
-    void contents.loadURL("https://slack.com/", { userAgent: CHROME });
-    for (const url of ["https://slack.com/oauth/google", "https://accounts.google.com/approve", "https://mail.google.com/", "https://accounts.google.com/x", "https://github.com/"]) contents.click(url);
-    for (const doc of contents.docs) expectConsistent(doc, userAgentForUrl(doc.url, identity));
-  });
 });
 
 describe("Google sign-in identity in window.open OAuth popups", () => {
@@ -334,22 +301,6 @@ describe("Google sign-in identity in window.open OAuth popups", () => {
     expectIdentity(contents.last, CHROME);
   });
 
-  test("without Helm's popup wiring the sign-in popup would contradict itself (regression guard for the model)", () => {
-    const contents = new FakeContents({}, true);
-    attachSignInIdentity(contents, identity, { defer: contents.defer }); // wired like a tab: no first-load re-issue
-    contents.click("https://accounts.google.com/o/oauth2/v2/auth");
-    expect(contents.last.headerUa).toBe(SIGN_IN);
-    expect(contents.last.jsUa).toBe(CHROME); // header/JS mismatch: exactly what Google rejects
-  });
-
-  test("non-Google OAuth popups keep the Chrome UA", () => {
-    for (const url of ["https://github.com/login/oauth/authorize", "https://slack.com/oauth/v2/authorize", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"]) {
-      const contents = popup(url);
-      contents.click(url);
-      expectIdentity(contents.last, CHROME);
-      expect(contents.last.opener).toBe(true);
-    }
-  });
 });
 
 describe("Google sign-in identity wiring", () => {

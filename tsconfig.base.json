@@ -7,7 +7,6 @@
     "moduleResolution": "bundler",
     "moduleDetection": "force",
     "resolveJsonModule": true,
-    "allowImportingTsExtensions": false,
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "esModuleInterop": true,
@@ -20,11 +19,8 @@
     "noFallthroughCasesInSwitch": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "exactOptionalPropertyTypes": false,
 
     "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true,
     "noEmit": true,
     // Repeat typechecks only re-check what changed. One git-ignored cache per tsconfig.
     "incremental": true,

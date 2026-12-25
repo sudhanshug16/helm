@@ -97,12 +97,6 @@ export class CliRunner {
     return { name: c.name, path, description: c.description, custom: true };
   }
 
-  unregister(name: string): boolean {
-    const ok = this.custom.delete(name);
-    this.persist();
-    return ok;
-  }
-
   private resolvePath(c: { name: string; path?: string }): string | undefined {
     if (c.path) return existsSync(c.path) ? c.path : undefined;
     return which(c.name);
@@ -186,21 +180,4 @@ export class CliRunner {
       durationMs: Math.round(performance.now() - started),
     };
   }
-}
-
-/**
- * Policy tool name for a CLI invocation: `shell.<cli>[.<sub>[.<verb>]]` from
- * the leading word-like positional args, e.g. `gh pr merge 12` →
- * `shell.gh.pr.merge` (risk-classified as a merge), `git status` → `shell.git.status`.
- */
-export function cliPolicyName(cli: string, args: readonly string[]): string {
-  const clean = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-  const parts: string[] = [clean(cli)];
-  for (const a of args) {
-    if (parts.length >= 3) break;
-    if (a.startsWith("-")) break;
-    if (!/^[a-z][a-z0-9-]*$/.test(a)) break;
-    parts.push(clean(a));
-  }
-  return `shell.${parts.join(".")}`;
 }

@@ -15,7 +15,6 @@ import {
   textToRichTextBlocks,
   toSlackMrkdwn,
   type CompactSlackFile,
-  type CompactSlackMessage,
   type SlackTarget,
 } from "./compact";
 import type { SlackCredentials, SlackSessionStore } from "./session";
@@ -47,7 +46,6 @@ export interface SlackWorkspaceClientOptions {
   apiBaseUrl?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
-  timeoutMs?: number;
 }
 
 export interface SlackDownloadedFile {
@@ -164,7 +162,7 @@ export class SlackWorkspaceClient {
           method: "POST",
           headers,
           body,
-          signal: AbortSignal.timeout(this.opts.timeoutMs ?? 20_000),
+          signal: AbortSignal.timeout(20_000),
         });
       } catch (e) {
         const name = (e as { name?: string })?.name;
@@ -904,7 +902,6 @@ export class SlackWorkspaceClient {
     }
     let invited: string[] = [];
     if (input.users?.length) {
-      invited = [];
       for (const u of input.users) invited.push(await this.resolveUserId(creds, u));
       await this.call(creds, "conversations.invite", { channel, users: invited.join(",") });
     } else if (input.action === "invite") {
@@ -1021,5 +1018,4 @@ async function readCapped(res: Response, maxBytes: number): Promise<Uint8Array> 
   return out;
 }
 
-export type { CompactSlackMessage };
 export const slackFilesDir = (dataDir: string) => join(dataDir, "slack-files");

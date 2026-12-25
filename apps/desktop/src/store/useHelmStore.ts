@@ -476,10 +476,6 @@ interface HelmStore extends Snapshot {
   popOutTarget(key: PopoutKey): Promise<void>;
   /** Close a target's pop-out window and show it in the main window again. */
   dockTarget(key: PopoutKey): Promise<void>;
-  /** Pop a Web App out into its own standalone OS window (or focus it if already popped out). */
-  popOutWebApp(appId: string): Promise<void>;
-  /** Dock a popped-out Web App back into Helm's main window. */
-  dockWebApp(appId: string): Promise<void>;
   /** Basic browser features (persisted via Electron BrowserStorage & ExtensionManager). */
   browserBookmarks: BrowserBookmark[];
   browserDownloads: BrowserDownloadItem[];
@@ -1438,8 +1434,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { poppedOut } = await native.dockApp(target.appId);
       set((state) => poppedOutState([...state.poppedOutTargets.filter((item) => parsePopoutKey(item)?.kind !== "app"), ...poppedOut.map(popoutKeyForApp)]));
     },
-    popOutWebApp: (appId) => get().popOutTarget(popoutKeyForApp(appId)),
-    dockWebApp: (appId) => get().dockTarget(popoutKeyForApp(appId)),
     // `taskId` is the Board's open task: it only shows while `section === "board"`, so leaving the Board keeps it and
     // coming back restores the task exactly as it was. Only `openTask()` (close) or a Back / Forward step clears it.
     navigate: (section) => set({ section, ...settleNavScope(isScopedSection(section) ? "item" : "global") }),
@@ -2331,7 +2325,7 @@ export async function markThreadRead(threadId: ThreadId) {
 export function navWorld(state: HelmState): NavWorld {
   return {
     webApps: state.webApps, browserTabs: state.browserTabs, activeAppTabs: state.activeAppTabs,
-    tasks: state.tasks, history: state.history, roles: state.roles, threads: state.threads,
+    tasks: state.tasks, history: state.history, threads: state.threads,
   };
 }
 

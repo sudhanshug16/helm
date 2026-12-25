@@ -1,5 +1,5 @@
 /**
- * Point & Ask geometry: drag detection, rect normalisation and clamped placement of the floating
+ * Point & Ask geometry: clamped placement of the floating
  * composer / mini-chat so it never renders off-screen near display edges. Pure (unit-tested).
  */
 import type { PointRect } from "./point-context";
@@ -29,20 +29,6 @@ export function popoverWindowSize(card: PointSize, pad = POINT_POPOVER_PAD): Poi
 export function composeCardHeight(requested: unknown): number {
   const value = typeof requested === "number" && Number.isFinite(requested) ? Math.round(requested) : POINT_COMPOSE_CARD.height;
   return Math.min(POINT_COMPOSE_CARD_MAX_HEIGHT, Math.max(POINT_COMPOSE_CARD.height, value));
-}
-
-/** A press that moved more than this many px is a drag-to-select, not a click. */
-export const DRAG_THRESHOLD_PX = 8;
-
-export function isDrag(start: PointXY, end: PointXY, threshold = DRAG_THRESHOLD_PX): boolean {
-  return Math.hypot(end.x - start.x, end.y - start.y) > threshold;
-}
-
-/** Rect spanning two corners, whatever direction the drag went. */
-export function rectFromPoints(a: PointXY, b: PointXY): PointRect {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  return { x, y, width: Math.abs(b.x - a.x), height: Math.abs(b.y - a.y) };
 }
 
 /** Intersection of two rects (zero-size when they do not overlap). */

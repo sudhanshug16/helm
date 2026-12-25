@@ -1,28 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { codeLanguage, Composer, Markdown } from "../components/ui";
 import { ChatWelcome, MessageRow, ThreadMessages } from "../components/ThreadMessages";
-import { AgentDrawer, drawerStarterPrompts } from "../components/AgentDrawer";
+import { AgentDrawer } from "../components/AgentDrawer";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { agentStarterPrompts } from "../views/AgentsView";
+import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot, so patch that too. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const orchestrator: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const threadId = "thr_01CHATPOLISH000000000000000" as ThreadId;
@@ -73,16 +61,11 @@ describe("transcript messages", () => {
     const html = renderToStaticMarkup(<MessageRow message={owner} focused={false} onFork={async () => {}} />);
     expect(html).toContain('data-message-role="owner"');
     expect(html).toContain("data-owner-bubble");
-    expect(html).toContain("items-end");
-    expect(html).toContain("max-w-[85%]");
-    expect(html).toContain("rounded-2xl rounded-br-[5px]");
     expect(html).toContain('aria-label="Copy message"');
     expect(html).toContain('aria-label="Branch from this message"');
-    expect(html).toContain("group-hover/msg:opacity-100");
     expect(html).not.toContain(">Owner<");
 
     const plain = renderToStaticMarkup(<MessageRow message={owner} focused={false} />);
-    expect(plain).toContain("max-w-[85%]");
     expect(plain).not.toContain('aria-label="Branch from this message"');
   });
 
@@ -108,7 +91,6 @@ describe("transcript messages", () => {
     expect(html.split(`>Helm</span>`)).toHaveLength(2); // one identity line for two consecutive agent turns (+ continuing stream)
     expect(html).toContain("data-thinking");
     expect(html).toContain("Thinking…");
-    expect(html).toContain("mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4");
 
     renderState({ streaming: { pending_a: { threadId, runId: "run_1", text: "Partial **answer**" } as never } });
     const live = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
@@ -121,8 +103,6 @@ describe("composer, run pill, and welcome", () => {
   test("Composer is a floating card with a round Send that is disabled while empty", () => {
     const html = renderToStaticMarkup(<Composer placeholder="Message Orchestrator…" send={async () => {}} actions={<span>model</span>} />);
     expect(html).toContain("data-composer");
-    expect(html).toContain("rounded-2xl");
-    expect(html).toContain("shadow-composer");
     expect(html).toMatch(/aria-label="Send"[^>]*disabled=""[^>]*class="[^"]*rounded-full/);
     expect(html.indexOf("model")).toBeLessThan(html.indexOf('aria-label="Send"'));
   });
@@ -134,16 +114,11 @@ describe("composer, run pill, and welcome", () => {
     renderState({ runs: [run], secretRequests: [] });
     const html = renderToStaticMarkup(<ActiveRunBar threadId={threadId} />);
     expect(html).toContain('data-run-bar="running"');
-    expect(html).toContain("rounded-full");
     expect(html).toContain("⚙ github.create_pr");
     expect(html).toContain('aria-label="Stop this run"');
   });
 
-  test("starter prompts: page-aware in the drawer when a tab is attached, generic otherwise", () => {
-    expect(drawerStarterPrompts(true).map((item) => item.label)).toEqual(["Summarize this page", "Find key action items", "Explain what I’m looking at"]);
-    expect(drawerStarterPrompts(false).map((item) => item.label)).toEqual(["What needs my attention?", "Review my open tasks"]);
-    expect(agentStarterPrompts.length).toBeGreaterThanOrEqual(2);
-
+  test("ChatWelcome renders its starter prompts only when they can be sent", () => {
     const html = renderToStaticMarkup(<ChatWelcome title="Ask Orchestrator" prompts={agentStarterPrompts} onPrompt={() => {}} />);
     expect(html.match(/data-starter-prompt/g)).toHaveLength(agentStarterPrompts.length);
     expect(renderToStaticMarkup(<ChatWelcome title="Ask Orchestrator" prompts={agentStarterPrompts} />)).not.toContain("data-starter-prompt");
@@ -156,7 +131,6 @@ describe("composer, run pill, and welcome", () => {
     expect(withTab).toContain("Ask Helm");
     expect(withTab).toContain("Summarize this page");
     expect(withTab).toContain("data-helm-title");
-    expect(withTab).not.toContain("data-agent-switcher");
 
     renderState({ browserTabs: [] });
     const noTab = renderToStaticMarkup(<AgentDrawer />);

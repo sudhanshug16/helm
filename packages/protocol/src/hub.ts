@@ -286,8 +286,6 @@ export type HubUsageSummaryRow = z.infer<typeof HubUsageSummaryRowSchema>;
 /* Usage analytics (GET /api/usage/analytics, GET /api/usage/logs)             */
 /* -------------------------------------------------------------------------- */
 
-export const HubUsageUpstreamSchema = z.enum(["cliproxyapi", "direct", ""]);
-export type HubUsageUpstream = z.infer<typeof HubUsageUpstreamSchema>;
 export const HubUsageBucketSchema = z.enum(["hour", "day"]);
 export type HubUsageBucket = z.infer<typeof HubUsageBucketSchema>;
 

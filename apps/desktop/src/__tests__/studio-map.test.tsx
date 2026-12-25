@@ -215,7 +215,7 @@ describe("StudioMap pin resolution & Google Maps directions", () => {
 
     const driving = buildGoogleMapsDirectionsUrl(stops, "driving");
     expect(driving).toBeDefined();
-    expect(driving?.waypointCount).toBe(MAX_GOOGLE_WAYPOINTS);
+    expect(new URL(driving!.url).searchParams.get("waypoints")!.split("|")).toHaveLength(MAX_GOOGLE_WAYPOINTS);
     expect(driving?.omittedWaypoints).toBe(2);
     expect(driving?.transitOmittedWaypoints).toBe(false);
     // Strict privacy check: no labels, categories, or raw row fields in URL.

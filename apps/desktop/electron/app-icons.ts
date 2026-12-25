@@ -25,12 +25,12 @@ export interface AppIconCacheOptions {
   rasterize?: (dataUrl: string, size: number) => Promise<string | undefined>;
   /** Max cached icons (LRU). */
   maxEntries?: number;
-  /** Background fetch timeout per URL. */
-  fetchTimeoutMs?: number;
-  /** How long a failed URL is skipped before retrying. */
-  failureTtlMs?: number;
 }
 
+/** Background fetch timeout per URL. */
+const FETCH_TIMEOUT_MS = 6_000;
+/** How long a failed URL is skipped before retrying. */
+const FAILURE_TTL_MS = 60_000;
 const MAX_ICON_BYTES = 2 * 1024 * 1024;
 const RASTER_MIME: Partial<Record<ImageKind, string>> = {
   svg: "image/svg+xml",
@@ -49,14 +49,10 @@ export class AppIconCache {
   private readonly failures = new Map<string, number>();
   private readonly inflight = new Map<string, Promise<ResolvedAppIcon | undefined>>();
   private readonly maxEntries: number;
-  private readonly fetchTimeoutMs: number;
-  private readonly failureTtlMs: number;
   private disposed = false;
 
   constructor(private readonly opts: AppIconCacheOptions = {}) {
     this.maxEntries = opts.maxEntries ?? 64;
-    this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 6_000;
-    this.failureTtlMs = opts.failureTtlMs ?? 60_000;
   }
 
   /** Synchronous cache lookup for a single URL. */
@@ -138,11 +134,11 @@ export class AppIconCache {
     const task = this.fetchAndDecode(url)
       .then((icon) => {
         if (icon && !this.disposed) this.store(icon);
-        else this.failures.set(url, Date.now() + this.failureTtlMs);
+        else this.failures.set(url, Date.now() + FAILURE_TTL_MS);
         return icon;
       })
       .catch(() => {
-        this.failures.set(url, Date.now() + this.failureTtlMs);
+        this.failures.set(url, Date.now() + FAILURE_TTL_MS);
         return undefined;
       })
       .finally(() => { this.inflight.delete(url); });
@@ -185,7 +181,7 @@ export class AppIconCache {
       mime = decoded.mime;
     } else if (/^https?:\/\//i.test(url)) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.fetchTimeoutMs);
+      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
       try {
         const res = await (this.opts.fetchUrl ? this.opts.fetchUrl(url, controller.signal) : fetch(url, { signal: controller.signal }));
         if (!res.ok) return undefined;

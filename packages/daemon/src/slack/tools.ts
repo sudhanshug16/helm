@@ -1,4 +1,3 @@
-import type { RiskClass } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmTool, ToolRegistry } from "../agents/tool-registry";
 import type { SlackWorkspaceClient } from "./client";
@@ -8,12 +7,12 @@ const Workspace = z.string().trim().min(1).optional()
 const Target = z.string().trim().min(1)
   .describe("Slack message/thread URL, channel (#general or C…), DM (@handle, email, U…)");
 
-/** Read tools: auto-approved (`read` risk) and advertised as read-only. */
+/** Read tools: advertised as read-only. */
 export const SLACK_READ_TOOLS = [
   "slack_workspaces", "slack_channels", "slack_users", "slack_read", "slack_search", "slack_unreads",
   "slack_file_download", "slack_drafts_list", "slack_scheduled_list", "slack_canvas_read",
 ] as const;
-/** Side-effecting tools: policy-gated. */
+/** Side-effecting tools. */
 export const SLACK_WRITE_TOOLS = [
   "slack_send", "slack_edit", "slack_delete", "slack_react", "slack_draft_write", "slack_scheduled_cancel",
   "slack_channel_manage", "slack_canvas_write",
@@ -23,20 +22,19 @@ export const SLACK_WRITE_TOOLS = [
  * Helm-native Slack tools backed by the owner's signed-in Helm Desktop Slack
  * session (or the Events connector's bot token). Registered in the canonical
  * tool registry, so every Helm agent and the `/mcp` server get the same
- * surface: reads are auto-approved, writes go through the policy engine.
+ * surface. Calls run directly, without asking for approval.
  */
 export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClient): void {
   const enabled = () => client.session.available;
   const disabledMessage = "Slack is not connected. Sign in to Slack in Helm (Settings → Integrations → Slack Workspace Tools) to use Slack tools.";
-  const read = <I>(tool: Omit<HelmTool<I>, "readOnly" | "riskClass" | "enabled">) =>
+  const read = <I>(tool: Omit<HelmTool<I>, "readOnly" | "enabled">) =>
     reg.register<I>({
       ...tool,
       readOnly: true,
-      riskClass: "read",
       enabled,
       disabledMessage,
     });
-  const write = <I>(tool: Omit<HelmTool<I>, "readOnly" | "enabled"> & { riskClass: RiskClass | ((input: I) => RiskClass | undefined) }) =>
+  const write = <I>(tool: Omit<HelmTool<I>, "readOnly" | "enabled">) =>
     reg.register<I>({ ...tool, readOnly: false, enabled, disabledMessage });
 
   read({
@@ -44,7 +42,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Slack workspaces",
     description: "List the Slack workspaces Helm can act in (from the owner's Helm browser session) and who you are in each. Pass test: true to verify each session with auth.test.",
     input: z.object({ test: z.boolean().default(false) }),
-    policyName: "slack.workspaces",
     run: async (i) => {
       const status = client.session.status();
       return { ...status, ...(i.test ? { test: await client.testAll() } : {}) };
@@ -62,8 +59,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       limit: z.number().int().min(1).max(1000).default(100),
       includeArchived: z.boolean().default(false),
     }),
-    policyName: "slack.channels",
-    target: (i) => i.workspace ?? "",
     run: (i) => client.listChannels(i),
   });
 
@@ -77,8 +72,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       query: z.string().optional(),
       limit: z.number().int().min(1).max(500).default(50),
     }),
-    policyName: "slack.users",
-    target: (i) => i.user ?? i.query ?? "",
     run: (i) => (i.user ? client.getUser({ workspace: i.workspace, user: i.user }) : client.listUsers(i)),
   });
 
@@ -99,8 +92,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       latest: z.string().optional().describe("Only messages before this ts"),
       downloadFiles: z.boolean().default(false),
     }),
-    policyName: "slack.read",
-    target: (i) => i.target,
     run: (i) => client.readMessages(i),
   });
 
@@ -118,8 +109,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       sort: z.enum(["timestamp", "score"]).default("timestamp"),
       downloadFiles: z.boolean().default(false),
     }),
-    policyName: "slack.search",
-    target: (i) => i.query,
     run: (i) => client.search(i),
   });
 
@@ -132,8 +121,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       limit: z.number().int().min(1).max(50).default(15),
       messagesPerChannel: z.number().int().min(0).max(20).default(3),
     }),
-    policyName: "slack.unreads",
-    target: (i) => i.workspace ?? "",
     run: (i) => client.listUnreads(i),
   });
 
@@ -147,8 +134,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       urlPrivate: z.string().url().optional(),
       filename: z.string().trim().min(1).max(200).optional(),
     }).refine((i) => !!(i.fileId || i.urlPrivate), { message: "Pass fileId or urlPrivate" }),
-    policyName: "slack.file_download",
-    target: (i) => i.fileId ?? i.urlPrivate ?? "",
     run: (i) => client.downloadFile(i),
   });
 
@@ -157,7 +142,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Slack drafts",
     description: "List the owner's Slack-native drafts (browser session only).",
     input: z.object({ workspace: Workspace, limit: z.number().int().min(1).max(200).default(50) }),
-    policyName: "slack.drafts_list",
     run: (i) => client.listDrafts(i),
   });
 
@@ -166,8 +150,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Slack scheduled messages",
     description: "List scheduled Slack messages, optionally in one channel.",
     input: z.object({ workspace: Workspace, channel: z.string().optional(), limit: z.number().int().min(1).max(100).default(50) }),
-    policyName: "slack.scheduled_list",
-    target: (i) => i.channel ?? "",
     run: (i) => client.listScheduled(i),
   });
 
@@ -176,8 +158,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Read Slack canvas",
     description: "Read a Slack canvas as Markdown (canvas URL or F… id).",
     input: z.object({ workspace: Workspace, canvas: z.string().trim().min(1), maxChars: z.number().int().min(100).max(200_000).default(20_000) }),
-    policyName: "slack.canvas_read",
-    target: (i) => i.canvas,
     run: (i) => client.readCanvas(i),
   });
 
@@ -200,9 +180,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       blocks: z.array(z.record(z.string(), z.unknown())).max(50).optional(),
       unfurlLinks: z.boolean().optional(),
     }),
-    policyName: "slack.send",
-    riskClass: "external_comms",
-    target: (i) => i.target,
     run: (i) => client.sendMessage(i),
   });
 
@@ -211,9 +188,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Edit Slack message",
     description: "Edit one of the owner's Slack messages (message URL, or channel + ts).",
     input: z.object({ workspace: Workspace, target: Target, ts: z.string().optional(), text: z.string().min(1).max(40_000) }),
-    policyName: "slack.edit",
-    riskClass: "external_comms",
-    target: (i) => i.target,
     run: (i) => client.editMessage(i),
   });
 
@@ -222,9 +196,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Delete Slack message",
     description: "Delete one of the owner's Slack messages (message URL, or channel + ts).",
     input: z.object({ workspace: Workspace, target: Target, ts: z.string().optional() }),
-    policyName: "slack.delete",
-    riskClass: "external_comms",
-    target: (i) => i.target,
     run: (i) => client.deleteMessage(i),
   });
 
@@ -239,9 +210,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       emoji: z.string().trim().min(1).max(100),
       action: z.enum(["add", "remove"]).default("add"),
     }),
-    policyName: "slack.react",
-    riskClass: "external_comms",
-    target: (i) => i.target,
     run: (i) => client.react(i),
   });
 
@@ -257,9 +225,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       draftId: z.string().optional(),
       text: z.string().max(40_000).optional(),
     }),
-    policyName: "slack.draft_write",
-    riskClass: "low_write",
-    target: (i) => i.target ?? i.draftId ?? "",
     run: (i) => client.manageDraft(i),
   });
 
@@ -268,9 +233,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
     title: "Cancel scheduled Slack message",
     description: "Cancel a scheduled Slack message (ids from slack_scheduled_list).",
     input: z.object({ workspace: Workspace, channel: z.string().trim().min(1), scheduledMessageId: z.string().trim().min(1) }),
-    policyName: "slack.scheduled_cancel",
-    riskClass: "low_write",
-    target: (i) => `${i.channel}:${i.scheduledMessageId}`,
     run: (i) => client.cancelScheduled(i),
   });
 
@@ -286,9 +248,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       channel: z.string().optional(),
       users: z.array(z.string().min(1)).max(100).optional(),
     }),
-    policyName: "slack.channel_manage",
-    riskClass: "external_comms",
-    target: (i) => i.channel ?? i.name ?? "",
     run: (i) => client.manageChannel(i),
   });
 
@@ -308,9 +267,6 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
       sectionId: z.string().optional(),
       channel: z.string().optional(),
     }),
-    policyName: "slack.canvas_write",
-    riskClass: "external_comms",
-    target: (i) => i.canvas ?? i.channel ?? i.title ?? "",
     run: (i) => client.writeCanvas(i),
   });
 }

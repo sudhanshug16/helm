@@ -1,24 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { nowIso, type AgentRun, type MessageId, type RunId, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { RunUsage, ThreadMessages } from "../components/ThreadMessages";
 import { formatTokenCount, runTokenUsage } from "../lib/presentation";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
 const threadId = "thr_01TOKENTHREAD0000000000000" as ThreadId;
 const runId = "run_01TOKENRUN000000000000000" as RunId;
-const serverState = useHelmStore.getInitialState();
-const initialState: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initialState);
-  useHelmStore.setState(initialState, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const call = (id: string): ToolCall => ({ id, tool: "helm_browser_tabs", input: {}, status: "succeeded", startedAt: nowIso(), finishedAt: nowIso() });
 
@@ -69,7 +58,6 @@ describe("RunUsage", () => {
   test("renders a quiet total with an input / cached / output / tools tooltip", () => {
     const html = renderToStaticMarkup(<RunUsage run={run()} toolCount={3} />);
     expect(html).toContain("data-run-usage");
-    expect(html).toContain("text-2xs text-fg-3 tnum");
     expect(html).toContain("1.6M tok");
     expect(html).toContain('title="Input 12k · cached 1.6M · output 2.1k · 3 tool calls"');
   });

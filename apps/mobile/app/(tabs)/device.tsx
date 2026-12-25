@@ -85,7 +85,7 @@ export default function Device() {
     if (saved?.url !== next.url || saved?.token !== next.token) {
       await bridge.pauseForwarding();
       try {
-        await pod.save(next.url, next.token);
+        await pod.addPod(next.url, next.token);
       } finally {
         await bridge.syncForwarding();
         bridge.setForeground(AppState.currentState === "active");
@@ -178,7 +178,7 @@ export default function Device() {
                   await bridge.requestPermission("overlay");
                   return;
                 }
-                const result = await bridge.startVoiceOverlay(false);
+                const result = await bridge.startVoiceOverlay();
                 if (!result.ok) throw new Error(result.error ?? "The bubble could not start");
               })} />
           ) : null}

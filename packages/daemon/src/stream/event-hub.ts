@@ -3,6 +3,8 @@ import { streamTopicOf, type HelmServerFrame, type HelmStreamEvent } from "@helm
 /** Live-only frames: sequenced and fanned out, never kept for replay. */
 const EPHEMERAL: ReadonlySet<HelmStreamEvent["type"]> = new Set(["message.delta", "message.tool_call", "system.update.client_command"]);
 
+const RING_CAPACITY = 5000;
+
 export type EventFrame = Extract<HelmServerFrame, { kind: "event" }>;
 
 /** `json()` is the frame's wire text, serialised on first use and shared by every subscriber of that publish. */
@@ -22,11 +24,6 @@ export class EventHub {
   private readonly ring: EventFrame[] = [];
   private readonly listeners = new Set<EventListener>();
 
-  constructor(
-    private readonly capacity = 5000,
-    private readonly clock: () => Date = () => new Date(),
-  ) {}
-
   get lastSeq(): number {
     return this.seq;
   }
@@ -36,12 +33,12 @@ export class EventHub {
     const frame: EventFrame = {
       kind: "event",
       seq: heartbeat ? this.seq : ++this.seq,
-      at: this.clock().toISOString(),
+      at: new Date().toISOString(),
       event,
     };
     if (!heartbeat && !EPHEMERAL.has(event.type)) {
       this.ring.push(frame);
-      if (this.ring.length > this.capacity) this.ring.splice(0, this.ring.length - this.capacity);
+      if (this.ring.length > RING_CAPACITY) this.ring.splice(0, this.ring.length - RING_CAPACITY);
     }
     // Scoped to this call, so the replay ring keeps frames only, never their text.
     let text: string | undefined;

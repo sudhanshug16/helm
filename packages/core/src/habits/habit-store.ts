@@ -86,11 +86,6 @@ const mergeRefs = (prev: readonly string[], add: readonly string[] = []): string
 export class AuthzAuditStore {
   constructor(private readonly ctx: CoreContext) {}
 
-  get(id: string): AuthzVerdictRecord | undefined {
-    const r = this.ctx.db.get<VerdictRow>("SELECT * FROM authz_verdicts WHERE id = ?", id);
-    return r ? verdictFromRow(r) : undefined;
-  }
-
   /** Newest first. */
   list(opts: { threadId?: string; runId?: string; limit?: number } = {}): AuthzVerdictRecord[] {
     const where: string[] = [];

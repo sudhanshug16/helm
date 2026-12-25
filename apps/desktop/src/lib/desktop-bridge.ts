@@ -79,18 +79,11 @@ export interface DesktopShortcut {
   chorded?: boolean;
 }
 
-/** `dictate` pastes at the cursor; `agent` (Talk to Agent) sends the transcript to an agent thread. */
-export type DesktopDictationMode = "dictate" | "agent";
-
 export interface DesktopDictationHudState {
   phase: "idle" | "listening" | "transcribing" | "polishing" | "done" | "error";
   level?: number;
   durationMs?: number;
   detail?: string;
-  /** Talk to Agent sessions render in violet with an "Agent" badge. */
-  mode?: DesktopDictationMode;
-  /** Target agent name for agent-mode HUD labels. */
-  target?: string;
   /** Microphone switcher on the pill (connected mics, active one, temporary override). */
   mic?: DesktopDictationMicState;
 }
@@ -142,25 +135,13 @@ export interface DesktopShortcutRegistration {
   error?: string;
   /** `permission_denied` (Accessibility / Input Monitoring), `unsupported_platform`, `missing_helper`, … */
   errorCode?: string;
-  /** True when every configured hotkey registered (older builds omit it). */
+  /** True when the hotkey registered or is empty (older builds omit it). */
   ok?: boolean;
-  agentRegistered?: boolean;
-  agentShortcut?: string;
-  agentError?: string;
-  /** `conflict` when the Talk to Agent hotkey equals the Dictation hotkey. */
-  agentErrorCode?: string;
-}
-
-/** Talk to Agent: whether any Helm window had focus, else the frontmost OS app + window title (best-effort). */
-export interface DesktopDictationViewInfo {
-  helmFocused: boolean;
-  focusedOsApp?: string;
-  focusedOsWindowTitle?: string;
 }
 
 export interface DesktopDictationApi {
   /** `shortcut` is an Electron accelerator or a single-modifier token like `RightOption` (macOS). */
-  configureShortcut(input: { enabled: boolean; shortcut: string; agentShortcut?: string; agentName?: string }): Promise<DesktopShortcutRegistration>;
+  configureShortcut(input: { enabled: boolean; shortcut: string }): Promise<DesktopShortcutRegistration>;
   updateHud(state: DesktopDictationHudState): void;
   startSpool(input: { id: string; mimeType: string; appName?: string }): Promise<DesktopDictationSpool>;
   appendSpoolChunk(input: { id: string; chunkBase64: string; durationMs: number }): Promise<{ bytes: number }>;
@@ -172,14 +153,8 @@ export interface DesktopDictationApi {
   insertText(input: { text: string; autoPaste: boolean; restoreClipboard: boolean }): Promise<{ mode: "pasted" | "copied"; needsAccessibility?: boolean }>;
   getPermissions(): Promise<DesktopDictationPermissions>;
   requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions>;
-  /** Bring Helm's main window to the front (optional: older builds lack it). */
-  focusMainWindow?(): Promise<void>;
   /** `action`: `toggle` (default), or `start` / `stop` for push-to-talk holds of a single-modifier hotkey. */
-  onToggle(listener: (payload: {
-    appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop"; mode?: DesktopDictationMode;
-    /** Talk to Agent only: focus + frontmost OS window at the moment the hotkey was pressed. */
-    view?: DesktopDictationViewInfo;
-  }) => void): () => void;
+  onToggle(listener: (payload: { appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop" }) => void): () => void;
   onCancel(listener: () => void): () => void;
   /** A mic picked in the Dictation Pill (`null` = back to the saved setup default). Older builds lack it. */
   onSelectMic?(listener: (payload: { deviceId: string | null }) => void): () => void;
@@ -467,7 +442,7 @@ export interface DesktopPointAskConfigureInput {
   enabled: boolean;
   /** Electron accelerator; empty = no global hotkey. */
   shortcut: string;
-  /** Dictate & Paste / Talk to Agent hotkeys: Point & Ask refuses to share them. */
+  /** Dictate & Paste hotkey: Point & Ask refuses to share it. */
   reserved?: DesktopReservedShortcut[];
   agents?: PointAgentOption[];
   /** Pre-selected agent in the composer. */
@@ -591,13 +566,6 @@ export function getDesktopBridge(): HelmDesktopBridge | undefined {
 
 export function isDesktop(): boolean {
   return !!getDesktopBridge();
-}
-
-/** The bridge, or an error for code paths that only run in Helm Desktop. */
-export function requireDesktopBridge(): HelmDesktopBridge {
-  const bridge = getDesktopBridge();
-  if (!bridge) throw new Error("This action is only available in Helm Desktop.");
-  return bridge;
 }
 
 /** `mac` (traffic lights), `desktop` (custom window controls), or `web`. */

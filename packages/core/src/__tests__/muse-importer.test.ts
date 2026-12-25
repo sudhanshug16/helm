@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { importHelmV1FromJson } from "../importer/helm-v1-importer";
 import { importMuseBundle, importMuseBundleFromDir, isSecretFileName, parseMarkdown } from "../importer/muse-importer";
-import { makeCore, replicatedSnapshot, syncPair } from "./helpers";
+import { HelmCore } from "../core";
+import { replicatedSnapshot, syncPair } from "./helpers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -115,7 +116,7 @@ function exportDir(extra: Record<string, string> = {}) {
   return root;
 }
 
-const countRows = (core: ReturnType<typeof makeCore>, sql: string, ...params: string[]) => core.db.get<{ n: number }>(sql, ...params)?.n ?? 0;
+const countRows = (core: HelmCore, sql: string, ...params: string[]) => core.db.get<{ n: number }>(sql, ...params)?.n ?? 0;
 
 describe("secret file filter", () => {
   test("refuses obvious secret files by name only", () => {
@@ -141,7 +142,7 @@ describe("markdown parsing", () => {
 
 describe("Muse bundle import", () => {
   test("imports tasks, breadcrumbs, core docs, skills and memory notes into all tiers — idempotently", () => {
-    const core = makeCore({ seedDefaults: true });
+    const core = new HelmCore({ seedDefaults: true });
     const root = exportDir();
     const first = importMuseBundleFromDir(core, root);
 
@@ -214,7 +215,7 @@ describe("Muse bundle import", () => {
   });
 
   test("a changed guide becomes a new version: block updated, dropped rules retracted, history kept", async () => {
-    const core = makeCore();
+    const core = new HelmCore();
     const root = exportDir();
     importMuseBundleFromDir(core, root);
     const before = core.memory.getCurrentFacts({ entity: "operating-rules", predicate: "rule:safety" });
@@ -236,7 +237,7 @@ describe("Muse bundle import", () => {
   });
 
   test("structured JSON bundle with a .sqlite board; imported work replicates to a new pod", () => {
-    const core = makeCore({ seedDefaults: true });
+    const core = new HelmCore({ seedDefaults: true });
     const root = mkdtempSync(join(tmpdir(), "muse-sqlite-"));
     dirs.push(root);
     const db = new Database(join(root, "board.sqlite"));
@@ -263,14 +264,14 @@ describe("Muse bundle import", () => {
     expect(core.skills.getBySlug("support-triage")).toMatchObject({ title: "Support triage", builtin: false });
 
     // Everything went through the op log, so a fresh pod converges on it.
-    const pod2 = makeCore({ seedDefaults: false });
+    const pod2 = new HelmCore({ seedDefaults: false });
     syncPair(core, pod2);
     expect(replicatedSnapshot(pod2)).toEqual(replicatedSnapshot(core));
     expect(pod2.memory.getCurrentFacts({ entity: "Marco", predicate: "team" })[0]?.object).toBe("Platform");
   });
 
   test("errors and odd inputs are reported, not fatal", () => {
-    const core = makeCore();
+    const core = new HelmCore();
     expect(() => importMuseBundleFromDir(core, "/definitely/not/here")).toThrow("No such directory");
     const root = exportDir({ "helm-v1.json": "{ not json", "other.sqlite": "garbage" });
     const r = importMuseBundleFromDir(core, root);
@@ -282,7 +283,7 @@ describe("Muse bundle import", () => {
 
 describe("Helm v1 importer at scale", () => {
   test("500 tasks + 1,500 messages + 1,500 breadcrumbs import fast, once, through the op log", () => {
-    const core = makeCore();
+    const core = new HelmCore();
     const tasks = Array.from({ length: 500 }, (_, i) => ({ id: i + 1, display_id: `T-${i + 1}`, title: `Task ${i + 1}`,
       status: ["working", "shipped", "backlog", "in_review"][i % 4]!, channel: i % 5 ? "board" : "support",
       created_at: "2026-01-01 10:00:00", pr_url: i % 3 ? null : `https://github.com/acme/app/pull/${i + 1}` }));

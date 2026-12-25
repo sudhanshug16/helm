@@ -14,7 +14,7 @@
  * a non-modifier key via `before-input-event`, which unlike `input-event` reports the key) or an
  * explicit `focusShell()` hand-off by Helm itself (⌘P / ⌘J / ⌘L / ⌘F from inside a tab). Any
  * other shell focus while the tab owns focus is OS window-activation noise and is pushed back to
- * the tab, whenever it happens. The decision is deferred by `inputGraceMs` because Chromium
+ * the tab, whenever it happens. The decision is deferred by `INPUT_GRACE_MS` because Chromium
  * makes the clicked view first responder (shell `focus`) *before* forwarding the mouse down
  * (`input-event`).
  */
@@ -41,16 +41,17 @@ export interface FocusControllerPorts {
   log?: (message: string) => void;
 }
 
+/** How long to wait for shell input after an unexplained shell focus before reverting it. */
+const INPUT_GRACE_MS = 40;
+/** How long shell input / an explicit hand-off counts as intent for a following shell focus. */
+const INTENT_WINDOW_MS = 500;
+/** Re-checks after window activation, for responder passes that emit no shell `focus`. */
+const SETTLE_CHECKS_MS = [50, 250];
+/** Loop guard: at most this many automatic restores per `RESTORE_WINDOW_MS`. */
+const MAX_RESTORES = 4;
+const RESTORE_WINDOW_MS = 1000;
+
 export interface FocusControllerOptions {
-  /** How long to wait for shell input after an unexplained shell focus before reverting it. */
-  inputGraceMs?: number;
-  /** How long shell input / an explicit hand-off counts as intent for a following shell focus. */
-  intentWindowMs?: number;
-  /** Re-checks after window activation, for responder passes that emit no shell `focus`. */
-  settleChecksMs?: readonly number[];
-  /** Loop guard: at most this many automatic restores per `restoreWindowMs`. */
-  maxRestores?: number;
-  restoreWindowMs?: number;
   /** Start with the tab owning focus (pop-out windows, whose shell has no UI). */
   tabOwnsFocus?: boolean;
 }
@@ -88,21 +89,11 @@ export class FocusController {
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
-  private readonly inputGraceMs: number;
-  private readonly intentWindowMs: number;
-  private readonly settleChecksMs: readonly number[];
-  private readonly maxRestores: number;
-  private readonly restoreWindowMs: number;
 
   constructor(private readonly ports: FocusControllerPorts, opts: FocusControllerOptions = {}) {
     this.now = ports.now ?? Date.now;
     this.setTimer = ports.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = ports.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-    this.inputGraceMs = opts.inputGraceMs ?? 40;
-    this.intentWindowMs = opts.intentWindowMs ?? 500;
-    this.settleChecksMs = opts.settleChecksMs ?? [50, 250];
-    this.maxRestores = opts.maxRestores ?? 4;
-    this.restoreWindowMs = opts.restoreWindowMs ?? 1000;
     this.owner = opts.tabOwnsFocus ? "tab" : "shell";
   }
 
@@ -134,7 +125,7 @@ export class FocusController {
     this.restoreLog = [];
     if (!this.owned) return;
     this.focusOwnerTarget();
-    for (const ms of this.settleChecksMs) {
+    for (const ms of SETTLE_CHECKS_MS) {
       const timer = this.setTimer(() => {
         this.settleTimers.delete(timer);
         this.settle();
@@ -157,13 +148,13 @@ export class FocusController {
       this.pendingRestore = undefined;
       if (this.disposed || !this.owned || this.hasIntent()) return;
       this.restore("shell focus without user input");
-    }, this.inputGraceMs);
+    }, INPUT_GRACE_MS);
   }
 
   /** Real user input reached the shell webContents (`input-event` for pointers, `before-input-event` for keys). */
   shellInput(input: { type?: string; key?: string }): void {
     if (this.disposed || !isShellIntentInput(input)) return;
-    this.intentUntil = this.now() + this.intentWindowMs;
+    this.intentUntil = this.now() + INTENT_WINDOW_MS;
     this.releaseToShell();
   }
 
@@ -204,7 +195,7 @@ export class FocusController {
   /** Hand keyboard focus to the shell on purpose (palette, drawer, address bar, find…). Caller focuses the shell next. */
   focusShell(): void {
     if (this.disposed) return;
-    this.intentUntil = this.now() + this.intentWindowMs;
+    this.intentUntil = this.now() + INTENT_WINDOW_MS;
     this.releaseToShell();
   }
 
@@ -215,7 +206,7 @@ export class FocusController {
     this.overlay = undefined;
     this.intentUntil = 0;
     this.cancelPending();
-    this.focusVisibleTab();
+    this.focusOwnerTarget();
   }
 
   /** Mark the tab as owning focus without focusing it yet (e.g. before `win.focus()` activates the window). */
@@ -291,12 +282,12 @@ export class FocusController {
     if (this.allowRestore(reason)) this.focusOwnerTarget();
   }
 
-  /** Loop guard: at most `maxRestores` automatic focus moves per `restoreWindowMs`. */
+  /** Loop guard: at most `MAX_RESTORES` automatic focus moves per `RESTORE_WINDOW_MS`. */
   private allowRestore(reason: string): boolean {
     const now = this.now();
-    this.restoreLog = this.restoreLog.filter((at) => now - at < this.restoreWindowMs);
-    if (this.restoreLog.length >= this.maxRestores) {
-      this.ports.log?.(`focus restore suppressed (${reason}): ${this.restoreLog.length} restores in ${this.restoreWindowMs}ms`);
+    this.restoreLog = this.restoreLog.filter((at) => now - at < RESTORE_WINDOW_MS);
+    if (this.restoreLog.length >= MAX_RESTORES) {
+      this.ports.log?.(`focus restore suppressed (${reason}): ${this.restoreLog.length} restores in ${RESTORE_WINDOW_MS}ms`);
       return false;
     }
     this.restoreLog.push(now);
@@ -314,11 +305,5 @@ export class FocusController {
     if (this.disposed || !this.ports.isWindowFocused()) return;
     const target = this.ownerTarget();
     if (target && !target.isDestroyed()) target.focus();
-  }
-
-  private focusVisibleTab(): void {
-    if (this.disposed || !this.ports.isWindowFocused()) return;
-    const tab = this.ports.visibleTab();
-    if (tab && !tab.isDestroyed()) tab.focus();
   }
 }

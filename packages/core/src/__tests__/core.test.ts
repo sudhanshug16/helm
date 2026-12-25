@@ -616,7 +616,7 @@ describe("rpc surface", () => {
     const qt = await dispatchRpc(handlers, { id: "6", method: "quietTime.set", params: { config: { enabled: true, startHour: 21, endHour: 7 } } });
     expect(qt.ok).toBe(true);
     expect(core.getQuietTime().startHour).toBe(21);
-    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.blocks.list", "events.list", "decisions.list", "allowances.list", "runs.list", "threads.list", "memory.matters.list"]) {
+    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.blocks.list", "events.list", "decisions.list", "runs.list", "threads.list", "memory.matters.list"]) {
       const r = await dispatchRpc(handlers, { id: method, method, params: {} });
       expect(r.ok).toBe(true);
     }

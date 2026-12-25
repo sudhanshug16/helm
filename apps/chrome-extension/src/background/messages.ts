@@ -13,7 +13,7 @@ export type PopupRequest =
   | { kind: "pair"; settings: Settings }
   | { kind: "delegate"; tabId: number }
   | { kind: "revoke"; tabId: number }
-  | { kind: "managed_tab"; windowId?: number; url?: string }
+  | { kind: "managed_tab"; windowId?: number }
   | { kind: "takeover"; tabId: number; active: boolean }
   | { kind: "stop_all" };
 

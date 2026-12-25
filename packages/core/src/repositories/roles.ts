@@ -8,10 +8,9 @@ import {
   type AgentRole,
   type ModelConfig,
   type PolicyProfile,
-  type PolicyRule,
   type TaskDomain,
 } from "@helm/protocol";
-import { badRequest, notFound } from "../util/errors";
+import { notFound } from "../util/errors";
 import { compact, parseJson, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 
@@ -152,17 +151,5 @@ export class RoleRepository {
       deleted_at: null,
     }, { seed: true });
     return this.require(id);
-  }
-
-  /** Prepend a rule to a role's policy profile (first match wins, so new rules take precedence). */
-  addPolicyRule(roleId: string, rule: PolicyRule): AgentRole {
-    const role = this.require(roleId);
-    if (!rule.id || !rule.toolPattern) throw badRequest("policy rule requires id and toolPattern");
-    const rules = [rule, ...role.policyProfile.rules.filter((r) => r.id !== rule.id)];
-    this.ctx.oplog.commit("agent_roles", roleId, "patch", {
-      policy_profile_json: toJson({ ...role.policyProfile, rules }),
-      updated_at: nowOf(this.ctx),
-    });
-    return this.require(roleId);
   }
 }

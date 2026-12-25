@@ -74,19 +74,17 @@ interface SelfConfigServices {
 export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigServices): void {
   const { core } = s;
   function register<I>(
-    name: string, policy: string, description: string, input: z.ZodType<I>, readOnly: boolean,
-    target: (input: I) => string, run: (input: I, ctx: ToolContext) => unknown,
+    name: string, description: string, input: z.ZodType<I>, readOnly: boolean,
+    run: (input: I, ctx: ToolContext) => unknown,
   ) {
     registry.register({
-      name: `helm_${name}`, policyName: `helm.${policy}`, title: description, description, input, target, readOnly,
-      riskClass: readOnly ? "read" : "low_write",
+      name: `helm_${name}`, title: description, description, input, readOnly,
       run: async (p, ctx) => run(p, ctx),
     });
   }
-  const pod = () => core.podId;
 
-  register("request_secret", "secrets.request", "Ask the owner for credentials through a private form. Use a setup URL when known.", SecretRequestInput, true,
-    (p) => p.title, (p, ctx) => {
+  register("request_secret", "Ask the owner for credentials through a private form. Use a setup URL when known.", SecretRequestInput, true,
+    (p, ctx) => {
       const roleId = ctx.roleId ?? core.getDefaultRoleId();
       if (!roleId) throw new HelmError("bad_request", "A secret request needs an agent.");
       return s.secretRequests.createAndWait({
@@ -94,10 +92,10 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
       }, ctx.signal);
     });
 
-  register("connector_list", "connectors.list", "List connectors and their current status.", Empty, true, pod,
+  register("connector_list", "List connectors and their current status.", Empty, true,
     () => ({ connectors: core.listConnectors().connectors.map(connectorView) }));
-  register("connector_upsert", "connectors.upsert", "Create or update a connector. Use secret:name references for credentials.",
-    ConnectorInput, false, (p) => p.id ?? p.name ?? p.kind ?? pod(), (p) => {
+  register("connector_upsert", "Create or update a connector. Use secret:name references for credentials.",
+    ConnectorInput, false, (p) => {
       const connectors = core.listConnectors().connectors;
       const kind = p.kind;
       const preferred = kind && Object.hasOwn(SINGLE_CONNECTOR_NAMES, kind)
@@ -115,13 +113,13 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
       });
       return { connector: connectorView(connector) };
     });
-  register("connector_delete", "connectors.delete", "Delete a connector and reload its integration.", z.object({ id: ConnectorId }), false,
-    (p) => p.id, (p) => {
+  register("connector_delete", "Delete a connector and reload its integration.", z.object({ id: ConnectorId }), false,
+    (p) => {
       core.deleteConnector(p.id);
       return { ok: true };
     });
 
-  register("routing_list", "routing.list", "List rules in priority order with their agent and project names.", Empty, true, pod,
+  register("routing_list", "List rules in priority order with their agent and project names.", Empty, true,
     () => ({
       rules: core.listRoutingRules().rules.sort((a, b) => b.priority - a.priority).map((rule) => ({
         ...rule,
@@ -129,19 +127,19 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
         projectName: rule.projectId ? core.getProject(rule.projectId)?.name : undefined,
       })),
     }));
-  register("routing_upsert", "routing.upsert", "Create or update a rule for matching inbound events.", RoutingInput, false,
-    (p) => p.id ?? p.name, (rule) => {
+  register("routing_upsert", "Create or update a rule for matching inbound events.", RoutingInput, false,
+    (rule) => {
       if (!core.getRole(rule.targetRoleId)) throw new HelmError("not_found", "Target agent not found.");
       if (rule.projectId && !core.getProject(rule.projectId)) throw new HelmError("not_found", "Target project not found.");
       return core.upsertRoutingRule({ rule });
     });
-  register("routing_delete", "routing.delete", "Delete a routing rule.", z.object({ id: RuleId }), false,
-    (p) => p.id, (p) => {
+  register("routing_delete", "Delete a routing rule.", z.object({ id: RuleId }), false,
+    (p) => {
       core.deleteRoutingRule(p.id);
       return { ok: true };
     });
-  register("event_list", "events.list", "List recent inbound events by source and status.", EventInput, true,
-    (p) => p.source ?? pod(), (p) => {
+  register("event_list", "List recent inbound events by source and status.", EventInput, true,
+    (p) => {
       const { items, nextCursor } = core.listEvents(p);
       return {
         items: items.map(({ payload: _payload, ...event }) => ({ ...event, summary: redactTokens(event.summary) })),
@@ -149,22 +147,22 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
       };
     });
 
-  register("agent_update", "agents.update", "Update Helm's own configuration (model, harness, instructions, pod overrides).", z.object({ id: Id.optional(), patch: AgentPatch }), false,
-    () => DEFAULT_MAIN_AGENT_ID, ({ patch }) => {
+  register("agent_update", "Update Helm's own configuration (model, harness, instructions, pod overrides).", z.object({ id: Id.optional(), patch: AgentPatch }), false,
+    ({ patch }) => {
       const role = core.getRole(DEFAULT_MAIN_AGENT_ID);
       if (!role) throw new HelmError("not_found", "Helm agent not found.");
       const changingProvider = patch.modelConfig?.provider && patch.modelConfig.provider !== role.modelConfig.provider;
       const modelConfig = changingProvider ? patch.modelConfig : { ...role.modelConfig, ...patch.modelConfig };
       return core.upsertRole({ id: role.id, role: { ...role, ...patch, modelConfig } });
     });
-  register("acp_discover", "acp.discover", "Discover available local agent harnesses.", z.object({ refresh: z.boolean().optional() }), true,
-    pod, async (p) => ({ agents: await s.discoverAcp(p.refresh) }));
+  register("acp_discover", "Discover available local agent harnesses.", z.object({ refresh: z.boolean().optional() }), true,
+    async (p) => ({ agents: await s.discoverAcp(p.refresh) }));
 
-  register("mcp_server_list", "mcp.list", "List registered MCP servers.", Empty, true, pod,
+  register("mcp_server_list", "List registered MCP servers.", Empty, true,
     () => ({ servers: s.mcpClients.list().map(mcpView) }));
-  register("mcp_server_upsert", "mcp.upsert", "Register or replace an MCP server. Use secret:name for credentials.", McpInput, false,
-    (p) => p.id, (p, ctx) => ({ server: mcpView(s.mcpClients.register({ ...p, registeredBy: ctx.roleId ?? "owner" })) }));
-  register("mcp_server_remove", "mcp.remove", "Remove an MCP server.", z.object({ id: Id }), false,
-    (p) => p.id, (p) => ({ ok: s.mcpClients.remove(p.id) }));
-  register("diagnostics", "diagnostics.run", "Check connectors, routing, credentials, and recent run failures.", Empty, true, pod, s.diagnostics);
+  register("mcp_server_upsert", "Register or replace an MCP server. Use secret:name for credentials.", McpInput, false,
+    (p, ctx) => ({ server: mcpView(s.mcpClients.register({ ...p, registeredBy: ctx.roleId ?? "owner" })) }));
+  register("mcp_server_remove", "Remove an MCP server.", z.object({ id: Id }), false,
+    (p) => ({ ok: s.mcpClients.remove(p.id) }));
+  register("diagnostics", "Check connectors, routing, credentials, and recent run failures.", Empty, true, s.diagnostics);
 }

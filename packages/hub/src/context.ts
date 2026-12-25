@@ -54,7 +54,6 @@ export interface HubContext {
   upstreamBases: Partial<Record<ProxyProvider, string>>;
   cliProxy: ResolvedCliProxy;
   fetch: FetchLike;
-  gitBinary: string;
   /** Whether non-admin users may push to `org/shared.git`. */
   orgRepoWritable: boolean;
   /** Max accepted webhook body, bytes. */

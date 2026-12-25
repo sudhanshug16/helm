@@ -10,9 +10,8 @@
  * Written with `String.raw`: keep it ASCII-only (use `\uXXXX` escapes inside JS strings), and
  * never use backticks or dollar-brace sequences.
  *
- * Chart colors are the dataviz reference palette's dark steps, validated as an adjacent stack on
- * the panel surface (#13161b): cache read = aqua, cache write = amber, uncached input = blue,
- * output = magenta. Errors use the reserved "critical" status red and are always labelled.
+ * COLORS were picked to stay distinct as an adjacent stack in SERIES order on the panel surface
+ * (#13161b); recheck that when changing either. Errors use a reserved red and are always labelled.
  * The cache-hit rate gets its own aligned strip under the token bars (no dual y-axis).
  */
 
@@ -592,7 +591,6 @@ var HelmUsage = (function () {
   return {
     COLORS: COLORS, RANGES: RANGES, FILTERS: FILTERS,
     esc: esc, int: int, compact: compact, usd: usd, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone,
-    bucketLabel: bucketLabel, localStamp: localStamp,
     rangeBounds: rangeBounds, buildQuery: buildQuery, stateToHash: stateToHash, hashToState: hashToState,
     timeOfDay: timeOfDay, csvCell: csvCell, logsCsv: logsCsv, CSV_COLUMNS: CSV_COLUMNS,
     timeseriesSvg: timeseriesSvg, timeOfDaySvg: timeOfDaySvg,
@@ -678,16 +676,10 @@ export const USAGE_DASHBOARD_STYLE = `
 export interface UsageDashboardApi {
   COLORS: Record<string, string>;
   esc(v: unknown): string;
-  int(n: number): string;
   compact(n: number): string;
   usd(n: number): string;
   pct(rate: number | null, digits?: number): string;
-  msLabel(v: number | null): string;
-  hitTone(rate: number | null): string;
   statusTone(code: number): string;
-  bucketLabel(iso: string, bucket: "hour" | "day", long?: boolean): string;
-  localStamp(iso: string): string;
-  rangeBounds(id: string, now?: number): { since: string; until: string };
   buildQuery(range: string, filters: Record<string, string>, extra?: Record<string, string | number>, now?: number): string;
   stateToHash(range: string, filters: Record<string, string>): string;
   hashToState(hash: string): { range: string; filters: Record<string, string> };
@@ -704,7 +696,6 @@ export interface UsageDashboardApi {
   logsCsv(rows: Record<string, unknown>[]): string;
   CSV_COLUMNS: string[];
   timeseriesSvg(points: unknown[], opts?: { metric?: string; bucket?: string; width?: number }): string;
-  timeOfDaySvg(hours: unknown[], opts?: { width?: number }): string;
   render(data: unknown, logs: unknown, ui: { range: string; filters: Record<string, string>; metric: string; isAdmin: boolean }): string;
 }
 

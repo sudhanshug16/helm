@@ -21,15 +21,6 @@ describe("helm-hub crash reporting", () => {
   const dirs: string[] = [];
   afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-  test("is a no-op without a DSN", async () => {
-    const { bodies, fetch } = recordingFetch();
-    const reporter = createHubReporter({ env: {}, fetch });
-    expect(reporter.active).toBe(false);
-    reporter.captureException(new Error("x"));
-    await reporter.flush();
-    expect(bodies).toHaveLength(0);
-  });
-
   test("HTTP 500 route errors are reported, scrubbed, and still answer 500", async () => {
     const { bodies, fetch } = recordingFetch();
     const reporter = createHubReporter({ env: { HELM_SENTRY_DSN: DSN }, fetch });

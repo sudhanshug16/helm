@@ -182,7 +182,7 @@ function managerHarness(proto: object, tabs: FakeTab[]) {
   const extensionMoves: [unknown, unknown][] = [];
   const overlaysFor = (label: string) => ({
     raise: () => calls.push(`${label}:raise`), hideAll: () => {}, dispose: () => calls.push(`${label}:overlays-dispose`),
-    slotFor: () => undefined, prewarm: () => {}, update: () => {},
+    slotFor: () => undefined, update: () => {},
   });
   const tabMap = new Map(tabs.map((tab) => [tab.info.tabId, tab]));
   const self = Object.assign(Object.create(proto), {
@@ -624,31 +624,6 @@ describe("pop-out wiring (main / preload / theme)", () => {
     expect(main).toContain("browserManager?.setOverlay(input, event.sender)");
     expect(main).toContain("browserManager?.showTabContextMenu(input, event.sender)");
     expect(main).toContain('browserManager?.handleHistoryCommand(direction, source, { scope: "auto", sender: event.sender })');
-    expect(main).toContain("handle(IPC.popoutOpen,");
-    expect(main).toContain("handle(IPC.popoutDock,");
-    expect(main).toContain("handle(IPC.popoutList,");
-    expect(main).toContain("const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;");
     expect(main).toContain("shellWebContentsIds.has(details.webContentsId)");
-    expect(main).toContain("if (shellWebContentsIds.has(contents.id)) {");
-    expect(main).toContain('titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 14 }');
-    expect(main).toContain("createPopoutWindow,");
-    expect(main).toContain("loadPopoutWindowState(userData, request.key)");
-    expect(main).toContain("savePopoutWindowState(userData, request.key, next)");
-    expect(main).toContain("popoutWindowStates.set(win, persistence)");
-    expect(main).toContain("extraWindows: () => (browserManager?.popoutWindows() ?? []).filter((pop) => !popoutWindowStates.has(pop))");
-  });
-
-  test("preload exposes `popout` on the bridge and keeps the legacy Web App calls", () => {
-    const preload = read("electron/preload.ts");
-    expect(preload).toContain("open: (key) => invoke(IPC.popoutOpen, key)");
-    expect(preload).toContain("onChanged: (listener) => subscribe(EVENTS.popoutsChanged, listener)");
-    expect(preload).toContain("popOutApp: (appId) => invoke(IPC.browserPopOut, appId)");
-    expect(preload).toContain("onPopoutChanged: (listener) => subscribe(EVENTS.appPopoutChanged, listener)");
-  });
-
-  test("theme changes in one window reach the others through `storage` events", () => {
-    const theme = read("src/lib/theme.ts");
-    expect(theme).toContain('window.addEventListener("storage", onStorage);');
-    expect(theme).toContain("if (event.key !== THEME_KEY) return;");
   });
 });

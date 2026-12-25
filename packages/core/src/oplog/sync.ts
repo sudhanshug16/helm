@@ -172,11 +172,6 @@ export class OpLogEngine {
     }
   }
 
-  /** Latest HLC this pod has issued or observed. */
-  get currentHlc(): Hlc {
-    return encodeHlc(this.hlcState);
-  }
-
   /** Subscribe to every applied op (local commits and accepted remote ops). Returns an unsubscribe fn. */
   subscribe(fn: (entry: OpLogEntry, origin: "local" | "remote") => void): () => void {
     this.listeners.add(fn);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReactElement } from "react";
@@ -13,19 +13,9 @@ import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { parsePopoutKey, popoutKeyForSection, POPOUT_SECTIONS, type PopoutKey, type PopoutTarget } from "../lib/popout";
 import { canPopOut, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** Server rendering reads the initial-state snapshot, so patch both it and the live store. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const html = (element: ReactElement) => renderToStaticMarkup(element);
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>

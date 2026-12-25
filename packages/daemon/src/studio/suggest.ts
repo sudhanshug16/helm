@@ -44,8 +44,8 @@ import { currentStudioTrace } from "./live";
 /**
  * App Builder proposals for Helm Studio (`studio.suggest` and `studio.ask`).
  *
- * One bounded request to the owner's configured model (the App Builder role
- * when one exists, else the default agent) through `AgentRuntime.complete()`
+ * One bounded request to the owner's configured model (the default agent's)
+ * through `AgentRuntime.complete()`
  * (purpose `studio_suggest`): the direct LLM router with no tools, the native
  * Codex app-server on an ephemeral read-only thread, or a warm bare ACP session
  * with no MCP servers, an empty working directory and every permission / fs /
@@ -154,7 +154,7 @@ export async function suggestStudioEdit(
 }
 
 // ---------------------------------------------------------------------------
-// Checks (exported for tests and for replaying a proposal)
+// Checks (also run again when a proposal is applied)
 // ---------------------------------------------------------------------------
 
 export type ProposalCheckContext = {

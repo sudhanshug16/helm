@@ -76,6 +76,5 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
     const inv = await t.rpc("tools.call", { name: "android_command", arguments: { command: { type: "sms_send", to: "+15559990000", body: "hi" } }, asRole: "helm" });
     expect(inv.status).toBe("ok");
     expect(inv.output).toMatchObject({ status: "pending" });
-    expect(t.daemon.core.listDecisions({}).items).toEqual([]);
   });
 });

@@ -60,3 +60,21 @@ test("legacy task threads still wake Helm, replicated across pods", () => {
     b.close();
   }
 });
+
+test("a message with a line break is routed like any other", () => {
+  const core = new HelmCore();
+  try {
+    const role = core.ensureDefaultMainAgent().role!;
+    core.upsertRoutingRule({ rule: {
+      name: "Support", source: "slack", matchPattern: "#support:**", action: "create_task", targetRoleId: role.id,
+    } });
+    const { task, event } = core.ingestEvent({
+      connectorId: newId("connector"), source: "slack", dedupeKey: "message-1", channelOrRepo: "#support",
+      summary: "Help with setup\nIt fails on login", payload: {}, actorId: "U1", actorName: "Sam",
+    });
+    expect(event).toMatchObject({ status: "routed" });
+    expect(task).toMatchObject({ ownerRoleId: role.id });
+  } finally {
+    core.close();
+  }
+});

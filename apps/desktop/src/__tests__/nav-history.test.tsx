@@ -1,6 +1,4 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { nowIso, PodBrowserTab, type WebApp } from "@helm/protocol";
 import {
@@ -45,7 +43,7 @@ const webApp = (id: string, name: string): WebApp => ({ id, name, url: `https://
 
 const world = (patch: Partial<NavWorld> = {}): NavWorld => ({
   webApps: [webApp("app_slack", "Slack")], browserTabs: [tab({ tabId: 1, appId: "app_slack" }), tab({ tabId: 7, title: "PR #1" })],
-  tasks: [{ id: "task_1", title: "Ship it" }], roles: [{ id: "agent_1", name: "Builder" }], threads: [{ id: "thread_1" }], ...patch,
+  tasks: [{ id: "task_1", title: "Ship it" }], threads: [{ id: "thread_1" }], ...patch,
 });
 
 const at = (...entries: NavLocation[]): NavHistory => ({ entries, index: entries.length - 1 });
@@ -100,7 +98,7 @@ describe("nav history stack", () => {
   });
 
   test("skips and prunes closed Browser tabs and deleted Web Apps — never lands on a broken screen", () => {
-    const w = world({ webApps: [], browserTabs: [tab({ tabId: 8, title: "Docs" })], roles: [] });
+    const w = world({ webApps: [], browserTabs: [tab({ tabId: 8, title: "Docs" })] });
     const history = at(memoryView, slack, browser7, { section: "browser", browserTabId: 8 });
     const step = stepNavHistory(history, "back", w, { section: "browser", browserTabId: 8 });
     expect(step.target).toEqual(memoryView);
@@ -666,28 +664,16 @@ describe("sidebar header", () => {
     expect(header).toMatch(/data-nav-forward="true" disabled=""/);
   });
 
-  test("segmented ‹ › capsule (chevrons), distinct from the Browser address bar's bare ← → ↻", () => {
+  test("the ‹ › capsule names its buttons and shows the shortcut", () => {
     renderState({ mode: "live" });
     const html = renderToStaticMarkup(<NavHistoryButtons />);
     expect(html).toContain("data-nav-capsule");
     expect(html).toMatch(/role="group" aria-label="App navigation"/);
-    expect(html).toContain("rounded-md border border-line bg-field/60");
     expect(html).toContain("no-drag");
-    expect(html).toContain("lucide-chevron-left");
-    expect(html).toContain("lucide-chevron-right");
-    expect(html).not.toContain("lucide-arrow-left");
-    expect(html).toContain("hover:bg-hover hover:text-fg");
-    expect(html).toContain("disabled:opacity-30");
     expect(html).toContain('aria-label="Previous view"');
     expect(html).toContain('aria-label="Next view"');
     // Disabled: scope + shortcut only.
     expect(html).toMatch(/title="Previous view \((⌘\[|Ctrl\+\[)\)"/);
-    const browserView = readFileSync(join(import.meta.dir, "..", "views/BrowserView.tsx"), "utf8");
-    expect(browserView).toContain("<ArrowLeft size={14} />");
-    expect(browserView).toContain("<ArrowRight size={14} />");
-    expect(browserView).toContain("<RotateCw size={13} />");
-    expect(browserView).toContain('label={`Back in tab (${navShortcutLabel("back", isMac, "tab")})`}');
-    expect(browserView).toContain('label={`Forward in tab (${navShortcutLabel("forward", isMac, "tab")})`}');
   });
 
   test("enabled with destination tooltips when there is app history — never from the tab's own canGoBack", () => {

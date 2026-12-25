@@ -69,7 +69,6 @@ describe("createSentryReporter", () => {
     const reporter = createSentryReporter({ dsn: undefined, release: "helmd@1.0.0", fetch });
     expect(reporter.active).toBe(false);
     expect(reporter.captureException(new Error("x"))).toBeUndefined();
-    reporter.addBreadcrumb({ message: "x" });
     expect(await reporter.flush()).toBe(true);
     expect(calls).toHaveLength(0);
   });
@@ -80,7 +79,6 @@ describe("createSentryReporter", () => {
       dsn: DSN, release: "helmd@1.2.3", environment: "production", sdkName: "helm.helmd", tags: { service: "helmd" }, fetch,
       now: () => 1_700_000_000_000, randomId: () => "e".repeat(32),
     });
-    reporter.addBreadcrumb({ category: "http", message: "GET https://api.x.dev/a?token=abc", data: { transcript: "my secret words" } });
     const id = reporter.captureException(new Error("failed for sk-ant-api03-AAAAbbbbCCCCdddd1234 at /Users/alice/x"), { extra: { prompt: "hello", ok: 1 } });
     expect(id).toBe("e".repeat(32));
     expect(await reporter.flush()).toBe(true);
@@ -98,8 +96,6 @@ describe("createSentryReporter", () => {
     expect(event!.exception.values[0].value).toBe(`failed for ${REDACTED} at /Users/<user>/x`);
     expect(event!.exception.values[0].stacktrace.frames.length).toBeGreaterThan(0);
     expect(event!.extra).toEqual({ prompt: REDACTED, ok: 1 });
-    expect(event!.breadcrumbs.values[0].message).toBe("GET https://api.x.dev/a");
-    expect(event!.breadcrumbs.values[0].data.transcript).toBe(REDACTED);
     const body = JSON.stringify(call!.lines);
     for (const leak of ["my secret words", "token=abc", "sk-ant", "alice", "hello"]) expect(body).not.toContain(leak);
   });

@@ -319,7 +319,7 @@ export default function Chat() {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <StatusDot color={c.red} pulse />
               <Text style={{ color: c.text, fontSize: 15, fontVariant: ["tabular-nums"], minWidth: 44 }}>{formatElapsed(dictation.durationMs)}</Text>
-              <VoiceWaveform level={dictation.level} active color={c.violet} height={36} />
+              <VoiceWaveform level={dictation.level} color={c.violet} height={36} />
             </View>
             <Text style={s.muted}>Speak your request — it goes straight to your agent and opens the chat.</Text>
             <View style={s.actions}>

@@ -220,7 +220,7 @@ describe("Hub Master Template export (snapshot this pod)", () => {
     expect(fresh.deps.mcp.get("gh")?.headers).toEqual({ Authorization: "Bearer ${secret:gh_authorization}", Cookie: "secret:gh_cookie" });
     expect(fresh.deps.mcp.get("db")?.env).toEqual({ DB_PASSWORD: "secret:db_db_password", LINEAR_KEY: "secret:linear_key" });
     expect(fresh.deps.mcp.get("notion")?.oauth).toMatchObject({ enabled: true, scopes: ["read"] });
-    // A re-export of the fresh pod is stable (same sections, nothing new to add).
+    // Applying the same template again adds nothing.
     const again = await applyHubMasterTemplate(template, fresh.deps);
     expect(again).toMatchObject({ addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0 });
   });

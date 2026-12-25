@@ -114,8 +114,6 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .issue .actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
 .issue img { max-width: 100%; border-radius: 8px; border: 1px solid var(--line); margin-top: 8px; }
 .filters { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
-.bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; min-width: 60px; }
-.bar > span { display: block; height: 100%; background: linear-gradient(90deg, #6d7584, var(--titanium)); }
 .login { max-width: 460px; margin: 12vh auto 0; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 28px; }
 .login h1 { margin: 0 0 6px; font-size: 20px; }
 .login p { color: var(--text-2); margin: 0 0 18px; }
@@ -123,8 +121,6 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .err { color: var(--danger); font-size: 13px; margin-top: 10px; min-height: 18px; }
 .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--line-strong); padding: 8px 14px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 20; }
 .toast.on { opacity: 1; }
-.section-title { display: flex; align-items: center; gap: 10px; margin: 6px 0 12px; }
-.section-title h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .hidden { display: none !important; }
 .json-editor { width: 100%; min-height: 440px; resize: vertical; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; font: 12.5px/1.55 var(--mono); color: var(--text); tab-size: 2; }
 .json-editor:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
@@ -427,20 +423,16 @@ const SCRIPT = `
     if (resetPage) usage.offset = 0;
     syncUsageHash();
     var seq = ++usage.seq;
-    var host = document.getElementById("usage-root");
-    if (host) host.classList.add("u-busy");
     try {
       await fetchUsage();
       if (seq !== usage.seq) return;
-      host = document.getElementById("usage-root");
+      var host = document.getElementById("usage-root");
       if (!host) return;
       HU.hideTip();
       host.innerHTML = HU.render(usage.data, usage.logs, usageUi());
       paintUsageCharts();
     } catch (e) {
       toast(e.message);
-    } finally {
-      if (host) host.classList.remove("u-busy");
     }
   }
   async function pageUsageLogs(dir) {
@@ -1007,7 +999,6 @@ const SCRIPT = `
       }
       if (act === "template-revert") {
         setDraft(tpl.saved ? JSON.parse(JSON.stringify(tpl.saved)) : blankTemplate());
-        state.templateMsg = null;
         paintTemplate();
         return setTemplateMsg("", "Reverted to the saved template.");
       }

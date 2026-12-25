@@ -136,7 +136,6 @@ function harness(tabs: FakeTab[] = [fakeTab(7, { appId: "slack", active: true })
     },
     closeTab: (tabId: number) => {
       self.tabs.delete(tabId);
-      self.agentOpenedTabs.delete(tabId);
       routes.push(`close:${tabId}`);
       return { tabs: self.list() };
     },
@@ -159,7 +158,6 @@ describe("BrowserManager.runAction recovery", () => {
     const result = await h.self.runAction(h.request({ kind: "reload" }));
     expect(result).toMatchObject({ ok: false, error: "Browser action timed out" });
     expect(contents.stops).toBe(1);
-    expect(contents.isLoading()).toBe(false);
     expect(h.driver.calls).toEqual(["run:7:reload", "detachTab:7"]);
     expect(contents.debugger.attached).toBe(false);
     expect(h.tab().info.agentActive).toBe(false);
@@ -324,7 +322,6 @@ describe("BrowserManager agent-opened tabs", () => {
     expect(() => h.self.closeAgentTab(999)).toThrow("Tab 999 is not open");
     h.self.closeAgentTab(tabId);
     expect(h.self.tabs.has(tabId)).toBe(false);
-    expect(h.self.agentOpenedTabs.size).toBe(0);
   });
 });
 
@@ -408,25 +405,19 @@ describe("PodBridge open_tab / close_tab", () => {
     hub.shutdown();
   });
 
-  test("a host without openTab / closeTab refuses; tabs the owner withdrew stay withdrawn", async () => {
-    const hub = new ExtensionHub({ podId: newId("pod"), tokens: () => ["owner-token"], logger: createLogger("silent"), keepaliveMs: 60_000 });
+  test("tabs the owner withdrew stay withdrawn", async () => {
     const tabs: PodBrowserTab[] = [fakeTab(1, { appId: "slack" }).info];
-    const legacy: BridgeHost = { tabs: () => tabs, runAction: async (r) => ({ requestId: r.id, ok: true }), setPaused() {}, stopAll() {} };
-    const { bridge } = connectBridge(hub, legacy);
+    const hub = new ExtensionHub({ podId: newId("pod"), tokens: () => ["owner-token"], logger: createLogger("silent"), keepaliveMs: 60_000 });
+    const host: BridgeHost = {
+      tabs: () => tabs, runAction: async (r) => ({ requestId: r.id, ok: true }), setPaused() {}, stopAll() {},
+      openTab: () => tabs[0]!, closeTab() {},
+    };
+    const { bridge } = connectBridge(hub, host);
     await settle();
-    await expect(hub.openTab({ url: "https://example.com" })).rejects.toThrow("cannot open tabs");
-    await expect(hub.closeTab(1)).rejects.toThrow("cannot close tabs");
+    await bridge.handle(JSON.stringify({ type: "revoke_tab", tabId: 1 }));
+    await expect(hub.openTab({ appId: "slack" })).rejects.toThrow("tab 1 is not delegated to Helm");
     bridge.disconnect();
     hub.shutdown();
-
-    const hub2 = new ExtensionHub({ podId: newId("pod"), tokens: () => ["owner-token"], logger: createLogger("silent"), keepaliveMs: 60_000 });
-    const reusing: BridgeHost = { ...legacy, openTab: () => tabs[0]! };
-    const second = connectBridge(hub2, reusing);
-    await settle();
-    await second.bridge.handle(JSON.stringify({ type: "revoke_tab", tabId: 1 }));
-    await expect(hub2.openTab({ appId: "slack" })).rejects.toThrow("tab 1 is not delegated to Helm");
-    second.bridge.disconnect();
-    hub2.shutdown();
   });
 
   test("the hub only asks Helm Desktop sessions to open tabs", async () => {

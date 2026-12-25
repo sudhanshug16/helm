@@ -1,15 +1,16 @@
 import { useId, useMemo, useState, type KeyboardEvent } from "react";
+import type { StudioTone } from "@helm/protocol";
 import { cx } from "../../components/ui";
+import { catalogEntry } from "./InsertPalette";
 
 export type StudioChartKind = "barChart" | "lineChart" | "areaChart" | "pieChart" | "donutChart";
-export type StudioChartTone = "neutral" | "accent" | "success" | "warning" | "danger";
 export type StudioChartPoint = { label: string; value: number };
 
 export type StudioChartProps = {
   kind: StudioChartKind;
   label: string;
   points: readonly StudioChartPoint[];
-  tone?: StudioChartTone;
+  tone?: StudioTone;
 };
 
 type CleanPoint = {
@@ -22,58 +23,44 @@ type ToneTokens = {
   stroke: string;
   fill: string;
   soft: string;
-  textClass: string;
   badgeClass: string;
 };
 
-const TONE_TOKENS: Record<StudioChartTone, ToneTokens> = {
+const TONE_TOKENS: Record<StudioTone, ToneTokens> = {
   neutral: {
     stroke: "var(--c-primary)",
     fill: "var(--c-primary)",
     soft: "color-mix(in srgb, var(--c-fg) 14%, transparent)",
-    textClass: "text-fg",
     badgeClass: "bg-field text-fg-2",
   },
   accent: {
     stroke: "var(--c-info)",
     fill: "var(--c-info)",
     soft: "var(--c-info-soft)",
-    textClass: "text-info",
     badgeClass: "bg-info-soft text-info",
   },
   success: {
     stroke: "var(--c-ok)",
     fill: "var(--c-ok)",
     soft: "var(--c-ok-soft)",
-    textClass: "text-ok",
     badgeClass: "bg-ok-soft text-ok",
   },
   warning: {
     stroke: "var(--c-warn)",
     fill: "var(--c-warn)",
     soft: "var(--c-warn-soft)",
-    textClass: "text-warn",
     badgeClass: "bg-warn-soft text-warn",
   },
   danger: {
     stroke: "var(--c-bad)",
     fill: "var(--c-bad)",
     soft: "var(--c-bad-soft)",
-    textClass: "text-bad",
     badgeClass: "bg-bad-soft text-bad",
   },
 };
 
-const KIND_NAMES: Record<StudioChartKind, string> = {
-  barChart: "Bar chart",
-  lineChart: "Line chart",
-  areaChart: "Area chart",
-  pieChart: "Pie chart",
-  donutChart: "Donut chart",
-};
-
 /** Ordered, theme-aware slice palette rooted in Helm's semantic tokens. */
-function slicePalette(tone: StudioChartTone): readonly string[] {
+function slicePalette(tone: StudioTone): readonly string[] {
   const lead = TONE_TOKENS[tone].fill;
   const base = [
     lead,
@@ -90,7 +77,6 @@ function slicePalette(tone: StudioChartTone): readonly string[] {
   return [
     ...uniqueBase,
     ...uniqueBase.map((c) => `color-mix(in srgb, ${c} 64%, var(--c-surface))`),
-    ...uniqueBase.map((c) => `color-mix(in srgb, ${c} 78%, var(--c-fg-3))`),
   ];
 }
 
@@ -211,21 +197,11 @@ export function computeNiceScale(values: readonly number[], options: { forceZero
   let min = Math.floor(rawMin / step) * step;
   let max = Math.ceil(rawMax / step) * step;
 
-  if (min === max) {
-    max = min + step;
-  }
-
   const ticks: number[] = [];
   const count = Math.min(8, Math.round((max - min) / step));
   for (let i = 0; i <= count; i++) {
     const t = normalizeZero(Number((min + i * step).toPrecision(12)));
     ticks.push(t);
-  }
-
-  // Ensure 0 is explicitly in ticks when crossing zero.
-  if (min < 0 && max > 0 && !ticks.includes(0)) {
-    ticks.push(0);
-    ticks.sort((a, b) => a - b);
   }
 
   return { min: normalizeZero(min), max: normalizeZero(max), ticks };
@@ -282,13 +258,11 @@ type SliceEntry = {
   value: number;
   share: number;
   color: string;
-  pointIndex: number | null;
-  groupedCount?: number;
 };
 
 const MAX_SLICES = 8;
 
-function buildSlices(positivePoints: readonly CleanPoint[], tone: StudioChartTone): {
+function buildSlices(positivePoints: readonly CleanPoint[], tone: StudioTone): {
   slices: SliceEntry[];
   total: number;
 } {
@@ -316,8 +290,6 @@ function buildSlices(positivePoints: readonly CleanPoint[], tone: StudioChartTon
     value: item.value,
     share: item.value / total,
     color: palette[i % palette.length] as string,
-    pointIndex: item.pointIndex,
-    ...(item.groupedCount !== undefined ? { groupedCount: item.groupedCount } : {}),
   }));
 
   return { slices, total };
@@ -376,6 +348,7 @@ function formatTrendDelta(first: number, last: number): { text: string; directio
 }
 
 export function StudioChart({ kind, label, points, tone = "accent" }: StudioChartProps) {
+  const kindName = catalogEntry(kind)!.label;
   const reactId = useId().replace(/:/g, "");
   const titleId = `studio-chart-title-${reactId}`;
   const descId = `studio-chart-desc-${reactId}`;
@@ -390,18 +363,15 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
     if (valid.length === 0) return null;
     let min = valid[0]!.value;
     let max = valid[0]!.value;
-    let sum = 0;
     for (const p of valid) {
       if (p.value < min) min = p.value;
       if (p.value > max) max = p.value;
-      sum += p.value;
     }
     const first = valid[0]!;
     const last = valid[valid.length - 1]!;
     return {
       min,
       max,
-      sum: normalizeZero(sum),
       first,
       last,
       allZero: min === 0 && max === 0,
@@ -413,10 +383,7 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
   const positivePoints = useMemo(() => valid.filter((p) => p.value > 0), [valid]);
   const nonPositiveCount = valid.length - positivePoints.length;
 
-  const radialData = useMemo(
-    () => (isRadial ? buildSlices(positivePoints, tone) : { slices: [] as SliceEntry[], total: 0 }),
-    [isRadial, positivePoints, tone],
-  );
+  const radialData = isRadial ? buildSlices(positivePoints, tone) : { slices: [] as SliceEntry[], total: 0 };
 
   // Clamp activeIndex if data length shrinks.
   const maxInteractive = isRadial ? radialData.slices.length : valid.length;
@@ -441,7 +408,6 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
     }
   };
 
-  // Summary / active point readout in the header.
   const activeReadout = useMemo(() => {
     if (safeActive === null) return null;
     if (isRadial) {
@@ -463,16 +429,16 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
   }, [safeActive, isRadial, radialData.slices, valid]);
 
   const summaryText = useMemo(() => {
-    if (rawCount === 0) return `${KIND_NAMES[kind]} for ${label}. No data available.`;
-    if (valid.length === 0) return `${KIND_NAMES[kind]} for ${label}. No valid numeric values.`;
-    if (!stats) return `${KIND_NAMES[kind]} for ${label}.`;
+    if (rawCount === 0) return `${kindName} for ${label}. No data available.`;
+    if (valid.length === 0) return `${kindName} for ${label}. No valid numeric values.`;
+    if (!stats) return `${kindName} for ${label}.`;
     if (isRadial) {
       if (radialData.total <= 0) {
-        return `${KIND_NAMES[kind]} for ${label}. ${valid.length} ${valid.length === 1 ? "item" : "items"}, no positive values to plot.`;
+        return `${kindName} for ${label}. ${valid.length} ${valid.length === 1 ? "item" : "items"}, no positive values to plot.`;
       }
-      return `${KIND_NAMES[kind]} for ${label}. ${positivePoints.length} positive ${positivePoints.length === 1 ? "slice" : "slices"}, total ${formatFullNumber(radialData.total)}.`;
+      return `${kindName} for ${label}. ${positivePoints.length} positive ${positivePoints.length === 1 ? "slice" : "slices"}, total ${formatFullNumber(radialData.total)}.`;
     }
-    return `${KIND_NAMES[kind]} for ${label}. ${valid.length} ${valid.length === 1 ? "point" : "points"}, ranging from ${formatFullNumber(stats.min)} to ${formatFullNumber(stats.max)}.`;
+    return `${kindName} for ${label}. ${valid.length} ${valid.length === 1 ? "point" : "points"}, ranging from ${formatFullNumber(stats.min)} to ${formatFullNumber(stats.max)}.`;
   }, [kind, label, rawCount, valid.length, stats, isRadial, radialData.total, positivePoints.length]);
 
   const trend = useMemo(() => {
@@ -494,7 +460,7 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
       >
         <div className="flex items-baseline justify-between gap-2">
           <figcaption className="truncate text-[12.5px] font-medium text-fg">{label}</figcaption>
-          <span className="shrink-0 text-2xs text-fg-3">{KIND_NAMES[kind]}</span>
+          <span className="shrink-0 text-2xs text-fg-3">{kindName}</span>
         </div>
         <div
           role="status"
@@ -530,13 +496,11 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
       }}
       className="@container group/chart flex flex-col gap-2.5 rounded-[10px] border border-line bg-surface px-3.5 py-3 shadow-card outline-none focus-visible:border-line-2 focus-visible:shadow-[0_0_0_2px_var(--c-line-2)]"
     >
-      {/* Header: title + live readout or compact summary */}
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <figcaption className="min-w-0 truncate text-[12.5px] font-medium text-fg">{label}</figcaption>
         <div className="flex shrink-0 items-center gap-1.5 text-xs tnum" aria-live="polite">
           {activeReadout ? (
             <span
-              data-chart-tooltip
               className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-2 py-0.5 text-2xs text-fg shadow-card"
             >
               <span className="max-w-[140px] truncate text-fg-2">{activeReadout.label}</span>
@@ -577,7 +541,6 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
         </div>
       </div>
 
-      {/* Chart body */}
       {isRadial ? (
         <RadialChartBody
           kind={kind}
@@ -681,14 +644,7 @@ function CartesianChartBody({
   const padTop = 12;
   const padRight = 12;
   const padBottom = 28;
-  const scale = useMemo(
-    () =>
-      computeNiceScale(
-        points.map((p) => p.value),
-        { forceZero: kind === "barChart" || kind === "areaChart" },
-      ),
-    [points, kind],
-  );
+  const scale = computeNiceScale(points.map((p) => p.value), { forceZero: kind === "barChart" || kind === "areaChart" });
 
   // Tight line-chart scales can round every tick to the same compact value.
   const compactTicks = scale.ticks.map(formatCompactNumber);
@@ -714,23 +670,10 @@ function CartesianChartBody({
   const maxLabelChars = n <= 4 ? 16 : n <= 8 ? 11 : 9;
 
   // Geometry for line / area charts.
-  const coords = useMemo(
-    () => points.map((p, i) => ({ x: xOf(i), y: yOf(p.value), point: p })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [points, scale.min, scale.max, kind, padLeft],
-  );
-
-  const linePath = useMemo(() => {
-    if (coords.length === 0) return "";
-    return coords.map((c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(2)} ${c.y.toFixed(2)}`).join(" ");
-  }, [coords]);
-
-  const areaPath = useMemo(() => {
-    if (kind !== "areaChart" || coords.length < 2) return "";
-    const first = coords[0]!;
-    const last = coords[coords.length - 1]!;
-    return `${linePath} L ${last.x.toFixed(2)} ${yZero.toFixed(2)} L ${first.x.toFixed(2)} ${yZero.toFixed(2)} Z`;
-  }, [kind, coords, linePath, yZero]);
+  const coords = points.map((p, i) => ({ x: xOf(i), y: yOf(p.value), point: p }));
+  const linePath = coords.map((c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(2)} ${c.y.toFixed(2)}`).join(" ");
+  const areaPath = kind !== "areaChart" || coords.length < 2 ? ""
+    : `${linePath} L ${coords[coords.length - 1]!.x.toFixed(2)} ${yZero.toFixed(2)} L ${coords[0]!.x.toFixed(2)} ${yZero.toFixed(2)} Z`;
 
   const barWidth = kind === "barChart" ? Math.max(2, Math.min(44, xStep * (n > 40 ? 0.78 : 0.64))) : 0;
   const barRadius = barWidth >= 8 ? 3 : barWidth >= 4 ? 1.5 : 0;
@@ -803,7 +746,6 @@ function CartesianChartBody({
           />
         )}
 
-        {/* Bar marks */}
         {kind === "barChart" &&
           coords.map((c, i) => {
             const isNegative = c.point.value < 0;
@@ -845,12 +787,10 @@ function CartesianChartBody({
             );
           })}
 
-        {/* Area fill */}
         {kind === "areaChart" && areaPath && (
           <path d={areaPath} fill={`url(#${gradientId})`} pointerEvents="none" />
         )}
 
-        {/* Line stroke */}
         {kind !== "barChart" && coords.length >= 2 && (
           <path
             d={linePath}
@@ -905,7 +845,6 @@ function CartesianChartBody({
             );
           })}
 
-        {/* X-axis labels */}
         <g aria-hidden="true">
           {coords.map((c, i) => {
             if (!visibleXLabels.has(i)) return null;
@@ -1097,7 +1036,6 @@ function RadialChartBody({
         </svg>
       </div>
 
-      {/* Compact legend */}
       <ul className="flex min-w-0 flex-1 flex-col gap-1" aria-label={`${label} legend`}>
         {slices.map((slice, i) => {
           const isActive = activeIndex === i;

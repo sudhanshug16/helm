@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { installMockElectron, mockGlobalShortcuts } from "./mock-electron";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,9 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/ui";
 import { buildDictationStreamUrl } from "../lib/browser";
 import { classifyDictationIssue, SARVAM_DASHBOARD_URL } from "../lib/dictation-issues";
-import {
-  downsampleToPcm16, getDictationState, pickVoiceAgentThread, resolveVoiceAgent, sendVoiceToAgent, STOP_TAIL_DRAIN_MS, toggleDictation,
-} from "../lib/dictation-recorder";
+import { downsampleToPcm16, getDictationState, STOP_TAIL_DRAIN_MS, toggleDictation } from "../lib/dictation-recorder";
 import {
   createShortcutRecorder,
   formatAccelerator,
@@ -36,7 +34,8 @@ import {
 } from "../lib/mic-profiles";
 import { DictationSettings } from "../views/DictationSettings";
 import { useHelmStore } from "../store/useHelmStore";
-import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
+import { DictationConfig, mergeDictationConfig, type DictationConfigPatch } from "@helm/protocol";
+import { installDom, press, type, type TestDom } from "./helpers/dom";
 
 describe("Helm Dictation UI & crash-safe Electron guards", () => {
   test("DictationSettings renders Gemini Transcribe 1, arbitrary shortcut recorder, Smart Polish above Microphones, and no live-streaming toggle", () => {
@@ -164,8 +163,7 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
     expect(main).toContain("isSingleModifierShortcut(accel)");
-    expect(main).toContain("this.modifierMonitors.dictate.dispose()");
-    expect(main).toContain("this.modifierMonitors.agent.dispose()");
+    expect(main).toContain("this.modifierMonitor.dispose()");
   });
 
   test("ModifierHotkeyMonitor spawns the helper, forwards tap/hold actions, surfaces permission_denied, and stops cleanly", async () => {
@@ -306,17 +304,7 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
   });
 });
 
-/* ------------------------------------------------------------------------ */
-/* Talk to Agent (voice handoff)                                             */
-/* ------------------------------------------------------------------------ */
-
-const now = "2026-12-01T00:00:00.000Z";
-const role = (id: string, name: string, slug: string, kind: "permanent" | "ephemeral" = "permanent") =>
-  ({ id, name, slug, kind, description: "", createdAt: now, updatedAt: now }) as unknown as AgentRole;
-const thread = (id: string, roleId: string, kind: Thread["kind"], status: Thread["status"] = "active", updatedAt = now) =>
-  ({ id, roleId, kind, status, title: id, unreadCount: 0, autoArchiveOnTaskLand: false, createdAt: now, updatedAt, ...(kind === "task_thread" && { taskId: "tsk_1" }) }) as unknown as Thread;
-
-describe("Talk to Agent shortcuts", () => {
+describe("shortcut comparison", () => {
   test("normalizeShortcut / shortcutsCollide ignore case, modifier order and aliases", () => {
     expect(normalizeShortcut("Space+CommandOrControl", true)).toBe("command+space");
     expect(shortcutsCollide("CommandOrControl+Space", "cmd+space", true)).toBe(true);
@@ -329,23 +317,18 @@ describe("Talk to Agent shortcuts", () => {
   });
 });
 
-describe("DictationManager dual hotkeys (electron mocked)", () => {
+describe("DictationManager hotkey (electron mocked)", () => {
   installMockElectron();
   const bound = mockGlobalShortcuts;
 
   const fakeWindow = () => {
     const sent: Array<{ channel: string; payload: Record<string, unknown> }> = [];
-    let focused = 0;
     const win = {
       isDestroyed: () => false,
       isFocused: () => true,
-      isMinimized: () => false,
-      restore: () => {},
-      show: () => {},
-      focus: () => { focused++; },
       webContents: { send: (channel: string, payload: Record<string, unknown>) => sent.push({ channel, payload }) },
     };
-    return { win, sent, focused: () => focused };
+    return { win, sent };
   };
   const fakeMonitor = () => {
     const state: { keyCode?: number; onAction?: (a: ModifierHotkeyAction) => void; stops: number } = { stops: 0 };
@@ -359,90 +342,60 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
   const flush = () => new Promise((r) => setTimeout(r, 5));
   afterEach(() => bound.clear());
 
-  test("rejects a Talk to Agent hotkey that equals the Dictation hotkey instead of colliding", async () => {
+  test("registers the Dictation hotkey, sends its toggle, replaces it, and drops it when disabled", async () => {
     const { DictationManager } = await import("../../electron/dictation");
-    const { win } = fakeWindow();
+    const { win, sent } = fakeWindow();
     const manager = new DictationManager(win as never, { platform: "linux", spoolDir: "/nonexistent" });
-    const res = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space", agentShortcut: "option+space" });
-    expect(res).toMatchObject({ ok: false, registered: true, shortcut: "Alt+Space", agentRegistered: false, agentShortcut: "option+space", agentErrorCode: "conflict" });
-    expect(res.agentError).toContain("Dictate & Paste");
+    expect(await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" })).toMatchObject({ ok: true, registered: true, shortcut: "Alt+Space" });
     expect([...bound.keys()]).toEqual(["Alt+Space"]);
-    manager.dispose();
-    expect(bound.size).toBe(0);
-  });
-
-  test("registers two independent combos and tags each toggle with its mode", async () => {
-    const { DictationManager } = await import("../../electron/dictation");
-    const { win, sent, focused } = fakeWindow();
-    const manager = new DictationManager(win as never, { platform: "linux", spoolDir: "/nonexistent" });
-    const res = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space", agentShortcut: "CommandOrControl+Shift+Space", agentName: "Main" });
-    expect(res).toMatchObject({ ok: true, registered: true, agentRegistered: true, agentShortcut: "CommandOrControl+Shift+Space" });
-    expect([...bound.keys()].sort()).toEqual(["Alt+Space", "CommandOrControl+Shift+Space"]);
-
-    bound.get("CommandOrControl+Shift+Space")!();
     bound.get("Alt+Space")!();
     await flush();
-    expect(sent.map((s) => s.payload)).toEqual([
-      { appName: "Helm", helmFocused: true, action: "toggle", mode: "agent", view: { helmFocused: true } },
-      { appName: "Helm", helmFocused: true, action: "toggle", mode: "dictate" },
-    ]);
+    expect(sent.map((s) => s.payload)).toEqual([{ appName: "Helm", helmFocused: true, action: "toggle" }]);
 
-    // Backwards compatible: the old `{ enabled, shortcut }` call drops the agent hotkey.
-    const legacy = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
-    expect(legacy).toMatchObject({ ok: true, registered: true, agentRegistered: false, agentShortcut: "" });
-    expect([...bound.keys()]).toEqual(["Alt+Space"]);
+    expect(await manager.configureShortcut({ enabled: true, shortcut: "Control+Alt+D" })).toMatchObject({ ok: true, registered: true, shortcut: "Control+Alt+D" });
+    expect([...bound.keys()]).toEqual(["Control+Alt+D"]);
 
-    const off = await manager.configureShortcut({ enabled: false, shortcut: "Alt+Space", agentShortcut: "Alt+Shift+Space" });
-    expect(off).toMatchObject({ registered: false, agentRegistered: false });
+    expect(await manager.configureShortcut({ enabled: false, shortcut: "Control+Alt+D" })).toMatchObject({ ok: true, registered: false });
     expect(bound.size).toBe(0);
 
-    manager.focusMainWindow();
-    expect(focused()).toBe(1);
+    await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
     manager.dispose();
+    expect(bound.size).toBe(0);
   });
 
-  test("Talk to Agent captures OS focus at hotkey time; dictate toggles stay unchanged", async () => {
-    const { DictationManager, parseFrontmostWindowOutput } = await import("../../electron/dictation");
-    const { win, sent } = fakeWindow();
-    win.isFocused = () => false;
-    // win32: no OS introspection helper, so the capture degrades to just "Helm is not focused".
-    const manager = new DictationManager(win as never, { platform: "win32", spoolDir: "/nonexistent" });
-    await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space", agentShortcut: "CommandOrControl+Shift+Space" });
-    bound.get("CommandOrControl+Shift+Space")!();
-    await flush();
-    expect(sent.at(-1)!.payload).toMatchObject({ helmFocused: false, mode: "agent", view: { helmFocused: false } });
-    expect(await manager.captureViewInfo()).toEqual({ helmFocused: false });
+  test("reports a hotkey that another app already holds, and a bare modifier outside macOS", async () => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const manager = new DictationManager(fakeWindow().win as never, { platform: "linux", spoolDir: "/nonexistent" });
+    const other = () => {};
+    bound.set("Alt+Space", other);
+    const taken = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
+    expect(taken).toMatchObject({ ok: false, registered: false, shortcut: "Alt+Space" });
+    expect(taken.error).toContain("already claimed by another app");
+    expect(await manager.configureShortcut({ enabled: true, shortcut: "RightOption" })).toMatchObject({ ok: false, registered: false, errorCode: "unsupported_platform" });
     manager.dispose();
-
-    expect(parseFrontmostWindowOutput("Google Chrome\nPR #123 · helm")).toEqual({ appName: "Google Chrome", windowTitle: "PR #123 · helm" });
-    // No Accessibility: the title query fails inside `try`, the app name still arrives.
-    expect(parseFrontmostWindowOutput("Code\n")).toEqual({ appName: "Code" });
-    expect(parseFrontmostWindowOutput("Finder\nmissing value")).toEqual({ appName: "Finder" });
-    expect(parseFrontmostWindowOutput("Slack\nSlack")).toEqual({ appName: "Slack" });
-    expect(parseFrontmostWindowOutput("")).toEqual({});
+    // The other app's binding is never released by us.
+    expect(bound.get("Alt+Space")).toBe(other);
   });
 
-  test("supports a bare single-modifier Talk to Agent hotkey on macOS via its own monitor", async () => {
+  test("macOS bare-modifier hotkey: tap toggles, hold is push-to-talk, disabling stops the monitor", async () => {
     const { DictationManager } = await import("../../electron/dictation");
     const { win, sent } = fakeWindow();
-    const dictate = fakeMonitor();
-    const agent = fakeMonitor();
-    const manager = new DictationManager(win as never, { platform: "darwin", spoolDir: "/nonexistent", modifierMonitor: dictate.monitor, agentModifierMonitor: agent.monitor });
-    const res = await manager.configureShortcut({ enabled: true, shortcut: "RightOption", agentShortcut: "RightCommand" });
-    expect(res).toMatchObject({ ok: true, registered: true, agentRegistered: true });
-    expect(dictate.state.keyCode).toBe(61);
-    expect(agent.state.keyCode).toBe(54);
+    const { monitor, state } = fakeMonitor();
+    const manager = new DictationManager(win as never, { platform: "darwin", spoolDir: "/nonexistent", modifierMonitor: monitor });
+    expect(await manager.configureShortcut({ enabled: true, shortcut: "RightOption" })).toMatchObject({ ok: true, registered: true });
+    expect(state.keyCode).toBe(61);
     expect(bound.size).toBe(0);
 
-    agent.state.onAction!("start");
-    agent.state.onAction!("stop");
-    dictate.state.onAction!("toggle");
+    state.onAction!("start");
+    state.onAction!("stop");
+    state.onAction!("toggle");
     await flush();
-    expect(sent.map((s) => [s.payload.action, s.payload.mode])).toEqual([["start", "agent"], ["stop", "agent"], ["toggle", "dictate"]]);
+    expect(sent.map((s) => s.payload.action)).toEqual(["start", "stop", "toggle"]);
 
-    const clash = await manager.configureShortcut({ enabled: true, shortcut: "RightOption", agentShortcut: "RightOption" });
-    expect(clash).toMatchObject({ registered: true, agentRegistered: false, agentErrorCode: "conflict" });
-    expect(agent.state.keyCode).toBeUndefined();
+    await manager.configureShortcut({ enabled: true, shortcut: "RightCommand" });
+    expect(state.keyCode).toBe(54);
+    await manager.configureShortcut({ enabled: false, shortcut: "RightCommand" });
+    expect(state.keyCode).toBeUndefined();
     manager.dispose();
   });
 
@@ -473,7 +426,7 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
       const h = await frontAppHarness("darwin", () => "Slack");
       h.press(action);
       await flush();
-      expect(h.sent.map((s) => s.payload)).toEqual([{ appName: "Slack", helmFocused: false, action, mode: "dictate" }]);
+      expect(h.sent.map((s) => s.payload)).toEqual([{ appName: "Slack", helmFocused: false, action }]);
       // One background call, still unanswered. Its late answer or failure changes nothing.
       expect(h.commands.map((c) => [c.cmd, c.args])).toEqual([["osascript", SYSTEM_EVENTS_APP]]);
       h.commands[0]!.fail(new Error("spawn failed"));
@@ -481,7 +434,7 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
       expect(h.sent).toHaveLength(1);
       h.press("stop");
       await flush();
-      expect(h.sent[1]!.payload).toEqual({ appName: undefined, helmFocused: false, action: "stop", mode: "dictate" });
+      expect(h.sent[1]!.payload).toEqual({ appName: undefined, helmFocused: false, action: "stop" });
       expect([h.lookups(), h.commands.length]).toEqual([1, 1]);
       h.manager.dispose();
     });
@@ -508,7 +461,7 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     live.hudState = { phase: "listening", level: 0, durationMs: 0 };
     h.press();
     await flush();
-    expect(h.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle", mode: "dictate" }]);
+    expect(h.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle" }]);
     expect([h.lookups(), h.commands.length]).toEqual([0, 0]);
     live.hudState = { phase: "done", level: 0, durationMs: 0 };
     h.press();
@@ -523,7 +476,7 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     h.win.isFocused = () => true;
     h.press();
     await flush();
-    expect(h.sent[0]!.payload).toEqual({ appName: "Helm", helmFocused: true, action: "toggle", mode: "dictate" });
+    expect(h.sent[0]!.payload).toEqual({ appName: "Helm", helmFocused: true, action: "toggle" });
     expect([h.lookups(), h.commands.length]).toEqual([0, 0]);
     h.manager.dispose();
   });
@@ -547,18 +500,12 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     const windows = await frontAppHarness("win32", () => "Slack");
     windows.press();
     await flush();
-    expect(windows.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle", mode: "dictate" }]);
+    expect(windows.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle" }]);
     expect([windows.lookups(), windows.commands.length]).toEqual([0, 0]);
     windows.manager.dispose();
   });
 
-  test("floating HUD has a distinct violet Talk to Agent identity", async () => {
-    const { hudHtml } = await import("../../electron/dictation-hud-html");
-    const page = hudHtml(false);
-    expect(page).toContain("#8b5cf6");
-    expect(page).toContain("#a78bfa");
-    expect(page).toContain('"Listening for " + who');
-    expect(page).toContain('"Sent to " + who + " \\u2713"');
+  test("the floating HUD window stays movable and clickable", () => {
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
     expect(main).not.toContain("hud.setIgnoreMouseEvents(true)");
     expect(main).toContain("movable: true");
@@ -583,20 +530,8 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
   });
 });
 
-describe("Talk to Agent settings & dispatch", () => {
-  const roles = [role("agt_main", "Main", "main"), role("agt_builder", "Builder", "builder"), role("agt_new", "Scout", "scout")];
-  const original = useHelmStore.getState();
-  afterEach(() => {
-    useHelmStore.setState({ roles: original.roles, defaultRoleId: original.defaultRoleId, threads: original.threads, call: original.call, messages: original.messages, threadId: original.threadId, section: original.section });
-    delete (globalThis as { window?: unknown }).window;
-  });
-
+describe("Dictation settings & dispatch", () => {
   test("DictationSettings shows standalone dictation and one universal composer", () => {
-    useHelmStore.setState({ roles, defaultRoleId: roles[0]!.id });
-    // Server rendering reads zustand's initial-state snapshot; seed the roles there for this render only.
-    const initialState = useHelmStore.getInitialState();
-    const saved = { roles: initialState.roles, defaultRoleId: initialState.defaultRoleId };
-    Object.assign(initialState, { roles, defaultRoleId: roles[0]!.id });
     const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { platform: "MacIntel", userAgent: "Macintosh" } });
     try {
@@ -606,86 +541,61 @@ describe("Talk to Agent settings & dispatch", () => {
       expect(html).toContain("data-clear-activity");
       expect(html).toContain("Test Dictation");
     } finally {
-      Object.assign(initialState, saved);
       if (nav) Object.defineProperty(globalThis, "navigator", nav);
     }
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain("<PointAskSettings");
   });
 
-  test("resolveVoiceAgent is Helm; pickVoiceAgentThread skips archived, task and hidden threads (never filters by role)", () => {
-    expect(resolveVoiceAgent({ roles, defaultRoleId: roles[0]!.id })?.name).toBe("Main");
-    expect(resolveVoiceAgent({ roles: [], defaultRoleId: undefined })).toBeUndefined();
-
-    const threads = [
-      thread("thr_task", "agt_builder", "task_thread", "active", "2026-12-05T00:00:00.000Z"),
-      thread("thr_arch", "agt_builder", "side_chat", "archived", "2026-12-04T00:00:00.000Z"),
-      thread("thr_old", "agt_builder", "side_chat", "active", "2026-12-02T00:00:00.000Z"),
-      thread("thr_new", "agt_builder", "side_chat", "active", "2026-12-03T00:00:00.000Z"),
-      thread("thr_main_arch", "agt_main", "role_main", "archived"),
-      thread("thr_main", "agt_main", "role_main"),
-    ];
-    expect(pickVoiceAgentThread(threads)?.id).toBe("thr_main");
-    expect(pickVoiceAgentThread(threads.filter((t) => t.kind !== "role_main"))?.id).toBe("thr_new");
-    expect(pickVoiceAgentThread([])).toBeUndefined();
-  });
-
-  test("sendVoiceToAgent posts to Helm's main chat, creates one if needed, and never pastes", async () => {
-    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-    let created = 0;
-    const call = (async (method: string, params: Record<string, unknown>) => {
-      calls.push({ method, params });
-      if (method === "threads.create") {
-        created++;
-        return { thread: thread(`thr_created_${created}`, "agt_main", "side_chat") };
-      }
-      if (method === "threads.send") {
-        const message = { id: `msg_${calls.length}`, threadId: params.threadId, content: params.content, createdAt: now } as unknown as ThreadMessage;
-        return { message };
-      }
-      throw new Error(`unexpected ${method}`);
-    }) as unknown as ReturnType<typeof useHelmStore.getState>["call"];
-    useHelmStore.setState({
-      roles,
-      defaultRoleId: roles[0]!.id,
-      threads: [thread("thr_main", "agt_main", "role_main"), thread("thr_b", "agt_builder", "side_chat")],
-      call,
-    });
-    const pasted: string[] = [];
-    let focusCalls = 0;
-    (globalThis as { window?: unknown }).window = {
-      helmDesktop: { dictation: {
-        insertText: async (input: { text: string }) => { pasted.push(input.text); return { mode: "pasted" }; },
-        focusMainWindow: async () => { focusCalls++; },
-        updateHud: () => {},
-      } },
-    };
-
-    const toHelm = await sendVoiceToAgent("  Ship the release notes  ");
-    expect(toHelm).toMatchObject({ threadId: "thr_main", created: false });
-    expect(toHelm.role.name).toBe("Main");
-    expect(calls.at(-1)).toEqual({ method: "threads.send", params: { threadId: "thr_main", content: "Ship the release notes", wake: true } });
-
-    useHelmStore.setState({ threads: [] });
-    const fresh = await sendVoiceToAgent("Hello scout", { openOnSend: true });
-    expect(fresh).toMatchObject({ threadId: "thr_created_1", created: true });
-    expect(calls.find((c) => c.method === "threads.create")?.params).toEqual({ kind: "side_chat", title: "Voice handoff" });
-    expect(useHelmStore.getState().threads.some((t) => t.id === "thr_created_1")).toBe(true);
-    expect(useHelmStore.getState().threadId).toBe("thr_created_1");
-    expect(useHelmStore.getState().messages["thr_created_1"]?.length).toBe(1);
-    expect(focusCalls).toBe(1);
-    await expect(sendVoiceToAgent("   ")).rejects.toThrow("no speech");
-    expect(pasted).toEqual([]);
-
-    const recorder = readFileSync(join(import.meta.dir, "..", "lib/dictation-recorder.ts"), "utf8");
-    // The agent branch returns before the clipboard / insertText paste path.
-    expect(recorder.indexOf('if (session.mode === "agent")')).toBeLessThan(recorder.indexOf("desktop.insertText("));
-  });
-
-  test("toggleDictation keeps the no-arg form and a stop never starts a new session", async () => {
-    expect(getDictationState().mode).toBe("dictate");
-    await toggleDictation({ action: "stop", mode: "agent" });
+  test("a stop never starts a new session", async () => {
+    await toggleDictation({ action: "stop" });
     expect(getDictationState().phase).toBe("idle");
   });
 });
 
+describe("DictationSettings after a failed settings load", () => {
+  let dom: TestDom;
+  const original = useHelmStore.getState();
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(async () => { await dom.cleanup(); useHelmStore.setState({ callSystem: original.callSystem }); });
+  afterAll(() => dom.restore());
+
+  const inputWith = (root: ParentNode, placeholder: string) =>
+    [...root.querySelectorAll("input")].find((node) => node.placeholder.includes(placeholder)) as HTMLInputElement;
+
+  test("adding a dictionary term or a snippet keeps the saved lists", async () => {
+    let stored = DictationConfig.parse({ dictionary: ["Vaani"], snippets: [{ trigger: "my link", replacement: "https://example.com" }] });
+    let online = false;
+    const patches: DictationConfigPatch[] = [];
+    useHelmStore.setState({
+      callSystem: (async (method: string, params: { config: DictationConfigPatch }) => {
+        if (method === "dictation.get" && online) return { config: stored, status: null, history: [] };
+        if (method === "dictation.set" && online) {
+          patches.push(params.config);
+          stored = mergeDictationConfig(stored, params.config);
+          return { config: stored, status: null };
+        }
+        throw new Error("Pod is unreachable");
+      }) as never,
+    });
+    const { container } = await dom.mount(<DictationSettings />);
+
+    // Still offline: nothing is written.
+    await type(inputWith(container, "Add names, repos,"), "Helm");
+    await press(inputWith(container, "Add names, repos,"), "Enter");
+    expect(patches).toEqual([]);
+
+    online = true;
+    await press(inputWith(container, "Add names, repos,"), "Enter");
+    expect(patches).toEqual([{ dictionary: ["Vaani", "Helm"] }]);
+    await dom.cleanup();
+
+    online = false;
+    const again = await dom.mount(<DictationSettings />);
+    online = true;
+    await type(inputWith(again.container, "Spoken trigger"), "sig");
+    await type(inputWith(again.container, "Replacement text"), "Regards");
+    await press(inputWith(again.container, "Replacement text"), "Enter");
+    expect(stored.snippets).toEqual([{ trigger: "my link", replacement: "https://example.com" }, { trigger: "sig", replacement: "Regards" }]);
+  }, 20_000);
+});

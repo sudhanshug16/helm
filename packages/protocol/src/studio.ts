@@ -99,7 +99,6 @@ export const StudioLivePageInputSchema = z.object({
   params: z.record(z.string(), z.unknown()).default({}),
   state: StudioPageStateSchema.default({}),
 });
-export type StudioLivePageInput = z.input<typeof StudioLivePageInputSchema>;
 
 export const StudioLivePageResultSchema = z.object({
   appId: AppIdSchema,
@@ -128,7 +127,6 @@ export const StudioLiveActionInputSchema = z.object({
   selectedIds: z.array(z.union([z.string().min(1).max(200), z.number().int()])).min(1).max(STUDIO_LIMITS.maxSelection),
   confirmed: z.literal(true),
 });
-export type StudioLiveActionInput = z.input<typeof StudioLiveActionInputSchema>;
 
 export const StudioLiveActionResultSchema = z.union([
   z.object({
@@ -200,4 +198,3 @@ export const StudioProposalSchema = z.object({
 export type StudioProposal = z.infer<typeof StudioProposalSchema>;
 
 export const StudioSaveInputSchema = StudioEditSchema.extend({ appId: AppIdSchema });
-export type StudioSaveInput = z.input<typeof StudioSaveInputSchema>;

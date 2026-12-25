@@ -2,7 +2,6 @@
 export interface SseEvent {
   event?: string;
   data: string;
-  id?: string;
 }
 
 /** Parse a `text/event-stream` response body into events (spec-compliant line handling). */
@@ -12,13 +11,11 @@ export async function* parseSse(body: ReadableStream<Uint8Array> | null): AsyncG
   const decoder = new TextDecoder();
   let buffer = "";
   let event: string | undefined;
-  let id: string | undefined;
   let data: string[] = [];
   const flush = (): SseEvent | undefined => {
     if (!data.length && event === undefined) return undefined;
     const out: SseEvent = { data: data.join("\n") };
     if (event !== undefined) out.event = event;
-    if (id !== undefined) out.id = id;
     event = undefined;
     data = [];
     return out;
@@ -44,7 +41,6 @@ export async function* parseSse(body: ReadableStream<Uint8Array> | null): AsyncG
         if (value2.startsWith(" ")) value2 = value2.slice(1);
         if (field === "event") event = value2;
         else if (field === "data") data.push(value2);
-        else if (field === "id") id = value2;
       }
     }
     buffer += decoder.decode();

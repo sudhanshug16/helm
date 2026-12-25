@@ -1,27 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
-import { applyEvent, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
+import { applyEvent, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import {
   formatToolDuration, LiveToolFeed, selectStreamSignal, streamBlocks, ThreadMessages, ToolCallRow, toolCallUnsettled,
 } from "../components/ThreadMessages";
 import { buildPointChatSnapshot } from "../lib/point-ask";
+import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot, so patch that too. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { initial, renderState } = storeHarness();
 
 function receive(state: HelmState, event: HelmStreamEvent): HelmState {
   return { ...state, ...applyEvent(state, event) };
@@ -248,17 +237,6 @@ describe("ThreadMessages: live tool feed while streaming", () => {
     expect(formatToolDuration(72_000)).toBe("1m 12s");
     expect(formatToolDuration(2 * 3_600_000 + 5 * 60_000)).toBe("2h 5m");
     expect(formatToolDuration(Number.NaN)).toBe("");
-  });
-
-  test("finished transcripts stay calm: the persisted message's tool calls are a collapsed group", () => {
-    renderState({
-      roles: [orchestrator], threads: [mainThread], runs: [run("completed")], messageCursors: {}, streaming: {},
-      messages: { [threadId]: [persisted({ content: "Refunded.", toolCalls: [call("c1", { status: "succeeded" })] })] },
-    });
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
-    expect(html).toContain('data-tool-calls-group="1"');
-    expect(html).not.toContain("data-live-tool-feed");
-    expect(html).not.toContain("browser_click");
   });
 });
 

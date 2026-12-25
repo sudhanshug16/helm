@@ -41,8 +41,6 @@ async function stuckThread(t: TestDaemon) {
     title: "Hang",
     description: "Waits until the test releases it.",
     input: z.object({ query: z.string(), apiKey: z.string().optional() }),
-    policyName: "helm.test.hang",
-    riskClass: "read",
     readOnly: true,
     run: async () => {
       entered.release();

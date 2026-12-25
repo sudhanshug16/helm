@@ -25,13 +25,11 @@ import {
 } from "@helm/protocol";
 import type { z } from "zod";
 import type { AutomationHubSync, AutomationSyncResult } from "../automations/store";
-import type { Logger } from "../util/log";
+import type { HubProxiedDictationProvider } from "../dictation/service";
+import { errorMessage, type Logger } from "../util/log";
 
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
 export const HUB_LAST_EVENT_SEQ_KEY = "local.hub.lastEventSeq";
-
-export type HubLlmProvider = "anthropic" | "openai" | "gemini" | "openrouter";
-export type HubDictationProvider = "sarvam" | "gemini" | "groq" | "openai";
 
 export interface HubProxyOverride {
   baseUrl: string;
@@ -60,8 +58,6 @@ export interface HubClientDeps {
   runWebhookAutomation?: (manifest: AutomationManifest, event: HubQueuedEvent) => Promise<unknown>;
   /** Git sync hook (`AutomationStore.syncWithHub`). */
   syncAutomations?: (sync: AutomationHubSync) => AutomationSyncResult | Promise<AutomationSyncResult>;
-  /** Per-request timeout for hub HTTP calls (default 15 s). */
-  timeoutMs?: number;
 }
 
 /** Secret-looking substrings scrubbed from issue reports before they are stored or uploaded. */
@@ -147,10 +143,6 @@ export class TokenBucket {
 
 function normalizeUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
-}
-
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
 }
 
 /**
@@ -270,7 +262,7 @@ export class HubClient {
 
   private async request<T>(base: { url: string; apiKey: string }, path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("hub request timed out")), this.deps.timeoutMs ?? 15_000);
+    const timer = setTimeout(() => controller.abort(new Error("hub request timed out")), 15_000);
     try {
       const res = await this.fetchImpl(`${base.url}${path}`, {
         method: init.method ?? "GET",
@@ -566,7 +558,7 @@ export class HubClient {
    * Idempotent per `podClipId`: re-publishing replaces the hub copy and keeps its share link.
    * Throws `unavailable` when the hub is not configured.
    */
-  async publishClip(input: { meta: HubClipUploadMeta; video: Blob; thumb?: Blob; timeoutMs?: number }): Promise<{ clip: HubClip; hubUrl: string }> {
+  async publishClip(input: { meta: HubClipUploadMeta; video: Blob; thumb?: Blob }): Promise<{ clip: HubClip; hubUrl: string }> {
     const base = this.active();
     if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
     const form = new FormData();
@@ -575,7 +567,7 @@ export class HubClient {
     if (input.thumb) form.set("thumb", input.thumb, "thumb.png");
     const controller = new AbortController();
     // Uploads scale with clip size; give them far longer than JSON calls (default 10 min).
-    const timer = setTimeout(() => controller.abort(new Error("hub clip upload timed out")), input.timeoutMs ?? 10 * 60_000);
+    const timer = setTimeout(() => controller.abort(new Error("hub clip upload timed out")), 10 * 60_000);
     try {
       const res = await this.fetchImpl(`${base.url}/api/clips`, {
         method: "POST",
@@ -600,11 +592,11 @@ export class HubClient {
    * Publish a redacted chat debug snapshot (`POST /api/debug-snapshots`, same auth as clips) and
    * return its shareable links. Throws `precondition_failed` when no Hub is configured.
    */
-  async publishDebugSnapshot(input: HubDebugSnapshotUpload, timeoutMs = 30_000): Promise<HubDebugSnapshotCreated & { hubUrl: string }> {
+  async publishDebugSnapshot(input: HubDebugSnapshotUpload): Promise<HubDebugSnapshotCreated & { hubUrl: string }> {
     const base = this.active();
     if (!base) throw new HelmError("precondition_failed", "Helm Hub is not configured. Connect a Hub in Settings → Hub, or share the local helm:// link instead.");
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("hub debug snapshot upload timed out")), timeoutMs);
+    const timer = setTimeout(() => controller.abort(new Error("hub debug snapshot upload timed out")), 30_000);
     try {
       const res = await this.fetchImpl(`${base.url}/api/debug-snapshots`, {
         method: "POST",
@@ -633,7 +625,7 @@ export class HubClient {
   }
 
   /** Route an LLM provider through `${url}/proxy/llm/<provider>` (with version prefix expected by each adapter). */
-  getLlmProxyOverride(provider: HubLlmProvider | string): HubProxyOverride | undefined {
+  getLlmProxyOverride(provider: string): HubProxyOverride | undefined {
     const config = this.getConfig();
     if (!config.proxyLlm) return undefined;
     const base = this.active(config);
@@ -643,7 +635,7 @@ export class HubClient {
   }
 
   /** Route dictation through `${url}/proxy/dictation/<provider>` (with version prefix expected by each adapter). */
-  getDictationProxyOverride(provider: HubDictationProvider): HubProxyOverride | undefined {
+  getDictationProxyOverride(provider: HubProxiedDictationProvider): HubProxyOverride | undefined {
     const config = this.getConfig();
     if (!config.proxyDictation) return undefined;
     const base = this.active(config);
@@ -656,12 +648,5 @@ export class HubClient {
   webhookUrlTemplate(): string | undefined {
     const base = this.identityCache?.webhookBaseUrl;
     return base ? `${normalizeUrl(base)}/<topic>` : undefined;
-  }
-
-  /** Throws `unavailable` unless the hub is configured and reachable. */
-  requireConnected(): AutomationHubSync {
-    const sync = this.gitSync();
-    if (!sync) throw new HelmError("unavailable", "Helm Hub is not connected");
-    return sync;
   }
 }

@@ -40,7 +40,7 @@ export interface AutomationSyncResult {
   shared: { pulled: boolean; pushed: boolean; error?: string };
 }
 
-/** Pushes/pulls one repo; the hub client passes this to `publishToShared` to push right away. */
+/** Hub credentials and identity for Git sync; pass one to `publishToShared` to push right away. */
 export interface AutomationHubSync {
   config: HubConfig;
   apiKey: string;
@@ -245,11 +245,6 @@ export class AutomationStore {
       }
       if (moved) this.commit(repo, ["."], "chore(automations): adopt Apps & Automations workspace layout");
     }
-  }
-
-  /** Whether git is installed and the workspace repo is usable. */
-  get gitAvailable(): boolean {
-    return this.gitOk === true;
   }
 
   private now(): string {
@@ -459,7 +454,6 @@ export class AutomationStore {
     writeFileSync(join(dir, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
 
     const repo = manifest.scope === "shared" ? this.sharedDir : this.root;
-    if (manifest.scope === "shared") this.ensureRepo(this.sharedDir);
     const commitSha = this.commit(repo, [relative(repo, dir) || "."], `${fromMesh ? "chore(automation): sync" : "feat(automation): save"} ${manifest.id}`);
     const source = this.readFrom(manifest.scope, manifest.id) as AutomationSource;
     return { source, warnings, ...(commitSha ? { commitSha } : {}) };
@@ -580,10 +574,11 @@ export class AutomationStore {
    * Converge personal automations with the mesh: publish local ones the mesh
    * lacks or holds an older copy of (pre-upgrade automations, Hub Git pulls),
    * then apply newer copies and tombstones from `automations.mesh.*` without
-   * re-publishing them. `changed` is true when local files changed.
+   * re-publishing them.
    */
-  reconcilePersonalFromMesh(core: AutomationMeshCore | undefined = this.opts.core): { pushed: number; imported: number; deleted: number; changed: boolean } {
-    const out = { pushed: 0, imported: 0, deleted: 0, changed: false };
+  reconcilePersonalFromMesh(): { pushed: number; imported: number; deleted: number } {
+    const core = this.opts.core;
+    const out = { pushed: 0, imported: 0, deleted: 0 };
     if (!core) return out;
     const entries = core.settings.list(AUTOMATIONS_MESH_SETTING_PREFIX);
     const pushed = new Set<string>();
@@ -604,7 +599,6 @@ export class AutomationStore {
           if (!local || timeOf(local.updatedAt) > timeOf(record.updatedAt)) continue;
           if (this.removePersonal(record.id, `chore(automation): sync delete ${record.id}`)) {
             out.deleted++;
-            out.changed = true;
           }
           continue;
         }
@@ -620,7 +614,6 @@ export class AutomationStore {
           ...(record.uiCode !== undefined ? { uiCode: record.uiCode } : {}),
         }, true);
         out.imported++;
-        out.changed = true;
       } catch (e) {
         this.opts.logger?.warn("automation workspace: could not import automation from mesh", { id: record.id, error: (e as Error).message });
       }

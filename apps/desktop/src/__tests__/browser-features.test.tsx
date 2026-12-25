@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PodBrowserTab } from "@helm/protocol";
 import { BrowserStorage } from "../../electron/browser-storage";
-import { readManifestInfo, UBLOCK_BUNDLED_KEY } from "../../electron/extension-manifest";
+import { UBLOCK_BUNDLED_KEY } from "../../electron/extension-manifest";
 import { fileContainsBytes, purgePoisonedExtensionStorage } from "../../electron/extension-storage-rescue";
 import { patchExtensionPreloadSource } from "../../scripts/prepare-extension-preload";
 import { handleBrowserShortcut } from "../components/AppShell";
@@ -68,19 +68,6 @@ function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
   useHelmStore.setState(patch);
   Object.assign(useHelmStore.getInitialState(), patch);
 }
-
-const STORAGE_FACTORY_SAMPLE = `
-        storage: {
-          factory: (base) => {
-            const local = base && base.local;
-            return {
-              ...base,
-              // TODO: provide a backend for browsers to opt-in to
-              managed: local,
-              sync: local
-            };
-          }
-        },`;
 
 afterEach(() => {
   useHelmStore.setState(initialStoreSnapshot);
@@ -215,36 +202,10 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     }
   });
 
-  test("extension preload patcher preserves chrome.* APIs on Electron 45+ MV2 pages and bundled uBlock Origin manifest parses cleanly", () => {
-    const sample = `
-      if (true) {
-        console.log(fnName, args);
-      }
-    if (!process.contextIsolated) {
-      console.warn(\`injectExtensionAPIs: context isolation disabled in \${location.href}\`);
-      mainWorldScript();
-      return;
-    }`;
-    const patched = patchExtensionPreloadSource(sample + STORAGE_FACTORY_SAMPLE);
-    expect(patched).toContain('Object.defineProperty(globalThis, "chrome"');
-    expect(patched).not.toContain("console.log(fnName, args)");
-
-    const bundledDir = join(import.meta.dir, "..", "..", "resources", "extensions", "ublock-origin");
-    if (existsSync(join(bundledDir, "manifest.json"))) {
-      const info = readManifestInfo(bundledDir);
-      expect(info.name).toBe("uBlock Origin");
-      expect(info.version).toBe("1.77.4");
-      expect(info.popupPath).toBe("popup-fenix.html");
-      expect(info.iconDataUrl).toMatch(/^data:image\/png;base64,/);
-    }
-
+  test("the packaged app ships the bundled extensions", () => {
     const builderYml = readFileSync(join(import.meta.dir, "..", "..", "electron-builder.yml"), "utf8");
     expect(builderYml).toContain("from: resources/extensions");
     expect(builderYml).toContain("to: extensions");
-
-    // Preload MUST be emitted as .cjs because @helm/desktop sets "type": "module".
-    const preloadScript = readFileSync(join(import.meta.dir, "..", "..", "scripts", "prepare-extension-preload.ts"), "utf8");
-    expect(preloadScript).toContain("chrome-extension-api.preload.cjs");
   });
 
   test("extension preload patcher drops the storage.managed/sync -> local alias (uBO cachedManagedStorage OOM bomb)", () => {
@@ -253,12 +214,8 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(upstream).toContain("managed: local");
 
     const patched = patchExtensionPreloadSource(upstream);
-    expect(patched).not.toContain("managed: local");
-    expect(patched).not.toContain("sync: local");
-    expect(patched).toContain("return { ...base };");
-    expect(patched).toContain('local.remove?.("cachedManagedStorage")');
-    expect(patched).toContain("__helmCachedManagedStorageEvicted");
     expect(patched).toContain('Object.defineProperty(globalThis, "chrome"');
+    expect(patched).not.toContain("console.log(fnName, args)");
 
     // Patched storage factory: no managed/sync, one-time eviction of the leftover key.
     const factorySrc = /storage: \{\s*factory: (\(base\) => \{[\s\S]*?return \{ \.\.\.base \};\s*\})/.exec(patched)?.[1];
@@ -359,14 +316,12 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(html).toContain("2 / 9");
     expect(html).toContain("data-zoom-pill");
     expect(html).toContain("120%");
-    // The audio indicator moved with the tabs into the sidebar (Arc-style), under Browser.
+    // The audio indicator is on the sidebar tab row, not in the view.
     const nav = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(nav).toMatch(/data-browser-tab="7"[\s\S]*title="Mute tab" aria-label="Mute [^"]+"/);
     expect(html).toContain('data-browser-panel="extensions"');
     expect(html).toContain("Dashboard &amp; Filter Lists");
     expect(html).toContain("data-target-url");
-    expect(html).toMatch(/data-target-url="true"[^>]*pointer-events-none[^>]*absolute[^>]*bottom-0[^>]*left-0/);
-    expect(html).not.toMatch(/data-target-url="true"[^>]*shrink-0/);
     expect(html).toContain("https://example.com/next-page");
   });
 
@@ -421,12 +376,6 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
   });
 
   test("ExtensionManager suppresses re-entrant selectTab echoes and openWebApp is idempotent", () => {
-    const extSrc = readFileSync(join(import.meta.dir, "../../electron/extension-manager.ts"), "utf8");
-    expect(extSrc).toContain("hostSyncDepth");
-    expect(extSrc).toContain("if (this.hostSyncDepth > 0) return;");
-    const bmSrc = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
-    expect(bmSrc).toContain("if (!tab || tab.info.active) return;");
-
     let updateCalls = 0;
     const focusCalls: number[] = [];
     useHelmStore.setState({

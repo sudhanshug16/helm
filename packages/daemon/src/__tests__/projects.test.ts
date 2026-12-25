@@ -1,8 +1,5 @@
-import { helmAgentTemplate } from "@helm/protocol";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
-
-const HELM_ROLE = helmAgentTemplate();
 
 let t: TestDaemon;
 
@@ -67,18 +64,5 @@ describe("projects over the daemon", () => {
 
     const created = await t.rpc("memory.blocks.create", { label: "Roadmap", projectId: growth.id, content: "Q1 funnels" });
     expect(created).toMatchObject({ created: true, block: { scope: "project", scopeId: growth.id } });
-  });
-
-  test("project tools are allowed by role policy (helm.*) and decisions inherit the task's project", async () => {
-    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
-    const { projects } = await tool("helm_project_list", {}, role.id);
-    const core = projects.find((p: { slug: string }) => p.slug === "core");
-    const task = t.daemon.core.createTask({ title: "Merge the CI fix", projectId: core.id });
-    const decision = t.daemon.core.requestDecision({
-      roleId: role.id, requesterType: "agent", requesterName: "Orchestrator", actionTool: "github.merge_pr", summary: "Merge CI fix", taskId: task.id,
-    }).decision;
-    expect(decision.projectId).toBe(core.id);
-    const { items } = await t.rpc("decisions.list", { projectId: core.id });
-    expect(items.map((d: { id: string }) => d.id)).toEqual([decision.id]);
   });
 });

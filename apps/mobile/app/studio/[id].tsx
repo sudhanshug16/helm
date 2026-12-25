@@ -17,6 +17,7 @@ import { MarkdownText } from "../../src/components/MarkdownText";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, StatusDot, monoFont, useUi, type Tone,
 } from "../../src/components/ui";
+import { parseDate } from "../../src/lib/dates";
 import { errorText, useHelm } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
@@ -68,7 +69,7 @@ function formatNumber(n: number) {
 function displayValue(value: unknown, format?: StudioFormat): string {
   if (value === undefined || value === null || value === "") return "—";
   if (format === "date" || format === "datetime") {
-    const date = typeof value === "string" || typeof value === "number" ? new Date(value) : undefined;
+    const date = typeof value === "string" || typeof value === "number" ? parseDate(value) : undefined;
     if (date && !Number.isNaN(date.getTime())) {
       return format === "date" ? date.toLocaleDateString() : date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
     }
@@ -78,9 +79,7 @@ function displayValue(value: unknown, format?: StudioFormat): string {
     if (n !== undefined) return formatNumber(n);
   }
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (typeof value === "object") {
-    try { return JSON.stringify(value).slice(0, 300); } catch { return "—"; }
-  }
+  if (typeof value === "object") return JSON.stringify(value).slice(0, 300);
   if (format === "badge") return humanize(String(value));
   return String(value);
 }
@@ -440,7 +439,7 @@ function RecordView({ host, c: widget }: { host: Host; c: StudioRecordWidget }) 
     case "timeline": {
       const dated = rows.map((row) => {
         const raw = widget.valueField ? readField(row, widget.valueField) : undefined;
-        const time = typeof raw === "string" || typeof raw === "number" ? new Date(raw).getTime() : Number.NaN;
+        const time = typeof raw === "string" || typeof raw === "number" ? parseDate(raw).getTime() : Number.NaN;
         return { row, time };
       }).sort((a, b) => widget.kind === "timeline" ? (b.time || 0) - (a.time || 0) : (a.time || 0) - (b.time || 0));
       let lastDay = "";
@@ -540,9 +539,9 @@ function RecordView({ host, c: widget }: { host: Host; c: StudioRecordWidget }) 
       if (widget.kind === "jsonExplorer") {
         let value = raw;
         if (typeof raw === "string") { try { value = JSON.parse(raw); } catch { value = raw; } }
-        try { text = JSON.stringify(value, null, 2) ?? "null"; } catch { text = String(raw); }
+        text = JSON.stringify(value, null, 2) ?? "null";
       } else {
-        try { text = raw === undefined || raw === null ? "" : typeof raw === "string" ? raw : JSON.stringify(raw, null, 2); } catch { text = String(raw); }
+        text = raw === undefined || raw === null ? "" : typeof raw === "string" ? raw : JSON.stringify(raw, null, 2);
       }
       const language = widget.kind === "codeViewer" && widget.categoryField ? readField(current, widget.categoryField) : undefined;
       return (
@@ -559,8 +558,6 @@ function RecordView({ host, c: widget }: { host: Host; c: StudioRecordWidget }) 
         </View>
       );
     }
-    default:
-      return <Text style={s.muted}>This view isn't supported on mobile yet.</Text>;
   }
 }
 
@@ -695,7 +692,7 @@ function WidgetView({ host, cid, c: widget }: { host: Host; cid: ComponentId; c:
     case "alert": {
       if (notice) return notice;
       const text = bound === undefined ? widget.text : widget.kind === "badge" ? humanize(displayValue(bound)) : displayValue(bound);
-      if (widget.kind === "heading") return <Text style={[s.subheading, { color: widget.tone && widget.tone !== "neutral" ? toneColor(c, widget.tone) : c.text }]}>{text}</Text>;
+      if (widget.kind === "heading") return <Text style={[s.subheading, { color: toneColor(c, widget.tone) }]}>{text}</Text>;
       if (widget.kind === "markdown") return text.trim() ? <MarkdownText text={text} /> : null;
       if (widget.kind === "badge") return <View style={{ alignItems: "flex-start" }}><Chip label={text || "—"} tone={toneOf(widget.tone)} selected /></View>;
       return <Banner tone={toneOf(widget.tone ?? "accent")} title={widget.label} body={text} />;
@@ -725,7 +722,7 @@ function WidgetView({ host, cid, c: widget }: { host: Host; cid: ComponentId; c:
       if (notice) return notice;
       const raw = bound !== undefined ? bound : widget.value;
       const n = toNumber(raw);
-      const ink = widget.tone && widget.tone !== "neutral" ? toneColor(c, widget.tone) : c.text;
+      const ink = toneColor(c, widget.tone);
       if (widget.kind === "stat") {
         return (
           <View style={[s.panel, { padding: 14, gap: 4 }]}>
@@ -867,8 +864,6 @@ function WidgetView({ host, cid, c: widget }: { host: Host; cid: ComponentId; c:
         </View>
       );
     }
-    default:
-      return <Text style={s.muted}>{(widget as { label?: string }).label ?? "Widget"} isn't supported on mobile yet.</Text>;
   }
 }
 
@@ -913,7 +908,6 @@ function CustomView({ host, c: instance }: { host: Host; c: StudioCustomComponen
           case "alert": return <View key={index} style={{ width: "100%" }}><Banner tone={toneOf(part.tone ?? "accent")} title={part.label ?? text} body={part.label ? text : undefined} /></View>;
           case "divider": return <View key={index} style={{ height: 1, width: "100%", backgroundColor: c.line }} />;
           case "spacer": return <View key={index} style={{ height: 12, width: 12 }} />;
-          default: return null;
         }
       })}
     </View>
@@ -921,7 +915,6 @@ function CustomView({ host, c: instance }: { host: Host; c: StudioCustomComponen
 }
 
 function ComponentView({ host, cid }: { host: Host; cid: ComponentId }) {
-  const s = useUi();
   const component = host.doc.components[cid];
   if (!component) return null;
   switch (component.type) {
@@ -932,7 +925,6 @@ function ComponentView({ host, cid }: { host: Host; cid: ComponentId }) {
     case "table": return <TableView host={host} cid={cid} component={component} />;
     case "widget": return <WidgetView host={host} cid={cid} c={component} />;
     case "custom": return <CustomView host={host} c={component} />;
-    default: return <Text style={s.muted}>Unsupported component.</Text>;
   }
 }
 
@@ -956,7 +948,8 @@ export default function StudioAppScreen() {
   const [loading, setLoading] = useState(false);
   const [pageError, setPageError] = useState<string>();
   const [selection, setSelection] = useState<Record<string, RowId[]>>({});
-  const [confirm, setConfirm] = useState<ComponentId>();
+  /** The batch action being confirmed, and the published revision whose wording the owner sees. */
+  const [confirm, setConfirm] = useState<{ cid: ComponentId; revision: number }>();
   const [acting, setActing] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
@@ -1051,7 +1044,7 @@ export default function StudioAppScreen() {
         const has = list.some((value) => String(value) === String(rowId));
         return { ...now, [cid]: has ? list.filter((value) => String(value) !== String(rowId)) : [...list, rowId] };
       }),
-      openAction: (cid) => { setActionError(undefined); setConfirm(cid); },
+      openAction: (cid) => { setActionError(undefined); setConfirm({ cid, revision: doc.revision }); },
       refresh: () => setReload((count) => count + 1),
       reset: () => updateState((state) => ({ ...state, inputs: {}, pages: {} })),
     };
@@ -1069,11 +1062,21 @@ export default function StudioAppScreen() {
 
   /* -------------------------------------------------------------- batch action */
 
-  const confirmTable = confirm && doc ? doc.components[confirm] : undefined;
+  const confirmTable = confirm && doc?.revision === confirm.revision ? doc.components[confirm.cid] : undefined;
   const confirmAction = confirmTable?.type === "table" ? confirmTable.batchAction : undefined;
-  const confirmIds = confirm ? selection[confirm] ?? [] : [];
+  const confirmIds = confirm ? selection[confirm.cid] ?? [] : [];
   const confirmRecord = confirmAction?.record && host?.live ? okRows(host.live.results[confirmAction.record])?.[0] : undefined;
   const confirmText = (text: string) => renderConfirmText(text, { count: confirmIds.length, record: confirmRecord });
+
+  // The page data can come from a newer publish than the loaded App.
+  const outdated = Boolean(doc && live && live.revision > doc.revision);
+  useEffect(() => { if (outdated) void loadApp(); }, [loadApp, outdated]);
+
+  useEffect(() => {
+    if (!confirm || acting || !doc || doc.revision === confirm.revision) return;
+    setConfirm(undefined);
+    setFeedback({ text: "This App was republished. Check the action and confirm it again.", error: true });
+  }, [acting, confirm, doc]);
 
   async function runAction() {
     if (!confirm || !entry || !live || !confirmAction) return;
@@ -1081,15 +1084,16 @@ export default function StudioAppScreen() {
     setActionError(undefined);
     try {
       const result = await pod.callSystem("studio.live.action", {
-        appId, pageId: entry.pageId, componentId: confirm, revision: live.revision, params: entry.params,
+        appId, pageId: entry.pageId, componentId: confirm.cid, revision: confirm.revision, params: entry.params,
         selectedIds: confirmIds, confirmed: true,
       });
       if (!result.ok) {
+        if (result.reason === "stale_revision") void loadApp();
         setActionError(result.reason === "stale_revision" ? `${result.message} Refresh to load the latest version.` : result.message);
         return;
       }
       setConfirm(undefined);
-      setSelection((now) => ({ ...now, [confirm]: [] }));
+      setSelection((now) => ({ ...now, [confirm.cid]: [] }));
       setFeedback({ text: result.message ?? `${confirmAction.label}: ${result.count} row${result.count === 1 ? "" : "s"} done` });
       setReload((count) => count + 1);
     } catch (error) {

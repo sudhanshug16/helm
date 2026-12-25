@@ -136,8 +136,6 @@ describe("two-pod sync", () => {
     a.postTaskMessage(task.id, { content: "hello", authorType: "agent", authorId: "builder", authorName: "Builder" });
     const ops = a.exportOpsSince();
     const b = new HelmCore({ seedDefaults: false });
-    // Deliver in two batches where a single batch only contains later ops is impossible (gap),
-    // so instead shuffle within one batch: the engine sorts per pod and still converges.
     const shuffled = [...ops].reverse();
     const r = b.applyRemoteOps(shuffled);
     expect(r.rejected).toEqual([]);

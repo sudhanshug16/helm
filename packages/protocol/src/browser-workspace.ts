@@ -15,7 +15,6 @@ export const WebApp = z.object({
   urlPatterns: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
   /** Pin this Web App to the OS Dock / Taskbar (bottom bar) with its own live unread badge (default false). */
   showInDock: z.boolean().optional(),
-  /** @deprecated Alias for `showInDock` from earlier versions. */
   showInTray: z.boolean().optional(),
   /** Load this Web App in the background when Helm launches so notifications & counts stay live (default true). */
   preloadOnStart: z.boolean().optional(),
@@ -174,7 +173,6 @@ export type PodTabsSnapshot = z.infer<typeof PodTabsSnapshot>;
  * embedded credentials (`user:pass@`) pass; everything else returns `null`.
  */
 export function sanitizeMeshTabUrl(raw: string): string | null {
-  if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048) return null;
   let url: URL;
@@ -185,7 +183,6 @@ export function sanitizeMeshTabUrl(raw: string): string | null {
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   if (url.username || url.password) return null;
-  if (!url.hostname) return null;
   const out = url.toString();
   return out.length > 2048 ? null : out;
 }

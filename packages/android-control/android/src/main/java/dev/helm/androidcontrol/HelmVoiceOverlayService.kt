@@ -94,7 +94,6 @@ class HelmVoiceOverlayService : Service() {
       } catch (_: RuntimeException) {
         return fail("Allow Helm to display over other apps")
       }
-      lastStartError = null
       isRunning = true
       requestTileRefresh()
       HelmPodVoiceClient.emitVoiceEvent("overlay_started", mapOf("source" to "overlay", "mode" to mode))
@@ -104,7 +103,6 @@ class HelmVoiceOverlayService : Service() {
   }
 
   private fun fail(message: String): Int {
-    lastStartError = message
     HelmPodVoiceClient.emitVoiceEvent("error", mapOf("source" to "overlay", "error" to message))
     stopSelf()
     return START_NOT_STICKY
@@ -547,7 +545,7 @@ class HelmVoiceOverlayService : Service() {
       hasSpool = false
       phase = Phase.IDLE
       val inserted = cfg.autoPaste &&
-        HelmAccessibilityService.instance?.insertTextIntoFocusedField(this, text) == true
+        HelmAccessibilityService.instance?.insertTextIntoFocusedField(text) == true
       if (inserted) {
         HelmPodVoiceClient.emitVoiceEvent("inserted", mapOf("source" to "overlay", "mode" to currentMode, "text" to text))
         flash("Inserted ✓", HelmVoiceUi.SUCCESS)
@@ -579,10 +577,6 @@ class HelmVoiceOverlayService : Service() {
 
     @Volatile
     var isRunning: Boolean = false
-      private set
-
-    @Volatile
-    var lastStartError: String? = null
       private set
 
     fun missingRequirement(context: Context): String? = when {

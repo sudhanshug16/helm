@@ -118,9 +118,7 @@ describe("health + canonical RPC", () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-cli-push-"));
     // Runs git for real (no remote configured → git's own error), proving the call was not intercepted.
     const push = await t.rpc("tools.call", { name: "cli_run", arguments: { cli: "git", args: ["push", "--force", "origin", "feat/x"], cwd: dir }, asRole: role.id });
-    expect(push.status).not.toBe("needs_confirmation");
-    expect(push.confirmation).toBeUndefined();
-    expect(JSON.stringify(push)).not.toContain("needs_chat_confirmation");
+    expect(push).toMatchObject({ status: "ok", output: { exitCode: 128 } });
     rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -239,10 +237,9 @@ describe("/mcp server", () => {
       { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "slack_post_message", arguments: { channel: "C9", text: "hi" } } },
       { "x-helm-thread": chat.id },
     );
-    // The call reaches the tool (Slack is not configured in tests), never a needs_chat_confirmation result.
+    // The call reaches the tool (Slack is not configured in tests).
     expect(r.body.result.isError).toBe(true);
     expect(r.body.result.content[0].text).toContain("Slack connector is not configured");
-    expect(JSON.stringify(r.body.result)).not.toContain("needs_chat_confirmation");
     const ok = await mcp({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "helm_task_list", arguments: {} } }, { "x-helm-thread": chat.id });
     expect(ok.body.result.isError).toBe(false);
     // A legacy role header alone no longer selects an agent: the call runs as the owner.

@@ -81,7 +81,8 @@ function overlay(base: SharedPodConfig, extra: SharedPodConfig): SharedPodConfig
   return { ...base, pods };
 }
 
-function readLocal(): SharedPodConfig {
+/** Synchronous best-effort read (localStorage only). */
+export function readCachedPodConfig(): SharedPodConfig {
   let config = emptyPodConfig();
   try { config = parsePodConfig(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")); } catch { /* storage may be disabled or corrupt */ }
   // Pods bookmarked before the shared config existed.
@@ -92,13 +93,8 @@ function readLocal(): SharedPodConfig {
   return config;
 }
 
-/** Synchronous best-effort read (localStorage only) for the store's initial state. */
-export function readCachedPodConfig(): SharedPodConfig {
-  return readLocal();
-}
-
 export async function loadPodConfig(): Promise<SharedPodConfig> {
-  const local = readLocal();
+  const local = readCachedPodConfig();
   const bridge = getDesktopBridge();
   if (!bridge) return local;
   try {

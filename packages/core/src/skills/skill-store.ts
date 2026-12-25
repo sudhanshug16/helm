@@ -124,7 +124,7 @@ export class SkillStore {
         description: p.description,
         body: p.body,
         scope_tools_json: p.scopeTools === undefined ? undefined : p.scopeTools === null ? null : JSON.stringify(p.scopeTools),
-        default_effort: p.defaultEffort === undefined ? undefined : p.defaultEffort,
+        default_effort: p.defaultEffort,
         archived_at: before.archivedAt ? null : undefined,
       });
       if (!Object.keys(fields).length) return before;

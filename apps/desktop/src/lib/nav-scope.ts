@@ -175,12 +175,10 @@ export class NavScopeLockScheduler {
   private held = false;
   private timer: unknown = undefined;
   private timers: NavScopeLockTimers;
-  private readonly delayMs: number;
   private readonly commit: () => void;
 
-  constructor(options: { commit: () => void; delayMs?: number } & Partial<NavScopeLockTimers>) {
+  constructor(options: { commit: () => void } & Partial<NavScopeLockTimers>) {
     this.commit = options.commit;
-    this.delayMs = options.delayMs ?? SCOPE_LOCK_DEBOUNCE_MS;
     this.timers = { setTimer: options.setTimer ?? realTimers.setTimer, clearTimer: options.clearTimer ?? realTimers.clearTimer };
   }
 
@@ -220,7 +218,7 @@ export class NavScopeLockScheduler {
       if (!this.pending || this.held) return;
       this.pending = false;
       this.commit();
-    }, this.delayMs);
+    }, SCOPE_LOCK_DEBOUNCE_MS);
   }
 
   private stopTimer(): void {

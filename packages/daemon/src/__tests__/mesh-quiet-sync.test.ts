@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { REPLICATION_EVENT_LIMIT, SYNCED_TABLE_REFRESH, SYNCED_TABLES } from "@helm/core";
 import { DICTATION_HISTORY_SETTING_KEY, DICTATION_SETTING_KEY, MESH_TABS_SETTING_PREFIX, newId, type HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, seedDecision, startDaemon, until, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
 afterEach(async () => {
@@ -88,7 +88,7 @@ const QUIET: Record<string, { write: (f: Fixture) => void; event?: HelmStreamEve
   "run patch": { write: (f) => void f.core.updateRunStatus(f.run.id, "running"), event: "run.updated" },
   "run end": { write: (f) => void f.core.updateRunStatus(f.run.id, "completed"), event: "run.finished" },
   decision: {
-    write: (f) => void f.core.requestDecision({ roleId: f.role.id, requesterType: "owner", requesterName: "Owner", actionTool: "test", summary: "Test" }),
+    write: (f) => void seedDecision(f.core, { roleId: f.role.id, summary: "Test" }),
     event: "decision.requested",
   },
   "new project": { write: (f) => void f.core.createProject({ name: "Second project" }), event: "project.created" },

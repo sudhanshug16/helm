@@ -34,7 +34,6 @@ const SOURCE_LABELS: Record<string, string> = {
   thread_message: "Chat", event: "Event", explicit_remember: "Remembered", user_ui: "You", migration: "Imported",
 };
 
-/** Pressable card row used by every list on this screen. */
 function Card({ title, subtitle, meta, onPress, dim = false }: { title: string; subtitle?: string; meta?: string; onPress?: () => void; dim?: boolean }) {
   const s = useUi();
   const c = useThemeColors();

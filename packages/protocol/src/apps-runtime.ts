@@ -560,10 +560,10 @@ function resolveLinkValue(value: StudioLinkValue, ctx: { params: StudioParamValu
 export function sampleQueryResults(
   doc: AppDoc,
   pageId: PageId,
-  opts: { metadata?: readonly StudioConnectionMetadata[]; params?: StudioParamValues; rows?: number; seed?: number; now?: Date | number } = {},
+  opts: { metadata?: readonly StudioConnectionMetadata[]; params?: StudioParamValues; rows?: number; now?: Date | number } = {},
 ): Record<QueryId, StudioQueryResult> {
   const now = typeof opts.now === "number" ? opts.now : (opts.now ?? new Date(Date.UTC(2026, 0, 1, 9))).getTime();
-  const random = mulberry32(opts.seed ?? 1);
+  const random = mulberry32(1);
   const reads = pathsReadOnPage(doc, pageId);
   const results: Record<QueryId, StudioQueryResult> = {};
   const metaOf = (q: StudioQuery) => opts.metadata?.find((m) => m.connection === q.connection);

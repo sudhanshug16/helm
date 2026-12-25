@@ -49,7 +49,7 @@ const MAX_DICTIONARY = 200;
 const MAX_SNIPPETS = 100;
 
 export interface HubTemplateDeps {
-  core: Pick<HelmCore, "settings" | "roles" | "memory" | "clock" | "upsertRole" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
+  core: Pick<HelmCore, "settings" | "roles" | "memory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
   /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
@@ -159,7 +159,7 @@ export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: Hub
       }
       case "mcp": {
         const registered = ref ? deps.mcp.get(ref) : undefined;
-        const missing = ref ? secretTargets(serverById.get(ref) ?? ({} as HubTemplateMcpServer)).filter((s) => !deps.secrets.has(s.key)) : [];
+        const missing = ref ? (serverById.get(ref)?.requiredSecrets ?? []).filter((s) => !deps.secrets.has(s.key)) : [];
         const oauth = !!ref && templateUsesOAuth(serverById.get(ref));
         if (oauth) covered.add(`mcp-oauth:${ref}`);
         status = !ref
@@ -524,7 +524,7 @@ export async function applyHubMasterTemplate(
 
 /** What `exportHubMasterTemplate` reads (nothing is written). */
 export interface HubTemplateExportDeps {
-  core: Pick<HelmCore, "roles" | "memory" | "listRoutingRules">;
+  core: Pick<HelmCore, "memory" | "listRoutingRules">;
   webApps: { listApps(): WebApp[] };
   mcp: { list(): McpServerConfig[] };
   dictation: { getConfig(): DictationConfig };
@@ -696,7 +696,7 @@ export function exportMcpServer(cfg: McpServerConfig): McpExport | null {
 
 /**
  * Snapshot this pod into a Master Template an admin can publish to Helm Hub: sidebar web apps,
- * custom (non-stock) agents, routing rules that target them, MCP servers, global memory, dictation
+ * routing rules (except catch-alls), MCP servers, global memory, dictation
  * vocabulary and Hub proxy flags, plus generated onboarding steps.
  *
  * Security: credential values never leave the pod. Secret references become `requiredSecrets`

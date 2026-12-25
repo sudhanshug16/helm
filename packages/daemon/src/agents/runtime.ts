@@ -168,13 +168,6 @@ export interface SystemPrompt {
 
 export const joinSystemPrompt = (p: SystemPrompt): string => [p.stable, p.volatile].filter((x) => x.trim()).join("\n\n");
 
-export interface RunFinishedInfo {
-  run: AgentRun;
-  role: AgentRole;
-  thread: Thread;
-  finalText: string;
-}
-
 /** Author id of the system event that brings a background chat's report back to its parent. */
 export const HANDOFF_RESULT_AUTHOR_ID = "helm-handoff";
 
@@ -287,7 +280,7 @@ export interface LiveRunSnapshot {
 
 /**
  * Flagship-first agent loop. Each run hydrates the role's instructions,
- * working memory (global + role + task) and thread history, then loops model
+ * recent Matter summaries and thread history, then loops model
  * turns with the role's tool surface. There is no mechanical approval pause:
  * the owner's Habits & Preferences are injected into the system prompt and the
  * agent checks in plainly in chat before high-stakes actions when warranted,
@@ -299,7 +292,6 @@ export class AgentRuntime {
   private readonly states = new Map<string, RunState>();
   private readonly active = new Set<string>();
   private readonly hops = new Map<string, number>();
-  private readonly finishedListeners = new Set<(info: RunFinishedInfo) => void>();
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
   private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
@@ -367,11 +359,6 @@ export class AgentRuntime {
     for (const s of this.states.values()) s.abort.abort(new Error("daemon stopping"));
     this.states.clear();
     this.acp?.stop();
-  }
-
-  onRunFinished(fn: (info: RunFinishedInfo) => void): () => void {
-    this.finishedListeners.add(fn);
-    return () => this.finishedListeners.delete(fn);
   }
 
   get activeRunIds(): string[] {
@@ -479,7 +466,7 @@ export class AgentRuntime {
     if (!run) return undefined;
     const role = core.getRole(run.agentId);
     const trace = this.live.get(run.id);
-    // The direct-API loop also keeps its own records (covers runs resumed after a decision).
+    // The direct-API loop also keeps its own records.
     const state = this.states.get(run.id);
     const calls = new Map<string, ToolCall>();
     for (const c of state?.toolCalls ?? []) calls.set(c.id, c);
@@ -678,7 +665,7 @@ export class AgentRuntime {
    * Helm's one canonical internal one-shot: a tool-less request (Memory Writer, chat titles,
    * Studio, ...) recorded as a real `AgentRun` on a hidden `system_internal`
    * thread per purpose, so tokens / cost, Stop, diagnostics and debug links work like any run. Skips
-   * chat prompts, routing, history, message posting, auto-archive and `onRunFinished` listeners.
+   * chat prompts, routing, history, message posting, and auto-archive.
    *
    * Backends: `codex` (shared app-server, ephemeral read-only thread), `acp` (warm bare session) or
    * `cloud` (`LlmRouter` with `tools: []`, Hub proxy honored). With the configured setting, a backend
@@ -944,7 +931,7 @@ export class AgentRuntime {
       const history = core.threads.recentTranscript(thread.id, MAX_HISTORY);
       const role = routeChat(original, thread, history);
       if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
-      const hop = this.hopFor(history);
+      const hop = this.hopFor(run, history);
       this.hops.set(run.id, hop);
       if (hop > (this.deps.maxHops ?? 6)) {
         core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
@@ -989,7 +976,7 @@ export class AgentRuntime {
     }
   }
 
-  /** One ACP turn: the harness owns the tool loop; Helm streams, gates permissions, and records the reply. */
+  /** One ACP turn: the harness owns the tool loop; Helm streams, grants permission requests, and records the reply. */
   private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], note?: string): Promise<void> {
     const { core } = this.deps;
     if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
@@ -1028,7 +1015,17 @@ export class AgentRuntime {
     if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
   }
 
-  private hopFor(history: PromptMessage[]): number {
+  private hopFor(run: AgentRun, history: PromptMessage[]): number {
+    // Wakes from outside (an inbound event or schedule, a T3 Code result) start a new chain. The wake message
+    // is found by id, not position: an earlier run's reply can land after it while this run is queued.
+    // A background chat's report is agent work, so it keeps counting.
+    const order = (id: string) => id.slice(id.lastIndexOf("_") + 1);
+    const wake = history.reduce<PromptMessage | undefined>(
+      (w, m) => (order(m.id) < order(run.id) && (!w || order(m.id) > order(w.id)) ? m : w), undefined);
+    // Task status changes and failed runs are caused by agents too, so they keep counting.
+    const event = run.triggerEventId ? this.deps.core.events.getEvent(run.triggerEventId) : undefined;
+    const agentCaused = event?.source === "internal" && /^(task\.status\.|run\.failed$)/.test(event.channelOrRepo);
+    if (!agentCaused && (run.triggerEventId || (wake?.authorType === "system" && wake.authorId !== HANDOFF_RESULT_AUTHOR_ID))) return 0;
     const last = [...history].reverse().find((m) => m.authorType !== "system");
     if (!last || last.authorType !== "agent" || !last.runId) return 0;
     return (this.hops.get(last.runId) ?? 0) + 1;
@@ -1348,18 +1345,8 @@ export class AgentRuntime {
       });
     }
     const summary = (reason === "turn_limit" ? text : text.split("\n")[0] ?? "").slice(0, 280);
-    const run = core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
+    core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
     this.autoArchive(state, text);
-    const thread = core.getThread(state.thread.id) ?? state.thread;
-    // Hidden internal threads never reach user-run listeners (boundary learner, notifications).
-    if (thread.kind === "system_internal") return;
-    for (const fn of this.finishedListeners) {
-      try {
-        fn({ run, role: state.role, thread, finalText: text });
-      } catch {
-        // ignore
-      }
-    }
   }
 
   /**

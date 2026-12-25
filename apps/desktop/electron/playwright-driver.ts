@@ -67,11 +67,10 @@ export interface DriverActionOptions {
 }
 
 export interface PlaywrightDesktopDriverOptions {
-  relay?: CdpRelay;
-  relayOptions?: CdpRelayOptions;
+  /** The driver handles `onTabEvent` itself. */
+  relayOptions?: Omit<CdpRelayOptions, "onTabEvent">;
   /** Loads `playwright-core` (default: vendored copy, then the workspace dependency). */
   load?: () => PlaywrightCore;
-  connectTimeoutMs?: number;
   /**
    * Detach every tab and disconnect Playwright once no action has run for this long
    * (default {@link DEFAULT_IDLE_DISCONNECT_MS}; `0` disables).
@@ -129,13 +128,9 @@ export class PlaywrightDesktopDriver {
   private idleTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly opts: PlaywrightDesktopDriverOptions = {}) {
-    const relayOptions = opts.relayOptions ?? {};
-    this.relay = opts.relay ?? new CdpRelay({
-      ...relayOptions,
-      onTabEvent: (tabId, method, params, sessionId) => {
-        relayOptions.onTabEvent?.(tabId, method, params, sessionId);
-        this.onTabEvent(tabId, method, params, sessionId);
-      },
+    this.relay = new CdpRelay({
+      ...opts.relayOptions,
+      onTabEvent: (tabId, method, params, sessionId) => this.onTabEvent(tabId, method, params, sessionId),
     });
   }
 
@@ -238,7 +233,7 @@ export class PlaywrightDesktopDriver {
         const url = await this.relay.start();
         // `noDefaults` (as Playwright's own extension relay uses) leaves Helm's viewport, UA and downloads alone;
         // `isLocal` marks the relay as same-host. Neither is in the public typings.
-        const options = { noDefaults: true, isLocal: true, timeout: this.opts.connectTimeoutMs ?? 15_000, maxPageAttachTime: 5_000 };
+        const options = { noDefaults: true, isLocal: true, timeout: 15_000, maxPageAttachTime: 5_000 };
         browser = await pw.chromium.connectOverCDP(url, options as never);
       } catch (error) {
         throw new DriverUnavailableError(`Playwright could not connect to the CDP relay: ${error instanceof Error ? error.message : String(error)}`, false);

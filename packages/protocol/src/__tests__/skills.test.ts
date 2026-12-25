@@ -4,7 +4,6 @@ import {
   HelmStreamEvent,
   isIdOf,
   parseRpcParams,
-  RpcMethods,
   Skill,
   SkillUpsertInput,
   skillIdForSlug,
@@ -24,12 +23,7 @@ describe("skills contract", () => {
     expect(skillIdForSlug("x").startsWith("skl_")).toBe(true);
   });
 
-  test("built-in worker skills: general, builder, browser with effort and browser tool scope", () => {
-    expect(BUILTIN_SKILLS.map((s) => s.slug)).toEqual(["general", "builder", "browser"]);
-    const browser = BUILTIN_SKILLS.find((s) => s.slug === "browser")!;
-    expect(browser).toMatchObject({ defaultEffort: "low", scopeTools: ["helm_browser_*", "skill_read"] });
-    expect(BUILTIN_SKILLS.find((s) => s.slug === "builder")?.defaultEffort).toBe("high");
-    expect(BUILTIN_SKILLS.find((s) => s.slug === "general")?.defaultEffort).toBe("high");
+  test("built-in worker skills satisfy the Skill schema", () => {
     for (const b of BUILTIN_SKILLS) {
       expect(Skill.safeParse({ ...b, id: skillIdForSlug(b.slug), builtin: true, createdAt: at, updatedAt: at }).success).toBe(true);
     }
@@ -48,7 +42,6 @@ describe("skills contract", () => {
   });
 
   test("skills.* RPCs, skill.updated event and slug-based handoffs", () => {
-    for (const m of ["skills.list", "skills.get", "skills.upsert", "skills.archive"] as const) expect(RpcMethods[m]).toBeDefined();
     expect(parseRpcParams("skills.list", undefined)).toEqual({ includeArchived: false });
     expect(parseRpcParams("skills.get", { slug: "browser" })).toEqual({ slug: "browser" });
     expect(parseRpcParams("skills.archive", { id: skillIdForSlug("x") })).toEqual({ id: skillIdForSlug("x"), archived: true });

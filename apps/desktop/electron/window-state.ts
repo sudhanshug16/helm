@@ -271,7 +271,7 @@ export function resolveInitialWindowState(
 /**
  * Decide whether a live window must move after displays were added, removed, or changed resolution.
  * Returns `undefined` when the window is fine where it is — plugging in a monitor never yanks a
- * window that is comfortably visible. Callers skip minimized windows.
+ * window that is comfortably visible. Callers skip minimized and fullscreen windows.
  *
  * @param currentBounds `getBounds()` (for a maximized window: the maximized rect).
  * @param normalBounds  `getNormalBounds()` for a maximized window (the size to restore underneath).
@@ -279,14 +279,12 @@ export function resolveInitialWindowState(
 export function reconcileWindowOnDisplays(
   currentBounds: Rect,
   isMaximized: boolean,
-  isFullScreen: boolean,
   displays: readonly DisplayInfo[],
   primaryDisplay: DisplayInfo,
   minSize: MinSize,
   normalBounds?: Rect,
 ): ReconcileResult | undefined {
-  // Fullscreen windows own their Space / monitor; the OS moves them (macOS) and they rejoin on leave.
-  if (isFullScreen || !isValidRect(currentBounds)) return undefined;
+  if (!isValidRect(currentBounds)) return undefined;
   const all = connectedDisplays(displays, primaryDisplay);
 
   if (isMaximized) {
@@ -411,11 +409,9 @@ export function saveWindowState(userDataDir: string, state: SavedWindowState, fs
 export function loadPopoutWindowState(
   userDataDir: string,
   key: string,
-  fs: WindowStateFs = nodeFs,
-  fileName = POPOUT_WINDOW_STATES_FILE,
 ): SavedWindowState | undefined {
   try {
-    const raw = JSON.parse(fs.readFileSync(windowStatePath(userDataDir, fileName), "utf8"));
+    const raw = JSON.parse(nodeFs.readFileSync(windowStatePath(userDataDir, POPOUT_WINDOW_STATES_FILE), "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
     return parseWindowState((raw as Record<string, unknown>)[key]);
   } catch {
@@ -428,13 +424,11 @@ export function savePopoutWindowState(
   userDataDir: string,
   key: string,
   state: SavedWindowState,
-  fs: WindowStateFs = nodeFs,
-  fileName = POPOUT_WINDOW_STATES_FILE,
 ): void {
-  const file = windowStatePath(userDataDir, fileName);
+  const file = windowStatePath(userDataDir, POPOUT_WINDOW_STATES_FILE);
   let all: Record<string, SavedWindowState> = {};
   try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const raw = JSON.parse(nodeFs.readFileSync(file, "utf8"));
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
       for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
         const parsed = parseWindowState(v);
@@ -444,12 +438,12 @@ export function savePopoutWindowState(
   } catch { /* fresh or corrupt file: start clean */ }
   all[key] = state;
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.mkdirSync(userDataDir, { recursive: true });
+  nodeFs.mkdirSync(userDataDir, { recursive: true });
   try {
-    fs.writeFileSync(tmp, `${JSON.stringify(all, null, 2)}\n`);
-    fs.renameSync(tmp, file);
+    nodeFs.writeFileSync(tmp, `${JSON.stringify(all, null, 2)}\n`);
+    nodeFs.renameSync(tmp, file);
   } catch (error) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    try { nodeFs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
     throw error;
   }
 }
@@ -493,11 +487,8 @@ export interface WindowStatePersistenceOptions {
   /** Other user-facing windows (e.g. popped-out Web Apps) to keep visible on display changes; never persisted. */
   extraWindows?: () => WindowLike[];
   log?: (message: string, fields?: Record<string, unknown>) => void;
-  saveDebounceMs?: number;
-  displayDebounceMs?: number;
   timers?: Timers;
   fs?: WindowStateFs;
-  fileName?: string;
   /** Custom writer (e.g. per-key pop-out state in `popout-window-states.json`); defaults to `saveWindowState`. */
   save?: (state: SavedWindowState) => void;
   /** Seed for the in-memory state (e.g. the resolved startup state) so a pre-move close still saves sane bounds. */
@@ -514,6 +505,9 @@ export interface WindowStatePersistence {
   /** Flush, then remove every window / screen listener and cancel timers. Idempotent. */
   dispose(): void;
 }
+
+const SAVE_DEBOUNCE_MS = 250;
+const DISPLAY_DEBOUNCE_MS = 100;
 
 const defaultTimers: Timers = {
   setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -543,8 +537,6 @@ export function attachWindowStatePersistence(
   const timers = options.timers ?? defaultTimers;
   const fs = options.fs ?? nodeFs;
   const log = options.log ?? (() => {});
-  const saveDelay = options.saveDebounceMs ?? 250;
-  const displayDelay = options.displayDebounceMs ?? 100;
 
   let state: SavedWindowState | undefined = options.initial;
   let written = state ? JSON.stringify(state) : undefined;
@@ -590,7 +582,7 @@ export function attachWindowStatePersistence(
     if (json === written) return;
     try {
       if (options.save) options.save(state);
-      else saveWindowState(userDataDir, state, fs, options.fileName);
+      else saveWindowState(userDataDir, state, fs);
       written = json;
     } catch (error) {
       log("could not save window state", { error: error instanceof Error ? error.message : String(error) });
@@ -607,7 +599,7 @@ export function attachWindowStatePersistence(
   function scheduleSave(): void {
     if (disposed) return;
     if (saveTimer !== undefined) timers.clearTimeout(saveTimer);
-    saveTimer = timers.setTimeout(() => { saveTimer = undefined; capture(); write(); }, saveDelay);
+    saveTimer = timers.setTimeout(() => { saveTimer = undefined; capture(); write(); }, SAVE_DEBOUNCE_MS);
   }
 
   function applyBounds(target: WindowLike, bounds: Rect, remaximize: boolean): void {
@@ -641,7 +633,7 @@ export function attachWindowStatePersistence(
 
     const current = target.getBounds();
     const normal = isMaximized ? target.getNormalBounds() : current;
-    const result = reconcileWindowOnDisplays(current, isMaximized, false, displays, primary, min, normal);
+    const result = reconcileWindowOnDisplays(current, isMaximized, displays, primary, min, normal);
     if (!result) return;
     const from = lastDisplays.length ? displayMatchingRect(current, lastDisplays, lastDisplays[0]!) : undefined;
     applyBounds(target, result.bounds, result.remaximize);
@@ -677,7 +669,7 @@ export function attachWindowStatePersistence(
   function onDisplayChange(): void {
     if (disposed) return;
     if (displayTimer !== undefined) timers.clearTimeout(displayTimer);
-    displayTimer = timers.setTimeout(() => { displayTimer = undefined; reconcileNow(); }, displayDelay);
+    displayTimer = timers.setTimeout(() => { displayTimer = undefined; reconcileNow(); }, DISPLAY_DEBOUNCE_MS);
   }
 
   // A window restored from the Dock / taskbar may have been minimized across a monitor change.

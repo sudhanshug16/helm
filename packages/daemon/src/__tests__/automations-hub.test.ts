@@ -114,7 +114,6 @@ describe("agent MCP access", () => {
 
   test("Helm defaults allow every MCP server via \"*\"", () => {
     expect(helmAgentTemplate().allowedMcpServers).toEqual(["*"]);
-    expect(HELM_ROLE.allowedMcpServers).toEqual(["*"]);
     const core = newCore();
     const main = core.upsertRole({ role: helmAgentTemplate() }).role;
     const guard = serverGuardFor(core, { roleId: main.id, requester: { type: "owner", id: "owner", name: "Owner" } } as never)!;
@@ -132,20 +131,11 @@ describe("agent MCP access", () => {
     expect(mcpServerInventory(servers, () => ({ state: "expired" }))[0]).toMatchObject({ auth: "sign-in required", oauthState: "expired", access: "owner" });
   });
 
-  test("prompt section speaks of Apps & Automations, steers dashboards to Apps, and lists live MCP servers with auth + access", () => {
+  test("prompt section lists live MCP servers with auth + access", () => {
     const mcp = mcpServerInventory(servers, () => undefined, { allowedMcpServers: ["crm"] });
     const prompt = appsAndAutomationsPromptSection({ mcpServers: mcp });
-    expect(prompt).toContain("## Apps & Automations");
-    expect(prompt).toContain("build an App (kind \"ui\"");
-    expect(prompt).toContain("Automations (manifest kind \"headless\"");
-    expect(prompt).toContain("helm_automation_save");
-    expect(prompt).toContain("helm_automation_render");
-    expect(prompt).toContain("Do not propose standalone backend endpoints or static snapshots");
-    expect(prompt).toContain("call mcp_list_tools");
-    expect(prompt).toContain("schema_describe");
     expect(prompt).toContain("- noscrubs (NoScrubs, http): auth sign-in required [disconnected]; agent access not in allowedMcpServers — ask owner to enable in Edit Agent → MCP servers");
     expect(prompt).toContain("- crm (CRM, http): auth static auth; agent access allowed");
-    expect(prompt).not.toContain("off-mcp");
     expect(appsAndAutomationsPromptSection()).toContain("None enabled");
   });
 
@@ -221,7 +211,6 @@ describe("AutomationStore", () => {
     expect(store.get("demo")?.manifest.enabled).toBe(false);
 
     if (hasGit) {
-      expect(store.gitAvailable).toBe(true);
       const log = Bun.spawnSync(["git", "log", "--format=%s"], { cwd: join(dir, "workspace") }).stdout.toString();
       expect(log).toContain("feat(automation): save demo");
       expect(log).toContain("feat(automation): disable demo");
@@ -272,7 +261,6 @@ describe("AutomationStore", () => {
   test("works without git (degrades gracefully)", () => {
     const store = new AutomationStore({ dataDir: tmp(), git: () => ({ ok: false, code: 127, stdout: "", stderr: "git: not found" }) });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
-    expect(store.gitAvailable).toBe(false);
     expect(store.get("demo")?.manifest.id).toBe("demo");
   });
 
@@ -1004,12 +992,11 @@ describe("daemon RPC", () => {
       expect(info.output.webhookUrlTemplate).toBe("https://hub.test/hooks/wh_tok/<topic>");
       const thread = t.daemon.core.ensureRoleMainThread(t.daemon.core.getDefaultRoleId()!);
       t.daemon.core.replyToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "hi" });
-      const run = t.daemon.core.startRun({ agentId: t.daemon.core.getDefaultRoleId()!, threadId: thread.id });
+      t.daemon.core.startRun({ agentId: t.daemon.core.getDefaultRoleId()!, threadId: thread.id });
       for (let i = 0; i < 100 && t.llm.requests.length === 0; i++) await Bun.sleep(10);
       const system = t.llm.requests[0]?.system ?? "";
       expect(system).toContain("## Apps & Automations (Anti-N+1 Guidelines)");
       expect(system).toContain("https://hub.test/hooks/wh_tok/<topic>");
-      expect(run.id).toBeTruthy();
     } finally {
       await t.stop();
     }

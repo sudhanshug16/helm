@@ -9,7 +9,7 @@
  *   shell bumps `focusToken`.
  * - An overlay document is loaded while its view is detached, and the view is attached only once
  *   loaded: Electron focuses any *attached* view that loads a page (even a hidden one), which would
- *   steal typing focus from the Address Bar. `prewarm()` loads every slot up front.
+ *   steal typing focus from the Address Bar.
  * - Overlays are re-attached (raised) on every show and whenever a tab view is added, so a newly
  *   created tab can never paint over them.
  * - Hiding an overlay that holds keyboard focus hands focus back via `onFocusedHide`.
@@ -91,12 +91,6 @@ export class ChromeOverlays {
       focusToken: input.focusToken,
     };
     if (entry.loaded) this.apply(input.slot, entry);
-  }
-
-  /** Create + load every slot's (detached) view ahead of time, so the first show is instant. */
-  prewarm(slots: readonly OverlaySlot[]): void {
-    if (this.disposed) return;
-    for (const slot of slots) if (isOverlaySlot(slot)) this.ensure(slot);
   }
 
   hide(slot: OverlaySlot): void {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -9,21 +9,11 @@ import { SecretRequestCard, secretFieldId, submitSecretValues } from "../compone
 import { isTitleEditKey } from "../components/TaskDetailDrawer";
 import { BoardView, selectWaitingTaskIds } from "../views/BoardView";
 import { sectionMeta } from "../components/CommandPalette";
+import { storeHarness } from "./helpers/store";
 
 const src = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const roleId = newId("agent") as AgentId;
 const role = { id: roleId, name: "Builder", slug: "builder", kind: "permanent" } as unknown as AgentRole;
@@ -185,7 +175,7 @@ describe("SidebarNav + AgentsView keyboard affordances", () => {
   test("hover-only controls also show on keyboard focus", () => {
     const nav = src("components/SidebarNav.tsx");
     expect(nav).toContain("group-hover/header:opacity-100 focus-visible:opacity-100");
-    expect(nav).toContain("opacity-0 group-hover:opacity-100 focus-visible:opacity-100");
+    expect(nav).toContain("opacity-0 focus-visible:opacity-100");
     expect(nav).toContain("group-hover:opacity-0 group-focus-within:opacity-0");
     const agents = src("views/AgentsView.tsx");
     expect(agents).toContain("group-hover:opacity-100 group-focus-within:opacity-100");

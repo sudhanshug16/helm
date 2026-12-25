@@ -24,7 +24,6 @@ export interface DictationSnapshot {
   lastProvider?: string;
   lastLatencyMs?: number;
   lastThreadId?: string;
-  lastRunId?: string;
   lastError?: string;
   /** A failed recording (or transcript awaiting agent handoff) is kept for `retryLast()`. */
   retryable: boolean;
@@ -34,7 +33,7 @@ export interface DictationSnapshot {
 }
 
 export type DictationResult =
-  | { ok: true; mode: DictationMode; text: string; threadId?: string; runId?: string }
+  | { ok: true; mode: DictationMode; text: string; threadId?: string }
   | { ok: false; error: string };
 
 export interface CapturedAudio {
@@ -243,7 +242,7 @@ export class DictationController {
       void this.cancelRecording();
       this.update({
         phase: "idle", level: 0, durationMs: 0, retryable: false, lastError: undefined,
-        config: undefined, status: undefined, history: [], lastThreadId: undefined, lastRunId: undefined,
+        config: undefined, status: undefined, history: [], lastThreadId: undefined,
       });
     });
   }
@@ -394,13 +393,10 @@ export class DictationController {
       }
     }
     let threadId: string | undefined;
-    let runId: string | undefined;
     if (mode === "agent") {
       this.update({ phase: "sending", lastError: undefined, retryable: false, mode });
       try {
-        const dispatched = await this.pod.callSystem("run.dispatch", { content: transcript.text });
-        threadId = dispatched.threadId;
-        runId = dispatched.runId;
+        ({ threadId } = await this.pod.callSystem("run.dispatch", { content: transcript.text }));
       } catch (error) {
         return this.fail(errorText(error, "Could not reach the agent"), true);
       }
@@ -410,8 +406,8 @@ export class DictationController {
     this.update({
       phase: "idle", level: 0, retryable: false, lastError: undefined,
       lastText: transcript.text, lastProvider: transcript.provider, lastLatencyMs: transcript.latencyMs,
-      ...(mode === "agent" && { lastThreadId: threadId, lastRunId: runId }),
+      ...(mode === "agent" && { lastThreadId: threadId }),
     });
-    return { ok: true, mode, text: transcript.text, ...(threadId && { threadId }), ...(runId && { runId }) };
+    return { ok: true, mode, text: transcript.text, ...(threadId && { threadId }) };
   }
 }

@@ -278,7 +278,6 @@ export const BrowserAction = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("dialog"), accept: z.boolean(), promptText: z.string().optional() }),
 ]);
 export type BrowserAction = z.infer<typeof BrowserAction>;
-export type BrowserActionKind = BrowserAction["kind"];
 
 export const BrowserActionRequest = z.object({
   id: BrowserActionId,
@@ -379,10 +378,9 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("close_tab_result"), requestId: z.string(), ok: z.boolean(), error: z.string().optional() }),
 ]);
 export type ChromeExtMessage = z.infer<typeof ChromeExtMessage>;
-export type ChromeExtMessageType = ChromeExtMessage["type"];
 
 /* ------------------------------------------------------------------------ */
-/* Android control (helmd <-> apps/android-control)                         */
+/* Android control (helmd <-> packages/android-control)                     */
 /* ------------------------------------------------------------------------ */
 
 export const AndroidControlEvent = z.discriminatedUnion("type", [

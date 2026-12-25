@@ -295,10 +295,7 @@ export function registerDebugTools(registry: ToolRegistry, d: HelmDaemon): void 
       ref: z.string().trim().min(1).max(512).describe("helm://chat/... link, thread id, run id, or Studio App id"),
       format: z.enum(["markdown", "json"]).default("markdown").describe("markdown (default, best for reading) or json (the structured snapshot)"),
     }),
-    policyName: "helm.debug.chat",
-    riskClass: "read",
     readOnly: true,
-    target: (i) => i.ref,
     run: async (i) => {
       const result = inspectChat(d, i.ref);
       return i.format === "json" ? { uri: result.uri, snapshot: result.snapshot } : result.markdown;

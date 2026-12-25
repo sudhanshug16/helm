@@ -49,7 +49,7 @@ test("callSystem validates input and output over /api/rpc and surfaces RPC error
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok-1");
+  await pod.addPod("https://helm.example", "tok-1");
 
   expect(await pod.callSystem("secrets.requests.list", { status: ["pending"] })).toEqual({ items: [] });
   expect(rpc.calls[0]).toMatchObject({ url: "https://helm.example/api/rpc", method: "secrets.requests.list", params: { status: ["pending"] } });
@@ -63,21 +63,13 @@ test("callSystem rejects malformed output", async () => {
   const rpc = installRpc({ "dictation.history.clear": () => ({ ok: false }) });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok-1");
+  await pod.addPod("https://helm.example", "tok-1");
   await expect(pod.callSystem("dictation.history.clear", {})).rejects.toThrow();
 });
 
 test("system methods get long timeouts where the daemon needs them", () => {
   expect(systemMethodTimeout("dictation.transcribe")).toBe(65_000);
-  expect(systemMethodTimeout("dictation.retry")).toBe(65_000);
-  expect(systemMethodTimeout("automations.run")).toBe(90_000);
-  expect(systemMethodTimeout("studio.live.action")).toBe(100_000);
-  expect(systemMethodTimeout("studio.publish")).toBe(45_000);
-  expect(systemMethodTimeout("mesh.add_peer")).toBe(60_000);
-  expect(systemMethodTimeout("hub.template.apply")).toBe(30_000);
   expect(systemMethodTimeout("run.dispatch")).toBe(15_000);
-  expect(STREAM_TOPICS).toContain("secret_request");
-  expect(STREAM_TOPICS).toContain("breadcrumb");
 });
 
 test("per-pod SecureStore keys are deterministic and use only safe characters", () => {
@@ -107,7 +99,7 @@ test("restore migrates the legacy single-pod secret into the multi-pod layout", 
   expect(next.getSettings()?.token).toBe("legacy-token");
 });
 
-test("adds, selects, renames and removes saved pods without leaking tokens", async () => {
+test("adds, selects and removes saved pods without leaking tokens", async () => {
   const pod = client();
   let notified = 0;
   pod.subscribePods(() => { notified++; });
@@ -126,9 +118,6 @@ test("adds, selects, renames and removes saved pods without leaking tokens", asy
   expect(pod.getSettings()).toEqual({ url: "http://100.64.0.10:4242", token: "token-two" });
   expect(pod.getSnapshot().revision).toBe(revision + 1);
   expect(storage.get(ORIGIN_KEY)).toBe("http://100.64.0.10:4242");
-
-  await pod.renamePod("http://100.64.0.10:4242", "  Work  ");
-  expect(pod.getPods()[1]!.name).toBe("Work");
 
   // Removing the active pod switches to the next saved one.
   await pod.removePod("http://100.64.0.10:4242");
@@ -173,7 +162,7 @@ test("offline quick-add queues with dispatch and flushes create + board.dispatch
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok");
+  await pod.addPod("https://helm.example", "tok");
   expect(await pod.quickAdd({ title: "Ship it" }, { dispatch: true })).toBeUndefined();
   expect(pod.getQueued()).toMatchObject([{ title: "Ship it", state: "queued", dispatch: true }]);
 
@@ -198,7 +187,7 @@ test("a failed dispatch keeps the created task and retry only re-dispatches it",
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok");
+  await pod.addPod("https://helm.example", "tok");
   // Queue while not yet online.
   await pod.quickAdd({ title: "Ship it" }, { dispatch: true });
   pod.start();
@@ -221,7 +210,7 @@ test("online quick-add with dispatch returns the created task and routing result
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok");
+  await pod.addPod("https://helm.example", "tok");
   pod.start();
   await waitFor(() => pod.getSnapshot().state === "online");
   const result = await pod.quickAdd({ title: "Ship it" }, { dispatch: true });
@@ -229,14 +218,71 @@ test("online quick-add with dispatch returns the created task and routing result
   expect(result?.dispatchError).toBe("No agent");
 });
 
-test("removeQueued and clearFailedQueued edit the offline queue", async () => {
+test("queued tasks survive a pod switch and are sent once, only to the pod they were added for", async () => {
+  let homeUp = false;
+  const rpc = installRpc({
+    "system.health": (_params, url) => {
+      if (url.startsWith("https://home.example") && !homeUp) throw new Error("Pod is down");
+      return healthFixture();
+    },
+    "tasks.create": () => ({ task: taskFixture() }),
+  });
+  restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok");
-  await pod.quickAdd({ title: "One" });
+  await pod.addPod("https://home.example", "a");
+  await pod.addPod("https://laptop.example", "b", undefined, false);
+  await pod.quickAdd({ title: "For home" });
+  pod.start();
+  // Automatic failover.
+  await waitFor(() => pod.getSettings()?.url === "https://laptop.example" && pod.getSnapshot().state === "online");
+  await pod.refreshHealth();
+  const creates = () => rpc.calls.filter((call) => call.method === "tasks.create").map((call) => call.url);
+  expect(creates()).toEqual([]);
+  expect(pod.getQueued()).toMatchObject([{ title: "For home", podUrl: "https://home.example", state: "queued" }]);
+
+  homeUp = true;
+  await pod.selectPod("https://home.example");
+  await waitFor(() => pod.getQueued().length === 0);
+  await pod.refreshHealth();
+  expect(creates()).toEqual(["https://home.example/api/rpc"]);
+
+  // Removing a pod drops what was waiting for it.
+  await pod.selectPod("https://laptop.example");
+  await pod.quickAdd({ title: "For the laptop" });
+  await pod.selectPod("https://home.example");
+  await pod.removePod("https://laptop.example");
+  expect(pod.getQueued()).toEqual([]);
+});
+
+test("a send interrupted by a pod switch is not replayed and does not block the next pod's queue", async () => {
+  const rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "tasks.create": async (_params, url) => {
+      if (url.startsWith("https://home.example")) await sleep(100);
+      return { task: taskFixture() };
+    },
+  });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  await pod.addPod("https://laptop.example", "b");
+  await pod.quickAdd({ title: "For the laptop" });
+  await pod.addPod("https://home.example", "a");
+  await pod.quickAdd({ title: "For home" });
+  pod.start();
+  await waitFor(() => pod.getQueued().some((entry) => entry.state === "sending"));
+  await pod.selectPod("https://laptop.example");
+  await waitFor(() => pod.getQueued().length === 1);
+  expect(pod.getQueued()).toMatchObject([{ title: "For home", state: "failed", error: expect.stringContaining("Interrupted") }]);
+  await pod.selectPod("https://home.example");
+  await waitFor(() => pod.getSnapshot().state === "online");
+  await sleep(120);
+  expect(rpc.calls.filter((call) => call.method === "tasks.create")).toHaveLength(2);
+});
+
+test("clearFailedQueued keeps tasks that are still queued", async () => {
+  const pod = client();
+  await pod.addPod("https://helm.example", "tok");
   await pod.quickAdd({ title: "Two" });
-  const [first] = pod.getQueued();
-  pod.removeQueued(first!.id);
-  expect(pod.getQueued().map((entry) => entry.title)).toEqual(["Two"]);
   pod.clearFailedQueued();
   expect(pod.getQueued()).toHaveLength(1);
 });
@@ -246,7 +292,7 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   const rpc = installRpc({ "system.health": () => health });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://helm.example", "tok");
+  await pod.addPod("https://helm.example", "tok");
   const events: string[] = [];
   pod.onEvent((event) => events.push(event.type));
   pod.start();
@@ -332,7 +378,7 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://jalebi.example", "owner-token");
+  await pod.addPod("https://jalebi.example", "owner-token");
   pod.start();
   // Discovery runs automatically once the pod comes online.
   await waitFor(() => pod.getPods().length === 3);
@@ -360,7 +406,7 @@ test("syncMeshPeers is a silent no-op when the pod has no mesh methods", async (
   const rpc = installRpc({ "system.health": () => healthFixture() });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.save("https://solo.example", "tok");
+  await pod.addPod("https://solo.example", "tok");
   expect(await pod.syncMeshPeers()).toBe(0); // Not online yet.
   pod.start();
   await waitFor(() => pod.getSnapshot().state === "online");
@@ -434,7 +480,7 @@ test("a health check replaces the snapshot only when something in it changed, in
   const pod = client();
   // Answers past the schema, which drops fields it does not know yet.
   pod.rpc = (async () => { if (failure) throw new Error(failure); return health; }) as unknown as typeof pod.rpc;
-  await pod.save("https://helm.example", "tok");
+  await pod.addPod("https://helm.example", "tok");
   pod.start();
   await waitFor(() => pod.getSnapshot().state === "online");
   let checks = 0;

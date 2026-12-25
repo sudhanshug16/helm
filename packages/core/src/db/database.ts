@@ -6,7 +6,6 @@ export type SqlParam = SQLQueryBindings;
 export interface OpenDatabaseOptions {
   /** File path, or `":memory:"` (default) for an ephemeral database. */
   path?: string;
-  readonly?: boolean;
 }
 
 /**
@@ -19,17 +18,13 @@ export class HelmDatabase {
 
   constructor(opts: OpenDatabaseOptions = {}) {
     this.path = opts.path ?? ":memory:";
-    this.raw = opts.readonly
-      ? new Database(this.path, { readonly: true, strict: true })
-      : new Database(this.path, { create: true, strict: true });
-    if (!opts.readonly) {
-      // WAL is unavailable for in-memory DBs; SQLite silently keeps "memory" there.
-      this.raw.exec("PRAGMA journal_mode = WAL");
-      this.raw.exec("PRAGMA synchronous = NORMAL");
-    }
+    this.raw = new Database(this.path, { create: true, strict: true });
+    // WAL is unavailable for in-memory DBs; SQLite silently keeps "memory" there.
+    this.raw.exec("PRAGMA journal_mode = WAL");
+    this.raw.exec("PRAGMA synchronous = NORMAL");
     this.raw.exec("PRAGMA foreign_keys = ON");
     this.raw.exec("PRAGMA busy_timeout = 5000");
-    if (!opts.readonly) this.migrate();
+    this.migrate();
   }
 
   /** Apply all pending migrations inside one transaction each. Idempotent. */
@@ -87,8 +82,4 @@ export class HelmDatabase {
   close(): void {
     this.raw.close();
   }
-}
-
-export function openDatabase(opts: OpenDatabaseOptions = {}): HelmDatabase {
-  return new HelmDatabase(opts);
 }

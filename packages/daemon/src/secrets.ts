@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { errorMessage, type Logger } from "./util/log";
 
 const REF = /^(env|secret):([\w./-]+)$/;
 /** `${secret:name}` / `${env:VAR}` placeholders embedded in a larger value (e.g. `Bearer ${secret:token}`). */
@@ -42,10 +43,13 @@ function writePrivateAtomic(file: string, text: string): void {
 export class SecretStore {
   private cache?: Record<string, string>;
   private metaCache?: Record<string, SecretMeta>;
+  /** Set while the file exists but is unusable and could not be moved aside: reads see no secrets, writes are refused. */
+  private blocked?: string;
 
   constructor(
     private readonly file: string | undefined,
     private readonly env: Record<string, string | undefined> = process.env,
+    private readonly logger?: Logger,
   ) {}
 
   private get metaFile(): string | undefined {
@@ -54,13 +58,38 @@ export class SecretStore {
 
   private load(): Record<string, string> {
     if (this.cache) return this.cache;
-    if (!this.file || !existsSync(this.file)) return (this.cache = {});
+    if (!this.file) return (this.cache = {});
+    let text: string;
     try {
-      this.cache = JSON.parse(readFileSync(this.file, "utf8")) as Record<string, string>;
-    } catch {
-      this.cache = {};
+      text = readFileSync(this.file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        this.blocked = undefined;
+        return (this.cache = {});
+      }
+      // The contents may be fine (permissions, I/O): leave the file alone and retry on the next access.
+      return this.block(`cannot read ${this.file}: ${errorMessage(e)}`);
     }
-    return this.cache;
+    const parsed = parseSecrets(text);
+    if (!parsed) {
+      const aside = `${this.file}.corrupt-${Date.now()}`;
+      try {
+        renameSync(this.file, aside);
+        chmodSync(aside, 0o600);
+      } catch (e) {
+        if (existsSync(this.file)) return this.block(`${this.file} is damaged and could not be moved aside: ${errorMessage(e)}`);
+      }
+      this.logger?.error("secrets file is damaged; kept a copy and started with no secrets", { file: this.file, copy: aside });
+    }
+    this.blocked = undefined;
+    return (this.cache = parsed ?? {});
+  }
+
+  /** Not cached, so access recovers once the file is usable again. */
+  private block(reason: string): Record<string, string> {
+    if (this.blocked !== reason) this.logger?.error("secrets are unavailable", { error: reason });
+    this.blocked = reason;
+    return {};
   }
 
   /**
@@ -91,11 +120,13 @@ export class SecretStore {
         fallback = 1;
       }
     }
-    for (const name of Object.keys(this.load())) {
+    const all = this.load();
+    for (const name of Object.keys(all)) {
       const m = meta[name];
       if (!m || m.deleted) meta[name] = { updatedAt: m?.updatedAt ?? fallback };
     }
-    return (this.metaCache = meta);
+    if (!this.blocked) this.metaCache = meta;
+    return meta;
   }
 
   private persist(all: Record<string, string>, meta: Record<string, SecretMeta>): void {
@@ -107,6 +138,13 @@ export class SecretStore {
     this.metaCache = meta;
   }
 
+  /** The stored values, or an error when they cannot be read: writing on top of a failed read would drop the rest. */
+  private loadForWrite(): Record<string, string> {
+    const all = this.load();
+    if (this.blocked) throw new Error(`secrets were not saved: ${this.blocked}`);
+    return { ...all };
+  }
+
   set(name: string, value: string): void {
     this.setMany([[name, value]]);
   }
@@ -115,7 +153,7 @@ export class SecretStore {
     for (const [name] of entries) {
       if (!NAME.test(name)) throw new Error("invalid secret name");
     }
-    const all = { ...this.load(), ...Object.fromEntries(entries) };
+    const all = { ...this.loadForWrite(), ...Object.fromEntries(entries) };
     const meta = { ...this.meta() };
     const now = Date.now();
     for (const [name] of entries) meta[name] = { updatedAt: Math.max(now, (meta[name]?.updatedAt ?? 0) + 1) };
@@ -123,7 +161,7 @@ export class SecretStore {
   }
 
   delete(name: string): void {
-    const all = { ...this.load() };
+    const all = this.loadForWrite();
     delete all[name];
     const meta = { ...this.meta() };
     // Tombstone, so deleting a secret on one pod removes it from mesh peers too.
@@ -152,7 +190,7 @@ export class SecretStore {
    */
   mergeSyncState(incoming: unknown): { applied: number; deleted: number } {
     if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return { applied: 0, deleted: 0 };
-    const all = { ...this.load() };
+    const all = this.loadForWrite();
     const meta = { ...this.meta() };
     let applied = 0;
     let deleted = 0;
@@ -234,6 +272,16 @@ export class SecretStore {
       if (resolved !== undefined) out[k] = resolved;
     }
     return out;
+  }
+}
+
+/** The stored name -> value map, or undefined when the text is not one. */
+function parseSecrets(text: string): Record<string, string> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, string>) : undefined;
+  } catch {
+    return undefined;
   }
 }
 

@@ -42,11 +42,10 @@ async function checkOpenReason() {
   if (reason === "voiceOverlay" || reason === "voiceSetup") setOpenReason(reason);
 }
 
-/** Pending launch reason (cleared once `HelmOpenReasonHandler` routes it, or via `clearOpenReason`). */
+/** Pending launch reason (cleared once `HelmOpenReasonHandler` routes it). */
 export function useOpenReason(): OpenReason | undefined {
   return useSyncExternalStore(subscribeOpenReason, getOpenReason, getOpenReason);
 }
-export const clearOpenReason = () => setOpenReason(undefined);
 
 export const VOICE_ROUTE = "/voice" as Href;
 
@@ -61,7 +60,7 @@ function OpenReasonRouter() {
     setOpenReason(undefined);
     void (async () => {
       if (reason === "voiceOverlay") {
-        const started = await bridge.startVoiceOverlay(false).catch(() => ({ ok: false }));
+        const started = await bridge.startVoiceOverlay().catch(() => ({ ok: false }));
         if (started.ok) return;
       }
       try { router.push(VOICE_ROUTE); } catch { /* Route unavailable in this build. */ }
@@ -216,11 +215,6 @@ export function useThreadList(status: ThreadStatus) {
 /** Live streaming text, tool calls, active/last run and pending secret cards for one thread. */
 export function useThreadLive(threadId: string | undefined): ThreadLive {
   return useStoreThreadLive(streamStore, threadId);
-}
-
-export function usePendingSecrets(threadId?: string) {
-  const secrets = useSyncExternalStore(streamStore.subscribe, () => streamStore.getSnapshot().pendingSecrets);
-  return useMemo(() => threadId ? secrets.filter((request) => request.threadId === threadId) : secrets, [secrets, threadId]);
 }
 
 export function useBadges(): Badges {

@@ -17,6 +17,7 @@ export const LOCAL_PORT = 4242;
 const START_TIMEOUT_MS = 10_000;
 const POLL_INTERVAL_MS = 120;
 const STOP_GRACE_MS = 2500;
+const PORT_FREE_TIMEOUT_MS = 3000;
 const LOG_LIMIT_BYTES = 5 * 1024 * 1024;
 const LOG_TAIL_BYTES = 2048;
 
@@ -382,18 +383,14 @@ function pidAlive(pid: number): boolean {
 export interface SidecarOptions {
   port?: number;
   findBinary?: () => string | undefined;
-  /** Legacy boolean probe (true = healthy helmd, false = nothing listening). Ignored when `probeState` is set. */
-  probe?: (port: number) => Promise<boolean>;
   probeState?: (port: number) => Promise<LocalHealthState>;
   /** Who holds the port (`inspectPortHolder` by default). */
   inspectPort?: (port: number) => Promise<PortHolder | undefined>;
   /** Signal a PID that is not our child (Force restart of a verified hung helmd). */
   kill?: (pid: number, signal: NodeJS.Signals) => void;
-  isAlive?: (pid: number) => boolean;
   startTimeoutMs?: number;
-  /** SIGTERM → SIGKILL grace for Force restart, and how long to wait for the port to free up. */
+  /** SIGTERM → SIGKILL grace for Force restart. */
   stopGraceMs?: number;
-  portFreeTimeoutMs?: number;
   /** Extra env for the helmd child, read at spawn time (crash-reporting DSN / `HELM_TELEMETRY=0`). */
   env?: () => Record<string, string>;
 }
@@ -406,24 +403,18 @@ export class Sidecar {
   private readonly probe: (port: number) => Promise<LocalHealthState>;
   private readonly inspectPort: (port: number) => Promise<PortHolder | undefined>;
   private readonly killPid: (pid: number, signal: NodeJS.Signals) => void;
-  private readonly isAlive: (pid: number) => boolean;
   private readonly startTimeoutMs: number;
   private readonly stopGraceMs: number;
-  private readonly portFreeTimeoutMs: number;
   private readonly extraEnv: () => Record<string, string>;
 
   constructor(opts: SidecarOptions = {}) {
     this.port = opts.port ?? LOCAL_PORT;
     this.findBinary = opts.findBinary ?? findHelmdBinary;
-    const legacy = opts.probe;
-    this.probe = opts.probeState
-      ?? (legacy ? async (port) => (await legacy(port) ? "healthy" : "stopped") : (port) => probeLocalHealthState(port));
+    this.probe = opts.probeState ?? ((port) => probeLocalHealthState(port));
     this.inspectPort = opts.inspectPort ?? ((port) => inspectPortHolder(port));
     this.killPid = opts.kill ?? ((pid, signal) => { process.kill(pid, signal); });
-    this.isAlive = opts.isAlive ?? pidAlive;
     this.startTimeoutMs = opts.startTimeoutMs ?? START_TIMEOUT_MS;
     this.stopGraceMs = opts.stopGraceMs ?? STOP_GRACE_MS;
-    this.portFreeTimeoutMs = opts.portFreeTimeoutMs ?? 3000;
     this.extraEnv = opts.env ?? (() => ({}));
   }
 
@@ -612,10 +603,10 @@ export class Sidecar {
     const waitGone = async (ms: number) => {
       const deadline = Date.now() + ms;
       while (Date.now() < deadline) {
-        if (!this.isAlive(pid)) return true;
+        if (!pidAlive(pid)) return true;
         await sleep(50);
       }
-      return !this.isAlive(pid);
+      return !pidAlive(pid);
     };
     try { this.killPid(pid, "SIGTERM"); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
@@ -631,7 +622,7 @@ export class Sidecar {
 
   /** Until nothing listens on the port (true) or the timeout passes (false). */
   private async waitForPortFree(): Promise<boolean> {
-    const deadline = Date.now() + this.portFreeTimeoutMs;
+    const deadline = Date.now() + PORT_FREE_TIMEOUT_MS;
     for (;;) {
       const state = await this.probe(this.port);
       if (state === "stopped") return true;
@@ -691,7 +682,6 @@ export class Sidecar {
 async function terminate(managed: Managed, graceMs = STOP_GRACE_MS): Promise<void> {
   if (managed.exited) return;
   const exited = new Promise<void>((resolve) => {
-    if (managed.exited) return resolve();
     managed.child.once("exit", () => resolve());
   });
   managed.child.kill(process.platform === "win32" ? undefined : "SIGTERM");

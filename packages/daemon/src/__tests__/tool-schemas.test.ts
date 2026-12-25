@@ -24,7 +24,7 @@ const convert = (tool: HelmTool<any>): Record<string, unknown> => {
 const isDeepFrozen = (value: unknown): boolean =>
   !value || typeof value !== "object" || (Object.isFrozen(value) && Object.values(value).every(isDeepFrozen));
 
-const tool = (input: z.ZodType<any>): HelmTool<any> => ({ name: "demo", title: "Demo", description: "", input, policyName: "demo", run: async () => ({}) });
+const tool = (input: z.ZodType<any>): HelmTool<any> => ({ name: "demo", title: "Demo", description: "", input, run: async () => ({}) });
 
 describe("tool schemas", () => {
   test("every registered tool's schema is converted once, matches a fresh conversion byte for byte, and is frozen", () => {

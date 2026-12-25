@@ -10,7 +10,7 @@ import java.net.URI
 import java.util.UUID
 
 internal sealed class TranscribeOutcome {
-  data class Success(val text: String, val rawText: String, val provider: String, val polished: Boolean, val latencyMs: Long) : TranscribeOutcome()
+  data class Success(val text: String, val provider: String, val polished: Boolean, val latencyMs: Long) : TranscribeOutcome()
   data class Failure(val message: String) : TranscribeOutcome()
 }
 
@@ -43,7 +43,6 @@ internal object HelmPodVoiceClient {
         if (!result.has("text")) TranscribeOutcome.Failure("Helm returned an unexpected transcription response")
         else TranscribeOutcome.Success(
           text = text,
-          rawText = result.optString("rawText", text),
           provider = result.optString("provider"),
           polished = result.optBoolean("polished", false),
           latencyMs = result.optLong("latencyMs", 0L)

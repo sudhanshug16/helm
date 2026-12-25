@@ -123,7 +123,6 @@ const bridge: HelmDesktopBridge = {
     insertText: (input) => invoke(IPC.dictationInsertText, input),
     getPermissions: () => invoke(IPC.dictationPermissions),
     requestPermission: (kind) => invoke(IPC.dictationRequestPermission, kind),
-    focusMainWindow: () => invoke(IPC.dictationFocusMain),
     onToggle: (listener) => subscribe(EVENTS.dictationToggle, listener),
     onCancel: (listener) => subscribe(EVENTS.dictationCancel, listener),
     onSelectMic: (listener) => subscribe(EVENTS.dictationSelectMic, listener),

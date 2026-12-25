@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -7,29 +7,19 @@ import {
 } from "@helm/protocol";
 import { applyEvent, snapshot, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
-  cancelSecretRequest, missingSecretFields, SecretRequestCard, SecretRequestsStrip, secretDeliveryCaption, secretSubmitPayload, selectThreadSecretRequests, submitSecretRequest,
+  cancelSecretRequest, missingSecretFields, SecretRequestCard, SecretRequestsStrip, secretSubmitPayload, selectThreadSecretRequests, submitSecretRequest,
 } from "../components/SecretRequestCard";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { askAgentToFix, diagnosticsPrompt, DiagnosticsView, HEALTHY_DIAGNOSTICS_TEXT } from "../components/DiagnosticsPanel";
 import { AgentsView } from "../views/AgentsView";
 import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
-import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
+import { anyAgentWaiting, anyTaskWaiting, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
 import type { Task, TaskId } from "@helm/protocol";
 import { textLabel } from "../lib/presentation";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { initial, renderState } = storeHarness();
 
 const roleId = newId("agent") as AgentId;
 const role = { id: roleId, name: "Builder", slug: "builder", kind: "permanent" } as unknown as AgentRole;
@@ -120,15 +110,6 @@ describe("secret request store wiring", () => {
     expect(selectThreadSecretRequests(threadId, taskId)(state).map(({ id }) => id)).toEqual([early.id, late.id]);
     expect(selectThreadSecretRequests(undefined, undefined)(state)).toEqual([]);
   });
-
-  test("the OS Dock badge counts pending secret requests", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(source).toContain("count: dockBadgeCount(state)");
-    expect(dockBadgeCount({
-      threads: [], webApps: [], appUnread: {}, appBadges: {},
-      secretRequests: [secretRequest(), secretRequest({ status: "submitted" })],
-    })).toBe(1);
-  });
 });
 
 describe("SecretRequestCard", () => {
@@ -164,8 +145,6 @@ describe("SecretRequestCard", () => {
     expect(html).toContain("Open setup page");
     expect(html).toContain("Written to a private 0600 temp file on this pod");
     expect(render(secretRequest())).toContain("Saved directly to this pod&#x27;s local secret store as a reference");
-    expect(secretDeliveryCaption("secretRef")).toBe("Saved directly to this pod's local secret store as a reference — never sent to the model or written to chat.");
-    expect(secretDeliveryCaption("file")).toBe("Written to a private 0600 temp file on this pod — never sent to the model or written to chat.");
   });
 
   test("submit payload keeps only this card's filled fields", () => {
@@ -218,7 +197,6 @@ describe("SecretRequestCard", () => {
   test("secret values never reach persistent storage", () => {
     const source = readFileSync(join(import.meta.dir, "..", "components/SecretRequestCard.tsx"), "utf8");
     expect(source).not.toMatch(/localStorage|sessionStorage|threads\.send/);
-    expect(source).not.toMatch(/useHelmStore\(\s*\)/);
   });
 });
 

@@ -5,7 +5,7 @@
  * it at launch so it can reach the mesh even while the local helmd is stopped,
  * and writes back its selection mode and hand-entered pods.
  */
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync, chmodSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 
 const POD_CONFIG_FILE = "pods.json";
@@ -46,8 +46,6 @@ export function readOwnerToken(dir = dataDir()): string | undefined {
 export function readConfig(dir: string): Json {
   const file = readJson(join(dir, POD_CONFIG_FILE));
   const config: Json = isObject(file) ? { ...file } : { version: 1, mode: "auto", pods: [] };
-  config.version = 1;
-  if (config.mode !== "auto" && config.mode !== "pinned") config.mode = "auto";
   if (!Array.isArray(config.pods)) config.pods = [];
 
   const creds = readJson(join(dir, "credentials.json"));
@@ -76,13 +74,6 @@ export function readConfig(dir: string): Json {
   return config;
 }
 
-function createPrivateDir(dir: string) {
-  try {
-    if (statSync(dir).isDirectory()) return;
-  } catch { /* missing */ }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-}
-
 /** Atomically replace pods.json (0600 on Unix, directory 0700 when created). */
 export function writeConfig(dir: string, configJson: string): void {
   let value: unknown;
@@ -93,7 +84,7 @@ export function writeConfig(dir: string, configJson: string): void {
   }
   if (!isObject(value) || !Array.isArray(value.pods)) throw new Error("Invalid pod config: expected an object with a pods array.");
   try {
-    createPrivateDir(dir);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch (error) {
     throw new Error(`Could not create ${dir}: ${error instanceof Error ? error.message : String(error)}`);
   }

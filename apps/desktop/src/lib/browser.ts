@@ -34,23 +34,6 @@ export function normalizeWebAppUrl(input: string): string | undefined {
   }
 }
 
-/**
- * Address bar input: a URL (scheme optional) navigates, anything else becomes a Google search.
- * `localhost:3000` and bare hosts with a dot count as URLs.
- */
-export function normalizeAddress(input: string): string | undefined {
-  const value = input.trim();
-  if (!value) return undefined;
-  if (SCHEME.test(value) || /^about:/i.test(value)) return value;
-  const looksLikeHost = !/\s/.test(value) && (/^localhost(:\d+)?(\/|$)/i.test(value) || /^[^/\s]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(value)
-    || /^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/.*)?$/.test(value));
-  if (looksLikeHost) {
-    const url = normalizeWebAppUrl(value);
-    if (url) return url;
-  }
-  return `https://www.google.com/search?q=${encodeURIComponent(value)}`;
-}
-
 /** Hostname for compact pills (`https://app.slack.com/client` → `app.slack.com`). */
 export function urlHost(value: string): string {
   try {

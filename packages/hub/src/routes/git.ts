@@ -20,11 +20,11 @@ export const userRepoPath = (ctx: HubContext, userId: string): string => join(ct
 export const orgRepoPath = (ctx: HubContext): string => join(ctx.reposDir, "org", "shared.git");
 
 /** `git init --bare` + enable receive-pack, if the repo doesn't exist yet. */
-export function ensureBareRepo(ctx: HubContext, path: string): void {
+export function ensureBareRepo(path: string): void {
   if (existsSync(join(path, "HEAD"))) return;
   mkdirSync(dirname(path), { recursive: true });
   const run = (args: string[]) => {
-    const r = Bun.spawnSync([ctx.gitBinary, ...args], { stdout: "ignore", stderr: "pipe", env: gitBaseEnv() });
+    const r = Bun.spawnSync(["git", ...args], { stdout: "ignore", stderr: "pipe", env: gitBaseEnv() });
     if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString().trim()}`);
   };
   run(["init", "--bare", "--quiet", "--initial-branch=main", path]);
@@ -163,7 +163,7 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
       if (push && !ctx.orgRepoWritable && !isAdmin(principal)) return c.json({ error: "org repo is read-only for members" }, 403);
       repoPath = orgRepoPath(ctx);
     }
-    ensureBareRepo(ctx, repoPath);
+    ensureBareRepo(repoPath);
 
     const req = c.req.raw;
     const env: Record<string, string> = {
@@ -185,7 +185,7 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
     const gitProtocol = req.headers.get("git-protocol");
     if (gitProtocol) env.GIT_PROTOCOL = gitProtocol;
 
-    const proc = Bun.spawn([ctx.gitBinary, "http-backend"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(["git", "http-backend"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 
     // Pump the request body into the CGI's stdin concurrently with reading stdout.
     const pump = (async () => {

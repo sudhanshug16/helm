@@ -26,7 +26,6 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
       const fakeWav = new Uint8Array(60).fill(0);
 
-      // 1. Upload multipart clip
       const form = new FormData();
       form.set("meta", JSON.stringify({
         title: "Slack Huddle Bug Walkthrough",
@@ -50,7 +49,6 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect(clip.hasCamera).toBe(true);
       expect(clip.watchPath).toBe(`/clips/${clip.id}`);
 
-      // 2. HTTP Range streaming (`206 Partial Content`)
       const rangeRes = await fetch(`${base}${clip.videoPath}`, { headers: { Range: "bytes=0-15" } });
       expect(rangeRes.status).toBe(206);
       expect(rangeRes.headers.get("content-range")).toBe("bytes 0-15/64");
@@ -59,7 +57,6 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect(slice[0]).toBe(1);
       expect(slice[15]).toBe(16);
 
-      // 3. Thumbnail & Watch Page
       const thumbRes = await fetch(`${base}${clip.thumbPath}`);
       expect(thumbRes.status).toBe(200);
       expect(thumbRes.headers.get("content-type")).toContain("image/png");
@@ -71,7 +68,6 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect(html).toContain('data-rate="1.5"');
       expect(html).toContain('data-rate="2"');
 
-      // 4. RPC: update trim + transcript, summarize, list, and verify MCP tools
       const rpc = async (method: string, params: Record<string, unknown> = {}) => {
         const res = await fetch(`${base}/api/rpc`, {
           method: "POST",
@@ -101,14 +97,12 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect(listed.clips).toHaveLength(1);
       expect(listed.clips[0].id).toBe(clip.id);
 
-      // Verify MCP tools are registered
       const toolNames = daemon.tools.list().map((t) => t.name);
       expect(toolNames).toContain("helm_clips_list");
       expect(toolNames).toContain("helm_clips_get");
       expect(toolNames).toContain("helm_clips_transcribe");
       expect(toolNames).toContain("helm_clips_summarize");
 
-      // Delete
       const deleted = await rpc("clips.delete", { id: clip.id });
       expect(deleted.deleted).toBe(true);
       expect((await rpc("clips.list")).clips).toHaveLength(0);

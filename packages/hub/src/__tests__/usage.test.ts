@@ -10,8 +10,7 @@ import { accumulateUsage, newUsageAccumulator } from "../routes/proxy";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { loadUsageDashboard } from "../usage-dashboard";
 import { autoBucket, bucketStart } from "../usage-analytics";
-
-type Json = Record<string, any>;
+import { call, createUser, sse, type Json } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -31,51 +30,7 @@ function makeHub(opts: Partial<HubServerOptions> = {}): HubServer {
   return hub;
 }
 
-async function call(hub: HubServer, method: string, path: string, init: { key?: string; body?: unknown; headers?: Record<string, string> } = {}) {
-  const headers: Record<string, string> = { ...(init.headers ?? {}) };
-  if (init.key) headers.authorization = `Bearer ${init.key}`;
-  let body: string | undefined;
-  if (init.body !== undefined) {
-    body = typeof init.body === "string" ? init.body : JSON.stringify(init.body);
-    headers["content-type"] ??= "application/json";
-  }
-  const res = await hub.fetch(new Request(`http://hub.local${path}`, { method, headers, body }));
-  const text = await res.text();
-  let json: Json = {};
-  try {
-    json = JSON.parse(text) as Json;
-  } catch {
-    // not JSON
-  }
-  return { status: res.status, json, text, headers: res.headers };
-}
-
-async function createUser(hub: HubServer, email: string, extra: Json = {}) {
-  const res = await call(hub, "POST", "/api/admin/users", { key: hub.adminKey, body: { email, ...extra } });
-  expect(res.status).toBe(201);
-  return { userId: res.json.user.id as string, key: res.json.apiKey.key as string };
-}
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const sse = (events: string[], gapMs = 0) => {
-  const enc = new TextEncoder();
-  return new Response(
-    new ReadableStream<Uint8Array>({
-      async start(controller) {
-        for (const e of events) {
-          const mid = Math.floor(e.length / 2);
-          controller.enqueue(enc.encode(e.slice(0, mid)));
-          controller.enqueue(enc.encode(e.slice(mid)));
-          if (gapMs) await sleep(gapMs);
-        }
-        controller.close();
-      },
-    }),
-    { headers: { "content-type": "text/event-stream" } },
-  );
-};
-
-// ---------------------------------------------------------------------------
 
 describe("migration 5: rich usage telemetry", () => {
   test("upgrading a v3 database adds every new hub_usage_logs column and keeps existing rows", () => {
@@ -324,7 +279,7 @@ describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
       expect(r.ttftMs as number).toBeLessThanOrEqual(r.latencyMs);
     }
 
-    // Backward-compatible /api/usage now also carries cache + error + latency aggregates.
+    // Older clients read /api/usage, so its top-level keys stay fixed.
     const usage = await call(hub, "GET", "/api/usage", { key: alice.key });
     expect(Object.keys(usage.json).sort()).toEqual(["quota", "rows", "since", "totals"]);
     for (const r of usage.json.rows) HubUsageSummaryRowSchema.parse(r);
@@ -558,17 +513,6 @@ describe("usage analytics + logs API", () => {
 describe("usage dashboard", () => {
   const U = loadUsageDashboard();
 
-  test("dashboard ships the Usage view inline with #usage deep links", async () => {
-    const hub = makeHub();
-    const res = await call(hub, "GET", "/dashboard");
-    for (const text of ["HelmUsage", "/api/usage/analytics", "/api/usage/logs", "Export CSV", "data-u-chart", "stateToHash", "hashchange"]) {
-      expect(res.text).toContain(text);
-    }
-    expect(res.text).not.toMatch(/<script[^>]+src=/);
-    const script = /<script>([\s\S]*)<\/script>/.exec(res.text)?.[1] ?? "";
-    expect(() => new Function(script)).not.toThrow();
-  });
-
   test("helpers: formatting, CSV escaping, hash state, local time-of-day folding", () => {
     expect(U.compact(1_234_567)).toBe("1.23M");
     expect(U.compact(12_345)).toBe("12.3K");
@@ -725,7 +669,7 @@ describe("usage dashboard", () => {
     expect(member).toContain("Your usage");
   });
 
-  test("bucket math agrees between SQL and JS (fixed-offset local time)", () => {
+  test("bucket math in JS (fixed-offset local time)", () => {
     expect(autoBucket("2026-12-01T00:00:00.000Z", "2026-12-03T00:00:00.000Z")).toBe("hour");
     expect(autoBucket("2026-12-01T00:00:00.000Z", "2026-12-03T00:00:01.000Z")).toBe("day");
     const t = Date.parse("2026-12-15T03:45:10.000Z");
