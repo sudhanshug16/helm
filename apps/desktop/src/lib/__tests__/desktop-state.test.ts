@@ -198,6 +198,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     setOnline(value: boolean) { online = value; },
     get registration() { return registration; },
     setUpdateStatus(value: MeshUpdateStatus) { updateStatus = value; },
+    emit,
     restartStream() {
       streamId = crypto.randomUUID();
       sequence = 0;
@@ -327,6 +328,40 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     expect(received[0]?.id).toBe(pod.messages[0]!.id);
     expect(useHelmStore.getState().notices.at(-1)).toContain("dispatched");
   } finally {
+    pod.stop();
+  }
+});
+
+test("streamed text is merged into few store updates, stays ordered against tool calls and never outlives the connection", async () => {
+  const pod = mockPod();
+  let updates = 0;
+  let unsubscribe = () => {};
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streamOnline, "live stream");
+    const [threadId, runId, messageId] = [newId("thread"), newId("run"), newId("message")];
+    const delta = (text: string) => pod.emit({ type: "message.delta", threadId, runId, messageId, delta: text });
+    const stream = () => useHelmStore.getState().streaming[messageId];
+
+    unsubscribe = useHelmStore.subscribe((state, before) => { if (state.streaming !== before.streaming) updates++; });
+    const words = Array.from({ length: 100 }, (_, i) => `w${i} `);
+    for (const word of words) delta(word);
+    await waitFor(() => stream()?.text === words.join(""), "merged text");
+    expect(updates).toBeLessThan(20);
+
+    // A tool call applies the text that preceded it first, so the reply keeps its order.
+    delta("before tool");
+    pod.emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: { id: "call_1", tool: "shell", input: {}, status: "running" } as never });
+    await waitFor(() => Object.keys(stream()?.toolCalls ?? {}).length === 1, "tool call");
+    expect(stream()!.text).toBe(`${words.join("")}before tool`);
+
+    delta("late");
+    await Bun.sleep(5);
+    useHelmStore.getState().disconnect();
+    await Bun.sleep(150);
+    expect(useHelmStore.getState().streaming).toEqual({});
+  } finally {
+    unsubscribe();
     pod.stop();
   }
 });
