@@ -201,7 +201,7 @@ export function groupPaletteResults<T extends PaletteSearchable>(
 /* ------------------------------------------------------------------------ */
 
 /** Mirrors the store's `SettingsTab` (kept local so this module stays dependency-free). */
-export type PaletteSettingsTab = "general" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type PaletteSettingsTab = "general" | "shortcuts" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 
 export interface SettingsEntry {
   id: string;
@@ -214,6 +214,7 @@ export interface SettingsEntry {
 export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "general", tab: "general", title: "General", keywords: ["appearance", "theme", "pod", "connection", "typing", "preferences"] },
   { id: "habits", tab: "habits", title: "Habits", keywords: ["approvals", "always ask", "allow", "permissions", "confirm", "force push", "send"] },
+  { id: "shortcuts", tab: "shortcuts", title: "Shortcuts", keywords: ["keyboard", "hotkeys", "keybindings", "navigation", "remap", "apps", "screens"] },
   { id: "quiet", tab: "quiet", title: "Quiet Time", keywords: ["do not disturb", "dnd", "focus", "schedule", "notifications", "hours"] },
   { id: "permissions", tab: "permissions", title: "Permissions", keywords: ["os access", "privacy", "site permissions"] },
   { id: "dictation", tab: "dictation", title: "Dictation", keywords: ["voice", "speech", "transcribe"] },
@@ -233,6 +234,7 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "pod-connection", tab: "general", title: "Pod connection", keywords: ["connect to another pod", "pod selection", "server url"] },
   { id: "spellcheck", tab: "general", title: "Autocorrect & spellcheck", keywords: ["typing", "spelling", "autocorrect"] },
   { id: "crash-reporting", tab: "general", title: "Crash & error reporting", keywords: ["sentry", "crash logs", "telemetry", "diagnostics"] },
+  { id: "nav-shortcuts", tab: "shortcuts", title: "App & screen keyboard shortcuts", keywords: ["shortcuts", "hotkeys", "keybindings", "board", "browser", "chat", "slack", "remap"] },
   { id: "internal-model", tab: "harnesses", title: "Internal model", keywords: ["background model", "codex", "gpt-6-luna", "memory writer", "judge", "studio", "acp", "cloud"] },
   { id: "habit-new", tab: "habits", title: "Add a standing habit", keywords: ["always ask", "don't ask", "approval", "allow without asking"] },
   { id: "os-permissions", tab: "permissions", title: "Microphone, Camera & Screen Recording", keywords: ["permissions", "mic", "camera", "screen recording", "screen capture", "privacy", "os access"] },

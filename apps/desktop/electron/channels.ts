@@ -77,6 +77,8 @@ export const IPC = {
   tabNavHistory: "helm:tab:nav-history",
   /** Shell → main: a mouse Back / Forward button or BrowserBack / BrowserForward key on the shell (de-duplicated against `app-command`). */
   navHistoryInput: "helm:nav-history:input",
+  /** Shell → main: user-configured in-app navigation accelerators that native browser tabs & overlays must forward back to the shell. */
+  navShortcutsSet: "helm:nav-shortcuts:set",
   tabBadge: "helm:tab:badge",
   /** Tab preload → main (sync): Helm's focus state for the page that is starting (see tab-focus-state.ts). */
   tabFocusQuery: "helm:tab:focus-query",

@@ -4,10 +4,12 @@ import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { currentTab, focusAddressBar, sortTabs, urlHost } from "../lib/browser";
 import { desktopPlatform } from "../lib/desktop-bridge";
+import { navScopeDisplay } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import type { PopoutTarget } from "../lib/popout";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
+import { ScopeBadge } from "./SidebarNav";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
 
@@ -50,12 +52,16 @@ function TabFavicon({ tab, app }: { tab: PodBrowserTab; app?: TabBarApp }) {
  * Dock back into Helm. The empty bar space drags the window; every tab and button is `no-drag`.
  */
 export function HorizontalTabBar({ target, app, docked = false }: { target: PopoutTarget; app?: TabBarApp; docked?: boolean }) {
-  const { browserTabs, active, meta, native, openWebApp, openBrowser, openBrowserTab, newWebAppTab, updateBrowserTab, closeBrowserTab, toggleTabMute, dockTarget, notify } =
+  const { browserTabs, active, meta, native, modHeld, scopeDisplay, section, activeAppId, openWebApp, openBrowser, openBrowserTab, newWebAppTab, updateBrowserTab, closeBrowserTab, toggleTabMute, dockTarget, notify } =
     useHelmStore(useShallow((state) => ({
       browserTabs: state.browserTabs,
       active: currentTab(state)?.tabId,
       meta: state.browserTabMeta,
       native: state.nativeBrowser,
+      modHeld: state.navModHeld,
+      scopeDisplay: navScopeDisplay(state),
+      section: state.section,
+      activeAppId: state.activeAppId,
       openWebApp: state.openWebApp,
       openBrowser: state.openBrowser,
       openBrowserTab: state.openBrowserTab,
@@ -70,6 +76,9 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
   const browserMenu = useBrowserTabMenu();
   const fail = (error: unknown) => notify(errorText(error));
   const isApp = target.kind === "app";
+  const showShortcutBadges = modHeld && (docked
+    ? scopeDisplay === "item" && (isApp ? section === "app" && activeAppId === target.appId : section === "browser")
+    : tabs.length >= 2);
   const fallbackLabel = isApp ? (app?.name ?? target.appId) : "New tab";
   const canCloseAppTab = tabs.length > 1;
 
@@ -108,7 +117,7 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
     data-docked={docked || undefined}>
     <div role="tablist" aria-label={isApp ? `${fallbackLabel} tabs` : "Browser tabs"}
       className="flex min-w-0 shrink items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-      {tabs.map((tab) => {
+      {tabs.map((tab, tabIndex) => {
         const selected = tab.tabId === active;
         const label = tab.title || urlHost(tab.url) || fallbackLabel;
         const pinned = !isApp && !!tab.pinned;
@@ -128,24 +137,30 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
           className={cx("no-drag group/tab relative flex h-[30px] cursor-default items-center gap-1.5 rounded-md text-xs transition-colors duration-100",
             pinned ? "w-10 shrink-0 justify-center px-1" : "w-[200px] min-w-[96px] shrink pr-1 pl-2",
             selected ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-          <span className={cx("inline-flex shrink-0", sleeping && !selected && "opacity-50")}><TabFavicon tab={tab} app={isApp ? app : undefined} /></span>
-          {!pinned && <span className={cx("min-w-0 flex-1 truncate", sleeping && !selected && "opacity-75")}>{label}</span>}
-          {pinned && <Pin size={10} className="shrink-0 text-fg-3" aria-label="Pinned" />}
-          {tab.paused
-            ? <Hand size={12} className="shrink-0 text-warn" aria-label="Human takeover active" />
-            : tab.agentActive && <span title="Agent is working on this tab" className="inline-flex shrink-0">
-              <Bot size={12} className="shrink-0 text-info animate-pulse" aria-label="Agent is working on this tab" /></span>}
-          {(audible || muted) && <button type="button" className="no-drag icon-btn size-5 shrink-0 text-fg-3 hover:text-fg"
-            title={muted ? "Unmute tab" : "Mute tab"} aria-label={muted ? `Unmute ${label}` : `Mute ${label}`}
-            onClick={(event) => { event.stopPropagation(); void toggleTabMute(tab.tabId).catch(fail); }}>
-            {muted ? <VolumeX size={11} className="text-warn" /> : <Volume2 size={11} />}
-          </button>}
-          {closable && <button type="button"
-            className={cx("no-drag icon-btn size-5 shrink-0", selected ? "opacity-100" : "opacity-0 group-hover/tab:opacity-100 focus-visible:opacity-100")}
-            title={`Close ${label}`} aria-label={`Close ${label}`}
-            onClick={(event) => { event.stopPropagation(); close(tab); }}>
-            <X size={11} />
-          </button>}
+          {showShortcutBadges && pinned ? (
+            <ScopeBadge index={tabIndex} />
+          ) : <>
+            <span className={cx("inline-flex shrink-0", sleeping && !selected && "opacity-50")}><TabFavicon tab={tab} app={isApp ? app : undefined} /></span>
+            {!pinned && <span className={cx("min-w-0 flex-1 truncate", sleeping && !selected && "opacity-75")}>{label}</span>}
+            {pinned && <Pin size={10} className="shrink-0 text-fg-3" aria-label="Pinned" />}
+            {tab.paused
+              ? <Hand size={12} className="shrink-0 text-warn" aria-label="Human takeover active" />
+              : tab.agentActive && <span title="Agent is working on this tab" className="inline-flex shrink-0">
+                <Bot size={12} className="shrink-0 text-info animate-pulse" aria-label="Agent is working on this tab" /></span>}
+            {(audible || muted) && !showShortcutBadges && <button type="button" className="no-drag icon-btn size-5 shrink-0 text-fg-3 hover:text-fg"
+              title={muted ? "Unmute tab" : "Mute tab"} aria-label={muted ? `Unmute ${label}` : `Mute ${label}`}
+              onClick={(event) => { event.stopPropagation(); void toggleTabMute(tab.tabId).catch(fail); }}>
+              {muted ? <VolumeX size={11} className="text-warn" /> : <Volume2 size={11} />}
+            </button>}
+            {showShortcutBadges ? (
+              <ScopeBadge index={tabIndex} />
+            ) : closable && <button type="button"
+              className={cx("no-drag icon-btn size-5 shrink-0", selected ? "opacity-100" : "opacity-0 group-hover/tab:opacity-100 focus-visible:opacity-100")}
+              title={`Close ${label}`} aria-label={`Close ${label}`}
+              onClick={(event) => { event.stopPropagation(); close(tab); }}>
+              <X size={11} />
+            </button>}
+          </>}
         </div>;
       })}
     </div>

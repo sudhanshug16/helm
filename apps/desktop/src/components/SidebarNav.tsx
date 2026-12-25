@@ -1,12 +1,16 @@
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
+import { Archive, Check, FolderOpen, GitBranch, Keyboard, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
 import { isTerminalRunStatus, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
 import { chatLabel, earliestOwnerMessage, sidebarRecentChats } from "../lib/chat-list";
-import { selectSidebarBrowserTabs } from "../lib/open-chat-tabs";
+import { resolveOpenChatTabs, selectSidebarBrowserTabs } from "../lib/open-chat-tabs";
 import { currentTab, focusAddressBar, sortTabs, urlHost } from "../lib/browser";
+import { desktopPlatform } from "../lib/desktop-bridge";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
+import {
+  formatNavShortcut, navShortcutKeyForApp, navShortcutKeyForProject, navShortcutKeyForSection, type NavShortcutTargetKey,
+} from "../lib/nav-shortcuts";
 import { modKey } from "../lib/presentation";
 import { liveT3ThreadIds, waitingT3ThreadIds } from "../lib/t3-watches";
 import { reorderSidebarKeys, resolveSidebarItems, type SidebarItemKey } from "../lib/sidebar-order";
@@ -27,14 +31,14 @@ function SectionHeader({ title, addLabel, onAdd }: { title: string; addLabel: st
 }
 
 /** Where a sidebar context menu anchors: the right-clicked row's rect (viewport coordinates). */
-interface MenuAnchor { top: number; bottom: number; left: number; width: number }
+export interface MenuAnchor { top: number; bottom: number; left: number; width: number }
 
 type AppContextMenuState =
   | { kind: "app"; app: WebApp; mainTab?: PodBrowserTab; anchor: MenuAnchor }
   | { kind: "tab"; app: WebApp; tab: PodBrowserTab; anchor: MenuAnchor }
   | { kind: "section"; sectionId: keyof typeof SECTION_META; anchor: MenuAnchor };
 
-const anchorOf = (element: Element): MenuAnchor => {
+export const anchorOf = (element: Element): MenuAnchor => {
   const rect = element.getBoundingClientRect();
   return { top: rect.top, bottom: rect.bottom, left: rect.left, width: rect.width };
 };
@@ -44,7 +48,7 @@ const anchorOf = (element: Element): MenuAnchor => {
  * the window bottom), exactly as wide as the row so it stays inside the sidebar column — it never
  * pushes the rows below it down and can never slide under a native browser tab view.
  */
-const SidebarMenu = forwardRef<HTMLDivElement, { anchor: MenuAnchor; label: string; children: ReactNode }>(
+export const SidebarMenu = forwardRef<HTMLDivElement, { anchor: MenuAnchor; label: string; children: ReactNode }>(
   function SidebarMenu({ anchor, label, children }, forwarded) {
     const local = useRef<HTMLDivElement | null>(null);
     const [top, setTop] = useState(anchor.bottom + 4);
@@ -68,7 +72,7 @@ const SidebarMenu = forwardRef<HTMLDivElement, { anchor: MenuAnchor; label: stri
 );
 
 /** Close a sidebar context menu on an outside click, Escape, sidebar scroll or window resize (a fixed menu would drift from its row). */
-function useSidebarMenuDismiss(open: boolean, close: () => void, menuRef: { current: HTMLDivElement | null }) {
+export function useSidebarMenuDismiss(open: boolean, close: () => void, menuRef: { current: HTMLDivElement | null }) {
   useEffect(() => {
     if (!open) return;
     const onDown = (event: MouseEvent) => {
@@ -93,7 +97,27 @@ function useSidebarMenuDismiss(open: boolean, close: () => void, menuRef: { curr
   }, [open, close, menuRef]);
 }
 
-const menuItem = "flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40";
+export const menuItem = "flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40";
+
+const isMacPlatform = () => {
+  const p = desktopPlatform();
+  return p === "mac" || (p === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
+};
+
+/** Context-menu item: assign or edit a custom keyboard shortcut for any sidebar item. */
+export function ShortcutMenuItem({ target, label, onPicked }: { target: NavShortcutTargetKey; label: string; onPicked: () => void }) {
+  const { shortcut, openNavShortcutModal } = useHelmStore(useShallow((state) => ({
+    shortcut: state.navShortcuts[target],
+    openNavShortcutModal: state.openNavShortcutModal,
+  })));
+  const formatted = formatNavShortcut(shortcut, isMacPlatform());
+  return <button type="button" role="menuitem" data-sidebar-set-shortcut={target} className={menuItem}
+    onClick={() => { onPicked(); openNavShortcutModal({ target, label }); }}>
+    <Keyboard size={12} className="shrink-0" />
+    <span className="min-w-0 flex-1 truncate">{formatted ? "Change shortcut" : "Set shortcut…"}</span>
+    {formatted && <span className="shrink-0 font-mono text-2xs text-fg-3">{formatted}</span>}
+  </button>;
+}
 
 /** At rest, a popped-out sidebar item shows a quiet "open in a separate window" mark (the hover Dock button takes its place). */
 export function PoppedOutMark({ popoutKey }: { popoutKey: PopoutKey }) {
@@ -179,7 +203,7 @@ const hoverAction = (keysShown: boolean, group: "group" | "group/sub") => keysSh
 /** Crisp, quiet container highlight on the sidebar group ⌘1–9 is locked onto (box-shadow ring: zero layout shift). */
 const scopeGroupRing = "ring-1 ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)] bg-hover/40";
 
-const stepUpHint = `${modKey}1–9 switches tabs here · ${stepUpLabel(modKey)} for global sidebar`;
+const stepUpHint = `${modKey}1–9 switches tabs here · ${stepUpLabel(modKey)} to toggle global sidebar`;
 
 /**
  * Wraps the top-level sidebar navigation (Apps & Workspace + Agents) and shows where ⌘1–9 points:
@@ -210,7 +234,7 @@ const SECTION_META = {
 export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
   const {
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
-    activeBrowserId, browserTabMeta, browserTabLastUsed, scopeDisplay, modHeld,
+    activeBrowserId, browserTabMeta, browserTabLastUsed, scopeDisplay, modHeld, navShortcuts,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
     upsertWebApp, openWebAppModal, setSidebarOrder, notify,
     openBrowser, openBrowserTab, updateBrowserTab, toggleTabMute,
@@ -231,6 +255,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
     browserTabLastUsed: state.browserTabLastUsed,
     scopeDisplay: navScopeDisplay(state),
     modHeld: state.navModHeld,
+    navShortcuts: state.navShortcuts,
     navigate: state.navigate,
     openWebApp: state.openWebApp,
     newWebAppTab: state.newWebAppTab,
@@ -285,7 +310,10 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
   return <nav aria-label="Workspace" data-nav-scope={itemLocked ? "item" : "global"} className="relative flex flex-col gap-px px-1.5">
     <SectionHeader title="Workspace" addLabel="Add site" onAdd={() => openWebAppModal({})} />
     {items.map((entry, index) => {
-      const shortcut = index < 9 ? `  ${modKey}${index + 1}` : "";
+      const targetKey: NavShortcutTargetKey = entry.kind === "app" ? navShortcutKeyForApp(entry.app.id) : navShortcutKeyForSection(entry.sectionId);
+      const customShortcut = formatNavShortcut(navShortcuts[targetKey], isMacPlatform());
+      const posShortcut = index < 9 ? `${modKey}${index + 1}` : "";
+      const shortcut = customShortcut ? `  ${customShortcut}` : posShortcut ? `  ${posShortcut}` : "";
       const isOver = dragOverKey === entry.key && draggingKey && draggingKey !== entry.key;
 
       const dragProps = {
@@ -330,6 +358,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
             <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenu(undefined); newBrowserTab(); }}>
               <Plus size={12} /> New tab
             </button>
+            <ShortcutMenuItem target={navShortcutKeyForSection("browser")} label={meta.label} onPicked={closeMenu} />
             <PopoutMenuItem popoutKey={browserKey} onPicked={closeMenu} />
           </SidebarMenu>}
           {sidebarBrowser.items.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
@@ -363,12 +392,11 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
           className={cx("rounded-md", isOver && "ring-1 ring-info", draggingKey === entry.key && "opacity-50")}>
           <div className="group relative flex items-center rounded-md"
             onContextMenu={(event) => {
-              if (!hasNative) return;
               event.preventDefault();
               setMenu({ kind: "section", sectionId: entry.sectionId, anchor: anchorOf(event.currentTarget) });
             }}>
             <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
-              title={`${meta.label}${shortcut}${hasNative ? "\nRight-click for options" : ""}\nDrag to reorder`}
+              title={`${meta.label}${shortcut}\nRight-click for options · Drag to reorder`}
               className={cx(row, hasNative && !modHeld && "group-hover:pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
               <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
               <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
@@ -381,6 +409,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
             </div>
           </div>
           {menu?.kind === "section" && menu.sectionId === entry.sectionId && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${meta.label} options`}>
+            <ShortcutMenuItem target={navShortcutKeyForSection(entry.sectionId)} label={meta.label} onPicked={closeMenu} />
             <PopoutMenuItem popoutKey={sectionKey} onPicked={closeMenu} />
           </SidebarMenu>}
         </div>;
@@ -461,6 +490,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
             <RotateCw size={12} /> Reload
           </button>
           <PopoutMenuItem popoutKey={appKey} onPicked={closeMenu} />
+          <ShortcutMenuItem target={navShortcutKeyForApp(app.id)} label={app.name} onPicked={closeMenu} />
           <button type="button" role="menuitem"
             onClick={() => { setMenu(undefined); toggleTray(); }}
             className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg">
@@ -629,19 +659,24 @@ export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = 
 
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
-  const { primaryCount, modHeld, scopeDisplay, section, threadId, chatDraft, threads, runs, messages, projects, tasks, activeProjectId,
+  const { primaryCount, modHeld, scopeDisplay, section, threadId, chatDraft, openChatTabs, navShortcuts, threads, runs, messages, projects, tasks, activeProjectId,
     openChat, openThread, startNewChat, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
     primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
     modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), section: s.section, threadId: s.threadId, chatDraft: s.chatDraft,
+    openChatTabs: s.openChatTabs, navShortcuts: s.navShortcuts,
     threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
     openChat: s.openChat, openThread: s.openThread, startNewChat: s.startNewChat, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
     navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
     secretRequests: s.secretRequests, hasNative: canPopOut(s), t3Watches: s.t3Watches,
   })));
   const [chatMenu, setChatMenu] = useState<MenuAnchor>();
+  const [projectMenu, setProjectMenu] = useState<{ project: { id: string; name: string }; anchor: MenuAnchor }>();
   const chatMenuRef = useRef<HTMLDivElement>(null);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
   const closeChatMenu = useCallback(() => setChatMenu(undefined), []);
+  const closeProjectMenu = useCallback(() => setProjectMenu(undefined), []);
   useSidebarMenuDismiss(!!chatMenu, closeChatMenu, chatMenuRef);
+  useSidebarMenuDismiss(!!projectMenu, closeProjectMenu, projectMenuRef);
   const chatKey = popoutKeyForSection("agents");
   const pending = { secretRequests };
   const waiting = [helmWaiting(pending)].filter(isWaiting);
@@ -655,23 +690,31 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread / draft) the `Chat` row does.
   const chatOpen = section === "agents" && !chatDraft && recent.items.some((thread) => thread.id === threadId);
   const headerActive = section === "agents" && !chatOpen;
-  // ⌘1–9 locked onto Chat (like a multi-tab Web App): ⌘1 = main thread, ⌘2… = the nested recent chats.
+  // ⌘1–9 locked onto Chat follows the exact horizontal `ChatTabBar` tab order (open working tabs left-to-right).
+  const openChatIds = resolveOpenChatTabs(openChatTabs, threads, threadId, chatDraft);
+  const mainThread = threads.find((thread) => thread.kind === "role_main" && !thread.handoff);
+  const mainTabIndex = mainThread ? openChatIds.indexOf(mainThread.id) : -1;
   const locked = scopeDisplay === "item" && section === "agents";
   const itemBadges = modHeld && locked;
   const globalBadges = modHeld && scopeDisplay !== "item";
-  const shortcut = locked ? `  ${shortcutKeycap(0, modKey)}` : primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : "";
+  const customChatShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForSection("agents")], isMacPlatform());
+  const shortcut = customChatShortcut
+    ? `  ${customChatShortcut}`
+    : locked && mainTabIndex >= 0
+      ? `  ${shortcutKeycap(mainTabIndex, modKey)}`
+      : primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : "";
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
     <div data-sidebar-key="section:agents" data-scope-locked={locked || undefined} className={cx("flex flex-col gap-px rounded-md", locked && scopeGroupRing)}>
       <div className="group relative flex items-center rounded-md"
         onContextMenu={(event) => { event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
-        <button type="button" title={`Chat${shortcut}${locked ? `\n${stepUpHint}` : ""}${hasNative ? "\nRight-click for options" : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
+        <button type="button" title={`Chat${shortcut}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
           onClick={() => openChat()}
           className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
           <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
           <span className="min-w-0 flex-1 truncate text-left">Chat</span>
           <PoppedOutMark popoutKey={chatKey} />
           {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
-          {itemBadges ? <ScopeBadge index={0} />
+          {itemBadges ? (mainTabIndex >= 0 ? <ScopeBadge index={mainTabIndex} /> : null)
             : globalBadges ? <ScopeBadge index={primaryCount} />
             : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
         </button>
@@ -688,21 +731,23 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
         <button type="button" role="menuitem" className={menuItem} onClick={() => { closeChatMenu(); startNewChat(); }}>
           <Plus size={12} /> New chat
         </button>
+        <ShortcutMenuItem target={navShortcutKeyForSection("agents")} label="Chat" onPicked={closeChatMenu} />
         <PopoutMenuItem popoutKey={chatKey} onPicked={closeChatMenu} />
       </SidebarMenu>}
       {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats
         className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
-        {recent.items.map((thread, chatIndex) => {
+        {recent.items.map((thread) => {
           const blocked = threadWaiting(pending, thread);
           const linkedTask = thread.taskId ? tasks.find((task) => task.id === thread.taskId) : undefined;
           const { title } = chatLabel(thread, earliestOwnerMessage(messages[thread.id]), linkedTask);
           const hasT3Live = t3Live.has(thread.id);
           const helmWaitingLabel = isWaiting(blocked) ? waitingLabel(blocked) : undefined;
           const t3WaitingLabel = !hasT3Live && t3Waiting.has(thread.id) ? "T3 waiting for input" : undefined;
+          const tabIndex = openChatIds.indexOf(thread.id);
           return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id) || hasT3Live} t3Live={hasT3Live}
             active={section === "agents" && threadId === thread.id}
             waiting={helmWaitingLabel && t3WaitingLabel ? `${helmWaitingLabel}, ${t3WaitingLabel}` : helmWaitingLabel ?? t3WaitingLabel}
-            badgeIndex={itemBadges ? chatIndex + 1 : undefined} modHeld={modHeld}
+            badgeIndex={itemBadges && tabIndex >= 0 ? tabIndex : undefined} modHeld={modHeld}
             onOpen={() => openThread(thread.id)}
             onMarkRead={() => void markThreadRead(thread.id).catch(fail)}
             onArchive={() => void bulkUpdateThreads([thread.id], "archive").catch(fail)} />;
@@ -715,12 +760,22 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
       </div>}
     </div>
     <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
-    {projects.filter(p => !p.archivedAt).map(p => <button key={p.id} className={cx(row,
-        section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}
-        onClick={() => { setActiveProject(p.id); navigate("board"); }}>
-      <FolderOpen size={15} strokeWidth={1.75} className="shrink-0" style={{ color: p.color }} />
-      <span className="min-w-0 flex-1 truncate">{p.name}</span>
-      <span className="tnum shrink-0 text-2xs text-fg-3">{tasks.filter(t => t.projectId === p.id).length || ""}</span>
-    </button>)}
+    {projects.filter(p => !p.archivedAt).map(p => {
+      const projectShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForProject(p.id)], isMacPlatform());
+      return <div key={p.id} className="relative"
+        onContextMenu={(event) => { event.preventDefault(); setProjectMenu({ project: p, anchor: anchorOf(event.currentTarget) }); }}>
+        <button type="button"
+          title={`${p.name}${projectShortcut ? `  ${projectShortcut}` : ""}\nRight-click for options`}
+          className={cx(row, section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}
+          onClick={() => { setActiveProject(p.id); navigate("board"); }}>
+          <FolderOpen size={15} strokeWidth={1.75} className="shrink-0" style={{ color: p.color }} />
+          <span className="min-w-0 flex-1 truncate">{p.name}</span>
+          <span className="tnum shrink-0 text-2xs text-fg-3">{tasks.filter(t => t.projectId === p.id).length || ""}</span>
+        </button>
+      </div>;
+    })}
+    {projectMenu && <SidebarMenu ref={projectMenuRef} anchor={projectMenu.anchor} label={`${projectMenu.project.name} options`}>
+      <ShortcutMenuItem target={navShortcutKeyForProject(projectMenu.project.id)} label={projectMenu.project.name} onPicked={closeProjectMenu} />
+    </SidebarMenu>}
   </nav>;
 }

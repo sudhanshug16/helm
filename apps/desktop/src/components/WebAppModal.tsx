@@ -2,8 +2,10 @@ import { useState, type FormEvent } from "react";
 import { Info, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { normalizeWebAppUrl, WEB_APP_PRESETS, type WebAppPreset } from "../lib/browser";
+import { navShortcutKeyForApp } from "../lib/nav-shortcuts";
 import { isSlackUrl } from "../lib/web-app-routing";
 import { useHelmStore } from "../store/useHelmStore";
+import { NavShortcutRecorder } from "./ShortcutRecorder";
 import { cx, Modal, Toggle, useAction } from "./ui";
 
 /** Create / edit / delete a sidebar Web App. Rendered once by the shell from `webAppModal` in the store. */
@@ -32,12 +34,15 @@ function WebAppForm({ appId, initial, close }: {
   initial?: { name: string; url: string; icon?: string; urlPatterns?: string[]; showInTray?: boolean; preloadOnStart?: boolean; silentNotifications?: boolean };
   close: () => void;
 }) {
-  const { upsertWebApp, deleteWebApp, openWebApp, notify } = useHelmStore(useShallow((state) => ({
+  const { upsertWebApp, deleteWebApp, openWebApp, notify, navShortcuts, setNavShortcut } = useHelmStore(useShallow((state) => ({
     upsertWebApp: state.upsertWebApp, deleteWebApp: state.deleteWebApp, openWebApp: state.openWebApp, notify: state.notify,
+    navShortcuts: state.navShortcuts, setNavShortcut: state.setNavShortcut,
   })));
+  const shortcutKey = appId ? navShortcutKeyForApp(appId) : undefined;
   const [name, setName] = useState(initial?.name ?? "");
   const [url, setUrl] = useState(initial?.url ?? "");
   const [icon, setIcon] = useState(initial?.icon ?? "");
+  const [shortcut, setShortcut] = useState<string | undefined>(shortcutKey ? navShortcuts[shortcutKey] : undefined);
   const [showCustomIcon, setShowCustomIcon] = useState(!!initial?.icon);
   const [patternsText, setPatternsText] = useState((initial?.urlPatterns ?? []).join("\n"));
   const [showPatterns, setShowPatterns] = useState(!!initial?.urlPatterns?.length);
@@ -83,6 +88,9 @@ function WebAppForm({ appId, initial, close }: {
         preloadOnStart,
         silentNotifications,
       });
+      if (shortcut || (shortcutKey && shortcutKey in navShortcuts)) {
+        setNavShortcut(navShortcutKeyForApp(app.id), shortcut);
+      }
       notify(`${app.name} ${appId ? "updated" : "added"}`);
       close();
       if (!appId) openWebApp(app.id);
@@ -138,6 +146,19 @@ function WebAppForm({ appId, initial, close }: {
           + Custom icon (uses site favicon automatically)
         </button>
       )}
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3.5 py-2.5">
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-fg">Keyboard shortcut</p>
+          <p className="text-2xs text-fg-3">Jump straight to this site from anywhere in Helm.</p>
+        </div>
+        <NavShortcutRecorder
+          target={shortcutKey}
+          value={shortcut}
+          compact
+          ariaLabel={`Keyboard shortcut for ${name.trim() || "this site"}`}
+          onChange={setShortcut}
+        />
+      </div>
       <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-3.5 py-3">
         <Toggle
           checked={showInTray}

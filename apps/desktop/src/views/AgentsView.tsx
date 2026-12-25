@@ -21,6 +21,7 @@ import {
   bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
+import { navScopeDisplay } from "../lib/nav-scope";
 import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
@@ -333,7 +334,7 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpen?: boolean } = {}) {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, session, secretRequests, runs, t3Watches,
     filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
-    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs } = useHelmStore(useShallow((state) => ({
+    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, scopeDisplay, popoutTarget } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, session: state.session,
@@ -342,6 +343,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
     openChatTabs: state.openChatTabs, closeChatTab: state.closeChatTab, closeChatDraft: state.closeChatDraft, setOpenChatTabs: state.setOpenChatTabs,
+    navModHeld: state.navModHeld, scopeDisplay: navScopeDisplay(state), popoutTarget: state.popoutTarget,
   })));
   const [allChatsOpen, setAllChatsOpen] = useState(initialAllChatsOpen);
   const [showSession, setShowSession] = useState(false);
@@ -708,6 +710,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         showSession={showSession}
         onToggleSession={() => setShowSession((prev) => !prev)}
         liveSessionCount={liveSessionCount}
+        showShortcutBadges={navModHeld && (popoutTarget ? openTabs.length + (draft ? 1 : 0) >= 2 : scopeDisplay === "item")}
       />
       <div className="flex min-h-0 flex-1">
         <ChatCanvas key={session} role={role} thread={current} isMain={current?.id === main?.id}

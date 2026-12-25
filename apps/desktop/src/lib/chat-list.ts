@@ -72,15 +72,30 @@ export const isListedChat = (thread: Thread) => thread.status === "active" && !t
  * are left out (the `Chat` row opens main) but still count toward `totalUnread`. Several selectors read this on every
  * store write, so they share one result per `threads` array.
  */
+const recencyCache = new WeakMap<readonly Thread[], readonly ThreadId[]>();
+
 export const sidebarRecentChats = perArray((threads: readonly Thread[]): SidebarRecentChats => {
   const listed = threads.filter(isListedChat);
   const totalUnread = listed.filter((thread) => thread.unreadCount > 0).length;
+  recencyCache.set(
+    threads,
+    listed
+      .filter((thread) => thread.kind !== "system_internal")
+      .sort(newestFirst)
+      .map((thread) => thread.id),
+  );
   const chats = listed.filter((thread) => thread.kind !== "role_main");
   const unread = chats.filter((thread) => thread.unreadCount > 0).sort(newestFirst);
   const read = chats.filter((thread) => thread.unreadCount <= 0).sort(newestFirst);
   const items = [...unread.slice(0, SIDEBAR_CHAT_LIMIT), ...read.slice(0, Math.max(0, SIDEBAR_CHAT_LIMIT - unread.length))];
   return { items, totalUnread, overflowUnread: Math.max(0, unread.length - SIDEBAR_CHAT_LIMIT) };
 });
+
+/** Active non-handoff non-internal thread ids sorted newest-first, sharing `sidebarRecentChats`'s single pass per `threads` array. */
+export function activeChatIdsByRecency(threads: readonly Thread[]): readonly ThreadId[] {
+  sidebarRecentChats(threads);
+  return recencyCache.get(threads) ?? [];
+}
 
 /* ------------------------------ multi-select ------------------------------ */
 

@@ -36,6 +36,7 @@ import {
   type PopoutKey, type PopoutSectionId, type PopoutTarget,
 } from "../src/lib/popout";
 import { copyableTabUrl, isCopyUrlShortcut } from "../src/lib/browser";
+import { keyboardEventToAccelerator, normalizeShortcut } from "../src/lib/shortcut-recorder";
 import {
   NavCommandDeduper, navAppCommand, navHistoryKey, navKeyScope, navSwipe, resolveNavScope, type NavCommandSource, type NavDirection, type NavScope,
 } from "../src/lib/nav-history";
@@ -293,6 +294,8 @@ export class BrowserManager {
   private readonly preloadedApps = new Set<string>();
   private readonly preloadTimers = new Set<ReturnType<typeof setTimeout>>();
   private webApps: WebApp[] = [];
+  /** Normalized user-configured in-app navigation accelerators that focused native tabs & overlays must forward to the shell. */
+  private customNavShortcuts = new Set<string>();
   private nextId = 1;
   private visibleId?: number;
   /** One thumb-button press reaches us as a page `mouseup` AND a window `app-command`: act once. */
@@ -1946,6 +1949,44 @@ export class BrowserManager {
     if (input.type === "keyDown" || input.type === "rawKeyDown") this.navModChorded = true;
   }
 
+  /** Sync user-configured in-app navigation shortcuts so focused tabs & overlays forward them back to the main shell. */
+  setCustomNavShortcuts(accelerators: readonly string[]): void {
+    const isMac = process.platform === "darwin";
+    this.customNavShortcuts = new Set(
+      accelerators
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => normalizeShortcut(item, isMac))
+        .filter(Boolean),
+    );
+  }
+
+  private matchesCustomNavShortcut(input: Pick<Electron.Input, "key" | "code" | "meta" | "control" | "alt" | "shift">): boolean {
+    if (!this.customNavShortcuts?.size) return false;
+    const isMac = process.platform === "darwin";
+    const captured = keyboardEventToAccelerator({
+      key: input.key,
+      ...(input.code && { code: input.code }),
+      metaKey: input.meta,
+      ctrlKey: input.control,
+      altKey: input.alt,
+      shiftKey: input.shift,
+    }, isMac);
+    return captured.ok && this.customNavShortcuts.has(normalizeShortcut(captured.accelerator, isMac));
+  }
+
+  private forwardCustomNavShortcut(input: Pick<Electron.Input, "key" | "code" | "meta" | "control" | "alt" | "shift">, host: WindowHost): void {
+    if (this.win.isDestroyed()) return;
+    if (host !== this.mainHost) this.win.focus();
+    this.win.webContents.send(EVENTS.shortcut, {
+      key: input.key,
+      ...(input.code && { code: input.code }),
+      metaKey: input.meta,
+      ctrlKey: input.control,
+      altKey: input.alt,
+      shiftKey: input.shift,
+    });
+  }
+
   /** Helm shortcuts typed while an overlay (the Find input) has focus still reach the overlay's shell. */
   private forwardOverlayShortcut(event: Electron.Event, input: Electron.Input, host: WindowHost = this.mainHost): void {
     const win = host.window;
@@ -1957,6 +1998,11 @@ export class BrowserManager {
     }
     this.noteNavModifierChord(input);
     if (input.type !== "keyDown") return;
+    if (this.matchesCustomNavShortcut(input)) {
+      event.preventDefault();
+      this.forwardCustomNavShortcut(input, host);
+      return;
+    }
     const mod = process.platform === "darwin" ? input.meta : input.control;
     if (!mod || input.alt) return;
     if (input.key === "Escape" && !input.shift) {
@@ -2819,6 +2865,11 @@ export class BrowserManager {
     if (input.type !== "keyDown") return;
     // ⌘Q: the quit guard's double-tap HUD, same as the Quit menu item (`quit-guard.ts`).
     if (interceptQuitShortcut(event, input, host.window, this.opts?.onQuitShortcut)) return;
+    if (this.matchesCustomNavShortcut(input)) {
+      event.preventDefault();
+      this.forwardCustomNavShortcut(input, host);
+      return;
+    }
     const mod = process.platform === "darwin" ? input.meta : input.control;
     const contents = tab.view?.webContents;
     if (!contents || contents.isDestroyed()) return;

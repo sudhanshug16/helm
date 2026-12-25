@@ -43,6 +43,10 @@ import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
 import { NavScopeLockScheduler, type NavScope } from "../lib/nav-scope";
 import {
+  assignNavShortcut, navShortcutKeyForApp, readNavShortcuts, writeNavShortcuts, type NavShortcutMap, type NavShortcutTargetKey,
+} from "../lib/nav-shortcuts";
+import { desktopPlatform } from "../lib/desktop-bridge";
+import {
   EMPTY_NAV_HISTORY, locationOf, navLocationLabel, peekNavHistory, recordNavLocation, replaceCurrentLocation, stepNavHistory,
   type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
@@ -71,7 +75,7 @@ export type Section = "browser" | "app" | "board" | "apps" | "agents" | "clips" 
  */
 export type AppsMode = "apps" | "scripted" | "automations";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "shortcuts" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 /**
  * A specific item another surface (⌘P) asked a section view to show: the Apps section selects the automation,
@@ -367,6 +371,8 @@ interface HelmStore extends Snapshot {
   closeChatDraft(): void;
   /** Replace the working chat tab list (used for initial seeding). */
   setOpenChatTabs(tabs: readonly ThreadId[]): void;
+  /** Cycle through open horizontal chat tabs (+ draft tab if open) with Ctrl+Tab / Ctrl+Shift+Tab. */
+  cycleChatTab(delta: 1 | -1): void;
   /** Last-activated timestamp per regular browser tab (drives MRU left-sidebar selection). */
   browserTabLastUsed: Record<number, number>;
   /** `+ New chat`: show Chat on a blank draft with the composer focused (no thread yet). */
@@ -499,6 +505,14 @@ interface HelmStore extends Snapshot {
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
+  /** User-assigned in-app navigation shortcuts (`app:<id>`, `section:<id>`, `project:<id>` → Electron accelerator). */
+  navShortcuts: NavShortcutMap;
+  setNavShortcut(target: NavShortcutTargetKey, accelerator: string | undefined): void;
+  clearNavShortcut(target: NavShortcutTargetKey): void;
+  resetNavShortcuts(): void;
+  /** Quick shortcut editor modal opened from a sidebar item's context menu. */
+  navShortcutModal?: { target: NavShortcutTargetKey; label?: string };
+  openNavShortcutModal(state?: { target: NavShortcutTargetKey; label?: string }): void;
   /**
    * Requested ⌘1–9 scope (see `lib/nav-scope.ts`): entering a Web App / Browser requests `"item"`,
    * ⌘Esc / Ctrl+Esc and top-level sections request `"global"`. The effective scope also needs ≥ 2 tabs.
@@ -1281,6 +1295,26 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
+    navShortcuts: readNavShortcuts(),
+    setNavShortcut: (target, accelerator) => set((state) => {
+      const isMac = desktopPlatform() === "mac" || (desktopPlatform() === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
+      const next = assignNavShortcut(state.navShortcuts, target, accelerator, isMac);
+      writeNavShortcuts(next);
+      return { navShortcuts: next };
+    }),
+    clearNavShortcut: (target) => set((state) => {
+      if (!(target in state.navShortcuts)) return state;
+      const next = { ...state.navShortcuts };
+      delete next[target];
+      writeNavShortcuts(next);
+      return { navShortcuts: next };
+    }),
+    resetNavShortcuts: () => {
+      writeNavShortcuts({});
+      set({ navShortcuts: {} });
+    },
+    navShortcutModal: undefined,
+    openNavShortcutModal: (navShortcutModal) => set({ navShortcutModal }),
     navScope: "item",
     navScopeLockPending: false,
     navModHeld: false,
@@ -1590,9 +1624,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const state = get();
       const chats = state.threads.filter((thread) => !thread.handoff);
       const thread = waitingThreadFor(state, chats) ?? chats.find((item) => item.kind === "role_main");
-      const shouldAdd = !!thread && !thread.handoff && thread.kind !== "system_internal" && !state.openChatTabs.includes(thread.id);
-      const openChatTabs = shouldAdd ? addOpenChatTab(state.openChatTabs, thread.id) : state.openChatTabs;
-      if (shouldAdd) writeOpenChatTabs(openChatTabs);
+      const openChatTabs = thread && !thread.handoff && thread.kind !== "system_internal"
+        ? (state.openChatTabs.length === 0 && !state.chatDraft
+          ? resolveOpenChatTabs([], state.threads, thread.id, false)
+          : addOpenChatTab(state.openChatTabs, thread.id))
+        : state.openChatTabs;
+      if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
       set({
         section: "agents",
         threadId: thread?.id,
@@ -1602,11 +1639,26 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         ...settleNavScope("item"),
       });
     },
-    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined }),
+    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, ...settleNavScope("item") }),
     setOpenChatTabs: (tabs) => {
       const next = [...new Set(tabs)];
       writeOpenChatTabs(next);
       set({ openChatTabs: next });
+    },
+    cycleChatTab: (delta) => {
+      const state = get();
+      const openIds = resolveOpenChatTabs(state.openChatTabs, state.threads, state.threadId, state.chatDraft);
+      const total = openIds.length + (state.chatDraft ? 1 : 0);
+      if (total < 2) return;
+      const currentIdx = state.chatDraft
+        ? openIds.length
+        : Math.max(0, openIds.indexOf(state.threadId ?? openIds[0]!));
+      const nextIdx = (currentIdx + delta + total) % total;
+      if (nextIdx === openIds.length) {
+        state.startNewChat();
+      } else {
+        state.openThread(openIds[nextIdx]!);
+      }
     },
     closeChatTab: (id) => set((state) => {
       const effectiveActive = state.chatDraft
@@ -1687,11 +1739,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         delete appUnread[id];
         const appBadges = { ...state.appBadges };
         delete appBadges[id];
+        const appShortcutKey = navShortcutKeyForApp(id);
+        let navShortcuts = state.navShortcuts;
+        if (appShortcutKey in navShortcuts) {
+          navShortcuts = { ...navShortcuts };
+          delete navShortcuts[appShortcutKey];
+          writeNavShortcuts(navShortcuts);
+        }
         return {
           webApps: apps,
           activeAppTabs,
           appUnread,
           appBadges,
+          navShortcuts,
           ...poppedOutState(state.poppedOutTargets.filter((key) => key !== popoutKeyForApp(id))),
           ...(state.activeAppId === id && { activeAppId: undefined, ...(state.section === "app" && { section: "browser" as const }) }),
         };
@@ -1836,9 +1896,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
     openThread: (threadId, messageId) => set((state) => {
       const thread = state.threads.find((item) => item.id === threadId);
-      const shouldAdd = !thread?.handoff && thread?.kind !== "system_internal" && !state.openChatTabs.includes(threadId);
-      const openChatTabs = shouldAdd ? addOpenChatTab(state.openChatTabs, threadId) : state.openChatTabs;
-      if (shouldAdd) writeOpenChatTabs(openChatTabs);
+      const usable = !thread?.handoff && thread?.kind !== "system_internal";
+      const openChatTabs = usable
+        ? (state.openChatTabs.length === 0 && !state.chatDraft
+          ? resolveOpenChatTabs([], state.threads, threadId, false)
+          : state.openChatTabs.includes(threadId) ? state.openChatTabs : addOpenChatTab(state.openChatTabs, threadId))
+        : state.openChatTabs;
+      if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
       return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, ...settleNavScope("item") };
     }),
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),

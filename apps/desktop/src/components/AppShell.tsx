@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -22,8 +22,12 @@ import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount } from "../lib/attentio
 import { copyableTabUrl, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import {
-  isScopeStepUpShortcut, navDoubleTap, navModifierHeldAfter, navModifierKey, resolveScopedNumber, type NavDoubleTapKeyEvent,
+  isScopeStepUpShortcut, navDoubleTap, navModifierHeldAfter, navModifierKey, nextScopeOnDoubleTap, resolveScopedNumber, type NavDoubleTapKeyEvent,
 } from "../lib/nav-scope";
+import {
+  activateNavShortcutTarget, findNavShortcutTarget, formatNavShortcut, isNavShortcutRecording, navShortcutKeyForSection, type NavShortcutSectionId,
+} from "../lib/nav-shortcuts";
+import type { KeyEventLike } from "../lib/shortcut-recorder";
 import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
 } from "../lib/nav-history";
@@ -34,9 +38,12 @@ import { isPopoutSection, popoutKeyForApp, popoutKeyForSection, type PopoutKey, 
 import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
-import { AgentsNav, NavScopeFrame, PoppedOutMark, PrimaryNav, SidebarPopoutButton } from "./SidebarNav";
+import {
+  AgentsNav, anchorOf, NavScopeFrame, PopoutMenuItem, PoppedOutMark, PrimaryNav, ShortcutMenuItem, SidebarMenu, SidebarPopoutButton, useSidebarMenuDismiss, type MenuAnchor,
+} from "./SidebarNav";
 import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
+import { NavShortcutModal } from "./ShortcutRecorder";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { chatPaneForTyping } from "../lib/chat-focus";
@@ -78,12 +85,22 @@ export function WindowControls({ height = 52 }: { height?: number } = {}) {
   </div>;
 }
 
-function NavItem({ icon: Icon, label, active, count, waiting, shortcut, popoutKey, onClick }: {
-  icon: LucideIcon; label: string; active: boolean; count?: number; waiting?: boolean; shortcut?: string; popoutKey?: PopoutKey; onClick: () => void;
+function NavItem({ icon: Icon, label, active, count, waiting, shortcut, sectionId, popoutKey, onClick }: {
+  icon: LucideIcon; label: string; active: boolean; count?: number; waiting?: boolean; shortcut?: string; sectionId?: NavShortcutSectionId; popoutKey?: PopoutKey; onClick: () => void;
 }) {
-  const roomForPopout = useHelmStore((state) => !!popoutKey && (!!state.nativeBrowser || !!getDesktopBridge()?.popout) && !state.navModHeld);
-  return <div className="group relative flex items-center rounded-md" data-nav-item={popoutKey}>
-    <button type="button" onClick={onClick} aria-current={active ? "page" : undefined} title={shortcut ? `${label}  ${shortcut}` : label}
+  const { roomForPopout, customShortcut } = useHelmStore(useShallow((state) => ({
+    roomForPopout: !!popoutKey && (!!state.nativeBrowser || !!getDesktopBridge()?.popout) && !state.navModHeld,
+    customShortcut: sectionId ? formatNavShortcut(state.navShortcuts[navShortcutKeyForSection(sectionId)], macKeys) : undefined,
+  })));
+  const [menu, setMenu] = useState<MenuAnchor>();
+  const menuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback(() => setMenu(undefined), []);
+  useSidebarMenuDismiss(!!menu, closeMenu, menuRef);
+  const displayShortcut = customShortcut ?? shortcut;
+  return <div className="group relative flex items-center rounded-md" data-nav-item={popoutKey}
+    onContextMenu={sectionId ? (event) => { event.preventDefault(); setMenu(anchorOf(event.currentTarget)); } : undefined}>
+    <button type="button" onClick={onClick} aria-current={active ? "page" : undefined}
+      title={`${label}${displayShortcut ? `  ${displayShortcut}` : ""}${sectionId ? "\nRight-click for options" : ""}`}
       className={cx("group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors duration-100",
         roomForPopout && "group-hover:pr-7",
         active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-2 hover:bg-hover hover:text-fg")}>
@@ -94,6 +111,10 @@ function NavItem({ icon: Icon, label, active, count, waiting, shortcut, popoutKe
       {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
     </button>
     {popoutKey && <div className="absolute right-1.5 flex items-center gap-0.5"><SidebarPopoutButton popoutKey={popoutKey} label={label} /></div>}
+    {menu && sectionId && <SidebarMenu ref={menuRef} anchor={menu} label={`${label} options`}>
+      <ShortcutMenuItem target={navShortcutKeyForSection(sectionId)} label={label} onPicked={closeMenu} />
+      {popoutKey && <PopoutMenuItem popoutKey={popoutKey} onPicked={closeMenu} />}
+    </SidebarMenu>}
   </div>;
 }
 
@@ -238,11 +259,8 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
   const scoped = resolveScopedNumber(key, state);
   if (scoped === "noop") return true;
   if (scoped) {
-    if (scoped.kind === "main") {
-      // Always the main thread (a waiting nested chat already has its own number), unless there is none yet.
-      if (scoped.thread) state.openThread(scoped.thread.id);
-      else state.openChat();
-    } else if (scoped.kind === "thread") state.openThread(scoped.thread.id);
+    if (scoped.kind === "draft") state.startNewChat();
+    else if (scoped.kind === "thread") state.openThread(scoped.thread.id);
     else if (scoped.tab.appId) state.openWebApp(scoped.tab.appId, scoped.tab.tabId);
     else {
       state.openBrowser(scoped.tab.tabId);
@@ -281,16 +299,29 @@ export function handleScopeStepUpShortcut(event: { key: string; metaKey: boolean
 const modalOpen = () => typeof document !== "undefined" && !!document.querySelector("dialog[open]");
 
 /**
+ * User-assigned per-screen / per-app shortcuts (see `lib/nav-shortcuts.ts`).
+ * Jumps directly to the bound Web App, core screen, or project from anywhere in Helm, bypassing `navScope` lock.
+ */
+export function handleCustomNavShortcut(event: KeyEventLike & { repeat?: boolean }, state: HelmState, mac = macKeys): boolean {
+  if (state.mode !== "live" || event.repeat || isNavShortcutRecording() || modalOpen() || state.overlayModalCount > 0) return false;
+  const target = findNavShortcutTarget(state.navShortcuts, event, mac);
+  if (!target) return false;
+  return activateNavShortcutTarget(target, state);
+}
+
+/**
  * Track whether the ⌘1–9 modifier (⌘ on macOS, Ctrl elsewhere) is held, for the sidebar's keycaps and the
  * debounced lock, and detect double-tap ⌘ / Ctrl. Fed by the shell's own key events and by native tabs' forwarded
  * modifier presses / releases. Returns true for a bare modifier key (nothing else to handle).
  *
- * The double-tap fires on the 2nd press, with the modifier still held, so the top-level ⌘1–9 keycaps show at once
- * and the next number key jumps to a top-level item.
+ * The double-tap fires on the 2nd press, with the modifier still held, toggling cleanly between the active
+ * item's tabs and the top-level global sidebar (`nextScopeOnDoubleTap`).
  */
 export function trackNavModifier(event: NavDoubleTapKeyEvent, state: HelmState, mac = macKeys): boolean {
   state.setNavModHeld(navModifierHeldAfter(event, mac));
-  if (navDoubleTap.handle(event, mac) && state.mode === "live" && !modalOpen()) state.setNavScope("global");
+  if (navDoubleTap.handle(event, mac) && state.mode === "live" && !modalOpen()) {
+    state.setNavScope(nextScopeOnDoubleTap(state));
+  }
   return event.key === navModifierKey(mac);
 }
 
@@ -510,6 +541,7 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline, notLoaded: state.notLoaded,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
+    navShortcuts: state.navShortcuts,
 
     // OS Dock badge: unread active chats, Web App unread counts (e.g. Slack), and pending secret requests.
     count: dockBadgeCount(state),
@@ -521,7 +553,7 @@ export function AppShell() {
     // This section lives in its own pop-out window: show its placeholder here.
     poppedOutSection: poppedOutSectionOf(state),
   })));
-  const { section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
+  const { section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice, podName, openSettings, navShortcuts, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const sidebarPane = useResizablePane("app-sidebar", { defaultSize: 228, min: 180, max: 360 });
   const [palette, setPalette] = useState(false);
@@ -620,6 +652,10 @@ export function AppShell() {
         event.preventDefault();
         return;
       }
+      if (handleCustomNavShortcut(event, useHelmStore.getState())) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         const st = useHelmStore.getState();
         if (st.browserFindOpen) {
@@ -630,9 +666,21 @@ export function AppShell() {
       }
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
         const st = useHelmStore.getState();
+        const delta = event.shiftKey ? -1 : 1;
         if (st.mode === "live" && st.section === "browser") {
           event.preventDefault();
-          st.cycleBrowserTab(event.shiftKey ? -1 : 1);
+          st.cycleBrowserTab(delta);
+        } else if (st.mode === "live" && st.section === "agents") {
+          event.preventDefault();
+          st.cycleChatTab(delta);
+        } else if (st.mode === "live" && st.section === "app" && st.activeAppId) {
+          const appTabs = st.browserTabs.filter((tab) => tab.appId === st.activeAppId);
+          if (appTabs.length >= 2) {
+            event.preventDefault();
+            const currentId = st.activeAppTabs[st.activeAppId] ?? appTabs[0]?.tabId;
+            const idx = Math.max(0, appTabs.findIndex((tab) => tab.tabId === currentId));
+            st.openWebApp(st.activeAppId, appTabs[(idx + delta + appTabs.length) % appTabs.length]!.tabId);
+          }
         }
         return;
       }
@@ -669,6 +717,10 @@ export function AppShell() {
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
   }, []);
+  useEffect(() => {
+    // Sync user-configured custom nav shortcuts to Electron so focused native browser tabs & overlays forward them here.
+    getDesktopBridge()?.setNavShortcuts?.(Object.values(navShortcuts));
+  }, [navShortcuts]);
   useEffect(() => {
     // ⌘P / ⌘J / ⌘1… (and bare ⌘ / Ctrl presses + releases) while a native browser tab had focus: replay them to the shell.
     // A `chorded` release (⌘C / ⌘-click in the page, or the window blurred) never counts toward double-tap ⌘.
@@ -804,9 +856,9 @@ export function AppShell() {
           <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
           <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
         </button>
-        <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
-        <NavItem icon={Brain} label="Memory" active={section === "memory"} popoutKey={popoutKeyForSection("memory")} onClick={() => navigate("memory")} />
-        <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
+        <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
+        <NavItem icon={Brain} label="Memory" active={section === "memory"} sectionId="memory" popoutKey={popoutKeyForSection("memory")} onClick={() => navigate("memory")} />
+        <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
         <div className="flex items-center gap-1">
           <button type="button" onClick={() => openSettings("general")} title={`${podName} · ${origin}\nOpen Settings → General`}
             aria-label={`Connected to ${podName}. Open pod connection settings.`}
@@ -846,6 +898,7 @@ export function AppShell() {
     {palette && <CommandPalette close={() => setPalette(false)} newTask={newTask} />}
     <ProjectModal />
     <WebAppModal />
+    <NavShortcutModal />
     {toast}
   </div>;
 }

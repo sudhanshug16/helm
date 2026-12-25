@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -21,6 +21,7 @@ import { QuietTimeSettings } from "./QuietTimeSettings";
 import { HubSettings } from "./HubSettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
+import { ShortcutsSettings } from "./ShortcutsSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
@@ -472,6 +473,7 @@ function RunsOverview() {
 export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
   { id: "habits", label: "Habits", icon: Repeat, description: "Plain-English standing preferences added to every Helm agent's context, so Helm adapts to how you work." },
+  { id: "shortcuts", label: "Shortcuts", icon: Keyboard, description: "Assign direct keyboard shortcuts to any Web App, screen, or project." },
   { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "OS hardware access (mic, camera, screen), per-site allow/block rules, and live OS-vs-site activity log." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
@@ -489,6 +491,7 @@ export const SETTINGS_TABS = [
 function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
     case "general": return <GeneralSettings />;
+    case "shortcuts": return <ShortcutsSettings />;
     case "quiet": return <QuietTimeSettings />;
     case "habits": return <HabitsSettings />;
     case "permissions": return <PermissionsSettings />;

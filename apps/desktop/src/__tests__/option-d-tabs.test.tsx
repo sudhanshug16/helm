@@ -163,29 +163,33 @@ describe("useHelmStore Option D state & actions", () => {
     try { localStorage.removeItem(OPEN_CHAT_TABS_KEY); } catch { /* ignore */ }
   });
 
-  test("openThread / openChat add non-handoff threads to openChatTabs; closeChatTab never archives threads", () => {
-    const main = makeThread("Main", { kind: "role_main" });
-    const a = makeThread("Alpha");
-    const b = makeThread("Beta");
+  test("openThread / openChat seed and append non-handoff threads to openChatTabs; closeChatTab never archives threads", () => {
+    const main = makeThread("Main", { kind: "role_main", updatedAt: "2026-12-25T10:03:00.000Z" });
+    const a = makeThread("Alpha", { updatedAt: "2026-12-25T10:02:00.000Z" });
+    const b = makeThread("Beta", { updatedAt: "2026-12-25T10:01:00.000Z" });
     const handoff = makeThread("Worker", { handoff: { originRunId: newId("run"), skill: "builder", effort: "high" } });
 
     renderState({ roles: [role], defaultRoleId: roleId, threads: [main, a, b, handoff], openChatTabs: [], chatDraft: false });
     const store = useHelmStore.getState();
 
+    // First openChat auto-seeds active non-handoff threads starting with Main (excluding handoffs).
     store.openChat();
-    expect(useHelmStore.getState().openChatTabs).toEqual([main.id]);
+    expect(useHelmStore.getState().openChatTabs).toEqual([main.id, a.id, b.id]);
 
-    store.openThread(a.id);
-    store.openThread(b.id);
+    // Opening a handoff never adds it to openChatTabs; closing `a` switches to neighbor `b`, never archiving.
     store.openThread(handoff.id);
     expect(useHelmStore.getState().openChatTabs).toEqual([main.id, a.id, b.id]);
 
-    // Switch back to `a` and close it -> switches to neighbor `b`, NEVER archives `a`!
     store.openThread(a.id);
     store.closeChatTab(a.id);
     expect(useHelmStore.getState().openChatTabs).toEqual([main.id, b.id]);
     expect(useHelmStore.getState().threadId).toBe(b.id);
     expect(useHelmStore.getState().threads.find((t) => t.id === a.id)?.status).toBe("active");
+
+    // Re-opening `a` appends it to the end of the horizontal strip.
+    store.openThread(a.id);
+    expect(useHelmStore.getState().openChatTabs).toEqual([main.id, b.id, a.id]);
+    store.closeChatTab(a.id);
 
     // Closing remaining tabs eventually lands on blank draft without archiving any thread.
     store.closeChatTab(b.id);

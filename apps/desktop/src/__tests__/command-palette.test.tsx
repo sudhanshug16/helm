@@ -114,7 +114,7 @@ describe("palette-search: fuzzy scoring", () => {
 });
 
 describe("palette-search: deep Settings directory", () => {
-  const tabs: SettingsTab[] = ["general", "habits", "quiet", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"];
+  const tabs: SettingsTab[] = ["general", "habits", "shortcuts", "quiet", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"];
 
   test("every Settings page is listed and every deep entry points at a real page", () => {
     expect(SETTINGS_TABS.map((item) => item.tab)).toEqual(tabs);

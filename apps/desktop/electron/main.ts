@@ -626,6 +626,11 @@ function registerIpc(): void {
     const source = NAV_COMMAND_SOURCES.includes(payload.source as NavCommandSource) ? payload.source as NavCommandSource : undefined;
     if (direction && source) browserManager?.handleHistoryCommand(direction, source, { scope: "auto", sender: event.sender });
   });
+  ipcMain.on(IPC.navShortcutsSet, (event, accelerators: unknown) => {
+    if (isMainShell(event) && Array.isArray(accelerators)) {
+      browserManager?.setCustomNavShortcuts(accelerators.filter((item): item is string => typeof item === "string"));
+    }
+  });
 
   handle(IPC.browserFind, (input: Parameters<BrowserManager["findInPage"]>[0]) => browser().findInPage(input));
   handle(IPC.browserStopFind, (tabId: number) => browser().stopFindInPage(Number(tabId)));

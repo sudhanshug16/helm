@@ -2,6 +2,7 @@ import type { ReactNode, RefObject } from "react";
 import { Activity, ChevronDown, Inbox, Plus, Sparkles, X } from "lucide-react";
 import type { Thread, ThreadId } from "@helm/protocol";
 import { modKey } from "../lib/presentation";
+import { ScopeBadge } from "./SidebarNav";
 import { cx, Spinner } from "./ui";
 
 export interface ChatTabBarProps {
@@ -39,6 +40,8 @@ export interface ChatTabBarProps {
   showSession: boolean;
   onToggleSession: () => void;
   liveSessionCount: number;
+  /** Show `⌘1`…`⌘9` keycaps directly on open horizontal tabs when locked onto Chat with ⌘ / Ctrl held. */
+  showShortcutBadges?: boolean;
 }
 
 /**
@@ -69,6 +72,7 @@ export function ChatTabBar({
   showSession,
   onToggleSession,
   liveSessionCount,
+  showShortcutBadges = false,
 }: ChatTabBarProps) {
   return (
     <div
@@ -114,7 +118,7 @@ export function ChatTabBar({
         aria-label="Open chats"
         className="flex min-w-0 shrink items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {tabs.map((thread) => {
+        {tabs.map((thread, tabIndex) => {
           const active = !draft && thread.id === activeThreadId;
           const title = titleOf(thread);
           const live = liveThreadIds.has(thread.id);
@@ -169,18 +173,22 @@ export function ChatTabBar({
               {live && waiting && (
                 <span data-chat-tab-waiting role="img" aria-label="Needs input" title="Needs input" className="size-1.5 shrink-0 rounded-full bg-warn" />
               )}
-              <button
-                type="button"
-                className={cx("no-drag icon-btn size-5 shrink-0", active ? "opacity-100" : "opacity-0 group-hover/tab:opacity-100 focus-visible:opacity-100")}
-                title="Close tab"
-                aria-label="Close tab"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onCloseTab(thread.id);
-                }}
-              >
-                <X size={11} />
-              </button>
+              {showShortcutBadges ? (
+                <ScopeBadge index={tabIndex} />
+              ) : (
+                <button
+                  type="button"
+                  className={cx("no-drag icon-btn size-5 shrink-0", active ? "opacity-100" : "opacity-0 group-hover/tab:opacity-100 focus-visible:opacity-100")}
+                  title="Close tab"
+                  aria-label="Close tab"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onCloseTab(thread.id);
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              )}
             </div>
           );
         })}
@@ -206,7 +214,9 @@ export function ChatTabBar({
           >
             <Sparkles size={11} className="shrink-0 text-info" />
             <span className="min-w-0 flex-1 truncate">New chat</span>
-            {onCloseDraft && (
+            {showShortcutBadges ? (
+              <ScopeBadge index={tabs.length} />
+            ) : onCloseDraft && (
               <button
                 type="button"
                 className="no-drag icon-btn size-5 shrink-0 opacity-100"

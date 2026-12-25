@@ -8,6 +8,7 @@ import { routeDeepLink } from "../lib/deep-links";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { navHistoryKey, navMouseButton } from "../lib/nav-history";
+import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { activePodName } from "../lib/pod-config";
 import { isBrowserPopoutTarget, popoutLabel, type PopoutTarget } from "../lib/popout";
 import { isEditing } from "../lib/presentation";
@@ -81,7 +82,43 @@ export function handlePopoutShortcut(event: PopoutKeyInput, state: HelmState, ta
   const noMods = !event.metaKey && !event.ctrlKey && !event.altKey;
   if (!isBrowserPopoutTarget(target)) {
     const key = event.key.toLowerCase();
-    if (key === "w" && !event.shiftKey && !event.altKey && (mac ? event.metaKey : event.ctrlKey) && !modal) {
+    const platformMod = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (target.kind === "section" && target.section === "agents" && !modal) {
+      if (event.key === "Tab" && event.ctrlKey && !event.metaKey && !event.altKey) {
+        state.cycleChatTab(event.shiftKey ? -1 : 1);
+        return true;
+      }
+      if (platformMod && !event.altKey && !event.shiftKey) {
+        if (key === "t") {
+          state.startNewChat();
+          return true;
+        }
+        if (/^[1-9]$/.test(key)) {
+          const openIds = resolveOpenChatTabs(state.openChatTabs, state.threads, state.threadId, state.chatDraft);
+          const idx = Number(key) - 1;
+          if (idx < openIds.length) state.openThread(openIds[idx]!);
+          else if (idx === openIds.length && state.chatDraft) state.startNewChat();
+          return true;
+        }
+        if (key === "w") {
+          if (state.chatDraft) {
+            const openIds = resolveOpenChatTabs(state.openChatTabs, state.threads, state.threadId, false);
+            if (openIds.length > 0) state.closeChatDraft();
+            else closePopoutWindow(state);
+            return true;
+          }
+          const openIds = resolveOpenChatTabs(state.openChatTabs, state.threads, state.threadId, state.chatDraft);
+          if (openIds.length > 1) {
+            const activeId = state.threadId && openIds.includes(state.threadId) ? state.threadId : openIds[0]!;
+            state.closeChatTab(activeId);
+            return true;
+          }
+          closePopoutWindow(state);
+          return true;
+        }
+      }
+    }
+    if (key === "w" && !event.shiftKey && !event.altKey && platformMod && !modal) {
       closePopoutWindow(state);
       return true;
     }

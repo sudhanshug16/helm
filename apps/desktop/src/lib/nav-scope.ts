@@ -1,48 +1,55 @@
-import type { PodBrowserTab, Thread } from "@helm/protocol";
+import type { PodBrowserTab, Thread, ThreadId } from "@helm/protocol";
 import { sortTabs } from "./browser";
-import { sidebarRecentChats } from "./chat-list";
+import { resolveOpenChatTabs } from "./open-chat-tabs";
 
 /**
  * Hierarchical ⌘1–9 / Ctrl+1–9 focus scope.
  *
  * - `"global"`: the number keys target the top-level sidebar items (Apps & Workspace, then Agents).
  * - `"item"`: the number keys are locked onto the tabs of the multi-tab Web App / Browser on screen, or onto
- *   `Chat` (main thread + the recent chats nested under it in the sidebar).
+ *   `Chat`'s open horizontal working tabs (matching `ChatTabBar` left-to-right, plus the `New chat` draft tab if open).
  *
  * The store keeps the *requested* scope: entering an item requests `"item"`; double-tapping ⌘ / Ctrl
- * (`NavModifierDoubleTap`) or ⌘Esc / Ctrl+Esc requests `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
- * really has ≥ 2 tabs (Chat: main + ≥ 1 nested chat) — a single-tab app, Board, a Chat with no nested chats… always resolve to `"global"`, so the
+ * (`NavModifierDoubleTap`) toggles between `"item"` and `"global"` (`nextScopeOnDoubleTap`), and ⌘Esc / Ctrl+Esc
+ * requests `"global"`. The *effective* scope is `"item"` only while that request stands AND the item on screen
+ * really has ≥ 2 tabs — a single-tab app, Board, or a Chat with 1 open tab always resolve to `"global"`, so the
  * lock can never trap you somewhere there is nothing to switch between.
  *
- * A click locks right away; a ⌘1–9 *jump* onto a Web App / Browser locks only once ⌘ / Ctrl is released and
+ * A click locks right away; a ⌘1–9 *jump* onto a Web App / Browser / Chat locks only once ⌘ / Ctrl is released and
  * `SCOPE_LOCK_DEBOUNCE_MS` passes without another jump (`NavScopeLockScheduler`), so ⌘1 → 2 → 3… never gets stuck.
  */
 export type NavScope = "global" | "item";
 
 /**
- * The multi-tab item on screen and its targets in sidebar order (Web App: main tab first; Browser: pinned first;
- * Chat: the main thread, then the recent chats nested under `Chat`).
+ * The multi-tab item on screen and its targets in canonical tab order (Web App: main tab first; Browser: pinned first;
+ * Chat: open horizontal tabs in `ChatTabBar` order, plus an optional trailing `New chat` draft tab).
  */
 export type ScopeItem =
   | { kind: "app"; appId: string; tabs: PodBrowserTab[] }
   | { kind: "browser"; tabs: PodBrowserTab[] }
-  | { kind: "chat"; mainThread?: Thread; recent: readonly Thread[] };
+  | { kind: "chat"; tabs: readonly Thread[]; hasDraft?: boolean };
 
-/** What a number key selects inside a locked item: a Web App / Browser tab, Chat's main thread, or a nested chat. */
+/** What a number key selects inside a locked item: a Web App / Browser tab, an open Chat tab, or the blank `New chat` draft tab. */
 export type ScopeTarget =
   | { kind: "tab"; tab: PodBrowserTab }
-  | { kind: "main"; thread?: Thread }
-  | { kind: "thread"; thread: Thread };
+  | { kind: "thread"; thread: Thread }
+  | { kind: "draft" };
 
 export interface NavScopeState {
   section: string;
   activeAppId?: string;
   browserTabs: readonly PodBrowserTab[];
   navScope: NavScope;
-  /** A ⌘1–9 jump landed on a Web App / Browser and the `"item"` lock is waiting on the debounce (see `NavScopeLockScheduler`). */
+  /** A ⌘1–9 jump landed on a Web App / Browser / Chat and the `"item"` lock is waiting on the debounce (see `NavScopeLockScheduler`). */
   navScopeLockPending?: boolean;
-  /** Chats, for the `Chat` scope (main thread + the sidebar's nested recent chats). Missing = none. */
+  /** Threads, for the `Chat` scope (horizontal open working tabs in `ChatTabBar`). Missing = none. */
   threads?: readonly Thread[];
+  /** Open working chat tab ids in `ChatTabBar` order. Missing = auto-seeded from `threads`. */
+  openChatTabs?: readonly ThreadId[];
+  /** Currently active chat thread id (ensured present in `resolveOpenChatTabs`). */
+  threadId?: ThreadId;
+  /** Whether a blank `New chat` draft tab is open at the end of `ChatTabBar`. */
+  chatDraft?: boolean;
 }
 
 /** Fewest tabs an item needs before ⌘1–9 locks onto it. */
@@ -52,7 +59,9 @@ export const MIN_SCOPED_TABS = 2;
 export const MAX_SHORTCUT_INDEX = 9;
 
 /** The Web App / Browser / Chat on screen with its ordered targets (undefined for every other section). */
-export function scopeItemOf(state: Pick<NavScopeState, "section" | "activeAppId" | "browserTabs" | "threads">): ScopeItem | undefined {
+export function scopeItemOf(
+  state: Pick<NavScopeState, "section" | "activeAppId" | "browserTabs" | "threads" | "openChatTabs" | "threadId" | "chatDraft">,
+): ScopeItem | undefined {
   if (state.section === "app" && state.activeAppId) {
     const appId = state.activeAppId;
     return { kind: "app", appId, tabs: state.browserTabs.filter((tab) => tab.appId === appId) };
@@ -60,24 +69,28 @@ export function scopeItemOf(state: Pick<NavScopeState, "section" | "activeAppId"
   if (state.section === "browser") return { kind: "browser", tabs: sortTabs(state.browserTabs.filter((tab) => !tab.appId)) };
   if (state.section === "agents") {
     const threads = state.threads ?? [];
-    // Same main thread `openChat` falls back to; `recent` is exactly what the sidebar nests under `Chat`.
-    const mainThread = threads.find((thread) => thread.kind === "role_main" && !thread.handoff);
-    return { kind: "chat", ...(mainThread && { mainThread }), recent: sidebarRecentChats(threads).items };
+    const byId = new Map(threads.map((thread) => [thread.id, thread]));
+    const openIds = resolveOpenChatTabs(state.openChatTabs ?? [], threads, state.threadId, Boolean(state.chatDraft));
+    const tabs = openIds.map((id) => byId.get(id)).filter((thread): thread is Thread => !!thread);
+    return { kind: "chat", tabs, ...(state.chatDraft && { hasDraft: true }) };
   }
   return undefined;
 }
 
-/** The item's number-key targets in sidebar order (⌘1 first). */
+/** The item's number-key targets in horizontal tab order (⌘1 first). */
 export function scopeTargets(item: ScopeItem): ScopeTarget[] {
   if (item.kind === "chat") {
-    return [{ kind: "main", ...(item.mainThread && { thread: item.mainThread }) }, ...item.recent.map((thread) => ({ kind: "thread" as const, thread }))];
+    return [
+      ...item.tabs.map((thread) => ({ kind: "thread" as const, thread })),
+      ...(item.hasDraft ? [{ kind: "draft" as const }] : []),
+    ];
   }
   return item.tabs.map((tab) => ({ kind: "tab" as const, tab }));
 }
 
-/** How many targets the item has (Chat: main + its nested chats). */
+/** How many targets the item has (Chat: open horizontal tabs + optional draft tab). */
 export function scopeTargetCount(item: ScopeItem): number {
-  return item.kind === "chat" ? 1 + item.recent.length : item.tabs.length;
+  return item.kind === "chat" ? item.tabs.length + (item.hasDraft ? 1 : 0) : item.tabs.length;
 }
 
 const lockable = (item: ScopeItem | undefined): item is ScopeItem => !!item && scopeTargetCount(item) >= MIN_SCOPED_TABS;
@@ -241,6 +254,16 @@ export type NavScopeDisplay = "item" | "stepped-up" | "global";
 export function navScopeDisplay(state: NavScopeState): NavScopeDisplay {
   if (effectiveNavScope(state) === "item") return "item";
   return state.navScope === "global" && !state.navScopeLockPending && lockable(scopeItemOf(state)) ? "stepped-up" : "global";
+}
+
+/**
+ * Target scope when double-tapping ⌘ / Ctrl:
+ * - Locked onto a multi-tab item (`"item"`): step OUT to `"global"` (`stepped-up`).
+ * - Stepped out on a lockable item (`"stepped-up"`): toggle BACK IN to `"item"`.
+ * - Pending lock after a `⌘1–9` jump, or on a non-lockable section (`"global"`): stay `"global"` (cancels pending lock).
+ */
+export function nextScopeOnDoubleTap(state: NavScopeState): NavScope {
+  return navScopeDisplay(state) === "stepped-up" ? "item" : "global";
 }
 
 /**

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft, ArrowRight, Blocks, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
-  KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
+  KeyRound, Keyboard, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
   Settings2, Shield, Sparkles, Sun, Undo2, Video, Volume2, Zap, type LucideIcon,
 } from "lucide-react";
 import {
@@ -23,6 +23,9 @@ import {
 import { startPointAsk } from "../lib/point-ask";
 import { readPointAskConfig } from "../lib/point-context";
 import { formatAcceleratorLabel } from "../lib/shortcut-recorder";
+import {
+  formatNavShortcut, navShortcutKeyForApp, navShortcutKeyForProject, navShortcutKeyForSection, type NavShortcutSectionId,
+} from "../lib/nav-shortcuts";
 import { resolveTheme, useThemePref, type ThemePref } from "../lib/theme";
 import { ProjectDot } from "./ProjectPicker";
 import { navWorld, taskPrimaryThread, useHelmStore, type HelmState, type Section, type SettingsTab } from "../store/useHelmStore";
@@ -84,7 +87,7 @@ export const paletteSource = (state: HelmState) => ({
   secretRequests: state.secretRequests, pods: state.pods, podConfig: state.podConfig, podMode: state.podMode, origin: state.origin, projects: state.projects,
   activeProjectId: state.activeProjectId, quiet: state.quiet, section: state.section, threadId: state.threadId,
   taskId: state.taskId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId, settingsTab: state.settingsTab, appsMode: state.appsMode,
-  viewDetail: state.viewDetail, nativeBrowser: state.nativeBrowser,
+  viewDetail: state.viewDetail, nativeBrowser: state.nativeBrowser, navShortcuts: state.navShortcuts,
 });
 export type PaletteSource = ReturnType<typeof paletteSource>;
 
@@ -169,9 +172,13 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     });
   }
 
+  const isMac = modKey === "⌘";
+  const customShortcut = (key: string) => formatNavShortcut(source.navShortcuts?.[key], isMac);
+
   /* ---- Apps: Web Apps (sites), Studio Apps, Scripted Apps & Automations ---- */
   push(...source.webApps.map((app): PaletteItem => ({
-    key: `app-${app.id}`, category: "apps", group: "Sites", title: app.name, subtitle: hostLabel(app.url), meta: "Web App",
+    key: `app-${app.id}`, category: "apps", group: "Sites", title: app.name, subtitle: hostLabel(app.url),
+    meta: customShortcut(navShortcutKeyForApp(app.id)) ?? "Web App",
     keywords: ["open", "site", app.url], boost: 2, icon: <WebAppIcon app={app} />, run: () => openWebApp(app.id),
   })));
   push(...remote.studioApps.map((app): PaletteItem => ({
@@ -332,7 +339,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   });
   push(...activeProjects(source.projects).map((project): PaletteItem => ({
     key: `project-${project.id}`, category: "settings", alsoIn: ["commands"], group: "Switch", title: `Filter project: ${project.name}`,
-    meta: project.id === source.activeProjectId ? "Current" : undefined, keywords: ["project", "filter"],
+    meta: customShortcut(navShortcutKeyForProject(project.id)) ?? (project.id === source.activeProjectId ? "Current" : undefined), keywords: ["project", "filter"],
     icon: <ProjectDot color={project.color} />, run: () => setActiveProject(project.id),
   })));
 
@@ -363,7 +370,8 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     { key: "browser-downloads", group: "Commands", title: "Browser: Downloads", meta: `⇧${modKey}J`, icon: <Download size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("downloads"); } },
     { key: "browser-extensions", group: "Commands", title: "Browser: Extensions", icon: <Puzzle size={15} />, run: () => { navigate("browser"); useHelmStore.getState().setBrowserPanel("extensions"); } },
     { key: "ublock-dashboard", group: "Commands", title: "uBlock Origin: Open Dashboard", keywords: ["ad blocker"], icon: <Shield size={15} />, run: () => useHelmStore.getState().nativeBrowser?.openExtensionOptions?.({ id: "bundled:ublock-origin" }) },
-    { key: "record-clip", group: "Commands", title: "Record Clip (Loom)", meta: `⇧${modKey}2`, keywords: ["screen recording", "video"], icon: <Video size={15} />, run: () => navigate("clips") },
+    { key: "record-clip", group: "Commands", title: "Record Clip (Loom)", meta: customShortcut(navShortcutKeyForSection("clips")) ?? `⇧${modKey}2`, keywords: ["screen recording", "video"], icon: <Video size={15} />, run: () => navigate("clips") },
+    { key: "keyboard-shortcuts", group: "Commands", title: "Keyboard shortcuts", keywords: ["hotkeys", "keybindings", "custom shortcuts", "remap"], quick: true, icon: <Keyboard size={15} />, run: () => openSettings("shortcuts") },
     ...(opts.pointAsk ? [{
       key: "point-ask", group: "Commands", title: "Ask Helm", meta: pointAskMeta(), icon: <Crosshair size={15} />,
       // Let the palette close (and its focus restore) before the overlay grabs the screen.
@@ -372,12 +380,14 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     { key: "new-web-app", group: "Commands", title: "Add site", keywords: ["web app", "new site"], icon: <Plus size={15} />, run: () => openWebAppModal({}) },
 
     ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
-      key: `go-${id}`, group: "Navigate", title: `Go to ${label}`, meta: sectionMeta(shortcut), quick: true, icon: <Icon size={15} />, run: () => navigate(id),
+      key: `go-${id}`, group: "Navigate", title: `Go to ${label}`,
+      meta: customShortcut(navShortcutKeyForSection(id as NavShortcutSectionId)) ?? sectionMeta(shortcut),
+      quick: true, icon: <Icon size={15} />, run: () => navigate(id),
     })),
     // Parts of the Apps section that have no sidebar row of their own.
     { key: "go-apps-scripted", group: "Navigate", title: "Go to Scripted apps", icon: <LayoutDashboard size={15} />, run: () => useHelmStore.getState().openApps("scripted") },
     { key: "go-apps-automations", group: "Navigate", title: "Go to Automations", icon: <Zap size={15} />, run: () => useHelmStore.getState().openApps("automations") },
-    { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: `${modKey},`, keywords: ["open settings", "preferences"], quick: true, icon: <Settings2 size={15} />, run: () => openSettings() },
+    { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: customShortcut(navShortcutKeyForSection("settings")) ?? `${modKey},`, keywords: ["open settings", "preferences"], quick: true, icon: <Settings2 size={15} />, run: () => openSettings() },
   ];
   push(...commands.map((item): PaletteItem => ({ ...item, category: "commands" })));
   return items;

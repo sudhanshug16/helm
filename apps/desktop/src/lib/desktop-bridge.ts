@@ -69,7 +69,10 @@ export type DesktopBridgeStatus = {
 };
 
 export interface DesktopShortcut {
-  key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
+  key: string;
+  /** Physical DOM `KeyboardEvent.code` (e.g. `"KeyS"`), preserved so macOS Option+<key> custom shortcuts match cleanly. */
+  code?: string;
+  metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
   /** `"keyup"` for a released ⌘ / Ctrl forwarded from a native tab; absent = `"keydown"`. */
   kind?: "keydown" | "keyup";
   /**
@@ -514,6 +517,8 @@ export interface HelmDesktopBridge {
   pointAsk?: DesktopPointAskApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
   onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
+  /** Register user-configured in-app navigation accelerators so focused native browser tabs & overlays forward them to the shell. */
+  setNavShortcuts?(accelerators: readonly string[]): void;
   /** Back / Forward routing between the app stack and tab page history (see `lib/nav-history.ts`). */
   navHistory?: DesktopNavHistoryApi;
   /** Pop-out windows for Web Apps and Helm sections (see `lib/popout.ts`). Older builds lack it. */

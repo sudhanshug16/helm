@@ -1,5 +1,6 @@
 import type { PodBrowserTab, Thread, ThreadId } from "@helm/protocol";
 import { sortTabs } from "./browser";
+import { activeChatIdsByRecency } from "./chat-list";
 
 /** Maximum number of regular Browser tabs shown nested under `Browser` in the left sidebar. */
 export const SIDEBAR_BROWSER_TAB_LIMIT = 4;
@@ -106,8 +107,6 @@ export function pruneOpenChatTabs(
   return result;
 }
 
-const newestFirst = (a: Thread, b: Thread) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
-
 /**
  * Resolve the working chat tabs to display in the horizontal strip.
  * - Uses `open` (pruned against `threads`) when non-empty, ensuring a non-handoff `activeId` is included.
@@ -125,20 +124,20 @@ export function resolveOpenChatTabs(
   const activeThread = !draft && activeId ? byId.get(activeId) : undefined;
   const activeUsable = activeThread && !activeThread.handoff && activeThread.kind !== "system_internal" ? activeThread : undefined;
 
-  const pruned = pruneOpenChatTabs(open, threads, activeUsable?.id);
-  if (pruned.length > 0) {
-    return activeUsable && !pruned.includes(activeUsable.id) ? [...pruned, activeUsable.id] : pruned;
+  if (open.length > 0) {
+    const pruned = pruneOpenChatTabs(open, threads, activeUsable?.id);
+    if (pruned.length > 0) {
+      return activeUsable && !pruned.includes(activeUsable.id) ? [...pruned, activeUsable.id] : pruned;
+    }
   }
   if (draft) return [];
 
   const seeded: ThreadId[] = [];
   if (activeUsable) seeded.push(activeUsable.id);
-  const recent = threads
-    .filter((thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal")
-    .sort(newestFirst);
-  for (const thread of recent) {
+  const recentIds = activeChatIdsByRecency(threads);
+  for (const id of recentIds) {
     if (seeded.length >= seedLimit) break;
-    if (!seeded.includes(thread.id)) seeded.push(thread.id);
+    if (!seeded.includes(id)) seeded.push(id);
   }
   return seeded;
 }
