@@ -4,7 +4,19 @@ import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Th
 import { ChatPane, composerDraftKey } from "../components/ChatPane";
 import { extractTranscriptSelection, ThreadMessages } from "../components/ThreadMessages";
 import { Composer, composerFormatShortcut } from "../components/ui";
-import { addQuoteDraft, clearAllQuoteDrafts, clearQuoteDrafts, getQuoteDrafts, moveQuoteDrafts, QUOTE_STORAGE_PREFIX, removeQuoteDraft } from "../lib/composer-quotes";
+import { stripHelmContext } from "../lib/chat-list";
+import { resolveCitationRange } from "../lib/citation-highlight";
+import {
+  addQuoteDraft,
+  clearAllQuoteDrafts,
+  clearQuoteDrafts,
+  formatQuotesForMessage,
+  getQuoteDrafts,
+  moveQuoteDrafts,
+  parseMessageCitations,
+  QUOTE_STORAGE_PREFIX,
+  removeQuoteDraft,
+} from "../lib/composer-quotes";
 import { clearAllDrafts, getDraft } from "../lib/drafts";
 import { navDoubleTap } from "../lib/nav-scope";
 import { isMac } from "../lib/presentation";
@@ -59,15 +71,17 @@ afterEach(async () => {
 afterAll(() => dom.restore());
 
 const KEY = composerDraftKey(thread.id)!;
-const sent = () => calls.filter((c) => c.method === "threads.send").map((c) => c.params.content);
+const sent = () => calls.filter((c) => c.method === "threads.send").map((c) => c.params.content as string);
 const pane = (extra: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={thread.id} role={role}
   send={(content, opts) => sendChatMessage(useHelmStore.getState().call, thread.id, content, opts)} {...extra} />;
 const input = (root: ParentNode) => field(root, "Message Helm…") as HTMLTextAreaElement;
-const popover = (root: ParentNode) => root.querySelector<HTMLElement>("[data-quote-popover]");
+const popover = () => document.body.querySelector<HTMLElement>("[data-quote-popover]");
+const commentPopover = () => document.body.querySelector<HTMLElement>("[data-citation-comment-popover]");
 const cards = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>("[data-composer-quote]")].map((card) => card.textContent);
 const text = (root: ParentNode, id: string, nth = 0) => root.querySelectorAll(`#${id} .markdown p`)[nth]!.firstChild!;
 const fire = (node: EventTarget, event: Event) => act(async () => { node.dispatchEvent(event); });
-const selectionChanged = () => fire(document, new Event("selectionchange"));
+const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+const selectionChanged = async () => { await fire(document, new Event("selectionchange")); await settle(); };
 async function select(from: Node, start: number, to: Node, end: number) {
   const range = document.createRange();
   range.setStart(from, start);
@@ -105,24 +119,60 @@ async function write(node: HTMLTextAreaElement, value: string, word?: string) {
 }
 const selected = (node: HTMLTextAreaElement) => node.value.slice(node.selectionStart, node.selectionEnd);
 
-describe("quoting selected chat text", () => {
-  test("selecting text offers Quote, which adds a card and focuses the composer", async () => {
+describe("quoting selected chat text (T3 Code Cite UX)", () => {
+  test("selecting text offers Cite, which opens the floating comment editor in place without yanking focus to composer", async () => {
     const { container } = await dom.mount(pane());
-    expect(popover(container)).toBeNull();
+    expect(popover()).toBeNull();
     const node = text(container, "msg_agent");
     await select(node, 0, node, 19);
-    expect(popover(container)?.textContent?.trim()).toBe("Quote");
+    expect(popover()?.textContent?.trim()).toBe("Cite");
 
     // Pressing the button must not clear the selection before the click arrives.
+    const citeBtn = popover()!.querySelector<HTMLButtonElement>('[data-cite-action="enabled"]')!;
     const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
-    await fire(button(popover(container)!, "Quote"), mousedown);
+    await fire(citeBtn, mousedown);
     expect(mousedown.defaultPrevented).toBe(true);
-    await click(button(popover(container)!, "Quote"));
-    expect(popover(container)).toBeNull();
+    await click(citeBtn);
+    expect(popover()).toBeNull();
     expect(window.getSelection()!.toString()).toBe("");
-    expect(cards(container)).toEqual(["1HelmCheck staging first"]);
-    expect(getQuoteDrafts(KEY)).toMatchObject([{ text: "Check staging first", author: "Helm", messageId: "msg_agent" }]);
-    expect(document.activeElement).toBe(input(container));
+
+    // Floating comment editor opens immediately in place (anchored to source), focused on comment textarea!
+    expect(commentPopover()).not.toBeNull();
+    expect(commentPopover()!.dataset.citationAnchor).toBe("source");
+    const commentField = field(commentPopover()!, "Comment on selected text") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(commentField);
+    expect(document.activeElement).not.toBe(input(container));
+    expect(getQuoteDrafts(KEY)).toMatchObject([{
+      text: "Check staging first",
+      author: "Helm",
+      messageId: "msg_agent",
+      start: 0,
+      end: 19,
+      prefix: "",
+      suffix: ". Then deploy.",
+    }]);
+
+    // Typing a comment and pressing Enter saves it cleanly and closes the popover.
+    await type(commentField, "Check DB migrations too");
+    await press(commentField, "Enter");
+    expect(commentPopover()).toBeNull();
+    expect(cards(container)).toEqual(["Check DB migrations too"]);
+    expect(getQuoteDrafts(KEY)[0]!.comment).toBe("Check DB migrations too");
+  });
+
+  test("cancelling a brand-new Cite removes the newly created citation cleanly", async () => {
+    const { container } = await dom.mount(pane());
+    const node = text(container, "msg_agent");
+    await select(node, 0, node, 13);
+    await click(popover()!.querySelector<HTMLButtonElement>('[data-cite-action="enabled"]')!);
+    expect(commentPopover()).not.toBeNull();
+    expect(getQuoteDrafts(KEY)).toHaveLength(1);
+
+    // Pressing Escape on an untouched brand-new citation undoes adding it.
+    const commentField = field(commentPopover()!, "Comment on selected text") as HTMLTextAreaElement;
+    await press(commentField, "Escape");
+    expect(commentPopover()).toBeNull();
+    expect(getQuoteDrafts(KEY)).toHaveLength(0);
   });
 
   test("waits for the mouse to be released, also outside the transcript", async () => {
@@ -130,28 +180,31 @@ describe("quoting selected chat text", () => {
     const node = text(container, "msg_agent");
     await fire(node.parentElement!, new MouseEvent("mousedown", { bubbles: true, button: 0 }));
     await select(node, 0, node, 5);
-    expect(popover(container)).toBeNull();
+    expect(popover()).toBeNull();
     await fire(document.body, new MouseEvent("mouseup", { bubbles: true }));
-    expect(popover(container)).not.toBeNull();
+    await settle();
+    expect(popover()).not.toBeNull();
   });
 
-  test("goes away when the selection collapses, on scroll and on Escape", async () => {
+  test("goes away when the selection collapses, hides on scroll and restores after scroll settles, and dismisses on Escape", async () => {
     const { container } = await dom.mount(pane());
     const node = text(container, "msg_agent");
-    const show = async () => { await select(node, 0, node, 5); expect(popover(container)).not.toBeNull(); };
+    const show = async () => { await select(node, 0, node, 5); expect(popover()).not.toBeNull(); };
     await show();
     await act(async () => { window.getSelection()!.removeAllRanges(); });
     await selectionChanged();
-    expect(popover(container)).toBeNull();
+    expect(popover()).toBeNull();
     await show();
     await fire(container.querySelector("[data-thread-transcript]")!, new Event("scroll"));
-    expect(popover(container)).toBeNull();
-    await show();
+    expect(popover()).toBeNull();
+    // restoreAfterScroll brings the Cite toolbar back once scrolling settles (150ms).
+    await act(async () => { await new Promise((r) => setTimeout(r, 190)); });
+    expect(popover()).not.toBeNull();
     let outer = 0;
     const listener = () => { outer++; };
     document.addEventListener("keydown", listener);
     await key(document.body, "Escape");
-    expect(popover(container)).toBeNull();
+    expect(popover()).toBeNull();
     expect(outer).toBe(0);
     await key(document.body, "Escape");
     expect(outer).toBe(1);
@@ -180,15 +233,67 @@ describe("quoting selected chat text", () => {
     const { container } = await dom.mount(<>{pane()}<p id="outside">Elsewhere</p></>);
     const outside = container.querySelector("#outside")!.firstChild!;
     await select(outside, 0, outside, 4);
-    expect(popover(container)).toBeNull();
+    expect(popover()).toBeNull();
     await dom.cleanup();
     for (const node of [<ThreadMessages threadId={thread.id} />, pane({ archived: true })]) {
       const plain = await dom.mount(node);
       const target = text(plain.container, "msg_agent");
       await select(target, 0, target, 5);
-      expect(popover(plain.container)).toBeNull();
+      expect(popover()).toBeNull();
       await dom.cleanup();
     }
+  });
+});
+
+describe("sent CitationResponseCard rendering, jump-pulse, and context stripping", () => {
+  test("renders clickable CitationResponseCard with prefix/mark/suffix + comment, jumps to exact range, and strips cleanly for titles", async () => {
+    const sentContent = formatQuotesForMessage([
+      {
+        text: "staging",
+        author: "Helm",
+        messageId: "msg_agent",
+        prefix: "Check ",
+        suffix: " first.",
+        start: 6,
+        end: 13,
+        comment: "Use staging-us-east",
+      },
+    ], "Sounds like a plan");
+
+    const withCited = [
+      ...messages,
+      message("msg_cited_reply", "owner", sentContent, 4, "Owner"),
+    ];
+    useHelmStore.setState({ messages: { [thread.id]: withCited } });
+
+    const { container } = await dom.mount(pane());
+    const replyEl = container.querySelector<HTMLElement>("#msg_cited_reply")!;
+    expect(replyEl.textContent).not.toContain("<helm_citations>");
+
+    const card = replyEl.querySelector<HTMLElement>("[data-citation-card]")!;
+    expect(card).not.toBeNull();
+    expect(card.querySelector("mark")?.textContent).toBe("staging");
+    expect(card.textContent).toContain("…Check ");
+    expect(card.textContent).toContain(" first.…");
+    expect(card.querySelector("[data-citation-comment]")?.textContent).toBe("Use staging-us-east");
+    expect(replyEl.textContent).toContain("Sounds like a plan");
+
+    // resolveCitationRange locates the exact substring inside #msg_agent.
+    const agentEl = container.querySelector<HTMLElement>("#msg_agent")!;
+    const range = resolveCitationRange(agentEl, { text: "staging", prefix: "Check ", suffix: " first." });
+    expect(range?.toString()).toBe("staging");
+
+    // Clicking the sent CitationResponseCard scrolls and highlights #msg_agent.
+    let scrolled = 0;
+    agentEl.scrollIntoView = () => { scrolled++; };
+    await click(card.querySelector<HTMLButtonElement>("[data-citation-jump]")!);
+    expect(scrolled).toBe(1);
+    expect(agentEl.dataset.citationHighlighted).toBe("true");
+
+    // stripHelmContext cleanly removes raw JSON block (and falls back to comment when body is empty).
+    expect(stripHelmContext(sentContent)).toBe("Sounds like a plan");
+    const commentOnly = formatQuotesForMessage([{ text: "staging", comment: "Use staging-us-east" }], "");
+    expect(stripHelmContext(commentOnly)).toBe("Use staging-us-east");
   });
 });
 
@@ -197,7 +302,7 @@ describe("quotes in the composer", () => {
     addQuoteDraft(KEY, { text: "first", author: "Helm" });
     addQuoteDraft(KEY, { text: "second" });
     const one = await dom.mount(pane());
-    expect(cards(one.container)).toEqual(["1Helmfirst", "2second"]);
+    expect(cards(one.container)).toEqual(["first", "second"]);
     await one.unmount();
     expect(JSON.parse(sessionStorage.getItem(QUOTE_STORAGE_PREFIX + KEY)!)).toMatchObject([{ text: "first" }, { text: "second" }]);
 
@@ -206,19 +311,26 @@ describe("quotes in the composer", () => {
     await other.unmount();
     const two = await dom.mount(pane());
     await click(button(two.container, "Remove quote"));
-    expect(cards(two.container)).toEqual(["1second"]);
+    expect(cards(two.container)).toEqual(["second"]);
     await click(button(two.container, "Remove quote"));
     expect(cards(two.container)).toEqual([]);
     expect(sessionStorage.getItem(QUOTE_STORAGE_PREFIX + KEY)).toBeNull();
   });
 
-  test("go out as blockquotes above the text", async () => {
-    addQuoteDraft(KEY, { text: "Check staging first" });
+  test("go out as structured <helm_citations> alongside the text", async () => {
+    addQuoteDraft(KEY, { text: "Check staging first", messageId: "msg_agent", author: "Helm" });
     addQuoteDraft(KEY, { text: "one\n\n\ntwo" });
     const { container } = await dom.mount(pane());
     await type(input(container), "Done, looks good");
     await press(input(container), "Enter");
-    expect(sent()).toEqual(["> Check staging first\n\n> one\n>\n> two\n\nDone, looks good"]);
+    expect(sent()).toHaveLength(1);
+    expect(parseMessageCitations(sent()[0]!)).toEqual({
+      body: "Done, looks good",
+      citations: [
+        { id: "quote-1", text: "Check staging first", messageId: "msg_agent", author: "Helm" },
+        { id: "quote-2", text: "one\n\n\ntwo" },
+      ],
+    });
     expect(cards(container)).toEqual([]);
     expect(input(container).value).toBe("");
   });
@@ -229,7 +341,11 @@ describe("quotes in the composer", () => {
     await act(async () => { addQuoteDraft(KEY, { text: "this" }); });
     expect(button(container, "Send").disabled).toBe(false);
     await click(button(container, "Send"));
-    expect(sent()).toEqual(["> this"]);
+    expect(sent()).toHaveLength(1);
+    expect(parseMessageCitations(sent()[0]!)).toEqual({
+      body: "",
+      citations: [{ id: "quote-1", text: "this" }],
+    });
   });
 
   test("stay when sending fails; ones added during a slow send stay too", async () => {
@@ -238,7 +354,7 @@ describe("quotes in the composer", () => {
     const { container } = await dom.mount(pane());
     await type(input(container), "hello");
     await press(input(container), "Enter");
-    expect(cards(container)).toEqual(["1keep me"]);
+    expect(cards(container)).toEqual(["keep me"]);
     expect(input(container).value).toBe("hello");
 
     let finish = () => {};
@@ -246,8 +362,10 @@ describe("quotes in the composer", () => {
     await press(input(container), "Enter");
     await act(async () => { addQuoteDraft(KEY, { text: "late" }); });
     await act(async () => finish());
-    expect(sent()).toEqual(["> keep me\n\nhello", "> keep me\n\nhello"]);
-    expect(cards(container)).toEqual(["1late"]);
+    expect(sent()).toHaveLength(2);
+    expect(parseMessageCitations(sent()[0]!)).toEqual({ body: "hello", citations: [{ id: "quote-1", text: "keep me" }] });
+    expect(sent()[1]).toBe(sent()[0]);
+    expect(cards(container)).toEqual(["late"]);
   });
 
   test("follow the text to the thread when a chat's first message fails", async () => {
@@ -262,7 +380,7 @@ describe("quotes in the composer", () => {
     await type(input(view.container), "hello");
     await press(input(view.container), "Enter");
     expect(getDraft(KEY)).toBe("hello");
-    expect(cards(view.container)).toEqual(["1quoted"]);
+    expect(cards(view.container)).toEqual(["quoted"]);
     expect(getQuoteDrafts(composerDraftKey(undefined, "new")!)).toEqual([]);
   });
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { ThreadMessage } from "@helm/protocol";
 import { parseMessageTabContext } from "../lib/browser";
+import { citationSummaryText, parseMessageCitations } from "../lib/composer-quotes";
 import { parsePointContext } from "../lib/point-context";
 import { shortTime } from "../lib/presentation";
 import { parseTalkToAgentContext } from "../lib/talk-context";
@@ -9,13 +10,18 @@ import { cx } from "./ui";
 /** Minimum conversational turns required before showing the right-edge timeline minimap. */
 export const MINIMAP_MIN_TURNS = 4;
 
-/** Strip Helm context blocks, browser tab prefixes, and Markdown formatting noise for a clean excerpt. */
+/** Strip Helm context blocks, citations JSON, browser tab prefixes, and Markdown formatting noise for a clean excerpt. */
 export function minimapExcerpt(message: Pick<ThreadMessage, "content" | "attachments">): string {
   const withoutPoint = parsePointContext(message.content).body;
   const withoutView = parseTalkToAgentContext(withoutPoint).body;
   const withoutTab = parseMessageTabContext(withoutView).body;
-  const stripped = withoutTab
+  const parsedCitations = parseMessageCitations(withoutTab);
+  const rawBody = parsedCitations.body.trim()
+    ? parsedCitations.body
+    : citationSummaryText(parsedCitations.citations);
+  const stripped = rawBody
     .replace(/<helm_(?:point|view)_context>[\s\S]*?<\/helm_(?:point|view)_context>/gi, " ")
+    .replace(/<helm_citations>[\s\S]*?(?:<\/helm_citations>|$)/gi, " ")
     .replace(/\[Browser Tab #\d+[^\]]*\]/g, " ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/```[^\n]*/g, " ")

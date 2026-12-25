@@ -12,6 +12,7 @@ import {
   collapseConsecutiveTools, isRoutineToolGroup, LIVE_TOOL_STEP_WINDOW, LiveToolFeed, ThreadMessages,
 } from "../components/ThreadMessages";
 import { minimapExcerpt, minimapPreview } from "../components/TimelineMinimap";
+import type { ComposerQuote } from "../lib/composer-quotes";
 import { isMac } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { click, installDom, type TestDom } from "./helpers/dom";
@@ -190,26 +191,30 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
   });
 });
 
-describe("Selection Quote [N] and ⌘⇧Q shortcut", () => {
-  test("QuotePopover keeps exact 'Quote' when stagedQuoteCount=0, shows 'Quote [N+1]' when >0, and triggers on ⌘⇧Q / Ctrl+Shift+Q", async () => {
-    const quoted: { text: string; author?: string; messageId?: string }[] = [];
-    const messages = [msg(1, { authorType: "agent", content: "Check staging before shipping." })];
+describe("Selection Cite toolbar and ⌘⇧Q shortcut", () => {
+  test("SelectionCiteToolbar shows 'Cite' in a portal, focuses on Tab, triggers on ⌘⇧Q / Ctrl+Shift+Q, and disables overly long selections", async () => {
+    const quoted: Omit<ComposerQuote, "id">[] = [];
+    const messages = [
+      msg(1, { authorType: "agent", content: "Check staging before shipping." }),
+      msg(2, { authorType: "agent", content: "x".repeat(8_100) }),
+    ];
     useHelmStore.setState({ roles: [role], threads: [mainThread], messages: { [threadId]: messages } });
 
     const view = await dom.mount(
-      <ThreadMessages threadId={threadId} stagedQuoteCount={0} onQuote={(q) => quoted.push(q)} />,
+      <ThreadMessages threadId={threadId} onQuote={(q) => quoted.push(q)} />,
     );
     const textNode = view.container.querySelector(`#${messages[0]!.id} .markdown p`)!.firstChild!;
     await selectText(textNode, 0, 13);
-    const pop = () => view.container.querySelector<HTMLElement>("[data-quote-popover]");
-    expect(pop()?.textContent?.trim()).toBe("Quote");
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    const pop = () => document.body.querySelector<HTMLElement>("[data-quote-popover]");
+    expect(pop()?.textContent?.trim()).toBe("Cite");
+    expect(pop()?.querySelector<HTMLButtonElement>('[data-cite-action="enabled"]')).not.toBeNull();
 
-    // Re-render with 2 staged quotes -> shows Quote [3] with aria-label="Quote".
-    await view.rerender(
-      <ThreadMessages threadId={threadId} stagedQuoteCount={2} onQuote={(q) => quoted.push(q)} />,
-    );
-    expect(pop()?.textContent?.trim()).toBe("Quote [3]");
-    expect(pop()?.querySelector("button")?.getAttribute("aria-label")).toBe("Quote");
+    // Tab moves focus onto the Cite button.
+    const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    await fire(window, tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(pop()?.querySelector("button") ?? null);
 
     // Trigger platform ⌘⇧Q / Ctrl+Shift+Q while popover is open.
     const shortcut = new KeyboardEvent("keydown", {
@@ -222,9 +227,24 @@ describe("Selection Quote [N] and ⌘⇧Q shortcut", () => {
     });
     await fire(window, shortcut);
     expect(shortcut.defaultPrevented).toBe(true);
-    expect(quoted).toEqual([{ text: "Check staging", author: "Helm", messageId: messages[0]!.id }]);
+    expect(quoted).toEqual([{
+      text: "Check staging",
+      author: "Helm",
+      messageId: messages[0]!.id,
+      start: 0,
+      end: 13,
+      prefix: "",
+      suffix: " before shipping.",
+    }]);
     expect(pop()).toBeNull();
     expect(window.getSelection()?.toString()).toBe("");
+
+    // Selection > 8,000 chars disables Cite with "Shorten selection".
+    const longNode = view.container.querySelector(`#${messages[1]!.id} .markdown p`)!.firstChild!;
+    await selectText(longNode, 0, 8_050);
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    expect(pop()?.textContent?.trim()).toBe("Shorten selection");
+    expect(pop()?.querySelector<HTMLButtonElement>('[data-cite-action="disabled"]')?.disabled).toBe(true);
   });
 });
 
@@ -296,6 +316,15 @@ describe("Right-edge TimelineMinimap", () => {
       content: "Check this view\n\n<helm_view_context>\nViewing in Helm: Board\n</helm_view_context>",
       attachments: [],
     })).toBe("Check this view");
+    // Citation-only message (sent via Send ⌘↵ from comment editor) shows comment/text, never raw JSON.
+    expect(minimapExcerpt({
+      content: '<helm_citations>\nThe following citations...\n[{"id":"quote-1","text":"Deploy staging","comment":"Check migrations first"}]\n</helm_citations>',
+      attachments: [],
+    })).toBe("Check migrations first");
+    expect(minimapExcerpt({
+      content: 'Looks good\n\n<helm_citations>\nThe following citations...\n[{"id":"quote-1","text":"Deploy staging"}]\n</helm_citations>',
+      attachments: [],
+    })).toBe("Looks good");
   });
 
   test("renders only when >=4 conversational turns and showMinimap !== false; hover shows instant preview card and click scrolls into view", async () => {

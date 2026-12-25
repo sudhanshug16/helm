@@ -253,7 +253,7 @@ export class ThreadRepository {
     );
     return pageResult(rows.map(row => {
       const thread = threadFromRow(row);
-      const text = row.question?.split("<helm_point_context>", 1)[0]?.trim();
+      const text = row.question?.split(/<helm_(?:point_context|view_context|citations)>/, 1)[0]?.trim();
       if (text) thread.firstQuestion = threadSearchSnippet(text, []);
       return thread;
     }), limit, offset);

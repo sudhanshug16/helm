@@ -564,7 +564,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     const waiting = threadWaiting(pending, thread);
     const blocked = isWaiting(waiting);
     const { title, source } = label(thread);
-    const excerpt = !source && hits.get(thread.id)?.snippet?.split("<helm_point_context>", 1)[0];
+    const excerpt = !source && hits.get(thread.id)?.snippet?.split(/<helm_(?:point_context|view_context|citations)>/, 1)[0];
     const secondary = excerpt || [source, task?.key, thread.autoArchiveOnTaskLand && thread.status === "active" && "Archives on ship"].filter(Boolean).join(" · ");
     const Icon = thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
     const archived = thread.status === "archived";

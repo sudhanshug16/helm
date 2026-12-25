@@ -2,10 +2,22 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { act } from "react";
 import { Composer, FOLLOWUP_SHORTCUT, type ComposerDelivery } from "../components/ui";
 import {
-  addQuoteDraft, clearAllQuoteDrafts, formatQuotesForMessage, getQuoteDrafts, QUOTE_STORAGE_PREFIX, updateQuoteComment,
+  addQuoteDraft,
+  citationLabel,
+  clearAllQuoteDrafts,
+  createCitationTextSelector,
+  findCitationText,
+  formatQuotesForMessage,
+  getQuoteDrafts,
+  parseMessageCitations,
+  QUOTE_STORAGE_PREFIX,
+  resolveCitationCommentDismissal,
+  updateQuoteComment,
+  type MessageCitation,
 } from "../lib/composer-quotes";
 import { clearAllDrafts } from "../lib/drafts";
 import { isMac } from "../lib/presentation";
+import { resolveSelectionToolbarPosition } from "../lib/selection-actions";
 import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 
 let dom: TestDom;
@@ -21,147 +33,218 @@ afterEach(async () => {
 afterAll(() => dom.restore());
 
 const fire = (node: EventTarget, event: Event) => act(async () => { node.dispatchEvent(event); });
+const commentPopover = () => document.body.querySelector<HTMLElement>("[data-citation-comment-popover]");
 
-describe("composer-quotes comments & serialization", () => {
-  test("updateQuoteComment persists, updates, and clears comments in sessionStorage", async () => {
-    addQuoteDraft("chat:1", { text: "Check staging", author: "Helm", messageId: "msg_1" });
-    const id = getQuoteDrafts("chat:1")[0]!.id;
+describe("composer-quotes selectors, dismissal, and <helm_citations> serialization", () => {
+  test("updateQuoteComment persists, updates, preserves selector offsets, and clears comments in sessionStorage", async () => {
+    const created = addQuoteDraft("chat:1", {
+      text: "Check staging",
+      author: "Helm",
+      messageId: "msg_1",
+      start: 6,
+      end: 19,
+      prefix: "First ",
+      suffix: " before deploy",
+    })!;
+    expect(created.id).toBeTruthy();
 
-    updateQuoteComment("chat:1", id, "  Double check migrations  ");
+    updateQuoteComment("chat:1", created.id, "  Double check migrations  ");
     expect(getQuoteDrafts("chat:1")[0]!.comment).toBe("Double check migrations");
     const persisted = JSON.parse(sessionStorage.getItem(`${QUOTE_STORAGE_PREFIX}chat:1`)!);
-    expect(persisted).toMatchObject([{ id, text: "Check staging", comment: "Double check migrations" }]);
-
-    // Reloaded module restores the comment cleanly.
-    const reloaded = await import(`../lib/composer-quotes?comment_reload=${Date.now()}`) as typeof import("../lib/composer-quotes");
-    expect(reloaded.getQuoteDrafts("chat:1")).toEqual([{
-      id, text: "Check staging", author: "Helm", messageId: "msg_1", comment: "Double check migrations",
+    expect(persisted).toMatchObject([{
+      id: created.id,
+      text: "Check staging",
+      start: 6,
+      end: 19,
+      prefix: "First ",
+      suffix: " before deploy",
+      comment: "Double check migrations",
     }]);
 
-    // Clearing via blank string removes the comment field.
-    updateQuoteComment("chat:1", id, "   ");
+    // Reloaded module restores selector fields and comment cleanly.
+    const reloaded = await import(`../lib/composer-quotes?comment_reload=${Date.now()}`) as typeof import("../lib/composer-quotes");
+    expect(reloaded.getQuoteDrafts("chat:1")).toEqual([{
+      id: created.id,
+      text: "Check staging",
+      author: "Helm",
+      messageId: "msg_1",
+      start: 6,
+      end: 19,
+      prefix: "First ",
+      suffix: " before deploy",
+      comment: "Double check migrations",
+    }]);
+
+    // Clearing via blank string removes the comment field while keeping selector offsets.
+    updateQuoteComment("chat:1", created.id, "   ");
     expect(getQuoteDrafts("chat:1")[0]!.comment).toBeUndefined();
+    expect(getQuoteDrafts("chat:1")[0]!.prefix).toBe("First ");
   });
 
-  test("formatQuotesForMessage stays 100% backward compatible for plain quotes", () => {
-    expect(formatQuotesForMessage([{ text: "q1" }], "body")).toBe("> q1\n\nbody");
-    expect(formatQuotesForMessage([{ text: "q1" }, { text: "q2" }], "body")).toBe("> q1\n\n> q2\n\nbody");
-    expect(formatQuotesForMessage([{ text: "q1", comment: "   " }], "body")).toBe("> q1\n\nbody");
-    // Markdown links like [1](https://...) do not trigger citation numbering.
-    expect(formatQuotesForMessage([{ text: "q1" }], "See [1](https://example.com)")).toBe("> q1\n\nSee [1](https://example.com)");
+  test("createCitationTextSelector & findCitationText disambiguate duplicate quotes by prefix/suffix", () => {
+    const body = "Alpha check beta. Gamma check delta.";
+    const secondIndex = body.lastIndexOf("check");
+    const selector = createCitationTextSelector(body, secondIndex, secondIndex + 5)!;
+    expect(selector).toEqual({
+      text: "check",
+      start: secondIndex,
+      end: secondIndex + 5,
+      prefix: "Alpha check beta. Gamma ",
+      suffix: " delta.",
+    });
+    expect(findCitationText(body, selector)).toEqual({ start: secondIndex, end: secondIndex + 5 });
+
+    // Falls back cleanly to a unique quote even if surrounding prose changed slightly.
+    expect(findCitationText("Unrelated check only", selector)).toEqual({ start: 10, end: 15 });
   });
 
-  test("formatQuotesForMessage binds comments and [i] citation references clearly", () => {
-    expect(formatQuotesForMessage([{ text: "Check staging", comment: "Check DB too" }], "Ready?")).toBe(
-      "> Check staging\nNote: Check DB too\n\nReady?",
-    );
-    expect(formatQuotesForMessage([{ text: "Check staging", comment: "Check DB too" }], "")).toBe(
-      "> Check staging\nNote: Check DB too",
-    );
-    expect(formatQuotesForMessage([
-      { text: "Alpha\nBeta", comment: "Why Beta?" },
-      { text: "Gamma" },
-    ], "Please compare")).toBe(
-      "[1]\n> Alpha\n> Beta\nNote: Why Beta?\n\n[2]\n> Gamma\n\nPlease compare",
-    );
-    expect(formatQuotesForMessage([
-      { text: "Alpha" },
-      { text: "Gamma" },
-    ], "Compare [1] with [2]")).toBe(
-      "[1]\n> Alpha\n\n[2]\n> Gamma\n\nCompare [1] with [2]",
-    );
+  test("citationLabel prefers comment over text and truncates cleanly at 64 chars", () => {
+    expect(citationLabel({ text: "Check staging", comment: "Verify DB" })).toBe("Verify DB");
+    expect(citationLabel({ text: "Check\n  staging" })).toBe("Check staging");
+    expect(citationLabel({ text: "a".repeat(70) })).toBe(`${"a".repeat(64)}…`);
+  });
+
+  test("resolveCitationCommentDismissal commits changed notes on outside click and discards on Escape", () => {
+    expect(resolveCitationCommentDismissal({ reason: "escape-key", draft: "note", savedComment: undefined }))
+      .toEqual({ kind: "discard" });
+    expect(resolveCitationCommentDismissal({ reason: "outside-press", draft: "note", savedComment: undefined }))
+      .toEqual({ kind: "commit", comment: "note" });
+    expect(resolveCitationCommentDismissal({ reason: "outside-press", draft: "  same ", savedComment: "same" }))
+      .toEqual({ kind: "close" });
+    expect(resolveCitationCommentDismissal({ reason: "outside-press", draft: "x".repeat(8_001), savedComment: undefined }))
+      .toEqual({ kind: "keep-open" });
+  });
+
+  test("resolveSelectionToolbarPosition places Cite under drag release and drops below near right edge", () => {
+    const bounds = { left: 100, top: 50, right: 800, bottom: 600 };
+    const viewport = { width: 1000, height: 700 };
+    const size = { width: 72, height: 34 };
+
+    // Normal drag release -> first action lands right under cursor (release - RELEASE_INSET).
+    expect(resolveSelectionToolbarPosition({
+      bounds, viewport, selection: { top: 200, bottom: 220 }, anchorLeft: 140,
+      release: { x: 300, y: 210 }, size,
+    })).toEqual({ x: 284, y: 196 });
+
+    // Near right edge -> clamps x and drops cleanly below release so no later action sits under cursor.
+    expect(resolveSelectionToolbarPosition({
+      bounds, viewport, selection: { top: 200, bottom: 220 }, anchorLeft: 140,
+      release: { x: 785, y: 210 }, size,
+    })).toEqual({ x: 720, y: 216 });
+
+    // Multi-click / keyboard (release: null) -> sits above selection at anchorLeft.
+    expect(resolveSelectionToolbarPosition({
+      bounds, viewport, selection: { top: 200, bottom: 220 }, anchorLeft: 140,
+      release: null, size,
+    })).toEqual({ x: 140, y: 160 });
+  });
+
+  test("formatQuotesForMessage & parseMessageCitations round-trip multiple quotes and comments cleanly", () => {
+    const wire = formatQuotesForMessage([
+      { text: "Alpha\nBeta", author: "Helm", messageId: "msg_1", prefix: "Start ", suffix: " end", start: 6, end: 16, comment: "Why Beta?" },
+      { text: "Gamma", author: "Asha", messageId: "msg_2" },
+    ], "Please compare");
+    const parsed = parseMessageCitations(wire);
+    expect(parsed.body).toBe("Please compare");
+    expect(parsed.citations).toEqual([
+      { id: "quote-1", text: "Alpha\nBeta", author: "Helm", messageId: "msg_1", prefix: "Start ", suffix: " end", start: 6, end: 16, comment: "Why Beta?" },
+      { id: "quote-2", text: "Gamma", author: "Asha", messageId: "msg_2" },
+    ]);
   });
 });
 
-describe("ComposerQuotes citation chips & popover", () => {
-  test("renders numbered chips, annotates via popover, inserts [i], jumps to source, and sends commented markdown", async () => {
+describe("ComposerQuotes T3-style citation chips & floating comment editor", () => {
+  test("chip label jumps directly to source; Pencil opens floating editor with Save ↵, Send ⌘↵, discard guard, and outside-click auto-commit", async () => {
     const key = "thread:quotes";
-    addQuoteDraft(key, { text: "Check staging first", author: "Helm", messageId: "msg_1" });
-    addQuoteDraft(key, { text: "Then deploy to prod", author: "Asha", messageId: "msg_2" });
-    const jumped: string[] = [];
+    addQuoteDraft(key, { text: "Check staging first", author: "Helm", messageId: "msg_1", prefix: "", suffix: "." });
+    addQuoteDraft(key, { text: "Then deploy to prod", author: "Asha", messageId: "msg_2", prefix: "", suffix: "." });
+    const jumped: MessageCitation[] = [];
     const sent: string[] = [];
 
     const { container } = await dom.mount(
       <Composer
         placeholder="Message Helm…"
         draftKey={key}
-        onJumpToMessage={(id) => jumped.push(id)}
+        onJumpToCitation={(citation) => jumped.push(citation)}
         send={async (text) => { sent.push(text); }}
       />,
     );
 
-    const list = container.querySelector('ul[aria-label="Quotes"]');
-    expect(list).not.toBeNull();
     const chips = [...container.querySelectorAll<HTMLElement>("[data-composer-quote]")];
     expect(chips).toHaveLength(2);
-    expect(chips[0]!.querySelector("[data-quote-index]")?.textContent).toBe("1");
-    expect(chips[1]!.querySelector("[data-quote-index]")?.textContent).toBe("2");
+    expect(chips[0]!.textContent).toContain("Check staging first");
     expect(chips[0]!.getAttribute("data-has-comment")).toBeNull();
 
-    // Open chip 1 popover.
-    await click(chips[0]!.querySelector("button")!);
-    const pop = container.querySelector<HTMLElement>("[data-quote-comment-popover]")!;
-    expect(pop).not.toBeNull();
-    expect(pop.textContent).toContain("1 of 2 quotes");
-    expect(pop.textContent).toContain("Helm");
-    expect(pop.textContent).toContain("Check staging first");
-    expect(pop.textContent).toContain("Jump to source ↑");
+    // Clicking chip label jumps straight to the cited source (no modal detour).
+    await click(chips[0]!.querySelector<HTMLButtonElement>("[data-citation-chip-jump]")!);
+    expect(jumped).toHaveLength(1);
+    expect(jumped[0]!.messageId).toBe("msg_1");
+    expect(commentPopover()).toBeNull();
 
-    // Save a note with Enter.
-    const noteInput = field(pop, "Note for quote") as HTMLInputElement;
-    expect(noteInput.placeholder).toBe("Add a note for this quote…");
+    // Clicking Pencil opens the floating portal comment editor.
+    await click(chips[0]!.querySelector<HTMLButtonElement>('[data-citation-comment-trigger="true"]')!);
+    expect(commentPopover()).not.toBeNull();
+    const noteInput = field(commentPopover()!, "Comment on selected text") as HTMLTextAreaElement;
+    expect(noteInput.placeholder).toBe("Add an optional comment...");
     await type(noteInput, "Verify migrations");
     await press(noteInput, "Enter");
 
-    expect(container.querySelector("[data-quote-comment-popover]")).toBeNull();
+    expect(commentPopover()).toBeNull();
     expect(chips[0]!.getAttribute("data-has-comment")).toBe("true");
-    expect(chips[0]!.querySelector("[data-quote-note-indicator]")).not.toBeNull();
+    expect(chips[0]!.textContent).toContain("Verify migrations");
     expect(getQuoteDrafts(key)[0]!.comment).toBe("Verify migrations");
 
-    // Re-open chip 1, test Escape closes without saving edits and restores focus to textarea.
-    await click(chips[0]!.querySelector("button")!);
-    const noteAgain = field(container, "Note for quote") as HTMLInputElement;
+    // Re-open Pencil, type dirty edit, press Escape -> asks "Discard your comment?", Discard reverts cleanly.
+    await click(chips[0]!.querySelector<HTMLButtonElement>('[data-citation-comment-trigger="true"]')!);
+    const noteAgain = field(commentPopover()!, "Comment on selected text") as HTMLTextAreaElement;
     await type(noteAgain, "Unsaved edit");
     await press(noteAgain, "Escape");
-    expect(container.querySelector("[data-quote-comment-popover]")).toBeNull();
+    expect(commentPopover()?.textContent).toContain("Discard your comment?");
+    await click(button(commentPopover()!, "Keep editing"));
+    expect(commentPopover()?.textContent).not.toContain("Discard your comment?");
+    await press(noteAgain, "Escape");
+    await click(button(commentPopover()!, "Discard"));
+    expect(commentPopover()).toBeNull();
     expect(getQuoteDrafts(key)[0]!.comment).toBe("Verify migrations");
-    const textarea = field(container, "Message Helm…") as HTMLTextAreaElement;
-    expect(document.activeElement).toBe(textarea);
 
-    // Open chip 2, click Insert [2], verify [2] is inserted in textarea.
-    await click(chips[1]!.querySelector("button")!);
-    await click(button(container, "Insert [2]"));
-    expect(container.querySelector("[data-quote-comment-popover]")).toBeNull();
-    expect(textarea.value).toBe("[2]");
+    // Re-open chip 2, type a comment, and click outside -> auto-commits without losing notes!
+    await click(chips[1]!.querySelector<HTMLButtonElement>('[data-citation-comment-trigger="true"]')!);
+    const note2 = field(commentPopover()!, "Comment on selected text") as HTMLTextAreaElement;
+    await type(note2, "Rollout carefully");
+    await fire(document.body, new MouseEvent("mousedown", { bubbles: true }));
+    expect(commentPopover()).toBeNull();
+    expect(getQuoteDrafts(key)[1]!.comment).toBe("Rollout carefully");
 
-    // Open chip 1, click Jump to source ↑.
-    await click(chips[0]!.querySelector("button")!);
-    await click(button(container, "Jump to source ↑"));
-    expect(jumped).toEqual(["msg_1"]);
-    expect(container.querySelector("[data-quote-comment-popover]")).toBeNull();
-
-    // Send and verify serialized output preserves comment and citation indices.
-    await type(textarea, "Compare [1] and [2]");
-    await press(textarea, "Enter");
-    expect(sent).toEqual([
-      "[1]\n> Check staging first\nNote: Verify migrations\n\n[2]\n> Then deploy to prod\n\nCompare [1] and [2]",
-    ]);
+    // Send via ⌘Enter / Ctrl+Enter directly from the floating comment editor!
+    await click(chips[1]!.querySelector<HTMLButtonElement>('[data-citation-comment-trigger="true"]')!);
+    const note2Again = field(commentPopover()!, "Comment on selected text") as HTMLTextAreaElement;
+    await type(note2Again, "Rollout carefully with canary");
+    await fire(note2Again, new KeyboardEvent("keydown", {
+      key: "Enter",
+      [isMac ? "metaKey" : "ctrlKey"]: true,
+      bubbles: true,
+      cancelable: true,
+    }));
+    expect(commentPopover()).toBeNull();
+    expect(sent).toHaveLength(1);
+    expect(parseMessageCitations(sent[0]!)).toEqual({
+      body: "",
+      citations: [
+        { id: "quote-1", text: "Check staging first", author: "Helm", messageId: "msg_1", prefix: "", suffix: ".", comment: "Verify migrations" },
+        { id: "quote-2", text: "Then deploy to prod", author: "Asha", messageId: "msg_2", prefix: "", suffix: ".", comment: "Rollout carefully with canary" },
+      ],
+    });
   });
 
-  test("Remove button inside popover removes quote and re-numbers remaining quotes", async () => {
+  test("Remove button on chip removes quote cleanly", async () => {
     const key = "thread:remove";
     addQuoteDraft(key, { text: "First" });
     addQuoteDraft(key, { text: "Second" });
     const { container } = await dom.mount(<Composer placeholder="Message Helm…" draftKey={key} send={async () => {}} />);
 
-    await click(container.querySelector("[data-composer-quote] button")!);
-    expect(container.querySelector("[data-quote-comment-popover]")).not.toBeNull();
-    await click(button(container, "Remove"));
-
-    expect(container.querySelector("[data-quote-comment-popover]")).toBeNull();
+    await click(button(container, "Remove quote"));
     const remaining = [...container.querySelectorAll<HTMLElement>("[data-composer-quote]")];
     expect(remaining).toHaveLength(1);
-    expect(remaining[0]!.querySelector("[data-quote-index]")?.textContent).toBe("1");
     expect(remaining[0]!.textContent).toContain("Second");
   });
 });
@@ -270,10 +353,14 @@ describe("Inline failed-send recovery strip & shared composer props", () => {
     expect(container.querySelector("[data-failed-send]")).toBeNull();
     expect(textarea.value).toBe("");
     expect(getQuoteDrafts(key)).toHaveLength(0);
-    expect(calls).toEqual([
-      { text: "> keep quote\n\nship it", delivery: "steer" },
-      { text: "> keep quote\n\nship it", delivery: "steer" },
-    ]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.delivery).toBe("steer");
+    expect(calls[1]!.delivery).toBe("steer");
+    expect(parseMessageCitations(calls[0]!.text)).toEqual({
+      body: "ship it",
+      citations: [{ id: "quote-1", text: "keep quote" }],
+    });
+    expect(calls[1]!.text).toBe(calls[0]!.text);
 
     // Dismiss button clears the banner without touching draft text.
     shouldFail = true;

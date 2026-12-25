@@ -12,7 +12,7 @@ import {
 import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
-import { clearQuoteDrafts, formatQuotesForMessage, removeQuoteDraft, updateQuoteComment, useQuoteDrafts } from "../lib/composer-quotes";
+import { clearQuoteDrafts, formatQuotesForMessage, getQuoteDrafts, removeQuoteDraft, updateQuoteComment, useQuoteDrafts, type MessageCitation } from "../lib/composer-quotes";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
@@ -22,7 +22,7 @@ import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/pop
 import { isMac, roleIcons } from "../lib/presentation";
 import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
-import { ComposerQuotes } from "./ComposerQuotes";
+import { ComposerQuotes, type ActiveCitationEdit } from "./ComposerQuotes";
 import { ComposerSendSplit } from "./ComposerSendSplit";
 import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
 
@@ -437,7 +437,7 @@ type FailedSendAttempt = {
  */
 export function Composer({
   placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef,
-  onJumpToMessage, bannerStack, welcomeHalo = false,
+  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
@@ -452,8 +452,11 @@ export function Composer({
   uploadFile?: UploadFile;
   /** Receives the function that attaches files, for a parent that is the drop zone instead of the composer. */
   attachRef?: RefObject<((files: File[]) => void) | null>;
-  /** Jump to a quoted message in the transcript. */
-  onJumpToMessage?: (messageId: string) => void;
+  /** Jump to and pulse-highlight a cited message passage in the transcript. */
+  onJumpToCitation?: (citation: MessageCitation) => void;
+  /** Controlled active citation comment editor (opened directly when clicking Cite). */
+  activeCitationEdit?: ActiveCitationEdit | null;
+  onActiveCitationEditChange?: (next: ActiveCitationEdit | null) => void;
   /** Live banners (active run, background work) docked flush inside the top of the composer card. */
   bannerStack?: ReactNode;
   /** Subtle breathing focus halo used on the centered welcome dock. */
@@ -501,23 +504,6 @@ export function Composer({
       node.setSelectionRange(next.start, next.end);
     }
     return true;
-  };
-  const insertQuoteReference = (index: number) => {
-    const ref = `[${index}]`;
-    const node = area.current;
-    if (!node || node.disabled) {
-      setValue((prev) => (prev && !/\s$/.test(prev) ? `${prev} ${ref}` : `${prev}${ref}`));
-      return;
-    }
-    editText((state) => {
-      const before = state.value.slice(0, state.start);
-      const after = state.value.slice(state.end);
-      const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
-      const trail = after.length > 0 && !/^\s/.test(after) ? " " : "";
-      const inserted = `${lead}${ref}${trail}`;
-      const pos = state.start + inserted.length;
-      return { value: `${before}${inserted}${after}`, start: pos, end: pos };
-    });
   };
   const onShortcut = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const format = composerFormatShortcut(e);
@@ -599,8 +585,11 @@ export function Composer({
   };
   const submit = (e?: FormEvent, queue = false) => {
     e?.preventDefault();
-    if (!ready) return;
-    const text = formatQuotesForMessage(quotes.items, value);
+    // Read fresh quotes synchronously so `Send ⌘↵` from the floating comment editor includes the just-saved comment.
+    const currentQuotes = getQuoteDrafts(quotes.key);
+    const canSubmit = (!!value.trim() || uploaded.length > 0 || currentQuotes.length > 0) && !uploading && !disabled && !action.busy;
+    if (!canSubmit) return;
+    const text = formatQuotesForMessage(currentQuotes, value);
     const delivery = composerDelivery(running, followup, queue);
     // One message at a time: the next message starts in Steer again.
     setFollowup(false);
@@ -613,7 +602,7 @@ export function Composer({
       text,
       opts,
       attachmentIds: uploaded.map((item) => item.id),
-      quoteIds: quotes.items.map((item) => item.id),
+      quoteIds: currentQuotes.map((item) => item.id),
       draftValue: value,
       submitKey,
     });
@@ -651,14 +640,18 @@ export function Composer({
     <ComposerQuotes
       items={quotes.items}
       disabled={disabled || action.busy}
+      activeEdit={activeCitationEdit}
+      onActiveEditChange={onActiveCitationEditChange}
       onRemove={(id) => {
         removeQuoteDraft(quotes.key, id);
-        area.current?.focus({ preventScroll: true });
       }}
       onUpdateComment={(id, comment) => updateQuoteComment(quotes.key, id, comment)}
-      onJumpToMessage={onJumpToMessage}
-      onInsertReference={insertQuoteReference}
-      onClosePopover={() => area.current?.focus({ preventScroll: true })}
+      onSaveAndSend={uploading || disabled || action.busy ? undefined : (id, comment) => {
+        updateQuoteComment(quotes.key, id, comment);
+        submit();
+      }}
+      onJumpToCitation={onJumpToCitation}
+      onRestoreFocus={() => area.current?.focus({ preventScroll: true })}
     />
     {uploadFile && <PendingAttachments items={pending.items} disabled={action.busy} onRemove={(id) => removePendingAttachments(pending.key, [id])}
       onRetry={(id) => retryPendingAttachment(pending.key, id, uploadFile)} />}

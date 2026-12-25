@@ -1,277 +1,720 @@
-import { useEffect, useRef, useState } from "react";
-import { MessageSquareText, X } from "lucide-react";
-import type { ComposerQuote } from "../lib/composer-quotes";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { LoaderCircle, Mic, Pencil, Quote, Square, X } from "lucide-react";
+import {
+  CITATION_MAX_COMMENT_LENGTH,
+  citationCommentChanged,
+  citationLabel,
+  resolveCitationCommentDismissal,
+  type ComposerQuote,
+  type MessageCitation,
+} from "../lib/composer-quotes";
+import {
+  findCitationSourceAnchor,
+  observeCitationCommentHighlight,
+  resolveCommentAnchorRect,
+  type CitationSourceAnchor,
+} from "../lib/citation-highlight";
+import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
+import { isMac } from "../lib/presentation";
 
 const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
+
+export interface ActiveCitationEdit {
+  quoteId: string;
+  /** True when opened straight from clicking `Cite`: cancelling removes the brand-new citation. */
+  isNew: boolean;
+  /** Source passage anchor captured at `Cite` time (keeps the editor right beside the cited text). */
+  sourceAnchor?: CitationSourceAnchor;
+}
 
 export interface ComposerQuotesProps {
   items: readonly ComposerQuote[];
   disabled?: boolean;
+  /** Controlled active floating comment editor (e.g. opened immediately when clicking `Cite`). */
+  activeEdit?: ActiveCitationEdit | null;
+  onActiveEditChange?: (next: ActiveCitationEdit | null) => void;
   onRemove: (id: string) => void;
   onUpdateComment: (id: string, comment: string) => void;
-  onJumpToMessage?: (messageId: string) => void;
-  onInsertReference?: (index: number) => void;
-  onClosePopover?: () => void;
+  /** Commit the edited comment and immediately send the composer message (`Send ⌘↵`). */
+  onSaveAndSend?: (id: string, comment: string) => void;
+  onJumpToCitation?: (citation: MessageCitation) => void;
+  onRestoreFocus?: () => void;
 }
 
-function CitationCommentPopover({
-  item,
-  index,
-  total,
+interface CitationCommentEditorHandle {
+  confirmDiscard: () => boolean;
+  getDraft: () => string;
+}
+
+const POPOVER_MARGIN = 8;
+const POPOVER_GAP = 6;
+
+/** Measure Save button's center relative to popup's bottom-right corner (T3 Code click-alignment). */
+function saveOffset(popup: HTMLElement | null): { x: number; y: number } | null {
+  const save = popup?.querySelector<HTMLElement>("[data-citation-save]");
+  if (!popup || !save) return null;
+  const button = save.getBoundingClientRect();
+  const bounds = popup.getBoundingClientRect();
+  if (!bounds.width && !bounds.height) return null;
+  return {
+    x: bounds.right - button.left - button.width / 2,
+    y: bounds.bottom - button.top - button.height / 2,
+  };
+}
+
+function CitationCommentEditor({
+  citation,
+  inputRef,
+  editorRef,
   disabled,
-  onSave,
-  onRemove,
-  onJumpToMessage,
-  onInsertReference,
-  onClose,
+  canSend,
+  onDraftChange,
+  onSubmit,
+  onSubmitAndSend,
+  onCancel,
 }: {
-  item: ComposerQuote;
-  index: number;
-  total: number;
+  citation: ComposerQuote;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+  editorRef: Ref<CitationCommentEditorHandle>;
   disabled: boolean;
-  onSave: (comment: string) => void;
-  onRemove: () => void;
-  onJumpToMessage?: (messageId: string) => void;
-  onInsertReference?: (index: number) => void;
-  onClose: () => void;
+  canSend: boolean;
+  onDraftChange: (comment: string) => void;
+  onSubmit: (comment: string) => void;
+  onSubmitAndSend?: (comment: string) => void;
+  onCancel: () => void;
 }) {
-  const [note, setNote] = useState(item.comment ?? "");
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [comment, setComment] = useState(citation.comment ?? "");
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [dictatingHere, setDictatingHere] = useState(false);
+  const [dictationPhase, setDictationPhase] = useState(() => getDictationState().phase);
+  const keepEditingRef = useRef<HTMLButtonElement>(null);
+  const commentRef = useRef(comment);
+  commentRef.current = comment;
 
+  useEffect(() => subscribeDictationState((next) => {
+    setDictationPhase(next.phase);
+    if (next.phase === "idle" || next.phase === "done" || next.phase === "error") setDictatingHere(false);
+  }), []);
+
+  // Auto-grow the textarea up to 160px.
   useEffect(() => {
-    setNote(item.comment ?? "");
-  }, [item.id, item.comment]);
+    const node = inputRef.current;
+    if (!node) return;
+    node.style.height = "auto";
+    if (node.scrollHeight > 0) {
+      node.style.height = `${Math.min(Math.max(node.scrollHeight, 56), 160)}px`;
+    }
+  }, [comment, inputRef]);
 
-  useEffect(() => {
-    inputRef.current?.focus({ preventScroll: true });
-    inputRef.current?.select();
-  }, [item.id]);
+  const updateComment = (next: string) => {
+    commentRef.current = next;
+    setComment(next);
+    onDraftChange(next);
+  };
 
-  const save = () => {
-    onSave(note);
-    onClose();
+  const confirmDiscard = useCallback(() => {
+    if (!citationCommentChanged(commentRef.current, citation.comment)) return false;
+    setConfirmingDiscard(true);
+    requestAnimationFrame(() => keepEditingRef.current?.focus({ preventScroll: true }));
+    return true;
+  }, [citation.comment]);
+
+  const discard = () => {
+    setConfirmingDiscard(false);
+    onCancel();
+  };
+
+  const cancel = () => {
+    if (!confirmDiscard()) discard();
+  };
+
+  const keepEditing = () => {
+    setConfirmingDiscard(false);
+    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+  };
+
+  useImperativeHandle(editorRef, () => ({
+    confirmDiscard,
+    getDraft: () => commentRef.current,
+  }), [confirmDiscard]);
+
+  const commentTooLong = comment.length > CITATION_MAX_COMMENT_LENGTH;
+  const listeningHere = dictatingHere && dictationPhase === "listening";
+  const transcribingHere = dictatingHere && (dictationPhase === "transcribing" || dictationPhase === "polishing");
+  const submitDisabled = disabled || commentTooLong || transcribingHere;
+  const showSend = canSend && Boolean(onSubmitAndSend) && !commentTooLong;
+  const saveShortcut = "↵";
+  const sendShortcut = isMac ? "⌘↵" : "Ctrl+↵";
+
+  const submit = () => {
+    if (submitDisabled) return;
+    onSubmit(commentRef.current);
+  };
+
+  const submitAndSend = () => {
+    if (submitDisabled) return;
+    (onSubmitAndSend ?? onSubmit)(commentRef.current);
+  };
+
+  const onMicClick = () => {
+    if (disabled || transcribingHere) return;
+    const starting = dictationPhase !== "listening";
+    if (starting) setDictatingHere(true);
+    void toggleDictation({
+      appName: "Helm",
+      onText: (text) => {
+        const current = commentRef.current;
+        const merged = current.trim() ? `${current.trimEnd()} ${text}` : text;
+        updateComment(merged);
+        requestAnimationFrame(() => {
+          const node = inputRef.current;
+          if (!node) return;
+          node.focus({ preventScroll: true });
+          node.setSelectionRange(node.value.length, node.value.length);
+        });
+      },
+    });
   };
 
   return (
     <div
-      data-quote-comment-popover={item.id}
-      role="dialog"
-      aria-label={`Quote ${index + 1} note`}
-      className="absolute bottom-full left-3 z-30 mb-1.5 w-[min(360px,calc(100%-24px))] rounded-xl border border-line-2 bg-raised p-3 shadow-pop animate-pop-in"
+      data-citation-comment-editor="true"
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          if (confirmingDiscard) keepEditing();
+          else if (listeningHere) onMicClick();
+          else cancel();
+        }
+      }}
     >
-      <div className="flex items-center gap-2">
-        <span className="grid size-[18px] shrink-0 place-items-center rounded bg-info-soft text-2xs font-semibold text-info tnum">
-          {index + 1}
-        </span>
-        {item.author && <span className="truncate text-xs font-medium text-fg">{item.author}</span>}
-        <span className="shrink-0 text-2xs text-fg-3 tnum">
-          {index + 1} of {total} quotes
-        </span>
-        {item.messageId && onJumpToMessage && (
-          <button
-            type="button"
-            data-quote-jump
-            disabled={disabled}
-            onClick={() => {
-              onJumpToMessage(item.messageId!);
-              onClose();
-            }}
-            className="ml-auto inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-2xs font-medium text-info transition-colors hover:bg-info-soft disabled:opacity-45"
-          >
-            Jump to source ↑
-          </button>
-        )}
-      </div>
-
-      <blockquote className="mt-2 max-h-[88px] overflow-y-auto rounded-r-md border-l-2 border-info/70 bg-field py-1.5 pr-2.5 pl-2.5 text-xs whitespace-pre-line text-fg-2">
-        {item.text.trim()}
-      </blockquote>
-
-      <input
+      <textarea
         ref={inputRef}
-        type="text"
-        aria-label="Note for quote"
-        placeholder="Add a note for this quote…"
-        value={note}
+        aria-label="Comment on selected text"
+        aria-description="Enter to save the citation comment; Command/Ctrl+Enter to save and send; Shift+Enter for a new line."
+        aria-invalid={commentTooLong || undefined}
+        placeholder="Add an optional comment..."
+        rows={2}
         disabled={disabled}
-        onChange={(e) => setNote(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            onClose();
-          } else if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            e.stopPropagation();
-            save();
+        value={comment}
+        onChange={(event) => {
+          if (confirmingDiscard) setConfirmingDiscard(false);
+          updateComment(event.currentTarget.value);
+        }}
+        onPointerDown={() => {
+          if (confirmingDiscard) setConfirmingDiscard(false);
+        }}
+        onFocus={() => {
+          if (confirmingDiscard) keepEditingRef.current?.focus({ preventScroll: true });
+        }}
+        onKeyDown={(event) => {
+          if (
+            event.key === "Enter" &&
+            !event.shiftKey &&
+            !event.altKey &&
+            !event.nativeEvent.isComposing &&
+            event.keyCode !== 229
+          ) {
+            event.preventDefault();
+            if (event.metaKey || event.ctrlKey) {
+              submitAndSend();
+            } else {
+              submit();
+            }
           }
         }}
-        className="field mt-2 h-8 text-xs"
+        className="block max-h-40 min-h-[56px] w-full resize-none bg-transparent px-1 py-1 text-sm leading-5 text-fg outline-none placeholder:text-fg-3"
       />
-
-      <div className="mt-2.5 flex items-center gap-1.5">
-        {onInsertReference && (
-          <button
-            type="button"
-            data-quote-insert-ref
-            disabled={disabled}
-            onClick={() => {
-              onInsertReference(index + 1);
-              onClose();
-            }}
-            className="btn h-6 px-2 text-2xs"
-          >
-            Insert [{index + 1}]
-          </button>
+      {commentTooLong && (
+        <p role="status" className="px-1 pt-1 text-2xs text-bad">
+          Comments can contain up to {CITATION_MAX_COMMENT_LENGTH.toLocaleString()} characters.
+        </p>
+      )}
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+        {confirmingDiscard ? (
+          <>
+            <p role="status" className="mr-auto pl-1 text-xs text-fg-3">
+              Discard your comment?
+            </p>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-citation-discard
+                onClick={discard}
+                className="btn btn-danger h-6 px-2 text-2xs"
+              >
+                Discard
+              </button>
+              <button
+                ref={keepEditingRef}
+                type="button"
+                data-citation-keep-editing
+                onClick={keepEditing}
+                className="btn btn-primary h-6 px-2 text-2xs"
+              >
+                Keep editing
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              aria-label={listeningHere ? "Stop dictation" : "Dictate comment"}
+              aria-pressed={listeningHere}
+              title={listeningHere ? "Stop dictating" : "Dictate comment"}
+              disabled={disabled || transcribingHere}
+              tabIndex={-1}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={onMicClick}
+              className={cx(
+                "icon-btn mr-auto size-6 rounded-md",
+                listeningHere && "bg-bad-soft text-bad hover:bg-bad-soft hover:text-bad",
+              )}
+            >
+              {transcribingHere ? (
+                <LoaderCircle size={12} className="animate-spin" />
+              ) : listeningHere ? (
+                <Square size={9} className="fill-current" />
+              ) : (
+                <Mic size={13} />
+              )}
+            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-citation-cancel
+                tabIndex={-1}
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={cancel}
+                className="btn btn-ghost h-6 px-2 text-2xs text-fg-3 hover:text-fg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-citation-save=""
+                disabled={submitDisabled}
+                title={commentTooLong ? "Shorten comment" : `Save to composer (${saveShortcut})`}
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={submit}
+                className="btn btn-primary h-6 gap-1 px-2.5 text-2xs"
+              >
+                {commentTooLong ? (
+                  "Shorten comment"
+                ) : (
+                  <>
+                    <span>Save</span>
+                    <span aria-hidden="true" className="opacity-70">{saveShortcut}</span>
+                  </>
+                )}
+              </button>
+              {showSend && (
+                <button
+                  type="button"
+                  data-citation-send
+                  disabled={submitDisabled}
+                  title={`Save and send (${sendShortcut})`}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={submitAndSend}
+                  className="btn h-6 gap-1 px-2 text-2xs"
+                >
+                  <span>Send</span>
+                  <span aria-hidden="true" className="text-fg-3">{sendShortcut}</span>
+                </button>
+              )}
+            </div>
+          </>
         )}
-        <button
-          type="button"
-          data-quote-remove
-          disabled={disabled}
-          onClick={() => {
-            onRemove();
-            onClose();
-          }}
-          className="btn btn-ghost btn-danger h-6 px-2 text-2xs"
-        >
-          Remove
-        </button>
-        <button
-          type="button"
-          data-quote-save
-          disabled={disabled}
-          onClick={save}
-          className="btn btn-primary ml-auto h-6 px-2.5 text-2xs"
-        >
-          Save
-        </button>
       </div>
     </div>
   );
 }
 
+function FloatingCitationCommentPopover({
+  item,
+  isNew,
+  sourceAnchor,
+  chipElement,
+  disabled,
+  canSend,
+  onSave,
+  onSaveAndSend,
+  onCancel,
+  onClose,
+}: {
+  item: ComposerQuote;
+  isNew: boolean;
+  sourceAnchor?: CitationSourceAnchor;
+  chipElement?: HTMLElement | null;
+  disabled: boolean;
+  canSend: boolean;
+  onSave: (comment: string) => void;
+  onSaveAndSend?: (comment: string) => void;
+  onCancel: () => void;
+  onClose: (restoreFocus: boolean) => void;
+}) {
+  const popupRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<CitationCommentEditorHandle>(null);
+  const draftRef = useRef<string | null>(null);
+  const [unavailableAnchor, setUnavailableAnchor] = useState<CitationSourceAnchor | null>(null);
+  const activeSourceAnchor = sourceAnchor === unavailableAnchor ? undefined : sourceAnchor;
+
+  // Focus textarea on mount with caret at the end, without scrolling the transcript.
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.scrollTop = input.scrollHeight;
+  }, [item.id]);
+
+  // Keep the cited passage highlighted in the transcript while commenting, and fall back to chip if source disappears or scrolls out of view.
+  useEffect(() => {
+    if (sourceAnchor && sourceAnchor === unavailableAnchor) return;
+    const scope = chipElement?.closest("[data-chat-pane]") ?? document;
+    const anchor = sourceAnchor ?? findCitationSourceAnchor(scope, item);
+    if (!anchor) return;
+    const stopHighlight = observeCitationCommentHighlight({
+      anchor,
+      citation: item,
+      onUnavailable: () => {
+        if (sourceAnchor) setUnavailableAnchor(sourceAnchor);
+      },
+    });
+    if (!sourceAnchor) return stopHighlight;
+    const { viewport } = sourceAnchor;
+    const checkInView = () => {
+      const bounds = viewport.getBoundingClientRect();
+      if (bounds.width === 0 && bounds.height === 0) return; // Headless test DOM without layout.
+      const rect = resolveCommentAnchorRect(sourceAnchor);
+      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) {
+        setUnavailableAnchor(sourceAnchor);
+      }
+    };
+    checkInView();
+    viewport.addEventListener("scroll", checkInView, { capture: true, passive: true });
+    return () => {
+      viewport.removeEventListener("scroll", checkInView, { capture: true });
+      stopHighlight();
+    };
+  }, [item, sourceAnchor, unavailableAnchor, chipElement]);
+
+  // Position the portal popover: aligned so Save lands near the Cite click point when source-anchored, else above the chip.
+  const position = useCallback(() => {
+    const popup = popupRef.current;
+    if (!popup) return;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const width = popup.offsetWidth || 340;
+    const height = popup.offsetHeight || 112;
+    const clampX = (x: number) => Math.max(POPOVER_MARGIN, Math.min(x, vw - POPOVER_MARGIN - width));
+    const clampY = (y: number) => Math.max(POPOVER_MARGIN, Math.min(y, vh - POPOVER_MARGIN - height));
+
+    if (activeSourceAnchor) {
+      const anchor = resolveCommentAnchorRect(activeSourceAnchor);
+      if (activeSourceAnchor.clickedAt) {
+        const offset = saveOffset(popup);
+        if (offset) {
+          const desiredRight = anchor.right + offset.x;
+          const desiredLeft = desiredRight - width;
+          const fitsHorizontally = desiredRight <= vw - POPOVER_MARGIN && desiredLeft >= POPOVER_MARGIN;
+          const desiredTop = fitsHorizontally ? anchor.top + offset.y - height : anchor.top - 4 - height;
+          if (desiredTop >= POPOVER_MARGIN && desiredTop + height <= vh - POPOVER_MARGIN) {
+            popup.style.left = `${clampX(desiredLeft)}px`;
+            popup.style.top = `${desiredTop}px`;
+            return;
+          }
+        }
+        const above = anchor.top - 4 - height;
+        const below = anchor.bottom + 4;
+        popup.style.left = `${clampX(anchor.right - width)}px`;
+        popup.style.top = `${clampY(above >= POPOVER_MARGIN ? above : below)}px`;
+        return;
+      }
+      // Keyboard / non-click source anchor: sit neatly below the cited line (or above if near bottom).
+      const below = anchor.bottom + POPOVER_GAP;
+      const above = anchor.top - POPOVER_GAP - height;
+      popup.style.left = `${clampX(anchor.right - width)}px`;
+      popup.style.top = `${clampY(below + height <= vh - POPOVER_MARGIN ? below : above)}px`;
+      return;
+    }
+
+    if (chipElement) {
+      const rect = chipElement.getBoundingClientRect();
+      const above = rect.top - POPOVER_GAP - height;
+      const below = rect.bottom + POPOVER_GAP;
+      popup.style.left = `${clampX(rect.left)}px`;
+      popup.style.top = `${clampY(above >= POPOVER_MARGIN ? above : below)}px`;
+      return;
+    }
+
+    popup.style.left = `${clampX((vw - width) / 2)}px`;
+    popup.style.top = `${clampY(vh - height - 96)}px`;
+  }, [activeSourceAnchor, chipElement]);
+
+  useLayoutEffect(() => {
+    position();
+  });
+
+  useEffect(() => {
+    const viewport = activeSourceAnchor?.viewport;
+    let frame = 0;
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        position();
+      });
+    };
+    viewport?.addEventListener("scroll", schedule, { capture: true, passive: true });
+    window.addEventListener("resize", schedule);
+    return () => {
+      viewport?.removeEventListener("scroll", schedule, { capture: true });
+      window.removeEventListener("resize", schedule);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [activeSourceAnchor, position]);
+
+  // Outside click auto-commits dirty comment (T3 Code dismissal semantics), never silently losing notes.
+  useEffect(() => {
+    let settled = false;
+    const settleOutside = (target: EventTarget | null) => {
+      if (settled) return;
+      if (target instanceof Node && popupRef.current?.contains(target)) return;
+      const dismissal = resolveCitationCommentDismissal({
+        reason: "outside-press",
+        draft: draftRef.current,
+        savedComment: item.comment,
+      });
+      if (dismissal.kind === "keep-open") return;
+      if (target instanceof Element && target.closest(`[data-composer-quote="${item.id}"] [data-citation-comment-trigger]`)) {
+        if (dismissal.kind === "commit") onSave(dismissal.comment);
+        return;
+      }
+      settled = true;
+      if (dismissal.kind === "commit") onSave(dismissal.comment);
+      onClose(false);
+    };
+    const onPointerDown = (event: PointerEvent) => settleOutside(event.target);
+    const onMouseDown = (event: MouseEvent) => settleOutside(event.target);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      // If focus is inside the editor, the editor's own keydown handler handles Escape.
+      if (event.target instanceof Node && popupRef.current?.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (editorRef.current?.confirmDiscard()) return;
+      onCancel();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [item.id, item.comment, onSave, onCancel, onClose]);
+
+  const popover = (
+    <div
+      ref={popupRef}
+      role="dialog"
+      aria-label="Edit citation comment"
+      data-quote-comment-popover={item.id}
+      data-citation-comment-popover={item.id}
+      data-citation-anchor={activeSourceAnchor ? "source" : "chip"}
+      onPointerDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.stopPropagation()}
+      className="fixed z-50 w-[min(350px,calc(100vw-16px))] rounded-xl border border-line-2 bg-raised p-2.5 text-fg shadow-pop animate-pop-in"
+    >
+      <CitationCommentEditor
+        key={item.id}
+        citation={item}
+        inputRef={inputRef}
+        editorRef={editorRef}
+        disabled={disabled}
+        canSend={canSend}
+        onDraftChange={(next) => { draftRef.current = next; }}
+        onSubmit={(comment) => {
+          onSave(comment);
+          onClose(!isNew && !activeSourceAnchor);
+        }}
+        onSubmitAndSend={onSaveAndSend ? (comment) => {
+          onSaveAndSend(comment);
+          onClose(false);
+        } : undefined}
+        onCancel={onCancel}
+      />
+    </div>
+  );
+
+  return typeof document === "undefined" ? null : createPortal(popover, document.body);
+}
+
 /**
- * Compact wrapping strip of numbered citation chips above the composer input.
- * Clicking a chip opens an anchored popover to annotate, insert `[i]`, jump to source, or remove.
+ * T3 Code-style composer citation chips:
+ * - Compact `[ ❝ label  ✎  × ]` chip strip above the composer input
+ * - Clicking the label jumps to the cited message and pulses the exact quoted substring
+ * - Clicking the pencil opens the floating comment editor (anchored to the source if visible, else above the chip)
+ * - Clicking `Cite` in the transcript immediately opens the floating comment editor right beside the cited passage
  */
 export function ComposerQuotes({
   items,
   disabled = false,
+  activeEdit,
+  onActiveEditChange,
   onRemove,
   onUpdateComment,
-  onJumpToMessage,
-  onInsertReference,
-  onClosePopover,
+  onSaveAndSend,
+  onJumpToCitation,
+  onRestoreFocus,
 }: ComposerQuotesProps) {
-  const [openId, setOpenId] = useState<string | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const chipRefs = useRef(new Map<string, HTMLButtonElement>());
+  const [localEdit, setLocalEdit] = useState<ActiveCitationEdit | null>(null);
+  const controlled = onActiveEditChange !== undefined;
+  const edit = controlled ? (activeEdit ?? null) : localEdit;
+  const setEdit = controlled ? onActiveEditChange : setLocalEdit;
+  const chipRefs = useRef(new Map<string, HTMLLIElement>());
 
-  const activeIndex = openId ? items.findIndex((item) => item.id === openId) : -1;
-  const activeItem = activeIndex >= 0 ? items[activeIndex] : undefined;
-
-  useEffect(() => {
-    if (openId && activeIndex === -1) setOpenId(null);
-  }, [openId, activeIndex]);
+  const activeItem = edit ? items.find((item) => item.id === edit.quoteId) : undefined;
 
   useEffect(() => {
-    if (!openId) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpenId(null);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [openId]);
+    if (edit && !activeItem) setEdit(null);
+  }, [edit, activeItem, setEdit]);
+
+  const closeEditor = useCallback((restoreFocus: boolean) => {
+    setEdit(null);
+    if (restoreFocus) onRestoreFocus?.();
+  }, [setEdit, onRestoreFocus]);
+
+  const cancelEditor = useCallback(() => {
+    if (edit?.isNew && activeItem) {
+      onRemove(activeItem.id);
+    }
+    setEdit(null);
+    if (!edit?.sourceAnchor) onRestoreFocus?.();
+  }, [edit, activeItem, onRemove, setEdit, onRestoreFocus]);
+
+  const openEditorForChip = (item: ComposerQuote) => {
+    if (edit?.quoteId === item.id) {
+      setEdit(null);
+      return;
+    }
+    // If the cited message is currently visible on screen, anchor the editor beside it; else above the chip.
+    const chipEl = chipRefs.current.get(item.id);
+    const scope = chipEl?.closest("[data-chat-pane]") ?? document;
+    const found = findCitationSourceAnchor(scope, item);
+    let sourceAnchor: CitationSourceAnchor | undefined;
+    if (found) {
+      const vpBounds = found.viewport.getBoundingClientRect();
+      if (vpBounds.width > 0 && vpBounds.height > 0) {
+        const rect = resolveCommentAnchorRect(found);
+        if (rect.bottom > vpBounds.top && rect.top < vpBounds.bottom) {
+          sourceAnchor = found;
+        }
+      }
+    }
+    setEdit({ quoteId: item.id, isNew: false, sourceAnchor });
+  };
 
   if (!items.length) return null;
 
-  const closeAndRestoreFocus = (id?: string) => {
-    setOpenId(null);
-    if (onClosePopover) {
-      onClosePopover();
-    } else if (id) {
-      chipRefs.current.get(id)?.focus({ preventScroll: true });
-    }
-  };
-
   return (
-    <div ref={rootRef} className="relative px-3 pt-2.5 pb-1">
-      {activeItem && (
-        <CitationCommentPopover
+    <div className="relative px-3 pt-2.5 pb-1">
+      {activeItem && edit && (
+        <FloatingCitationCommentPopover
+          key={activeItem.id}
           item={activeItem}
-          index={activeIndex}
-          total={items.length}
+          isNew={edit.isNew}
+          sourceAnchor={edit.sourceAnchor}
+          chipElement={chipRefs.current.get(activeItem.id)}
           disabled={disabled}
+          canSend={Boolean(onSaveAndSend)}
           onSave={(comment) => onUpdateComment(activeItem.id, comment)}
-          onRemove={() => onRemove(activeItem.id)}
-          onJumpToMessage={onJumpToMessage}
-          onInsertReference={onInsertReference}
-          onClose={() => closeAndRestoreFocus(activeItem.id)}
+          onSaveAndSend={onSaveAndSend ? (comment) => onSaveAndSend(activeItem.id, comment) : undefined}
+          onCancel={cancelEditor}
+          onClose={closeEditor}
         />
       )}
       <ul aria-label="Quotes" className="flex max-h-[120px] flex-wrap items-center gap-1.5 overflow-y-auto">
-        {items.map((item, idx) => {
-          const isOpen = openId === item.id;
+        {items.map((item) => {
+          const isOpen = edit?.quoteId === item.id;
           const hasComment = !!item.comment?.trim();
-          const snippet = item.text.replace(/\s+/g, " ").trim();
+          const label = citationLabel(item);
+          const tooltip = hasComment ? `${item.text}\nComment: ${item.comment}` : item.text;
+          const canJump = Boolean(item.messageId && onJumpToCitation);
           return (
             <li
               key={item.id}
+              ref={(node) => {
+                if (node) chipRefs.current.set(item.id, node);
+                else chipRefs.current.delete(item.id);
+              }}
               data-composer-quote={item.id}
+              data-citation-chip="true"
               data-has-comment={hasComment ? "true" : undefined}
               data-active={isOpen || undefined}
               className={cx(
-                "inline-flex max-w-full min-w-0 items-center gap-1 rounded-lg border bg-field/80 py-0.5 pr-1 pl-1.5 transition-colors animate-fade-in",
+                "inline-flex max-w-full min-w-0 items-center gap-0.5 rounded-lg border bg-field/80 py-0.5 pr-1 pl-2 text-xs transition-colors animate-fade-in",
                 isOpen
-                  ? "border-info/60 bg-info-soft/40"
+                  ? "border-info/60 bg-info-soft/40 text-fg"
                   : hasComment
-                    ? "border-info/35 hover:border-info/55 hover:bg-hover/70"
-                    : "border-line hover:border-line-2 hover:bg-hover/70",
+                    ? "border-info/35 text-fg-2 hover:border-info/55 hover:bg-hover/70"
+                    : "border-line text-fg-2 hover:border-line-2 hover:bg-hover/70",
               )}
             >
               <button
-                ref={(node) => {
-                  if (node) chipRefs.current.set(item.id, node);
-                  else chipRefs.current.delete(item.id);
-                }}
                 type="button"
+                data-citation-chip-jump
+                disabled={disabled}
+                aria-label={`View cited text: ${label}`}
+                title={canJump ? `${tooltip}\n\nClick to jump to source` : tooltip}
+                onClick={() => {
+                  if (canJump) onJumpToCitation?.(item);
+                  else openEditorForChip(item);
+                }}
+                className="inline-flex min-w-0 items-center gap-1.5 py-0.5 pr-0.5 text-left outline-none hover:text-fg"
+              >
+                <Quote size={11} aria-hidden className={cx("shrink-0", hasComment ? "text-info" : "text-fg-3")} />
+                <span className="min-w-0 max-w-[200px] truncate">{label}</span>
+              </button>
+              <button
+                type="button"
+                data-citation-comment-trigger="true"
                 disabled={disabled}
                 aria-expanded={isOpen}
                 aria-haspopup="dialog"
-                title={hasComment ? `${item.text}\nNote: ${item.comment}` : item.text}
-                onClick={() => setOpenId((prev) => (prev === item.id ? null : item.id))}
-                className="flex min-w-0 items-center gap-1.5 text-left outline-none"
-              >
-                <span
-                  data-quote-index
-                  className="grid size-4 shrink-0 place-items-center rounded bg-info-soft text-[10px] font-semibold text-info tnum"
-                >
-                  {idx + 1}
-                </span>
-                {item.author && <span className="shrink-0 text-2xs font-medium text-fg-3">{item.author}</span>}
-                <span className="min-w-0 max-w-[180px] truncate text-xs text-fg-2">{snippet}</span>
-                {hasComment && (
-                  <MessageSquareText
-                    size={11}
-                    aria-hidden
-                    data-quote-note-indicator
-                    className="shrink-0 text-info"
-                  />
+                aria-label={hasComment ? "Edit citation comment" : "Add comment to citation"}
+                title={hasComment ? "Edit comment" : "Add comment"}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openEditorForChip(item);
+                }}
+                className={cx(
+                  "grid size-[18px] shrink-0 place-items-center rounded text-fg-3 transition-colors hover:bg-hover hover:text-fg disabled:opacity-35",
+                  (isOpen || hasComment) && "text-info",
                 )}
+              >
+                <Pencil size={10} aria-hidden />
               </button>
               <button
                 type="button"
                 aria-label="Remove quote"
                 title="Remove quote"
                 disabled={disabled}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (openId === item.id) setOpenId(null);
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (edit?.quoteId === item.id) setEdit(null);
                   onRemove(item.id);
                 }}
                 className="grid size-[18px] shrink-0 place-items-center rounded-full text-fg-3 transition-colors hover:bg-hover hover:text-fg disabled:opacity-35"
               >
-                <X size={11} />
+                <X size={11} aria-hidden />
               </button>
             </li>
           );

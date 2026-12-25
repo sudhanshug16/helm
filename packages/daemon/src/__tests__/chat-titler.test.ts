@@ -45,6 +45,8 @@ describe("shouldAutoTitle", () => {
     expect(shouldAutoTitle(thread({ title: "Ask · Slack", taskId: "tsk_00000000000000000000000001" as Thread["taskId"] }), msg)).toBe(false);
     expect(shouldAutoTitle(thread({ title: "", handoff: { skill: "browser" } as unknown as Thread["handoff"] }), msg)).toBe(false);
     expect(shouldAutoTitle(thread({ title: "" }), "<helm_point_context>only context</helm_point_context>")).toBe(false);
+    expect(shouldAutoTitle(thread({ title: "" }), "<helm_citations>\n[{\"text\":\"quoted\"}]\n</helm_citations>")).toBe(false);
+    expect(shouldAutoTitle(thread({ title: "New chat" }), "Fix retry loop\n\n<helm_citations>\n[{\"text\":\"quoted\"}]\n</helm_citations>")).toBe(true);
   });
 });
 

@@ -30,7 +30,7 @@ const PROMPT_MAX_CHARS = 4_000;
 const SOURCE_TITLE = /^(?:Point & )?Ask · (.*)$/i;
 const PLACEHOLDER_TITLES = new Set(["", "new chat", "main"]);
 const JUNK_TITLES = new Set(["untitled", "untitled chat", "new chat", "chat", "title", "main", "conversation", "new conversation", "none", "n/a", "null"]);
-const CONTEXT_BLOCKS = /<(helm_point_context|helm_view_context)>[\s\S]*?(?:<\/\1>|$)/gi;
+const CONTEXT_BLOCKS = /<(helm_point_context|helm_view_context|helm_citations)>[\s\S]*?(?:<\/\1>|$)/gi;
 
 export const CHAT_TITLE_SYSTEM = `You write the title for a chat in Helm, the owner's personal assistant, from the owner's first message.
 

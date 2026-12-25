@@ -37,6 +37,7 @@ function activeChatPane(): HTMLElement | undefined {
 export function chatPaneForTyping(event: KeyboardEvent): HTMLElement | undefined {
   if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return undefined;
   if (event.key.length !== 1 || isEditing(event.target)) return undefined;
+  if (within(event.target, "[data-citation-comment-popover], [data-quote-popover]")) return undefined;
   if (event.key === " " && within(event.target, SPACE_ACTIVATED)) return undefined;
   if (useHelmStore.getState().overlayModalCount > 0 || document.querySelector("dialog[open]")) return undefined;
   const pane = activeChatPane();

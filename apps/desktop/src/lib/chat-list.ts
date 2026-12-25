@@ -1,4 +1,5 @@
 import { redactChatDebugText, type Attachment, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { citationSummaryText, parseMessageCitations } from "./composer-quotes";
 import { perArray } from "./per-array";
 
 /** The Chats rail filter (`Recent` | `Unread` | `Archived`). */
@@ -18,9 +19,14 @@ export function earliestOwnerMessage(messages: readonly ThreadMessage[] | undefi
   return first?.content;
 }
 
-/** Drop the attached `<helm_point_context>` / `<helm_view_context>` blocks (closed or trailing) from a message. */
+/** Drop the attached `<helm_point_context>`, `<helm_view_context>`, and `<helm_citations>` blocks from a message. */
 export function stripHelmContext(content: string): string {
-  return content.replace(/<helm_(point|view)_context>[\s\S]*?(?:<\/helm_\1_context>|$)/g, "");
+  const withoutScreen = content.replace(/<helm_(point|view)_context>[\s\S]*?(?:<\/helm_\1_context>|$)/g, "");
+  const parsed = parseMessageCitations(withoutScreen);
+  if (parsed.citations.length) {
+    return parsed.body.trim() || citationSummaryText(parsed.citations);
+  }
+  return withoutScreen.replace(/<helm_citations>[\s\S]*?(?:<\/helm_citations>|$)/g, "");
 }
 
 /** A chat's list title: the live task title for task threads, else its own title or first question. */

@@ -265,18 +265,16 @@ describe("ChatPane shell polish", () => {
       // Context window ring gauge was removed from Composer.
       expect(composerForm.querySelector("[data-context-ring]")).toBeNull();
 
-      // Clicking a quote chip opens the popover and "Jump to source" scrolls + flashes the message node.
+      // Clicking a quote chip jumps directly to the source message and highlights it.
       const targetNode = document.getElementById(msgId)!;
       let scrolled = 0;
       targetNode.scrollIntoView = () => { scrolled++; };
-      const chipBtn = composerForm.querySelector<HTMLButtonElement>("[data-composer-quote] button")!;
-      await click(chipBtn);
-      const jumpBtn = [...composerForm.querySelectorAll("button")].find((b) => b.textContent?.includes("Jump to source"))!;
-      expect(jumpBtn).toBeTruthy();
-      await click(jumpBtn);
+      const chipJumpBtn = composerForm.querySelector<HTMLButtonElement>("[data-composer-quote] [data-citation-chip-jump]")!;
+      expect(chipJumpBtn).toBeTruthy();
+      await click(chipJumpBtn);
       expect(scrolled).toBe(1);
+      expect(targetNode.dataset.citationHighlighted).toBe("true");
       expect(targetNode.classList.contains("jump-highlight")).toBe(true);
-      expect(targetNode.classList.contains("ring-2")).toBe(true);
     } finally {
       await dom.cleanup();
       clearAllQuoteDrafts();

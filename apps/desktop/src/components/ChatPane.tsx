@@ -3,7 +3,8 @@ import { Globe, Link2, X } from "lucide-react";
 import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
-import { addQuoteDraft, moveQuoteDrafts, useQuoteDrafts } from "../lib/composer-quotes";
+import { pulseCitationHighlight } from "../lib/citation-highlight";
+import { addQuoteDraft, moveQuoteDrafts, type MessageCitation } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
@@ -12,6 +13,7 @@ import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunB
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork } from "./BackgroundWork";
 import { useDismiss } from "./BrowserTabMenu";
+import type { ActiveCitationEdit } from "./ComposerQuotes";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { selectThreadSecretRequests } from "./SecretRequestCard";
 import { ThreadMessages } from "./ThreadMessages";
@@ -91,9 +93,6 @@ export type ChatPaneSendOptions = {
 
 const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadAttachment(file, signal);
 
-const JUMP_FLASH_CLASSES = ["jump-highlight", "ring-2", "ring-info/50", "bg-info-soft"] as const;
-const JUMP_FLASH_MS = 1600;
-
 /**
  * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task
  * sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
@@ -157,7 +156,8 @@ export function ChatPane({
   const empty = typeof emptyState === "function" ? emptyState({ attached }) : emptyState;
 
   const draftKey = composerDraftKey(threadId, composerKey);
-  const quotes = useQuoteDrafts(draftKey);
+  const [activeCitationEdit, setActiveCitationEdit] = useState<ActiveCitationEdit | null>(null);
+  useEffect(() => { setActiveCitationEdit(null); }, [draftKey, composerKey]);
   const latest = useRef({ composerKey, draftKey });
   latest.current = { composerKey, draftKey };
 
@@ -191,27 +191,20 @@ export function ChatPane({
 
   const pane = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
-  const flash = useRef<{ node: HTMLElement; timer: ReturnType<typeof setTimeout> } | undefined>(undefined);
-  const clearFlash = useCallback(() => {
-    if (!flash.current) return;
-    clearTimeout(flash.current.timer);
-    flash.current.node.classList.remove(...JUMP_FLASH_CLASSES);
-    flash.current = undefined;
+  const clearHighlightRef = useRef<(() => void) | undefined>(undefined);
+  const clearHighlight = useCallback(() => {
+    clearHighlightRef.current?.();
+    clearHighlightRef.current = undefined;
   }, []);
-  useEffect(() => clearFlash, [clearFlash]);
+  useEffect(() => clearHighlight, [clearHighlight]);
 
-  const jumpToMessage = useCallback((messageId: string) => {
-    const node = document.getElementById(messageId);
+  const jumpToCitation = useCallback((citation: MessageCitation) => {
+    if (!citation.messageId) return;
+    const node = document.getElementById(citation.messageId);
     if (!node || (pane.current && !pane.current.contains(node))) return;
-    node.scrollIntoView?.({ behavior: "smooth", block: "center" });
-    clearFlash();
-    node.classList.add(...JUMP_FLASH_CLASSES);
-    const timer = setTimeout(() => {
-      node.classList.remove(...JUMP_FLASH_CLASSES);
-      if (flash.current?.node === node) flash.current = undefined;
-    }, JUMP_FLASH_MS);
-    flash.current = { node, timer };
-  }, [clearFlash]);
+    clearHighlight();
+    clearHighlightRef.current = pulseCitationHighlight({ source: node, citation });
+  }, [clearHighlight]);
 
   const focusComposer = () => {
     const input = composerInput.current;
@@ -248,7 +241,9 @@ export function ChatPane({
       hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
       actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
       bannerStack={bannerStack}
-      onJumpToMessage={jumpToMessage}
+      onJumpToCitation={jumpToCitation}
+      activeCitationEdit={activeCitationEdit}
+      onActiveCitationEditChange={setActiveCitationEdit}
       welcomeHalo={isCenteredWelcome}
       inputRef={composerInput} uploadFile={uploadFile} attachRef={attachFiles} send={deliver} />;
 
@@ -266,8 +261,11 @@ export function ChatPane({
     ) : <>
       {body ?? (threadId
         ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked}
-          stagedQuoteCount={quotes.items.length} hideRoutineTools={hideRoutineTools} showMinimap={showMinimap}
-          onQuote={readOnly || !draftKey ? undefined : (quote) => { addQuoteDraft(draftKey, quote); focusComposer(); }} />
+          hideRoutineTools={hideRoutineTools} showMinimap={showMinimap} onJumpToCitation={jumpToCitation}
+          onQuote={readOnly || !draftKey ? undefined : (quote, sourceAnchor) => {
+            const created = addQuoteDraft(draftKey, quote);
+            if (created) setActiveCitationEdit({ quoteId: created.id, isNew: true, sourceAnchor });
+          }} />
         : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
       <div {...composerDataAttrs} data-chat-pane-footer className="shrink-0 px-3 pb-3 sm:px-4">
         <div className="mx-auto flex w-full max-w-[740px] flex-col">

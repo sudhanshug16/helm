@@ -1,11 +1,29 @@
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
+import { captureTranscriptCitation, type CitationSourceAnchor } from "../lib/citation-highlight";
+import {
+  CITATION_MAX_TEXT_LENGTH,
+  citationLabel,
+  formatCitationsPlainText,
+  parseMessageCitations,
+  type ComposerQuote,
+  type MessageCitation,
+} from "../lib/composer-quotes";
 import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
+import {
+  isSelectionRectVisible,
+  observeSelectionActions,
+  resolveSelectionToolbarMaxWidth,
+  resolveSelectionToolbarPosition,
+  selectionClipRects,
+  type SelectionPoint,
+} from "../lib/selection-actions";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { formatToolCall, type ToolFormatKind } from "../lib/tool-format";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
@@ -538,22 +556,92 @@ export function RunUsage({ run, toolCount = 0, className }: {
 
 /** Small identity line above agent prose: avatar + name, no bold header noise. */
 function AuthorLine({ slug, name, system = false, live = false }: { slug?: string; name: string; system?: boolean; live?: boolean }) {
-  return <header className="mb-1.5 flex h-5 min-w-0 items-center gap-2">
+  return <header data-citation-exclude className="mb-1.5 flex h-5 min-w-0 items-center gap-2">
     <RoleAvatar slug={slug} size="sm" live={live} />
     <span className="truncate text-xs font-medium text-fg-2">{name}</span>
     {system && <Pill className="h-4 px-1">system</Pill>}
   </header>;
 }
 
+const flatCitationText = (text: string) => text.replace(/\s+/g, " ");
+
+/**
+ * Clickable quoted-passage card inside a sent owner message (modeled on T3 Code's `AssistantCitationEmbed`):
+ * recessed context snippet with highlighted `<mark>` excerpt, optional user comment directly underneath,
+ * and click-to-jump-and-pulse back to the exact cited substring in the transcript.
+ */
+function CitationResponseCard({
+  citation,
+  onJump,
+  leading,
+  trailing,
+}: {
+  citation: MessageCitation;
+  onJump?: (citation: MessageCitation) => void;
+  leading: boolean;
+  trailing: boolean;
+}) {
+  const hasContext = Boolean(citation.prefix || citation.suffix);
+  const label = citationLabel({ text: citation.text });
+  const clickable = Boolean(citation.messageId && onJump);
+  const preview = (
+    <span className="line-clamp-2 break-words">
+      {hasContext ? (
+        <>
+          {citation.prefix ? `…${flatCitationText(citation.prefix)}` : null}
+          <mark className="rounded-sm bg-[var(--c-citation-mark)] px-0.5 text-fg">
+            {flatCitationText(citation.text)}
+          </mark>
+          {citation.suffix ? `${flatCitationText(citation.suffix)}…` : null}
+        </>
+      ) : (
+        flatCitationText(citation.text)
+      )}
+    </span>
+  );
+  const cardClass = cx(
+    "block w-full min-w-0 rounded-lg bg-[var(--c-citation-card)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-fg-2 transition-colors",
+    clickable && "cursor-pointer hover:bg-[var(--c-citation-card-hover)] focus-visible:outline-2 focus-visible:outline-line-2",
+  );
+  return (
+    <span
+      data-citation-card
+      data-citation-exclude
+      className={cx("block min-w-0", !leading && "mt-2.5", !trailing && "mb-2.5")}
+    >
+      {clickable ? (
+        <button
+          type="button"
+          data-citation-jump
+          aria-label={`Go to quoted message: ${label}`}
+          title={citation.author ? `Jump to ${citation.author}'s message` : "Jump to quoted message"}
+          onClick={() => onJump?.(citation)}
+          className={cardClass}
+        >
+          {preview}
+        </button>
+      ) : (
+        <span className={cardClass}>{preview}</span>
+      )}
+      {citation.comment && (
+        <span data-citation-comment className="mt-1.5 block whitespace-pre-wrap text-[14px] leading-[1.55] text-fg">
+          {citation.comment}
+        </span>
+      )}
+    </span>
+  );
+}
+
 /**
  * One transcript message in Helm's single chat layout (the same everywhere: ⌘J, Chat, Board task sheet,
  * background work): owner turns as right-aligned soft bubbles, agent / system turns as editorial prose.
  */
-export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, onFork, hideToolCalls = false, continued = false, runToolCount }: {
+export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, onFork, onJumpToCitation, hideToolCalls = false, continued = false, runToolCount }: {
   message: ThreadMessage; fallbackSlug?: string; focused: boolean;
   /** Set on a run's last message: show that run's token readout (with this many tool calls in its tooltip). */
   runToolCount?: number;
   onFork?: (message: ThreadMessage) => Promise<unknown>;
+  onJumpToCitation?: (citation: MessageCitation) => void;
   hideToolCalls?: boolean;
   /** Same author as the previous message: skip the identity line. */
   continued?: boolean;
@@ -564,13 +652,16 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const usage = <RunUsage run={run} toolCount={runToolCount} />;
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
-  const { tabRef, body, viewContext, pointContext } = useMemo(() => {
-    if (!owner) return { tabRef: undefined, body: message.content, viewContext: undefined, pointContext: undefined };
+  const { tabRef, body, citations, viewContext, pointContext } = useMemo(() => {
+    if (!owner) return { tabRef: undefined, body: message.content, citations: [] as MessageCitation[], viewContext: undefined, pointContext: undefined };
     const point = parsePointContext(message.content);
     const talk = parseTalkToAgentContext(point.body);
     const parsed = parseMessageTabContext(talk.body);
+    const cited = parseMessageCitations(parsed.body);
     return {
-      ...parsed,
+      tabRef: parsed.tabRef,
+      body: cited.body,
+      citations: cited.citations,
       viewContext: talk.context ? { context: talk.context, summary: talk.summary } : undefined,
       pointContext: point.context ? { context: point.context, summary: point.summary, viewing: point.viewing } : undefined,
     };
@@ -584,28 +675,39 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   if (isT3CodeEvent(message) || isHandoffResult(message)) return <T3CodeEventRow message={message} focused={focused} />;
 
   if (owner) {
+    const copyText = citations.length ? formatCitationsPlainText(citations, body) : body;
+    const hasBubble = citations.length > 0 || Boolean(body.trim());
     // Owner turns: a soft right-aligned bubble; context rides along as small pills.
-    return <article id={message.id} data-message-role="owner" data-message-author={message.authorType === "team_member" ? authorName : undefined}
-      className={cx("group/msg flex min-w-0 flex-col items-end", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
+    return <article id={message.id} tabIndex={-1} data-citation-source={message.id} data-message-role="owner" data-message-author={message.authorType === "team_member" ? authorName : undefined}
+      className={cx("group/msg flex min-w-0 flex-col items-end outline-none", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
       <div className={cx("flex min-w-0 flex-col items-end gap-1.5", "max-w-[85%]")}>
-        {message.authorType === "team_member" && <span className="px-1 text-2xs font-medium text-fg-3">{authorName}</span>}
+        {message.authorType === "team_member" && <span data-citation-exclude className="px-1 text-2xs font-medium text-fg-3">{authorName}</span>}
         {tabRef && <TabRefChip tabRef={tabRef} className="" />}
-        {body.trim() && <div data-owner-bubble
+        {hasBubble && <div data-owner-bubble
           className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-3.5 py-2 text-fg">
-          <Markdown content={body} className="markdown-chat" cached />
+          {citations.map((citation, idx) => (
+            <CitationResponseCard
+              key={citation.id ?? idx}
+              citation={citation}
+              onJump={onJumpToCitation}
+              leading={idx === 0}
+              trailing={idx === citations.length - 1 && !body.trim()}
+            />
+          ))}
+          {body.trim() && <Markdown content={body} className="markdown-chat" cached />}
         </div>}
         {pointContext && <ContextChip kind="point" context={pointContext} />}
         {viewContext && <ContextChip kind="view" context={viewContext} />}
         {attachments}
       </div>
       {toolCalls}
-      <MessageActions align="end" className="mt-1" copyText={body} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
+      <MessageActions align="end" className="mt-1" copyText={copyText} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
     </article>;
   }
 
   // Agent / system turns: editorial full-width prose, no bubble.
-  return <article id={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
-    className={cx("group/msg flex min-w-0 flex-col", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
+  return <article id={message.id} tabIndex={-1} data-citation-source={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
+    className={cx("group/msg flex min-w-0 flex-col outline-none", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
     {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
     {toolCalls}
     {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" cached />}
@@ -779,135 +881,252 @@ export function selectStreamSignal(threadId?: ThreadId) {
 
 export interface TranscriptSelection { text: string; rect: DOMRect; author?: string; messageId?: string }
 
-const ROLE_AUTHORS: Record<string, string> = { owner: "You", agent: "Helm" };
-
-/** Whether any of the text in `range` is inside `node`. */
-function rangeHasTextIn(range: Range, node: Element): boolean {
-  if (!range.intersectsNode(node)) return false;
-  const part = document.createRange();
-  part.selectNodeContents(node);
-  // `START_TO_START` (0) / `END_TO_END` (2): narrow the message down to the selected part.
-  if (range.compareBoundaryPoints(0, part) > 0) part.setStart(range.startContainer, range.startOffset);
-  if (range.compareBoundaryPoints(2, part) < 0) part.setEnd(range.endContainer, range.endOffset);
-  return !!part.toString().trim();
-}
-
 /** The message text selected inside the transcript `container`, with where it is on screen and who wrote it. */
 export function extractTranscriptSelection(container: HTMLElement): TranscriptSelection | undefined {
-  const selection = window.getSelection();
-  const text = selection?.toString().trim();
-  if (!selection || selection.isCollapsed || !selection.rangeCount || !text) return undefined;
-  const range = selection.getRangeAt(0);
-  if (!container.contains(range.commonAncestorContainer)) return undefined;
-  for (const node of [range.startContainer, range.endContainer]) {
-    const element = node instanceof Element ? node : node.parentElement;
-    if (element?.closest("input, textarea, [contenteditable], [data-composer]")) return undefined;
-  }
-  const messages = [...container.querySelectorAll<HTMLElement>("article[data-message-role]")].filter((article) => rangeHasTextIn(range, article));
-  const first = messages[0];
-  if (!first) return undefined;
-  const authorOf = (article: HTMLElement) => article.dataset.messageAuthor ?? ROLE_AUTHORS[article.dataset.messageRole ?? ""];
-  const author = authorOf(first);
-  const bounds = range.getBoundingClientRect();
+  const captured = captureTranscriptCitation(container, window.getSelection());
+  if (!captured) return undefined;
+  const bounds = captured.range.getBoundingClientRect();
   return {
-    text,
-    rect: bounds.width || bounds.height ? bounds : range.getClientRects()[0] ?? bounds,
-    // A selection across several authors belongs to none of them.
-    ...(author && messages.every((article) => authorOf(article) === author) && { author }),
-    ...(first.id && { messageId: first.id }),
+    text: captured.selector.text,
+    rect: bounds.width || bounds.height ? bounds : captured.range.getClientRects?.()[0] ?? bounds,
+    ...(captured.author && { author: captured.author }),
+    ...(captured.messageId && { messageId: captured.messageId }),
   };
 }
 
-export type QuoteHandler = (quote: { text: string; author?: string; messageId?: string }) => void;
+export type QuoteHandler = (
+  quote: Omit<ComposerQuote, "id">,
+  sourceAnchor?: CitationSourceAnchor,
+) => void;
 
-const QUOTE_BUTTON = { width: 78, wideWidth: 98, height: 30, gap: 8, margin: 6 };
-
-/** Floats a "Quote" button over text selected in the transcript (`scroller`), positioned within its parent. */
-function QuotePopover({ scroller, onQuote, stagedQuoteCount = 0 }: {
-  scroller: RefObject<HTMLDivElement | null>; onQuote: QuoteHandler; stagedQuoteCount?: number;
+/**
+ * Cursor-anchored selection toolbar modeled directly on T3 Code's `AssistantSelectionToolbar`:
+ * - Places `Cite` right under mouse drag release (`RELEASE_INSET`), or above/below the message edge
+ *   for double/triple-click, keyboard, touch, or scroll-restore
+ * - Portal-mounted `fixed z-50` so transcript overflow never clips it
+ * - `restoreAfterScroll`, `Tab` focus, `⌘⇧Q` / `Ctrl+Shift+Q` cite shortcut, `Esc` dismiss
+ * - Captures `clickedAt` relative to the source article so the floating comment editor opens right in place
+ */
+function SelectionCiteToolbar({ scroller, onQuote }: {
+  scroller: RefObject<HTMLDivElement | null>;
+  onQuote: QuoteHandler;
 }) {
-  const [shown, setShown] = useState<TranscriptSelection & { left: number; top: number }>();
-  const buttonWidth = stagedQuoteCount > 0 ? QUOTE_BUTTON.wideWidth : QUOTE_BUTTON.width;
+  const [selection, setSelection] = useState<{
+    quote: Omit<ComposerQuote, "id">;
+    sourceAnchor: CitationSourceAnchor;
+    placement: Pick<
+      Parameters<typeof resolveSelectionToolbarPosition>[0],
+      "bounds" | "selection" | "anchorLeft" | "release"
+    >;
+  } | null>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const citeButtonRef = useRef<HTMLButtonElement>(null);
+  const actionsRef = useRef<ReturnType<typeof observeSelectionActions> | null>(null);
+  const onQuoteRef = useRef(onQuote);
+  onQuoteRef.current = onQuote;
+
+  useLayoutEffect(() => {
+    const toolbar = toolbarRef.current;
+    if (!toolbar || !selection) return;
+    const viewport = { width: window.innerWidth || 1024, height: window.innerHeight || 768 };
+    toolbar.style.left = "0px";
+    const maxWidth = resolveSelectionToolbarMaxWidth({ bounds: selection.placement.bounds, viewport });
+    if (maxWidth > 0) toolbar.style.maxWidth = `${maxWidth}px`;
+    const position = resolveSelectionToolbarPosition({
+      ...selection.placement,
+      size: { width: toolbar.offsetWidth || 72, height: toolbar.offsetHeight || 34 },
+      viewport,
+    });
+    toolbar.style.left = `${position.x}px`;
+    toolbar.style.top = `${position.y}px`;
+  });
+
   useEffect(() => {
-    const node = scroller.current;
-    if (!node) return;
-    let selecting = false;
-    const hide = () => setShown(undefined);
-    const update = () => {
-      const selection = extractTranscriptSelection(node);
-      if (!selection) return hide();
-      const { rect } = selection;
-      const { height, gap, margin } = QUOTE_BUTTON;
-      const area = node.getBoundingClientRect();
-      const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
-      const above = rect.top - area.top - height - gap;
-      setShown({
-        ...selection,
-        left: clamp(rect.left + rect.width / 2 - area.left, buttonWidth / 2 + margin, area.width - buttonWidth / 2 - margin),
-        top: clamp(above >= margin ? above : rect.bottom - area.top + gap, margin, area.height - height - margin),
+    const viewport = scroller.current;
+    if (!viewport) return;
+    const clear = () => setSelection(null);
+    const update = (release: SelectionPoint | null) => {
+      const captured = captureTranscriptCitation(viewport, window.getSelection());
+      if (!captured) {
+        clear();
+        return;
+      }
+      const rect = captured.range.getBoundingClientRect();
+      const viewportRect = viewport.getBoundingClientRect();
+      const hasLayout = viewportRect.width > 0 && viewportRect.height > 0;
+      if (hasLayout) {
+        if (!isSelectionRectVisible(rect, [viewportRect])) {
+          clear();
+          return;
+        }
+        const common = captured.range.commonAncestorContainer;
+        const walker = document.createTreeWalker(common, NodeFilter.SHOW_TEXT);
+        let node: Node | null = common.nodeType === Node.TEXT_NODE ? common : walker.nextNode();
+        let visible = false;
+        for (; node && !visible; node = walker.nextNode()) {
+          if (!captured.range.intersectsNode(node)) continue;
+          if (node.parentElement && getComputedStyle(node.parentElement).userSelect === "none") continue;
+          const fragment = document.createRange();
+          fragment.selectNodeContents(node);
+          if (node === captured.range.startContainer) fragment.setStart(node, captured.range.startOffset);
+          if (node === captured.range.endContainer) fragment.setEnd(node, captured.range.endOffset);
+          if (!fragment.toString().trim()) continue;
+          const lines = Array.from(fragment.getClientRects());
+          if (!lines.some((line) => isSelectionRectVisible(line, [viewportRect]))) continue;
+          const clips = [viewportRect, ...selectionClipRects(node.parentElement, viewport)];
+          visible = lines.some((line) => isSelectionRectVisible(line, clips));
+        }
+        if (!visible) {
+          clear();
+          return;
+        }
+      }
+      setSelection({
+        sourceAnchor: { source: captured.source, range: captured.range, viewport },
+        quote: {
+          text: captured.selector.text,
+          start: captured.selector.start,
+          end: captured.selector.end,
+          prefix: captured.selector.prefix,
+          suffix: captured.selector.suffix,
+          ...(captured.author && { author: captured.author }),
+          ...(captured.messageId && { messageId: captured.messageId }),
+        },
+        placement: {
+          bounds: viewportRect,
+          selection: rect,
+          anchorLeft: captured.source.getBoundingClientRect().left,
+          release,
+        },
       });
     };
-    // While the mouse is still selecting, wait for it to be released.
-    const mousedown = (event: MouseEvent) => { if (event.button === 0) { selecting = true; hide(); } };
-    const mouseup = () => { selecting = false; update(); };
-    const selectionchange = () => { if (!selecting) update(); };
-    const keyup = (event: KeyboardEvent) => { if (event.key !== "Escape") update(); };
-    node.addEventListener("mousedown", mousedown);
-    node.addEventListener("keyup", keyup);
-    node.addEventListener("scroll", hide, true);
-    // The mouse is often released outside the transcript.
-    document.addEventListener("mouseup", mouseup);
-    document.addEventListener("selectionchange", selectionchange);
-    window.addEventListener("resize", hide);
-    return () => {
-      node.removeEventListener("mousedown", mousedown);
-      node.removeEventListener("keyup", keyup);
-      node.removeEventListener("scroll", hide, true);
-      document.removeEventListener("mouseup", mouseup);
-      document.removeEventListener("selectionchange", selectionchange);
-      window.removeEventListener("resize", hide);
-    };
-  }, [scroller, buttonWidth]);
 
-  const quoteSelection = useCallback(() => {
-    if (!shown) return;
-    const picked = shown;
-    setShown(undefined);
-    // Before `onQuote` focuses the composer: clearing the selection afterwards would take its caret away.
-    window.getSelection()?.removeAllRanges();
-    onQuote({ text: picked.text, ...(picked.author && { author: picked.author }), ...(picked.messageId && { messageId: picked.messageId }) });
-  }, [shown, onQuote]);
+    const actions = observeSelectionActions({
+      element: viewport,
+      getActionElement: () => toolbarRef.current,
+      restoreAfterScroll: true,
+      immediateMultiClick: true,
+      onSelection: update,
+      onDismiss: clear,
+    });
+    actionsRef.current = actions;
+    document.addEventListener("selectionchange", actions.selectionChanged);
+    return () => {
+      document.removeEventListener("selectionchange", actions.selectionChanged);
+      actions.dispose();
+      actionsRef.current = null;
+    };
+  }, [scroller]);
 
   useEffect(() => {
-    if (!shown) return;
-    // Escape closes only this, not the task sheet around it; ⌘⇧Q / Ctrl+Shift+Q quotes immediately.
+    if (!selection) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      const toolbar = toolbarRef.current;
+      if (!toolbar || event.isComposing || event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        setShown(undefined);
+        actionsRef.current?.cancel();
+        setSelection(null);
         return;
       }
+      const citeButton = citeButtonRef.current;
       const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      if (mod && event.shiftKey && !event.altKey && (event.key.toLowerCase() === "q" || event.code === "KeyQ")) {
+      if (
+        citeButton &&
+        !citeButton.disabled &&
+        mod &&
+        event.shiftKey &&
+        !event.altKey &&
+        (event.key.toLowerCase() === "q" || event.code === "KeyQ")
+      ) {
         event.preventDefault();
         event.stopPropagation();
-        quoteSelection();
+        citeButton.click();
+        return;
+      }
+      if (
+        !toolbar.contains(event.target as Node) &&
+        event.key === "Tab" &&
+        !event.shiftKey &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey
+      ) {
+        const action = [...toolbar.querySelectorAll<HTMLButtonElement>("button")].find((btn) => !btn.disabled);
+        if (!action) return;
+        event.preventDefault();
+        event.stopPropagation();
+        action.focus({ preventScroll: true });
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [shown, quoteSelection]);
-  if (!shown) return null;
-  const label = stagedQuoteCount > 0 ? `Quote [${stagedQuoteCount + 1}]` : "Quote";
-  return <div data-quote-popover className="absolute z-20 -translate-x-1/2 animate-pop-in" style={{ left: shown.left, top: shown.top }}>
-    <button type="button" aria-label={stagedQuoteCount > 0 ? "Quote" : undefined}
-      title={isMac ? "Quote in your message (⌘⇧Q)" : "Quote in your message (Ctrl+Shift+Q)"}
-      onMouseDown={(e) => e.preventDefault()}
-      onClick={quoteSelection}
-      className="flex h-[30px] items-center gap-1.5 rounded-full border border-line-2 bg-raised px-3 text-xs font-medium text-fg-2 shadow-pop transition-colors hover:bg-hover hover:text-fg">
-      <Quote size={12} className="text-info" /> {label}</button>
-  </div>;
+  }, [selection]);
+
+  if (!selection || typeof document === "undefined") return null;
+
+  const tooLong = selection.quote.text.length > CITATION_MAX_TEXT_LENGTH;
+  const dismiss = () => {
+    actionsRef.current?.cancel();
+    setSelection(null);
+  };
+  const cite = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (tooLong) return;
+    let { sourceAnchor } = selection;
+    if (
+      event.detail > 0 &&
+      !("pointerType" in event.nativeEvent && (event.nativeEvent as PointerEvent).pointerType === "touch")
+    ) {
+      const sourceRect = sourceAnchor.source.getBoundingClientRect();
+      sourceAnchor = {
+        ...sourceAnchor,
+        clickedAt: { x: event.clientX - sourceRect.left, y: event.clientY - sourceRect.top },
+      };
+    }
+    const picked = selection.quote;
+    window.getSelection()?.removeAllRanges();
+    actionsRef.current?.reset();
+    setSelection(null);
+    onQuoteRef.current(picked, sourceAnchor);
+  };
+
+  return createPortal(
+    <div
+      ref={toolbarRef}
+      role="toolbar"
+      tabIndex={-1}
+      aria-label="Selection actions"
+      data-quote-popover
+      onPointerDown={(event) => event.preventDefault()}
+      onMouseDown={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          dismiss();
+        }
+      }}
+      className="fixed z-50 flex flex-wrap gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-fg shadow-pop"
+    >
+      <button
+        ref={citeButtonRef}
+        type="button"
+        disabled={tooLong}
+        data-cite-action={tooLong ? "disabled" : "enabled"}
+        aria-label={tooLong ? "Selection is too long to cite" : "Cite selection in composer"}
+        title={tooLong ? "Selection is too long to cite" : isMac ? "Cite selection (⌘⇧Q)" : "Cite selection (Ctrl+Shift+Q)"}
+        onMouseDown={(event) => event.preventDefault()}
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={cite}
+        className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-45"
+      >
+        <Quote size={12} aria-hidden className="text-info" />
+        {tooLong ? "Shorten selection" : "Cite"}
+      </button>
+    </div>,
+    document.body,
+  );
 }
 
 function isRoutineEventMessage(message: ThreadMessage): boolean {
@@ -928,18 +1147,18 @@ function isRoutineEventMessage(message: ThreadMessage): boolean {
  * compact tool groups, a tight centered column that reads the same at drawer and full-page widths.
  */
 export function ThreadMessages({
-  threadId, onFork, focusMessageId, emptyState, docked = false, onQuote,
-  stagedQuoteCount = 0, hideRoutineTools = false, showMinimap = true,
+  threadId, onFork, focusMessageId, emptyState, docked = false, onQuote, onJumpToCitation,
+  hideRoutineTools = false, showMinimap = true,
 }: {
   threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
   /** Replaces the default welcome when the thread has no messages yet. */
   emptyState?: ReactNode;
   /** A pinned panel (a task header) sits right above: extra top room + a soft top fade. */
   docked?: boolean;
-  /** Quote selected message text in a reply; without it, selecting text offers nothing. */
+  /** Cite selected message text in a reply; without it, selecting text offers nothing. */
   onQuote?: QuoteHandler;
-  /** Number of quotes currently staged in the composer (`Quote [N+1]` when > 0). */
-  stagedQuoteCount?: number;
+  /** Jump to and pulse-highlight a cited message passage when clicking a citation card. */
+  onJumpToCitation?: (citation: MessageCitation) => void;
   /** Hide routine completed tool groups and settled routine T3/handoff rows. */
   hideRoutineTools?: boolean;
   /** Render the right-edge timeline minimap when the thread has at least 4 conversational turns. */
@@ -1035,7 +1254,7 @@ export function ThreadMessages({
     const continued = message.authorType !== "owner" && (lastAuthor === key || (lastAuthor === AGENT_TURN && message.authorType === "agent"));
     lastAuthor = key;
     return <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
-      onFork={onFork} hideToolCalls continued={continued} runToolCount={runUsage.get(message.id)} />;
+      onFork={onFork} onJumpToCitation={onJumpToCitation} hideToolCalls continued={continued} runToolCount={runUsage.get(message.id)} />;
   });
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
 
@@ -1051,10 +1270,10 @@ export function ThreadMessages({
   </div>;
 
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">
-    <div ref={timeline} data-thread-transcript className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
+    <div ref={timeline} data-thread-transcript data-citation-viewport className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
       onScroll={() => measure(false)}><TranscriptResized value={measure}>{list}</TranscriptResized></div>
     {showMinimap && minimapMessages.length >= MINIMAP_MIN_TURNS && <TimelineMinimap messages={minimapMessages} scroller={timeline} activeId={focusMessageId} />}
-    {onQuote && <QuotePopover scroller={timeline} onQuote={onQuote} stagedQuoteCount={stagedQuoteCount} />}
+    {onQuote && <SelectionCiteToolbar scroller={timeline} onQuote={onQuote} />}
     {!atBottom && <button type="button" onClick={jumpToLatest} aria-label="Jump to latest message"
       className="absolute bottom-3 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised/80 pr-3.5 pl-3 text-xs font-medium text-fg-2 shadow-pop backdrop-blur-md transition-colors animate-rise-in hover:text-fg">
       <ArrowDown size={13} /> Jump to latest</button>}
