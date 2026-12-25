@@ -12,7 +12,7 @@ import { activePodName } from "../lib/pod-config";
 import { isBrowserPopoutTarget, popoutLabel, type PopoutTarget } from "../lib/popout";
 import { isEditing } from "../lib/presentation";
 import { useThemeEffect } from "../lib/theme";
-import { errorText, navTab, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { errorText, navTab, useHelmStore, type HelmState, partNames } from "../store/useHelmStore";
 import { handleBrowserShortcut, handleCopyUrlShortcut, macKeys, Toast, WindowControls, type ToastPlacement } from "./AppShell";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { popoutTabs, popoutTitlebarPad, showsHorizontalTabBar } from "./HorizontalTabBar";
@@ -129,16 +129,16 @@ export function popoutToastPlacement(state: HelmState, target: PopoutTarget, dia
 
 /** A section pop-out's title bar: drag region, section name, live pill, and Dock back into Helm. */
 function PopoutTitleBar({ target }: { target: PopoutTarget }) {
-  const { label, streamOnline, dockTarget, notify } = useHelmStore(useShallow((state) => ({
-    label: popoutLabel(target, state.webApps), streamOnline: state.streamOnline, dockTarget: state.dockTarget, notify: state.notify,
+  const { label, streamOnline, notLoaded, dockTarget, notify } = useHelmStore(useShallow((state) => ({
+    label: popoutLabel(target, state.webApps), streamOnline: state.streamOnline, notLoaded: state.notLoaded, dockTarget: state.dockTarget, notify: state.notify,
   })));
   const Icon = popoutTargetIcon(target);
   return <div data-drag-region data-popout-titlebar={target.key}
     className={cx("flex h-[40px] shrink-0 items-center gap-2 border-b border-line bg-rail", popoutTitlebarPad(platform))}>
     <Icon size={14} strokeWidth={1.8} className="shrink-0 text-fg-3" />
     <span className="truncate text-[13px] font-semibold text-fg">{label}</span>
-    <span className="flex h-5 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3" title={streamOnline ? "Live" : "Event stream reconnecting"}>
-      <Dot tone={streamOnline ? "ok" : "warn"} />{streamOnline ? "Live" : "Syncing"}
+    <span className="flex h-5 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3" title={notLoaded.length ? `Not loaded yet: ${partNames(notLoaded)}` : streamOnline ? "Live" : "Event stream reconnecting"}>
+      <Dot tone={streamOnline && !notLoaded.length ? "ok" : "warn"} />{streamOnline && !notLoaded.length ? "Live" : "Syncing"}
     </span>
     <div data-drag-region className="h-full flex-1" />
     <button type="button" data-dock-button={target.key} title="Dock back into Helm" aria-label="Dock back into Helm"

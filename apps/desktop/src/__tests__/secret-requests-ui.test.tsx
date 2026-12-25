@@ -64,13 +64,13 @@ describe("secret request store wiring", () => {
       connect: () => {}, close: () => {},
     }) as unknown as Parameters<typeof snapshot>[0];
 
-    const data = await snapshot(transport({
+    const { data } = await snapshot(transport({
       "secrets.requests.list": () => ({ items: [pending, secretRequest({ status: "submitted" })] }),
     }), new AbortController().signal);
     expect(data.secretRequests).toEqual([pending]);
     expect(calls.find((item) => item.method === "secrets.requests.list")?.params).toEqual({ status: ["pending"] });
 
-    const old = await snapshot(transport({}), new AbortController().signal);
+    const { data: old } = await snapshot(transport({}), new AbortController().signal);
     expect(old.secretRequests).toBeUndefined();
     expect(old.roles).toEqual([role]);
   });

@@ -24,10 +24,10 @@ describe("default agent in the store", () => {
       },
       callSystem: async (method: string) => { throw new Error(`unavailable: ${method}`); },
     }) as unknown as Parameters<typeof snapshot>[0];
-    const data = await snapshot(rpc(builder.id), new AbortController().signal);
+    const { data } = await snapshot(rpc(builder.id), new AbortController().signal);
     expect(data.roles.map((r) => r.id)).toEqual([main.id, builder.id]);
     expect(data.defaultRoleId).toBe(builder.id);
-    expect((await snapshot(rpc(), new AbortController().signal)).defaultRoleId).toBeUndefined();
+    expect((await snapshot(rpc(), new AbortController().signal)).data.defaultRoleId).toBeUndefined();
   });
 
   test("agent.default_changed updates (and clears) the default", () => {
