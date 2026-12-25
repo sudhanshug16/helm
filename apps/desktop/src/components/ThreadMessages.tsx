@@ -417,7 +417,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
         {tabRef && <TabRefChip tabRef={tabRef} className="" />}
         {body.trim() && <div data-owner-bubble
           className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-3.5 py-2 text-fg">
-          <Markdown content={body} className="markdown-chat" />
+          <Markdown content={body} className="markdown-chat" cached />
         </div>}
         {pointContext && <PointContextChip context={pointContext} className="flex flex-col items-end" />}
         {viewContext && <ViewContextChip context={viewContext} className="flex flex-col items-end" />}
@@ -432,7 +432,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   return <article id={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
     className={cx("group/msg flex min-w-0 flex-col", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
     {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
-    {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" />}
+    {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" cached />}
     {toolCalls}
     {attachments}
     <div className="mt-1 flex h-6 items-center">
