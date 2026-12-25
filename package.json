@@ -16,6 +16,8 @@
     "dev:daemon": "bun run --filter '@helm/daemon' dev",
     "dev:desktop": "bun run --filter '@helm/desktop' dev",
     "build": "bun run --filter '*' build",
+    "check": "bun scripts/check.ts",
+    "check:changed": "bun scripts/check.ts --changed",
     "test": "bun test",
     "typecheck": "bun run --filter '*' typecheck"
   },

@@ -122,6 +122,8 @@ create an agent with the *ACP (Local Agent Harness)* provider. Direct API provid
 | `bun run build`      | Build every workspace that defines `build`        |
 | `bun run test`       | `bun test` across the repo                        |
 | `bun run typecheck`  | `tsc --noEmit` in every workspace                 |
+| `bun run check`      | Typecheck, then all tests; full logs in `node_modules/.cache/check` |
+| `bun run check:changed` | The same, with only the tests your changes affect |
 
 ### Apps (Studio pilot)
 
