@@ -37,6 +37,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   let sequence = 0;
   const sockets = new Set<ServerWebSocket<unknown>>();
   let updateStatus: MeshUpdateStatus | undefined;
+  let updateHold: Promise<void> | undefined;
   let registration: URLSearchParams | undefined;
   let streamId = crypto.randomUUID();
   let syncStatus: DaemonSystemOutput<"mesh.sync_status"> | undefined;
@@ -159,6 +160,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       const body = (await request.json()) as { id: string; method: string; params?: unknown };
       if (body.method === "system.update_status") {
         calls.push(body.method);
+        await updateHold;
         return Response.json(updateStatus
           ? { id: body.id, ok: true, result: DaemonSystemMethods["system.update_status"].output.parse(updateStatus) }
           : { id: body.id, ok: false, error: { code: "not_found", message: "unknown method system.update_status" } });
@@ -197,7 +199,13 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     origin: server.url.origin, roles, tasks, projects, threads, messages, calls, handlers, systemHandlers,
     setOnline(value: boolean) { online = value; },
     get registration() { return registration; },
-    setUpdateStatus(value: MeshUpdateStatus) { updateStatus = value; },
+    setUpdateStatus(value: MeshUpdateStatus | undefined) { updateStatus = value; },
+    /** Leave `system.update_status` unanswered until the returned function is called (a sleeping paired pod). */
+    holdUpdateStatus() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      updateHold = promise;
+      return () => { updateHold = undefined; resolve(); };
+    },
     restartStream() {
       streamId = crypto.randomUUID();
       sequence = 0;
@@ -458,6 +466,151 @@ test("Desktop hydrates mesh update status, registers its native version, and mer
     await waitFor(() => useHelmStore.getState().updateStatus?.autoUpdate, "synced update settings");
   } finally {
     pod.stop();
+  }
+});
+
+/* ---------------- a slow system.update_status (one paired pod asleep) ---------------- */
+
+const updatePod = (extra: Partial<MeshUpdateStatus["pods"][number]> = {}): MeshUpdateStatus["pods"][number] => ({
+  podId: "pod_local", podName: "Local pod", baseUrl: "http://127.0.0.1:1", daemonVersion: "0.1.0", desktopInstalled: false,
+  updateAvailable: true, phase: "available", ...extra,
+});
+const meshStatus = (latestVersion: string): MeshUpdateStatus => ({ repo: "test/helm", latestVersion, autoUpdate: false, pods: [updatePod()], clients: [] });
+const liveState = () => waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streamOnline && useHelmStore.getState(), "live");
+const updateReplyHandled = () => waitFor(() => !useHelmStore.getState().updateStatusWait, "update status reply handled");
+
+test("a slow update status does not delay going live; pod events during the wait are replayed onto the reply", async () => {
+  const pod = mockPod();
+  pod.setUpdateStatus(meshStatus("0.2.0"));
+  const release = pod.holdUpdateStatus();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await liveState();
+    expect(pod.calls).toContain("system.update_status");
+    expect(live.updateStatus).toBeNull();
+    expect(live.issue).toBeUndefined();
+
+    pod.emit({ type: "system.update.status", status: updatePod({ phase: "downloading", progressPercent: 10 }) });
+    pod.emit({ type: "system.update.status", status: updatePod({ phase: "downloading", progressPercent: 52 }) });
+    await waitFor(() => useHelmStore.getState().updateStatusWait?.pods.length === 2, "held pod events");
+    expect(useHelmStore.getState().updateStatus).toBeNull();
+
+    release();
+    const status = await waitFor(() => useHelmStore.getState().updateStatus ?? undefined, "update status");
+    expect(status.latestVersion).toBe("0.2.0");
+    expect(status.pods).toEqual([updatePod({ phase: "downloading", progressPercent: 52 })]);
+    expect(useHelmStore.getState().updateStatusWait).toBeUndefined();
+  } finally {
+    release();
+    pod.stop();
+  }
+});
+
+test("a failed update status leaves the pod live, without an issue, and keeps the status it had", async () => {
+  const pod = mockPod();
+  const release = pod.holdUpdateStatus();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await liveState();
+    release();
+    await updateReplyHandled();
+    expect(useHelmStore.getState()).toMatchObject({ mode: "live", updateStatus: null });
+    expect(useHelmStore.getState().issue).toBeUndefined();
+
+    pod.setUpdateStatus(meshStatus("0.2.0"));
+    await useHelmStore.getState().refreshLive();
+    await waitFor(() => useHelmStore.getState().updateStatus, "update status");
+    pod.setUpdateStatus(undefined);
+    await useHelmStore.getState().refreshLive();
+    await updateReplyHandled();
+    expect(useHelmStore.getState()).toMatchObject({ mode: "live", updateStatus: { latestVersion: "0.2.0" } });
+    expect(useHelmStore.getState().issue).toBeUndefined();
+  } finally {
+    release();
+    pod.stop();
+  }
+});
+
+test("a manual update check or a full summary event that lands first wins over the slow reply", async () => {
+  const pod = mockPod();
+  pod.setUpdateStatus(meshStatus("0.2.0"));
+  pod.systemHandlers["system.update_check"] = () => meshStatus("0.3.0");
+  let release = pod.holdUpdateStatus();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await liveState();
+    // What Settings → Updates → "Check now" does.
+    useHelmStore.setState({ updateStatus: await live.callSystem("system.update_check", {}) });
+    pod.emit({ type: "system.update.status", status: updatePod({ phase: "downloading", progressPercent: 5 }) });
+    await waitFor(() => useHelmStore.getState().updateStatus?.pods[0]?.progressPercent === 5, "progress after the check");
+    release();
+    await updateReplyHandled();
+    expect(useHelmStore.getState().updateStatus).toMatchObject({ latestVersion: "0.3.0", pods: [{ progressPercent: 5 }] });
+
+    release = pod.holdUpdateStatus();
+    await useHelmStore.getState().refreshLive();
+    expect(useHelmStore.getState().updateStatusWait).toBeDefined();
+    pod.emit({ type: "system.update.status", status: meshStatus("0.4.0") });
+    await waitFor(() => useHelmStore.getState().updateStatus?.latestVersion === "0.4.0", "full summary");
+    release();
+    await Bun.sleep(100);
+    expect(useHelmStore.getState().updateStatus?.latestVersion).toBe("0.4.0");
+  } finally {
+    release();
+    pod.stop();
+  }
+});
+
+test("a reconnect keeps the previous update status and streams live events while the new one is pending", async () => {
+  const pod = mockPod();
+  pod.setUpdateStatus(meshStatus("0.2.0"));
+  let release = () => {};
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await liveState();
+    await waitFor(() => useHelmStore.getState().updateStatus, "update status");
+
+    release = pod.holdUpdateStatus();
+    pod.setUpdateStatus(meshStatus("0.3.0"));
+    const asked = pod.calls.filter((call) => call === "system.update_status").length;
+    pod.restartStream();
+    await waitFor(() => pod.calls.filter((call) => call === "system.update_status").length > asked, "refresh after reconnect");
+    const messageId = newId("message");
+    pod.emit({ type: "message.delta", threadId: newId("thread"), runId: newId("run"), messageId, delta: "Still streaming" });
+    pod.emit({ type: "system.update.status", status: updatePod({ phase: "downloading", progressPercent: 52 }) });
+    await waitFor(() => useHelmStore.getState().streaming[messageId]?.text === "Still streaming", "streamed text");
+    await waitFor(() => useHelmStore.getState().updateStatus?.pods[0]?.progressPercent === 52, "progress on the previous status");
+    expect(useHelmStore.getState().updateStatus?.latestVersion).toBe("0.2.0");
+
+    release();
+    await waitFor(() => useHelmStore.getState().updateStatus?.latestVersion === "0.3.0", "new update status");
+    expect(useHelmStore.getState().updateStatus?.pods[0]?.progressPercent).toBe(52);
+  } finally {
+    release();
+    pod.stop();
+  }
+});
+
+test("an update status reply from the previous pod is dropped after switching pods", async () => {
+  const [first, second] = [mockPod(), mockPod()];
+  first.setUpdateStatus(meshStatus("0.2.0"));
+  second.setUpdateStatus(meshStatus("0.3.0"));
+  const releases = [first.holdUpdateStatus(), second.holdUpdateStatus()] as const;
+  try {
+    useHelmStore.getState().connect(first.origin);
+    await liveState();
+    useHelmStore.getState().connect(second.origin);
+    await waitFor(() => useHelmStore.getState().origin === second.origin && useHelmStore.getState().mode === "live", "second pod live");
+    releases[0]();
+    await Bun.sleep(100);
+    expect(useHelmStore.getState().updateStatus).toBeNull();
+    releases[1]();
+    const status = await waitFor(() => useHelmStore.getState().updateStatus ?? undefined, "second pod's status");
+    expect(status.latestVersion).toBe("0.3.0");
+  } finally {
+    releases.forEach((release) => release());
+    first.stop();
+    second.stop();
   }
 });
 
