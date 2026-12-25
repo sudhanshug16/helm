@@ -5,7 +5,7 @@
  * Installer names match `desktopAssets` in packages/daemon/src/updates/release-client.ts
  * (`Helm_<version>_aarch64.dmg`, `Helm_<version>_amd64.AppImage`, `Helm_<version>_x64-setup.exe`, …).
  */
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { isNewerVersion, parseSemver, compareSemver } from "@helm/protocol";
+import { withUpdateLock } from "@helm/protocol/update-lock-node";
 
 export const SHA256_SUMS = "SHA256SUMS.txt";
 export const PROGRESS_EVENT = "helm-client-update-progress";
@@ -33,6 +34,64 @@ export interface UpdaterHost {
   execPath: string;
   emit(progress: UpdateProgress): void;
   exit(): void;
+  /** Keep the app from quitting until the returned function is called. Throws when it is already quitting. */
+  holdQuit(): () => void;
+}
+
+/**
+ * Postpones quitting while an update is being installed: exiting then would leave the update lock and a mounted disk
+ * image behind. A quit asked for meanwhile happens on release, unless the update already restarts the app.
+ */
+export function createQuitHold(app: { quitting(): boolean; quit(): void }) {
+  let held = false;
+  let requested = false;
+  return {
+    hold(): () => void {
+      if (app.quitting()) throw new Error("Helm is quitting; the update was not installed.");
+      held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        const quit = requested && !app.quitting();
+        requested = false;
+        if (quit) app.quit();
+      };
+    },
+    /** For `before-quit`: true when the quit has to wait. */
+    postpone(): boolean {
+      if (held) requested = true;
+      return held;
+    },
+  };
+}
+
+/** What `spawnSync` reports, without blocking the main process. `status` is null when a signal ended the child. */
+export interface ChildResult { status: number | null; stdout: string; stderr: string; error?: Error }
+export type RunChild = (program: string, args: string[], options?: { env?: NodeJS.ProcessEnv; timeout?: number }) => Promise<ChildResult>;
+
+/** Never rejects: a child that cannot start or times out is reported in `error`. */
+export const runChild: RunChild = (program, args, options = {}) => new Promise((resolve) => {
+  try {
+    const child = execFile(program, args, { ...options, encoding: "utf8", maxBuffer: Infinity }, (error, stdout, stderr) => {
+      process.off("exit", stop);
+      const status = !error ? 0 : typeof error.code === "number" ? error.code : null;
+      resolve({ status, stdout, stderr, ...(error && (error.killed || typeof error.code === "string") && { error }) });
+    });
+    const stop = () => { child.kill(); };
+    process.once("exit", stop);
+    child.stdin?.end(); // Like `spawnSync`: a child that asks a question gets end-of-file, not an endless wait.
+  } catch (error) {
+    resolve({ status: null, stdout: "", stderr: "", error: error as Error });
+  }
+});
+
+/** Replaced in tests. */
+export interface UpdaterDeps {
+  platform: NodeJS.Platform;
+  arch: NodeJS.Architecture;
+  installation: (host: UpdaterHost) => string | undefined;
+  child: RunChild;
+  relaunch: (program: string, args: string[]) => void;
 }
 
 const SUFFIXES: Record<string, string[]> = {
@@ -122,48 +181,38 @@ async function download(url: string, path: string, timeoutMs: number, onPercent?
 }
 
 /** Fallback for private releases: the GitHub CLI can use credentials already on this machine. */
-function ghDownload(release: [string, string], version: string, path: string): void {
+async function ghDownload(child: RunChild, release: [string, string], version: string, path: string): Promise<void> {
   const env: NodeJS.ProcessEnv = { ...process.env, GH_PROMPT_DISABLED: "1", ...(process.env.HELM_GITHUB_TOKEN && { GH_TOKEN: process.env.HELM_GITHUB_TOKEN }) };
-  const result = spawnSync("gh", ["release", "download", `v${version}`, "--repo", `github.com/${release[0]}/${release[1]}`, "--pattern", basename(path), "--dir", dirname(path)], { env, stdio: "ignore", timeout: 600_000 });
+  const result = await child("gh", ["release", "download", `v${version}`, "--repo", `github.com/${release[0]}/${release[1]}`, "--pattern", basename(path), "--dir", dirname(path)], { env, timeout: 600_000 });
   if (result.status !== 0) throw new Error("gh release download failed");
 }
 
-async function fetchAsset(url: string, path: string, release: [string, string], version: string, timeoutMs: number, onPercent?: (percent?: number) => void) {
+async function fetchAsset(child: RunChild, url: string, path: string, release: [string, string], version: string, timeoutMs: number, onPercent?: (percent?: number) => void) {
   try {
     await download(url, path, timeoutMs, onPercent);
   } catch (error) {
     rmSync(path, { force: true });
     onPercent?.(undefined);
-    try { ghDownload(release, version, path); } catch { throw error; }
+    try { await ghDownload(child, release, version, path); } catch { throw error; }
   }
 }
 
-function run(program: string, args: string[]): string {
-  const result = spawnSync(program, args, { encoding: "utf8" });
+async function run(child: RunChild, program: string, args: string[], timeout?: number): Promise<string> {
+  const result = await child(program, args, { timeout });
   if (result.error) throw new Error(`${program}: ${result.error.message}`);
-  if (result.status !== 0) throw new Error(`${program} failed: ${(result.stderr ?? "").trim()}`);
-  return result.stdout ?? "";
+  if (result.status !== 0) throw new Error(`${program} failed: ${result.stderr.trim()}`);
+  return result.stdout;
 }
 
-/** Exclusive per-installation lock directory (`.<name>.helm-update` beside the target). */
-async function withLock<T>(target: string, fn: (dir: string) => Promise<T> | T): Promise<T> {
-  const dir = join(dirname(target), `.${basename(target)}.helm-update`);
-  for (let i = 0; ; i++) {
-    try {
-      mkdirSync(dir, { mode: 0o700 });
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || i >= 50) {
-        throw (error as NodeJS.ErrnoException).code === "EEXIST" ? new Error("Another process is updating this Helm Desktop installation.") : error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-  try {
-    return await fn(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+/** Exclusive per-installation lock directory (`.<name>.helm-update` beside the target), shared with helmd. */
+function withLock<T>(target: string, deps: UpdaterDeps, fn: (dir: string) => Promise<T> | T): Promise<T> {
+  return withUpdateLock(target, {
+    platform: deps.platform,
+    run: (program, args) => run(deps.child, program, args, 30_000),
+    // Not the async `rm`: Electron patches the calls it is built on and treats the `app.asar` in a bundle as a directory.
+    remove: (path) => rmSync(path, { recursive: true, force: true }),
+    busyMessage: "Another process is updating this Helm Desktop installation.",
+  }, fn);
 }
 
 /** Detached relaunch once this process exits (up to ~10s); strips AppImage runtime variables. */
@@ -184,10 +233,10 @@ function relaunch(program: string, args: string[]): void {
   }).unref();
 }
 
-async function installLinux(target: string, asset: string, version: string, installedAtLeast: (v: string) => boolean): Promise<void> {
+async function installLinux(target: string, asset: string, version: string, installedAtLeast: (v: string) => boolean, deps: UpdaterDeps): Promise<void> {
   const home = process.env.HOME;
   const marker = home && target === join(home, ".local/bin/Helm.AppImage") ? join(home, ".helm/desktop-version") : undefined;
-  await withLock(target, (lock) => {
+  await withLock(target, deps, (lock) => {
     let current: string | undefined;
     try { current = marker ? readFileSync(marker, "utf8").trim() : undefined; } catch { current = undefined; }
     if (current && installedAtLeast(current)) return;
@@ -202,55 +251,65 @@ async function installLinux(target: string, asset: string, version: string, inst
       renameSync(tmp, marker);
     }
   });
-  relaunch(target, []);
+  deps.relaunch(target, []);
 }
 
+declare const verified: unique symbol;
+/** Path of a bundle that passed `verifyMacSignature`. Only that function makes one, so a missing `await` cannot compile. */
+export type VerifiedApp = string & { readonly [verified]: true };
+
 /** Refuse to publish a bundle whose signature is invalid or was modified (ad-hoc signatures pass). */
-export function verifyMacSignature(app: string, spawn: typeof spawnSync = spawnSync): void {
-  const signed = spawn("/usr/bin/codesign", ["-dv", app], { encoding: "utf8" });
+export async function verifyMacSignature(app: string, child: RunChild = runChild): Promise<VerifiedApp> {
+  const signed = await child("/usr/bin/codesign", ["-dv", app]);
   if (signed.error) throw new Error(`codesign: ${signed.error.message}`);
+  if (signed.status === null) throw new Error("codesign: ended before it finished");
   // Unsigned local builds have nothing to verify; anything signed must verify strictly.
-  if (signed.status !== 0 && /not signed at all/i.test(`${signed.stderr ?? ""}`)) return;
-  const result = spawn("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { encoding: "utf8" });
+  if (signed.status !== 0 && /not signed at all/i.test(signed.stderr)) return app as VerifiedApp;
+  const result = await child("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
   if (result.error || result.status !== 0) {
-    const detail = `${result.stderr ?? ""}`.trim() || result.error?.message || `exit ${result.status}`;
+    const detail = result.stderr.trim() || result.error?.message || `exit ${result.status}`;
     throw new Error(`The downloaded Helm.app failed code signature verification: ${detail}`);
+  }
+  return app as VerifiedApp;
+}
+
+/** Synchronous on purpose: nothing may run between the two renames. */
+export function swapMacApp(staged: VerifiedApp, target: string, previous: string): void {
+  renameSync(target, previous);
+  try {
+    renameSync(staged, target);
+  } catch (error) {
+    renameSync(previous, target);
+    throw error;
   }
 }
 
-async function installMac(target: string, asset: string, stage: string, installedAtLeast: (v: string) => boolean): Promise<void> {
+async function installMac(target: string, asset: string, stage: string, installedAtLeast: (v: string) => boolean, deps: UpdaterDeps): Promise<void> {
+  const { child } = deps;
   const mount = join(stage, "mount");
   mkdirSync(mount);
-  run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, asset]);
+  await run(child, "/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, asset]);
   let failure: unknown;
   try {
-    await withLock(target, (lock) => {
-      const current = run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", join(target, "Contents/Info.plist")]).trim();
+    await withLock(target, deps, async (lock) => {
+      const current = (await run(child, "/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", join(target, "Contents/Info.plist")])).trim();
       if (installedAtLeast(current)) return;
       const staged = join(lock, "Helm.app");
-      run("/usr/bin/ditto", [join(mount, "Helm.app"), staged]);
+      await run(child, "/usr/bin/ditto", [join(mount, "Helm.app"), staged]);
       // Only drop quarantine; non-zero just means there was none. Other xattrs stay intact.
-      spawnSync("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged], { stdio: "ignore" });
-      verifyMacSignature(staged);
-      const previous = join(lock, "Helm.previous.app");
-      renameSync(target, previous);
-      try {
-        renameSync(staged, target);
-      } catch (error) {
-        renameSync(previous, target);
-        throw error;
-      }
+      await child("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged]);
+      swapMacApp(await verifyMacSignature(staged, child), target, join(lock, "Helm.previous.app"));
     });
   } catch (error) {
     failure = error;
   }
   try {
-    run("/usr/bin/hdiutil", ["detach", mount]);
+    await run(child, "/usr/bin/hdiutil", ["detach", mount]);
   } catch {
-    try { run("/usr/bin/hdiutil", ["detach", "-force", mount]); } catch { /* best effort */ }
+    try { await run(child, "/usr/bin/hdiutil", ["detach", "-force", mount]); } catch { /* best effort */ }
   }
   if (failure) throw failure;
-  relaunch("/usr/bin/open", ["-n", "-a", "/Applications/Helm.app"]);
+  deps.relaunch("/usr/bin/open", ["-n", "-a", "/Applications/Helm.app"]);
 }
 
 const WINDOWS_SCRIPT = `
@@ -275,38 +334,44 @@ function installWindows(target: string, asset: string, stage: string): void {
 
 let updating = false;
 
-export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput): Promise<void> {
+const defaultDeps: UpdaterDeps = { platform: process.platform, arch: process.arch, installation: (host) => installation(host), child: runChild, relaunch };
+
+export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, overrides: Partial<UpdaterDeps> = {}): Promise<void> {
+  const deps = { ...defaultDeps, ...overrides };
   const version = input.version.replace(/^v/, "");
   if (!isNewerVersion(version, host.version)) throw new Error("The update must be newer than this Helm Desktop version.");
-  if (!assetNames(version).includes(input.assetName)) throw new Error("The release asset does not match this Helm Desktop platform.");
+  if (!assetNames(version, deps.platform, deps.arch).includes(input.assetName)) throw new Error("The release asset does not match this Helm Desktop platform.");
   const release = githubReleasePath(input.assetUrl, input.assetName, version);
   const sumsRelease = githubReleasePath(input.sha256SumsUrl, SHA256_SUMS, version);
   if (release.join("/") !== sumsRelease.join("/")) throw new Error("The asset and checksum file must belong to the same GitHub release.");
-  const target = installation(host);
+  const target = deps.installation(host);
   if (!target) throw new Error("This Helm Desktop installation cannot self-update.");
   if (updating) throw new Error("A Helm Desktop update is already in progress.");
   updating = true;
   const stage = join(tmpdir(), `.helm-desktop-download-${process.pid}-${Date.now()}`);
   let keepStage = false;
+  let releaseQuit: (() => void) | undefined;
   try {
     mkdirSync(stage, { mode: 0o700 });
     const sums = join(stage, SHA256_SUMS);
     const asset = join(stage, input.assetName);
     host.emit({ phase: "downloading", detail: "Fetching checksums…" });
-    await fetchAsset(input.sha256SumsUrl, sums, release, version, 30_000);
+    await fetchAsset(deps.child, input.sha256SumsUrl, sums, release, version, 30_000);
     const expected = checksumFor(readFileSync(sums, "utf8"), input.assetName);
     host.emit({ phase: "downloading", progressPercent: 0, detail: `Downloading ${input.assetName}…` });
-    await fetchAsset(input.assetUrl, asset, release, version, 600_000, (percent) => host.emit({
+    await fetchAsset(deps.child, input.assetUrl, asset, release, version, 600_000, (percent) => host.emit({
       phase: "downloading", ...(percent !== undefined && { progressPercent: percent }),
       detail: percent !== undefined ? `Downloading ${input.assetName} (${percent}%)` : `Downloading ${input.assetName}…`,
     }));
     host.emit({ phase: "verifying", detail: "Verifying SHA-256 checksum…" });
     if ((await sha256File(asset)) !== expected) throw new Error("Helm Desktop asset failed SHA-256 verification.");
+    // From before the disk image is attached until the lock is released and the image detached.
+    releaseQuit = host.holdQuit();
     host.emit({ phase: "installing", detail: `Installing Helm v${version}…` });
     const installedAtLeast = (installed: string) => !!parseSemver(installed) && compareSemver(installed, version) >= 0;
-    if (process.platform === "linux") await installLinux(target, asset, version, installedAtLeast);
-    else if (process.platform === "darwin") await installMac(target, asset, stage, installedAtLeast);
-    else if (process.platform === "win32") { installWindows(target, asset, stage); keepStage = true; }
+    if (deps.platform === "linux") await installLinux(target, asset, version, installedAtLeast, deps);
+    else if (deps.platform === "darwin") await installMac(target, asset, stage, installedAtLeast, deps);
+    else if (deps.platform === "win32") { installWindows(target, asset, stage); keepStage = true; }
     else throw new Error("Desktop updates are unavailable on this platform.");
     host.emit({ phase: "restarting", progressPercent: 100, detail: "Relaunching Helm…" });
     host.exit();
@@ -314,6 +379,10 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput): Pro
     updating = false;
     throw error;
   } finally {
-    if (!keepStage && existsSync(stage)) rmSync(stage, { recursive: true, force: true });
+    try {
+      if (!keepStage && existsSync(stage)) rmSync(stage, { recursive: true, force: true });
+    } finally {
+      releaseQuit?.();
+    }
   }
 }
