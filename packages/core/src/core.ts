@@ -2,9 +2,11 @@ import {
   DEFAULT_AGENT_SETTING_KEY,
   DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_MAIN_AGENT_ID,
+  DICTATION_HISTORY_SETTING_KEY,
   isIdOf,
   isTerminalRunStatus,
   helmAgentTemplate,
+  MESH_TABS_SETTING_PREFIX,
   newId,
   PROTOCOL_VERSION,
   type AgentId,
@@ -104,9 +106,61 @@ export interface HelmCoreOptions {
 
 const POD_ID_META = "pod_id";
 const SEEDED_META = "seeded_default_roles";
-const REPLICATION_EVENT_LIMIT = 50;
+/** Above this many ops, `applyRemoteOps` stops streaming one event per changed task, thread or message. */
+export const REPLICATION_EVENT_LIMIT = 50;
 const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects", "skills", "user_habits"]);
 const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "task_messages", "allowances", "allowance_uses", "matters"]);
+
+/**
+ * How connected clients learn about a small synced change to each table: `events` when the events from
+ * `applyRemoteOps` update everything a full reload would, else `reload`. Use `reload` when unsure.
+ */
+export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
+  tasks: "events",
+  threads: "events",
+  thread_messages: "events",
+  task_messages: "events",
+  agent_runs: "events",
+  decisions: "events",
+  projects: "events",
+  skills: "events",
+  // Only the keys in `isUnloadedSetting` skip the reload.
+  settings: "reload",
+  agent_roles: "reload",
+  task_breadcrumbs: "reload",
+  allowances: "reload",
+  allowance_uses: "reload",
+  memory_episodes: "reload",
+  memory_facts: "reload",
+  working_memory_blocks: "reload",
+  boundary_proposals: "reload",
+  event_routing_rules: "reload",
+  connectors: "reload",
+  matters: "reload",
+  matter_events: "reload",
+  matter_event_links: "reload",
+  matter_associations: "reload",
+  matter_links: "reload",
+  user_habits: "reload",
+};
+
+/** Settings no client reload reads: shared tabs and dictation history are fetched when their UI opens. */
+const isUnloadedSetting = (entityId: string): boolean =>
+  entityId.startsWith(settingEntityId(MESH_TABS_SETTING_PREFIX)) || entityId === settingEntityId(DICTATION_HISTORY_SETTING_KEY);
+
+/** Whether events can stand in for a reload after this op. The first op of a pod's chain is its first backfill. */
+function isCoveredByEvents(raw: unknown): boolean {
+  const op = raw as Partial<OpLogEntry> | null;
+  const table = op?.payload?.table as SyncedTable;
+  if (!op || op.kind === "delete" || op.seq === 1) return false;
+  return table === "settings" ? isUnloadedSetting(String(op.entityId)) : SYNCED_TABLE_REFRESH[table] === "events";
+}
+
+/** Chats titled by their first question, which only `threads.list` returns (see `ThreadRepository.list`). */
+const TITLED_BY_QUESTION = /^(?:(?:Point & )?Ask · .*|Main)?$/is;
+
+/** `needsReload`: ops were applied that the streamed events do not cover, so clients must reload to show them. */
+export type RemoteApplyResult = ApplyResult & { needsReload?: true };
 
 type ProjectedRow = Record<string, FieldValue>;
 
@@ -1015,8 +1069,9 @@ export class HelmCore {
     return this.oplog.exportPage(cursor, limit);
   }
 
-  applyRemoteOps(ops: readonly unknown[], opts: { reportBulkProgress?: boolean } = {}): ApplyResult {
+  applyRemoteOps(ops: readonly unknown[], opts: { reportBulkProgress?: boolean } = {}): RemoteApplyResult {
     const bulk = ops.length > REPLICATION_EVENT_LIMIT;
+    let needsReload = bulk || !ops.every(isCoveredByEvents);
     const defaultBefore = this.getDefaultRoleId();
     const changes = new Map<string, { table: SyncedTable; before?: ProjectedRow }>();
     const read = (table: SyncedTable, id: string) =>
@@ -1025,7 +1080,9 @@ export class HelmCore {
     const result = this.oplog.applyRemoteOps(ops, (table, id) => {
       if (!memoryChanged && (table.startsWith("memory_") || table.startsWith("matter") || table === "working_memory_blocks" || table === "user_habits")) memoryChanged = true;
       if (changes.has(id)) return;
-      if (LIVE_REPLICATION_TABLES.has(table) || (!bulk && DETAIL_REPLICATION_TABLES.has(table))) {
+      // Once a reload is due, only tables with events matter. Until then watch every table: an op that
+      // waited for its dependencies can land with this batch.
+      if (!needsReload || LIVE_REPLICATION_TABLES.has(table) || (!bulk && DETAIL_REPLICATION_TABLES.has(table))) {
         changes.set(id, { table, before: read(table, id) });
       }
     });
@@ -1038,6 +1095,7 @@ export class HelmCore {
       const after = read(table, id);
       const changed = Object.keys(after ?? before ?? {}).filter((key) => before?.[key] !== after?.[key]);
       if (!changed.length) continue;
+      const eventsBefore = events.length;
       switch (table) {
         case "agent_roles":
           if (isIdOf("agent", id) && ((after?.deleted_at && !before?.deleted_at) || (!after && before && !before.deleted_at))) {
@@ -1050,6 +1108,8 @@ export class HelmCore {
           if (isTerminalRunStatus(run.status) && before?.status !== run.status) events.push({ type: "run.finished", run });
           else if (!before || (run.status === "queued" && before.status !== run.status)) events.push({ type: "run.started", run });
           else events.push({ type: "run.updated", run });
+          // Events about internal runs never reach clients, but `runs.list` returns them.
+          if (this.threads.get(run.threadId)?.kind === "system_internal") needsReload = true;
           break;
         }
         case "decisions": {
@@ -1062,8 +1122,11 @@ export class HelmCore {
         case "tasks": {
           const task = this.tasks.get(id);
           if (!task) break;
-          if (!before) events.push({ type: "task.created", task });
-          else {
+          if (!before) {
+            events.push({ type: "task.created", task });
+            // Clients recount finished tasks on a status change, not on arrival.
+            if (task.status === "shipped" || task.status === "archived") needsReload = true;
+          } else {
             const fields = changed.map((key) => key === "assigned_role_id"
               ? "ownerRoleId"
               : key.replace(/_json$/, "").replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()));
@@ -1079,7 +1142,10 @@ export class HelmCore {
         case "thread_messages":
         case "task_messages": {
           const message = !before && this.threads.getMessage(id);
-          if (message) events.push({ type: "message.created", message });
+          if (message) {
+            events.push({ type: "message.created", message });
+            if (message.authorType === "owner" && TITLED_BY_QUESTION.test(this.threads.get(message.threadId)?.title ?? "")) needsReload = true;
+          }
           break;
         }
         case "allowances":
@@ -1122,6 +1188,7 @@ export class HelmCore {
           break;
         }
       }
+      if (events.length === eventsBefore || SYNCED_TABLE_REFRESH[table] !== "events") needsReload = true;
     }
     for (const id of allowances) {
       const allowance = this.policy.getAllowance(id);
@@ -1135,7 +1202,7 @@ export class HelmCore {
         this.emit({ type: "mesh.sync.progress", progress });
       }
     }
-    return result;
+    return needsReload && result.applied > 0 ? { ...result, needsReload } : result;
   }
 
   /** One round of pull-based sync from `peer` (in-process helper; daemons do the same over HTTP). */
