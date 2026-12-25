@@ -175,6 +175,12 @@ export interface RunFinishedInfo {
   finalText: string;
 }
 
+/** Author id of the system event that brings a background chat's report back to its parent. */
+export const HANDOFF_RESULT_AUTHOR_ID = "helm-handoff";
+
+/** A turn whose whole reply is this word posts nothing (chatter that needs no answer). */
+export const NO_REPLY = "NO_REPLY";
+
 const MAX_RESULT_CHARS = 60_000;
 /** Max chars of a skill's one-line description in the on-demand skill index. */
 const SKILL_SUMMARY_CHARS = 140;
@@ -317,6 +323,8 @@ export class AgentRuntime {
       maxTurns: number;
       maxHops?: number;
       promptAugment?: (role: AgentRole, thread: Thread) => string | undefined;
+      /** Well-known CLIs this pod does not have, so agents do not probe for them. */
+      clis?: () => { missing: string[] };
       /** Helm Hub universal webhook URL template (`<webhookBaseUrl>/<topic>`) when connected. */
       hubWebhookUrl?: () => string | undefined;
       /** Enabled MCP servers with OAuth status and whether `role` may call each one (prompt inventory). */
@@ -408,8 +416,11 @@ export class AgentRuntime {
       m.runId === run.id && m.authorType === "agent" && m.content.trim());
     const content = run.status === "failed" ? "This work is blocked. Open the background chat for details."
       : answer?.content || run.summary || "Finished.";
-    postAgentMessage(core, parent.id, newId("message"), {
-      authorId: child.roleId, authorName: "Helm", content: `**${child.title}**\n\n${content}`, runId: run.id,
+    // A worker writes for Helm, not for the owner: file the report as a system event and wake the parent
+    // chat to act on it (as T3 Code results do), queued behind any run already active there.
+    core.sendToThread(parent.id, {
+      authorType: "system", authorId: HANDOFF_RESULT_AUTHOR_ID, authorName: "Background chat", delivery: "followup", wake: true,
+      content: `Background chat "${child.title}" (${child.id}) ${run.status === "failed" ? "failed" : "finished"}.\n\nThe owner sees only a collapsed row, so tell them what it means in your own words: check it answers what was asked, lead with the outcome, leave out file paths and steps, and act on or ask for whatever comes next.\n\n${content}`,
     });
   }
 
@@ -1050,6 +1061,8 @@ export class AgentRuntime {
         "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, memory, skills, decisions, browser, MCP servers, CLIs).",
         "Follow the owner's Habits & Preferences (listed in your context) contextually. Before irreversible or high-stakes external actions (force-pushes, deletes, merges, payments, sending messages or email on the owner's behalf), check in with the owner in plain chat first when a habit or the context warrants it. Tool calls are not paused for approval, so this judgement is yours; never try to route around an explicit refusal. When the owner states a standing preference (\"always…\", \"never…\", \"check with me before…\") or asks you to remember how they like things done, save it with helm_habit_save.",
         "Messages in history are prefixed with [message id] author (type).",
+        `Slack and GitHub activity reaches you as messages like "[slack C…] …", most of it people talking to each other. When such a message is not addressed to you, and nothing in it needs you or the owner to act, reply with exactly ${NO_REPLY} and nothing else: no lookups, no task, no note that you ignored it. Never use it for a message the owner typed to you in Helm.`,
+        "Open decisions belong on the board: when you leave the owner a choice about tracked work, from any chat, move that task to needs_decision and put the question and its options on it.",
         MEMORY_RULE,
         "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. For T3 Code work, use the registered T3 Code MCP server (mcp_call t3_thread_launch / t3_thread_send). Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
         "When handling browser work directly in the browser worker or if handoff is unavailable, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
@@ -1098,6 +1111,7 @@ export class AgentRuntime {
     } catch {
       connectors = undefined;
     }
+    const clis = this.deps.clis?.();
     const ctx = [`## Context`, `Thread: ${thread.id} (${thread.kind}${thread.title ? `, "${thread.title}"` : ""})`];
     if (thread.taskId) {
       try {
@@ -1117,6 +1131,7 @@ export class AgentRuntime {
       }
     }
     if (connectors) ctx.push(connectors);
+    if (clis?.missing.length) ctx.push(`Not installed on this pod, in cli_run or the shell: ${clis.missing.join(", ")}. Do not try them; use an MCP server or another route.`);
     parts.push(ctx.join("\n"));
     // A browser worker only reads / drives tabs: it never authors automations or launches coding threads.
     if (browserWorker) return done();
@@ -1315,6 +1330,14 @@ export class AgentRuntime {
   private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
     const { core } = this.deps;
     this.states.delete(state.run.id);
+    if (text.trim() === NO_REPLY) {
+      if (!state.toolCalls.length) {
+        core.updateRunStatus(state.run.id, "completed", { summary: "No reply needed" });
+        return;
+      }
+      // Silent, but not hidden: whatever it did stays in the transcript.
+      text = "";
+    }
     if (text || state.toolCalls.length > 0) {
       postAgentMessage(core, state.thread.id, messageId, {
         content: text,

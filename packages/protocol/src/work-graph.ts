@@ -17,15 +17,15 @@ export type TaskPriority = z.infer<typeof TaskPriority>;
  * restore to `backlog`. Core enforces this; UIs use it to grey out actions.
  */
 export const TASK_STATUS_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
-  backlog: ["working", "blocked", "in_review", "parked", "archived"],
-  working: ["needs_decision", "blocked", "in_review", "parked", "ready", "backlog", "archived"],
-  needs_decision: ["working", "parked", "archived"],
-  parked: ["backlog", "working", "archived"],
-  ready: ["working", "shipped", "parked", "archived"],
+  backlog: ["working", "needs_decision", "blocked", "in_review", "shipped", "parked", "archived"],
+  working: ["needs_decision", "blocked", "in_review", "parked", "ready", "shipped", "backlog", "archived"],
+  needs_decision: ["working", "in_review", "ready", "shipped", "parked", "archived"],
+  parked: ["backlog", "working", "needs_decision", "shipped", "archived"],
+  ready: ["working", "needs_decision", "shipped", "parked", "archived"],
   shipped: ["working", "archived"],
   archived: ["backlog"],
-  blocked: ["working", "backlog", "needs_decision", "in_review", "parked", "archived"],
-  in_review: ["working", "backlog", "blocked", "ready", "shipped", "parked", "archived"],
+  blocked: ["working", "backlog", "needs_decision", "in_review", "shipped", "parked", "archived"],
+  in_review: ["working", "needs_decision", "backlog", "blocked", "ready", "shipped", "parked", "archived"],
 };
 
 export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {

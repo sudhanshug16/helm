@@ -32,6 +32,7 @@ type Listener = (...args: any[]) => void;
 /** A page-target CDP connection shaped like Electron's `Debugger`. */
 export class ChromiumPageDebugger implements RelayDebugger {
   private ws?: WebSocket;
+  private reopening?: Promise<void>;
   private attached = false;
   private nextId = 1;
   private readonly pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
@@ -55,7 +56,7 @@ export class ChromiumPageDebugger implements RelayDebugger {
         else waiter?.resolve(msg.result);
         return;
       }
-      if (!this.attached) return;
+      if (!this.attached || this.ws !== ws) return;
       for (const listener of this.listeners.get("message") ?? []) listener({}, msg.method, msg.params, msg.sessionId ?? "");
     };
     this.ws = ws;
@@ -68,14 +69,22 @@ export class ChromiumPageDebugger implements RelayDebugger {
   attach(): void {
     if (this.attached) throw new Error("Debugger is already attached to the target");
     this.attached = true;
+    if (!this.ws) this.reopening = this.open();
   }
 
+  /** Ends the CDP session, as Electron's `webContents.debugger.detach()` does (enabled domains are reset). */
   detach(): void {
     this.attached = false;
+    const ws = this.ws;
+    this.ws = undefined;
+    ws?.close();
+    for (const waiter of this.pending.values()) waiter.reject(new Error("Debugger is not attached"));
+    this.pending.clear();
   }
 
   async sendCommand(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
     if (!this.attached) throw new Error("Debugger is not attached");
+    if (!this.ws) await this.reopening;
     this.methods.push(method);
     const id = this.nextId++;
     return await new Promise((resolve, reject) => {

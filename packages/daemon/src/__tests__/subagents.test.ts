@@ -191,8 +191,10 @@ test("helm_handoff with skill browser: browser-locked worker, no nesting, answer
     const parentThread = core.getThread(parent.threadId)!;
     const history = core.threads.transcript(parent.threadId);
     const returned = history.find((m) => m.content.includes("Inbox has 3 unread."))!;
-    expect(messageOrigins(core, role, parentThread).origin(returned)).toBe("same_role_elsewhere");
-    expect(JSON.stringify(toLlmHistory(history, role, parentThread, core))).toContain(`from another thread ${child.id}`);
+    // Filed as a system event, so the owner gets Helm's version instead of the raw report.
+    expect(returned).toMatchObject({ authorType: "system", authorId: "helm-handoff" });
+    expect(messageOrigins(core, role, parentThread).origin(returned)).toBe("other");
+    expect(JSON.stringify(toLlmHistory(history, role, parentThread, core))).toContain(`(${child.id}) finished.`);
 
     // Nested handoffs are refused inside the worker thread.
     const childRun = core.listRuns({ threadId: child.id }).items[0]!;

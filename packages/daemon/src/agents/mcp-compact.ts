@@ -67,17 +67,43 @@ function summarize(text: string | undefined, max: number): string {
   return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
 }
 
-/** `["id*", "includes", "page_size"]`: an input schema's top-level params, required ones marked with `*`. */
-export function compactToolParams(schema: Record<string, unknown> | undefined): string[] {
+const MAX_ENUM_VALUES = 10;
+
+/**
+ * The shape of a parameter an agent cannot guess from its name: `[]` / `{}` for a list / object, spelled
+ * out when it has fields or fixed values (`[{field*, op*: eq|in, value}]`, `asc|desc`). Plain scalars
+ * return "" to keep the listing short.
+ */
+function compactShape(schema: unknown, depth = 0): string {
+  if (!isRecord(schema)) return "";
+  if (Array.isArray(schema.enum)) {
+    const shown = schema.enum.slice(0, MAX_ENUM_VALUES).map(String).join("|");
+    return schema.enum.length > MAX_ENUM_VALUES ? `${shown}|…` : shown;
+  }
+  const options = [schema.anyOf, schema.oneOf].find(Array.isArray) as unknown[] | undefined;
+  if (options) return [...new Set(options.map((o) => compactShape(o, depth)).filter(Boolean))].join(" or ");
+  const type = Array.isArray(schema.type) ? schema.type.find((t) => t !== "null") : schema.type;
+  // A list of plain values is just `[]`; only object items have a shape worth its tokens.
+  if (type === "array") return isRecord(schema.items) && isRecord(schema.items.properties) ? `[${compactShape(schema.items, depth)}]` : "[]";
+  if (type === "object") return isRecord(schema.properties) && depth < 2 ? `{${compactToolParams(schema, depth + 1).join(", ")}}` : "{}";
+  return "";
+}
+
+/** `["id*", "filters: [{field*, op*: eq|in, value}]", "page"]`: an input schema's params, required ones first and marked with `*`. */
+export function compactToolParams(schema: Record<string, unknown> | undefined, depth = 0): string[] {
   if (!isRecord(schema)) return [];
-  const props = isRecord(schema.properties) ? Object.keys(schema.properties) : [];
+  const props = isRecord(schema.properties) ? schema.properties : {};
   const required = new Set(Array.isArray(schema.required) ? schema.required.filter((x): x is string => typeof x === "string") : []);
-  return [...props.filter((p) => required.has(p)).map((p) => `${p}*`), ...props.filter((p) => !required.has(p))];
+  const names = Object.keys(props);
+  return [...names.filter((p) => required.has(p)), ...names.filter((p) => !required.has(p))].map((p) => {
+    const shape = compactShape(props[p], depth);
+    return `${p}${required.has(p) ? "*" : ""}${shape ? `: ${shape}` : ""}`;
+  });
 }
 
 /**
  * One line per tool for `mcp_list_tools`'s default mode:
- * `records_get(resource*, id*, includes): Fetch one record.` (`*` = required).
+ * `records_get(resource*, id*, includes: []): Fetch one record.` (`*` = required).
  */
 export function compactToolSummary(tool: McpToolInfo): string {
   const summary = summarize(tool.description, TOOL_SUMMARY_CHARS);

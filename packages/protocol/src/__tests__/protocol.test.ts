@@ -111,7 +111,12 @@ describe("work graph", () => {
 
   test("status transitions", () => {
     expect(canTransitionTask("backlog", "working")).toBe(true);
-    expect(canTransitionTask("backlog", "shipped")).toBe(false);
+    expect(canTransitionTask("archived", "shipped")).toBe(false);
+    // The two moves agents are told to make from wherever a task is: hand it to the owner, or close it.
+    for (const from of ["backlog", "working", "blocked", "in_review", "ready", "parked"] as const) {
+      expect(canTransitionTask(from, "needs_decision")).toBe(true);
+      expect(canTransitionTask(from, "shipped")).toBe(true);
+    }
     expect(canTransitionTask("archived", "backlog")).toBe(true);
   });
 

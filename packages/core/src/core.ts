@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DEFAULT_AGENT_SETTING_KEY,
   DEFAULT_CATCH_ALL_RULE_ID,
@@ -7,6 +8,7 @@ import {
   isTerminalRunStatus,
   helmAgentTemplate,
   MESH_TABS_SETTING_PREFIX,
+  RETIRED_INSTRUCTION_HASHES,
   newId,
   PROTOCOL_VERSION,
   type AgentId,
@@ -665,6 +667,20 @@ export class HelmCore {
   /** True when `ensureDefaultMainAgent` would seed: no live roles and the canonical Helm agent never existed here. */
   needsDefaultMainAgent(): boolean {
     return this.roles.list().length === 0 && !this.roles.everExisted(DEFAULT_MAIN_AGENT_ID);
+  }
+
+  /**
+   * Give Helm the current shipped instructions when its row still holds, word for word, an older shipped
+   * text (the row is seeded once and carried through migrations). Instructions the owner edited are kept.
+   */
+  refreshShippedInstructions(): boolean {
+    const role = this.roles.get(DEFAULT_MAIN_AGENT_ID);
+    if (!role) return false;
+    const hash = createHash("sha256").update(role.systemInstructions).digest("hex");
+    if (!RETIRED_INSTRUCTION_HASHES.has(hash)) return false;
+    const { systemInstructions, description } = helmAgentTemplate(role.modelConfig);
+    this.upsertRole({ id: role.id, role: { ...role, systemInstructions, description } });
+    return true;
   }
 
   /**

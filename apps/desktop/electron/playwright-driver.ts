@@ -29,6 +29,7 @@ import {
 import { normalizeTabUrl } from "./browser-core";
 import { CdpRelay, tabIdFromTargetId, type CdpRelayOptions, type RelayTab } from "./cdp-relay";
 import { loadPlaywrightCore, type PlaywrightCore } from "./playwright-loader";
+import { remapRefs } from "./ref-remap";
 
 export interface DialogInfo {
   type: string;
@@ -103,6 +104,12 @@ interface TabState {
   page?: Page;
   /** Which ref scheme the last snapshot produced. */
   refMode: "aria" | "helm";
+  /** The last snapshot the agent received, and the page it was taken from (its refs may outlive the connection). */
+  agentSnapshot?: { text: string; url: string };
+  /** The connection that issued the agent's refs is gone. */
+  refsDetached?: boolean;
+  /** Agent ref → ref in the current connection, once re-resolved. */
+  refMap?: Map<string, string>;
   dialog?: DialogInfo;
   readonly dialogWaiters: Set<(dialog: DialogInfo) => void>;
 }
@@ -165,7 +172,7 @@ export class PlaywrightDesktopDriver {
         this.pageTabs.delete(state.page);
         this.pageDialogs.delete(state.page);
       }
-      state.page = undefined;
+      this.dropPage(state);
       state.dialog = undefined;
     }
     this.relay.unexposeTab(tabId);
@@ -267,10 +274,16 @@ export class PlaywrightDesktopDriver {
     });
   }
 
+  private dropPage(state: TabState): void {
+    state.page = undefined;
+    state.refsDetached = true;
+    state.refMap = undefined;
+  }
+
   private async disconnect(): Promise<void> {
     const browser = this.browser;
     this.browser = undefined;
-    for (const state of this.states.values()) state.page = undefined;
+    for (const state of this.states.values()) this.dropPage(state);
     await browser?.close().catch(() => {});
   }
 
@@ -417,10 +430,23 @@ export class PlaywrightDesktopDriver {
     return {};
   }
 
+  /** After a detach (idle, Take Over), carry the agent's refs over to this connection where the element is certain. */
+  private async recoverRefs(page: Page, state: TabState): Promise<void> {
+    const last = state.agentSnapshot;
+    const same = last && last.url === page.url();
+    const now = same ? await this.snapshot(page, state, PAGE_LOOKUP_MS) : "";
+    state.refMap = same && state.refMode === "aria" ? remapRefs(last.text, now) : new Map();
+    state.refsDetached = false;
+  }
+
   /** Resolve a snapshot ref, failing fast (instead of waiting out the timeout) when it is stale. */
   private async locator(page: Page, state: TabState, ref: string): Promise<Locator> {
     if (!REF_PATTERN.test(ref)) throw new Error(STALE_REF);
-    const locator = state.refMode === "helm" ? page.locator(`[data-helm-ref="${ref}"]`) : page.locator(`aria-ref=${ref}`);
+    // `data-helm-ref` attributes live in the page and survive a reconnect; Playwright's own refs do not.
+    if (state.refMode === "aria" && state.refsDetached) await this.recoverRefs(page, state);
+    const current = state.refMap ? state.refMap.get(ref) : ref;
+    if (!current) throw new Error(STALE_REF);
+    const locator = state.refMode === "helm" ? page.locator(`[data-helm-ref="${ref}"]`) : page.locator(`aria-ref=${current}`);
     let count = 0;
     try { count = await locator.count(); } catch { count = 0; }
     if (count === 0) throw new Error(STALE_REF);
@@ -436,8 +462,13 @@ export class PlaywrightDesktopDriver {
       (await this.locator(page, state, ref)).evaluate(elementFn(body), undefined, { timeout: timeout() });
     try {
       switch (action.kind) {
-        case "snapshot_aria":
-          return { ariaSnapshot: await this.snapshot(page, state, timeout()) };
+        case "snapshot_aria": {
+          const text = await this.snapshot(page, state, timeout());
+          state.agentSnapshot = { text, url: page.url() };
+          state.refsDetached = false;
+          state.refMap = undefined;
+          return { ariaSnapshot: text };
+        }
         case "click":
           if (hidden) await onElement(action.ref, DOM_CLICK_BODY);
           else await (await this.locator(page, state, action.ref)).click({ timeout: timeout() });

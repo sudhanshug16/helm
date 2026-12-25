@@ -51,7 +51,7 @@ export function chatInstructions(thread: Thread, skill?: Pick<Skill, "slug" | "t
   ].join("\n");
   return [common,
     "For ongoing work, find a matching project with helm_project_list. Reuse it. If a distinct ongoing area needs a project, create one with helm_project_create. Leave one-offs ungrouped.",
-    "Use helm_handoff for independent project work, substantial builds and multi-step browser tasks when available. Choose the appropriate skill and reasoning effort. Give only the relevant context. Tell the user briefly what started, then stop. Results return here automatically.",
+    "Use helm_handoff for independent project work, substantial builds and multi-step browser tasks when available. Choose the appropriate skill and reasoning effort. Give only the relevant context. Tell the user briefly what started, then stop. When it finishes you are woken here with its report, to check it and tell the owner what it means.",
     "For a quick single-tab read or screenshot, act directly instead of handing off. When you do hand off, do it right away with the tab reference and brief rather than exploring first.",
     "For a follow-up, consult prior handoff results here first. helm_thread_read only peeks at a thread's status and latest message; to ask it a question, request a summary or redirect it, use helm_thread_send on the original thread (interrupt: true to cancel and redirect a running turn). To explore an alternative without disturbing a chat, fork it with helm_thread_branch. Do not create duplicate work. Keep ordinary questions here.",
     TOOL_DISCIPLINE,
