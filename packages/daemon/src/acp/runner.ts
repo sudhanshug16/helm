@@ -1,4 +1,4 @@
-import type { HelmCore } from "@helm/core";
+import type { HelmCore, PromptMessage } from "@helm/core";
 import {
   ACP_DEFAULT_MODEL,
   isTerminalRunStatus,
@@ -8,7 +8,6 @@ import {
   type MessageId,
   type RiskClass,
   type Thread,
-  type ThreadMessage,
   type ToolCall,
   type ToolCallStatus,
 } from "@helm/protocol";
@@ -63,7 +62,8 @@ export interface AcpTurnInput {
   run: AgentRun;
   role: AgentRole;
   thread: Thread;
-  history: ThreadMessage[];
+  /** Newest messages, oldest first, without their tool calls. */
+  history: PromptMessage[];
   /** Helm's stable role system prompt (instructions, chat rules, runtime); part of the harness session key. */
   system: string;
   /**

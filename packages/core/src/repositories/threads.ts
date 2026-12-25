@@ -133,6 +133,24 @@ const taskMessageAsThreadMessage = (r: TaskMessageRow): ThreadMessage =>
     createdAt: r.created_at,
   });
 
+/** A message as the agent prompt reads it. Tool calls are not loaded: read `transcript()` or `listMessages()` for those. */
+export type PromptMessage = Omit<ThreadMessage, "toolCalls">;
+
+const PROMPT_COLUMNS = "id, thread_id, author_type, author_id, author_name, content, attachments_json, run_id, created_at";
+
+const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "copied_from_message_id">): PromptMessage =>
+  compact({
+    id: r.id as MessageId,
+    threadId: r.thread_id as ThreadId,
+    authorType: r.author_type as AuthorType,
+    authorId: r.author_id,
+    authorName: r.author_name,
+    content: r.content,
+    attachments: parseJson<Attachment[]>(r.attachments_json, []),
+    runId: opt(r.run_id) as RunId | undefined,
+    createdAt: r.created_at,
+  });
+
 export interface CreateThreadInput {
   /** Legacy: every thread belongs to Helm (`DEFAULT_MAIN_AGENT_ID`) whatever is passed. */
   roleId?: string;
@@ -303,9 +321,13 @@ export class ThreadRepository {
     return this.listMessages(threadId, { limit: 100_000, order: "asc" }).items;
   }
 
-  /** The newest `limit` messages, oldest first: `transcript().slice(-limit)` without parsing the rest of the thread. */
-  recentTranscript(threadId: string, limit: number): ThreadMessage[] {
-    return this.listMessages(threadId, { limit, order: "desc" }).items.reverse();
+  /** The newest `limit` messages for a prompt, oldest first: `transcript().slice(-limit)` without the tool calls (often most of a chat's bytes). */
+  recentTranscript(threadId: string, limit: number): PromptMessage[] {
+    const table = this.require(threadId).kind === "task_thread" ? "task_messages" : "thread_messages";
+    return this.ctx.db
+      .all<ThreadMessageRow>(`SELECT ${PROMPT_COLUMNS} FROM ${table} WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`, threadId, limit)
+      .map(promptMessageFromRow)
+      .reverse();
   }
 
   getMessage(id: string, scope: { threadId?: string; taskId?: string } = {}): ThreadMessage | undefined {
