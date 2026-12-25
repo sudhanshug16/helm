@@ -178,6 +178,7 @@ describe("SettingsView", () => {
     ];
     const prevRuns = initial.runs;
     initial.runs = runs;
+    initial.allRuns = true;
     try {
       useHelmStore.setState({ runs });
       const html = renderToStaticMarkup(<SettingsLayout tab="harnesses" onSelect={() => {}} />);
@@ -188,6 +189,7 @@ describe("SettingsView", () => {
       expect(html).toContain(">Model<");
     } finally {
       initial.runs = prevRuns;
+      initial.allRuns = false;
     }
   });
 });
