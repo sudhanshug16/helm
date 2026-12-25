@@ -130,6 +130,8 @@ interface StateRow {
   projected: number;
 }
 
+/** Rough JSON size of an op besides its payload: ids, HLC and two hashes. */
+const OP_ENVELOPE_BYTES = 330;
 const SETTING_ENTITY_PREFIX = "setting:";
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 
@@ -243,17 +245,32 @@ export class OpLogEngine {
    * order, so truncating at `limit` never creates gaps.
    */
   exportOpsSince(cursor: SyncCursor = {}, limit = 10_000): OpLogEntry[] {
+    return this.readOpsSince(cursor, limit, Infinity).ops;
+  }
+
+  /** `full`: stopped at `limit` or `maxBytes`, so more ops may follow. Always returns at least one op if any is missing. */
+  private readOpsSince(cursor: SyncCursor, limit: number, maxBytes: number): { ops: OpLogEntry[]; full: boolean } {
+    const ops: OpLogEntry[] = [];
     const from = this.firstMissingRow(cursor);
-    if (from === undefined) return [];
+    if (from === undefined) return { ops, full: false };
     const { filter, params } = cursorFilter(cursor);
-    return this.db
-      .all<OpRow>(
-        `SELECT * FROM op_log WHERE seq >= ? ${filter ? `AND ${filter}` : ""} ORDER BY seq LIMIT ?`,
-        from,
-        ...params,
-        Math.max(1, limit),
-      )
-      .map(rowToEntry);
+    const max = Math.max(1, limit);
+    let bytes = 0;
+    let full = false;
+    this.db.scan<OpRow>(
+      `SELECT * FROM op_log WHERE seq >= ? ${filter ? `AND ${filter}` : ""} ORDER BY seq LIMIT ?`,
+      [from, ...params, max],
+      (row) => {
+        bytes += Buffer.byteLength(row.payload_json) + OP_ENVELOPE_BYTES;
+        if (ops.length && bytes > maxBytes) {
+          full = true;
+          return false;
+        }
+        ops.push(rowToEntry(row));
+        return true;
+      },
+    );
+    return { ops, full: full || ops.length >= max };
   }
 
   /** How many ops `exportOpsSince(cursor)` would return without a limit (the backfill denominator). */
@@ -287,12 +304,13 @@ export class OpLogEngine {
   /**
    * One page of a chunked export: the ops plus `totalAvailable` (everything
    * the cursor is missing, so the puller knows its denominator from page 1)
-   * and `remaining` (what is left after this page).
+   * and `remaining` (what is left after this page). A page also ends at about
+   * `maxBytes`, so only `more` says whether it is the last one, not its length.
    */
-  exportPage(cursor: SyncCursor = {}, limit = 500): { ops: OpLogEntry[]; totalAvailable: number; remaining: number; more: boolean } {
+  exportPage(cursor: SyncCursor = {}, limit = 500, maxBytes = Infinity): { ops: OpLogEntry[]; totalAvailable: number; remaining: number; more: boolean } {
     return this.db.tx(() => {
-      const ops = this.exportOpsSince(cursor, limit);
-      const totalAvailable = ops.length < Math.max(1, limit) ? ops.length : this.countOpsSince(cursor);
+      const { ops, full } = this.readOpsSince(cursor, limit, maxBytes);
+      const totalAvailable = full ? this.countOpsSince(cursor) : ops.length;
       const remaining = Math.max(0, totalAvailable - ops.length);
       return { ops, totalAvailable, remaining, more: remaining > 0 };
     });

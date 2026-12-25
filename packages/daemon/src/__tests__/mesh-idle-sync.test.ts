@@ -46,9 +46,9 @@ function meter(d: TestDaemon, pods: TestDaemon[]) {
   for (const { daemon } of pods) {
     const { oplog } = daemon.core;
     const count = oplog.countOpsSince.bind(oplog);
-    const exportOps = oplog.exportOpsSince.bind(oplog);
+    const exportPage = oplog.exportPage.bind(oplog);
     oplog.countOpsSince = (...args) => (calls.count++, count(...args));
-    oplog.exportOpsSince = (...args) => (calls.export++, exportOps(...args));
+    oplog.exportPage = (...args) => (calls.export++, exportPage(...args));
   }
   return calls;
 }

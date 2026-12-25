@@ -1088,9 +1088,9 @@ export class HelmCore {
     return this.oplog.countOpsSince(cursor);
   }
 
-  /** One page of a chunked op export with `totalAvailable` / `remaining` counts. */
-  exportOpsPage(cursor: SyncCursor = {}, limit?: number): ReturnType<OpLogEngine["exportPage"]> {
-    return this.oplog.exportPage(cursor, limit);
+  /** One page of a chunked op export with `totalAvailable` / `remaining` counts (see `OpLogEngine.exportPage`). */
+  exportOpsPage(cursor: SyncCursor = {}, limit?: number, maxBytes?: number): ReturnType<OpLogEngine["exportPage"]> {
+    return this.oplog.exportPage(cursor, limit, maxBytes);
   }
 
   applyRemoteOps(ops: readonly unknown[], opts: { reportBulkProgress?: boolean } = {}): RemoteApplyResult {
