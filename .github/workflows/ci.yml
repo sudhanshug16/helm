@@ -49,6 +49,13 @@ jobs:
       - name: Build
         run: bun run --filter '!@helm/mobile' build
 
+      - name: Compile helmd and check it runs
+        env:
+          HELM_BUILD_VERSION: 0.0.0-ci
+        run: |
+          bun run --cwd packages/daemon build:binary
+          scripts/release/smoke-helmd.sh packages/daemon/dist/bin/helmd "$HELM_BUILD_VERSION"
+
       - name: Check Android sideload config
         run: bun run --cwd apps/mobile check:android
 
