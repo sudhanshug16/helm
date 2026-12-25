@@ -6,6 +6,7 @@ import {
   BLOCKED_CDP_METHODS, CdpRelay, encodeFrame, isBlockedCdpMethod, targetIdFor, websocketAccept, type RelayDebugger,
 } from "../../electron/cdp-relay";
 import { CHROMIUM_LAUNCH_HOOK_MS, TestChromium, findChromium } from "./helpers/chromium-debugger";
+import { expectRejection } from "./helpers/rejection";
 
 /* ------------------------------------------------------------------------ */
 /* Fakes                                                                      */
@@ -623,11 +624,11 @@ describe.skipIf(!executable)("CdpRelay with real playwright-core and Chromium", 
       expect(dbg.methods.length).toBeGreaterThan(10);
 
       // Cookie / storage access through Playwright is refused by the relay.
-      await expect(context!.cookies()).rejects.toThrow(/blocked by Helm policy/);
-      await expect(context!.addCookies([{ name: "a", value: "b", url: origin }])).rejects.toThrow(/blocked by Helm policy/);
+      await expectRejection(context!.cookies(), /blocked by Helm policy/);
+      await expectRejection(context!.addCookies([{ name: "a", value: "b", url: origin }]), /blocked by Helm policy/);
       const session = await context!.newCDPSession(page);
-      await expect(session.send("Network.getAllCookies")).rejects.toThrow(/blocked by Helm policy/);
-      await expect(session.send("DOMStorage.getDOMStorageItems" as never, { storageId: { securityOrigin: origin, isLocalStorage: true } } as never)).rejects.toThrow(/blocked by Helm policy/);
+      await expectRejection(session.send("Network.getAllCookies"), /blocked by Helm policy/);
+      await expectRejection(session.send("DOMStorage.getDOMStorageItems" as never, { storageId: { securityOrigin: origin, isLocalStorage: true } } as never), /blocked by Helm policy/);
       await session.detach();
       expect(dbg.methods).not.toContain("Network.getAllCookies");
       expect(dbg.methods).not.toContain("Storage.getCookies");
