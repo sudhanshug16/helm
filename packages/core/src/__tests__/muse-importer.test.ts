@@ -289,17 +289,17 @@ describe("Helm v1 importer at scale", () => {
       created_at: "2026-01-01 10:00:00", pr_url: i % 3 ? null : `https://github.com/acme/app/pull/${i + 1}` }));
     const messages = Array.from({ length: 1500 }, (_, i) => ({ id: i + 1, task_id: (i % 500) + 1, role: i % 2 ? "assistant" : "user", body: `message ${i}` }));
     const breadcrumbs = Array.from({ length: 1500 }, (_, i) => ({ id: i + 1, task_id: (i % 500) + 1, kind: "status", label: "working -> shipped" }));
-    const started = performance.now();
+    const started = process.cpuUsage(); // CPU time: other work on the machine must not count
     const r = importHelmV1FromJson(core, { tasks, messages, breadcrumbs });
-    const ms = performance.now() - started;
+    const used = process.cpuUsage(started);
     expect(r.tasks.imported).toBe(500);
     expect(r.messages.imported).toBe(1500);
     expect(r.breadcrumbs.imported).toBe(1500);
-    expect(ms).toBeLessThan(5000);
+    expect((used.user + used.system) / 1000).toBeLessThan(5000);
     const ops = core.oplog.count();
     expect(ops).toBeGreaterThan(3500);
     const again = importHelmV1FromJson(core, { tasks, messages, breadcrumbs });
     expect(again).toMatchObject({ tasks: { imported: 0, skipped: 500 }, messages: { imported: 0, skipped: 1500 }, breadcrumbs: { imported: 0, skipped: 1500 } });
     expect(core.oplog.count()).toBe(ops);
-  });
+  }, 20_000); // the volume is the point, and it takes 1-2 s of CPU
 });

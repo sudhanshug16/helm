@@ -426,7 +426,7 @@ describe("Settings → Harnesses & Runs", () => {
     const before = pod.runCalls().length;
     await reconnect(pod);
     expect(pod.runCalls().slice(before).map(({ params }) => params.limit)).toEqual([RECENT_RUNS, 500]);
-  });
+  }, 15_000); // first load of the Settings view, then two real reconnect delays of about 1 s each
 
   test("offers a retry instead of partial totals when the history cannot be loaded", async () => {
     const pod = startPod();

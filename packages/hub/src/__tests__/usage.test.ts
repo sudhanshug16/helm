@@ -36,6 +36,7 @@ describe("migration 5: rich usage telemetry", () => {
   test("upgrading a v3 database adds every new hub_usage_logs column and keeps existing rows", () => {
     const path = join(tempDir(), "hub.db");
     const old = new Database(path, { create: true });
+    old.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
     for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 3)) old.exec(m.sql);
     old.exec("PRAGMA user_version = 3");
     old.exec(`INSERT INTO hub_usage_logs (id, user_id, kind, provider, model, requests, input_tokens, output_tokens, audio_seconds, estimated_cost_usd, created_at)

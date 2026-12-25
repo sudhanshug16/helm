@@ -35,6 +35,7 @@ describe("hub migration v6 (Apps & Automations naming)", () => {
     dirs.push(dir);
     const path = join(dir, "hub.db");
     const raw = new Database(path, { create: true });
+    raw.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
     for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 4)) raw.exec(m.sql);
     raw.exec("PRAGMA user_version = 4");
     const at = "2026-12-07T12:00:00.000Z";

@@ -32,6 +32,7 @@ const columns = (db: Database, table: string) =>
  */
 function downgradeToV1(path: string): void {
   const db = new Database(path);
+  db.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
   db.exec(`
     DROP VIEW IF EXISTS v_tasks; DROP VIEW IF EXISTS v_current_facts; DROP VIEW IF EXISTS v_episodes;
     DROP VIEW IF EXISTS v_decisions; DROP VIEW IF EXISTS v_projects;

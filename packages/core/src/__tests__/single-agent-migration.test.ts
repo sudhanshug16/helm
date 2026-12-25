@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_AGENT_SETTING_KEY, DEFAULT_MAIN_AGENT_ID, encodeHlc, GENESIS_HASH, newId, type OpLogEntry } from "@helm/protocol";
@@ -50,9 +50,10 @@ function insertRow(db: Database, table: string, values: Record<string, string | 
   db.run(`INSERT INTO ${table} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, names.map((n) => row[n] as string | number));
 }
 
-/** A populated legacy multi-role pod at schema v13 (what Phase 2 left on disk). */
-function legacyV13(path: string): void {
-  const db = new Database(path, { create: true, strict: true });
+/** Database file of a populated legacy multi-role pod at schema v13 (what Phase 2 left on disk). */
+function buildLegacyV13(): Uint8Array {
+  // In memory: every statement here commits on its own, and on a disk each commit waits for a sync (about 580 per file).
+  const db = new Database(":memory:", { strict: true });
   for (const m of MIGRATIONS.filter((x) => x.version <= 13)) db.exec(m.sql);
   db.exec("PRAGMA user_version = 13");
   const role = (id: string, slug: string, name: string, created: number, model: object = { provider: "anthropic", model: "claude-sonnet-5-5" }) =>
@@ -109,14 +110,18 @@ function legacyV13(path: string): void {
       db.run("INSERT INTO sync_entity_state (entity_id, tbl, doc_json, clocks_json, projected) VALUES (?, ?, ?, '{}', 1)", [entityId, table, JSON.stringify(row)]);
     }
   }
+  const file = db.serialize();
   db.close();
+  return file;
 }
+
+const LEGACY_V13 = buildLegacyV13();
 
 function withLegacyCore(fn: (core: HelmCore, path: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "helm-v14-"));
   const path = join(dir, "helm.db");
   try {
-    legacyV13(path);
+    writeFileSync(path, LEGACY_V13);
     const core = HelmCore.open(path);
     try {
       fn(core, path);
@@ -236,7 +241,7 @@ describe("v14: consolidate a legacy multi-role pod onto the one Helm agent", () 
     const dir = mkdtempSync(join(tmpdir(), "helm-v14-"));
     const path = join(dir, "helm.db");
     try {
-      legacyV13(path);
+      writeFileSync(path, LEGACY_V13);
       const first = HelmCore.open(path);
       const snapshot = first.db.all("SELECT id, kind, role_id FROM threads ORDER BY id");
       first.close();

@@ -139,13 +139,19 @@ describe("AcpModelRegistry", () => {
   });
 
   test("timeout → catalog fallback, and the hung harness is killed", async () => {
-    const { reg, spawns } = registry({ MOCK_MODELS_MODE: "hang" }, { timeoutMs: 500 });
+    // A shell script starts in milliseconds; the Bun mock could be killed before it got as far as recording its pid.
+    const hang = `read -r init; id=\${init#*'"id":'}; id=\${id%%[!0-9]*}
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\\n' "$id"
+      read -r session_new; printf '{"pid":%s,"request":%s}\\n' $$ "$session_new" >> "$MOCK_MODELS_LOG"
+      exec sleep 60`;
+    const { reg, spawns } = registry({}, { timeoutMs: 500 });
     const started = Date.now();
-    const r = await reg.get(q);
+    const r = await reg.get({ preset: "custom", command: "/bin/sh", args: ["-c", hang] });
     expect(Date.now() - started).toBeLessThan(4000);
     expect(r.source).toBe("catalog");
     expect(r.note).toContain("timed out");
     const [spawn] = spawns();
+    expect(spawn.request.method).toBe("session/new");
     await until(() => !alive(spawn.pid), 4000);
   });
 

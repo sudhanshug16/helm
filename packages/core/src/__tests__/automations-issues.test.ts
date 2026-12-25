@@ -57,6 +57,7 @@ describe("automation tables (migrations v7 + v13)", () => {
     dirs.push(dir);
     const path = join(dir, "helm.sqlite");
     const raw = new Database(path);
+    raw.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
     for (const m of MIGRATIONS.filter((m) => m.version <= 12)) raw.exec(m.sql);
     raw.exec("PRAGMA user_version = 12");
     const at = "2026-12-07T12:00:00.000Z";

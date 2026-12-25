@@ -52,9 +52,9 @@ function manager(url: string, handshakeTimeoutMs: number): McpClientManager {
 }
 
 /** Outcome of a call and how long the caller waited for it. */
-async function timed(call: Promise<{ content: { text?: string }[] }>): Promise<{ text: string; ms: number }> {
-  const started = performance.now();
-  const text = await call.then((r) => r.content[0]?.text ?? "", (e: Error) => e.message);
+async function timed(call: () => Promise<{ content: { text?: string }[] }>): Promise<{ text: string; ms: number }> {
+  const started = performance.now(); // before the call, or a slow start makes the wait look shorter than the limit
+  const text = await call().then((r) => r.content[0]?.text ?? "", (e: Error) => e.message);
   return { text, ms: performance.now() - started };
 }
 
@@ -72,14 +72,14 @@ describe("HTTP MCP server that goes silent during the handshake", () => {
       const mgr = manager(server.url, 200);
 
       // No caller timeout: only the handshake limit can end this.
-      const first = await timed(mgr.callTool("synthetic", "x"));
+      const first = await timed(() => mgr.callTool("synthetic", "x"));
       expect(first.text).toBe(`MCP server 'synthetic' did not respond to ${step} (timed out)`);
       expect(first.ms).toBeGreaterThanOrEqual(190);
       expect(first.ms).toBeLessThan(2_000);
       expect(server.count("tools/call")).toBe(0);
 
       server.state.silentAt = undefined;
-      expect((await timed(mgr.callTool("synthetic", "x"))).text).toBe("ok");
+      expect((await timed(() => mgr.callTool("synthetic", "x"))).text).toBe("ok");
       expect(server.count("initialize")).toBe(2);
     });
 
@@ -88,7 +88,7 @@ describe("HTTP MCP server that goes silent during the handshake", () => {
       Object.assign(server.state, { silentAt: step, openStream });
       const mgr = manager(server.url, 30_000);
 
-      const call = await timed(mgr.callTool("synthetic", "x", {}, { timeoutMs: 100 }));
+      const call = await timed(() => mgr.callTool("synthetic", "x", {}, { timeoutMs: 100 }));
       expect(call.text).toBe("MCP server 'synthetic' did not respond while connecting (timed out)");
       expect(call.ms).toBeLessThan(2_000);
     });
@@ -100,9 +100,9 @@ describe("HTTP MCP server that goes silent during the handshake", () => {
     const mgr = manager(server.url, 30_000);
 
     const [short, long, unlimited] = await Promise.all([
-      timed(mgr.callTool("synthetic", "x", {}, { timeoutMs: 100 })),
-      timed(mgr.callTool("synthetic", "x", {}, { timeoutMs: 10_000 })),
-      timed(mgr.callTool("synthetic", "x")),
+      timed(() => mgr.callTool("synthetic", "x", {}, { timeoutMs: 100 })),
+      timed(() => mgr.callTool("synthetic", "x", {}, { timeoutMs: 10_000 })),
+      timed(() => mgr.callTool("synthetic", "x")),
     ]);
     expect(short.text).toContain("'synthetic' did not respond");
     expect(short.ms).toBeLessThan(long.ms);
@@ -115,7 +115,7 @@ describe("HTTP MCP server that goes silent during the handshake", () => {
     const server = syntheticServer();
     server.state.delayMs = 300;
     const mgr = manager(server.url, 5_000);
-    expect((await timed(mgr.callTool("synthetic", "x"))).text).toBe("ok");
+    expect((await timed(() => mgr.callTool("synthetic", "x"))).text).toBe("ok");
     expect(server.count("initialize")).toBe(1);
   });
 
@@ -123,7 +123,7 @@ describe("HTTP MCP server that goes silent during the handshake", () => {
     const server = syntheticServer();
     server.state.silentAt = "tools/call";
     const mgr = manager(server.url, 100);
-    const result = await timed(mgr.callTool("synthetic", "x", {}, { timeoutMs: 600 }));
+    const result = await timed(() => mgr.callTool("synthetic", "x", {}, { timeoutMs: 600 }));
     expect(result.text).toBe("MCP tools/call timed out");
     expect(result.ms).toBeGreaterThanOrEqual(590);
   });
@@ -142,8 +142,8 @@ describe("HTTP MCP server that goes silent during the handshake", () => {
     cleanups.push(() => mgr.close());
     mgr.register({ id: "local", transport: "stdio", command: process.execPath, args: ["-e", script] });
     const [plain, short] = await Promise.all([
-      timed(mgr.callTool("local", "x")),
-      timed(mgr.callTool("local", "x", {}, { timeoutMs: 100 })),
+      timed(() => mgr.callTool("local", "x")),
+      timed(() => mgr.callTool("local", "x", {}, { timeoutMs: 100 })),
     ]);
     expect(plain.text).toBe("ok");
     expect(short.ms).toBeGreaterThanOrEqual(390);
