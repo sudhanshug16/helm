@@ -11,6 +11,7 @@ import { errorMessage } from "../util/log";
 
 const DEFAULT_REPO = "sudhanshug16/helm";
 const RETRIES_KEY = "local.updates.retries";
+/** Longest a peer may report nothing new while it updates. */
 const TIMEOUT = 10 * 60_000;
 
 interface Peer {
@@ -470,8 +471,10 @@ export class UpdateManager {
   }
 
   private async watchPeer(plan: PlannedPeer, release: Release): Promise<void> {
-    const deadline = this.now() + (this.opts.settleMs ?? TIMEOUT);
+    const patience = this.opts.settleMs ?? TIMEOUT;
+    let deadline = this.now() + patience;
     const baseline = plan.status.pod.updatedAt;
+    let latest = baseline;
     while (!this.stopped && this.now() < deadline) {
       try {
         const status = await this.readPeer(plan.url);
@@ -482,6 +485,11 @@ export class UpdateManager {
         })) return;
         if (pod.phase === "error" && pod.updatedAt !== baseline) return;
         if (!isUpdateActive(pod.phase) && pod.updatedAt !== baseline && pod.detail?.startsWith("Installed ")) return;
+        // A slow download is not a stuck one.
+        if (isUpdateActive(pod.phase) && pod.updatedAt !== latest) {
+          latest = pod.updatedAt;
+          deadline = this.now() + patience;
+        }
       } catch {
         // A daemon may be unreachable while its service restarts.
       }

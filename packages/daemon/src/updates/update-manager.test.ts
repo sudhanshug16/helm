@@ -175,6 +175,37 @@ test("mesh fan-out starts all remote peers, targets local clients, and waits bef
   expect(operations).toEqual(["local:clients", "local:desktop", "local:daemon", "local:restart"]);
 });
 
+test("a peer that is still downloading is not given up on, one that stopped reporting is", async () => {
+  const update = async (downloads: number) => {
+    let time = 0;
+    let reads = 0;
+    let started = false;
+    const pod = { podId: "pod_b", podName: "Peer", baseUrl: "http://peer:4242", daemonVersion: "0.1.0", desktopInstalled: false, phase: "idle" as const, updateAvailable: true };
+    const { manager, operations } = fixture({
+      now: () => time, settleMs: 600_000, pollMs: 1,
+      peers: () => [pod],
+      readPeer: async () => {
+        if (!started) return { pod, clients: [], platform: "linux-x64" };
+        time += 400_000; // Every look at the peer is almost seven minutes later.
+        reads++;
+        const updatedAt = new Date(downloads === Infinity ? 1 : time).toISOString();
+        if (reads < downloads) return { pod: { ...pod, phase: "downloading" as const, updatedAt }, clients: [], platform: "linux-x64" };
+        return { pod: { ...pod, daemonVersion: VERSION }, clients: [], platform: "linux-x64" };
+      },
+      sendPeer: async () => {
+        started = true;
+        return { accepted: true, started: true, targetVersion: VERSION, clientCommandsSent: 0, targets: [{ podId: "pod_b", podName: "Peer", components: ["daemon"] }] };
+      },
+    });
+    await manager.check();
+    await manager.apply({ scope: "mesh" });
+    await until(() => operations.includes("local:restart"));
+    return (manager as unknown as { peerErrors: Map<string, string> }).peerErrors.get(pod.baseUrl);
+  };
+  expect(await update(9)).toBeUndefined(); // An hour in all.
+  expect(await update(Infinity)).toBe(`Timed out waiting for ${TAG}`);
+});
+
 test("an older target cannot downgrade the daemon or any Desktop client", async () => {
   const { manager, operations } = fixture({
     pod: () => ({ podId: "local", podName: "Local", baseUrl: "http://local:4242", daemonVersion: "0.4.0" }),
