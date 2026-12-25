@@ -8,19 +8,11 @@ import { ThreadConversation } from "../../src/components/ThreadConversation";
 import { BackHeader, EmptyState, ListRow, ModalSheet, StatusDot } from "../../src/components/ui";
 import { VOICE_ROUTE, errorText, useHelm, useThreadLive } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
+import { cachedThread, watchThread } from "../../src/lib/thread-watch";
 
 /* ------------------------------------------------------------------------ */
 /* Screen                                                                   */
 /* ------------------------------------------------------------------------ */
-
-async function findThread(pod: ReturnType<typeof useHelm>["pod"], threadId: ThreadId): Promise<Thread | undefined> {
-  for (const status of ["active", "archived"] as const) {
-    const { items } = await pod.rpc("threads.list", { status, limit: 500 });
-    const match = items.find((thread) => thread.id === threadId);
-    if (match) return match;
-  }
-  return undefined;
-}
 
 export default function ThreadScreen() {
   const params = useLocalSearchParams<{ id: string }>();
@@ -30,7 +22,7 @@ export default function ThreadScreen() {
   const { pod, connection } = useHelm();
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
-  const [thread, setThread] = useState<Thread>();
+  const [thread, setThread] = useState<Thread | undefined>(() => cachedThread(pod, threadId));
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -38,15 +30,12 @@ export default function ThreadScreen() {
 
   useEffect(() => {
     if (!live || !threadId) return;
+    setThread((shown) => shown?.id === threadId ? shown : cachedThread(pod, threadId));
+    const stopWatching = watchThread(pod, threadId, setThread);
     let active = true;
-    void findThread(pod, threadId).then((found) => { if (active && found) setThread(found); }).catch(() => undefined);
     void pod.rpc("agents.list", {}).then((result) => { if (active) setRoles(result.roles); }).catch(() => undefined);
-    return () => { active = false; };
+    return () => { active = false; stopWatching(); };
   }, [connection.revision, live, pod, threadId]);
-
-  useEffect(() => pod.onEvent((event) => {
-    if ((event.type === "thread.updated" || event.type === "thread.created") && event.thread.id === threadId) setThread(event.thread);
-  }), [pod, threadId]);
 
   const role = roles.find((entry) => entry.id === thread?.roleId);
   const roleName = role?.name;

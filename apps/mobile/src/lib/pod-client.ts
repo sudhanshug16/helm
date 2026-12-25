@@ -52,6 +52,14 @@ export interface SavedPod {
   lastError?: string;
 }
 
+/** The pod answered and refused the request. Timeouts and network failures are plain errors. */
+export class PodRpcError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "PodRpcError";
+  }
+}
+
 type NativeSocket = new (url: string, protocols?: string[], options?: { headers: Record<string, string> }) => WebSocket;
 export type PendingTask = {
   id: string;
@@ -705,7 +713,7 @@ export class PodClient {
     if (response.status === 401) throw new Error("The pod rejected this access token");
     const envelope = RpcResponse.safeParse(payload);
     if (!envelope.success || envelope.data.id !== id) throw new Error(`Unexpected pod RPC reply (HTTP ${response.status})`);
-    if (!envelope.data.ok) throw new Error(envelope.data.error.message);
+    if (!envelope.data.ok) throw new PodRpcError(envelope.data.error.code, envelope.data.error.message);
     if (!response.ok) throw new Error(`Pod RPC failed (HTTP ${response.status})`);
     return envelope.data.result;
   }
