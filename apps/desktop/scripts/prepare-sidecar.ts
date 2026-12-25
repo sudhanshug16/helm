@@ -15,8 +15,9 @@
  * (`electron/screen-point-helper.ts`), and `resources/bin/helm-mac-panel.node`, the Node-API addon that
  * keeps Helm's floating panels from activating the app when clicked (`electron/mac-panel.ts`).
  */
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { prepareBundledExtensions } from "./prepare-extensions";
 
 export const SIDECAR_TARGETS = {
@@ -109,6 +110,39 @@ export function screenPointHelperPlan(target: SidecarTarget, hostPlatform: strin
   return plan && { outfile: plan.outfile, command: plan.command };
 }
 
+/**
+ * Cache path for one compiled macOS helper, or undefined when caching is off (`HELM_NATIVE_CACHE_DIR` unset, the
+ * local default). Keyed by everything that decides the output: source bytes, compiler flags, compiler version.
+ */
+export function nativeCachePath(
+  plan: { source: string; outfile: string; command: string[] },
+  compilerVersion: string,
+  cacheDir: string | undefined = process.env.HELM_NATIVE_CACHE_DIR,
+): string | undefined {
+  if (!cacheDir) return undefined;
+  const flags = plan.command.filter((arg) => arg !== plan.source && arg !== plan.outfile);
+  const key = createHash("sha256").update(JSON.stringify([flags, compilerVersion])).update(readFileSync(plan.source)).digest("hex");
+  return join(cacheDir, `${basename(plan.outfile)}-${key}`);
+}
+
+/** Runs a helper's compiler, or copies the identical binary from `HELM_NATIVE_CACHE_DIR`. Returns the exit code. */
+function compileNative(plan: { source: string; outfile: string; command: string[] }): number | null {
+  const version = process.env.HELM_NATIVE_CACHE_DIR ? Bun.spawnSync([plan.command[0]!, "--version"]).stdout.toString() : "";
+  const cached = version ? nativeCachePath(plan, version) : undefined;
+  if (cached && existsSync(cached)) {
+    copyFileSync(cached, plan.outfile);
+    console.log(`${basename(plan.outfile)}: cached`);
+    return 0;
+  }
+  const { exitCode } = Bun.spawnSync(plan.command, { stdio: ["inherit", "inherit", "inherit"] });
+  if (cached && exitCode === 0 && existsSync(plan.outfile)) {
+    mkdirSync(dirname(cached), { recursive: true });
+    copyFileSync(plan.outfile, `${cached}.tmp`);
+    renameSync(`${cached}.tmp`, cached);
+  }
+  return exitCode;
+}
+
 function buildSwiftHelper(name: MacSwiftHelper, target: SidecarTarget): void {
   const plan = swiftHelperPlan(name, target);
   if (!plan) {
@@ -117,10 +151,10 @@ function buildSwiftHelper(name: MacSwiftHelper, target: SidecarTarget): void {
   }
   if (!existsSync(plan.source)) throw new Error(`Missing ${plan.source}`);
   console.log(`${name} -> ${plan.outfile}`);
-  const result = Bun.spawnSync(plan.command, { stdio: ["inherit", "inherit", "inherit"] });
-  if (result.exitCode !== 0 || !existsSync(plan.outfile)) {
-    console.error(`${name} build failed (exit ${result.exitCode ?? "signal"})`);
-    process.exit(result.exitCode || 1);
+  const exitCode = compileNative(plan);
+  if (exitCode !== 0 || !existsSync(plan.outfile)) {
+    console.error(`${name} build failed (exit ${exitCode ?? "signal"})`);
+    process.exit(exitCode || 1);
   }
   chmodSync(plan.outfile, 0o755);
 }
@@ -156,10 +190,10 @@ function buildMacPanelAddon(target: SidecarTarget): void {
   }
   if (!existsSync(plan.source)) throw new Error(`Missing ${plan.source}`);
   console.log(`${MAC_PANEL_ADDON} -> ${plan.outfile}`);
-  const result = Bun.spawnSync(plan.command, { stdio: ["inherit", "inherit", "inherit"] });
-  if (result.exitCode !== 0 || !existsSync(plan.outfile)) {
-    console.error(`${MAC_PANEL_ADDON} build failed (exit ${result.exitCode ?? "signal"})`);
-    process.exit(result.exitCode || 1);
+  const exitCode = compileNative(plan);
+  if (exitCode !== 0 || !existsSync(plan.outfile)) {
+    console.error(`${MAC_PANEL_ADDON} build failed (exit ${exitCode ?? "signal"})`);
+    process.exit(exitCode || 1);
   }
 }
 
