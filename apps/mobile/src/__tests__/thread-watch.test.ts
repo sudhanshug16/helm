@@ -57,6 +57,11 @@ async function setup(threads: Thread[], options: { old?: boolean; get?: Answer; 
 }
 
 const settle = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Retries run on timers, which a busy machine delays: wait for `count` requests, however long they take. */
+async function requests(calls: unknown[], count: number) {
+  const end = Date.now() + 4_000;
+  while (calls.length < count && Date.now() < end) await settle(1);
+}
 
 beforeEach(() => {
   resetNative();
@@ -126,7 +131,8 @@ test("a dropped connection is retried with threads.get, never the search", async
   let tries = 0;
   const t = await setup([thread], { get: () => { if (++tries < 3) throw new Error("Network request failed"); return { thread }; } });
   t.watch(thread.id, [1, 1]);
-  await settle(60);
+  await requests(t.calls, 3);
+  await settle();
   expect(t.seen).toEqual([thread]);
   expect(t.methods()).toEqual(["threads.get", "threads.get", "threads.get"]);
 });
@@ -134,6 +140,8 @@ test("a dropped connection is retried with threads.get, never the search", async
 test("a pod that never answers gets a bounded number of retries and keeps what is shown", async () => {
   const t = await setup([], { get: () => { throw new Error("Pod request timed out"); } });
   t.watch(newId("thread"), [1, 1]);
+  await requests(t.calls, 3);
+  // Long enough for a fourth, which would follow after 1 ms.
   await settle(60);
   expect(t.seen).toEqual([]);
   expect(t.methods()).toEqual(["threads.get", "threads.get", "threads.get"]);

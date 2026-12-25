@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import type { AgentRole, Attachment, MessageDelivery, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
 import { addQuoteDraft, moveQuoteDrafts } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
-import { moveDraft } from "../lib/drafts";
+import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
@@ -84,6 +84,8 @@ export type ChatPaneSendOptions = {
   attachments?: Attachment[];
   /** The text exactly as typed, before any attached tab context was folded in (e.g. to title a new chat). */
   raw: string;
+  /** The message's id: the same when this draft is sent again after a failure. Pass it on to the pod. */
+  messageId: MessageId;
 };
 
 const uploadFile: UploadFile = (file) => useHelmStore.getState().uploadAttachment(file);
@@ -140,10 +142,14 @@ export function ChatPane({
   const deliver = async (text: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }) => {
     const { browserTabs, webApps } = useHelmStore.getState();
     const { tab, app } = resolveTabContext(choice, autoAttachTabId, browserTabs, webApps);
+    const content = formatMessageWithTabContext(text, tab, app);
+    // Only Follow-up counts as an option. Steer is what a plain send becomes once its own run is going.
+    const messageId = sendIdFor(draftKey, "message", [content, opts?.attachments ?? [], opts?.delivery === "followup"]);
     try {
-      await send(formatMessageWithTabContext(text, tab, app), {
-        ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text,
+      await send(content, {
+        ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text, messageId,
       });
+      clearSendId(draftKey, messageId);
     } catch (error) {
       // The thread was created but its first message wasn't sent: the unsent text, quotes and files belong to that thread now.
       const now = latest.current;

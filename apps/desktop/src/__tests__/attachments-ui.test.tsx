@@ -151,7 +151,7 @@ describe("composer attachments", () => {
 
     await type(field(container, "Message Helm…"), "compare these");
     await press(field(container, "Message Helm…"), "Enter");
-    expect(sent()).toEqual([{ threadId: thread.id, content: "compare these", wake: true, attachments: [attachment("shot.png", "image/png"), attachment("report.pdf", "application/pdf")] }]);
+    expect(sent()).toEqual([{ threadId: thread.id, messageId: expect.stringMatching(/^msg_/), content: "compare these", wake: true, attachments: [attachment("shot.png", "image/png"), attachment("report.pdf", "application/pdf")] }]);
     expect(pendingOf(container)).toEqual([]);
     expect(field(container, "Message Helm…").value).toBe("");
   });
@@ -308,7 +308,7 @@ describe("every chat surface forwards attachments", () => {
     await click(button(view.container, "New chat"));
     await fire(view.container.querySelector("[data-chat-pane]")!, "drop", dragged([png()]));
     await click(sendButton(view.container));
-    expect(calls.find((c) => c.method === "threads.create")!.params).toEqual({ kind: "side_chat", title: "shot.png" });
+    expect(calls.find((c) => c.method === "threads.create")!.params).toEqual({ id: expect.stringMatching(/^thr_/), kind: "side_chat", title: "shot.png" });
     expect(sent()[0]).toMatchObject({ content: "", attachments: files });
     expect(pendingOf(view.container)).toEqual([]);
     expect(getDraft("composer:draft")).toBeUndefined();

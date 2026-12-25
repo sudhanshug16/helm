@@ -1,6 +1,6 @@
 /**
  * Renders the phone's real components into happy-dom, with each native view as a plain element, so a test can read
- * text and call press handlers. Layout, gestures and native behaviour are not covered.
+ * text, type and call press handlers. Layout, gestures and native behaviour are not covered.
  */
 import { mock } from "bun:test";
 import "./native-mocks";
@@ -9,11 +9,12 @@ import { createElement, Fragment, type ReactNode } from "react";
 type Props = Record<string, unknown> & { children?: ReactNode | ((state: { pressed: boolean }) => ReactNode) };
 // These fakes stay in place for test files that run later in the same process, so they must do all that `native-mocks` does.
 /** Keeps the handlers readable on the element (see `press`) but away from React DOM, which rejects native styles. */
-const view = (name: string) => ({ children, accessibilityLabel, onPress, accessibilityState }: Props) => createElement("div", {
-  "data-view": name, "aria-label": accessibilityLabel as string, "aria-expanded": (accessibilityState as { expanded?: boolean })?.expanded,
-  ref: (node: Pressable | null) => { if (node) node.press = onPress as () => void; },
+const view = (name: string) => ({ children, accessibilityLabel, onPress, onChangeText, value, accessibilityState }: Props) => createElement("div", {
+  "data-view": name, "aria-label": accessibilityLabel as string, "aria-expanded": (accessibilityState as { expanded?: boolean })?.expanded, "data-busy": (accessibilityState as { busy?: boolean })?.busy,
+  "data-value": value as string | undefined,
+  ref: (node: Pressable | null) => { if (node) Object.assign(node, { press: onPress, type: onChangeText }); },
 }, typeof children === "function" ? children({ pressed: false }) : children);
-interface Pressable extends HTMLElement { press?: () => void }
+interface Pressable extends HTMLElement { press?: () => void; type?: (text: string) => void }
 
 interface ListProps { data: unknown[]; renderItem: (row: { item: unknown }) => ReactNode; keyExtractor: (item: unknown) => string; ListHeaderComponent?: ReactNode; ListFooterComponent?: ReactNode }
 const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent }: ListProps) => createElement(Fragment, null,

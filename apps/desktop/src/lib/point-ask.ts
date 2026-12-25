@@ -4,7 +4,7 @@
  * store's existing connection, and streams the reply back to the popover by watching the store
  * (messages, streaming deltas, runs) — no second SSE / WebSocket connection.
  */
-import type { Attachment, ThreadId, ThreadMessage } from "@helm/protocol";
+import { PendingId, type Attachment, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   getDesktopBridge,
@@ -23,6 +23,7 @@ import {
   type PointChatMessage,
   type PointChatSnapshot,
 } from "./point-context";
+import { chatIdFor, postMessage } from "./post-message";
 import { noteDiagnostic } from "./renderer-diagnostics";
 import { resolveTheme, useThemePref } from "./theme";
 
@@ -144,6 +145,10 @@ interface PointSessionState {
   sending: boolean;
   error?: string;
   optimistic: string[];
+  /** A question reached the chat, so the pointed-at element and screenshot are already in it. */
+  asked: boolean;
+  /** Keeps a question's id while it is unclear whether it arrived: asking the same again posts it once. */
+  pending: PendingId<"message">;
   unsubscribe?: () => void;
   timer?: ReturnType<typeof setTimeout>;
 }
@@ -205,7 +210,7 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
   if (!payload.sessionId || !text) return;
   let session = sessions.get(payload.sessionId);
   if (!session) {
-    session = { sessionId: payload.sessionId, sending: false, optimistic: [] };
+    session = { sessionId: payload.sessionId, sending: false, optimistic: [], asked: !!payload.threadId, pending: new PendingId("message") };
     sessions.set(payload.sessionId, session);
   }
   if (payload.threadId && !session.threadId) session.threadId = payload.threadId as ThreadId;
@@ -219,10 +224,11 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
     const role = defaultRoleOf(store);
     if (!role && !session.threadId) throw new Error("Connect Helm to a model before starting a chat.");
     if (role && !session.agentName) session.agentName = "Helm";
-    const first = !session.threadId;
+    const first = !session.asked;
+    const messageId = session.pending.for(text);
     if (!session.threadId) {
       const title = payload.target ? `Ask · ${pointAppLabel(payload.target)}`.slice(0, 80) : text.slice(0, 70);
-      const { thread } = await store.call("threads.create", { kind: "side_chat", title });
+      const { thread } = await store.call("threads.create", { id: chatIdFor(messageId), kind: "side_chat", title });
       useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
       session.threadId = thread.id;
     }
@@ -236,7 +242,9 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
       sizeBytes: payload.screenshot.sizeBytes,
     }] : [];
     watch(session);
-    const { message } = await store.call("threads.send", { threadId: session.threadId, content, attachments, wake: true });
+    const message = await postMessage(store.call, { threadId: session.threadId, messageId, content, attachments, wake: true });
+    session.pending.clear(messageId);
+    session.asked = true;
     useHelmStore.setState((current) => applyEvent(current, { type: "message.created", message }));
     session.optimistic = session.optimistic.filter((item) => item !== text);
     session.sending = false;

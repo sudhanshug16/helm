@@ -7,6 +7,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.security.SecureRandom
 import java.util.UUID
 
 internal sealed class TranscribeOutcome {
@@ -28,6 +29,7 @@ internal object HelmPodVoiceClient {
   private const val CONNECT_TIMEOUT_MS = 10_000
   private const val TRANSCRIBE_READ_TIMEOUT_MS = 60_000
   private const val DISPATCH_READ_TIMEOUT_MS = 20_000
+  private const val ID_CHARS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
   fun transcribe(config: VoiceConfig, wavBytes: ByteArray, durationMs: Long, appName: String?): TranscribeOutcome {
     val params = JSONObject()
@@ -51,8 +53,17 @@ internal object HelmPodVoiceClient {
     }
   }
 
-  fun dispatchToAgent(config: VoiceConfig, content: String): DispatchOutcome {
-    val params = JSONObject().put("content", content)
+  /** A message id in the pod's format (`msg_` + ULID). A recording keeps its id, so retrying it cannot send it twice. */
+  fun newMessageId(): String {
+    val now = System.currentTimeMillis()
+    val time = (9 downTo 0).map { ID_CHARS[((now shr (it * 5)) and 31L).toInt()] }
+    val random = ByteArray(16).also { SecureRandom().nextBytes(it) }.map { ID_CHARS[it.toInt() and 31] }
+    return "msg_" + (time + random).joinToString("")
+  }
+
+  /** With the same `messageId`, the pod answers with the message it already has. Older pods ignore it. */
+  fun dispatchToAgent(config: VoiceConfig, content: String, messageId: String): DispatchOutcome {
+    val params = JSONObject().put("content", content).put("messageId", messageId)
     return when (val response = call(config, "run.dispatch", params, DISPATCH_READ_TIMEOUT_MS)) {
       is RpcResult.Failure -> DispatchOutcome.Failure(response.message)
       is RpcResult.Success -> {

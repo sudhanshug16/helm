@@ -133,7 +133,7 @@ export interface IngestEventInput {
 
 export interface IngestEventResult {
   event: InboundEvent;
-  /** True when this (source, connector, dedupeKey) was already ingested; nothing else happened. */
+  /** True when this (source, connector, dedupeKey) was already ingested; nothing else happened. `rule` is the one it matched then. */
   duplicate: boolean;
   rule?: EventRoutingRule;
   /** Task created or updated by routing. */
@@ -179,7 +179,10 @@ export class EventRepository {
         input.connectorId,
         input.dedupeKey,
       );
-      if (existing) return { event: eventFromRow(existing), duplicate: true };
+      if (existing) {
+        const rule = existing.routed_rule_id ? this.getRule(existing.routed_rule_id) : undefined;
+        return compact({ event: eventFromRow(existing), duplicate: true, rule });
+      }
 
       const id = newId("event");
       const receivedAt = input.receivedAt ?? nowOf(this.ctx);

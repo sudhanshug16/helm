@@ -171,7 +171,7 @@ test("offline quick-add queues with dispatch and flushes create + board.dispatch
   await waitFor(() => pod.getQueued().length === 0);
   // Mesh discovery also runs once the pod comes online; it is best-effort and unrelated to the queue.
   expect(rpc.calls.map((call) => call.method).filter((method) => !method.startsWith("mesh."))).toEqual(["system.health", "tasks.create", "board.dispatch"]);
-  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id });
+  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id, requestId: task.id });
 });
 
 test("a failed dispatch keeps the created task and retry only re-dispatches it", async () => {

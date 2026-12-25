@@ -412,7 +412,7 @@ class HelmVoiceImeService : InputMethodService() {
         return@execute
       }
       HelmPodVoiceClient.emitVoiceEvent("recording_stopped", mapOf("source" to "ime", "mode" to currentMode, "durationMs" to audio.durationMs))
-      process(cfg, audio.wavBytes, audio.durationMs, currentMode, currentSession, appName)
+      process(cfg, audio.wavBytes, audio.durationMs, currentMode, HelmPodVoiceClient.newMessageId(), currentSession, appName)
     }
   }
 
@@ -434,15 +434,15 @@ class HelmVoiceImeService : InputMethodService() {
         }
         return@execute
       }
-      process(cfg, spooled.wavBytes, spooled.durationMs, currentMode, currentSession, appName)
+      process(cfg, spooled.wavBytes, spooled.durationMs, currentMode, spooled.messageId, currentSession, appName)
     }
   }
 
   /** Runs on the worker thread. */
-  private fun process(cfg: VoiceConfig, wav: ByteArray, durationMs: Long, currentMode: String, currentSession: Int, appName: String?) {
+  private fun process(cfg: VoiceConfig, wav: ByteArray, durationMs: Long, currentMode: String, messageId: String, currentSession: Int, appName: String?) {
     HelmPodVoiceClient.emitVoiceEvent("transcribing", mapOf("source" to "ime", "mode" to currentMode, "durationMs" to durationMs))
     when (val outcome = HelmPodVoiceClient.transcribe(cfg, wav, durationMs, appName)) {
-      is TranscribeOutcome.Failure -> spoolAndFail(wav, durationMs, currentMode, outcome.message)
+      is TranscribeOutcome.Failure -> spoolAndFail(wav, durationMs, currentMode, messageId, outcome.message)
       is TranscribeOutcome.Success -> {
         val text = outcome.text.trim()
         HelmVoiceConfig.clearLastRecording(applicationContext)
@@ -455,8 +455,8 @@ class HelmVoiceImeService : InputMethodService() {
           "polished" to outcome.polished, "latencyMs" to outcome.latencyMs, "durationMs" to durationMs
         ))
         if (currentMode == HelmVoiceConfig.MODE_AGENT) {
-          when (val dispatch = HelmPodVoiceClient.dispatchToAgent(cfg, text)) {
-            is DispatchOutcome.Failure -> spoolAndFail(wav, durationMs, currentMode, dispatch.message)
+          when (val dispatch = HelmPodVoiceClient.dispatchToAgent(cfg, text, messageId)) {
+            is DispatchOutcome.Failure -> spoolAndFail(wav, durationMs, currentMode, messageId, dispatch.message)
             is DispatchOutcome.Success -> {
               HelmPodVoiceClient.emitVoiceEvent("dispatched", mapOf(
                 "source" to "ime", "mode" to currentMode, "text" to text, "threadId" to dispatch.threadId, "runId" to dispatch.runId
@@ -483,8 +483,8 @@ class HelmVoiceImeService : InputMethodService() {
     }
   }
 
-  private fun spoolAndFail(wav: ByteArray, durationMs: Long, currentMode: String, message: String) {
-    HelmVoiceConfig.saveLastRecording(applicationContext, wav, durationMs, currentMode)
+  private fun spoolAndFail(wav: ByteArray, durationMs: Long, currentMode: String, messageId: String, message: String) {
+    HelmVoiceConfig.saveLastRecording(applicationContext, wav, durationMs, currentMode, messageId)
     HelmPodVoiceClient.emitVoiceEvent("error", mapOf("source" to "ime", "mode" to currentMode, "error" to message, "retryable" to true))
     main.post {
       hasSpool = true

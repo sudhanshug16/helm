@@ -6,7 +6,7 @@ import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, V
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { ProjectBadge, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
-import { clearSentDraft, useDraft } from "../lib/drafts";
+import { clearSendId, clearSentDraft, sendIdFor, useDraft } from "../lib/drafts";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
 import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
@@ -277,7 +277,14 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
-            if (value) void action.run(async () => { await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch" }); clearSentDraft(QUICK_ADD_DRAFT, title); switchCollection("active"); });
+            if (!value) return;
+            const id = sendIdFor(QUICK_ADD_DRAFT, "task", [value, quickProject, addMode]);
+            void action.run(async () => {
+              await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch", id });
+              clearSendId(QUICK_ADD_DRAFT, id);
+              clearSentDraft(QUICK_ADD_DRAFT, title);
+              switchCollection("active");
+            });
           }}>
           <span className="grid h-6 shrink-0 place-items-center">{action.busy ? <Spinner size={14} /> : <Plus size={14} className="text-fg-3" />}</span>
           <textarea ref={quick} rows={1} value={title} aria-label="New task"

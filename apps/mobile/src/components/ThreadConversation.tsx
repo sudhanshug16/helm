@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
+import { PendingId, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, RunFailedBanner, SecretRequestCard, VoiceComposer,
 } from "./ThreadPrimitives";
@@ -43,6 +43,8 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
   const pagedOlder = useRef(false);
+  const posting = useRef(false);
+  const [pendingSend] = useState(() => new PendingId("message"));
   const detailLoads = useRef(new Map<string, Promise<void>>());
 
   useEffect(() => {
@@ -52,8 +54,9 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     setLoaded(Boolean(cached));
     pagedOlder.current = false;
     setDraft("");
+    pendingSend.clear();
     setError(undefined);
-  }, [pod, threadId]);
+  }, [pendingSend, pod, threadId]);
 
   useEffect(() => {
     if (!live) return;
@@ -107,19 +110,30 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     return load;
   }, [pod, threadId]);
 
+  function editDraft(text: string) {
+    // Thrown away: the same words typed later are another message.
+    if (!text.trim()) pendingSend.clear();
+    setDraft(text);
+  }
+
   async function send() {
     const content = draft.trim();
-    if (!content || sending || !live || readOnly) return;
+    // The ref also stops a second tap that lands before `sending` is on screen.
+    if (!content || posting.current || !live || readOnly) return;
+    posting.current = true;
     setSending(true);
     setError(undefined);
     try {
-      const { message } = await pod.rpc("threads.send", { threadId, content, wake: true });
+      const messageId = pendingSend.for(threadId, content);
+      const message = await pod.sendMessage({ threadId, messageId, content, wake: true });
+      pendingSend.clear(messageId);
       setMessages((current) => mergeMessages(current, [message]));
       setDraft("");
       streamStore.scheduleRefresh();
     } catch (failure) {
       setError(errorText(failure));
     } finally {
+      posting.current = false;
       setSending(false);
     }
   }
@@ -211,7 +225,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
       </View>
       <VoiceComposer
         value={draft}
-        onChangeText={setDraft}
+        onChangeText={editDraft}
         onSend={() => void send()}
         sending={sending}
         disabled={!live || readOnly}

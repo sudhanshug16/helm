@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import {
-  PROJECT_COLORS, type Project, type ProjectId, type RpcInput, type Task, type TaskPriority, type TaskStatus,
+  PendingId, PROJECT_COLORS, type Project, type ProjectId, type RpcInput, type Task, type TaskPriority, type TaskStatus,
 } from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, Screen, SectionHeader, SegmentedControl,
@@ -55,6 +55,8 @@ export default function Board() {
   const [dispatchNow, setDispatchNow] = useState(true);
   const [priority, setPriority] = useState<TaskPriority>("normal");
   const [adding, setAdding] = useState(false);
+  const addingNow = useRef(false);
+  const [pendingTask] = useState(() => new PendingId("task"));
   const mic = useInlineDictation((text) => setDraft((current) => joinDictatedText(current, text).slice(0, 300)));
 
   // New project
@@ -98,14 +100,24 @@ export default function Board() {
     try { await load(); } finally { setRefreshing(false); }
   }
 
+  function editDraft(text: string) {
+    // Thrown away: the same words typed later are another task.
+    if (!text.trim()) pendingTask.clear();
+    setDraft(text);
+  }
+
   async function add() {
     const title = draft.trim();
-    if (!title || adding || !paired) return;
+    // The ref also stops a second tap that lands before `adding` is on screen.
+    if (!title || addingNow.current || !paired) return;
+    addingNow.current = true;
     setAdding(true);
     setFeedback(undefined);
     try {
       const projectId = filter !== "all" && filter !== "global" ? filter : undefined;
-      const created = await pod.quickAdd({ title, priority, ...(projectId && { projectId }) }, { dispatch: dispatchNow });
+      const id = pendingTask.for(title, priority, projectId, dispatchNow);
+      const created = await pod.quickAdd({ id, title, priority, ...(projectId && { projectId }) }, { dispatch: dispatchNow });
+      pendingTask.clear(id);
       setDraft("");
       if (!created) setFeedback({ text: "Queued — it will be sent when the pod reconnects" });
       else if (created.dispatchError) setFeedback({ text: `${created.task.key} created, but dispatch failed: ${created.dispatchError}`, error: true });
@@ -114,6 +126,7 @@ export default function Board() {
     } catch (error) {
       setFeedback({ text: errorText(error), error: true });
     } finally {
+      addingNow.current = false;
       setAdding(false);
     }
   }
@@ -176,7 +189,7 @@ export default function Board() {
       <View style={[s.panel, { gap: 10 }]}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <TextInput
-            value={draft} onChangeText={setDraft} maxLength={300} placeholder="Quick add a task…" placeholderTextColor={c.muted}
+            value={draft} onChangeText={editDraft} maxLength={300} placeholder="Quick add a task…" placeholderTextColor={c.muted}
             accessibilityLabel="Quick add a task" returnKeyType="done" onSubmitEditing={() => void add()}
             style={[s.input, { flex: 1 }]}
           />

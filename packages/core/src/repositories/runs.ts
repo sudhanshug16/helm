@@ -210,6 +210,28 @@ export class RunRepository {
     return pageResult(rows.map(runFromRow), limit, offset);
   }
 
+  /** The run an event started, if any. */
+  forEvent(eventId: string): AgentRun | undefined {
+    const r = this.ctx.db.get<RunRow>("SELECT * FROM agent_runs WHERE trigger_event_id = ? ORDER BY created_at, rowid LIMIT 1", eventId);
+    return r ? runFromRow(r) : undefined;
+  }
+
+  /**
+   * The run that acts on a message posted earlier, worked out from the times: with `steer`, one that was active when
+   * it was posted, else the first one started since (it read the message from the transcript).
+   */
+  forMessage(m: { threadId: string; createdAt: string }, steer: boolean): { run: AgentRun; steered: boolean } | undefined {
+    const rows = this.ctx.db.all<RunRow>(
+      `SELECT * FROM agent_runs WHERE thread_id = ? AND (created_at >= ? OR finished_at IS NULL OR finished_at > ?)
+       ORDER BY created_at, rowid`,
+      m.threadId, m.createdAt, m.createdAt,
+    );
+    const active = steer ? rows.filter((r) => r.created_at < m.createdAt) : [];
+    // A harness that cannot take a message mid-turn cancels the turn and goes on in a new run.
+    const row = active.find((r) => r.status !== "cancelled") ?? rows.find((r) => r.created_at >= m.createdAt) ?? active[0];
+    return row && { run: runFromRow(row), steered: active.length > 0 };
+  }
+
   /** Every non-terminal run (queued, running, waiting on a decision or input), oldest first; ties in insertion order. */
   listActive(): AgentRun[] {
     return this.ctx.db

@@ -141,6 +141,8 @@ const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "cop
   });
 
 export interface CreateThreadInput {
+  /** A new thread's id, when the caller chose it (not for a `task_thread`). */
+  id?: ThreadId;
   /** Legacy: every thread belongs to Helm (`DEFAULT_MAIN_AGENT_ID`) whatever is passed. */
   roleId?: string;
   title?: string;
@@ -405,7 +407,7 @@ export class ThreadRepository {
       if (!input.taskId) throw badRequest("task_thread requires taskId");
       return this.ensureTaskThread(input.taskId);
     }
-    return this.insertThread(input);
+    return this.insertThread(input, input.id);
   }
 
   /** Valid AgentId sentinel for task threads created on a pod that has no agents yet. */

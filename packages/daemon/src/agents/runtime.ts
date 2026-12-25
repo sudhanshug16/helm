@@ -1,4 +1,4 @@
-import type { HelmCore, PromptMessage } from "@helm/core";
+import { HelmError, type HelmCore, type PromptMessage } from "@helm/core";
 import {
   DEFAULT_INTERNAL_MODEL,
   INTERNAL_MODEL_SETTING_KEY,
@@ -99,6 +99,8 @@ export interface DispatchInput {
   title?: string;
   targetPodId?: PodId;
   author?: { type: "owner" | "team_member" | "system"; id: string; name: string };
+  /** The new message's id, chosen by the client: repeating it answers with the first attempt. */
+  messageId?: MessageId;
 }
 
 /** `AgentRuntime.complete()`: one tool-less internal request on a hidden `system_internal` thread. */
@@ -484,15 +486,22 @@ export class AgentRuntime {
     const helm = core.getDefaultRoleId();
     if (!helm) throw new Error("Helm is not set up on this pod");
     if (!thread) {
-      thread = input.taskId
+      const sent = input.taskId && input.messageId && core.threads.getMessage(input.messageId, { taskId: core.getTask(input.taskId).task.id });
+      thread = sent ? core.getThread(sent.threadId)! : input.taskId
         ? core.createThread({ kind: "side_chat", title: input.title ?? "", taskId: core.getTask(input.taskId).task.id })
         : core.ensureRoleMainThread(helm);
     }
     const author = input.author ?? { type: "owner", id: "owner", name: "Owner" };
     if (input.content || input.attachments?.length) {
-      const r = core.sendToThread(thread.id, { authorType: author.type, authorId: author.id, authorName: author.name, content: input.content ?? "", ...(input.attachments?.length ? { attachments: input.attachments } : {}), wake: true, targetPodId: input.targetPodId });
-      return { runId: r.runId as RunId, threadId: thread.id, messageId: r.message.id };
+      const r = core.sendToThread(thread.id, { ...(input.messageId && { id: input.messageId }), authorType: author.type, authorId: author.id, authorName: author.name, content: input.content ?? "", ...(input.attachments?.length ? { attachments: input.attachments } : {}), wake: true, targetPodId: input.targetPodId });
+      // Only for a repeated message id: another pod has the message's run.
+      if (!r.runId) throw new HelmError("conflict", "This message was already sent through another pod. Its run has not synced here yet.");
+      return { runId: r.runId, threadId: thread.id, messageId: r.message.id };
     }
+    // Retry pressed again because the reply was lost: that run is already there.
+    const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running")
+      && (!input.targetPodId || r.podId === input.targetPodId));
+    if (active) return { runId: active.id, threadId: thread.id };
     const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
     return { runId: run.id, threadId: thread.id };
   }

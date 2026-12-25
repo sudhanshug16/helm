@@ -37,6 +37,7 @@ beforeEach(() => {
   onSend = async () => {};
   const call = async (method: string, params: any) => {
     calls.push({ method, params });
+    if (method === "threads.message") throw new Error("offline");
     if (method !== "threads.send") return new Promise(() => {});
     await onSend();
     return { message: { ...message(newId("message"), "owner", params.content, 9), threadId: params.threadId } };

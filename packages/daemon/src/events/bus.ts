@@ -52,26 +52,48 @@ export class EventBus {
     return this.core.upsertConnector({ connector: { ...(id ? { id } : {}), kind, name, enabled: true, config } }).connector;
   }
 
-  dispatchBoardTask(taskId: TaskId, body?: string): DaemonSystemOutput<"board.dispatch"> {
+  /** Repeating a `requestId` answers with the first dispatch. */
+  dispatchBoardTask(taskId: TaskId, body?: string, requestId: string = randomUUID()): DaemonSystemOutput<"board.dispatch"> {
     const { task } = this.core.getTask({ id: taskId });
     const project = task.projectId ? this.core.getProject(task.projectId) : undefined;
-    const { event, rule, threadId, runId } = this.ingest({
+    const text = body || task.description || task.title;
+    const result = this.ingest({
       source: "board",
       connectorId: this.ensureConnector("board", "Board").id,
-      dedupeKey: `board:${task.id}:${randomUUID()}`,
+      dedupeKey: `board:${task.id}:${requestId}`,
       actorId: "owner",
       actorName: "Owner",
       isOwner: true,
       channelOrRepo: project?.slug ?? "global",
       summary: task.title,
       payload: { taskId: task.id, ...(task.projectId ? { projectId: task.projectId } : {}) },
-    }, { body: body || task.description || task.title });
+    }, { body: text });
+    if (result.duplicate) {
+      const first = this.core.runs.forEvent(result.event.id);
+      if (first) Object.assign(result, { threadId: first.threadId, runId: first.id });
+      // The event was stored but the pod stopped before waking Helm.
+      else this.wake(Object.assign(result, { task }), text);
+    }
+    const { event, rule, threadId, runId } = result;
     return { task: this.core.getTask({ id: taskId }).task, event, matchedRuleId: rule?.id, action: rule?.action, threadId, runId };
   }
 
   ingest(input: IngestEventInput, opts: { body?: string } = {}): BusIngestResult {
     const result: BusIngestResult = this.core.ingestEvent(input);
     if (result.duplicate) return result;
+    this.wake(result, opts.body);
+    for (const fn of this.listeners) {
+      try {
+        fn(result);
+      } catch {
+        // ignore
+      }
+    }
+    return result;
+  }
+
+  /** Post the event and start Helm on it when its rule says so; adds the thread and run to `result`. */
+  private wake(result: BusIngestResult, body?: string): void {
     const rule = result.rule;
     if (rule?.action === "wake_role" || (rule?.action === "create_task_and_wake" && result.task)) {
       try {
@@ -85,25 +107,17 @@ export class EventBus {
         result.threadId = thread.id;
         if (task) result.task = this.core.tasks.require(task.id);
         const where = ev.channelOrRepo ? ` ${ev.channelOrRepo}` : "";
-        this.core.replyToThread(thread.id, {
+        result.runId = this.core.sendToThread(thread.id, {
           authorType: ev.isOwner ? "owner" : ev.source === "cron" || ev.source === "internal" ? "system" : "team_member",
           authorId: ev.actorId || ev.source,
           authorName: ev.actorName || ev.actorId || ev.source,
-          content: `[${ev.source}${where}] ${opts.body ?? ev.summary}`.trim(),
-        });
-        const run = this.core.startRun({ agentId, threadId: thread.id, taskId: task?.id, triggerEventId: ev.id });
-        result.runId = run.id;
+          content: `[${ev.source}${where}] ${body ?? ev.summary}`.trim(),
+          delivery: "followup",
+          triggerEventId: ev.id,
+        }).runId;
       } catch (e) {
         this.logger.error("event wake failed", { eventId: result.event.id, error: (e as Error).message });
       }
     }
-    for (const fn of this.listeners) {
-      try {
-        fn(result);
-      } catch {
-        // ignore
-      }
-    }
-    return result;
   }
 }
