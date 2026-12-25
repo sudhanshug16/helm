@@ -61,6 +61,12 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "tasks.comment": async (p, ctx) => core.commentOnTask(p.id, p.text, actor(ctx)),
 
     "threads.list": async (p) => core.listThreads(p),
+    "threads.get": async (p) => {
+      const thread = core.getThread(p.threadId);
+      // Hidden like in `threads.list` and `threads.search`.
+      if (!thread || thread.kind === "system_internal") throw notFound("thread", p.threadId);
+      return { thread };
+    },
     "threads.create": async (p) => ({ thread: core.createThread(p) }),
     "threads.messages": async (p) => core.listThreadMessages(p.threadId, { limit: p.limit, cursor: p.cursor }),
     "threads.message": async (p) => {

@@ -1007,6 +1007,7 @@ export const RpcMethods = {
     pageOut(Thread),
     "List threads.",
   ),
+  "threads.get": method(z.object({ threadId: ThreadId }), z.object({ thread: Thread }), "Fetch one thread, active or archived."),
   "threads.create": method(
     z.object({
       /** Ignored beyond legacy compatibility: every chat belongs to Helm. */
