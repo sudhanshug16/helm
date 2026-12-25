@@ -149,7 +149,6 @@ export function findNPlusOneCalls(code: string): AutomationLintWarning[] {
       message: `mcp.${m[1]} inside a ${loop.label} loop (line ${line}) looks like an N+1 pattern; prefer one batch/aggregate MCP tool call, or file a missing_capability issue with helm_report_issue if the backend has no batch tool.`,
     });
   }
-  MCP_CALL.lastIndex = 0;
   return out;
 }
 
@@ -165,10 +164,8 @@ export function lintAutomationCode(code: string, fileName = "index.ts"): Automat
   const warnings: AutomationLintWarning[] = [...findNPlusOneCalls(code)];
   const masked = maskCode(code);
   for (const [re, message] of FORBIDDEN) {
-    re.lastIndex = 0;
     const m = re.exec(masked);
     if (m) warnings.push({ kind: "forbidden_global", line: lineAt(code, m.index), message });
-    re.lastIndex = 0;
   }
   const imp = /^\s*import\s+(?!type\b)[^;]*\bfrom\s/m.exec(masked) ?? /^\s*import\s*\(/m.exec(masked);
   if (imp) warnings.push({ kind: "import", line: lineAt(code, imp.index), message: "imports are not supported inside automations; use ctx.mcp / ctx.kv instead" });

@@ -54,7 +54,6 @@ describe("AgentRuntime.complete (codex default)", () => {
   beforeEach(() => rmSync(LOG, { force: true }));
 
   test("default internal model is Codex gpt-6-luna, low effort, fast, with fallback", () => {
-    expect(DEFAULT_INTERNAL_MODEL).toMatchObject({ mode: "codex", model: "gpt-6-luna", effort: "low", fast: true, fallback: true });
     expect(t.daemon.runtime.getInternalModel()).toEqual(DEFAULT_INTERNAL_MODEL);
     expect(t.daemon.runtime.internalModelStatus().available.codex).toBe(true);
     expect(t.daemon.runtime.internalModelStatus().effective).toBe("codex");

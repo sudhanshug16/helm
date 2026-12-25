@@ -25,12 +25,10 @@ describe("system.diagnostics_bundle", () => {
 
     const raw = await t.rpc("system.diagnostics_bundle", { limit: 50 });
     const bundle = DaemonSystemMethods["system.diagnostics_bundle"].output.parse(raw);
-    expect(PodDiagnosticsBundle.safeParse(bundle).success).toBe(true);
     expect(bundle.podId).toBe(t.daemon.core.podId);
     expect(bundle.version.length).toBeGreaterThan(0);
     expect(bundle.platform).toBe(process.platform);
     expect(bundle.runtime).toMatch(/^(bun|node) /);
-    expect(bundle.uptimeMs).toBeGreaterThanOrEqual(0);
     expect(bundle.logDir).toBeNull(); // `:memory:` test pods keep diagnostics in memory
 
     const text = JSON.stringify(bundle.entries);
@@ -47,7 +45,6 @@ describe("system.diagnostics_bundle", () => {
     // `limit` bounds the tail; the default input is accepted too.
     expect((await t.rpc("system.diagnostics_bundle", { limit: 1 })).entries).toHaveLength(1);
     expect(Array.isArray((await t.rpc("system.diagnostics_bundle")).entries)).toBe(true);
-    // The existing pod health check is untouched.
     expect(DaemonSystemMethods["system.diagnostics"].output.safeParse(await t.rpc("system.diagnostics")).success).toBe(true);
   });
 

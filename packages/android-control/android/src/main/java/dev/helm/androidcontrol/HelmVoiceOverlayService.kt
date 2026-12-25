@@ -94,7 +94,6 @@ class HelmVoiceOverlayService : Service() {
       } catch (_: RuntimeException) {
         return fail("Allow Helm to display over other apps")
       }
-      lastStartError = null
       isRunning = true
       requestTileRefresh()
       HelmPodVoiceClient.emitVoiceEvent("overlay_started", mapOf("source" to "overlay", "mode" to mode))
@@ -104,7 +103,6 @@ class HelmVoiceOverlayService : Service() {
   }
 
   private fun fail(message: String): Int {
-    lastStartError = message
     HelmPodVoiceClient.emitVoiceEvent("error", mapOf("source" to "overlay", "error" to message))
     stopSelf()
     return START_NOT_STICKY
@@ -579,10 +577,6 @@ class HelmVoiceOverlayService : Service() {
 
     @Volatile
     var isRunning: Boolean = false
-      private set
-
-    @Volatile
-    var lastStartError: String? = null
       private set
 
     fun missingRequirement(context: Context): String? = when {

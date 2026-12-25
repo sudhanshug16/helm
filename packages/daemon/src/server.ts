@@ -28,7 +28,6 @@ import {
   HelmClientFrame,
   PROTOCOL_VERSION,
   type HelmServerFrame,
-  type HelmStreamEvent,
   type HubMasterTemplate,
   type HubTemplateApplyResult,
   type HubTemplateChecklistItem,
@@ -980,10 +979,6 @@ export class HelmDaemon {
       this.acpCache = { at: Date.now(), agents: discoverAcpAgents({ env: this.env }) };
     }
     return this.acpCache.agents;
-  }
-
-  publish(event: HelmStreamEvent): void {
-    this.hub.publish(event);
   }
 
   /* ================================ lifecycle ============================== */
@@ -1994,7 +1989,6 @@ export class HelmDaemon {
   }
 }
 
-/** Construct and start a daemon. */
 function safeUrl(raw: string): string {
   try {
     const u = new URL(raw);

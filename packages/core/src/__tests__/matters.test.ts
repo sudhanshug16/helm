@@ -192,7 +192,6 @@ describe("legacy migration", () => {
     // Guides are untouched and still readable as working-memory blocks.
     expect(seed.memory.getWorkingBlock({ scope: "global", scopeId: "global", label: "guide:payments" })?.content).toContain("Step 1");
     expect(seed.memory.getCurrentFacts({ entity: "guide:payments" })).toHaveLength(1);
-    expect(titles.some((t) => t.startsWith("guide:"))).toBe(false);
 
     // Idempotent; deterministic ids so a second pod migrating the same rows converges.
     const ops = seed.oplog.count();

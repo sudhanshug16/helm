@@ -35,12 +35,6 @@ interface Session {
   helloTimer?: ReturnType<typeof setTimeout>;
 }
 
-export type HubEvent =
-  | { type: "session"; sessionId: string; connected: boolean }
-  | { type: "tab_delegated" | "tab_revoked"; tabId: number; sessionId: string }
-  | { type: "takeover"; tabId: number; active: boolean; initiatedBy: "agent" | "human" }
-  | { type: "stop_all"; reason?: string };
-
 const KEEPALIVE_MS = 20_000;
 const TAB_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -87,7 +81,6 @@ export class ExtensionHub {
     resolve(result: TabOpResult): void;
     reject(e: Error): void;
   }>();
-  private readonly listeners = new Set<(e: HubEvent) => void>();
 
   constructor(
     private readonly opts: {
@@ -98,21 +91,6 @@ export class ExtensionHub {
       keepaliveMs?: number;
     },
   ) {}
-
-  onEvent(fn: (e: HubEvent) => void): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
-  }
-
-  private emit(e: HubEvent): void {
-    for (const fn of this.listeners) {
-      try {
-        fn(e);
-      } catch {
-        // ignore
-      }
-    }
-  }
 
   private send(session: Session, message: ChromeExtMessage): void {
     try {
@@ -147,7 +125,6 @@ export class ExtensionHub {
       this.pendingLists.delete(id);
       pending.finish();
     }
-    if (session.authed) this.emit({ type: "session", sessionId: session.id, connected: false });
   }
 
   message(socket: HubSocket, raw: string | Buffer): void {
@@ -191,7 +168,6 @@ export class ExtensionHub {
         session.pendingPing = crypto.randomUUID();
         this.send(session, { type: "ping", nonce: session.pendingPing });
       }, this.opts.keepaliveMs ?? KEEPALIVE_MS);
-      this.emit({ type: "session", sessionId: session.id, connected: true });
       return;
     }
 
@@ -217,12 +193,10 @@ export class ExtensionHub {
         session.tabs.set(msg.tab.tabId, {
           ...msg.tab, delegated: true, sessionId: session.id, paused: session.tabs.get(msg.tab.tabId)?.paused ?? false,
         });
-        this.emit({ type: "tab_delegated", tabId: msg.tab.tabId, sessionId: session.id });
         break;
       case "revoke_tab":
         session.tabs.delete(msg.tabId);
         this.rejectActions(session.id, new BrowserError(msg.reason ?? "Delegation revoked"), msg.tabId);
-        this.emit({ type: "tab_revoked", tabId: msg.tabId, sessionId: session.id });
         break;
       case "action_result": {
         const p = this.pendingActions.get(msg.result.requestId);
@@ -239,13 +213,11 @@ export class ExtensionHub {
         const tab = session.tabs.get(msg.tabId);
         if (tab) tab.paused = msg.active;
         if (msg.active) this.rejectActions(session.id, new BrowserError("Human takeover is active", "human_takeover"), msg.tabId);
-        this.emit({ type: "takeover", tabId: msg.tabId, active: msg.active, initiatedBy: msg.initiatedBy });
         break;
       }
       case "stop_all":
         session.tabs.clear();
         this.rejectActions(session.id, new BrowserError(msg.reason ?? "Emergency stop"));
-        this.emit({ type: "stop_all", reason: msg.reason });
         break;
       case "open_tab_result":
       case "close_tab_result": {
@@ -411,7 +383,6 @@ export class ExtensionHub {
       ...result.tab, delegated: true, sessionId: session.id, paused: session.tabs.get(result.tab.tabId)?.paused ?? false,
     };
     session.tabs.set(tab.tabId, tab);
-    this.emit({ type: "tab_delegated", tabId: tab.tabId, sessionId: session.id });
     return { ...tab };
   }
 
@@ -426,7 +397,6 @@ export class ExtensionHub {
     if (!result.ok) throw new BrowserError(result.error ?? "Helm Desktop could not close the tab");
     if (session.tabs.delete(tabId)) {
       this.rejectActions(session.id, new BrowserError("Tab was closed"), tabId);
-      this.emit({ type: "tab_revoked", tabId, sessionId: session.id });
     }
     return { ok: true, tabId };
   }

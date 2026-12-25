@@ -187,7 +187,6 @@ export function getClipPreviewStream(): MediaStream | undefined {
 interface ActiveSession {
   spoolId: string;
   options: ClipRecordOptions;
-  mimeType: string;
   recorder: MediaRecorder;
   streams: MediaStream[];
   audioCtx?: AudioContext;
@@ -556,7 +555,6 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
     const session: ActiveSession = {
       spoolId,
       options,
-      mimeType,
       recorder,
       streams,
       audioCtx,

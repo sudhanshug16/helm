@@ -559,8 +559,6 @@ function RecordView({ host, c: widget }: { host: Host; c: StudioRecordWidget }) 
         </View>
       );
     }
-    default:
-      return <Text style={s.muted}>This view isn't supported on mobile yet.</Text>;
   }
 }
 
@@ -867,8 +865,6 @@ function WidgetView({ host, cid, c: widget }: { host: Host; cid: ComponentId; c:
         </View>
       );
     }
-    default:
-      return <Text style={s.muted}>{(widget as { label?: string }).label ?? "Widget"} isn't supported on mobile yet.</Text>;
   }
 }
 
@@ -913,7 +909,6 @@ function CustomView({ host, c: instance }: { host: Host; c: StudioCustomComponen
           case "alert": return <View key={index} style={{ width: "100%" }}><Banner tone={toneOf(part.tone ?? "accent")} title={part.label ?? text} body={part.label ? text : undefined} /></View>;
           case "divider": return <View key={index} style={{ height: 1, width: "100%", backgroundColor: c.line }} />;
           case "spacer": return <View key={index} style={{ height: 12, width: 12 }} />;
-          default: return null;
         }
       })}
     </View>
@@ -921,7 +916,6 @@ function CustomView({ host, c: instance }: { host: Host; c: StudioCustomComponen
 }
 
 function ComponentView({ host, cid }: { host: Host; cid: ComponentId }) {
-  const s = useUi();
   const component = host.doc.components[cid];
   if (!component) return null;
   switch (component.type) {
@@ -932,7 +926,6 @@ function ComponentView({ host, cid }: { host: Host; cid: ComponentId }) {
     case "table": return <TableView host={host} cid={cid} component={component} />;
     case "widget": return <WidgetView host={host} cid={cid} c={component} />;
     case "custom": return <CustomView host={host} c={component} />;
-    default: return <Text style={s.muted}>Unsupported component.</Text>;
   }
 }
 

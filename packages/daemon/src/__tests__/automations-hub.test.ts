@@ -114,7 +114,6 @@ describe("agent MCP access", () => {
 
   test("Helm defaults allow every MCP server via \"*\"", () => {
     expect(helmAgentTemplate().allowedMcpServers).toEqual(["*"]);
-    expect(HELM_ROLE.allowedMcpServers).toEqual(["*"]);
     const core = newCore();
     const main = core.upsertRole({ role: helmAgentTemplate() }).role;
     const guard = serverGuardFor(core, { roleId: main.id, requester: { type: "owner", id: "owner", name: "Owner" } } as never)!;
@@ -221,7 +220,6 @@ describe("AutomationStore", () => {
     expect(store.get("demo")?.manifest.enabled).toBe(false);
 
     if (hasGit) {
-      expect(store.gitAvailable).toBe(true);
       const log = Bun.spawnSync(["git", "log", "--format=%s"], { cwd: join(dir, "workspace") }).stdout.toString();
       expect(log).toContain("feat(automation): save demo");
       expect(log).toContain("feat(automation): disable demo");
@@ -272,7 +270,6 @@ describe("AutomationStore", () => {
   test("works without git (degrades gracefully)", () => {
     const store = new AutomationStore({ dataDir: tmp(), git: () => ({ ok: false, code: 127, stdout: "", stderr: "git: not found" }) });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
-    expect(store.gitAvailable).toBe(false);
     expect(store.get("demo")?.manifest.id).toBe("demo");
   });
 

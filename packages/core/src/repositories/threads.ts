@@ -513,10 +513,6 @@ export class ThreadRepository {
   }
 
   /** The role's primary conversation, created on first use. */
-  ensureRoleMainThread(roleId: string): Thread {
-    return this.ensureRoleMainThreadWithResult(roleId).thread;
-  }
-
   ensureRoleMainThreadWithResult(roleId: string, opts: { seed?: boolean } = {}): { thread: Thread; created: boolean } {
     return this.ctx.db.tx(() => {
       const existing = this.ctx.db.get<ThreadRow>(

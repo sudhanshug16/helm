@@ -1,5 +1,4 @@
 import {
-  type AppDoc,
   type ComponentId,
   type QueryId,
   readField,
@@ -146,11 +145,4 @@ export function progressPercent(value: number | undefined, max: number | undefin
   const m = max && max > 0 ? max : 100;
   if (value === undefined) return 0;
   return Math.min(100, Math.max(0, (value / m) * 100));
-}
-
-/** Controls whose values are also stored by other queries' filters, i.e. which queries a control feeds. */
-export function queriesFedBy(doc: AppDoc, componentId: ComponentId): QueryId[] {
-  return (Object.entries(doc.queries) as [QueryId, AppDoc["queries"][QueryId]][])
-    .filter(([, q]) => q.kind !== "get" && (q.filters ?? []).some((f) => "input" in f.value && f.value.input === componentId))
-    .map(([id]) => id);
 }

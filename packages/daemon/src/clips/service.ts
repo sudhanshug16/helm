@@ -14,7 +14,6 @@ import {
   ClipId,
   ClipRecord,
   ulid,
-  type ClipChapter,
   type ClipHubShare,
   type HubClip,
   type HubClipUploadMeta,
@@ -345,13 +344,11 @@ export class ClipsService {
       throw new Error("Transcribe this clip first before generating a summary.");
     }
     const result = summarizeTranscriptHeuristically(transcript, clip.title);
-    const chapters: ClipChapter[] = clip.chapters.length > 0 ? clip.chapters : [];
     return this.writeMeta({
       ...clip,
       title: result.title,
       summary: result.summary,
       actionItems: result.actionItems,
-      chapters,
       updatedAt: new Date().toISOString(),
     });
   }

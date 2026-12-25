@@ -69,7 +69,6 @@ export default function TaskDetail() {
   const load = useCallback(async () => {
     if (!live || !taskId) return;
     setLoading(true);
-    try {
       const [detail, threadList, projectList, agents] = await Promise.allSettled([
         pod.rpc("tasks.get", { id: taskId }),
         pod.rpc("threads.list", { taskId, limit: 10 }),
@@ -86,9 +85,7 @@ export default function TaskDetail() {
       if (agents.status === "fulfilled") {
         setRoles(agents.value.roles);
       }
-    } finally {
       setLoading(false);
-    }
   }, [live, pod, taskId]);
 
   useEffect(() => { void load(); }, [load, connection.revision]);

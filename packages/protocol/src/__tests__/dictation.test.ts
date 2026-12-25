@@ -13,13 +13,6 @@ describe("DictationConfig Talk to Agent fields", () => {
     expect(config.autoPaste).toBe(true);
   });
 
-  test("configs saved before Talk to Agent existed still parse", () => {
-    const legacy = DictationConfig.parse({ enabled: true, shortcut: "RightOption", provider: "sarvam", autoPaste: false });
-    expect(legacy.shortcut).toBe("RightOption");
-    expect(legacy.agentShortcut).toBe("");
-    expect(legacy.agentOpenOnSend).toBe(false);
-  });
-
   test("mergeDictationConfig applies and then preserves agentShortcut and agentOpenOnSend", () => {
     const base = DictationConfig.parse({});
     const set = mergeDictationConfig(base, DictationConfigPatch.parse({

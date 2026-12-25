@@ -51,8 +51,6 @@ export type ToolInvocation =
   | { status: "error"; error: string }
   | { status: "denied"; reason: string };
 
-export class ToolInputError extends Error {}
-
 const stripSchema = (s: Record<string, unknown>): Record<string, unknown> => {
   const { $schema, ...rest } = s;
   void $schema;
@@ -86,9 +84,6 @@ export function toolJsonSchema(tool: Pick<HelmTool<any>, "input">): Readonly<Rec
 
 /** Default tool scope of the built-in `browser` worker skill: browser tools plus the read-only skill reader. */
 export const BROWSER_WORKER_TOOLS: readonly string[] = ["helm_browser_*", "skill_read"];
-
-/** Tools a browser handoff worker may use by default: browser tools plus `skill_read`. */
-export const browserWorkerTool = (name: string): boolean => BROWSER_WORKER_TOOLS.some((p) => skillToolMatch(p, name));
 
 /**
  * Tool-name globs a handoff worker is limited to: its skill's `scopeTools`, or the browser scope for

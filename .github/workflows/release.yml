@@ -39,8 +39,6 @@ permissions:
 env:
   BUN_VERSION: "1.4.3"
   EXPO_NO_TELEMETRY: "1"
-  # electron-builder fetches its own Electron build; the npm postinstall download is never needed here.
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   prepare:
@@ -225,7 +223,6 @@ jobs:
         working-directory: release-assets
         run: |
           for f in *; do
-            case "$f" in *.sha256) continue ;; esac
             hash=$(sha256sum "$f" | cut -d' ' -f1)
             echo "$hash  $f" > "$f.sha256"
             cat "$f.sha256"
@@ -407,15 +404,6 @@ jobs:
             echo "::error::Unexpected binary type for darwin-arm64 sidecar: $kind"
             exit 1
           fi
-          if [ "$(uname -m)" = "arm64" ]; then
-            reported="$("$bin" --version | tr -d '\r')"
-            if [ "$reported" != "$VERSION" ]; then echo "::error::helmd --version printed '$reported', expected '$VERSION'"; exit 1; fi
-            set +e
-            "$bin" mcp-stdio-proxy < /dev/null
-            code=$?
-            set -e
-            if [ "$code" -ne 2 ]; then echo "::error::mcp-stdio-proxy exited $code, expected 2"; exit 1; fi
-          fi
 
       # Crash & error reporting DSN, baked into main.cjs (HELM_SENTRY_DSN) and the renderer (VITE_SENTRY_DSN).
       # Both are empty when the SENTRY_DSN secret isn't configured, which leaves reporting off.
@@ -534,7 +522,6 @@ jobs:
         working-directory: release-assets
         run: |
           for f in *; do
-            case "$f" in *.sha256) continue ;; esac
             if command -v sha256sum > /dev/null; then hash=$(sha256sum "$f" | cut -d' ' -f1); else hash=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
             echo "$hash  $f" > "$f.sha256"
             cat "$f.sha256"

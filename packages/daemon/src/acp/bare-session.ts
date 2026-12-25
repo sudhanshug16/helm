@@ -91,7 +91,6 @@ export function stripHelmSecretsEnv(env: Env): Env {
 }
 
 export class BareAcpSession {
-  readonly key: string;
   private proc?: AcpProcess;
   private sessionId?: string;
   private cwd?: string;
@@ -108,16 +107,10 @@ export class BareAcpSession {
     private readonly config: BareAcpLaunchConfig,
     private readonly opts: BareAcpSessionOptions,
   ) {
-    this.key = BareAcpSession.keyOf(config, opts.purpose);
   }
 
   static keyOf(c: BareAcpLaunchConfig, purpose: string): string {
     return JSON.stringify([c.acpPreset ?? null, c.acpCommand ?? null, c.acpArgs ?? null, c.model, c.effort ?? null, purpose]);
-  }
-
-  /** Session facts for diagnostics (undefined while no process is running). */
-  info(): { pid: number; sessionId?: string; turns: number; cwd?: string } | undefined {
-    return this.proc?.alive ? { pid: this.proc.pid, ...(this.sessionId ? { sessionId: this.sessionId } : {}), turns: this.turns, ...(this.cwd ? { cwd: this.cwd } : {}) } : undefined;
   }
 
   complete(req: InternalCompletionRequest): Promise<InternalCompletionResult> {
@@ -135,11 +128,7 @@ export class BareAcpSession {
     const proc = this.proc;
     const sessionId = this.sessionId;
     if (proc?.alive && sessionId) {
-      try {
         proc.notify("session/cancel", { sessionId });
-      } catch {
-        // exiting
-      }
     }
     proc?.kill();
     if (this.cwd) rmSync(this.cwd, { recursive: true, force: true });
@@ -337,13 +326,6 @@ export class BareAcpPool {
       this.sessions.set(key, session);
     }
     return session.complete(req);
-  }
-
-  info(): { key: string; pid: number; sessionId?: string; turns: number }[] {
-    return [...this.sessions.values()].flatMap((s) => {
-      const i = s.info();
-      return i ? [{ key: s.key, ...i }] : [];
-    });
   }
 
   stop(): void {

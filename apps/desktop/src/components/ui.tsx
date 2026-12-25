@@ -364,20 +364,9 @@ export function RoleAvatar({ slug, size = "md", live = false }: { slug?: string;
   </span>;
 }
 
-export function Initial({ name }: { name: string }) {
-  return <span className="grid size-6 shrink-0 place-items-center rounded-full bg-active text-2xs font-semibold text-fg-2">
-    {(name.trim().charAt(0) || "•").toUpperCase()}
-  </span>;
-}
-
 /** Text a starter chip drops into a composer; bump `nonce` to re-apply the same text. */
 export type ComposerSeed = { text: string; nonce: number };
 
-/**
- * Floating composer card: an auto-growing borderless field on top, a control row below
- * (context chips on the left; model, voice, and a round Send on the right).
- * Enter sends, Shift+Enter inserts a newline.
- */
 /** How a message sent while Helm is running reaches it (`threads.send` `delivery`). */
 export type ComposerDelivery = "steer" | "followup";
 

@@ -10,7 +10,6 @@ import {
   isNoise,
   MEMORY_WRITER_MAX_CANDIDATES,
   MEMORY_WRITER_MAX_ITEMS,
-  MEMORY_WRITER_MAX_WAIT_MS,
   MemoryWriter,
   MemoryWriterPlanSchema,
   selectCandidates,
@@ -344,7 +343,6 @@ describe("debounce, cursor, events", () => {
   });
 
   test("5-minute max-wait throttle flushes continuous chats even when the 30s settle timer keeps resetting", async () => {
-    expect(MEMORY_WRITER_MAX_WAIT_MS).toBe(5 * 60_000);
     const h = harness(() => create("Ongoing project", "Active chat flushed by max-wait throttle", [1]), 80, 120);
     try {
       const th = h.thread();
@@ -414,7 +412,6 @@ describe("debounce, cursor, events", () => {
       });
       const out = await h.writer.flushEvents();
       expect(out.status).toBe("applied");
-      expect(h.calls[0]!.system).toContain("NEVER attribute their words");
       expect(h.calls[0]!.user).toContain("Daniel (teammate, NOT owner, slack C07URNKP9GW): @Sudhanshu I'm getting 2/3 round of knee injections");
       const [matter] = h.core.matters.list().items;
       expect(matter!.associations.some((a) => a.entityType === "person" && a.entityId === "owner")).toBe(false);
@@ -472,8 +469,6 @@ describe("memory_search / memory_remember tools", () => {
       expect(appended.output.matter).toMatchObject({ id, created: false, lockVersion: 1 });
       const detail = t.daemon.core.matters.require(id);
       expect(detail.events.map((e) => e.sourceKind)).toEqual(["explicit_remember", "explicit_remember"]);
-      // No decision parked: remembering is a low-risk write.
-      expect(t.daemon.core.listDecisions({}).items).toHaveLength(0);
 
       for (let i = 0; i < 14; i++) t.daemon.core.matters.append({ matterId: id, evidence: { sourceKind: "user_ui", body: `note ${i} ${"y".repeat(900)}` } });
       const found = await call("memory_search", { query: "window seat" });

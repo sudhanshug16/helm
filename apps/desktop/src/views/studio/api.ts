@@ -28,7 +28,3 @@ export function studioApi(callSystem: CallSystemFn) {
 export type StudioApi = ReturnType<typeof studioApi>;
 
 export type StudioGetResult = DaemonSystemOutput<"studio.get">;
-export type StudioLivePageInputT = DaemonSystemInput<"studio.live.page">;
-
-/** Where a Studio view is: the library, or one App open on a page. */
-export type StudioRoute = { kind: "library" } | { kind: "app"; appId: AppId; pageId?: PageId };

@@ -45,7 +45,6 @@ export async function tailscaleCliIpv4(timeoutMs = 3000): Promise<string | undef
     if ((await proc.exited) !== 0) return undefined;
     return text
       .split(/\s+/)
-      .map((l) => l.trim())
       .find((l) => IPV4.test(l));
   } catch {
     return undefined;

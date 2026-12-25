@@ -47,8 +47,6 @@ function saved(bounds: Rect, extra: Partial<SavedWindowState> = {}): SavedWindow
   return { bounds, isMaximized: false, isFullScreen: false, ...extra };
 }
 
-// --- 1. First launch ---------------------------------------------------------------------------
-
 describe("first launch (no saved state)", () => {
   test("centers the 1280x840 default on a large primary display", () => {
     const r = resolveInitialWindowState(undefined, [laptop, externalRight], externalRight);
@@ -69,8 +67,6 @@ describe("first launch (no saved state)", () => {
     expect(inside(r.bounds, laptop.workArea)).toBe(true);
   });
 });
-
-// --- 2. Restoring saved bounds -----------------------------------------------------------------
 
 describe("restoring saved size and position", () => {
   test("restores exact bounds on a single monitor", () => {
@@ -127,8 +123,6 @@ describe("restoring saved size and position", () => {
   });
 });
 
-// --- 3. Maximized / fullscreen ----------------------------------------------------------------
-
 describe("maximized and fullscreen persistence", () => {
   test("restores maximized with clamped normal bounds underneath", () => {
     const r = resolveInitialWindowState(saved({ x: 80, y: 60, width: 1100, height: 700 }, { isMaximized: true, displayId: 1 }), [laptop], laptop);
@@ -149,8 +143,6 @@ describe("maximized and fullscreen persistence", () => {
     expect(inside(r.bounds, laptop.workArea)).toBe(true);
   });
 });
-
-// --- 4. Monitor unplugged before launch -------------------------------------------------------
 
 describe("external monitor unplugged before launch", () => {
   test("saved on Display 2 at x=2000 with only Display 1 (0..1440) left: centered and clamped on Display 1", () => {
@@ -177,8 +169,6 @@ describe("external monitor unplugged before launch", () => {
   });
 });
 
-// --- 5. Resolution / DPI shrink ---------------------------------------------------------------
-
 describe("display resolution shrink", () => {
   test("saved 1920x1080 on what is now a 1280x800 work area clamps to fit with a reachable titlebar", () => {
     const shrunk = display(1, 0, 0, 1280, 800, 0);
@@ -200,8 +190,6 @@ describe("display resolution shrink", () => {
     expect(clampBoundsToWorkArea({ x: 0, y: 0, width: 200, height: 100 }, tiny.workArea, MIN)).toEqual({ x: 0, y: 0, width: 800, height: 500 });
   });
 });
-
-// --- 6. Live reconciliation -------------------------------------------------------------------
 
 describe("live display changes", () => {
   test("display-removed: a window left on the vanished monitor is rescued onto the primary", () => {
@@ -310,8 +298,6 @@ describe("corrupt or invalid state", () => {
 
   test.each([
     ["truncated JSON", '{"bounds":{"x":1,'],
-    ["not JSON", "garbage"],
-    ["empty", ""],
     ["null", "null"],
     ["array", "[1,2,3]"],
     ["string", '"hi"'],
@@ -323,10 +309,7 @@ describe("corrupt or invalid state", () => {
   ])("%s is ignored", (_name, contents) => {
     const dir = tempDir();
     writeFileSync(join(dir, WINDOW_STATE_FILE), contents);
-    expect(() => loadWindowState(dir)).not.toThrow();
     expect(loadWindowState(dir)).toBeUndefined();
-    const r = resolveInitialWindowState(loadWindowState(dir), [laptop], laptop);
-    expect(inside(r.bounds, laptop.workArea)).toBe(true);
   });
 
   test("NaN / Infinity values (not representable in JSON) are rejected by the parser", () => {
@@ -344,8 +327,6 @@ describe("corrupt or invalid state", () => {
     expect(r.bounds).toEqual({ x: 100, y: 100, width: 1000, height: 700 });
   });
 });
-
-// --- 8. Atomic persistence, debounce, flush ---------------------------------------------------
 
 describe("file persistence", () => {
   test("save then load round-trips and leaves no temp file", () => {

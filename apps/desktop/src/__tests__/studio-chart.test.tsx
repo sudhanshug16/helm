@@ -66,7 +66,6 @@ describe("StudioChart variants and accessibility", () => {
     expect(html).toContain("Total");
     expect(html).toContain("75%");
     expect(html).toContain("25%");
-    expect(html).toContain("@max-[380px]:flex-col");
   });
 
   test("maps all five tones to Helm semantic CSS variables without hardcoded hex colors", () => {

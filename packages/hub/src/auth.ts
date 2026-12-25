@@ -98,14 +98,10 @@ export function extractPresentedKey(req: Request): string | null {
     const value = rest.join(" ");
     if (scheme?.toLowerCase() === "bearer" && value) return value;
     if (scheme?.toLowerCase() === "basic" && value) {
-      try {
         const decoded = Buffer.from(value, "base64").toString("utf8");
         const idx = decoded.indexOf(":");
         const password = idx >= 0 ? decoded.slice(idx + 1) : decoded;
         if (password) return password;
-      } catch {
-        // fall through to other headers
-      }
     }
   }
   for (const name of ["x-api-key", "x-goog-api-key", "api-subscription-key"]) {

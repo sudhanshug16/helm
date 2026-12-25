@@ -97,12 +97,6 @@ export class CliRunner {
     return { name: c.name, path, description: c.description, custom: true };
   }
 
-  unregister(name: string): boolean {
-    const ok = this.custom.delete(name);
-    this.persist();
-    return ok;
-  }
-
   private resolvePath(c: { name: string; path?: string }): string | undefined {
     if (c.path) return existsSync(c.path) ? c.path : undefined;
     return which(c.name);

@@ -123,14 +123,6 @@ function safeJson(value: unknown): string {
   try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
 }
 
-export interface SentryBreadcrumb {
-  timestamp?: number;
-  category?: string;
-  message?: string;
-  level?: "debug" | "info" | "warning" | "error" | "fatal";
-  data?: Record<string, unknown>;
-}
-
 export interface CaptureContext {
   tags?: Record<string, string>;
   extra?: Record<string, unknown>;
@@ -159,7 +151,6 @@ export interface SentryReporterOptions {
   rateLimiter?: EventRateLimiter;
   /** Extra filter / mutation after scrubbing; return `null` to drop. */
   beforeSend?: (event: Record<string, unknown>) => Record<string, unknown> | null;
-  maxBreadcrumbs?: number;
   /** Clock + id hooks for tests. */
   now?: () => number;
   randomId?: () => string;
@@ -169,8 +160,6 @@ export interface SentryReporter {
   /** False when no (valid) DSN is configured: every call is a no-op. */
   readonly active: boolean;
   captureException(error: unknown, context?: CaptureContext): string | undefined;
-  captureMessage(message: string, context?: CaptureContext): string | undefined;
-  addBreadcrumb(breadcrumb: SentryBreadcrumb): void;
   /** Wait (bounded) for in-flight sends. Resolves `true` when everything finished. */
   flush(timeoutMs?: number): Promise<boolean>;
 }
@@ -209,8 +198,6 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
   const noop: SentryReporter = {
     active: false,
     captureException: () => undefined,
-    captureMessage: () => undefined,
-    addBreadcrumb: () => {},
     flush: async () => true,
   };
   if (!parsed) return noop;
@@ -219,9 +206,7 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
   const limiter = options.rateLimiter ?? createEventRateLimiter();
   const now = options.now ?? (() => Date.now());
   const randomId = options.randomId ?? defaultRandomId;
-  const maxBreadcrumbs = options.maxBreadcrumbs ?? 30;
   const sdk = { name: options.sdkName ?? "helm.envelope", version: SDK_VERSION, settings: { infer_ip: "never" } };
-  const breadcrumbs: SentryBreadcrumb[] = [];
   const inFlight = new Set<Promise<void>>();
   let blockedUntil = 0;
 
@@ -240,7 +225,6 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
         sdk,
         tags: { ...options.tags, ...context?.tags },
         ...(context?.extra ? { extra: context.extra } : {}),
-        ...(breadcrumbs.length ? { breadcrumbs: { values: [...breadcrumbs] } } : {}),
         contexts: { runtime: runtimeContext() },
         ...partial,
       };
@@ -277,13 +261,6 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
     captureException(error, context) {
       const mechanism = context?.mechanism ?? { type: "generic", handled: true };
       return capture({ exception: { values: errorToSentryExceptions(error, mechanism) } }, context);
-    },
-    captureMessage(message, context) {
-      return capture({ message: { formatted: message } }, { level: "info", ...context });
-    },
-    addBreadcrumb(breadcrumb) {
-      breadcrumbs.push({ timestamp: now() / 1000, ...breadcrumb });
-      if (breadcrumbs.length > maxBreadcrumbs) breadcrumbs.splice(0, breadcrumbs.length - maxBreadcrumbs);
     },
     async flush(timeoutMs = 2000) {
       if (!inFlight.size) return true;

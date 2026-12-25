@@ -331,16 +331,6 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
 describe("Silent desktop notifications & Slack template defaults", () => {
   const silentToggle = /<input[^>]*name="silentNotifications"[^>]*>/;
 
-  test("Slack preset defaults silentNotifications on and carries setup guidance; other presets stay audible", () => {
-    const slack = WEB_APP_PRESETS.find((preset) => preset.name === "Slack");
-    expect(slack).toMatchObject({ url: "https://app.slack.com", silentNotifications: true });
-    expect(slack?.hint).toContain("Sign in at app.slack.com");
-    expect(slack?.hint).toContain("slack://");
-    for (const name of ["Gmail", "GitHub", "Linear"]) {
-      expect(WEB_APP_PRESETS.find((preset) => preset.name === name)?.silentNotifications).toBe(false);
-    }
-  });
-
   test("WebAppModal renders the Silence Helm notification sound toggle with the generic hint for new apps", () => {
     renderState({ mode: "live", webAppModal: {}, webApps: [] });
     const html = renderToStaticMarkup(<WebAppModal />);

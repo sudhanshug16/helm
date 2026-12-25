@@ -407,9 +407,7 @@ export function buildGoogleMapsDirectionsUrl(
       const kept = middle.slice(0, MAX_GOOGLE_WAYPOINTS);
       waypointCount = kept.length;
       omittedWaypoints = Math.max(0, middle.length - MAX_GOOGLE_WAYPOINTS);
-      if (kept.length > 0) {
         url.searchParams.set("waypoints", kept.map(coord).join("|"));
-      }
     }
   }
 
@@ -464,10 +462,6 @@ export function contrastInk(hex: string): string {
   const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
   return luminance > 0.62 ? "#0b0c10" : "#ffffff";
 }
-
-// ---------------------------------------------------------------------------
-// Protocol pin resolution (uses @helm/protocol's studioMapPins directly)
-// ---------------------------------------------------------------------------
 
 /** Match the selected record itself across filtering or reordering, never its old position. */
 export function selectedPinIndex(

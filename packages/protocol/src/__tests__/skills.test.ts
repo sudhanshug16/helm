@@ -4,7 +4,6 @@ import {
   HelmStreamEvent,
   isIdOf,
   parseRpcParams,
-  RpcMethods,
   Skill,
   SkillUpsertInput,
   skillIdForSlug,
@@ -48,7 +47,6 @@ describe("skills contract", () => {
   });
 
   test("skills.* RPCs, skill.updated event and slug-based handoffs", () => {
-    for (const m of ["skills.list", "skills.get", "skills.upsert", "skills.archive"] as const) expect(RpcMethods[m]).toBeDefined();
     expect(parseRpcParams("skills.list", undefined)).toEqual({ includeArchived: false });
     expect(parseRpcParams("skills.get", { slug: "browser" })).toEqual({ slug: "browser" });
     expect(parseRpcParams("skills.archive", { id: skillIdForSlug("x") })).toEqual({ id: skillIdForSlug("x"), archived: true });

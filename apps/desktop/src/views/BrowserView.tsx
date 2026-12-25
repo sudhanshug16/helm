@@ -79,7 +79,6 @@ function HomeButton({ appName, disabled, onConfirm }: { appName: string; disable
   </button>;
 }
 
-/** Take over (pause the agent) / Resume agent. */
 function TakeoverButton({ tab }: { tab?: PodBrowserTab }) {
   const updateBrowserTab = useHelmStore((state) => state.updateBrowserTab);
   const action = useAction();
@@ -99,7 +98,6 @@ function InspectButton({ tab }: { tab?: PodBrowserTab }) {
   return <ChromeButton label="Inspect (DevTools · F12)" onClick={() => void action.run(() => native.openDevTools(tab.tabId))}><SquareTerminal size={13} /></ChromeButton>;
 }
 
-/** Open the tab's page in the system browser. */
 function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
   const action = useAction();
   if (!tab) return null;
@@ -126,7 +124,6 @@ function DockButton({ popoutKey }: { popoutKey: PopoutKey }) {
     onClick={() => void action.run(() => dockTarget(popoutKey))}><PanelLeftClose size={13} /></button>;
 }
 
-/** Downloads / History / Extensions quick-panel toggles in the browser toolbar. */
 function BrowserPanelButtons() {
   const { panel, togglePanel, downloads, extensions, native } = useHelmStore(useShallow((state) => ({
     panel: state.browserPanel,

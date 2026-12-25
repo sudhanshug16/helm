@@ -152,7 +152,6 @@ export const POINT_OVERLAY_HTML = String.raw`<!doctype html>
     border: 0.5px solid var(--line-2); box-shadow: inset 0 1px 0 var(--sheen), var(--shadow);
     opacity: 0; transform: translate(-50%, 10px); transition: opacity 280ms ease, transform 420ms var(--spring); }
   #pill .lead { color: var(--accent-fg); display: inline-flex; }
-  #pill .sep { width: 1px; height: 14px; background: var(--line-2); }
   body.ready #pill { opacity: 1; transform: translate(-50%, 0); }
   body.ready.engaged:not(.perm) #pill { opacity: 0; transform: translate(-50%, 6px); transition-duration: 220ms, 320ms; }
   body.anchored #pill { display: none; }

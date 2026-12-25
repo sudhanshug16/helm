@@ -88,7 +88,3 @@ export class HelmDatabase {
     this.raw.close();
   }
 }
-
-export function openDatabase(opts: OpenDatabaseOptions = {}): HelmDatabase {
-  return new HelmDatabase(opts);
-}

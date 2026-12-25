@@ -50,13 +50,9 @@ function seed() {
   });
 }
 
-/** The one transcript list class every chat surface renders. */
-const TRANSCRIPT = "mx-auto flex w-full max-w-[740px] flex-col gap-3";
-
 function expectUnifiedChat(html: string, reply: string) {
   expect(html).toContain("data-chat-pane");
   expect(html).toContain('data-transcript="chat"');
-  expect(html).toContain(TRANSCRIPT);
   expect(html).toContain(reply);
   expect(html).toContain("data-model-switcher");
   expect(html).toContain("data-tab-context-chip");
@@ -86,7 +82,6 @@ describe("one chat UI across Helm", () => {
     expectUnifiedChat(html, "TASK-REPLY");
     expect(html).toContain(">Attach tab<");
     expect(html).toContain("fade-top");
-    expect(html).toContain("pt-6");
   });
 
   test("ChatPane without a thread shows its empty state above the composer", () => {

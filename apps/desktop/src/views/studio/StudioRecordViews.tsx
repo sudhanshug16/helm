@@ -582,7 +582,6 @@ export type JsonValue = { kind: "parsed"; value: unknown } | { kind: "text"; tex
 /** Interprets a field as JSON: objects/arrays as is, JSON text parsed within a size bound, other scalars as text. */
 export function jsonFieldValue(value: unknown): JsonValue {
   if (value === undefined || value === null || value === "") return { kind: "missing" };
-  if (typeof value === "object") return { kind: "parsed", value };
   if (typeof value !== "string") return { kind: "parsed", value };
   const s = value.trim();
   if (!/^[[{]/.test(s)) return { kind: "text", text: value.slice(0, RECORD_VIEW_LIMITS.stringPreview) };

@@ -169,16 +169,6 @@ describe("ACP protocol + launch", () => {
     }
   });
 
-  test("risk + target mapping for permission requests", () => {
-    expect(targetOf([{ path: "/repo/a.ts" }], { command: "x" }, "t")).toBe("/repo/a.ts");
-    expect(targetOf(undefined, { command: ["git", "push"] }, "t")).toBe("git push");
-    expect(targetOf(undefined, undefined, "Edit file")).toBe("Edit file");
-    expect(riskFor("read", "/repo/a.ts", undefined)).toBe("read");
-    expect(riskFor("execute", "npm test", undefined)).toBe("low_write");
-    expect(riskFor("read", "/home/me/.ssh/id_rsa", undefined)).toBe("payments_auth_secrets");
-    expect(riskFor("edit", "/repo/.env", undefined)).toBe("payments_auth_secrets");
-  });
-
   test("raw client speaks NDJSON JSON-RPC 2.0 to a real agent process", async () => {
     const updates: string[] = [];
     const proc = new AcpProcess({

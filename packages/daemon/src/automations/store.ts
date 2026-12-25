@@ -247,11 +247,6 @@ export class AutomationStore {
     }
   }
 
-  /** Whether git is installed and the workspace repo is usable. */
-  get gitAvailable(): boolean {
-    return this.gitOk === true;
-  }
-
   private now(): string {
     return (this.opts.clock?.() ?? new Date()).toISOString();
   }
@@ -459,7 +454,6 @@ export class AutomationStore {
     writeFileSync(join(dir, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
 
     const repo = manifest.scope === "shared" ? this.sharedDir : this.root;
-    if (manifest.scope === "shared") this.ensureRepo(this.sharedDir);
     const commitSha = this.commit(repo, [relative(repo, dir) || "."], `${fromMesh ? "chore(automation): sync" : "feat(automation): save"} ${manifest.id}`);
     const source = this.readFrom(manifest.scope, manifest.id) as AutomationSource;
     return { source, warnings, ...(commitSha ? { commitSha } : {}) };

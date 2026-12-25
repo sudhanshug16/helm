@@ -593,13 +593,6 @@ export function isDesktop(): boolean {
   return !!getDesktopBridge();
 }
 
-/** The bridge, or an error for code paths that only run in Helm Desktop. */
-export function requireDesktopBridge(): HelmDesktopBridge {
-  const bridge = getDesktopBridge();
-  if (!bridge) throw new Error("This action is only available in Helm Desktop.");
-  return bridge;
-}
-
 /** `mac` (traffic lights), `desktop` (custom window controls), or `web`. */
 export function desktopPlatform(): "mac" | "desktop" | "web" {
   const bridge = getDesktopBridge();

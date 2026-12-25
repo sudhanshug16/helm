@@ -646,8 +646,6 @@ export class ClaudeCliRunner {
         threadId: input.thread.id,
         key: l.key,
         claudeSessionId: sessionId,
-        ...(s?.lastMessageId && s.claudeSessionId === sessionId ? { lastMessageId: s.lastMessageId } : {}),
-        ...(s?.interrupted && s.claudeSessionId === sessionId ? { interrupted: true } : {}),
         ...(volatile.lastMemoryRev !== undefined ? { lastMemoryRev: volatile.lastMemoryRev } : {}),
         ...(volatile.lastVolatileHash ? { lastVolatileHash: volatile.lastVolatileHash } : {}),
         lastCostUsd: 0,

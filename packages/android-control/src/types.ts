@@ -148,7 +148,6 @@ export interface AndroidControl {
   requestPermissions(kind?: PermissionKind): Promise<AndroidCapabilities>;
   listActiveNotifications(): Promise<NotificationEvent[]>;
   replyToNotification(notificationKey: string, replyText: string): Promise<NativeResult>;
-  listRecentSms(limit?: number): Promise<SmsEvent[]>;
   sendSms(address: string, body: string, subscriptionId?: number): Promise<NativeResult>;
   launchIntent(action: string, uri?: string, packageName?: string, extras?: Record<string, string | number | boolean>): Promise<NativeResult>;
   getAccessibilityTree(): Promise<AccessibilityTree | null>;

@@ -22,7 +22,6 @@ type ToneTokens = {
   stroke: string;
   fill: string;
   soft: string;
-  textClass: string;
   badgeClass: string;
 };
 
@@ -31,35 +30,30 @@ const TONE_TOKENS: Record<StudioChartTone, ToneTokens> = {
     stroke: "var(--c-primary)",
     fill: "var(--c-primary)",
     soft: "color-mix(in srgb, var(--c-fg) 14%, transparent)",
-    textClass: "text-fg",
     badgeClass: "bg-field text-fg-2",
   },
   accent: {
     stroke: "var(--c-info)",
     fill: "var(--c-info)",
     soft: "var(--c-info-soft)",
-    textClass: "text-info",
     badgeClass: "bg-info-soft text-info",
   },
   success: {
     stroke: "var(--c-ok)",
     fill: "var(--c-ok)",
     soft: "var(--c-ok-soft)",
-    textClass: "text-ok",
     badgeClass: "bg-ok-soft text-ok",
   },
   warning: {
     stroke: "var(--c-warn)",
     fill: "var(--c-warn)",
     soft: "var(--c-warn-soft)",
-    textClass: "text-warn",
     badgeClass: "bg-warn-soft text-warn",
   },
   danger: {
     stroke: "var(--c-bad)",
     fill: "var(--c-bad)",
     soft: "var(--c-bad-soft)",
-    textClass: "text-bad",
     badgeClass: "bg-bad-soft text-bad",
   },
 };
@@ -90,7 +84,6 @@ function slicePalette(tone: StudioChartTone): readonly string[] {
   return [
     ...uniqueBase,
     ...uniqueBase.map((c) => `color-mix(in srgb, ${c} 64%, var(--c-surface))`),
-    ...uniqueBase.map((c) => `color-mix(in srgb, ${c} 78%, var(--c-fg-3))`),
   ];
 }
 
@@ -211,21 +204,11 @@ export function computeNiceScale(values: readonly number[], options: { forceZero
   let min = Math.floor(rawMin / step) * step;
   let max = Math.ceil(rawMax / step) * step;
 
-  if (min === max) {
-    max = min + step;
-  }
-
   const ticks: number[] = [];
   const count = Math.min(8, Math.round((max - min) / step));
   for (let i = 0; i <= count; i++) {
     const t = normalizeZero(Number((min + i * step).toPrecision(12)));
     ticks.push(t);
-  }
-
-  // Ensure 0 is explicitly in ticks when crossing zero.
-  if (min < 0 && max > 0 && !ticks.includes(0)) {
-    ticks.push(0);
-    ticks.sort((a, b) => a - b);
   }
 
   return { min: normalizeZero(min), max: normalizeZero(max), ticks };
@@ -282,8 +265,6 @@ type SliceEntry = {
   value: number;
   share: number;
   color: string;
-  pointIndex: number | null;
-  groupedCount?: number;
 };
 
 const MAX_SLICES = 8;
@@ -316,8 +297,6 @@ function buildSlices(positivePoints: readonly CleanPoint[], tone: StudioChartTon
     value: item.value,
     share: item.value / total,
     color: palette[i % palette.length] as string,
-    pointIndex: item.pointIndex,
-    ...(item.groupedCount !== undefined ? { groupedCount: item.groupedCount } : {}),
   }));
 
   return { slices, total };
@@ -390,18 +369,15 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
     if (valid.length === 0) return null;
     let min = valid[0]!.value;
     let max = valid[0]!.value;
-    let sum = 0;
     for (const p of valid) {
       if (p.value < min) min = p.value;
       if (p.value > max) max = p.value;
-      sum += p.value;
     }
     const first = valid[0]!;
     const last = valid[valid.length - 1]!;
     return {
       min,
       max,
-      sum: normalizeZero(sum),
       first,
       last,
       allZero: min === 0 && max === 0,
@@ -441,7 +417,6 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
     }
   };
 
-  // Summary / active point readout in the header.
   const activeReadout = useMemo(() => {
     if (safeActive === null) return null;
     if (isRadial) {
@@ -530,13 +505,11 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
       }}
       className="@container group/chart flex flex-col gap-2.5 rounded-[10px] border border-line bg-surface px-3.5 py-3 shadow-card outline-none focus-visible:border-line-2 focus-visible:shadow-[0_0_0_2px_var(--c-line-2)]"
     >
-      {/* Header: title + live readout or compact summary */}
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <figcaption className="min-w-0 truncate text-[12.5px] font-medium text-fg">{label}</figcaption>
         <div className="flex shrink-0 items-center gap-1.5 text-xs tnum" aria-live="polite">
           {activeReadout ? (
             <span
-              data-chart-tooltip
               className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-2 py-0.5 text-2xs text-fg shadow-card"
             >
               <span className="max-w-[140px] truncate text-fg-2">{activeReadout.label}</span>
@@ -577,7 +550,6 @@ export function StudioChart({ kind, label, points, tone = "accent" }: StudioChar
         </div>
       </div>
 
-      {/* Chart body */}
       {isRadial ? (
         <RadialChartBody
           kind={kind}
@@ -803,7 +775,6 @@ function CartesianChartBody({
           />
         )}
 
-        {/* Bar marks */}
         {kind === "barChart" &&
           coords.map((c, i) => {
             const isNegative = c.point.value < 0;
@@ -845,12 +816,10 @@ function CartesianChartBody({
             );
           })}
 
-        {/* Area fill */}
         {kind === "areaChart" && areaPath && (
           <path d={areaPath} fill={`url(#${gradientId})`} pointerEvents="none" />
         )}
 
-        {/* Line stroke */}
         {kind !== "barChart" && coords.length >= 2 && (
           <path
             d={linePath}
@@ -905,7 +874,6 @@ function CartesianChartBody({
             );
           })}
 
-        {/* X-axis labels */}
         <g aria-hidden="true">
           {coords.map((c, i) => {
             if (!visibleXLabels.has(i)) return null;
@@ -1097,7 +1065,6 @@ function RadialChartBody({
         </svg>
       </div>
 
-      {/* Compact legend */}
       <ul className="flex min-w-0 flex-1 flex-col gap-1" aria-label={`${label} legend`}>
         {slices.map((slice, i) => {
           const isActive = activeIndex === i;

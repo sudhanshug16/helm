@@ -562,7 +562,6 @@ describe("NavScopeLockScheduler", () => {
 
   test("released: commits SCOPE_LOCK_DEBOUNCE_MS after the request", () => {
     const { lock, timers, commits } = scheduler();
-    expect(SCOPE_LOCK_DEBOUNCE_MS).toBe(650);
     lock.request(false);
     timers.advance(649);
     expect(commits()).toBe(0);
@@ -868,7 +867,6 @@ describe("NavModifierDoubleTap", () => {
 
   test("tap then press within NAV_DOUBLE_TAP_MS fires on the 2nd keydown (not the keyup)", () => {
     const d = detector();
-    expect(NAV_DOUBLE_TAP_MS).toBe(350);
     expect(d.down()).toBe(false);
     d.wait(80);
     expect(d.up()).toBe(false);

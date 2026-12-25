@@ -28,7 +28,6 @@
     "unbash": "^6.0.6",
     "zod": "^4.6.7"
   },
-  "optionalDependencies": {},
   "peerDependencies": {
     "playwright": ">=1.45"
   },

@@ -134,7 +134,6 @@ describe("AgentForm", () => {
     useHelmStore.setState({ mode: "live", callSystem: (async () => new Promise(() => {})) as unknown as HelmState["callSystem"] });
     primeAcpModels(gemini);
     const html = renderToStaticMarkup(<AgentForm role={role({ provider: "acp", model: "gemini-4-carbon", acpPreset: "gemini-acp", effort: "high" })} close={noop} />);
-    expect(html).not.toContain("Model override");
     expect(options(html)).toContain("Harness default (Gemini 4 Neon)");
     expect(selected(html.slice(html.indexOf('aria-label="Model"')))).toBe("Gemini 4 Carbon · gemini-4-carbon");
     // Reasoning effort narrowed to what gemini-4-carbon supports (+ "Default").

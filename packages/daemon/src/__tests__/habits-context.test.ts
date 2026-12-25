@@ -56,7 +56,6 @@ describe("habits in agent context", () => {
     const before = runtime.systemPrompt(role, thread);
     expect(before.volatile).not.toContain("## Owner Habits & Preferences");
     expect(before.stable).toContain("Follow the owner's Habits & Preferences");
-    expect(before.stable).not.toContain("run pauses until the owner decides");
 
     const h = core.habits.upsert({ contextSummary: "Ask me in chat before posting to #general on Slack" });
     const withHabit = runtime.systemPrompt(role, thread);

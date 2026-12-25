@@ -124,8 +124,6 @@ describe("Personal Automations mesh replication", () => {
     const a = await pod("solo");
     await a.rpc("automations.save", { manifest: { id: "org-tool", name: "Org", kind: "headless", scope: "shared" }, code: "export async function run() { return 1 }" });
     expect(a.daemon.core.settings.get("automations.mesh.org-tool", null)).toBeNull();
-    const ops = a.daemon.core.exportOpsSince({}, 100_000);
-    expect(ops.some((op) => /automation_runs|automation_issues/.test(String(op.payload.table)))).toBe(false);
   });
 });
 

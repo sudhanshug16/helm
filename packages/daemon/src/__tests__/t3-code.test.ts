@@ -135,11 +135,6 @@ describe("first-party T3 Code (MCP-only) integration", () => {
       "T3McpWatcher", "do not poll t3_thread_wait", "T3 Code project for this thread: /repos/app", "eng → /repos/web",
       "Default worktree base for t3_thread_launch: origin/main", "Default provider: claudeAgent", "Default model: claude-opus-5-5",
       "Keep customer replies in Helm.", "app (projectId: p-app, root: /repos/app)", "web (projectId: p-web, root: /repos/web)",
-      "no need for mcp_list_tools",
-      't3_thread_launch { title, projectId, message?, workspaceStrategy?: { type: "worktree" | "root" | "existing_worktree", baseRef?, startFromOrigin? }, environmentId? }',
-      't3_thread_send { threadId, message, mode?: "auto" | "queue" | "steer" | "restart", environmentId? }',
-      't3_thread_read { threadId, view?: "messages" | "activity", limit?, environmentId? }',
-      "t3_thread_interrupt { threadId, environmentId? }", "t3_project_list { environmentId? }", "t3_environment_links {}",
     ]) expect(prompt).toContain(expected);
   });
 });

@@ -14,9 +14,6 @@ export interface BannerNotificationOptions {
   iconEmoji?: string;
 }
 
-/** Alias matching the notification options naming used elsewhere. */
-export type NotificationBannerOptions = BannerNotificationOptions;
-
 export function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")

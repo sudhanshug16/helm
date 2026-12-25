@@ -165,7 +165,6 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
       acpCwd: cwd,
     } as ModelConfig,
     env,
-    cwd,
   );
   let proc: AcpProcess | undefined;
   try {
@@ -233,10 +232,6 @@ export class AcpModelRegistry {
     });
     this.inflight.set(key, run);
     return run;
-  }
-
-  clear(): void {
-    this.cache.clear();
   }
 
   private async probe(query: AcpModelsQuery): Promise<AcpModelsResult> {

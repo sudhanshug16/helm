@@ -337,20 +337,11 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
     }));
   }, [pinSignature, fittedViewport]);
 
-  // Drag-to-pan state
   const dragRef = useRef<{ pointerId: number; lastX: number; lastY: number; moved: boolean } | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  // Live raster tile failure tracking (reset when zoom changes significantly or mode leaves live)
   const [failedTiles, setFailedTiles] = useState<ReadonlySet<string>>(() => new Set());
   const [externalError, setExternalError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!isLive) {
-      setFailedTiles(new Set());
-      setExternalError(null);
-    }
-  }, [isLive]);
 
   const handleFit = useCallback(() => setManualView(null), []);
 
@@ -390,7 +381,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
     if (!drag || drag.pointerId !== event.pointerId) return;
     const dx = event.clientX - drag.lastX;
     const dy = event.clientY - drag.lastY;
-    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) drag.moved = true;
     drag.lastX = event.clientX;
     drag.lastY = event.clientY;
     setViewport((prev) => panViewport(prev, dx, dy));
@@ -532,7 +522,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
       data-map-sample={showingSample ? "true" : undefined}
       className="card @container/map flex flex-col overflow-hidden"
     >
-      {/* Header bar */}
       <div className="flex flex-wrap items-center gap-2 border-b border-line bg-field px-3.5 py-2.5">
         <h3 className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-fg [overflow-wrap:anywhere]">
           <Compass size={14} className="shrink-0 text-fg-3" aria-hidden="true" />
@@ -583,7 +572,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
         </div>
       )}
 
-      {/* Category legend / filter bar */}
       {categories.length > 0 && (
         <div
           role="group"
@@ -628,9 +616,7 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
         </div>
       )}
 
-      {/* Main body: map viewport + accessible pin list */}
       <div className="grid grid-cols-1 @min-[640px]/map:grid-cols-[minmax(0,1fr)_248px]">
-        {/* Interactive Map Viewport */}
         <div className="relative min-w-0 overflow-hidden bg-code" style={{ height: mapHeight }}>
           <div
             ref={stageRef}
@@ -662,7 +648,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
               viewBox={`0 0 ${stageSize.width} ${stageSize.height}`}
               preserveAspectRatio="none"
             >
-              {/* Subtle graticule lines */}
               <g stroke="var(--c-line)" strokeWidth="1">
                 {graticule.verticals.map((line, i) => (
                   <line key={`v-${i}`} x1={line.x} y1={0} x2={line.x} y2={stageSize.height} />
@@ -672,7 +657,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
                 ))}
               </g>
 
-              {/* Simplified Mercator continents */}
               <g fill="var(--c-active)" stroke="var(--c-line-2)" strokeWidth="0.9" opacity="0.85">
                 {landmassPaths.map((d, i) => (
                   <path key={i} d={d} />
@@ -825,7 +809,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
               })}
             </div>
 
-            {/* Empty state overlay (no mock pins ever) */}
             {visiblePins.length === 0 && (
               <div
                 role="status"
@@ -852,7 +835,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
               </div>
             )}
 
-            {/* Map controls (top-right) */}
             <div className="absolute top-2.5 right-2.5 z-30 flex flex-col gap-1">
               <div className="flex flex-col overflow-hidden rounded-lg border border-line bg-surface/95 shadow-card backdrop-blur-xs">
                 <button
@@ -940,7 +922,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
           </div>
         </div>
 
-        {/* Accessible Selectable Pin List */}
         <div className="flex flex-col border-t border-line bg-surface @min-[640px]/map:border-t-0 @min-[640px]/map:border-l">
           <div className="flex items-center justify-between border-b border-line bg-field px-3 py-2">
             <span className="section-title">Locations</span>
@@ -1001,7 +982,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
         </div>
       </div>
 
-      {/* Selected Pin Details Footer */}
       {selectedPin && (
         <div
           data-map-pin-details=""
@@ -1076,7 +1056,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
         </div>
       )}
 
-      {/* Optional directions note or external error */}
       {(externalError || (directions && directions.omittedWaypoints > 0)) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-3.5 py-1.5 text-2xs text-fg-3">
           {directions && directions.omittedWaypoints > 0 && (

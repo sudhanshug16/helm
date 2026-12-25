@@ -76,8 +76,6 @@ class HelmAndroidControlModule : Module() {
         ?: DeviceEvents.failed("Notification Listener is disconnected")
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("listRecentSms") { limit: Int -> HelmSmsManager.recent(context, limit) }
-
     AsyncFunction("sendSms") { address: String, body: String, subscriptionId: Int?, promise: Promise ->
       HelmSmsManager.send(context.applicationContext, address, body, subscriptionId, promise)
     }.runOnQueue(Queues.MAIN)

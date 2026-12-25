@@ -757,8 +757,6 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).not.toContain("data-find-bar");
     expect(html).not.toContain("data-tab-status");
-    expect(html).not.toContain("data-omnibox-suggestions");
-    expect(html).not.toContain("data-tab-context");
     const stage = html.slice(html.indexOf("data-browser-stage"));
     expect(stage.indexOf("<div", 1)).toBe(stage.indexOf('<div data-native-tab="7"'));
   });

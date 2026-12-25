@@ -266,15 +266,6 @@ test("stream deltas are combined, finalized messages replace them and replay is 
   expect(state.streaming[messageId]).toBeUndefined();
 });
 
-test("the store starts idle and has no workspace until a pod connects", () => {
-  const initial = useHelmStore.getInitialState();
-  expect(initial.mode).toBe("idle");
-  expect(initial.tasks).toEqual([]);
-  expect(initial.roles).toEqual([]);
-  expect(initial.habits).toEqual([]);
-  expect(initial.runs).toEqual([]);
-});
-
 test("an unreachable pod stays offline with an actionable issue, then goes live once it answers", async () => {
   const pod = mockPod();
   pod.setOnline(false);

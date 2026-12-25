@@ -409,11 +409,6 @@ export class McpClientManager {
     if (this.oauth?.hasTokens(id) || this.oauth?.statuses().some((s) => s.serverId === id)) void this.oauth.disconnect(id).catch(() => undefined);
   }
 
-  /** Drop a cached connection + tool list so the next call reconnects (e.g. after new OAuth tokens). */
-  resetConnection(id: string): void {
-    this.disconnect(id);
-  }
-
   private httpAuth(cfg: McpServerConfig): HttpConnectionAuth {
     const oauth = this.oauth;
     if (!oauth || cfg.transport !== "http" || cfg.oauth?.enabled === false) return {};

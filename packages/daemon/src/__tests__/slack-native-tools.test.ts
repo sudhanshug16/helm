@@ -534,8 +534,6 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
       expect({ name, readOnly: tool.readOnly }).toEqual({ name, readOnly: false });
       expect(tool.riskClass).not.toBe("read");
     }
-    expect(t.daemon.tools.get("slack_send")!.policyName).toBe("slack.send");
-    expect(t.daemon.tools.get("slack_read")!.policyName).toBe("slack.read");
 
     // /mcp lists every Slack tool with the right readOnlyHint.
     const role = t.daemon.core.getRole(DEFAULT_MAIN_AGENT_ID)!;

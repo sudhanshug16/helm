@@ -259,7 +259,6 @@ describe("T3 status in Desktop UI", () => {
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
     try {
       const list = renderToStaticMarkup(<BoardView addFocus={0} />);
-      expect(list).toContain("h-10");
       const rowOf = (t: Task) => list.match(new RegExp(`data-task="${t.id}"[^]*?</button>`))?.[0] ?? "";
       expect(rowOf(runningTask)).toContain('data-task-t3="running"');
       expect(rowOf(inputTask)).toContain('data-task-t3="waiting_input"');
@@ -296,8 +295,6 @@ describe("T3 status in Desktop UI", () => {
     expect(panel).toContain("data-task-t3-section");
     expect(panel).toContain("Refactor auth");
     expect(panel).toContain("T3 running");
-
-    expect(panel).not.toContain("data-t3-threads-toggle");
 
     renderState({ t3Watches: [] });
     const quiet = renderToStaticMarkup(<TaskTopPanel id={linked.id} initial={withThread} onCollapse={() => {}} />);

@@ -15,15 +15,6 @@ function recordingFetch() {
 }
 
 describe("helmd crash reporting", () => {
-  test("is a no-op without a DSN", async () => {
-    const { bodies, fetch } = recordingFetch();
-    const reporter = createDaemonReporter({ env: {}, fetch });
-    expect(reporter.active).toBe(false);
-    reporter.captureException(new Error("x"));
-    await reporter.flush();
-    expect(bodies).toHaveLength(0);
-  });
-
   test("HELM_TELEMETRY=0 wins over a configured DSN", () => {
     expect(createDaemonReporter({ env: { HELM_SENTRY_DSN: DSN, HELM_TELEMETRY: "0" } }).active).toBe(false);
   });

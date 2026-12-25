@@ -129,10 +129,6 @@ export function scrubData<T>(value: T): T {
 type AnyRecord = Record<string, unknown>;
 const isRecord = (value: unknown): value is AnyRecord => !!value && typeof value === "object" && !Array.isArray(value);
 
-/**
- * Structural, non-key-based fields that would otherwise be redacted by the
- * generic key walk, or that must be dropped entirely.
- */
 function scrubFrames(frames: unknown): unknown {
   if (!Array.isArray(frames)) return frames;
   return frames.map((frame) => {
@@ -204,7 +200,6 @@ const PRESERVED_EVENT_FIELDS = ["event_id", "timestamp", "start_timestamp", "rel
 
 /** Errors that are never actionable: aborted requests, loopback/offline network blips, ResizeObserver. */
 export const NOISY_ERROR_PATTERNS: readonly RegExp[] = [
-  /^AbortError\b/,
   /\bAbortError\b/,
   /\b(?:the|this) operation was aborted\b/i,
   /\bsignal is aborted\b/i,
@@ -324,8 +319,6 @@ export function createEventRateLimiter(options: EventRateLimiterOptions = {}): E
       const fingerprint = sentryEventFingerprint(event);
       const seen = counts.get(fingerprint) ?? 0;
       if (seen >= maxPerFingerprint) return drop();
-      // Bound memory under pathological fingerprint churn (the session cap already bounds sends).
-      if (counts.size > 1000) counts.clear();
       counts.set(fingerprint, seen + 1);
       sent += 1;
       return true;

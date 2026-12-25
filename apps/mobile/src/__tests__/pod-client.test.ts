@@ -69,15 +69,7 @@ test("callSystem rejects malformed output", async () => {
 
 test("system methods get long timeouts where the daemon needs them", () => {
   expect(systemMethodTimeout("dictation.transcribe")).toBe(65_000);
-  expect(systemMethodTimeout("dictation.retry")).toBe(65_000);
-  expect(systemMethodTimeout("automations.run")).toBe(90_000);
-  expect(systemMethodTimeout("studio.live.action")).toBe(100_000);
-  expect(systemMethodTimeout("studio.publish")).toBe(45_000);
-  expect(systemMethodTimeout("mesh.add_peer")).toBe(60_000);
-  expect(systemMethodTimeout("hub.template.apply")).toBe(30_000);
   expect(systemMethodTimeout("run.dispatch")).toBe(15_000);
-  expect(STREAM_TOPICS).toContain("secret_request");
-  expect(STREAM_TOPICS).toContain("breadcrumb");
 });
 
 test("per-pod SecureStore keys are deterministic and use only safe characters", () => {

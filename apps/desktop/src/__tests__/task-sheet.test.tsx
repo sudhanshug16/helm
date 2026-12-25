@@ -89,9 +89,6 @@ describe("TaskDetailDrawer layout", () => {
     expect(html).toContain('role="region"');
     expect(html).toMatch(/data-task-sheet="[^"]+" class="absolute inset-0 z-20/);
     expect(html).toContain("data-task-sheet-scrim");
-    const code = readFileSync(join(import.meta.dir, "..", "components/TaskDetailDrawer.tsx"), "utf8");
-    expect(code).not.toContain("useOverlayModal");
-    expect(code).not.toContain("showModal");
   });
 
   test("renders the transcript as regular chat in its own scroll pane, below an elevated header with a description toggle", () => {

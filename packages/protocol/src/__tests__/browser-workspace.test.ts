@@ -31,7 +31,6 @@ describe("browser workspace protocol contract", () => {
     const base = { id: "slack", name: "Slack", url: "https://app.slack.com", createdAt: "2026-12-09T00:00:00.000Z" };
     const legacy = WebApp.parse(base);
     expect(legacy.silentNotifications).toBeUndefined();
-    expect(!!legacy.silentNotifications).toBe(false);
     expect(WebApp.parse({ ...base, silentNotifications: true }).silentNotifications).toBe(true);
     expect(WebApp.parse({ ...base, silentNotifications: false }).silentNotifications).toBe(false);
     expect(() => WebApp.parse({ ...base, silentNotifications: "yes" })).toThrow();

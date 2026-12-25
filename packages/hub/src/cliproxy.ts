@@ -70,16 +70,12 @@ export function resolveCliProxy(
 /** The CLIProxyAPI URL safe to show admins: no userinfo, query, or fragment. */
 export function displayCliProxyUrl(url: string | undefined): string | null {
   if (!url) return null;
-  try {
     const u = new URL(url);
     u.username = "";
     u.password = "";
     u.search = "";
     u.hash = "";
     return u.toString().replace(/\/+$/, "");
-  } catch {
-    return null;
-  }
 }
 
 export interface CliProxySummary {

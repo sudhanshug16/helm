@@ -13,10 +13,6 @@ import { joinDictatedText } from "../../src/lib/dictation";
 import { errorText, useHelm } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
-/* ------------------------------------------------------------------------ */
-/* Board                                                                    */
-/* ------------------------------------------------------------------------ */
-
 type Segment = "active" | "needs" | "backlog" | "shipped";
 const SEGMENT_STATUSES: Record<Segment, TaskStatus[]> = {
   active: ["working", "blocked", "ready"],

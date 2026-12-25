@@ -69,7 +69,6 @@ describe("RunUsage", () => {
   test("renders a quiet total with an input / cached / output / tools tooltip", () => {
     const html = renderToStaticMarkup(<RunUsage run={run()} toolCount={3} />);
     expect(html).toContain("data-run-usage");
-    expect(html).toContain("text-2xs text-fg-3 tnum");
     expect(html).toContain("1.6M tok");
     expect(html).toContain('title="Input 12k · cached 1.6M · output 2.1k · 3 tool calls"');
   });

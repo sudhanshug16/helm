@@ -17,7 +17,6 @@ import {
   type StudioTableComponent,
   validateApp,
 } from "@helm/protocol";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { Builder } from "../views/studio/Builder";
 import { duplicateOps, duplicateReason } from "../views/studio/duplicate";
 import { AskStore, attachmentTarget, pageChat } from "../views/studio/ask";
@@ -44,12 +43,6 @@ import { StudioWorkspace } from "../views/studio/StudioWorkspace";
 import { fakeStudio } from "./helpers/studio-fake";
 
 const NOW = Date.UTC(2026, 11, 12, 15, 7, 31);
-const serverState = useHelmStore.getInitialState();
-const initialStore: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initialStore);
-  useHelmStore.setState(initialStore, true);
-});
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -379,7 +372,6 @@ describe("Studio Ask", () => {
     const render = (publishMessage: string) => renderToStaticMarkup(<Builder doc={doc} target={anchor} ask={ask}
       publishMessage={publishMessage} onOpen={() => {}} />);
     for (const message of [
-      "Several MCP servers match. Reply in Ask with “Use east” or name another matching server. Matches include East (east), West (west).",
       "Several MCP servers match. Reply in Ask with the full server name or ID. Available servers include East (east), West (west).",
       "No access to this resource on East (east).",
     ]) {
@@ -388,7 +380,6 @@ describe("Studio Ask", () => {
       expect(html).toMatch(/<textarea[^>]*><\/textarea>/);
       expect(html).toMatch(/aria-label="Send request" disabled=""/);
       expect(html).toContain("Resume unsent request");
-      expect(html).not.toContain("Use east");
       // Chat debug link for this App's page chat.
       expect(html).toContain(`data-copy-debug-link="helm://chat/studio/${doc.id}?page=${doc.homePageId}"`);
     }

@@ -249,7 +249,6 @@ export class ChatCompletionsProvider implements LlmProvider {
     const content: LlmBlock[] = [];
     if (text) content.push({ type: "text", text });
     calls.forEach((c, i) => {
-      if (!c) return;
       const { input, invalid } = parseToolArgs(c.args);
       content.push({
         type: "tool_use",

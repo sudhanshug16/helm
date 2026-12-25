@@ -255,7 +255,6 @@ describe("Clips: live floating webcam bubble", () => {
 
   test("bubble page is self-contained (no remote resources) and mirrors the feed", () => {
     expect(CAMERA_BUBBLE_HTML).not.toMatch(/https?:\/\//);
-    expect(CAMERA_BUBBLE_HTML).toContain("border-radius: 50%");
   });
 });
 

@@ -52,7 +52,6 @@ if (import.meta.main) {
     writeFileSync(js, stripBunDebugId(readFileSync(js, "utf8")));
     const map = JSON.parse(readFileSync(mapPath, "utf8")) as Record<string, unknown>;
     delete map.debugId;
-    delete map.debug_id;
     writeFileSync(mapPath, JSON.stringify(map));
   } else {
     // Never leave a stale map from an earlier upload build where electron-builder would package it.

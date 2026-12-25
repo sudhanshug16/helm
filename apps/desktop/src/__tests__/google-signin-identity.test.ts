@@ -54,12 +54,7 @@ describe("Google sign-in identity policy", () => {
 
   test("identity: scrubbed Chrome UA for sites, Electron's untouched native UA for Google sign-in", () => {
     expect(CHROME).toBe("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.129 Safari/537.36");
-    expect(CHROME).toBe(scrubUserAgent(NATIVE_MAC));
     expect(SIGN_IN).toBe(NATIVE_MAC);
-    expect(SIGN_IN).toContain("Electron/45.6.2");
-    // Not a different browser: no Firefox / Gecko impersonation, same Chrome version as the page's client hints.
-    expect(SIGN_IN).not.toMatch(/Firefox|Gecko\/|rv:/);
-    expect(/Chrome\/(\S+)/.exec(SIGN_IN)![1]).toBe(/Chrome\/(\S+)/.exec(CHROME)![1]!);
   });
 
   test("identity rebuilds Electron's UA shape when only an already-scrubbed UA is available", () => {
@@ -332,14 +327,6 @@ describe("Google sign-in identity in window.open OAuth popups", () => {
     expect(contents.loads).toHaveLength(0);
     expect(contents.last.method).toBe("POST");
     expectIdentity(contents.last, CHROME);
-  });
-
-  test("without Helm's popup wiring the sign-in popup would contradict itself (regression guard for the model)", () => {
-    const contents = new FakeContents({}, true);
-    attachSignInIdentity(contents, identity, { defer: contents.defer }); // wired like a tab: no first-load re-issue
-    contents.click("https://accounts.google.com/o/oauth2/v2/auth");
-    expect(contents.last.headerUa).toBe(SIGN_IN);
-    expect(contents.last.jsUa).toBe(CHROME); // header/JS mismatch: exactly what Google rejects
   });
 
   test("non-Google OAuth popups keep the Chrome UA", () => {

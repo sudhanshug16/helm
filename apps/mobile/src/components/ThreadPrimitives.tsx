@@ -190,10 +190,6 @@ export function SecretRequestCard({ request, onSubmit, onCancel }: {
 
   async function run(kind: "submit" | "cancel") {
     if (busy) return;
-    if (kind === "submit" && missing.length) {
-      setError(`Fill in ${missing.map((field) => field.label).join(", ")}`);
-      return;
-    }
     setBusy(kind);
     setError(undefined);
     try {

@@ -104,8 +104,6 @@ describe("⇧⌘C / Ctrl+Shift+C inside a focused tab (main process)", () => {
     expect(mockClipboardWrites).toEqual(["https://app.slack.com/client/T1/C2"]);
     expect(h.sent).toEqual([{ channel: "helm-browser-url-copied", payload: { url: "https://app.slack.com/client/T1/C2" } }]);
     expect(h.shellFocused()).toBe(0);
-    // Not forwarded as a generic shell shortcut either (the renderer would otherwise copy a second time).
-    expect(h.sent.some((item) => item.channel === "helm-shell-shortcut")).toBe(false);
   });
 
   test("Browser tab (macOS): ⇧⌘C copies, without stealing focus", () => {

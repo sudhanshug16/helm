@@ -309,6 +309,5 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
     seed,
     store,
     methods: () => calls.map((c) => c.method),
-    setNow: (ms: number) => { clock = ms; },
   };
 }

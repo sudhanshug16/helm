@@ -82,7 +82,6 @@ describe("T3 Code event row", () => {
     expect(html).toContain('data-t3-code-event="expanded"');
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain("data-t3-code-details");
-    expect(html).toContain("max-h-96");
     expect(html).toContain("<strong>CI is green</strong>");
     expect(html).toContain('aria-label="Copy details"');
   });

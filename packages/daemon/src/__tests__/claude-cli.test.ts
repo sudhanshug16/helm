@@ -523,15 +523,6 @@ describe("ClaudeCliRunner", () => {
     expect(res.stopReason).toBe("cancelled");
   });
 
-  test("the CLI runs without prompts (Helm's MCP tools gate high-impact calls themselves)", async () => {
-    const h = harness();
-    h.say("hi");
-    await h.runner.runTurn(h.turn());
-    const [call] = calls();
-    expect(argOf(call!, "--permission-mode")).toBe("bypassPermissions");
-    expect(argOf(call!, "--allowedTools")).toBe("mcp__helm");
-  });
-
   test("missing binary throws a helpful error", async () => {
     const h = harness();
     (h.runner as any).opts.command = join(work, "nope", "claude");

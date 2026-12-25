@@ -212,11 +212,9 @@ describe("sidebar: recent chats nested under Chat", () => {
     const run = { id: newId("run"), threadId: live.id, agentId: roleId, status: "running" } as unknown as AgentRun;
     renderState({ roles: [role], defaultRoleId: roleId, threads: [main, chat("Read"), ...unread], runs: [run], section: "agents", threadId: unread[5]!.id });
     const html = renderToStaticMarkup(<AgentsNav />);
-    expect(html).toContain('class="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2"');
     expect(html.match(/data-sidebar-chat="/g)).toHaveLength(5);
     expect(html).not.toContain(">Read<");
     expect(html).not.toContain(">Main<");
-    expect(html.match(/h-\[26px\]/g)?.length).toBe(5);
     expect(html).toMatch(new RegExp(`data-sidebar-chat="${unread[5]!.id}"[^>]*class="[^"]*bg-active`));
     // The open nested chat carries the highlight, not the Chat row (like Browser tabs).
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);

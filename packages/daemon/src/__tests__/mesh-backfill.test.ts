@@ -109,7 +109,6 @@ describe("chunked op-log backfill", () => {
     expect(status.active).toBe(false);
     expect(status.peers).toContainEqual(expect.objectContaining({ peerUrl: a.url, phase: "idle", pulledOps: remoteTotal, percent: 100 }));
 
-    // A quiet follow-up sync with nothing to move keeps the last real counters.
     await b.rpc("mesh.sync");
     const again = DaemonSystemMethods["mesh.sync_status"].output.parse(await b.rpc("mesh.sync_status"));
     expect(again.peers.find((p) => p.peerUrl === a.url)).toMatchObject({ phase: "idle" });

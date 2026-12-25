@@ -2,7 +2,6 @@ package dev.helm.androidcontrol
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -114,9 +113,5 @@ internal class VoiceLevelView(context: Context, private val bars: Int = 12) : Vi
       canvas.drawRoundRect(rect, barWidth / 2f, barWidth / 2f, paint)
     }
     paint.alpha = 255
-  }
-
-  init {
-    setBackgroundColor(Color.TRANSPARENT)
   }
 }

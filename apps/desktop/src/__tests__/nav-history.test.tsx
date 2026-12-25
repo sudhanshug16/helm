@@ -682,12 +682,6 @@ describe("sidebar header", () => {
     expect(html).toContain('aria-label="Next view"');
     // Disabled: scope + shortcut only.
     expect(html).toMatch(/title="Previous view \((⌘\[|Ctrl\+\[)\)"/);
-    const browserView = readFileSync(join(import.meta.dir, "..", "views/BrowserView.tsx"), "utf8");
-    expect(browserView).toContain("<ArrowLeft size={14} />");
-    expect(browserView).toContain("<ArrowRight size={14} />");
-    expect(browserView).toContain("<RotateCw size={13} />");
-    expect(browserView).toContain('label={`Back in tab (${navShortcutLabel("back", isMac, "tab")})`}');
-    expect(browserView).toContain('label={`Forward in tab (${navShortcutLabel("forward", isMac, "tab")})`}');
   });
 
   test("enabled with destination tooltips when there is app history — never from the tab's own canGoBack", () => {

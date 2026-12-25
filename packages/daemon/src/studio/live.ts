@@ -91,10 +91,6 @@ export class StudioLiveTracker {
       || list.at(-1);
     return found ? structuredClone(found) : undefined;
   }
-
-  clear(appId: string): void {
-    this.byApp.delete(appId);
-  }
 }
 
 const current = new AsyncLocalStorage<StudioTraceHandle>();

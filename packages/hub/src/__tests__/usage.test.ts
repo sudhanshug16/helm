@@ -75,8 +75,6 @@ const sse = (events: string[], gapMs = 0) => {
   );
 };
 
-// ---------------------------------------------------------------------------
-
 describe("migration 5: rich usage telemetry", () => {
   test("upgrading a v3 database adds every new hub_usage_logs column and keeps existing rows", () => {
     const path = join(tempDir(), "hub.db");

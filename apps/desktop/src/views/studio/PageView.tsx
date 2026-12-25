@@ -62,8 +62,6 @@ export type PageViewProps = {
   openIntegrations?(): void;
   /** Shown when the page has no components (Edit supplies a drop zone). */
   empty?: ReactNode;
-  /** Rendered after the last component (Edit's trailing drop target). */
-  after?: ReactNode;
 };
 
 const iconFor = { table: Table2, filters: ListFilter, text: Type, detail: FileText, link: Link2, widget: Component, custom: LayoutTemplate } as const;
@@ -103,7 +101,6 @@ export function PageView(input: Omit<PageViewProps, "doc">) {
         const body = <ComponentBody {...props} componentId={componentId} component={component} entry={entry} />;
         return <Fragment key={componentId}>{props.wrap ? props.wrap(componentId, component, body, index) : body}</Fragment>;
       })}
-    {props.after}
   </div>;
 }
 

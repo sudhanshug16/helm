@@ -249,17 +249,6 @@ describe("ThreadMessages: live tool feed while streaming", () => {
     expect(formatToolDuration(2 * 3_600_000 + 5 * 60_000)).toBe("2h 5m");
     expect(formatToolDuration(Number.NaN)).toBe("");
   });
-
-  test("finished transcripts stay calm: the persisted message's tool calls are a collapsed group", () => {
-    renderState({
-      roles: [orchestrator], threads: [mainThread], runs: [run("completed")], messageCursors: {}, streaming: {},
-      messages: { [threadId]: [persisted({ content: "Refunded.", toolCalls: [call("c1", { status: "succeeded" })] })] },
-    });
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
-    expect(html).toContain('data-tool-calls-group="1"');
-    expect(html).not.toContain("data-live-tool-feed");
-    expect(html).not.toContain("browser_click");
-  });
 });
 
 describe("Point & Ask: live tool status", () => {

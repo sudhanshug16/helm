@@ -111,12 +111,6 @@ describe("settings navigation", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations" });
   });
 
-  test("openSettings(\"habits\") lands on Settings → Habits", () => {
-    useHelmStore.getState().navigate("board");
-    useHelmStore.getState().openSettings("habits");
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "habits" });
-  });
-
   test("openPods / openUpdates land on their sub-pages", () => {
     useHelmStore.getState().openPods();
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods" });

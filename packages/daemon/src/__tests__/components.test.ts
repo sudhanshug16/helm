@@ -232,7 +232,6 @@ describe("MCP client + CLI discovery", () => {
   test("registers an HTTP MCP server (another helmd), discovers and calls its tools", async () => {
     const remote = await startDaemon();
     try {
-      remote.daemon.secrets.set("unused", "x");
       const mgr = new McpClientManager(new SecretStore(undefined, {}));
       mgr.register({ id: "remote-helm", transport: "http", url: `${remote.url}/mcp` });
       expect(() => mgr.register({ id: "bad", transport: "http", url: `${remote.url}/mcp`, headers: { Authorization: "Bearer raw" } })).toThrow("reference");

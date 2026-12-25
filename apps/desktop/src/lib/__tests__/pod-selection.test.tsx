@@ -9,7 +9,6 @@ import {
   candidateUrls, dedupeProbes, probeUntilFastest, emptyPodConfig, isLoopbackUrl, mergePodsIntoConfig, parsePodConfig, parsePodTarget, podChoices, probePod, probePods,
   removePodFromConfig, selectFastest, tokenForPod, type PodProbe, type SharedPodConfig,
 } from "../pod-config";
-import { episodeKindLabel, episodePreview, episodeTitle, sizeLabel } from "../presentation";
 
 // The client closes a silent event stream after 6.5s and reconnects: leave room for that recovery.
 setDefaultTimeout(15_000);
@@ -337,21 +336,5 @@ describe("ConnectPodScreen paired pods", () => {
       baseUrl: "http://100.75.158.99:4242",
       token: "tok",
     });
-  });
-});
-
-describe("memory presentation", () => {
-  test("episode titles, kinds, previews and sizes", () => {
-    const base = { kind: "note", actor: "muse_import", content: "# Owner queue\n\n- **Ship** [it](http://x)" };
-    expect(episodeTitle({ ...base, metadata: { title: "MEMORY.md", path: "MEMORY.md" } })).toBe("MEMORY.md");
-    expect(episodeTitle({ ...base, metadata: { path: "owner-queue.md" } })).toBe("owner-queue.md");
-    expect(episodeTitle({ ...base, metadata: {} })).toBe("Owner queue");
-    expect(episodeKindLabel({ ...base, metadata: { docKind: "skill_guide" } })).toBe("Skill guide");
-    expect(episodeKindLabel({ ...base, kind: "message", metadata: {} })).toBe("Message");
-    expect(episodePreview(base.content)).toBe("Ship it");
-    expect(episodePreview("---\nname: qa\n---\n# QA\n\n- [ ] Check 2026-12-01 **now**\n> quoted")).toBe("Check 2026-12-01 now quoted");
-    expect(episodePreview("…Memory ## Preferences - Deploys happen on Fridays. - [ ] Item 2: follow up")).toBe("…Memory Preferences Deploys happen on Fridays. Item 2: follow up");
-    expect(sizeLabel(812_000)).toBe("812 KB");
-    expect(sizeLabel(1_500_000)).toBe("1.5 MB");
   });
 });

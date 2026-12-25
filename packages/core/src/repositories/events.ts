@@ -240,22 +240,6 @@ export class EventRepository {
     return r ? eventFromRow(r) : undefined;
   }
 
-  /** Task created or updated while routing an event, if any. */
-  createdTaskId(eventId: string): string | undefined {
-    return opt(this.ctx.db.get<{ created_task_id: string | null }>("SELECT created_task_id FROM event_inbox WHERE id = ?", eventId)?.created_task_id);
-  }
-
-  setEventStatus(id: string, status: InboundEventStatus, routedRoleId?: string): InboundEvent {
-    if (!this.getEvent(id)) throw notFound("event", id);
-    this.ctx.db.run(
-      "UPDATE event_inbox SET status = ?, routed_role_id = COALESCE(?, routed_role_id) WHERE id = ?",
-      status,
-      routedRoleId ?? null,
-      id,
-    );
-    return this.getEvent(id) as InboundEvent;
-  }
-
   list(q: { source?: EventSource; status?: InboundEventStatus; limit?: number; cursor?: string } = {}): {
     items: InboundEvent[];
     nextCursor?: string;
@@ -334,13 +318,6 @@ export class EventRepository {
       deleted_at: null,
     }, { seed: true });
     return this.getRule(DEFAULT_CATCH_ALL_RULE_ID) as EventRoutingRule;
-  }
-
-  /** Point a live rule at another agent. */
-  retargetRule(id: string, targetRoleId: AgentId): EventRoutingRule {
-    if (!this.getRule(id)) throw notFound("routing rule", id);
-    this.ctx.oplog.commit("event_routing_rules", id, "patch", { target_role_id: targetRoleId });
-    return this.getRule(id) as EventRoutingRule;
   }
 
   private roleIsLive(id: string): boolean {

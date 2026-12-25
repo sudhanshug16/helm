@@ -48,11 +48,6 @@ describe("helm-screen-point Swift helper", () => {
       "swiftc", "-O", "-target", "arm64-apple-macos13.0", "-o", "/app/resources/bin/helm-screen-point", "/app/scripts/helm-screen-point.swift",
     ]);
     expect(screenPointHelperPlan("darwin-x64", "darwin", "/app")?.command[3]).toBe("x86_64-apple-macos13.0");
-    // The modifier-key plan is unchanged by the shared Swift helper builder.
-    expect(modifierKeyHelperPlan("darwin-arm64", "darwin", "/app")?.command).toEqual([
-      "swiftc", "-O", "-target", "arm64-apple-macos13.0", "-o", "/app/resources/bin/helm-modifier-key", "/app/scripts/helm-modifier-key.swift",
-    ]);
-    expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "darwin", "/app")?.source).toBe("/app/scripts/helm-screen-point.swift");
     const prepare = readFileSync(join(DESKTOP, "scripts/prepare-sidecar.ts"), "utf8");
     expect(prepare).toContain("buildScreenPointHelper(target);");
   });

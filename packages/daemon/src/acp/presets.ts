@@ -3,8 +3,6 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 
-export { ACP_PRESETS, type AcpPresetSpec };
-
 export type Env = Record<string, string | undefined>;
 
 /** Install locations searched in addition to PATH (daemons often start with a minimal PATH). */

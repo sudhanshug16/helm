@@ -210,7 +210,6 @@ export class AnthropicProvider implements LlmProvider {
         });
       } else {
         const { _json, ...raw } = b;
-        void _json;
         content.push({ type: "opaque", provider: "anthropic", raw });
       }
     }

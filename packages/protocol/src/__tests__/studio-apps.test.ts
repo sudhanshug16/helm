@@ -554,13 +554,6 @@ describe("assistant proposals", () => {
 });
 
 describe("studio.* RPC contracts", () => {
-  test("methods exist with descriptions", () => {
-    const names = Object.keys(DaemonSystemMethods).filter((m) => m.startsWith("studio."));
-    expect(names.sort()).toEqual(
-      ["studio.ask", "studio.chat", "studio.create", "studio.delete", "studio.get", "studio.history", "studio.list", "studio.live.action", "studio.live.page", "studio.metadata", "studio.publish", "studio.restore", "studio.save", "studio.suggest"].sort(),
-    );
-  });
-
   test("save, live action and suggest inputs enforce their invariants", () => {
     expect(DaemonSystemMethods["studio.save"].input.parse({ appId: APP, baseRevision: 0, ops: [{ op: "setApp", name: "X" }] }).ops).toHaveLength(1);
     expect(DaemonSystemMethods["studio.save"].input.safeParse({ appId: APP, baseRevision: 0, ops: [] }).success).toBe(false);

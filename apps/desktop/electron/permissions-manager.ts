@@ -45,8 +45,6 @@ import {
 import { diag, hostSummary } from "./diagnostics";
 import { PermissionsStore } from "./permissions-store";
 
-export { PermissionsStore };
-
 /**
  * After "Not now", silently deny repeat requests for this long. Short enough that a deliberate fresh click
  * (e.g. re-pressing Huddle) prompts again, long enough to swallow an app's immediate automatic retry burst.

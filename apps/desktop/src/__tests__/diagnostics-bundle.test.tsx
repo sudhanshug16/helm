@@ -178,7 +178,6 @@ describe("electron main diagnostics", () => {
 
     const bundle = buildDesktopDiagnostics({ appVersion: "1.0.0", electronVersion: "45.0.0", platform: "linux", arch: "x64", osPermissions: null });
     expect(bundle.mainEntries.map((e) => e.msg)).toEqual(["early entry before userData is known", "link routed", "recording stopped"]);
-    expect(bundle.logDir).not.toContain(process.env.USER ?? "\u0000never");
     expect(bundle).toMatchObject({ appVersion: "1.0.0", electronVersion: "45.0.0", platform: "linux", arch: "x64", osPermissions: null });
     expect(diagTail(1)[0]?.data).toEqual({ durationMs: 2100, audioBytes: 33_000, transcript: "[redacted 10 chars]", clipboard: "[redacted 6 chars]" });
     expect(urlSummary("not a url")).toBe("(invalid url)");

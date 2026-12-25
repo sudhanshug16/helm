@@ -46,8 +46,6 @@ export function readOwnerToken(dir = dataDir()): string | undefined {
 export function readConfig(dir: string): Json {
   const file = readJson(join(dir, POD_CONFIG_FILE));
   const config: Json = isObject(file) ? { ...file } : { version: 1, mode: "auto", pods: [] };
-  config.version = 1;
-  if (config.mode !== "auto" && config.mode !== "pinned") config.mode = "auto";
   if (!Array.isArray(config.pods)) config.pods = [];
 
   const creds = readJson(join(dir, "credentials.json"));

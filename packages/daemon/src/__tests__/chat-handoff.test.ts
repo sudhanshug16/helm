@@ -40,24 +40,3 @@ test("one project handoff uses a separate runtime turn, returns only its answer 
     expect(role.modelConfig.effort).toBe("high");
   } finally { await t.stop(); }
 });
-
-test("Main creates project context and the browser worker gets only browser tools", async () => {
-  const t = await startDaemon({ script: (req, i) => {
-    if (req.system.includes("Complete the supplied brief")) return { text: "Review complete." };
-    if (!i) return { toolCalls: [{ name: "helm_project_create", input: { name: "Research" } }] };
-    if (i === 1) return { toolCalls: [{ name: "helm_handoff", input: {
-      title: "Review", brief: "Check public page", skill: "browser", project: "research",
-    } }] };
-    return { text: "Started." };
-  } });
-  try {
-    const { core, runtime } = t.daemon;
-    const parent = runtime.dispatch({ agent: DEFAULT_MAIN_AGENT_ID, content: "Review our research page" });
-    await runtime.waitForRun(parent.runId);
-    await until(() => core.listThreadMessages(parent.threadId).items.some(m => m.content.includes("Review complete.")));
-    const worker = t.llm.requests.find(r => r.system.includes("Complete the supplied brief"))!;
-    expect(worker.tools.length).toBeGreaterThan(0);
-    expect(worker.tools.every(tool => tool.name.startsWith("helm_browser_") || tool.name === "skill_read")).toBe(true);
-    expect(core.listThreads().items.find(t => t.handoff)?.handoff?.projectId).toBeDefined();
-  } finally { await t.stop(); }
-});

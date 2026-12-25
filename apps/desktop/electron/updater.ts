@@ -16,7 +16,6 @@ import { isNewerVersion, parseSemver, compareSemver } from "@helm/protocol";
 import { withUpdateLock } from "@helm/protocol/update-lock-node";
 
 export const SHA256_SUMS = "SHA256SUMS.txt";
-export const PROGRESS_EVENT = "helm-client-update-progress";
 
 export interface UpdateProgress {
   phase: "downloading" | "verifying" | "installing" | "restarting";

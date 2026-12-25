@@ -209,7 +209,6 @@ const SLACK_MENTION_RE = /<@([UW][A-Z0-9]{6,})(?:\|[^>]*)?>/g;
 export function applyMemoryPlan(core: HelmCore, plan: MemoryWriterPlan, readSet: FrozenReadSet, batch: WriterBatch): { created: string[]; appended: string[] } {
   const created: string[] = [];
   const appended: string[] = [];
-  if (plan.decision !== "remember") return { created, appended };
   try {
     core.matters.batch(() => {
       for (const op of plan.operations) {

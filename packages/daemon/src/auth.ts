@@ -28,8 +28,6 @@ export function bearerOf(req: Request): string | undefined {
   return m?.[1];
 }
 
-export type Principal = "owner" | "mesh";
-
 /**
  * True when `token` is one of the owner's credentials: this pod's own
  * `ownerToken`, or the shared `meshToken`.

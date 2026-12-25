@@ -52,9 +52,7 @@ describe("MCP tools/call results", () => {
     expect(result.content).toHaveLength(2);
     const meta = JSON.parse(String(result.content[0]!.text));
     expect(meta).toEqual({ requestId: "r3", ok: true, tabId: 7, url: "https://example.com/", ariaSnapshotChars: aria.length });
-    expect(String(result.content[0]!.text)).not.toContain("listitem");
     expect(result.content[1]).toEqual({ type: "text", text: aria });
-    expect(String(result.content[1]!.text).split("\n").length).toBe(800);
     expect(result.structuredContent).toBeUndefined();
   });
 
@@ -63,7 +61,6 @@ describe("MCP tools/call results", () => {
     const result = okResult({ requestId: "r4", ok: true, ariaSnapshot: aria });
     expect(result.isError).toBe(false);
     expect(result.content[1]).toEqual({ type: "text", text: aria });
-    expect(String(result.content[1]!.text)).toContain("\n");
     expect(JSON.parse(String(result.content[0]!.text))).toEqual({ requestId: "r4", ok: true, ariaSnapshotChars: aria.length });
     expect(result.structuredContent).toEqual({ requestId: "r4", ok: true, ariaSnapshot: aria });
   });

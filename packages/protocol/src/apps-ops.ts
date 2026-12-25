@@ -89,7 +89,6 @@ export const StudioOpSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("removeQuery"), queryId: QueryIdSchema }),
 ]);
 export type StudioOp = z.infer<typeof StudioOpSchema>;
-export type StudioOpKind = StudioOp["op"];
 
 export const STUDIO_MAX_OPS_PER_EDIT = 200;
 

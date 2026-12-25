@@ -206,10 +206,6 @@ export class RunRepository {
     });
   }
 
-  cancel(id: string): AgentRun {
-    return this.updateStatus(id, "cancelled");
-  }
-
   list(
     q: { threadId?: string; taskId?: string; status?: AgentRunStatus[]; limit?: number; cursor?: string } = {},
   ): { items: AgentRun[]; nextCursor?: string } {

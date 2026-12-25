@@ -657,11 +657,4 @@ export class HubClient {
     const base = this.identityCache?.webhookBaseUrl;
     return base ? `${normalizeUrl(base)}/<topic>` : undefined;
   }
-
-  /** Throws `unavailable` unless the hub is configured and reachable. */
-  requireConnected(): AutomationHubSync {
-    const sync = this.gitSync();
-    if (!sync) throw new HelmError("unavailable", "Helm Hub is not connected");
-    return sync;
-  }
 }

@@ -335,7 +335,6 @@ class HelmVoiceImeService : InputMethodService() {
 
   // ---------------------------------------------------------------- recording
 
-  @Suppress("UNUSED_PARAMETER")
   private fun onMicTouch(view: View, event: MotionEvent): Boolean {
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
@@ -533,7 +532,6 @@ class HelmVoiceImeService : InputMethodService() {
     else sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
   }
 
-  @Suppress("UNUSED_PARAMETER")
   private fun onDeleteTouch(view: View, event: MotionEvent): Boolean {
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {

@@ -85,7 +85,6 @@ const samplesToMs = (samples: number, sampleRate: number) => Math.round((samples
 
 /** Adaptive speech threshold: ~3× the quietest frames, bounded to a sane 0.006..0.02 range. */
 function adaptiveThreshold(frameRms: Float64Array): number {
-  if (frameRms.length === 0) return 0.01;
   const sorted = Array.from(frameRms).sort((a, b) => a - b);
   const floor = sorted[Math.floor(sorted.length * 0.1)] ?? 0;
   return Math.max(0.006, Math.min(0.02, floor * 3));
@@ -147,7 +146,6 @@ export function trimSilencePcm16(pcm: Int16Array, sampleRate = PCM_SAMPLE_RATE, 
   const out = new Int16Array(total);
   let offset = 0;
   for (const [s, e] of ranges) {
-    if (e <= s) continue;
     out.set(pcm.subarray(s, e), offset);
     offset += e - s;
   }
@@ -167,7 +165,6 @@ export function timeScalePcm16(pcm: Int16Array, rate = 1.35, sampleRate = PCM_SA
   const delta = Math.round(sampleRate * 0.004);
   const len = pcm.length;
   const maxStart = len - n;
-  if (maxStart <= 0) return pcm;
 
   const window = new Float32Array(n);
   for (let i = 0; i < n; i++) window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / n);

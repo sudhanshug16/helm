@@ -220,11 +220,6 @@ export function parseInline(text: string): InlineNode[] {
   return nodes;
 }
 
-/** Plain text of inline nodes (for copy / accessibility). */
-export function inlineText(nodes: InlineNode[]): string {
-  return nodes.map((node) => node.type === "text" || node.type === "code" ? node.text : inlineText(node.children)).join("");
-}
-
 /* ------------------------------------------------------------------------ */
 /* Renderer                                                                 */
 /* ------------------------------------------------------------------------ */

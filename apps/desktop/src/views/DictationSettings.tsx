@@ -573,7 +573,6 @@ export function DictationSettings() {
 
   return (
     <div className="flex flex-col gap-5" data-dictation-settings>
-      {/* Actionable Vaani-style Error Recovery Banner */}
       {classifiedError && (
         <div role="alert" data-dictation-error
           className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-bad/40 bg-bad-soft/35 px-4 py-3 text-xs"
@@ -625,7 +624,6 @@ export function DictationSettings() {
                 disabled={action.busy}
                 onClick={() => void action.run(async () => {
                   await retryLocalSpool(live.lastError!.spoolId!);
-                  clearDictationError();
                   await refresh();
                 })}
               >
@@ -639,7 +637,6 @@ export function DictationSettings() {
         </div>
       )}
 
-      {/* 1. Hero Voice Dictation Control Bar */}
       <Panel
         title="Voice Dictation (System-Wide)"
         icon={Mic}
@@ -663,7 +660,6 @@ export function DictationSettings() {
         }
       >
         <div className="flex flex-col gap-4 p-4">
-          {/* Status summary pills */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Pill tone={status?.ready ? "ok" : "warn"}>
               {loading ? "Checking engines…" : status?.ready ? `Ready · ${providerStatusById.get(status.activeProvider!)?.label ?? status.activeProvider}` : "No API key configured"}
@@ -782,10 +778,8 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 1c. Ask Helm with optional screen context */}
       <PointAskSettings dictation={config} isMac={isMac} />
 
-      {/* 2. Speech Recognition Engine (Gemini Transcribe 1 + Vaani Sarvam AI + others) */}
       <Panel
         title="Speech Engine & API Keys"
         icon={Sliders}
@@ -954,7 +948,6 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 3. Smart Polish, Personal Dictionary & Voice Snippets */}
       <Panel
         title="Smart Polish, Dictionary & Snippets"
         icon={Sparkles}
@@ -1068,7 +1061,6 @@ export function DictationSettings() {
             </div>
           )}
 
-          {/* Personal Dictionary */}
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <h4 className="text-xs font-semibold text-fg">Personal Dictionary</h4>
@@ -1106,7 +1098,6 @@ export function DictationSettings() {
             )}
           </div>
 
-          {/* Voice Snippets */}
           <div className="flex flex-col gap-2 border-t border-line pt-3">
             <h4 className="text-xs font-semibold text-fg">Voice Snippets</h4>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.5fr_auto]">
@@ -1153,7 +1144,6 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 4. Microphones & Desk Setup Profiles (Ported from Vaani, Helm-native UI) */}
       <Panel
         title="Microphones & Desk Setups"
         icon={Laptop}
@@ -1169,7 +1159,6 @@ export function DictationSettings() {
         }
       >
         <div className="flex flex-col gap-4 p-4" data-mic-profiles>
-          {/* Current Desk Setup Banner + Live Level Meter */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-field/40 px-3.5 py-2.5">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs font-medium text-fg">
@@ -1206,7 +1195,6 @@ export function DictationSettings() {
             </div>
           )}
 
-          {/* Connected Microphone Picker + Remember / Save Profile */}
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <select
@@ -1251,7 +1239,6 @@ export function DictationSettings() {
             </div>
           </div>
 
-          {/* Saved Desk Setups & Named Profiles Lists */}
           {(savedSetupsList.length > 0 || manualProfilesList.length > 0) && (
             <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 md:grid-cols-2">
               <div>
@@ -1323,7 +1310,6 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 5. Recent Dictations & Crash-Safe Disk Recovery */}
       <Panel
         title="Recent Dictations & Recovery"
         icon={HardDrive}

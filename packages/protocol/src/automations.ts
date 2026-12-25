@@ -298,7 +298,6 @@ export const AutomationUiBlockSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type AutomationUiBlock = z.infer<typeof AutomationUiBlockSchema>;
-export type AutomationUiBlockType = AutomationUiBlock["type"];
 
 export const AutomationUiSpecSchema = z.object({
   title: z.string(),

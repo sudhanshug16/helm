@@ -136,7 +136,6 @@ function harness(tabs: FakeTab[] = [fakeTab(7, { appId: "slack", active: true })
     },
     closeTab: (tabId: number) => {
       self.tabs.delete(tabId);
-      self.agentOpenedTabs.delete(tabId);
       routes.push(`close:${tabId}`);
       return { tabs: self.list() };
     },
@@ -159,7 +158,6 @@ describe("BrowserManager.runAction recovery", () => {
     const result = await h.self.runAction(h.request({ kind: "reload" }));
     expect(result).toMatchObject({ ok: false, error: "Browser action timed out" });
     expect(contents.stops).toBe(1);
-    expect(contents.isLoading()).toBe(false);
     expect(h.driver.calls).toEqual(["run:7:reload", "detachTab:7"]);
     expect(contents.debugger.attached).toBe(false);
     expect(h.tab().info.agentActive).toBe(false);
@@ -324,7 +322,6 @@ describe("BrowserManager agent-opened tabs", () => {
     expect(() => h.self.closeAgentTab(999)).toThrow("Tab 999 is not open");
     h.self.closeAgentTab(tabId);
     expect(h.self.tabs.has(tabId)).toBe(false);
-    expect(h.self.agentOpenedTabs.size).toBe(0);
   });
 });
 

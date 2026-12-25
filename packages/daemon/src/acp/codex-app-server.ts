@@ -579,7 +579,6 @@ interface Turn {
   itemMeta: Map<string, ItemMeta>;
   cancelled: boolean;
   abort: AbortController;
-  waiters: Set<() => void>;
   lastSummaryAt: number;
   thinking: boolean;
   lastError?: string;
@@ -710,11 +709,7 @@ export class CodexAppServerRunner {
 
   /** True when the `codex` CLI can be launched on this pod. */
   available(): boolean {
-    try {
       return !!(this.opts.command ?? findCodexExecutable(stripHelmSecrets(this.opts.env ?? process.env)));
-    } catch {
-      return false;
-    }
   }
 
   /**
@@ -1014,7 +1009,6 @@ export class CodexAppServerRunner {
       itemMeta: new Map(),
       cancelled: false,
       abort: new AbortController(),
-      waiters: new Set(),
       lastSummaryAt: 0,
       thinking: false,
       steered: new Set(),
@@ -1299,8 +1293,6 @@ export class CodexAppServerRunner {
   private releaseTurn(turn: Turn): void {
     turn.cancelled = true;
     turn.abort.abort();
-    for (const w of [...turn.waiters]) w();
-    turn.waiters.clear();
   }
 
   /* ------------------------- server → client: events ------------------------ */

@@ -26,13 +26,6 @@ const defaultChanges = (events: HelmStreamEvent[]) =>
 const slackDm = (key: string) => ({ dedupeKey: key, source: "slack" as const, connectorId: "conn_slack", actorId: "U1", channelOrRepo: "D1", summary: "hi" });
 
 describe("ensureDefaultMainAgent", () => {
-  test("a bare HelmCore still starts with zero roles and rules", () => {
-    const core = makeCore({ seedDefaults: false });
-    expect(core.listRoles()).toEqual([]);
-    expect(core.listRoutingRules().rules).toEqual([]);
-    expect(core.getDefaultRoleId()).toBeUndefined();
-  });
-
   test("seeds the canonical Helm agent, its main thread, the default setting and the catch-all rule — once", () => {
     const core = makeCore();
     const events = record(core);

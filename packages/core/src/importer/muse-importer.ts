@@ -285,7 +285,6 @@ interface DocPlan {
   title: string;
   occurredAt?: string;
   validFrom?: string;
-  scopeRoleId?: AgentId;
   block?: { scope: MemoryScope; scopeId: string; label: string };
   extraFacts?: Omit<FactSpec, "section" | "line">[];
 }
@@ -300,7 +299,6 @@ interface MuseEpisodeMeta {
   version: number;
   factIds: string[];
   provenance: { factId: string; section: string; line: number }[];
-  blockId?: string;
 }
 
 const emptySummary = (): MuseImportSummary => ({
@@ -442,7 +440,6 @@ function importDocument(core: HelmCore, plan: DocPlan, summary: MuseImportSummar
         object: spec.object,
         factType: spec.factType,
         multiValued: spec.multiValued,
-        scopeRoleId: plan.scopeRoleId,
         ...(plan.validFrom ? { validFrom: plan.validFrom } : {}),
       });
       if (r.created) summary.factsImported++;
@@ -477,7 +474,6 @@ function importDocument(core: HelmCore, plan: DocPlan, summary: MuseImportSummar
     const episode = core.memory.recordEpisode({
       kind: plan.kind,
       actor: MUSE_SOURCE,
-      roleId: plan.scopeRoleId,
       content: plan.content,
       metadata: meta as unknown as Record<string, unknown>,
       occurredAt: plan.occurredAt,
@@ -545,7 +541,6 @@ export function importMuseBundle(core: HelmCore, bundle: MuseBundle): MuseImport
   }
   const files = (bundle.files ?? []).map((f) => ({ path: posix(f.path), content: f.content }));
   const byPath = new Map(files.map((f) => [f.path, f]));
-  const consumed = new Set<string>();
   for (const f of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
     summary.filesScanned++;
     if (f.path.split("/").includes("..")) {
@@ -556,7 +551,6 @@ export function importMuseBundle(core: HelmCore, bundle: MuseBundle): MuseImport
       summary.skippedSecretFiles.push(f.path);
       continue;
     }
-    if (consumed.has(f.path)) continue;
     const name = baseName(f.path);
     if (TASK_DUMP_NAMES.has(name.toLowerCase())) {
       try {
@@ -567,7 +561,6 @@ export function importMuseBundle(core: HelmCore, bundle: MuseBundle): MuseImport
           const sidecar = byPath.get(`${dir ? `${dir}/` : ""}${side}.json`);
           if (sidecar && data[side] === undefined) {
             data[side] = JSON.parse(sidecar.content);
-            consumed.add(sidecar.path);
           }
         }
         addTaskReport(summary, importHelmV1FromJson(core, data));

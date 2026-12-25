@@ -235,7 +235,6 @@ describe("Settings → Integrations", () => {
     const html = renderToStaticMarkup(<IntegrationsSettings />);
     expect(html).toContain("Event connectors");
     expect(html).toContain("Routing rules");
-    expect(html).toContain("<h2 class=\"text-sm font-semibold text-fg\">T3 Code</h2>");
     expect(html.indexOf("Routing rules")).toBeLessThan(html.indexOf(">T3 Code<"));
     expect(html.indexOf(">T3 Code<")).toBeLessThan(html.indexOf("Recent events"));
   });

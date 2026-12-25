@@ -50,8 +50,6 @@ export const DEFAULT_PRICING: Record<string, Price> = {
   "gemini-2.5-pro": { input: 1.25, output: 10, cacheRead: 0.31, cacheWrite: 1.25 },
   "gemini-2.5-flash": { input: 0.3, output: 2.5, cacheRead: 0.075, cacheWrite: 0.3 },
   "gemini-2.5-flash-lite": { input: 0.1, output: 0.4, cacheRead: 0.025, cacheWrite: 0.1 },
-  // Deterministic test provider
-  "mock-model": { input: 1, output: 2 },
 };
 
 /** Normalize vendor-prefixed / date-suffixed ids: `anthropic/claude-opus-5-5` → `claude-opus-5-5`. */

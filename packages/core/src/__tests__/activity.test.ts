@@ -20,8 +20,6 @@ const slack = (sec: number, extra: Partial<UserActivityInput> = {}): UserActivit
 describe("user_activity storage", () => {
   test("migration creates the pod-local table (never replicated)", () => {
     const { core } = setup();
-    const cols = core.db.all<{ name: string }>("PRAGMA table_info(user_activity)").map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["id", "ts", "kind", "section", "title", "url", "tab_id", "entity_id", "dwell_ms", "target_key"]));
     const indexes = core.db.all<{ name: string }>("PRAGMA index_list(user_activity)").map((i) => i.name);
     expect(indexes).toContain("idx_user_activity_ts");
     const opsBefore = core.oplog.count();
@@ -115,6 +113,5 @@ describe("user_activity storage", () => {
     expect(core.activity.clear()).toBe(2);
     expect(core.activity.list()).toEqual([]);
     expect(core.activity.current()).toBeUndefined();
-    expect(core.activity.count()).toBe(0);
   });
 });

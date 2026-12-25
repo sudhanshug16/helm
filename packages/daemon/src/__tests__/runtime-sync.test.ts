@@ -45,8 +45,6 @@ test("a run addressed to a remote pod executes there (tools included) and persis
   expect((await execution.daemon.runtime.waitForRun(sent.runId)).status).toBe("completed");
   expect(owner.llm.callCount).toBe(0);
   expect(execution.llm.callCount).toBe(2);
-  // Normal-impact reads never open a decision.
-  expect(b.listDecisions({}).items).toEqual([]);
   const result = b.listTaskMessages(task.id).find((message) => message.authorType === "agent");
   expect(result).toMatchObject({ content: "", toolCalls: [{ tool: taskTool.name, status: "succeeded" }] });
   expect(await execution.rpc("threads.message", { taskId: task.id, messageId: result?.id })).toMatchObject({
@@ -163,7 +161,6 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
     expect(b.threads.transcript(resumed.threadId).at(-1)).toMatchObject({
       content: "permission:allow_once", toolCalls: [{ status: "succeeded" }],
     });
-    expect(b.listDecisions({}).items).toEqual([]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

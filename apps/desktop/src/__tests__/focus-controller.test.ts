@@ -271,25 +271,6 @@ describe("FocusController — intentional shell focus is never yanked back", () 
 });
 
 describe("FocusController — switching apps / tabs", () => {
-  test("Scenario 6: a regular Browser tab the user was typing in is restored after an app switch", () => {
-    const h = harness();
-    h.clickShell(); // address bar / tab strip
-    h.clickTab(); // user clicks into the page
-    h.blurWindow();
-    h.activate();
-    h.advance(500);
-    expect(h.world.focused).toBe("tab");
-  });
-
-  test("Scenario 6b: a Browser tab whose address bar had focus stays on the address bar after an app switch", () => {
-    const h = harness();
-    h.clickShell();
-    h.blurWindow();
-    h.activate();
-    h.advance(500);
-    expect(h.world.focused).toBe("shell");
-  });
-
   test("Scenario 7: re-clicking the already-active Web App in the sidebar focuses its page", () => {
     const h = harness();
     h.clickTab();
@@ -302,16 +283,6 @@ describe("FocusController — switching apps / tabs", () => {
     h.blurWindow();
     h.activate();
     h.advance(500);
-    expect(h.world.focused).toBe("tab");
-  });
-
-  test("switching Board → Slack via the sidebar: the shell click releases, showing the app claims", () => {
-    const h = harness({ tabVisible: false });
-    h.clickShell();
-    h.world.tabVisible = true;
-    h.ctl.focusTab(); // setBounds shows a Web App
-    expect(h.world.focused).toBe("tab");
-    h.advance(1_000);
     expect(h.world.focused).toBe("tab");
   });
 

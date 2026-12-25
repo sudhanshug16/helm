@@ -1392,7 +1392,6 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("heartbeat") }),
 ]);
 export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;
-export type HelmStreamEventType = HelmStreamEvent["type"];
 
 /** Topic = prefix before the first dot (`task`, `run`, `decision`, ...). */
 export const streamTopicOf = (e: Pick<HelmStreamEvent, "type">): string => e.type.split(".")[0] ?? e.type;
