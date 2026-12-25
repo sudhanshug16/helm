@@ -18,7 +18,8 @@ files:
 extraResources:
   - from: resources/bin
     to: bin
-    filter: ["**/*"]
+    # helmd embeds its own source map; the copy written beside it is never read.
+    filter: ["**/*", "!**/*.map"]
   - from: resources/extensions
     to: extensions
     filter: ["**/*"]
