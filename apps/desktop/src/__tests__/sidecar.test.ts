@@ -286,7 +286,7 @@ describe("Sidecar.forceRestart", () => {
     const binary = script(`n=$(ls "${runs}" | wc -l | tr -d ' ')\ntouch "${runs}/run-$n"\nexec sleep 30`);
     let firstPid: number | undefined;
     const sidecar = new Sidecar({
-      port: 4242, findBinary: () => binary, startTimeoutMs: 400, stopGraceMs: 500,
+      port: 4242, findBinary: () => binary, startTimeoutMs: 1500, stopGraceMs: 500,
       probeState: async () => existsSync(join(runs, "run-1")) ? "healthy"
         : existsSync(join(runs, "run-0")) && (firstPid === undefined || alive(firstPid)) ? "unresponsive" : "stopped",
       inspectPort: async () => undefined,

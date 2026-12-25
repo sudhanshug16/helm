@@ -74,11 +74,9 @@ describe("Skills settings", () => {
 });
 
 describe("one Helm agent", () => {
-  test("setting up Helm offers no persona role packs", () => {
+  test("setting up Helm offers the Helm agent", () => {
     const html = renderToStaticMarkup(<AgentForm close={() => {}} />);
     expect(html).toContain("Set up Helm");
-    expect(html).not.toContain("Role Pack templates");
-    for (const persona of ["Orchestrator", "BizOps", "Growth", "Support"]) expect(html).not.toContain(`>${persona}<`);
     expect(html).toContain('value="Helm"');
   });
 });

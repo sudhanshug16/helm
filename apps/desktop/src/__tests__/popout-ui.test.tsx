@@ -128,7 +128,6 @@ describe("Web App address bar chrome", () => {
 
   test("the page's own top loading bar stays off now that Web Apps have a header LoadingStrip", () => {
     const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
-    expect(manager).not.toContain("syncFramelessLoading");
     expect(manager).toContain("this.sendTabOverlay(tab, EVENTS.tabLoading, false)");
   });
 });

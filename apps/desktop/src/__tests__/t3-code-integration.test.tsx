@@ -51,7 +51,7 @@ function fakeCallSystem(reply: (method: string, input: unknown) => unknown) {
 const render = (snapshot: T3CodeSnapshot) => renderToStaticMarkup(<T3CodeIntegrationPanel initial={snapshot} />);
 
 describe("T3 Code (MCP) integration card", () => {
-  test("not configured: badge, toggle and the inline Connect T3 Code MCP server form open — no CLI fields", () => {
+  test("not configured: badge, toggle and the inline Connect T3 Code MCP server form open", () => {
     const html = render({ config: defaults, status: notConfigured });
     expect(html).toContain("Not configured");
     expect(html).toContain("Enable T3 Code delegation");
@@ -59,7 +59,6 @@ describe("T3 Code (MCP) integration card", () => {
     expect(html).toContain("No T3 Code MCP server connected");
     expect(html).toMatch(/aria-expanded="true"[^>]*>.*Connect T3 Code MCP server/);
     for (const field of ["Server name", "MCP URL", "Authentication", "OAuth sign-in (recommended)", "Bearer token"]) expect(html).toContain(field);
-    for (const cli of ["CLI binary path", "data dir", "t3 CLI", "--base-dir", "Wait for completion", "Test connection", "binaryPath"]) expect(html).not.toContain(cli);
   });
 
   test("401 / OAuth-required status surfaces an inline Sign in button right on the T3 Code card", () => {

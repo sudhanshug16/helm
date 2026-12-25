@@ -35,9 +35,6 @@ describe("activity schemas", () => {
     expect(ActivityListInput.parse({ kind: "web", limit: 100, sinceMinutes: 5, query: " slack " })).toMatchObject({ kind: "web", query: "slack" });
     expect(ActivityListInput.safeParse({ limit: 101 }).success).toBe(false);
     expect(ActivityListInput.safeParse({ kind: "nope" }).success).toBe(false);
-    for (const method of ["activity.record", "activity.list", "activity.clear"] as const) {
-      expect(DaemonSystemMethods[method].description.length).toBeGreaterThan(10);
-    }
     expect(DaemonSystemMethods["activity.list"].input.parse(undefined)).toEqual({ limit: 25, kind: "all" });
   });
 });

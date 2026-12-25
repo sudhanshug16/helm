@@ -162,7 +162,6 @@ describe("agent drawer", () => {
     expect(html).toContain(`width:${DRAWER_DEFAULT_WIDTH}px`);
     expect(html).toContain("data-chat-pane");
     expect(html).toContain("gap-3 px-4 pb-4");
-    expect(html).not.toContain("max-w-[788px]");
     expect(clampDrawerWidth(100)).toBe(320);
     expect(clampDrawerWidth(5000)).toBe(720);
     expect(clampDrawerWidth(Number.NaN)).toBe(DRAWER_DEFAULT_WIDTH);

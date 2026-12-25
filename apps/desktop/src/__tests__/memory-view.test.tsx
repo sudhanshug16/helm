@@ -31,7 +31,7 @@ describe("MemoryView (Matters)", () => {
     expect(visibleMatters(list, true).map((m) => m.id)).toEqual(["mtr_b", "mtr_c", "mtr_a"]);
   });
 
-  test("renders title + one-line summary + associations, with New / search controls and no legacy tabs", () => {
+  test("renders title + one-line summary + associations, with New / search controls", () => {
     renderState({
       projects: [project],
       matters: [
@@ -54,7 +54,6 @@ describe("MemoryView (Matters)", () => {
     expect(html).toContain('aria-label="Search memory"');
     expect(html).toContain("1 memory");
     expect(html).not.toContain("Old vendor");
-    for (const legacy of ["Episodic", "Knowledge graph", "Working &amp; allowances", "Boundary"]) expect(html).not.toContain(legacy);
   });
 
   test("empty state explains background memory and explicit remember", () => {

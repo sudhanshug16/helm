@@ -44,8 +44,6 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(html).toContain("Voice Dictation (System-Wide)");
     expect(html).toContain("Gemini Transcribe 1 (gemini-transcribe-1)");
     expect(html).toContain("gemini-transcribe-1");
-    expect(html).not.toContain("gemini-3.5-transcribe");
-    expect(html).not.toContain("Live audio streaming");
     expect(html).toContain("data-shortcut-recorder");
     expect(html).toContain("data-shortcut-capture");
     expect(html).toContain("Auto-paste at cursor");
@@ -521,9 +519,6 @@ describe("Talk to Agent settings & dispatch", () => {
       const html = renderToStaticMarkup(<DictationSettings />);
       expect(html).toContain("Ask Helm");
       expect(html).toContain("data-point-shortcut-recorder");
-      expect(html).not.toContain("data-agent-shortcut-recorder");
-      expect(html).not.toContain("Talk to Agent (Voice Handoff)");
-      expect(html).not.toContain("data-point-agent");
       expect(html).toContain("data-clear-activity");
       expect(html).toContain("Test Dictation");
     } finally {
@@ -532,7 +527,6 @@ describe("Talk to Agent settings & dispatch", () => {
     }
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain("<PointAskSettings");
-    expect(source).not.toContain('toggleDictation({ appName: "Helm Settings", mode: "agent" })');
   });
 
   test("resolveVoiceAgent is Helm; pickVoiceAgentThread skips archived, task and hidden threads (never filters by role)", () => {

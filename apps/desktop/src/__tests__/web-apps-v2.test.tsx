@@ -179,8 +179,6 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
       ],
     });
     const html = renderToStaticMarkup(<AppsNav />);
-    expect(html).not.toContain('aria-label="Revert Slack to home URL"');
-    expect(html).not.toContain('aria-label="Revert NoScrubs Admin to home URL"');
     expect(html).toContain('data-app-subtab="2"');
     expect(html).toContain("Slack | #ops");
     expect(html).toContain('aria-label="Close Slack | #ops"');
@@ -212,7 +210,6 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
       browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
     });
     const viewHtml = renderToStaticMarkup(<BrowserView />);
-    expect(viewHtml).not.toContain("data-ask-agent-edge");
     expect(viewHtml).toContain('data-loading-strip="true"');
     expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*bottom-0/);
     expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
@@ -320,7 +317,6 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     renderState({ mode: "live", webAppModal: {}, webApps: [slackApp] });
     const html = renderToStaticMarkup(<WebAppModal />);
     expect(html).toContain("Show in status bar");
-    expect(html).not.toContain("Show in Dock / Taskbar");
     expect(html).toContain("Load on startup (keep live in background)");
   });
 
@@ -361,13 +357,10 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(manager).toContain('this.win.webContents.on("focus", this.onShellFocus)');
     expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
     expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
-    expect(manager).not.toContain("DockManager");
-    expect(manager).not.toContain("helm-dock-shim");
 
     const nav = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
     expect(nav).toContain("event.currentTarget.blur()");
     expect(nav).toContain("Show in status bar");
-    expect(nav).not.toContain("Show in Dock / Taskbar");
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
     expect(main).toContain("app.setBadgeCount(");

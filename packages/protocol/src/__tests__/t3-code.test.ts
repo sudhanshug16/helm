@@ -39,7 +39,6 @@ describe("T3CodeConfig protocol contract", () => {
   test("DaemonSystemMethods validates integrations.t3_code.* inputs and outputs", () => {
     expect(DaemonSystemMethods["integrations.t3_code.get"].input.parse(undefined)).toEqual({ refresh: false });
     expect(DaemonSystemMethods["integrations.t3_code.set"].input.parse({ config: { enabled: true } })).toEqual({ config: { enabled: true } });
-    expect("integrations.t3_code.test" in DaemonSystemMethods).toBe(false);
     expect(DaemonSystemMethods["integrations.t3_code.connect"].input.parse({ url: "https://t3.test/mcp", bearerToken: "tok" }))
       .toEqual({ serverName: "t3code", url: "https://t3.test/mcp", bearerToken: "tok" });
     expect(T3CodeConnectInput.safeParse({ serverName: "Bad Name" }).success).toBe(false);

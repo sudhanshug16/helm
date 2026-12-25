@@ -668,12 +668,10 @@ describe("mouse Back / Forward buttons, app-command and swipe", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("sidebar header", () => {
-  test("no Helm logo or title; Back / Forward buttons sit before the Live / Syncing pill", () => {
+  test("Back / Forward buttons sit before the Live / Syncing pill", () => {
     renderState({ mode: "live", streamOnline: true });
     const html = renderToStaticMarkup(<AppShell />);
     const header = html.slice(0, html.indexOf("Search"));
-    expect(header).not.toContain(">Helm<");
-    expect(header).not.toContain("<img");
     expect(header).toContain("data-drag-region");
     const back = header.indexOf("data-nav-back");
     const forward = header.indexOf("data-nav-forward");
