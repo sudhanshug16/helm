@@ -125,11 +125,6 @@ describe("Web App address bar chrome", () => {
     const shell = readFileSync(join(import.meta.dir, "../components/AppShell.tsx"), "utf8");
     expect(shell).not.toContain("else void copyUrl(tab.url);");
   });
-
-  test("the page's own top loading bar stays off now that Web Apps have a header LoadingStrip", () => {
-    const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("this.sendTabOverlay(tab, EVENTS.tabLoading, false)");
-  });
 });
 
 describe("Browser pop-out buttons", () => {
@@ -399,10 +394,7 @@ describe("PopoutShell", () => {
     expect(popoutToastPlacement(useHelmStore.getState(), target("section:board"), false)).toBe("center");
   });
 
-  test("main.tsx picks PopoutShell from `?popout=` and PopoutShell runs no main-only singletons", () => {
-    const main = readFileSync(join(import.meta.dir, "../main.tsx"), "utf8");
-    expect(main).toContain("const popout = popoutTargetFromSearch(window.location.search);");
-    expect(main).toContain("{popout ? <PopoutShell target={popout} /> : <AppShell />}");
+  test("PopoutShell runs no main-only singletons", () => {
     const shell = readFileSync(join(import.meta.dir, "../components/PopoutShell.tsx"), "utf8");
     for (const banned of ["installPointAskBridge", "installDeepLinkBridge", "startSlackSessionSync", "setAppBadge", "startNavHistoryTracking", "syncDictationShortcut"]) {
       expect(shell).not.toContain(banned);

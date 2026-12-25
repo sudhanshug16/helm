@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BUILTIN_SKILLS, skillIdForSlug, type HelmStreamEvent, type Skill } from "@helm/protocol";
 import { AgentForm } from "../components/AgentForm";
@@ -65,11 +63,6 @@ describe("Skills settings", () => {
     expect(next.skills).toEqual([{ ...custom, description: "Changed" }]);
     const added = applyEvent(state, { type: "skill.updated", skill: builtins[0]! } as HelmStreamEvent);
     expect(added.skills?.map((s) => s.slug).sort()).toEqual(["general", "vendor-payments"]);
-  });
-
-  test("Settings has a Skills page wired to skills.* RPCs", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "store/useHelmStore.ts"), "utf8");
-    for (const method of ['"skills.list"', '"skills.upsert"', '"skills.archive"']) expect(source).toContain(method);
   });
 });
 

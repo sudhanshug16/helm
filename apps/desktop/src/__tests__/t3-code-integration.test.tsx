@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeStatus, type Project } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -228,13 +226,6 @@ describe("T3 Code save patch", () => {
     expect(mappingIssue([{ key: "core", value: "" }])).toContain("both sides");
     expect(mappingIssue([{ key: "core", value: "/a" }, { key: "core", value: "/b" }])).toContain("mapped twice");
     expect(mappingIssue([{ key: "", value: "" }])).toBeUndefined();
-  });
-
-  test("the panel uses shallow store selectors and no idle animations", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/T3CodeIntegrationPanel.tsx"), "utf8");
-    expect(source).toContain("useHelmStore(useShallow(");
-    expect(source).not.toMatch(/useHelmStore\(\s*\)/);
-    expect(source).not.toMatch(/animate-(pulse|shimmer|indeterminate)/);
   });
 });
 

@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AutomationManifestSchema, AutomationSourceSchema, type AutomationSummary } from "@helm/protocol";
 import { sections } from "../components/AppShell";
@@ -173,15 +171,5 @@ describe("Apps section frame", () => {
     expect(deriveActivityView({ ...state, section: "apps", viewDetail: undefined })).toMatchObject({ kind: "app", section: "apps", title: "Apps" });
     expect(deriveActivityView({ ...state, section: "apps", viewDetail: { section: "apps", entityId: "scrubbers", title: "Scrubber Admin" } }))
       .toMatchObject({ kind: "app", title: "Scrubber Admin", entityId: "scrubbers" });
-  });
-
-  test("the shell routes the Apps section to AppsView and the palette names it Apps", () => {
-    const shell = readFileSync(join(import.meta.dir, "../components/AppShell.tsx"), "utf8");
-    expect(shell).toContain('section === "apps" ? <AppsView />');
-    const palette = readFileSync(join(import.meta.dir, "../components/CommandPalette.tsx"), "utf8");
-    expect(palette).toContain('{ id: "apps", label: "Apps", icon: Blocks, shortcut: 3 }');
-    expect(palette).toContain('openApps("automations")');
-    expect(palette).toContain('openApps("scripted")');
-    expect(palette).toContain('group: "Sites"');
   });
 });

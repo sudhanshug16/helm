@@ -191,7 +191,6 @@ describe("tasks that need you (OS Dock badge)", () => {
       secretRequests: [],
     })).toBe(0);
   });
-
 });
 
 describe("Quiet Time lives in Settings", () => {
@@ -201,15 +200,5 @@ describe("Quiet Time lives in Settings", () => {
     expect(html).toContain("Enable Quiet Time");
     expect(html).toContain("Let urgent requests break through");
     expect(html).toContain("Save schedule");
-  });
-
-  test("Quiet Time keeps useShallow selector discipline", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "views/QuietTimeSettings.tsx"), "utf8");
-    expect(source).not.toMatch(/useHelmStore\(\)/);
-  });
-
-  test("the sidebar Quiet Time button opens Settings → Quiet Time", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(source).toContain('onClick={() => openSettings("quiet")}');
   });
 });

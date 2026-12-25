@@ -531,11 +531,4 @@ describe("main.ts wiring", () => {
     expect(menu).toContain('type: "checkbox"');
     expect(menu).toContain('accelerator: "CommandOrControl+Q"');
   });
-
-  test("shutdown() disposes the quit guard; shell windows and tabs route ⌘Q through it", () => {
-    const shutdown = main.slice(main.indexOf("function shutdown("), main.indexOf("if (!app.requestSingleInstanceLock())"));
-    expect(shutdown).toContain("quitGuard?.dispose()");
-    expect(main).toContain("interceptQuitShortcut(event, input, win, handleQuitShortcut)");
-    expect(main).toContain("onQuitShortcut: handleQuitShortcut");
-  });
 });

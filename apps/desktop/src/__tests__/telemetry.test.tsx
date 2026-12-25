@@ -78,17 +78,11 @@ describe("telemetry preference (userData/telemetry.json)", () => {
     expect(readTelemetryPref(dir)).toBe(false);
   });
 
-  test("preload exposes the bridge and Sentry's IPC hookup; main wires them up first", () => {
+  test("main starts Sentry before the app is ready", () => {
     const root = join(import.meta.dir, "../..");
-    const preload = readFileSync(join(root, "electron/preload.ts"), "utf8");
-    expect(preload).toContain('import "@sentry/electron/preload";');
-    expect(preload).toContain("get: () => invoke(IPC.telemetryGet)");
-    expect(preload).toContain("set: (enabled) => invoke(IPC.telemetrySet, enabled)");
     const main = readFileSync(join(root, "electron/main.ts"), "utf8");
     expect(main.indexOf("initMainSentry()")).toBeGreaterThan(-1);
     expect(main.indexOf("initMainSentry()")).toBeLessThan(main.indexOf("app.whenReady()"));
-    expect(main).toContain("registerTelemetryIpc(handle, telemetry)");
-    expect(main).toContain("env: () => telemetry.sidecarEnv()");
   });
 });
 

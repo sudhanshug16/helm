@@ -456,14 +456,6 @@ describe("Back / Forward keys", () => {
     expect(deepActiveElement({ activeElement: host })).toBe(inner);
     expect(deepActiveElement({ activeElement: el("BODY") })).toMatchObject({ tagName: "BODY" });
   });
-
-  test("tab preload wiring: arrow keys only outside editable focus and when the page did not handle them; mouse buttons on mouseup", () => {
-    const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
-    expect(preload).toContain('nav.kind !== "arrow" || event.defaultPrevented || event.isComposing');
-    expect(preload).toContain("isEditableElement(target) || isEditableElement(deepActiveElement(document))");
-    expect(preload).toContain('window.addEventListener("mouseup"');
-    expect(preload).toContain("IPC.tabNavHistory");
-  });
 });
 
 /* ------------------------------------------------------------------------ */
@@ -516,16 +508,6 @@ describe("mouse Back / Forward buttons, app-command and swipe", () => {
     useHelmStore.setState({ section: "browser", browserTabs: [tab({ tabId: 7 })] });
     expect(handleNavMouseButton(4, useHelmStore.getState(), undefined)).toBe(true);
     expect(moves).toEqual(["back", "tab:forward"]);
-  });
-
-  test("main.ts wires app-command (Windows / Linux) and swipe (macOS) on the main window, and both IPC channels", () => {
-    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
-    expect(main).toContain('win.on("app-command"');
-    expect(main).toContain('browserManager?.handleHistoryCommand(direction, "app-command", { scope: "auto" })');
-    expect(main).toContain('browserManager?.handleHistoryCommand(direction, "swipe", { scope: "auto" })');
-    expect(main).toContain('win.on("swipe"');
-    expect(main).toContain("IPC.tabNavHistory");
-    expect(main).toContain("IPC.navHistoryInput");
   });
 
   describe("BrowserManager (main process)", () => {

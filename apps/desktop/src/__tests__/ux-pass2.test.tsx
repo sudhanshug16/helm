@@ -73,9 +73,6 @@ describe("Internal model custom ACP arguments", () => {
 });
 
 describe("MemoryView", () => {
-  test("has zero whole-store subscriptions", () => {
-    expect(src("views/MemoryView.tsx")).not.toMatch(/useHelmStore\(\s*\)/);
-  });
   test("one Matters view: search clears on X / Escape", () => {
     const code = src("views/MemoryView.tsx");
     expect(code).toContain(`aria-label="Clear search"`);

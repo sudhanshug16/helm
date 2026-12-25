@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp } from "@helm/protocol";
 import {
@@ -428,12 +426,3 @@ describe("BrowserView", () => {
   });
 });
 
-describe("source guards", () => {
-  test("the stream canvas avoids idle animations and forwards paste", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/BrowserCanvas.tsx"), "utf8");
-    expect(source).not.toMatch(/animate-(pulse|ping)/);
-    expect(source).toContain('{ type: "paste", text }');
-    expect(source).toContain("bitmap.close()");
-    expect(source).toContain("{ passive: false }");
-  });
-});

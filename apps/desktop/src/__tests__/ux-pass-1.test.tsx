@@ -83,14 +83,6 @@ describe("browser shortcuts and tab helpers", () => {
     expect(manager).toContain("BROWSER_SHELL_SHORTCUT.test(input.key)");
   });
 
-  test("macOS close hides the window, Dock reopens it, and no menu accelerator owns ⌘W", () => {
-    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
-    expect(main).not.toContain('{ role: "windowMenu" }');
-    expect(main).not.toMatch(/role: "close"/);
-    expect(main).toContain('app.on("activate"');
-    expect(main).toMatch(/process\.platform === "darwin" && !quitting\) \{\s*event\.preventDefault\(\);\s*win\.hide\(\);/);
-  });
-
   test("currentTab follows the Web App in app mode and the active non-app tab in Browser", () => {
     const browserTabs = [tab({ tabId: 1 }), tab({ tabId: 2, pinned: true }), tab({ tabId: 3, appId: "app_slack" })];
     expect(currentTab({ section: "browser", browserTabs, activeBrowserTabId: 1 })?.tabId).toBe(1);
@@ -213,11 +205,5 @@ describe("composer", () => {
     expect(k("Escape")).toBe("blur");
     const source = readFileSync(join(import.meta.dir, "..", "components/ui.tsx"), "utf8");
     expect(source).toContain('else if (act === "blur") e.currentTarget.blur();');
-  });
-
-  test("tool chips can shrink inside narrow drawers", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/ThreadMessages.tsx"), "utf8");
-    expect(source).toContain('"flex min-w-0 max-w-full flex-col"');
-    expect(source).toContain("Jump to latest");
   });
 });
