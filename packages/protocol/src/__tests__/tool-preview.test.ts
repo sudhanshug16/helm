@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { newId, parseRpcParams, previewToolCall, ToolCall, toolValueBudget } from "@helm/protocol";
+import { newId, parseRpcParams, previewToolCall, ToolCall, toolInputLine, toolRowBudget, toolValueBudget } from "@helm/protocol";
 
 const call = (patch: Partial<ToolCall>): ToolCall => ({ id: "c1", tool: "bash", input: {}, status: "succeeded", ...patch });
 
@@ -34,6 +34,17 @@ test("toolValueBudget passes values until they no longer fit and names the ones 
   // A reader checks the reply against this schema, which needs an input.
   expect(ToolCall.parse(JSON.parse(JSON.stringify(none)))).toEqual(none);
   expect(fit(call({ input: undefined })).omitted).toBeUndefined();
+});
+
+test("toolRowBudget keeps what a closed row shows: the error, and the line about an input it leaves out", () => {
+  const fit = toolRowBudget(100);
+  const first = call({ input: "i".repeat(40), output: "o".repeat(60), error: "e".repeat(500) });
+  expect(fit(first)).toBe(first);
+  const input = { command: "ls  -la\n/tmp", note: "n".repeat(100) };
+  const second = fit(call({ input, output: "o", error: "e".repeat(500) }));
+  expect(second).toEqual(call({ input: null, inputLine: toolInputLine(input), error: "e".repeat(500), omitted: ["input", "output"] }));
+  expect(second.inputLine).toStartWith("command: ls -la /tmp, note: nnn");
+  expect(ToolCall.parse(JSON.parse(JSON.stringify(second)))).toEqual(second);
 });
 
 test("threads.messages only accepts a positive whole toolPreviewChars", () => {

@@ -61,3 +61,16 @@ test("a page and one message stay small however many tool calls they hold", asyn
   expect(message.toolCalls.every((call: ToolCall) => !call.omitted)).toBe(true);
   expect(JSON.stringify(message).length).toBeLessThan(170_000);
 });
+
+test("with a row budget, values come whole or are named, and threads.message sends just the call that is opened", async () => {
+  const { id: threadId } = t.daemon.core.createThread({ title: "Chat", kind: "side_chat" });
+  for (let i = 0; i < 2; i++) post(threadId);
+  const [newest, older] = (await t.rpc("threads.messages", { threadId, toolRowBudgetChars: 80_000 })).items as ThreadMessage[];
+  expect(newest!.toolCalls).toEqual(toolCalls);
+  expect(older!.toolCalls[0]).toEqual({ id: "c1", tool: "bash", input: toolCalls[0]!.input, status: "succeeded", omitted: ["output"] });
+  for (const call of toolCalls) {
+    const { message } = await t.rpc("threads.message", { threadId, messageId: older!.id, toolCallId: call.id });
+    expect(message).toEqual({ ...older, toolCalls: [call] });
+  }
+  expect((await t.rpc("threads.message", { threadId, messageId: older!.id, toolCallId: "gone" })).message.toolCalls).toEqual([]);
+});

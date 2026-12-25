@@ -46,6 +46,8 @@ export const ToolCall = z.object({
   finishedAt: Timestamp.optional(),
   /** Values left out of this copy because the reader set a limit (`toolValueBudget`). Never stored. */
   omitted: z.array(ToolValueKey).optional(),
+  /** `toolInputLine` of an `omitted` input, for readers that asked for it (`toolRowBudget`). Never stored. */
+  inputLine: z.string().optional(),
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
@@ -69,6 +71,34 @@ export function toolValueBudget(maxChars: number): (call: ToolCall) => ToolCall 
     const out: ToolCall = { ...call, omitted };
     for (const key of omitted) key === "input" ? out.input = null : delete out[key];
     return out;
+  };
+}
+
+/** One line about a tool call's arguments: `{"path":"src/a.ts"}` → `path: src/a.ts`. */
+export function toolInputLine(input: unknown, max = 60): string {
+  if (input === undefined || input === null) return "";
+  let text: string;
+  if (typeof input === "object" && !Array.isArray(input)) {
+    text = Object.entries(input as Record<string, unknown>)
+      .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join(", ");
+  } else {
+    text = typeof input === "string" ? input : JSON.stringify(input);
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * `toolValueBudget` for clients whose closed rows show more than the tool's name: an input left out is replaced by its
+ * `inputLine`, and errors always come (they do not count towards `maxChars`).
+ */
+export function toolRowBudget(maxChars: number): (call: ToolCall) => ToolCall {
+  const fit = toolValueBudget(maxChars);
+  return (call) => {
+    const { error, ...values } = call;
+    const out = fit(values);
+    if (!out.omitted) return call;
+    return { ...out, ...(error !== undefined && { error }), ...(out.omitted.includes("input") && { inputLine: toolInputLine(call.input) }) };
   };
 }
 

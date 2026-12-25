@@ -69,6 +69,7 @@ describe("groupTranscriptItems", () => {
       key: `${m1.id}:tools`,
       anchorIds: [m2.id, m3.id],
       calls: [call(1), call(2), call(3), call(4), call(5)],
+      sources: [m1, m1, m2, m3, m3],
     });
     expect(grouped[2]).toEqual({ kind: "message", message: m4 });
   });
