@@ -5,6 +5,9 @@ import { DictationProvider } from "./dictation";
 export const ClipId = z.string().regex(/^clp_[0-9A-HJKMNP-TV-Z]{26}$/);
 export type ClipId = z.infer<typeof ClipId>;
 
+/** Largest clip upload a pod accepts (video, audio and thumbnail together): about 90 minutes at the recorder's full bitrate. */
+export const MAX_CLIP_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+
 export const ClipTranscriptStatus = z.enum(["none", "transcribing", "ready", "error"]);
 export type ClipTranscriptStatus = z.infer<typeof ClipTranscriptStatus>;
 
