@@ -28,6 +28,7 @@ describe("helmd version injection", () => {
     const defaults = binaryBuildArgs("1.2.3");
     expect(defaults).toContain('--define=__HELM_VERSION__:"1.2.3"');
     expect(defaults).toContain("--outfile=dist/bin/helmd");
+    expect(defaults).toEqual(expect.arrayContaining(["--bytecode", "--format=esm", "--no-optimize-bytecode"]));
     const custom = binaryBuildArgs("1.2.3", ["--target=bun-linux-x64", "--outfile=out/helmd"]);
     expect(custom.filter((arg) => arg.startsWith("--outfile"))).toEqual(["--outfile=out/helmd"]);
     expect(custom).toContain("--target=bun-linux-x64");

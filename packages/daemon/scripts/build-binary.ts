@@ -27,6 +27,11 @@ export function binaryBuildArgs(version: string, extra: string[] = []): string[]
     "--compile",
     "--minify",
     "--sourcemap",
+    // Precompiled code: helmd spends most of its start-up parsing itself. Bun's optimizer adds no speed here and
+    // can abort the build (oven-sh/bun#44926).
+    "--bytecode",
+    "--format=esm",
+    "--no-optimize-bytecode",
     "--external",
     "playwright",
     `--define=__HELM_VERSION__:${JSON.stringify(version)}`,
