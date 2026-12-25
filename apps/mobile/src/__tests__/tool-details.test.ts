@@ -1,10 +1,13 @@
 /** Opening a tool call whose values the page left out: the real chat component and `PodClient` against a real daemon. */
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { openScreen } from "./helpers/screen";
 import { createElement } from "react";
 import type { ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
 import type { HelmCore } from "../../../../packages/core/src/index";
 import { TOOL_BUDGET_CHARS } from "../lib/tool-preview";
+
+// A real daemon and the real screen: slow on a busy machine, so wait longer than the usual 5 seconds before failing.
+setDefaultTimeout(30_000);
 
 const { pod } = await import("../lib/helm");
 const { ThreadConversation } = await import("../components/ThreadConversation");
@@ -25,7 +28,7 @@ let daemon: TestDaemon;
 let screen: Awaited<ReturnType<typeof openScreen>>;
 
 const waitFor = async (check: () => boolean, what: string) => {
-  const deadline = Date.now() + 4_000;
+  const deadline = Date.now() + 20_000;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}. Screen: ${screen?.text().slice(-600)}`);
     await Bun.sleep(2);

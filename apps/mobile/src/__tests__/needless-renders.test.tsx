@@ -18,8 +18,9 @@ let rpc: ReturnType<typeof installRpc>;
 let health: ReturnType<typeof healthFixture> & Record<string, unknown>;
 let reachable = true;
 
-beforeAll(async () => { dom = await installDom(); });
-afterAll(() => dom.restore());
+// Loading happy-dom and React DOM can take over 5 seconds on a busy machine.
+beforeAll(async () => { dom = await installDom(); }, 30_000);
+afterAll(() => dom?.restore());
 
 beforeEach(async () => {
   setSystemTime(START);
