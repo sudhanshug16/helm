@@ -914,6 +914,8 @@ export type DaemonSystemOutput<M extends DaemonSystemMethod> = z.output<(typeof 
 
 /** Cut each tool call's input, output and error to this many characters (`previewToolCall`). Omit for full values. */
 const ToolPreviewChars = z.number().int().positive().optional();
+/** Send only this one of the message's tool calls. */
+const OnlyToolCall = z.string().min(1).optional();
 
 export const RpcMethods = {
   /* system */
@@ -1041,14 +1043,19 @@ export const RpcMethods = {
        * and `threads.message` has them. Pods that predate it ignore it, so send `toolPreviewChars` too.
        */
       toolBudgetChars: z.number().int().nonnegative().optional(),
+      /**
+       * Like `toolBudgetChars` for a client that shows whole values and a line about each call: errors always come, and
+       * an input left out is replaced by its `inputLine`. Pods that predate it ignore it and send every value.
+       */
+      toolRowBudgetChars: z.number().int().nonnegative().optional(),
     }),
     pageOut(ThreadMessage),
     "Page through a thread's messages, newest first.",
   ),
   "threads.message": method(
     z.union([
-      z.object({ messageId: MessageId, threadId: ThreadId, taskId: TaskId.optional(), toolPreviewChars: ToolPreviewChars }),
-      z.object({ messageId: MessageId, threadId: ThreadId.optional(), taskId: TaskId, toolPreviewChars: ToolPreviewChars }),
+      z.object({ messageId: MessageId, threadId: ThreadId, taskId: TaskId.optional(), toolPreviewChars: ToolPreviewChars, toolCallId: OnlyToolCall }),
+      z.object({ messageId: MessageId, threadId: ThreadId.optional(), taskId: TaskId, toolPreviewChars: ToolPreviewChars, toolCallId: OnlyToolCall }),
     ]),
     z.object({ message: ThreadMessage }),
     "Fetch one message by id within its thread or task.",

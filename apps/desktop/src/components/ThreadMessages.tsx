@@ -1,13 +1,13 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Quote, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall, toolInputLine } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, formatTokenCount, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
-import { errorText, markThreadRead, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
+import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { MessageAttachments } from "./Attachments";
 import { cx, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
@@ -21,20 +21,6 @@ export function useThreadRead(id?: ThreadId) {
   useEffect(() => {
     if (id && unreadCount) void markThreadRead(id).catch((error: Error) => notify(error.message));
   }, [id, unreadCount, notify]);
-}
-
-/** One-line preview of a tool call's arguments: `{"path":"src/a.ts"}` → `path: src/a.ts`. */
-export function toolArgsPreview(input: unknown, max = 60): string {
-  if (input === undefined || input === null) return "";
-  let text: string;
-  if (typeof input === "object" && !Array.isArray(input)) {
-    text = Object.entries(input as Record<string, unknown>)
-      .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join(", ");
-  } else {
-    text = typeof input === "string" ? input : JSON.stringify(input);
-  }
-  text = text.replace(/\s+/g, " ").trim();
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 function pretty(value: unknown) {
@@ -113,9 +99,46 @@ function ToolElapsed({ call }: { call: ToolCall }) {
   return label ? <span data-tool-elapsed className="shrink-0 text-2xs text-fg-3 tnum">{label}</span> : null;
 }
 
-export function ToolCallRow({ call, defaultOpen = false, live = false }: { call: ToolCall; defaultOpen?: boolean; live?: boolean }) {
+/** Called when a disclosure in the transcript was opened, filled or closed, so following the newest reply does not move what is being read. */
+const TranscriptResized = createContext<(open: boolean) => void>(() => {});
+const useResized = (open: boolean, ...changes: unknown[]) => {
+  const resized = useContext(TranscriptResized);
+  const first = useRef(true);
+  useLayoutEffect(() => {
+    if (first.current) first.current = false;
+    else resized(open);
+  }, [open, ...changes]);
+};
+
+/** The message a stored tool call belongs to, which is where values its page left out are loaded from. */
+export type ToolCallSource = Pick<ThreadMessage, "id" | "threadId">;
+
+/** `call` with every value once an open row has loaded the ones its page left out; until then, how that is going. */
+function useWholeCall(call: ToolCall, source: ToolCallSource | undefined, open: boolean): { whole?: ToolCall; error?: string; retry: () => void } {
+  const loaded = useHelmStore((state) => source && call.omitted ? state.toolDetails[source.threadId]?.[toolDetailsKey(source.id, call)] : undefined);
+  const online = useHelmStore((state) => state.streamOnline);
+  const [error, setError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  const missing = !!call.omitted && !loaded;
+  const { id, status } = call;
+  const { id: messageId, threadId } = source ?? {};
+  // Also asks again when the connection comes back.
+  useEffect(() => {
+    if (!open || !missing || !messageId || !threadId) return;
+    let current = true;
+    setError(undefined);
+    useHelmStore.getState().loadToolDetails(threadId, messageId, { id, status }).catch((reason: unknown) => { if (current) setError(errorText(reason)); });
+    return () => { current = false; };
+  }, [open, missing, threadId, messageId, id, status, online, attempt]);
+  return { whole: missing ? undefined : loaded ?? call, error, retry: () => setAttempt((value) => value + 1) };
+}
+
+export function ToolCallRow({ call, source, defaultOpen = false, live = false }: { call: ToolCall; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
-  const preview = toolArgsPreview(call.input);
+  const { whole, error: loadError, retry } = useWholeCall(call, source, open);
+  const online = useHelmStore((state) => state.streamOnline);
+  useResized(open, open && !!whole, loadError);
+  const preview = call.inputLine ?? toolInputLine(call.input);
   return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status} {...(live && { "data-live-tool-call": call.id })}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       title={call.error ?? `${call.tool} · ${call.status}`}
@@ -129,10 +152,16 @@ export function ToolCallRow({ call, defaultOpen = false, live = false }: { call:
     </button>
     {open && <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
       <p className="font-sans text-2xs text-fg-3">{toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
-      {call.input !== undefined && <InspectorBlock label="Input">
-        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.input)}</pre></InspectorBlock>}
-      {call.output !== undefined && <InspectorBlock label="Output">
-        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(call.output)}</pre></InspectorBlock>}
+      {!whole && (loadError
+        ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
+          <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
+          <button type="button" className="btn h-6 shrink-0 px-2 text-2xs" onClick={retry}><RotateCcw size={11} /> Retry</button>
+        </div>
+        : <p role="status" data-tool-details="loading" className="flex items-center gap-2 font-sans text-fg-3 select-none"><Spinner size={11} /> Loading details…</p>)}
+      {whole && whole.input !== undefined && <InspectorBlock label="Input">
+        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(whole.input)}</pre></InspectorBlock>}
+      {whole && whole.output !== undefined && <InspectorBlock label="Output">
+        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(whole.output)}</pre></InspectorBlock>}
       {call.error && <InspectorBlock label="Error" tone="bad"><p className="whitespace-pre-wrap text-bad selectable">{call.error}</p></InspectorBlock>}
     </div>}
   </div>;
@@ -142,8 +171,10 @@ export function ToolCallRow({ call, defaultOpen = false, live = false }: { call:
  * Tool activity as one calm, collapsed-by-default disclosure chip so transcripts stay focused on
  * conversation. Expanding lists each call; clicking a call reveals its input/output inspector.
  */
-export function ToolCallsGroup({ calls, between = false, flush = false, compact = false, defaultExpanded = false, anchorIds }: {
+export function ToolCallsGroup({ calls, sources, between = false, flush = false, compact = false, defaultExpanded = false, anchorIds }: {
   calls: readonly ToolCall[];
+  /** The message each of `calls` came with. */
+  sources?: readonly ToolCallSource[];
   /** Rendered between messages in the timeline (its own row) rather than under a message. */
   between?: boolean;
   /** No top margin (sits right under the turn's identity line). */
@@ -153,6 +184,7 @@ export function ToolCallsGroup({ calls, between = false, flush = false, compact 
   anchorIds?: readonly string[];
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
+  useResized(expanded);
   if (!calls.length) return null;
   const running = calls.some((call) => call.status === "running");
   const failed = calls.some((call) => call.status === "failed");
@@ -171,14 +203,14 @@ export function ToolCallsGroup({ calls, between = false, flush = false, compact 
       <ChevronRight size={12} className={cx("shrink-0 text-fg-3 transition-transform duration-150", expanded && "rotate-90")} />
     </button>
     {expanded && <div className="mt-1.5 ml-3 flex min-w-0 max-w-full flex-col gap-px border-l border-line pl-2 animate-fade-in">
-      {calls.map((call) => <ToolCallRow key={call.id} call={call} defaultOpen={calls.length === 1} />)}
+      {calls.map((call, index) => <ToolCallRow key={call.id} call={call} source={sources?.[index]} defaultOpen={calls.length === 1} />)}
     </div>}
   </div>;
 }
 
 export type TranscriptItem =
   | { kind: "message"; message: ThreadMessage }
-  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[] };
+  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] };
 
 /**
  * Split a sorted message list into conversational messages and grouped tool-call links between them.
@@ -187,24 +219,27 @@ export type TranscriptItem =
  */
 export function groupTranscriptItems(messages: readonly ThreadMessage[]): TranscriptItem[] {
   const out: TranscriptItem[] = [];
-  const pushTools = (key: string, calls: ToolCall[], anchorId?: string) => {
+  const pushTools = (key: string, message: ThreadMessage, anchorId?: string) => {
+    const calls = message.toolCalls;
     if (!calls.length) return;
+    const sources = calls.map(() => message);
     const prev = out.at(-1);
     if (prev?.kind === "tools") {
       prev.calls.push(...calls);
+      prev.sources.push(...sources);
       if (anchorId) prev.anchorIds.push(anchorId);
       return;
     }
-    out.push({ kind: "tools", key, anchorIds: anchorId ? [anchorId] : [], calls: [...calls] });
+    out.push({ kind: "tools", key, anchorIds: anchorId ? [anchorId] : [], calls: [...calls], sources });
   };
   for (const message of messages) {
     const toolOnly = !message.content.trim() && message.attachments.length === 0 && message.toolCalls.length > 0;
     if (toolOnly) {
-      pushTools(message.id, message.toolCalls, message.id);
+      pushTools(message.id, message, message.id);
       continue;
     }
     out.push({ kind: "message", message });
-    if (message.toolCalls.length > 0) pushTools(`${message.id}:tools`, message.toolCalls);
+    if (message.toolCalls.length > 0) pushTools(`${message.id}:tools`, message);
   }
   return out;
 }
@@ -401,7 +436,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const authorName = isAgent ? "Helm" : message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
   const fork = onFork ? () => void action.run(() => onFork(message)) : undefined;
   const attachments = message.attachments.length > 0 && <MessageAttachments attachments={message.attachments} align={owner ? "end" : "start"} />;
-  const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} compact />;
+  const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} sources={message.toolCalls.map(() => message)} compact />;
 
   // T3 Code run notifications: a compact event row, never a full chat turn.
   if (isT3CodeEvent(message) || isHandoffResult(message)) return <T3CodeEventRow message={message} focused={focused} />;
@@ -766,6 +801,14 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
     });
   };
 
+  /** Follow new content only from the bottom; `opened`: a disclosure that reaches past the bottom is being read, so stay there. */
+  const measure = useCallback((opened: boolean) => {
+    const node = timeline.current;
+    if (!node) return;
+    nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < (opened ? 2 : 80);
+    setAtBottom(nearBottom.current);
+  }, []);
+
   const jumpToLatest = () => {
     const node = timeline.current;
     nearBottom.current = true;
@@ -781,7 +824,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
     if (entry.kind === "tools") {
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
-      const group = <ToolCallsGroup key={entry.key} calls={entry.calls} between={!opensTurn} flush={opensTurn} compact anchorIds={entry.anchorIds} />;
+      const group = <ToolCallsGroup key={entry.key} calls={entry.calls} sources={entry.sources} between={!opensTurn} flush={opensTurn} compact anchorIds={entry.anchorIds} />;
       return opensTurn
         ? <div key={entry.key} className="flex min-w-0 flex-col"><AuthorLine slug={agentSlug} name={agentName ?? "Agent"} />{group}</div>
         : group;
@@ -808,11 +851,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
 
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">
     <div ref={timeline} data-thread-transcript className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
-      onScroll={(event) => {
-        const node = event.currentTarget;
-        nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
-        if (nearBottom.current !== atBottom) setAtBottom(nearBottom.current);
-      }}>{list}</div>
+      onScroll={() => measure(false)}><TranscriptResized value={measure}>{list}</TranscriptResized></div>
     {onQuote && <QuotePopover scroller={timeline} onQuote={onQuote} />}
     {!atBottom && <button type="button" onClick={jumpToLatest} aria-label="Jump to latest message"
       className="absolute bottom-3 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised/80 pr-3.5 pl-3 text-xs font-medium text-fg-2 shadow-pop backdrop-blur-md transition-colors animate-rise-in hover:text-fg">

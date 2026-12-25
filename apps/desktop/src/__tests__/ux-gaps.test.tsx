@@ -6,12 +6,13 @@ import { shallow } from "zustand/shallow";
 import {
   newId, nowIso, type AgentRun, type HelmStreamEvent, type PeerSyncProgress, type Task, type Thread,
   type ThreadId, type ThreadMessage,
+  toolInputLine,
 } from "@helm/protocol";
 import { applyEvent, failedRunNotice, MESSAGE_PAGE, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { latestRun, recentRuns, runDuration, taskSearch } from "../lib/presentation";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { Markdown, safeImageSource } from "../components/ui";
-import { selectStreamSignal, selectThreadView, toolArgsPreview } from "../components/ThreadMessages";
+import { selectStreamSignal, selectThreadView } from "../components/ThreadMessages";
 import { selectLiveRun } from "../components/ActiveRunBar";
 import { AgentForm, effortLabel } from "../components/AgentForm";
 import { buildConnectorConfig, sanitizeSecretSlug } from "../components/ConnectorForm";
@@ -307,10 +308,10 @@ describe("agent form and agents view", () => {
   });
 
   test("tool chips preview arguments compactly", () => {
-    expect(toolArgsPreview({ path: "src/a.ts", line: 3 })).toBe("path: src/a.ts, line: 3");
-    expect(toolArgsPreview("ls -la")).toBe("ls -la");
-    expect(toolArgsPreview(undefined)).toBe("");
-    expect(toolArgsPreview({ text: "x".repeat(100) }, 20)).toHaveLength(20);
+    expect(toolInputLine({ path: "src/a.ts", line: 3 })).toBe("path: src/a.ts, line: 3");
+    expect(toolInputLine("ls -la")).toBe("ls -la");
+    expect(toolInputLine(undefined)).toBe("");
+    expect(toolInputLine({ text: "x".repeat(100) }, 20)).toHaveLength(20);
   });
 });
 

@@ -2,6 +2,7 @@ import {
   parseRpcParams,
   previewToolCall,
   RpcMethods,
+  toolRowBudget,
   toolValueBudget,
   type RpcHandlers,
   type RpcMethod,
@@ -76,9 +77,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "threads.create": async (p) => ({ thread: core.createThread(p) }),
     "threads.messages": async (p) => {
       const page = core.listThreadMessages(p.threadId, { limit: p.limit, cursor: p.cursor });
-      const { toolPreviewChars: chars, toolBudgetChars: budget } = p;
-      if (chars === undefined && budget === undefined) return page;
-      const fit = budget === undefined ? undefined : toolValueBudget(budget);
+      const { toolPreviewChars: chars, toolBudgetChars: budget, toolRowBudgetChars: rowBudget } = p;
+      if (chars === undefined && budget === undefined && rowBudget === undefined) return page;
+      const fit = rowBudget !== undefined ? toolRowBudget(rowBudget) : budget !== undefined ? toolValueBudget(budget) : undefined;
       const trim = (call: ToolCall) => {
         const short = chars === undefined ? call : previewToolCall(call, chars);
         return fit ? fit(short) : short;
@@ -86,8 +87,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ...page, items: page.items.map((m) => mapToolCalls(m, trim)) };
     },
     "threads.message": async (p) => {
-      const message = core.threads.getMessage(p.messageId, p);
-      if (!message) throw notFound("message", p.messageId);
+      const found = core.threads.getMessage(p.messageId, p);
+      if (!found) throw notFound("message", p.messageId);
+      const message = p.toolCallId === undefined ? found : { ...found, toolCalls: found.toolCalls.filter((call) => call.id === p.toolCallId) };
       const chars = p.toolPreviewChars;
       return { message: chars === undefined ? message : mapToolCalls(message, (call) => previewToolCall(call, chars)) };
     },

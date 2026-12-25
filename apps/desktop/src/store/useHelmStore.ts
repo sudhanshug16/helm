@@ -128,7 +128,7 @@ const emptySnapshot = (): Snapshot => ({
 
 const clearedView = () => ({
   taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
-  messageCursors: {}, runCursors: {}, history: { shipped: undefined, archived: undefined }, counts: {},
+  messageCursors: {}, runCursors: {}, toolDetails: {}, history: { shipped: undefined, archived: undefined }, counts: {},
 });
 
 const PROJECT_KEY = "helm.projectId";
@@ -187,6 +187,18 @@ export function dictationStreamUrl(state: Pick<HelmState, "origin" | "podConfig"
 
 /** Page size for `threads.messages` (newest first). */
 export const MESSAGE_PAGE = 100;
+
+/**
+ * Characters of tool inputs and outputs that come with a page from another machine, newest message first. Most chats
+ * fit whole; in the others an older row loads its values when it is opened (`loadToolDetails`).
+ */
+export const TOOL_BUDGET_CHARS = 100_000;
+
+/** A pod on this computer sends whole pages: that opens a chat just as fast, and every row at once. */
+const messagePage = (origin: string) => ({ limit: MESSAGE_PAGE, ...(!isLoopbackUrl(origin) && { toolRowBudgetChars: TOOL_BUDGET_CHARS }) });
+
+/** Where `toolDetails` keeps the values of a call: another state of the same call may have other values. */
+export const toolDetailsKey = (messageId: ThreadMessage["id"], call: Pick<ToolCall, "id" | "status">) => `${messageId}/${call.id}/${call.status}`;
 
 export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
   return items.some(({ id }) => id === item.id) ? items.map((old) => old.id === item.id ? item : old) : [item, ...items];
@@ -378,6 +390,11 @@ interface HelmStore extends Snapshot {
   messageCursors: Record<string, string | undefined>;
   /** `messageCursors` for each thread's own runs, which load a page at a time after its messages. */
   runCursors: Record<string, string | undefined>;
+  /**
+   * Whole tool calls loaded for rows whose page left values out (`ToolCall.omitted`), by thread and `toolDetailsKey`.
+   * Kept apart from `messages` so that opening a row changes nothing else in the transcript.
+   */
+  toolDetails: Record<string, Record<string, ToolCall>>;
   streaming: Record<string, StreamingMessage>;
   history: Record<HistoryStatus, Task[] | undefined>;
   counts: Partial<Record<HistoryStatus, number>>;
@@ -428,6 +445,8 @@ interface HelmStore extends Snapshot {
   loadMessages(id: ThreadId): Promise<void>;
   /** Fetch the next older page of a thread's history (no-op once everything is loaded). */
   loadOlderMessages(id: ThreadId): Promise<void>;
+  /** Load the values a page left out of one tool call into `toolDetails` (no-op once they are there). */
+  loadToolDetails(threadId: ThreadId, messageId: ThreadMessage["id"], call: Pick<ToolCall, "id" | "status">): Promise<void>;
   /** Wake a thread's agent again without re-posting a message (e.g. after a failed run). */
   retryThread(id: ThreadId): Promise<void>;
   /** Load every run and set `allRuns`, for as long as something needs totals; that view clears `allRuns` when it closes. */
@@ -1060,6 +1079,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
   let countsGeneration = 0;
   const loadingOlder = new Set<string>();
+  /** `threads.message` requests on their way, so a row open in two places loads once. */
+  const loadingTools = new Map<string, Promise<void>>();
   let refreshLive: (() => Promise<void>) | undefined;
   const withLiveClient = async <T>(request: (source: HelmClient) => Promise<T>): Promise<T> => {
     const source = client;
@@ -1203,7 +1224,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board", activeProjectId: readActiveProject(),
     popoutTarget, ...popoutView(popoutTarget),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
     overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
@@ -2128,7 +2149,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     loadMessages: async (threadId) => {
       const session = get().session;
-      const { items, nextCursor } = await get().call("threads.messages", { threadId, limit: MESSAGE_PAGE });
+      const { items, nextCursor } = await get().call("threads.messages", { threadId, ...messagePage(get().origin) });
       if (session !== get().session) return;
       set((state) => ({
         messages: withCachedMessages(state.messages, threadId, (state.messages[threadId] ?? []).reduce(upsert, items), state.threadId),
@@ -2143,7 +2164,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (!cursor || loadingOlder.has(threadId)) return;
       loadingOlder.add(threadId);
       try {
-        const { items, nextCursor } = await get().call("threads.messages", { threadId, cursor, limit: MESSAGE_PAGE });
+        const { items, nextCursor } = await get().call("threads.messages", { threadId, cursor, ...messagePage(get().origin) });
         if (session !== get().session) return;
         set((state) => {
           const known = state.messages[threadId] ?? [];
@@ -2158,6 +2179,33 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       } finally {
         loadingOlder.delete(threadId);
       }
+    },
+    loadToolDetails: (threadId, messageId, { id, status }) => {
+      const { session, call: request } = get();
+      const key = toolDetailsKey(messageId, { id, status });
+      if (get().toolDetails[threadId]?.[key]) return Promise.resolve();
+      const loadingKey = `${session}/${threadId}/${key}`;
+      const known = loadingTools.get(loadingKey);
+      if (known) return known;
+      const ask = () => request("threads.message", { threadId, messageId, toolCallId: id });
+      const loading = ask().catch((error: unknown) => {
+        // The connection broke: ask once more, as `repeatDropped` does.
+        if (!(error instanceof PodUnreachableError) || session !== get().session) throw error;
+        return ask();
+      }).then(({ message }) => {
+        const call = message.toolCalls.find((item) => item.id === id);
+        if (!call) throw new Error("The pod no longer has this tool call.");
+        if (session !== get().session) return;
+        set((state) => ({
+          toolDetails: {
+            // Chats dropped from `messages` take their loaded values with them.
+            ...Object.fromEntries(Object.entries(state.toolDetails).filter(([thread]) => state.messages[thread])),
+            [threadId]: { ...state.toolDetails[threadId], [key]: call },
+          },
+        }));
+      }).finally(() => { loadingTools.delete(loadingKey); });
+      loadingTools.set(loadingKey, loading);
+      return loading;
     },
     retryThread: async (threadId) => {
       const { runId } = await get().callSystem("run.dispatch", { threadId });
