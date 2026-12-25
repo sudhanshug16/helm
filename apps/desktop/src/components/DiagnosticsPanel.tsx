@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw, Stethoscope, Wand2 } from "lucide-react";
-import type { DiagnosticIssue, DiagnosticsResult, ThreadId } from "@helm/protocol";
+import { PendingId, type DiagnosticIssue, type DiagnosticsResult, type MessageId, type ThreadId } from "@helm/protocol";
+import { chatIdFor, postMessage } from "../lib/post-message";
 import { textLabel } from "../lib/presentation";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 import { Pill, Spinner, useAction, type Tone } from "./ui";
@@ -25,17 +26,17 @@ export function diagnosticsPrompt(issues: DiagnosticIssue[]): string {
 }
 
 /** Post the troubleshooting prompt to the default agent's main thread (creating a chat if needed), wake it, and open the thread. */
-export async function askAgentToFix(issues: DiagnosticIssue[]): Promise<ThreadId> {
+export async function askAgentToFix(issues: DiagnosticIssue[], messageId?: MessageId): Promise<ThreadId> {
   const state = useHelmStore.getState();
   const role = defaultRoleOf(state);
   if (!role) throw new Error("Helm is not set up yet — set up Helm's model first.");
   let threadId = state.threads.find((thread) => thread.kind === "role_main")?.id;
   if (!threadId) {
-    const { thread } = await state.call("threads.create", { kind: "side_chat", title: "Workspace diagnostics" });
+    const { thread } = await state.call("threads.create", { ...(messageId && { id: chatIdFor(messageId) }), kind: "side_chat", title: "Workspace diagnostics" });
     useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
     threadId = thread.id;
   }
-  const { message } = await state.call("threads.send", { threadId, content: diagnosticsPrompt(issues), wake: true });
+  const message = await postMessage(state.call, { threadId, content: diagnosticsPrompt(issues), wake: true, ...(messageId && { messageId }) });
   useHelmStore.setState((current) => applyEvent(current, { type: "message.created", message }));
   useHelmStore.getState().openThread(threadId);
   useHelmStore.getState().notify(`Asked ${role.name} to fix ${issues.length} ${issues.length === 1 ? "issue" : "issues"}`);
@@ -99,6 +100,7 @@ export function DiagnosticsPanel() {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const ask = useAction();
+  const [pending] = useState(() => new PendingId("message"));
   const load = useCallback((signal?: AbortSignal) => {
     setBusy(true);
     callSystem("system.diagnostics", {}, signal).then((next) => {
@@ -114,5 +116,9 @@ export function DiagnosticsPanel() {
     return () => controller.abort();
   }, [load]);
   return <DiagnosticsView result={result} error={error} busy={busy} recheck={() => load()} asking={ask.busy}
-    askAgent={() => { if (result) void ask.run(() => askAgentToFix(result.issues)); }} />;
+    askAgent={() => { 
+      if (!result) return;
+      const id = pending.for(diagnosticsPrompt(result.issues));
+      void ask.run(async () => { await askAgentToFix(result.issues, id); pending.clear(id); });
+    }} />;
 }

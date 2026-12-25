@@ -1,6 +1,7 @@
 import androidControl, { type Subscription } from "@helm/android-control";
-import type {
-  DaemonSystemOutput, DictationConfig, DictationConfigPatch, DictationHistoryEntry, DictationStatus,
+import {
+  newId, type MessageId,
+  type DaemonSystemOutput, type DictationConfig, type DictationConfigPatch, type DictationHistoryEntry, type DictationStatus,
 } from "@helm/protocol";
 import {
   AudioModule, RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync,
@@ -61,7 +62,7 @@ interface Recording {
   mode: DictationMode;
   audio?: CapturedAudio;
   /** Set once transcribed; the audio is released then. */
-  transcript?: { text: string; provider: string; latencyMs: number };
+  transcript?: { text: string; provider: string; latencyMs: number; messageId: MessageId };
   /** An upload or agent handoff was cut off, so the pod may have handled it without us hearing back. */
   unconfirmed?: boolean;
 }
@@ -343,7 +344,6 @@ export class DictationController {
     this.starting = true;
     const nextMode = mode ?? this.snapshot.mode;
     const recording: Recording = {
-      // Not `ulid()`: it needs `crypto`, which React Native does not have.
       id: `dct_${Date.now()}_${Math.random().toString(36).slice(2)}`, podUrl: this.pod.getSnapshot().url, mode: nextMode,
     };
     this.current = recording;
@@ -458,7 +458,7 @@ export class DictationController {
         if (this.current !== recording) return DISCARDED;
         if (!changed()) this.recordEntry(result.entry);
         if (!result.text.trim()) return this.fail("No speech was detected", false);
-        recording.transcript = { text: result.text, provider: result.provider, latencyMs: result.latencyMs };
+        recording.transcript = { text: result.text, provider: result.provider, latencyMs: result.latencyMs, messageId: newId("message") };
         recording.audio = undefined;
         recording.unconfirmed = false;
       } catch (error) {
@@ -473,7 +473,8 @@ export class DictationController {
       if (changed()) return failed(undefined, "");
       this.update({ phase: "sending", lastError: undefined, retryable: false, mode });
       try {
-        ({ threadId } = await this.pod.callSystem("run.dispatch", { content: transcript.text }));
+        // The transcript keeps its id, so a retry after a lost reply finds the message already sent.
+        ({ threadId } = await this.pod.callSystem("run.dispatch", { content: transcript.text, messageId: transcript.messageId }));
       } catch (error) {
         recording.unconfirmed = !(error instanceof PodRpcError);
         return failed(error, "Could not reach the agent");

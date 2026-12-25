@@ -101,7 +101,7 @@ test("talk-to-agent dispatches the transcript to Helm through run.dispatch", asy
   await controller.startRecording("agent");
   const result = await controller.stopAndProcess();
   expect(result).toEqual({ ok: true, mode: "agent", text: "Book a flight", threadId });
-  expect(calls.at(-1)).toMatchObject({ method: "run.dispatch", params: { content: "Book a flight" } });
+  expect(calls.at(-1)).toMatchObject({ method: "run.dispatch", params: { content: "Book a flight", messageId: expect.stringMatching(/^msg_/) } });
   expect(controller.getSnapshot()).toMatchObject({ phase: "idle", lastThreadId: threadId });
 });
 
@@ -140,7 +140,10 @@ test("a failed agent handoff retries only run.dispatch, not transcription", asyn
   const result = await controller.retryLast();
   expect(result.ok && result.mode).toBe("agent");
   expect(calls.filter((call) => call.method === "dictation.transcribe")).toHaveLength(1);
-  expect(calls.filter((call) => call.method === "run.dispatch")).toHaveLength(2);
+  // The retry is the same message to the pod, so a lost reply does not post it twice.
+  const [first, second, ...more] = calls.filter((call) => call.method === "run.dispatch");
+  expect(second!.params).toEqual(first!.params);
+  expect(more).toEqual([]);
 });
 
 test("cancel discards the recording; empty transcripts are not retryable", async () => {

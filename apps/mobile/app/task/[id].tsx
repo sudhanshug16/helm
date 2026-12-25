@@ -3,7 +3,7 @@ import { KeyboardAvoidingView, Linking, Pressable, ScrollView, Text, TextInput, 
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams } from "expo-router";
 import {
-  TASK_STATUS_TRANSITIONS, type AgentRole, type Breadcrumb, type BreadcrumbKind, type Project, type ProjectId, type RpcInput, type Task,
+  PendingId, TASK_STATUS_TRANSITIONS, type AgentRole, type Breadcrumb, type BreadcrumbKind, type Project, type ProjectId, type RpcInput, type Task,
   type TaskId, type TaskPriority, type TaskStatus, type Thread, type ThreadId,
 } from "@helm/protocol";
 import { MarkdownText, safeLinkUrl } from "../../src/components/MarkdownText";
@@ -60,6 +60,7 @@ export default function TaskDetail() {
   const [busy, setBusy] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
   const [comment, setComment] = useState("");
+  const [pendingDispatch] = useState(() => new PendingId("command"));
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState("");
   const [editDescription, setEditDescription] = useState("");
@@ -126,7 +127,9 @@ export default function TaskDetail() {
   });
 
   const dispatch = () => act("dispatch", async () => {
-    const result = await pod.callSystem("board.dispatch", { taskId });
+    const requestId = pendingDispatch.for(taskId);
+    const result = await pod.callSystem("board.dispatch", { taskId, requestId });
+    pendingDispatch.clear();
     setTask(result.task);
     if (result.threadId) {
       setSelectedThreadId(result.threadId);

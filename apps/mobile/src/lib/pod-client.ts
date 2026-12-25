@@ -3,8 +3,8 @@ import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import {
   DaemonSystemMethods, HelmClientFrame, HelmServerFrame, PROTOCOL_VERSION, RpcMethods, RpcResponse,
-  parseRpcParams, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
-  type RpcInput, type RpcMethod, type RpcOutput,
+  newId, parseRpcParams, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
+  type RpcInput, type RpcMethod, type RpcOutput, type TaskId,
 } from "@helm/protocol";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 
@@ -28,6 +28,8 @@ const MESH_SYNC_THROTTLE_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
 const MAX_SAVED_PODS = 20;
 const MAX_QUEUE = 30;
+/** How long to look for a message whose reply was lost, before saying that sending failed. */
+const SENT_CHECK_TIMEOUT_MS = 3_000;
 
 export type PodState = "unpaired" | "checking" | "online" | "offline";
 export interface PodSnapshot {
@@ -745,6 +747,40 @@ export class PodClient {
     return output.parse(result) as DaemonSystemOutput<M>;
   }
 
+  /**
+   * `threads.send`. When it is unclear whether the message arrived, asks the pod before failing. A pod that predates
+   * `messageId` never finds it, and the failure stands.
+   */
+  async sendMessage(input: RpcInput<"threads.send">): Promise<RpcOutput<"threads.send">["message"]> {
+    try {
+      return (await this.rpc("threads.send", input)).message;
+    } catch (error) {
+      const { threadId, messageId } = input;
+      if (!messageId || error instanceof PodRpcError) throw error;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const found = await Promise.race([
+        this.rpc("threads.message", { threadId, messageId }).catch(() => undefined),
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), SENT_CHECK_TIMEOUT_MS); }),
+      ]).finally(() => clearTimeout(timer));
+      if (!found) throw error;
+      return found.message;
+    }
+  }
+
+  /**
+   * `board.dispatch` for a task that was just created. `safe`: the pod kept our task id, so it also knows `requestId`
+   * and asking again after a lost reply cannot dispatch twice.
+   */
+  private async dispatchNew(taskId: TaskId, safe: boolean) {
+    const dispatch = () => this.callSystem("board.dispatch", { taskId, requestId: taskId });
+    try {
+      return await dispatch();
+    } catch (error) {
+      if (!safe || error instanceof PodRpcError) throw error;
+      return dispatch();
+    }
+  }
+
   cached<M extends RpcMethod>(method: M, input: RpcInput<M>): RpcOutput<M> | undefined {
     return this.cache.get(JSON.stringify([method, input])) as RpcOutput<M> | undefined;
   }
@@ -756,6 +792,7 @@ export class PodClient {
   /**
    * Creates a task now (returns it) or queues it while the pod is unreachable (returns `undefined`).
    * With `dispatch`, the task is also routed to an agent via `board.dispatch` once it exists.
+   * Pass the same `input.id` when adding the same draft again after a failure: the pod then keeps one task.
    */
   async quickAdd(input: RpcInput<"tasks.create">, options: { dispatch?: boolean } = {}): Promise<QuickAddResult | undefined> {
     const podUrl = this.settings?.url;
@@ -765,7 +802,7 @@ export class PodClient {
       const created = await this.rpc("tasks.create", parsed);
       if (!options.dispatch) return created;
       try {
-        const dispatched = await this.callSystem("board.dispatch", { taskId: created.task.id });
+        const dispatched = await this.dispatchNew(created.task.id, created.task.id === parsed.id);
         return { ...created, dispatched };
       } catch (error) {
         return { ...created, dispatchError: message(error, "Dispatch failed") };
@@ -773,7 +810,7 @@ export class PodClient {
     }
     if (this.queue.filter((entry) => entry.podUrl === podUrl).length >= MAX_QUEUE) throw new Error("The offline task queue is full");
     this.setQueue([...this.queue, {
-      id: `task-${++this.nextId}`, podUrl, title: parsed.title, input: parsed, state: "queued",
+      id: `task-${++this.nextId}`, podUrl, title: parsed.title, input: { ...parsed, id: parsed.id ?? newId("task") }, state: "queued",
       ...(options.dispatch && { dispatch: true }),
     }]);
     return undefined;
@@ -816,7 +853,7 @@ export class PodClient {
           }
           if (entry.dispatch) {
             try {
-              await this.callSystem("board.dispatch", { taskId });
+              await this.dispatchNew(taskId, taskId === entry.input.id);
             } catch (error) {
               if (session.aborted) break;
               this.patchQueued(entry.id, { state: "failed", error: `Created, but dispatch failed: ${message(error, "unknown error")}` });
@@ -827,7 +864,8 @@ export class PodClient {
           this.setQueue(this.queue.filter((pending) => pending.id !== entry.id));
         } catch (error) {
           if (session.aborted) break;
-          // An ambiguous write can already be committed. Keep it visible without replaying it.
+          // An ambiguous write can already be committed. Keep it visible without replaying it: only a pod that knows
+          // the task id we chose returns that task on a retry, an older one adds it again.
           this.patchQueued(entry.id, { state: "failed", error: message(error, "Task could not be sent") });
         }
       }

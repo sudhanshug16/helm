@@ -65,6 +65,7 @@ import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/s
 import {
   TaskRepository,
   type AddBreadcrumbInput,
+  type CreateTaskOptions,
   type MoveStatusResult,
   type TaskListQuery,
   type TaskListResult,
@@ -72,12 +73,24 @@ import {
 } from "./repositories/tasks";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
 import { systemClock, utcDay, type Clock } from "./util/clock";
-import { HelmError, notFound } from "./util/errors";
+import { conflict, HelmError, notFound } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
 
 /** `HelmCore.setSteerHandler`: route a steering message to a thread's active run(s). */
 export type SteerHandler = (input: { thread: Thread; message: ThreadMessage; activeRuns: AgentRun[] }) => { runId: AgentRun["id"] } | undefined;
+
+/** `threads.send`: the stored message and the run acting on it. */
+export interface SentMessage {
+  message: ThreadMessage;
+  runId?: AgentRun["id"];
+  /** The message went to a run that was already active. */
+  steered?: boolean;
+}
+
+/** The owner's message goes to the active run unless asked otherwise; everyone else's waits for the next one. */
+const wakeDelivery = (input: { delivery?: MessageDelivery; authorType: string }): MessageDelivery =>
+  input.delivery ?? (input.authorType === "owner" ? "steer" : "followup");
 
 export interface HelmCoreOptions {
   /** SQLite file path; default `":memory:"`. */
@@ -285,7 +298,27 @@ export class HelmCore {
     return () => this.listeners.delete(fn);
   }
 
+  private held?: [HelmStreamEvent, boolean][];
+
+  /** One transaction whose events go out once it is stored, so nobody hears of a write that was rolled back. */
+  private atomically<T>(work: () => T): T {
+    if (this.held) return work();
+    const events: [HelmStreamEvent, boolean][] = this.held = [];
+    let result: T;
+    try {
+      result = this.db.tx(work);
+    } finally {
+      this.held = undefined;
+    }
+    for (const [event, remote] of events) this.emit(event, remote);
+    return result;
+  }
+
   private emit(e: HelmStreamEvent, remote = false): void {
+    if (this.held) {
+      this.held.push([e, remote]);
+      return;
+    }
     for (const fn of this.listeners) {
       try {
         fn(e, remote);
@@ -343,7 +376,10 @@ export class HelmCore {
   /* Tasks                                                                    */
   /* ======================================================================== */
 
-  createTask(input: TaskCreateInput, opts: { actor?: string; source?: string; sourceRef?: string; reporter?: string } = {}): Task {
+  /** With `opts.id`, creating the same task again returns the one already there. */
+  createTask(input: TaskCreateInput, opts: CreateTaskOptions = {}): Task {
+    const created = opts.id && this.tasks.get(opts.id);
+    if (created) return created;
     const task = this.tasks.create(input, opts);
     this.emit({ type: "task.created", task });
     return task;
@@ -440,7 +476,10 @@ export class HelmCore {
   /* Threads & side chats                                                     */
   /* ======================================================================== */
 
+  /** With `input.id`, creating the same chat again returns the one already there. */
   createThread(input: CreateThreadInput): Thread {
+    const created = input.id && this.threads.get(input.id);
+    if (created) return created;
     const thread = this.threads.create(input);
     this.emit({ type: "thread.created", thread });
     return thread;
@@ -490,22 +529,46 @@ export class HelmCore {
    * While the thread already has an active run, `delivery` decides what the wake does: `steer` (the
    * default for owner messages) hands the message to that run right away through the steer handler
    * (`steered: true`, `runId` = the run acting on it); `followup` (default for everyone else) queues
-   * a new run behind the active one. The message itself is always persisted and emitted first.
+   * a new run behind the active one. The message itself is always emitted first.
+   *
+   * The message and its run are stored together or not at all. Clients whose reply got lost send again with the same
+   * `id`: that returns the first attempt's message and run.
    */
   sendToThread(
     threadId: string,
-    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery },
-  ): { message: ThreadMessage; runId?: AgentRun["id"]; steered?: boolean } {
+    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery; triggerEventId?: string },
+  ): SentMessage {
     const thread = this.threads.require(threadId);
+    const sent = input.id && this.threads.getMessage(input.id);
+    return sent ? this.sentBefore(thread, sent, input) : this.atomically(() => this.postAndWake(thread, input));
+  }
+
+  /** The answer for a message id that is already stored. Never another chat's or author's message. */
+  private sentBefore(thread: Thread, message: ThreadMessage, input: Parameters<HelmCore["sendToThread"]>[1]): SentMessage {
+    const home = this.threads.get(message.threadId);
+    const sameChat = message.threadId === thread.id
+      // A task's messages go to its current task thread, whichever of its task threads they were sent to.
+      || (thread.kind === "task_thread" && home?.kind === "task_thread" && home.taskId === thread.taskId);
+    if (!sameChat || message.authorType !== input.authorType || message.authorId !== input.authorId) {
+      throw conflict(`message id ${message.id} is already in use`);
+    }
+    if (input.wake === false) return { message };
+    const steer = wakeDelivery(input) === "steer" && !input.targetPodId;
+    const found = this.runs.forMessage(message, steer);
+    // None: the message was sent through another pod, and its run has not synced to this one yet.
+    return found ? { message, runId: found.run.id, ...(found.steered && { steered: true }) } : { message };
+  }
+
+  private postAndWake(thread: Thread, input: Parameters<HelmCore["sendToThread"]>[1]): SentMessage {
+    const threadId = thread.id;
     let agentId: AgentId | undefined;
     if (input.wake !== false) {
       agentId = this.resolveThreadWakeRole(thread);
     }
-    const { delivery: _delivery, wake: _wake, targetPodId: _target, ...post } = input;
+    const { delivery: _delivery, wake: _wake, targetPodId: _target, triggerEventId, ...post } = input;
     const message = this.replyToThread(threadId, post);
     if (!agentId) return { message };
-    const delivery = input.delivery ?? (input.authorType === "owner" ? "steer" : "followup");
-    if (delivery === "steer" && !input.targetPodId && this.steerHandler) {
+    if (wakeDelivery(input) === "steer" && !input.targetPodId && this.steerHandler) {
       const activeRuns = this.listActiveRuns().filter((r) => r.threadId === threadId);
       if (activeRuns.length) {
         try {
@@ -516,7 +579,7 @@ export class HelmCore {
         }
       }
     }
-    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId });
+    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId });
     return { message, runId: run.id };
   }
 

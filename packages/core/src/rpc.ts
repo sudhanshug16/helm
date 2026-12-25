@@ -62,7 +62,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       });
     },
     "tasks.get": async (p) => core.getTask(p),
-    "tasks.create": async (p, ctx) => ({ task: core.createTask(p, { actor: actor(ctx) }) }),
+    "tasks.create": async (p, ctx) => ({ task: core.createTask(p, { id: p.id, actor: actor(ctx) }) }),
     "tasks.update": async (p, ctx) => ({ task: core.updateTask(p.id, p.patch, actor(ctx)) }),
     "tasks.comment": async (p, ctx) => core.commentOnTask(p.id, p.text, actor(ctx)),
 
@@ -93,6 +93,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     },
     "threads.send": async (p, ctx) =>
       core.sendToThread(p.threadId, {
+        ...(p.messageId && { id: p.messageId }),
         content: p.content,
         attachments: p.attachments,
         authorType: ctx?.actorType ?? "owner",

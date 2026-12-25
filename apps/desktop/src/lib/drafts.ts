@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { newId, type MessageId, type TaskId } from "@helm/protocol";
 
 /**
  * Unsent text that outlives the component it was typed in: half-written messages, quick-add tasks, filters
@@ -58,7 +59,11 @@ function emit(key: string) {
   for (const listener of [...(listeners.get(key) ?? [])]) listener();
 }
 
+/** Next to a draft: the id of its last send, until that is known to have worked. */
+const SEND_ID = "#send-id";
+
 function remove(key: string) {
+  if (!key.endsWith(SEND_ID)) remove(key + SEND_ID);
   if (!drafts.delete(key)) return;
   mirror(key, undefined);
   emit(key);
@@ -106,9 +111,34 @@ export function clearSentDraft(key: string, sent: string): void {
 /** Hand a draft over to another key, e.g. a task's chat that just got its thread. Never overwrites one there. */
 export function moveDraft(from: string, to: string): void {
   const value = getDraft(from);
-  if (value === undefined || from === to || getDraft(to) !== undefined) return;
-  store(to, value);
+  if (from === to || getDraft(to) !== undefined) return;
+  // Also without text: a message can be just files or quotes.
+  const sendId = getDraft(from + SEND_ID);
+  if (sendId !== undefined) store(to + SEND_ID, sendId);
+  if (value !== undefined) store(to, value);
   clearDraft(from);
+}
+
+/**
+ * The id to send the draft under `key` with. Sending the same `content` (text, files, options) again after a failure
+ * reuses it, also after leaving the chat or reloading, so the pod can tell it is the same message. Any other content,
+ * a success ({@link clearSendId}) or emptying the draft starts a new one.
+ */
+export function sendIdFor(key: string | undefined, kind: "message", content: readonly unknown[]): MessageId;
+export function sendIdFor(key: string | undefined, kind: "task", content: readonly unknown[]): TaskId;
+export function sendIdFor(key: string | undefined, kind: "message" | "task", content: readonly unknown[]): string {
+  if (key === undefined) return newId(kind);
+  const same = JSON.stringify(content);
+  const last = getDraft(key + SEND_ID);
+  if (last?.slice(last.indexOf(" ") + 1) === same) return last.slice(0, last.indexOf(" "));
+  const id = newId(kind);
+  store(key + SEND_ID, `${id} ${same}`);
+  return id;
+}
+
+/** `id` was sent. The draft may have been sent again with other content since: that id stays. */
+export function clearSendId(key: string | undefined, id: string): void {
+  if (key !== undefined && getDraft(key + SEND_ID)?.startsWith(`${id} `)) clearDraft(key + SEND_ID);
 }
 
 export function clearAllDrafts(): void {

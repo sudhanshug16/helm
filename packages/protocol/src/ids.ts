@@ -46,8 +46,9 @@ let lastTime = -1;
 let lastRandom: number[] = [];
 
 function randomChars(n: number): number[] {
-  const bytes = crypto.getRandomValues(new Uint8Array(n));
-  return Array.from(bytes, (b) => b & 31);
+  // React Native has no `crypto`. Ids must be unique, not secret.
+  if (!globalThis.crypto?.getRandomValues) return Array.from({ length: n }, () => Math.floor(Math.random() * 32));
+  return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b & 31);
 }
 
 /**

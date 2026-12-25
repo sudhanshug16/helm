@@ -493,7 +493,7 @@ class HelmVoiceOverlayService : Service() {
         return@execute
       }
       HelmPodVoiceClient.emitVoiceEvent("recording_stopped", mapOf("source" to "overlay", "mode" to currentMode, "durationMs" to audio.durationMs))
-      process(cfg, audio.wavBytes, audio.durationMs, currentMode, appName)
+      process(cfg, audio.wavBytes, audio.durationMs, currentMode, HelmPodVoiceClient.newMessageId(), appName)
     }
   }
 
@@ -509,15 +509,15 @@ class HelmVoiceOverlayService : Service() {
         main.post { hasSpool = false; phase = Phase.IDLE; flash("Nothing to retry", HelmVoiceUi.MUTED) }
         return@execute
       }
-      process(cfg, spooled.wavBytes, spooled.durationMs, currentMode, null)
+      process(cfg, spooled.wavBytes, spooled.durationMs, currentMode, spooled.messageId, null)
     }
   }
 
   /** Runs on the worker thread. */
-  private fun process(cfg: VoiceConfig, wav: ByteArray, durationMs: Long, currentMode: String, appName: String?) {
+  private fun process(cfg: VoiceConfig, wav: ByteArray, durationMs: Long, currentMode: String, messageId: String, appName: String?) {
     HelmPodVoiceClient.emitVoiceEvent("transcribing", mapOf("source" to "overlay", "mode" to currentMode, "durationMs" to durationMs))
     val outcome = HelmPodVoiceClient.transcribe(cfg, wav, durationMs, appName)
-    if (outcome is TranscribeOutcome.Failure) return spoolAndFail(wav, durationMs, currentMode, outcome.message)
+    if (outcome is TranscribeOutcome.Failure) return spoolAndFail(wav, durationMs, currentMode, messageId, outcome.message)
     val success = outcome as TranscribeOutcome.Success
     val text = success.text.trim()
     HelmVoiceConfig.clearLastRecording(applicationContext)
@@ -530,8 +530,8 @@ class HelmVoiceOverlayService : Service() {
       "polished" to success.polished, "latencyMs" to success.latencyMs, "durationMs" to durationMs
     ))
     if (currentMode == HelmVoiceConfig.MODE_AGENT) {
-      when (val dispatch = HelmPodVoiceClient.dispatchToAgent(cfg, text)) {
-        is DispatchOutcome.Failure -> spoolAndFail(wav, durationMs, currentMode, dispatch.message)
+      when (val dispatch = HelmPodVoiceClient.dispatchToAgent(cfg, text, messageId)) {
+        is DispatchOutcome.Failure -> spoolAndFail(wav, durationMs, currentMode, messageId, dispatch.message)
         is DispatchOutcome.Success -> {
           HelmPodVoiceClient.emitVoiceEvent("dispatched", mapOf(
             "source" to "overlay", "mode" to currentMode, "text" to text, "threadId" to dispatch.threadId, "runId" to dispatch.runId
@@ -557,8 +557,8 @@ class HelmVoiceOverlayService : Service() {
     }
   }
 
-  private fun spoolAndFail(wav: ByteArray, durationMs: Long, currentMode: String, message: String) {
-    HelmVoiceConfig.saveLastRecording(applicationContext, wav, durationMs, currentMode)
+  private fun spoolAndFail(wav: ByteArray, durationMs: Long, currentMode: String, messageId: String, message: String) {
+    HelmVoiceConfig.saveLastRecording(applicationContext, wav, durationMs, currentMode, messageId)
     HelmPodVoiceClient.emitVoiceEvent("error", mapOf("source" to "overlay", "mode" to currentMode, "error" to message, "retryable" to true))
     main.post {
       hasSpool = true

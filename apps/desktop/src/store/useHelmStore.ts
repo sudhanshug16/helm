@@ -3,7 +3,7 @@ import {
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type UserHabit,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId, type UserHabit,
   type DaemonSystemInput, type T3CodeWatch, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -35,6 +35,7 @@ import { waitingThreadFor } from "../lib/attention";
 import { DeltaBuffer } from "../lib/delta-buffer";
 import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
+import { isUnclearFailure, postMessage } from "../lib/post-message";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
 import { NavScopeLockScheduler, type NavScope } from "../lib/nav-scope";
@@ -436,8 +437,9 @@ interface HelmStore extends Snapshot {
   getCounts(): Promise<void>;
   /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to the active project; pass `null` for Global. */
   /** Board Quick Add: an unlimited prompt becomes a task (provisional title + full prompt as description) and, when dispatching, the agent's brief. */
-  quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean }): Promise<Task>;
-  sendTaskMessage(task: Task, text: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }): Promise<ThreadMessage>;
+  /** `id`: the new task's id, the same when the draft is sent again after a failure. */
+  quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean; id?: TaskId }): Promise<Task>;
+  sendTaskMessage(task: Task, text: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[]; messageId?: MessageId }): Promise<ThreadMessage>;
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
@@ -2192,7 +2194,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     quickAdd: async (rawPrompt, opts = {}) => {
       const draft = draftTaskFromPrompt(rawPrompt);
-      const content = { title: draft.title, ...(draft.description ? { description: draft.description } : {}) };
+      const content = { ...(opts.id && { id: opts.id }), title: draft.title, ...(draft.description ? { description: draft.description } : {}) };
       const dispatch = opts.dispatch ?? true;
       const state = get();
       const projectId = opts.projectId === undefined ? state.activeProjectId : opts.projectId;
@@ -2211,7 +2213,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       });
       accept({ type: "task.created", task });
       try {
-        const routed = await state.callSystem("board.dispatch", { taskId: task.id, body: draft.prompt });
+        const dispatchTask = () => state.callSystem("board.dispatch", { taskId: task.id, body: draft.prompt, requestId: task.id });
+        // A pod that kept our task id also knows `requestId`: asking again cannot dispatch twice.
+        const routed = await dispatchTask().catch((error: unknown) => {
+          if (task.id === opts.id && isUnclearFailure(error)) return dispatchTask();
+          throw error;
+        });
         accept({ type: "task.updated", task: routed.task, changed: ["status", "ownerRoleId", "projectId"] });
         if (routed.threadId) {
           void state.call("threads.list", { taskId: task.id, limit: 10 }).then(({ items }) => {
@@ -2237,8 +2244,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         threadId = thread.id;
         accept({ type: "thread.created", thread });
       }
-      const { message } = await state.call("threads.send", {
+      const message = await postMessage(state.call, {
         threadId, content, wake: true, ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+        ...(opts?.messageId && { messageId: opts.messageId }),
       });
       accept({ type: "message.created", message });
       return message;

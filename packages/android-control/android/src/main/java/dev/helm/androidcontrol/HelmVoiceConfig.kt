@@ -28,7 +28,7 @@ internal data class VoiceConfig(
   override fun toString(): String = "VoiceConfig(podOrigin=$podOrigin, mode=$mode, autoPaste=$autoPaste, snippets=${snippets.size})"
 }
 
-internal data class LastRecording(val wavBytes: ByteArray, val durationMs: Long, val mode: String, val savedAt: Long)
+internal data class LastRecording(val wavBytes: ByteArray, val durationMs: Long, val mode: String, val savedAt: Long, val messageId: String)
 
 /** Pod origin + token for the system-wide voice surfaces (IME, bubble, tile), sealed with an AndroidKeyStore AES/GCM key. */
 internal object HelmVoiceConfig {
@@ -102,12 +102,12 @@ internal object HelmVoiceConfig {
 
   // ---- Retry spool: the last failed recording stays on disk (app-private cache) for a one-tap retry. ----
 
-  fun saveLastRecording(context: Context, wavBytes: ByteArray, durationMs: Long, mode: String) {
+  fun saveLastRecording(context: Context, wavBytes: ByteArray, durationMs: Long, mode: String, messageId: String) {
     synchronized(lock) {
       runCatching {
         File(context.cacheDir, SPOOL_AUDIO).writeBytes(wavBytes)
         File(context.cacheDir, SPOOL_META).writeText(JSONObject()
-          .put("durationMs", durationMs).put("mode", mode).put("savedAt", System.currentTimeMillis()).toString())
+          .put("durationMs", durationMs).put("mode", mode).put("savedAt", System.currentTimeMillis()).put("messageId", messageId).toString())
       }
     }
   }
@@ -118,7 +118,8 @@ internal object HelmVoiceConfig {
     if (!audio.isFile || !meta.isFile) return null
     val recording = runCatching {
       val json = JSONObject(meta.readText())
-      LastRecording(audio.readBytes(), json.getLong("durationMs"), json.optString("mode", MODE_DICTATE), json.getLong("savedAt"))
+      LastRecording(audio.readBytes(), json.getLong("durationMs"), json.optString("mode", MODE_DICTATE), json.getLong("savedAt"),
+        json.optString("messageId").ifEmpty { HelmPodVoiceClient.newMessageId() })
     }.getOrNull()
     if (recording == null || System.currentTimeMillis() - recording.savedAt > SPOOL_TTL_MS) {
       audio.delete()

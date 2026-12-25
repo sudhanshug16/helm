@@ -138,6 +138,8 @@ export interface TaskListResult {
 }
 
 export interface CreateTaskOptions {
+  /** A new task's id, when the caller chose it. */
+  id?: TaskId;
   actor?: string;
   source?: string;
   sourceRef?: string;
@@ -146,6 +148,7 @@ export interface CreateTaskOptions {
 
 /** Low-level insert used by importers: preserves keys, statuses and timestamps. */
 export interface InsertTaskRaw {
+  id?: TaskId;
   keyNum?: number;
   title: string;
   description?: string;
@@ -358,6 +361,7 @@ export class TaskRepository {
       if (p.projectId) this.requireProject(p.projectId);
       const now = nowOf(this.ctx);
       const task = this.insertRaw({
+        id: opts.id,
         title: p.title,
         description: p.description,
         status: p.status,
@@ -395,7 +399,7 @@ export class TaskRepository {
       } else {
         keyNum = this.allocateKeyNum();
       }
-      const id = newId("task");
+      const id = raw.id ?? newId("task");
       this.ctx.oplog.commit("tasks", id, "upsert", {
         id,
         key_num: keyNum,

@@ -327,7 +327,12 @@ export const DaemonSystemMethods = {
   "secrets.requests.submit": method(z.object({ id: z.string().min(1), values: z.record(z.string(), z.string()) }), z.object({ request: SecretRequest }), "Submit values privately to a secret input card."),
   "secrets.requests.cancel": method(z.object({ id: z.string().min(1), reason: z.string().optional() }), z.object({ request: SecretRequest }), "Cancel a secret input card."),
   "board.dispatch": method(
-    z.object({ taskId: TaskId, body: z.string().optional() }),
+    z.object({
+      taskId: TaskId,
+      body: z.string().optional(),
+      /** Chosen by the client: repeating it answers with the first dispatch instead of starting another. Older pods ignore it. */
+      requestId: z.string().min(1).max(64).optional(),
+    }),
     z.object({
       task: Task,
       event: InboundEvent,
@@ -468,9 +473,11 @@ export const DaemonSystemMethods = {
       attachments: z.array(Attachment).optional(),
       title: z.string().optional(),
       targetPodId: PodId.optional(),
+      /** The new message's id, as in `threads.send`. */
+      messageId: MessageId.optional(),
     }),
     z.object({ runId: RunId, threadId: z.string(), messageId: z.string().optional() }),
-    "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread. `agent` is legacy and ignored.",
+    "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread, unless a run is already queued or running there. `agent` is legacy and ignored.",
   ),
   "runs.get": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Fetch one run."),
   "cli.list": method(Empty, z.object({
@@ -986,7 +993,12 @@ export const RpcMethods = {
     z.object({ task: Task, breadcrumbs: z.array(Breadcrumb) }),
     "Fetch a task by id or human key (T-12) with its timeline.",
   ),
-  "tasks.create": method(TaskCreateInput, z.object({ task: Task }), "Create a task."),
+  "tasks.create": method(
+    /** `id` is chosen by the client: repeating it returns the task already created. Older pods ignore it. */
+    TaskCreateInput.extend({ id: TaskId.optional() }),
+    z.object({ task: Task }),
+    "Create a task.",
+  ),
   "tasks.update": method(
     z.object({ id: TaskId, patch: TaskUpdateInput }),
     z.object({ task: Task }),
@@ -1007,6 +1019,8 @@ export const RpcMethods = {
   "threads.get": method(z.object({ threadId: ThreadId }), z.object({ thread: Thread }), "Fetch one thread, active or archived."),
   "threads.create": method(
     z.object({
+      /** Chosen by the client: repeating it returns the chat already created. Older pods ignore it. A `task_thread` needs none: a task has only one. */
+      id: ThreadId.optional(),
       /** Ignored beyond legacy compatibility: every chat belongs to Helm. */
       roleId: AgentId.optional(),
       title: z.string().default(""),
@@ -1042,6 +1056,11 @@ export const RpcMethods = {
   "threads.send": method(
     z.object({
       threadId: ThreadId,
+      /**
+       * The new message's id, chosen by the client. Sending again with the same id (the reply was lost) returns the message
+       * and run of the first attempt instead of posting twice. Older pods ignore it and choose their own.
+       */
+      messageId: MessageId.optional(),
       /** May be empty when the message carries attachments. */
       content: z.string(),
       attachments: z.array(Attachment).default([]),

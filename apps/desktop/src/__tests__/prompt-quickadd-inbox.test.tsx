@@ -84,7 +84,7 @@ describe("quickAdd sends the full prompt", () => {
     await useHelmStore.getState().quickAdd(`  ${prompt}\n`);
     expect(calls.map((c) => c.method)).toEqual(["tasks.create", "board.dispatch"]);
     expect(calls[0]!.params).toMatchObject({ title: "Redesign the invoices table", description: prompt, domain: "hybrid", status: "backlog" });
-    expect(calls[1]!.params).toEqual({ taskId: created.id, body: prompt });
+    expect(calls[1]!.params).toEqual({ taskId: created.id, body: prompt, requestId: created.id });
   });
 
   test("a failed dispatch keeps the task and says why", async () => {
